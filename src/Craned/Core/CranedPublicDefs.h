@@ -206,6 +206,11 @@ struct Config {
   CranedId CranedIdOfThisNode;
   uint32_t CpuAffinityMaskBytes{};
 
+  // Set by -F/--future: this craned registers as a FUTURE node whose
+  // identity (CranedId) is assigned by CraneCtld at mapping time.
+  bool FutureMode{false};
+  std::string FutureFeature;
+
   std::set<CranedId> NodeList;
   std::unordered_map<std::string, CranedId> NodeHostnameToCranedId;
   std::unordered_map<CranedId, std::string> CranedIdToNodeHostname;
