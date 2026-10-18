@@ -609,6 +609,11 @@ struct NodeTopoInfo {
   std::vector<NumaNodeInfo> numa_nodes;
 };
 
+inline bool IsValidNodeResources(uint32_t cpu, uint64_t memory_bytes,
+                                 uint32_t sockets) {
+  return cpu > 0 && memory_bytes > 0 && sockets > 0 && cpu % sockets == 0;
+}
+
 // ResourceInNodeV3: Execution phase resource tracking for a single node
 // Tracks actual hardware resources with specific slot IDs for affinity
 class ResourceInNodeV3 {
