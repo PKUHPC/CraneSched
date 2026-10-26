@@ -1560,7 +1560,8 @@ class JobScheduler {
   }
 
   static CraneExpected<void> HandleUnsetOptionalInJobToCtld(JobInCtld* job);
-  static CraneExpectedRich<void> AcquireJobAttributes(JobInCtld* job);
+  static CraneExpectedRich<void> AcquireJobAttributes(
+      JobInCtld* job, bool is_recovery = false);
   static CraneExpectedRich<void> CheckJobValidity(JobInCtld* job,
                                                   bool recovering = false);
 
@@ -1568,7 +1569,8 @@ class JobScheduler {
   static bool RecoverJobSteps(
       JobInCtld& job, std::vector<crane::grpc::StepInEmbeddedDb>& records,
       std::vector<step_db_id_t>& rejected);
-  static CraneExpected<void> AcquireStepAttributes(StepInCtld* step);
+  static CraneExpected<void> AcquireStepAttributes(StepInCtld* step,
+                                                   bool is_recovery = false);
   static CraneExpected<void> CheckStepValidity(StepInCtld* step);
 
   // Pre-submit checks (compile-time capability, feature flags, etc.).
@@ -1686,7 +1688,7 @@ class JobScheduler {
   CraneErrCode SetHoldForJobInRamAndDb_(job_id_t job_id, bool hold,
                                         bool by_admin, bool from_timer = false);
 
-  std::expected<void, std::string> CreateResv_(
+  CraneExpectedRich<void> CreateResv_(
       const crane::grpc::CreateReservationRequest& request);
 
   CraneExpectedRich<void> DeleteResvMeta_(
