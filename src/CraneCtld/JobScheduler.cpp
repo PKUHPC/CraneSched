@@ -5179,7 +5179,8 @@ CraneExpectedRich<void> JobScheduler::CreateResv_(
     creation_order = ++m_reservation_creation_order_;
     auto persisted = request;
     persisted.set_creation_order(creation_order);
-    persisted.set_craned_regex(util::HostNameListToStr(craned_ids));
+    // Preserve full names, including mixed zero-padding, for recovery.
+    persisted.set_craned_regex(absl::StrJoin(craned_ids, ","));
     persisted.set_node_num(craned_ids.size());
     txn_id_t txn_id{0};
     if (!g_embedded_db_client->BeginReservationDbTransaction(&txn_id) ||
