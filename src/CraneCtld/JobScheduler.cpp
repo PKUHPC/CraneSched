@@ -9197,9 +9197,7 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
                                            "Invalid --nodelist value '{}'",
                                            job->JobToCtld().nodelist()));
 
-    job->included_nodes.clear();
-    for (auto&& node : nodes)
-      job->included_nodes.emplace(ResolveCranedIdAlias(node));
+    job->included_nodes = nodes | std::ranges::to<std::unordered_set>();
   }
 
   if (!job->JobToCtld().excludes().empty()) {
@@ -9210,9 +9208,7 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
           CraneErrCode::ERR_INVALID_EX_NODE_LIST,
           "Invalid --exclude value '{}'", job->JobToCtld().excludes()));
 
-    job->excluded_nodes.clear();
-    for (auto&& node : nodes)
-      job->excluded_nodes.emplace(ResolveCranedIdAlias(node));
+    job->excluded_nodes = nodes | std::ranges::to<std::unordered_set>();
   }
   // Persisted IDs were canonicalized on submission. Resolving them again on
   // recovery may turn a deleted NodeName into the node now using it as its
@@ -9810,9 +9806,7 @@ CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
     bool ok = util::ParseHostList(step->StepToCtld().nodelist(), &nodes);
     if (!ok) return std::unexpected(CraneErrCode::ERR_INVALID_NODE_LIST);
 
-    step->included_nodes.clear();
-    for (auto&& node : nodes)
-      step->included_nodes.emplace(ResolveCranedIdAlias(node));
+    step->included_nodes = nodes | std::ranges::to<std::unordered_set>();
   }
 
   if (!step->StepToCtld().excludes().empty()) {
@@ -9820,9 +9814,7 @@ CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
     bool ok = util::ParseHostList(step->StepToCtld().excludes(), &nodes);
     if (!ok) return std::unexpected(CraneErrCode::ERR_INVALID_EX_NODE_LIST);
 
-    step->excluded_nodes.clear();
-    for (auto&& node : nodes)
-      step->excluded_nodes.emplace(ResolveCranedIdAlias(node));
+    step->excluded_nodes = nodes | std::ranges::to<std::unordered_set>();
   }
   // Persisted IDs were canonicalized on submission. Resolving them again on
   // recovery may turn a deleted NodeName into the node now using it as its
