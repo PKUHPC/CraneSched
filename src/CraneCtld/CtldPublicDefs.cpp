@@ -1756,14 +1756,8 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       CancelPendingSteps_(job, this->EndTime(), context);
     }
 
-    if (this->IsPmi2()) {
-      g_job_scheduler->GetPmi2PortsMetaMap().erase({job_id, step_id});
-    }
-    if (this->IsPmix()) {
-      g_job_scheduler->GetPmixPortsMetaMap().erase({job_id, step_id});
-      CRANE_DEBUG("[Step #{}.{}] Erased PMIx port meta for this step.", job_id,
-                  step_id);
-    }
+    if (this->IsPmi2() || this->IsPmix())
+      g_job_scheduler->GetMpiEndpointsMap().erase({job_id, step_id});
   }
 
   if (job->AllStepsFinished())
