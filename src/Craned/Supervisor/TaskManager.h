@@ -54,7 +54,8 @@ enum class TaskFinalizeCause : uint8_t {
   DAEMON_PROLOG_FAILED,
   INTERACTIVE_NO_PROCESS,
   TIMEOUT,
-  DEADLINE
+  DEADLINE,
+  MPI_FAILURE
 };
 
 class ITaskInstance;
