@@ -13,6 +13,7 @@ set(CRANE_UNIT_TEST_TARGETS
     job_manager_test
     oom_monitor_test
     oom_cgroup_integration_test
+    job_manager_lifecycle_test
     embedded_db_client_test
     ctld_public_defs_test
     dedicated_resource_test
