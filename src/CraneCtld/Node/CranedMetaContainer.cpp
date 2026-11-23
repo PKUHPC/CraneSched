@@ -23,9 +23,114 @@
 #include "protos/PublicDefs.pb.h"
 namespace Ctld {
 
-void CranedMetaContainer::CranedUp(
-    const CranedId& craned_id,
-    const crane::grpc::CranedRemoteMeta& remote_meta) {
+namespace {
+
+crane::grpc::CranedPowerState PowerStateOf(power::Phase phase) {
+  using enum power::Phase;
+  switch (phase) {
+  case Ready:
+    return crane::grpc::CRANE_POWER_IDLE;
+  case Suspending:
+    return crane::grpc::CRANE_POWER_POWERING_OFF;
+  case Off:
+    return crane::grpc::CRANE_POWER_POWEREDOFF;
+  case ResumeRequested:
+    return crane::grpc::CRANE_POWER_RESUME_REQUESTED;
+  case Resuming:
+    return crane::grpc::CRANE_POWER_POWERING_ON;
+  case Failed:
+    return crane::grpc::CRANE_POWER_RESUME_FAILED;
+  }
+  return crane::grpc::CRANE_POWER_IDLE;
+}
+
+}  // namespace
+
+bool CranedMetaContainer::InitPowerSaving() {
+  if (!g_config.PowerSavingSimulation) return true;
+  try {
+    power_store_ = std::make_unique<power::Store>(g_config.PowerSavingStateDir);
+    for (const auto& id : g_config.PowerSavingNodes) {
+      auto node = GetCranedMetaPtr(id);
+      auto state = power_store_->Load(id);
+      power_store_->Dispatch(id, state);
+      node->power = state;
+      node->power_state = PowerStateOf(state.phase);
+    }
+  } catch (const std::exception& error) {
+    CRANE_ERROR("Failed to restore PowerSaving state: {}", error.what());
+    return false;
+  }
+  return true;
+}
+
+bool CranedMetaContainer::NodeReady(const CranedMeta& node) {
+  return node.alive &&
+         (!node.power || node.power->phase == power::Phase::Ready);
+}
+
+int CranedMetaContainer::NodePowerTier(const CranedMeta& node) {
+  if (node.drain) return -1;
+  if (NodeReady(node)) return 0;
+  if (!node.power) return -1;
+  switch (node.power->phase) {
+  case power::Phase::Resuming:
+  case power::Phase::ResumeRequested:
+    return 1;
+  case power::Phase::Off:
+    return 2;
+  default:
+    return -1;
+  }
+}
+
+void CranedMetaContainer::UpdatePowerSaving(bool check_idle) {
+  if (!power_store_) return;
+  const auto now = absl::ToUnixSeconds(absl::Now());
+  const auto& policy = g_config.PowerSaving;
+
+  // Serialize eligibility checks with allocation commits, drains and
+  // reservations. The only adapter in this build writes local receipts.
+  absl::MutexLock resource_guard(&m_res_reduce_events_mtx_);
+  for (const auto& id : g_config.PowerSavingNodes) {
+    auto node = GetCranedMetaPtr(id);
+    const auto current = *node->power;
+    const bool reserved =
+        std::ranges::any_of(node->resv_in_node_map, [&](const auto& entry) {
+          return entry.second.second > absl::FromUnixSeconds(now);
+        });
+    const bool demand = !node->rn_job_res_map.empty();
+    const bool can_suspend = check_idle && NodeReady(*node) &&
+                             node->has_registered && !node->drain &&
+                             node->state_reason.empty() && !reserved &&
+                             node->res_in_use.IsZero();
+    try {
+      power_store_->Dispatch(id, current);
+      const auto next = power::Advance(
+          current, policy, {can_suspend, demand, node->power_idle_since}, now,
+          policy.suspend_rate == 0 ||
+              power_store_->Recent(power::Action::Suspend, now) <
+                  policy.suspend_rate,
+          policy.resume_rate == 0 ||
+              power_store_->Recent(power::Action::Resume, now) <
+                  policy.resume_rate);
+      if (next == current) continue;
+      power_store_->Save(id, next);
+      node->power = next;
+      node->power_state = PowerStateOf(next.phase);
+      if (logging_enabled && next.phase == power::Phase::Suspending)
+        m_res_reduce_events_.push_back(
+            {std::make_pair(absl::InfinitePast(), std::vector<CranedId>{id})});
+      power_store_->Dispatch(id, next);
+    } catch (const std::exception& error) {
+      CRANE_ERROR("PowerSaving update for {} failed: {}", id, error.what());
+    }
+  }
+}
+
+bool CranedMetaContainer::CranedUp(
+    const CranedId& craned_id, const crane::grpc::CranedRemoteMeta& remote_meta,
+    const std::function<void()>& mark_connected) {
   CRANE_ASSERT(craned_id_part_ids_map_.contains(craned_id));
 
   if (g_config.Plugin.Enabled && g_plugin_client != nullptr) {
@@ -54,9 +159,30 @@ void CranedMetaContainer::CranedUp(
   if (node_meta->alive) {
     CRANE_TRACE("Craned {} is trying to up, but it's already alive, skip it.",
                 craned_id);
-    return;
+    return false;
   }
 
+  if (node_meta->power) {
+    auto state = *node_meta->power;
+    auto now = absl::ToUnixSeconds(absl::Now());
+    if (state.phase != power::Phase::Failed &&
+        !power::AcceptRegistration(
+            state, remote_meta.system_boot_time().seconds(), now))
+      return false;
+    if (state != *node_meta->power) {
+      try {
+        power_store_->Save(craned_id, state);
+      } catch (const std::exception& error) {
+        CRANE_ERROR("Cannot save power state for {}: {}", craned_id,
+                    error.what());
+        return false;
+      }
+      node_meta->power = state;
+      node_meta->power_state = PowerStateOf(state.phase);
+    }
+    node_meta->power_idle_since = now;
+  }
+  if (mark_connected) mark_connected();
   node_meta->alive = true;
   node_meta->has_registered = true;
   if (!node_meta->drain) node_meta->outage.reset();
@@ -81,6 +207,7 @@ void CranedMetaContainer::CranedUp(
   }
 
   CRANE_INFO("Craned {} is up now.", craned_id);
+  return true;
 }
 
 void CranedMetaContainer::CranedDown(const CranedId& craned_id) {
@@ -281,6 +408,8 @@ void CranedMetaContainer::FreeResourceFromNode(CranedId node_id,
   }
 
   node_meta->rn_job_res_map.erase(resource_iter);
+  if (node_meta->power && node_meta->rn_job_res_map.empty())
+    node_meta->power_idle_since = absl::ToUnixSeconds(absl::Now());
 }
 
 void CranedMetaContainer::MallocResourceFromResv(ResvId resv_id,
@@ -488,7 +617,15 @@ void CranedMetaContainer::SetGrpcPartitionInfoByPartitionMeta_(
   for (const auto& account_name : meta.denied_accounts) {
     denied_accounts->Add()->assign(account_name);
   }
-  if (meta.alive_craned_cnt > 0)
+  bool has_capacity = meta.alive_craned_cnt > 0;
+  if (power_store_) {
+    has_capacity =
+        std::ranges::any_of(partition.craned_ids, [&](const auto& id) {
+          auto node = craned_meta_map_[id];
+          return NodeReady(*node) || NodePowerTier(*node) > 0;
+        });
+  }
+  if (has_capacity)
     part_info->set_state(crane::grpc::PartitionState::PARTITION_UP);
   else
     part_info->set_state(crane::grpc::PartitionState::PARTITION_DOWN);
@@ -679,6 +816,31 @@ crane::grpc::ModifyCranedStateReply CranedMetaContainer::ChangeNodeState(
     auto craned_meta = craned_meta_map_[craned_id];
 
     if (craned_meta->alive) {
+      if (craned_meta->power &&
+          craned_meta->power->phase == power::Phase::Failed &&
+          request.new_state() == crane::grpc::CRANE_NONE) {
+        auto state = *craned_meta->power;
+        if (absl::ToUnixSeconds(craned_meta->remote_meta.system_boot_time) <=
+            state.boot_time) {
+          reply.add_not_modified_nodes(craned_id);
+          reply.add_not_modified_reasons(
+              "A fresh boot must register before clearing the power failure.");
+          continue;
+        }
+        state.phase = power::Phase::Ready;
+        state.boot_time =
+            absl::ToUnixSeconds(craned_meta->remote_meta.system_boot_time);
+        try {
+          power_store_->Save(craned_id, state);
+        } catch (const std::exception& error) {
+          reply.add_not_modified_nodes(craned_id);
+          reply.add_not_modified_reasons(error.what());
+          continue;
+        }
+        craned_meta->power = state;
+        craned_meta->power_state = PowerStateOf(state.phase);
+        craned_meta->power_idle_since = absl::ToUnixSeconds(absl::Now());
+      }
       if (request.new_state() == crane::grpc::CranedControlState::CRANE_DRAIN) {
         if (craned_meta->drain == false) {
           if (g_config.Plugin.Enabled) {
@@ -752,6 +914,10 @@ bool CranedMetaContainer::UpdateNodeDrainState(const std::string& craned_id,
 
   auto craned_meta = craned_meta_map_[craned_id];
 
+  if (craned_meta->power && craned_meta->power->phase != power::Phase::Ready) {
+    if (is_drain) UnlockResReduceEvents();
+    return false;
+  }
   if (!craned_meta->alive) {
     CRANE_ERROR("craned '{}' is DOWN; refuse to change drain state.",
                 craned_id);
@@ -982,7 +1148,18 @@ void CranedMetaContainer::SetGrpcCranedInfoByCranedMeta_(
   // Set power state
   craned_info->set_power_state(craned_meta.power_state);
 
-  if (craned_meta.alive) {
+  if (craned_meta.power && craned_meta.power->phase == power::Phase::Failed) {
+    craned_info->set_resource_state(crane::grpc::CRANE_DOWN);
+    if (craned_meta.state_reason.empty()) {
+      const bool late_boot =
+          craned_meta.alive &&
+          ToUnixSeconds(craned_meta.remote_meta.system_boot_time) >
+              craned_meta.power->boot_time;
+      craned_info->set_state_reason(
+          late_boot ? "Unexpected reboot after power resume timeout"
+                    : "Power resume timeout");
+    }
+  } else if (craned_meta.alive || NodePowerTier(craned_meta) > 0) {
     if (craned_meta.res_in_use.IsZero())
       craned_info->set_resource_state(
           crane::grpc::CranedResourceState::CRANE_IDLE);

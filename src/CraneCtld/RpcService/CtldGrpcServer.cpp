@@ -160,9 +160,8 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
     }
   }
 
-  stub->SetReady();
-  g_meta_container->CranedUp(request->craned_id(), request->remote_meta());
-  response->set_ok(true);
+  response->set_ok(g_meta_container->CranedUp(
+      request->craned_id(), request->remote_meta(), [&] { stub->SetReady(); }));
   return grpc::Status::OK;
 }
 
@@ -1401,6 +1400,12 @@ grpc::Status CraneCtldServiceImpl::ModifyNode(
         continue;
       }
 
+      if (craned_meta->power) {
+        response->add_not_modified_nodes(crane_id);
+        response->add_not_modified_reasons(
+            "Node is managed by built-in PowerSaving");
+        continue;
+      }
       const auto requested_state = request->new_state();
       const auto current_state = craned_meta->power_state;
 
@@ -3023,6 +3028,10 @@ grpc::Status CraneCtldServiceImpl::PowerStateChange(
 
   auto craned_meta = g_meta_container->GetCranedMetaPtr(request->craned_id());
   if (!craned_meta) {
+    response->set_ok(false);
+    return grpc::Status::OK;
+  }
+  if (craned_meta->power) {
     response->set_ok(false);
     return grpc::Status::OK;
   }

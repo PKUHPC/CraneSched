@@ -93,7 +93,8 @@ struct RnJobInScheduler {
         account(job->account),
         qos(job->qos),
         start_time(job->StartTime()),
-        end_time(job->EndTime()),
+        end_time(job->WaitingForPower() ? absl::Now() + absl::Hours(24 * 8)
+                                        : job->EndTime()),
         allocated_res(job->AllocatedRes()),
         allocated_res_view(job->allocated_res_view) {}
 };
@@ -151,6 +152,8 @@ struct PdJobInScheduler {
   // allocation the scheduler asks ArrayManager to materialize a child
   // inheriting this allocation, rather than running the parent itself.
   bool materializes_array_child{false};
+  bool can_wait_for_power{false};
+  bool waits_for_power{false};
 
   PdJobInScheduler(JobInCtld* job)
       : job_id(job->JobId()),
@@ -176,7 +179,9 @@ struct PdJobInScheduler {
         is_license_or(job->JobToCtld().is_licenses_or()),
         qos(job->qos),
         username(job->Username()),
-        account_chain(job->account_chain) {}
+        account_chain(job->account_chain),
+        can_wait_for_power(job->IsBatch() && !job->IsArrayParent() &&
+                           !job->IsArrayChild() && job->reservation.empty()) {}
 };
 
 class IPrioritySorter {
@@ -301,6 +306,7 @@ class SchedulerAlgo {
     const CranedId craned_id;
     const ResourceView res_total;
     const bool available;
+    const int power_tier;
     ResourceView res_avail;
     ResourceInNodeV3 res_avail_v3;
     std::vector<AllocatedRes> allocated_res;
@@ -316,10 +322,11 @@ class SchedulerAlgo {
         qos_job_map;
 
     NodeState(const CranedId& craned_id, const ResourceInNodeV3& res_total,
-              bool available)
+              bool available, int power_tier = 0)
         : craned_id(craned_id),
           res_total(res_total.ToResourceView()),
           available(available),
+          power_tier(power_tier),
           res_avail(res_total.ToResourceView()),
           res_avail_v3(res_total) {}
 
@@ -680,7 +687,8 @@ class SchedulerAlgo {
         const absl::flat_hash_set<job_id_t>& preempting_set);
 
     bool GetNodesAndTrySchedule_(const absl::Time& now, PdJobInScheduler* job,
-                                 std::vector<NodeState*>* nodes_to_sched);
+                                 std::vector<NodeState*>* nodes_to_sched,
+                                 int maximum_power_tier = 0);
 
     bool TryPreempt_(
         const absl::Time& now, PdJobInScheduler* job,
@@ -1553,6 +1561,10 @@ class JobScheduler {
 
   std::thread m_schedule_thread_;
   void ScheduleThread_();
+  void CollectPowerWaitingJobs_(std::vector<std::unique_ptr<JobInCtld>>& ready,
+                                absl::Time now)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_pending_job_map_mtx_,
+                                    m_running_job_map_mtx_);
 
   std::thread m_step_schedule_thread_;
   void StepScheduleThread_();

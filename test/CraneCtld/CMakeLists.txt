@@ -141,3 +141,11 @@ if (ENABLE_BERKELEY_DB AND BERKELEYDB_FOUND)
     target_link_libraries(ctld_public_defs_test ${BERKELEY_DB_CXX_LIBRARIES})
 endif ()
 gtest_discover_tests(ctld_public_defs_test)
+
+add_executable(power_saving_test PowerSavingTest.cpp
+        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Node/PowerSaving.cpp
+        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Node/PowerSavingStore.cpp)
+target_include_directories(power_saving_test PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/CraneCtld)
+target_link_libraries(power_saving_test PRIVATE GTest::gtest_main)
+gtest_discover_tests(power_saving_test)

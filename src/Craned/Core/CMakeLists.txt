@@ -15,6 +15,8 @@ add_executable(craned
 )
 
 crane_enable_ipo(craned)
+target_compile_definitions(craned PRIVATE
+        $<$<BOOL:${CRANE_POWER_SAVING_SIMULATION}>:CRANE_POWER_SAVING_SIMULATION>)
 
 # Link with the common static library
 target_link_libraries(craned

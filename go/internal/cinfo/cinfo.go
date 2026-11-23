@@ -45,15 +45,17 @@ var (
 	}
 
 	powerStateMap = map[string]protos.CranedPowerState{
-		"active":     protos.CranedPowerState_CRANE_POWER_ACTIVE,
-		"power-idle": protos.CranedPowerState_CRANE_POWER_IDLE,
-		"sleeping":   protos.CranedPowerState_CRANE_POWER_SLEEPING,
-		"poweredoff": protos.CranedPowerState_CRANE_POWER_POWEREDOFF,
-		"off":        protos.CranedPowerState_CRANE_POWER_POWEREDOFF,
-		"to-sleep":   protos.CranedPowerState_CRANE_POWER_TO_SLEEPING,
-		"waking":     protos.CranedPowerState_CRANE_POWER_WAKING_UP,
-		"oning":      protos.CranedPowerState_CRANE_POWER_POWERING_ON,
-		"offing":     protos.CranedPowerState_CRANE_POWER_POWERING_OFF,
+		"active":           protos.CranedPowerState_CRANE_POWER_ACTIVE,
+		"power-idle":       protos.CranedPowerState_CRANE_POWER_IDLE,
+		"sleeping":         protos.CranedPowerState_CRANE_POWER_SLEEPING,
+		"poweredoff":       protos.CranedPowerState_CRANE_POWER_POWEREDOFF,
+		"off":              protos.CranedPowerState_CRANE_POWER_POWEREDOFF,
+		"to-sleep":         protos.CranedPowerState_CRANE_POWER_TO_SLEEPING,
+		"waking":           protos.CranedPowerState_CRANE_POWER_WAKING_UP,
+		"oning":            protos.CranedPowerState_CRANE_POWER_POWERING_ON,
+		"offing":           protos.CranedPowerState_CRANE_POWER_POWERING_OFF,
+		"resume-requested": protos.CranedPowerState_CRANE_POWER_RESUME_REQUESTED,
+		"resume-failed":    protos.CranedPowerState_CRANE_POWER_RESUME_FAILED,
 	}
 )
 
@@ -133,6 +135,8 @@ func ApplyPowerStateDefaults(states []protos.CranedPowerState) []protos.CranedPo
 		protos.CranedPowerState_CRANE_POWER_WAKING_UP,
 		protos.CranedPowerState_CRANE_POWER_POWERING_ON,
 		protos.CranedPowerState_CRANE_POWER_POWERING_OFF,
+		protos.CranedPowerState_CRANE_POWER_RESUME_REQUESTED,
+		protos.CranedPowerState_CRANE_POWER_RESUME_FAILED,
 	}
 }
 

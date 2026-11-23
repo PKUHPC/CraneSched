@@ -76,6 +76,7 @@ nav:
     - PowerControl Deployment: deployment/powercontrol.md
     - Configuration:
       - Cluster Configuration: deployment/configuration/config.md
+      - Power Saving Simulation: deployment/configuration/power-saving.md
       - Database Configuration: deployment/configuration/database.md
       - PAM Module: deployment/configuration/pam.md
       - Multi-Node Deployment: deployment/configuration/multi-node.md
@@ -190,6 +191,7 @@ plugins:
             Packaging Guide: 打包指南
             eBPF Support: eBPF 支持
             Cluster Configuration: 集群配置
+            Power Saving Simulation: 节能模拟
             Database Configuration: 数据库配置
             PAM Module: PAM 模块
             Multi-Node Deployment: 多节点部署

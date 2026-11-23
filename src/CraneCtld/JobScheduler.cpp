@@ -296,6 +296,25 @@ bool JobScheduler::Init() {
       job->SetFieldsByRuntimeAttrOfJob(job_in_embedded_db.runtime_attr());
       job_id_t job_id = job->JobId();
 
+      if (job->WaitingForPower()) {
+        if (job->CancelRequested() && !job->RequeueRequested()) {
+          job->SetWaitingForPower(false);
+          job->SetStatus(crane::grpc::Cancelled);
+          job->SetEndTime(absl::Now());
+          if (!ProcessFinalJobs_({job.get()}).ok) return false;
+        } else {
+          const auto submitted = job->SubmitTime();
+          job->ResetForRequeue();
+          job->SetSubmitTime(submitted);
+          if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
+                                                            job->RuntimeAttr()))
+            return false;
+          snapshot.pending_queue.emplace(job_db_id, job_in_embedded_db)
+              .first->second.mutable_runtime_attr()
+              ->CopyFrom(job->RuntimeAttr());
+        }
+        continue;
+      }
       CRANE_TRACE("Restore job #{} from embedded running queue.", job->JobId());
       auto result = AcquireJobAttributes(job.get());
       if (!result || job->type == crane::grpc::Interactive) {
@@ -1427,6 +1446,95 @@ void JobScheduler::CleanResvThread_(
   uvw_loop->run();
 }
 
+void JobScheduler::CollectPowerWaitingJobs_(
+    std::vector<std::unique_ptr<JobInCtld>>& ready, absl::Time now) {
+  for (auto it = m_running_job_map_.begin(); it != m_running_job_map_.end();) {
+    auto& job = it->second;
+    if (!job->WaitingForPower()) {
+      ++it;
+      continue;
+    }
+
+    bool all_ready = true;
+    bool lost_node = false;
+    for (const auto& id : job->CranedIds()) {
+      auto node = g_meta_container->GetCranedMetaPtr(id);
+      int tier = CranedMetaContainer::NodePowerTier(*node);
+      all_ready &= tier == 0;
+      lost_node |= tier < 0;
+    }
+
+    const bool deadline = now >= job->deadline_time;
+    const bool cancelled = job->CancelRequested() && !job->RequeueRequested();
+    const bool release = lost_node || deadline || job->CancelRequested();
+    if (!release && !all_ready) {
+      ++it;
+      continue;
+    }
+
+    if (!release) {
+      job->SetWaitingForPower(false);
+      job->SetStartTime(now);
+      job->SetEndTime(std::min(now + job->time_limit, job->deadline_time));
+      ready.emplace_back(std::move(job));
+      m_running_job_map_.erase(it++);
+      continue;
+    }
+
+    // Persist the new disposition before returning the reservation. A restart
+    // can recover a still-waiting record without any daemon steps to clean up.
+    auto pending = job->RuntimeAttr();
+    pending.set_waiting_for_power(false);
+    pending.clear_cancel_while_waiting_for_power();
+    pending.set_requeue_requested(false);
+    pending.clear_craned_ids();
+    pending.clear_allocated_res();
+    pending.clear_actual_licenses();
+    pending.clear_task_node_list();
+    pending.clear_start_time();
+    pending.clear_end_time();
+    const bool terminal = deadline || cancelled;
+    if (terminal) {
+      pending.set_status(deadline ? crane::grpc::Deadline
+                                  : crane::grpc::Cancelled);
+      pending.mutable_start_time()->set_seconds(absl::ToUnixSeconds(now));
+      pending.mutable_end_time()->set_seconds(absl::ToUnixSeconds(now));
+    } else {
+      pending.set_status(crane::grpc::Pending);
+      pending.set_requeue_count(pending.requeue_count() + 1);
+    }
+    if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job->JobDbId(),
+                                                      pending)) {
+      CRANE_ERROR("Failed to persist disposition of power-waiting job {}",
+                  job->JobId());
+      ++it;
+      continue;
+    }
+
+    for (const auto& id : job->CranedIds())
+      g_meta_container->FreeResourceFromNode(id, job->JobId());
+    g_account_meta_container->FreeMetaRunningResource(*job);
+    if (!job->licenses_count.empty())
+      g_license_manager->FreeLicense(job->licenses_count);
+
+    auto released = std::move(job);
+    auto id = released->JobId();
+    m_running_job_map_.erase(it++);
+    released->ResetForRequeue();
+    released->SetFieldsByRuntimeAttrOfJob(pending);
+    if (terminal) {
+      m_job_deadline_timer_del_queue_.enqueue(id);
+      m_job_deadline_timer_del_async_handle_->send();
+      m_cancel_job_queue_.enqueue(
+          CancelPendingJobQueueElem{.job = std::move(released),
+                                    .finish_status = pending.status()});
+      m_cancel_job_async_handle_->send();
+    } else {
+      m_pending_job_map_.emplace(id, std::move(released));
+    }
+  }
+}
+
 void JobScheduler::ScheduleThread_() {
   util::SetCurrentThreadName("ScheduleThread");
 
@@ -1438,7 +1546,16 @@ void JobScheduler::ScheduleThread_() {
   std::chrono::steady_clock::time_point begin;
   std::chrono::steady_clock::time_point end;
 
+  auto next_power_check = absl::InfinitePast();
   while (!m_thread_stop_) {
+    if (g_config.PowerSavingSimulation) {
+      auto now = absl::Now();
+      const bool check_idle = now >= next_power_check;
+      g_meta_container->UpdatePowerSaving(check_idle);
+      if (check_idle)
+        next_power_check =
+            now + absl::Seconds(g_config.PowerSaving.check_interval);
+    }
     // Note: In other parts of code, we must avoid the happening of the
     // situation where m_running_job_map_mtx is acquired and then
     // m_pending_job_map_mtx_ needs to be acquired. Deadlock may happen under
@@ -1451,7 +1568,14 @@ void JobScheduler::ScheduleThread_() {
         sched_loop_final_array_parents;
     HashMap<CranedId, std::vector<job_id_t>> sched_loop_jobs_to_free;
 
-    if (!m_pending_job_map_.empty()) {  // all_part_metas is locked here.
+    bool power_waiters = false;
+    if (g_config.PowerSavingSimulation) {
+      LockGuard running_guard(&m_running_job_map_mtx_);
+      power_waiters = std::ranges::any_of(
+          m_running_job_map_,
+          [](const auto& entry) { return entry.second->WaitingForPower(); });
+    }
+    if (power_waiters || !m_pending_job_map_.empty()) {
       // Running map must be locked before g_meta_container's lock.
       // Otherwise, DEADLOCK may happen because StepStatusChange() locks running
       // map first and then locks g_meta_container.
@@ -1629,6 +1753,8 @@ void JobScheduler::ScheduleThread_() {
       LockGuard pending_guard(&m_pending_job_map_mtx_);
       LockGuard running_guard(&m_running_job_map_mtx_);
 
+      if (power_waiters) CollectPowerWaitingJobs_(jobs_to_run, absl::Now());
+
       for (auto& job_in_scheduler : pending_jobs) {
         auto it = m_pending_job_map_.find(job_in_scheduler->job_id);
         if (it == m_pending_job_map_.end()) {
@@ -1676,6 +1802,17 @@ void JobScheduler::ScheduleThread_() {
         }
         if (!job_in_scheduler->reason.empty()) {
           job->pending_reason = job_in_scheduler->reason;
+          continue;
+        }
+
+        const bool wait_for_power = job_in_scheduler->waits_for_power;
+        if (wait_for_power &&
+            std::ranges::any_of(
+                job_in_scheduler->craned_ids, [](const auto& id) {
+                  auto node = g_meta_container->GetCranedMetaPtr(id);
+                  return CranedMetaContainer::NodePowerTier(*node) < 0;
+                })) {
+          job->pending_reason = "Node power state changed";
           continue;
         }
 
@@ -1781,7 +1918,24 @@ void JobScheduler::ScheduleThread_() {
               launch_job->CranedIds().front());
         }
 
-        if (job_in_scheduler->materializes_array_child) {
+        if (wait_for_power) {
+          launch_job->SetWaitingForPower(true);
+          if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(
+                  0, launch_job->JobDbId(), launch_job->RuntimeAttr())) {
+            for (const auto& id : launch_job->CranedIds())
+              g_meta_container->FreeResourceFromNode(id, launch_job->JobId());
+            g_account_meta_container->FreeMetaRunningResource(*launch_job);
+            if (!launch_job->licenses_count.empty())
+              g_license_manager->FreeLicense(launch_job->licenses_count);
+            const auto submitted = launch_job->SubmitTime();
+            launch_job->ResetForRequeue();
+            launch_job->SetSubmitTime(submitted);
+            launch_job->pending_reason = "Cannot persist power allocation";
+            continue;
+          }
+          m_running_job_map_.emplace(launch_job->JobId(), std::move(job));
+          m_pending_job_map_.erase(it);
+        } else if (job_in_scheduler->materializes_array_child) {
           jobs_to_run.push_back(std::move(child_holder));
         } else {
           jobs_to_run.push_back(std::move(job));
@@ -2336,6 +2490,8 @@ void JobScheduler::ScheduleThread_() {
       });
     }
 
+    if (g_config.PowerSavingSimulation)
+      g_meta_container->UpdatePowerSaving(false);
     std::this_thread::sleep_for(
         std::chrono::milliseconds(kJobScheduleIntervalMs));
   }
@@ -4047,6 +4203,14 @@ CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
 void JobScheduler::CancelRunningJobNoLock_(
     JobInCtld* job, crane::grpc::TerminateSource terminate_source) {
   job_id_t job_id = job->JobId();
+  if (job->WaitingForPower()) {
+    job->SetCancelRequested(true);
+    if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job->JobDbId(),
+                                                      job->RuntimeAttr()))
+      CRANE_ERROR("Cannot persist cancellation for power-waiting job {}",
+                  job_id);
+    return;
+  }
   if (job->Status() == crane::grpc::JobStatus::Configuring) {
     // Daemon step is still being configured on Craned nodes.
     // Record the cancel intent; DaemonStepInCtld::StepStatusChange will
@@ -7215,9 +7379,13 @@ void JobScheduler::QueryJobsInRam(
     }
 
     crane::grpc::JobStatus display_status = job_info.status();
-    if (!job.IsArrayParent() &&
-        (display_status == crane::grpc::JobStatus::Running ||
-         display_status == crane::grpc::JobStatus::Configuring)) {
+    if (job.WaitingForPower()) {
+      job_info.mutable_elapsed_time()->set_seconds(0);
+      job_info.clear_start_time();
+      job_info.clear_end_time();
+    } else if (!job.IsArrayParent() &&
+               (display_status == crane::grpc::JobStatus::Running ||
+                display_status == crane::grpc::JobStatus::Configuring)) {
       absl::Time expected_end_time = job.EndTime();
       if (expected_end_time < now) {
         job_info.set_status(crane::grpc::JobStatus::Completing);
@@ -7373,6 +7541,7 @@ void JobScheduler::QueryRnJobOnCtldForNodeConfig(
     if (job_it == m_running_job_map_.end()) continue;
 
     JobInCtld* job = job_it->second.get();
+    if (job->WaitingForPower()) continue;
     auto* daemon_step = job->DaemonStep();
     if (daemon_step == nullptr) {
       CRANE_ERROR(
@@ -7487,6 +7656,20 @@ bool SchedulerAlgo::LocalScheduler::CalculateRunningNodesAndStartTime_(
   if (GetNodesAndTrySchedule_(now, job, &nodes_to_sched)) {
     return MaterializeResource_(job);
   }
+  if (g_config.PowerSavingSimulation && job->can_wait_for_power) {
+    auto ready_candidate = *job;
+    for (int tier : {1, 2}) {
+      auto candidate = ready_candidate;
+      candidate.planned_res.clear();
+      candidate.craned_id_to_task_num.clear();
+      std::vector<NodeState*> ignored;
+      if (!GetNodesAndTrySchedule_(now, &candidate, &ignored, tier)) continue;
+      if (!MaterializeResource_(&candidate)) return false;
+      candidate.waits_for_power = true;
+      *job = std::move(candidate);
+      return true;
+    }
+  }
   if (nodes_to_sched.size() < job->node_num) {
     CRANE_TRACE(
         "Only {} nodes are available for job #{} but {} nodes are required.",
@@ -7502,7 +7685,7 @@ bool SchedulerAlgo::LocalScheduler::CalculateRunningNodesAndStartTime_(
 
 bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
     const absl::Time& now, PdJobInScheduler* job,
-    std::vector<NodeState*>* nodes_to_sched) {
+    std::vector<NodeState*>* nodes_to_sched, int maximum_power_tier) {
   // FIXME: Deadline-aware placement should use the effective job end time
   // instead of only start_time + time_limit.
   absl::Time earliest_end_time = now + job->time_limit;
@@ -7515,6 +7698,8 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
     ResourceView res;
     NodeState* node_state;
     bool operator<(const node_info& other) const {
+      if (node_state->power_tier != other.node_state->power_tier)
+        return node_state->power_tier < other.node_state->power_tier;
       return ntasks_on_node > other.ntasks_on_node;
     }
   };
@@ -7537,8 +7722,17 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
                             std::min(extra_capacity, max_extra));
   };
 
-  for (const auto& node_state :
-       m_node_selector_->GetOrderedNodesSet() | std::views::values) {
+  auto ordered_nodes =
+      m_node_selector_->GetOrderedNodesSet() | std::views::values;
+  std::vector<NodeState*> power_order;
+  if (maximum_power_tier > 0) {
+    power_order.assign(ordered_nodes.begin(), ordered_nodes.end());
+    std::stable_sort(power_order.begin(), power_order.end(),
+                     [](const auto* lhs, const auto* rhs) {
+                       return lhs->power_tier < rhs->power_tier;
+                     });
+  }
+  auto visit_node = [&](NodeState* node_state) {
     const auto& craned_id = node_state->craned_id;
     auto& time_avail_res_map = node_state->time_avail_res_map;
     // Number of jobs is not less than map size.
@@ -7548,7 +7742,7 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
         CRANE_TRACE("Craned {} has too many jobs. Skipping this craned.",
                     craned_id);
       }
-      continue;
+      return false;
     }
 
     if (!job->included_nodes.empty() &&
@@ -7559,7 +7753,7 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
             "Skipping this craned.",
             craned_id, job->job_id);
       }
-      continue;
+      return false;
     }
 
     if (!job->excluded_nodes.empty() &&
@@ -7568,7 +7762,7 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
         CRANE_TRACE("Job #{} excludes craned {}. Skipping this craned.",
                     job->job_id, craned_id);
       }
-      continue;
+      return false;
     }
 
     int ntasks_on_node_total = get_max_tasks(node_state->res_total);
@@ -7579,18 +7773,18 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
             "Skipping this craned.",
             job->job_id, craned_id);
       }
-      continue;
+      return false;
     }
 
     if (job->reservation.empty() &&
         node_state->earliest_reservation_start < earliest_end_time) {
       job->reason = "Resource Reserved";
     }
-    if (!node_state->available) {
+    if (!node_state->available || node_state->power_tier > maximum_power_tier) {
       if (job->reason.empty()) {
         job->reason = "Node Down or Drain";
       }
-      continue;
+      return false;
     }
 
     const auto& [last_time, last_res] = *time_avail_res_map.rbegin();
@@ -7617,7 +7811,7 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
     // Find all possible nodes that can run the job now.
     if (job->exclusive) {
       if (!(node_state->res_total <= node_state->res_avail)) {
-        continue;
+        return false;
       }
       bool satisfied = true;
       for (const auto& [time, res] : time_avail_res_map) {
@@ -7628,7 +7822,7 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
         }
       }
       if (!satisfied) {
-        continue;
+        return false;
       }
       topk_ntasks_sum_avail += ntasks_on_node_total;
       topk_nodes_avail.push(
@@ -7639,11 +7833,11 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
       }
       if (topk_nodes_avail.size() == job->node_num &&
           topk_ntasks_sum_avail >= job->ntasks) {
-        break;
+        return true;
       }
     } else {
       if (get_max_tasks(node_state->res_avail) == 0) {
-        continue;
+        return false;
       }
 
       ResourceView min_res_on_node = node_state->res_avail;
@@ -7664,10 +7858,19 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
         }
         if (topk_nodes_avail.size() == job->node_num &&
             topk_ntasks_sum_avail >= job->ntasks) {
-          break;
+          return true;
         }
       }
     }
+    return false;
+  };
+
+  if (maximum_power_tier > 0) {
+    for (auto* node : power_order)
+      if (visit_node(node)) break;
+  } else {
+    for (auto* node : ordered_nodes)
+      if (visit_node(node)) break;
   }
 
   if (topk_nodes_avail.size() == job->node_num &&
@@ -8083,8 +8286,8 @@ void SchedulerAlgo::NodeSelect(
     craned_available_map.reserve(craned_meta_map->size());
     for (auto& [craned_id, craned_meta_sync] : *craned_meta_map) {
       auto craned_meta = craned_meta_sync.GetExclusivePtr();
-      craned_available_map.emplace(craned_id,
-                                   craned_meta->alive && !craned_meta->drain);
+      craned_available_map.emplace(
+          craned_id, CranedMetaContainer::NodePowerTier(*craned_meta) == 0);
     }
     for (const auto& [partition_id, craned_ids] : part_node_ids_map) {
       for (const auto& craned_id : craned_ids) {
@@ -8095,12 +8298,12 @@ void SchedulerAlgo::NodeSelect(
             CRANE_ERROR("Craned {} not found", craned_id);
             continue;
           }
-          it =
-              node_state_map
-                  .emplace(craned_id,
-                           NodeState(craned_id, craned_meta->res_total,
-                                     craned_meta->alive && !craned_meta->drain))
-                  .first;
+          const int tier = CranedMetaContainer::NodePowerTier(*craned_meta);
+          it = node_state_map
+                   .emplace(craned_id,
+                            NodeState(craned_id, craned_meta->res_total,
+                                      tier >= 0, std::max(0, tier)))
+                   .first;
         }
       }
     }

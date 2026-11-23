@@ -24,6 +24,7 @@
 #include <limits>
 #include <memory>
 
+#include "Node/PowerSaving.h"
 #include "crane/TracerManager.h"
 #include "crane/Tracing.h"
 #include "protos/PublicDefs.pb.h"
@@ -219,6 +220,11 @@ struct Config {
     size_t TraceHookMaxRequestBytes{kDefaultTraceHookMaxRequestBytes};
   };
   PluginConfig Plugin;
+
+  bool PowerSavingSimulation{false};
+  power::Policy PowerSaving;
+  std::set<CranedId> PowerSavingNodes;
+  std::filesystem::path PowerSavingStateDir;
 
   struct TracingConfig {
     bool Enabled{false};
@@ -1232,7 +1238,15 @@ struct JobInCtld {
   void SetHeld(bool val);
   bool const& Held() const { return held; }
 
-  void SetCancelRequested(bool val) { cancel_requested = val; }
+  bool WaitingForPower() const { return runtime_attr.waiting_for_power(); }
+  void SetWaitingForPower(bool wait) {
+    runtime_attr.set_waiting_for_power(wait);
+    if (!wait) runtime_attr.clear_cancel_while_waiting_for_power();
+  }
+  void SetCancelRequested(bool val) {
+    cancel_requested = val;
+    if (WaitingForPower()) runtime_attr.set_cancel_while_waiting_for_power(val);
+  }
   bool CancelRequested() const { return cancel_requested; }
 
   void SetRequeueRequested(bool val) {

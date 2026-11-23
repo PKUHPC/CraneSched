@@ -58,6 +58,10 @@ func FormatSlurmNodeState(resourceState protos.CranedResourceState,
 	case protos.CranedPowerState_CRANE_POWER_WAKING_UP,
 		protos.CranedPowerState_CRANE_POWER_POWERING_ON:
 		states = append(states, "powering_up")
+	case protos.CranedPowerState_CRANE_POWER_RESUME_REQUESTED:
+		states = append(states, "power_up")
+	case protos.CranedPowerState_CRANE_POWER_RESUME_FAILED:
+		states = append(states, "resume_failed")
 	}
 
 	return strings.Join(states, "+")

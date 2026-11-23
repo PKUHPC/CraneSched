@@ -84,6 +84,7 @@ option(CRANE_ENABLE_PMIX "Enable PMIx support" ON)
 option(CRANE_ENABLE_UCX "Enable UCX transport for PMIx" OFF)
 
 option(CRANE_ENABLE_TESTS "Enable test targets" OFF)
+option(CRANE_POWER_SAVING_SIMULATION "Enable the controller power simulation adapter" OFF)
 
 option(CRANE_FORCE_COLORED_OUTPUT "Always produce ANSI-colored output (GNU/Clang only)." TRUE)
 

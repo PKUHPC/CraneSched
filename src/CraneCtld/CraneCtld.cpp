@@ -678,6 +678,44 @@ void ParseConfig(int argc, char** argv) {
       }
 
       g_config.BuildNodeOrderRanks();
+
+      if (auto power = config["PowerSaving"];
+          power && YamlValueOr<bool>(power["Simulation"], false)) {
+#ifdef CRANE_POWER_SAVING_SIMULATION
+        g_config.PowerSavingSimulation = true;
+        auto& policy = g_config.PowerSaving;
+        policy.suspend_time = YamlValueOr<int64_t>(power["SuspendTime"], -1);
+        policy.suspend_timeout =
+            YamlValueOr<int64_t>(power["SuspendTimeout"], 30);
+        policy.resume_timeout =
+            YamlValueOr<int64_t>(power["ResumeTimeout"], 60);
+        policy.suspend_rate = YamlValueOr<unsigned>(power["SuspendRate"], 60);
+        policy.resume_rate = YamlValueOr<unsigned>(power["ResumeRate"], 300);
+        policy.check_interval =
+            YamlValueOr<int64_t>(power["CheckInterval"], 10);
+        std::list<std::string> nodes;
+        if (policy.suspend_time < -1 || policy.suspend_timeout <= 0 ||
+            policy.resume_timeout <= 0 || policy.check_interval <= 0 ||
+            policy.suspend_timeout > INT32_MAX ||
+            policy.resume_timeout > INT32_MAX ||
+            policy.check_interval > INT32_MAX ||
+            !util::ParseHostList(YamlValueOr<std::string>(power["Nodes"], ""),
+                                 &nodes) ||
+            nodes.empty() || std::ranges::any_of(nodes, [](const auto& node) {
+              return !g_config.Nodes.contains(node);
+            })) {
+          CRANE_CRITICAL("Invalid PowerSaving simulation configuration");
+          std::exit(1);
+        }
+        g_config.PowerSavingNodes.insert(nodes.begin(), nodes.end());
+        g_config.PowerSavingStateDir =
+            g_config.CraneBaseDir / "cranectld/power-saving";
+#else
+        CRANE_CRITICAL(
+            "PowerSaving simulation requires CRANE_POWER_SAVING_SIMULATION");
+        std::exit(1);
+#endif
+      }
       g_config.CranedIdByAlias.clear();
       auto register_node_alias = [](const std::string& alias,
                                     const std::string& craned_id) {
@@ -1280,8 +1318,15 @@ void InitializeCtldGlobalVariables() {
   g_license_manager = std::make_unique<LicenseManager>();
   g_license_manager->Init(g_config.lic_id_to_count_map);
 
+  if (g_config.PowerSavingSimulation && g_config.Plugin.Enabled) {
+    CRANE_CRITICAL(
+        "PowerSaving simulation requires the plugin system to be disabled");
+    std::exit(1);
+  }
+
   g_meta_container = std::make_unique<CranedMetaContainer>();
   g_meta_container->InitFromConfig(g_config);
+  if (!g_meta_container->InitPowerSaving()) std::exit(1);
 
   g_account_meta_container = std::make_unique<AccountMetaContainer>();
 

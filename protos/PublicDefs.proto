@@ -93,6 +93,8 @@ enum CranedPowerState {
   CRANE_POWER_WAKING_UP = 5;
   CRANE_POWER_POWERING_ON = 6;
   CRANE_POWER_POWERING_OFF = 7;
+  CRANE_POWER_RESUME_REQUESTED = 8;
+  CRANE_POWER_RESUME_FAILED = 9;
 }
 
 enum CranedControlState {
@@ -311,6 +313,8 @@ message RuntimeAttrOfJob {
 
   // Normalized query request, retained for recovery archival.
   GresMap requested_gres = 30;
+  bool waiting_for_power = 31;
+  bool cancel_while_waiting_for_power = 32;
 }
 
 message StepToCtld {

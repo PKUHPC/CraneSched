@@ -19,6 +19,7 @@
 #pragma once
 
 #include "CtldPreCompiledHeader.h"
+#include "PowerSaving.h"
 #include "protos/PublicDefs.pb.h"
 
 namespace Ctld {
@@ -71,6 +72,8 @@ struct CranedMeta {
 
   bool alive{false};
   bool has_registered{false};
+  std::optional<power::State> power;
+  int64_t power_idle_since{};
   crane::grpc::CranedPowerState power_state{
       crane::grpc::CranedPowerState::CRANE_POWER_IDLE};
 

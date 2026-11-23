@@ -1945,6 +1945,7 @@ bool JobInCtld::ShouldRequeue() const {
 }
 
 void JobInCtld::ResetForRequeue() {
+  SetWaitingForPower(false);
   requeue_count++;
   runtime_attr.set_requeue_count(requeue_count);
 
@@ -2216,6 +2217,7 @@ void JobInCtld::SetFieldsByRuntimeAttrOfJob(
 
   requeue_count = runtime_attr.requeue_count();
   requeue_requested = runtime_attr.requeue_requested();
+  cancel_requested = runtime_attr.cancel_while_waiting_for_power();
 
   primary_status = runtime_attr.primary_step_status();
   status = runtime_attr.status();

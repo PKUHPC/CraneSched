@@ -17,6 +17,7 @@
  */
 
 #include "CranedPublicDefs.h"
+#include "absl/strings/numbers.h"
 // Precompiled header comes first.
 
 #include <sys/file.h>
@@ -1443,6 +1444,19 @@ void ParseConfig(int argc, char** argv) {
 
   g_config.CranedMeta.CranedStartTime = absl::Now();
   g_config.CranedMeta.SystemBootTime = util::os::GetSystemBootTime();
+#ifdef CRANE_POWER_SAVING_SIMULATION
+  // Test containers share the host boot time. A fixture can advance this
+  // node's clock observation before restarting its Craned service.
+  if (const char* simulated_boot = std::getenv("CRANE_SIMULATED_BOOT_TIME")) {
+    int64_t seconds;
+    if (!absl::SimpleAtoi(simulated_boot, &seconds) || seconds <= 0 ||
+        seconds > 253402300799) {
+      CRANE_CRITICAL("Invalid CRANE_SIMULATED_BOOT_TIME");
+      std::exit(1);
+    }
+    g_config.CranedMeta.SystemBootTime = absl::FromUnixSeconds(seconds);
+  }
+#endif
   g_config.CranedMeta.NetworkInterfaces = crane::GetNetworkInterfaces();
 }
 

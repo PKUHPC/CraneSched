@@ -4,6 +4,8 @@ add_executable(cranectld
         Account/AccountDefs.h
         Node/NodeDefs.h
         Node/NodeDefs.cpp
+        Node/PowerSaving.cpp
+        Node/PowerSavingStore.cpp
         Node/CranedMetaContainer.h
         Node/CranedMetaContainer.cpp
         Database/DbClient.h
@@ -39,6 +41,8 @@ add_executable(cranectld
         CtldPreCompiledHeader.h)
 
 crane_enable_ipo(cranectld)
+target_compile_definitions(cranectld PRIVATE
+        $<$<BOOL:${CRANE_POWER_SAVING_SIMULATION}>:CRANE_POWER_SAVING_SIMULATION>)
 
 # Admission must advertise the same PMIx capability as CSupervisor, without
 # linking the PMIx server library into the controller.

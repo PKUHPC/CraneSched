@@ -22,6 +22,7 @@
 // Precompiled header comes first!
 
 #include "Node/NodeDefs.h"
+#include "Node/PowerSavingStore.h"
 #include "crane/AtomicHashMap.h"
 #include "crane/Lock.h"
 #include "crane/Pointer.h"
@@ -105,8 +106,13 @@ class CranedMetaContainer final {
   CraneExpected<void> CheckIfAccountIsAllowedInPartition(
       const std::string& partition_name, const std::string& account_name);
 
-  void CranedUp(const CranedId& craned_id,
-                const crane::grpc::CranedRemoteMeta& remote_meta);
+  bool CranedUp(const CranedId& craned_id,
+                const crane::grpc::CranedRemoteMeta& remote_meta,
+                const std::function<void()>& mark_connected = {});
+  bool InitPowerSaving();
+  void UpdatePowerSaving(bool check_idle);
+  static bool NodeReady(const CranedMeta& node);
+  static int NodePowerTier(const CranedMeta& node);
 
   void CranedDown(const CranedId& craned_id);
 
@@ -231,6 +237,7 @@ class CranedMetaContainer final {
 
   std::vector<ResReduceEvent> m_res_reduce_events_
       ABSL_GUARDED_BY(m_res_reduce_events_mtx_);
+  std::unique_ptr<power::Store> power_store_;
   bool logging_enabled{false};
   absl::Mutex
       m_res_reduce_events_mtx_;  // lock before get resv_meta & craned_meta
