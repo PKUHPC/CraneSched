@@ -59,6 +59,26 @@ constexpr char kCgroupOpSemaphoreEnv[] = "CRANE_CGROUP_OP_SEM_NAME";
 constexpr char kCgroupV2FastPathEnv[] = "CRANE_CGROUP_V2_FAST_PATH";
 constexpr char kCgroupV2CleanupModeEnv[] = "CRANE_CGROUP_V2_CLEANUP_MODE";
 
+std::optional<std::string> ReadParentCpusetMems(
+    const std::filesystem::path& cgroup_path) {
+  auto path = cgroup_path.parent_path() / "cpuset.effective_mems";
+  std::error_code ec;
+  bool has_effective_mems = std::filesystem::exists(path, ec);
+  if (ec) {
+    CRANE_ERROR("Cannot inspect {}: {}", path.string(), ec.message());
+    return std::nullopt;
+  }
+  if (!has_effective_mems) path = cgroup_path.parent_path() / "cpuset.mems";
+
+  std::ifstream input(path);
+  std::string mems;
+  if (!std::getline(input, mems) || mems.empty()) {
+    CRANE_ERROR("Cannot read non-empty memory node set from {}", path.string());
+    return std::nullopt;
+  }
+  return mems;
+}
+
 int64_t MsSince(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now() - start)
@@ -1509,15 +1529,12 @@ bool CgroupV1::SetCpuSet(const std::unordered_set<uint32_t>& cpu_set) {
     return true;
   }
 
-  // cgroupv1 cpuset requires cpuset.mems to be set before cpuset.cpus.
-  // Set mems to "0" (all NUMA nodes) if not already set.
-  if (!m_cgroup_info_.SetControllerStr(
-          CgConstant::Controller::CPUSET_CONTROLLER,
-          CgConstant::ControllerFile::CPUSET_MEMS, "0")) {
-    CRANE_WARN("Failed to set cpuset.mems for cgroup {}",
-               m_cgroup_info_.GetCgroupName());
-    // Continue anyway — mems might already be inherited from parent
-  }
+  auto path = CgConstant::kSystemCgPathPrefix /
+              std::filesystem::path(CgConstant::GetControllerStringView(
+                  CgConstant::Controller::CPUSET_CONTROLLER)) /
+              m_cgroup_info_.GetCgroupName();
+  auto mems = ReadParentCpusetMems(path);
+  if (!mems || !SetCpusetMems(*mems)) return false;
 
   // Convert cpu_set to comma-separated string (e.g., "0,1,2,5")
   std::string cpu_list = absl::StrJoin(cpu_set, ",");
@@ -2090,6 +2107,7 @@ bool CgroupManager::WriteCpusetFile_(const std::filesystem::path& rel_path,
     return false;
   }
   ofs << value;
+  ofs.flush();
   if (!ofs.good()) {
     CRANE_WARN("Failed to write '{}' to {}", value, rel_path.string());
     return false;
@@ -2110,8 +2128,8 @@ bool CgroupManager::InitCpusetCgroup_(const std::string& cg_name,
     return false;
   }
 
-  // cgroupv1 cpuset requires mems set before cpus
-  if (!WriteCpusetFile_(path / "cpuset.mems", "0")) return false;
+  auto mems = ReadParentCpusetMems(path);
+  if (!mems || !WriteCpusetFile_(path / "cpuset.mems", *mems)) return false;
   if (!WriteCpusetFile_(path / "cpuset.cpus", cpus)) return false;
   return true;
 }
