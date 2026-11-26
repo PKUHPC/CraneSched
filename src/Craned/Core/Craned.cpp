@@ -888,6 +888,7 @@ void ParseConfig(int argc, char** argv) {
 
           if (node["cpu"]) {
             uint32_t cpu_count = std::stoul(node["cpu"].as<std::string>());
+            node_res->GetCpuSet().cpu_count = cpu_t(cpu_count);
             for (uint32_t i = 0; i < cpu_count; ++i)
               node_res->GetCpuSet().core_ids.insert(i);
           } else
