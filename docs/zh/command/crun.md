@@ -51,6 +51,24 @@ crun可以运行在两种模式下：
 :   **适用于：** `作业`, `作业步`  
 每个任务所需的CPU数量。如果任务是多线程的并且需要多个CPU以获得最佳性能，此选项可能很有用。默认值：1。
 
+**--cpu-bind=&lt;mode&gt;**
+
+:   **适用于：** `作业`, `作业步`
+
+设置每个 task 的初始 CPU 亲和性，支持 `threads` 和 `none`。
+
+- `threads` 将 task 绑定到它获配的 OS 逻辑 CPU IDs。task 分到多个 CPU 时，可以在该集合内运行，不会将应用的每个线程分别固定到某个 CPU。
+- `none` 跳过额外的亲和性设置，保留现有 cgroup 限制和继承的 affinity。
+- 添加 `verbose` 可输出绑定策略、是否实际执行绑定、已分配和实际生效的 CPU 集合，例如 `--cpu-bind=verbose,threads`。`quiet` 不输出该报告，是默认诊断方式。必须指定一个模式，最多附带一个修饰符。
+
+普通 native `crun` step 默认采用 `threads`，包括容器 job 下的普通 `crun` step。默认和显式指定 `threads` 的行为一致：task 有已分配的 CPU IDs 就按这些 IDs 绑定；小数 CPU 或没有具体 CPU IDs 的 task 跳过绑定，沿用现有 cgroup 限制，不影响其他 task 的绑定。`--cpu-bind=threads` 不增加 CPU 分配要求，也不拒绝小数 CPU 请求。
+
+节点配置 `cpu: N` 对应 OS 逻辑 CPU IDs `0..N-1`，按可用 ID 升序分配。CPU ID 顺序不代表物理核心或 NUMA 邻近关系。绑定失败或读回的 affinity 与分配不符时，会阻止 task 启动，不会自动替换成其他 CPU。
+
+真正由容器运行时启动的任务当前忽略 CPU binding 策略，继续使用已有资源限制；即使请求携带 `threads`，也不保证执行了绑核。`--external-launcher` 暂不支持显式 CPU binding。`cores`、`sockets`、`ldoms`、`map_cpu`、`mask_cpu` 等模式暂不支持；与尚未支持的 distribution 或 CPU shape 参数组合时会报错。请使用配套版本的 CraneSched 组件；本功能暂不与旧组件协商支持能力。
+
+亲和性在 task prolog 和用户程序执行前设置，后续子进程及线程会继承该设置。应用仍可在 cgroup 允许范围内修改自身 affinity。此参数不承诺物理 core 独占或 NUMA 内存放置。cgroup v2 下，已有 task cpuset 可能已使 `none` 与 `threads` 具有相同的有效 CPU 范围。
+
 **--ntasks-per-node=&lt;ntasks&gt;**
 
 :   **适用于：** `作业`, `作业步`  

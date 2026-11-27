@@ -72,6 +72,15 @@ message ResourceV3 {
   map<string, ResourceInNodeV3> each_node_res_map = 1;
 }
 
+message CpuBinding {
+  enum Mode {
+    THREADS = 0;
+    NONE = 1;
+  }
+  Mode mode = 1;
+  bool verbose = 2;
+}
+
 enum PartitionState {
   PARTITION_UP = 0;
   PARTITION_DOWN = 1;
@@ -276,6 +285,7 @@ message JobToCtld {
 
   // Array submission spec for this job. Child identity is runtime-only.
   ArraySpec array_spec = 58;
+  CpuBinding cpu_binding = 59;
   SubmittedJobSize submitted_size = 60;
 }
 
@@ -381,6 +391,7 @@ message StepToCtld {
   google.protobuf.Timestamp deadline_time = 40;
   // Launcher step that reuses the parent job allocation (Slurm external launcher).
   bool external_launcher = 41;
+  CpuBinding cpu_binding = 42;
 }
 
 message RuntimeAttrOfStep {
@@ -505,6 +516,7 @@ message StepToD {
 
   optional ArrayTaskIdentity array_task = 39;
   bool external_launcher = 40;
+  CpuBinding cpu_binding = 41;
 }
 
 message JobStepsToD {

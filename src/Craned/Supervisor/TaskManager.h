@@ -531,6 +531,15 @@ class ProcInstance : public ITaskInstance {
   std::optional<const TaskExitInfo> HandleSigchld(pid_t pid, int status);
 
  private:
+  struct CpuAffinityState {
+    bool bind{false};
+    std::vector<unsigned long> requested;
+    std::vector<unsigned long> effective;
+  };
+
+  std::expected<void, std::string> PrepareCpuAffinity_();
+  std::expected<void, std::string> ApplyCpuAffinity_();
+
   // Methods related to Crun only
 
   // NOTE: If called before meta is set, will give nullptr.
@@ -573,6 +582,7 @@ class ProcInstance : public ITaskInstance {
 
   std::unique_ptr<ProcInstanceMeta> m_meta_;
   pid_t m_pid_{0};  // forked pid
+  std::optional<CpuAffinityState> m_cpu_affinity_;
 
   std::string m_executable_;  // bash -c "m_executable_ [m_arguments_...]"
   std::vector<std::string> m_arguments_;  // NOTE: Not used currently.

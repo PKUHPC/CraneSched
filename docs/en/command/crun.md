@@ -58,6 +58,24 @@ Number of nodes on which to run. Default: 1.
 Number of CPUs required per task. This may be useful if the task is multithreaded and requires more than one CPU per
 task for optimal performance. Default: 1.
 
+**--cpu-bind=&lt;mode&gt;**
+
+:   **Applies to:** `job`, `step`
+
+Set the initial CPU affinity of each task. Supported modes are `threads` and `none`.
+
+- `threads` binds a task to its allocated OS logical CPU IDs. A task allocated several CPUs can run on any CPU in that set; this does not pin individual application threads to separate CPUs.
+- `none` skips the additional affinity setting. Existing cgroup restrictions and inherited affinity remain in effect.
+- Add `verbose` to print the policy, whether binding was applied, and the allocated and effective CPU sets, for example `--cpu-bind=verbose,threads`. `quiet` suppresses this report and is the default. Specify exactly one mode and at most one modifier.
+
+Ordinary native `crun` steps use `threads` by default, including native `crun` steps in container jobs. Both the default and an explicit `threads` request bind each task to its allocated CPU IDs when present. Tasks with fractional allocations or no specific CPU IDs skip binding and retain their existing cgroup restrictions, without affecting other tasks' binding. `--cpu-bind=threads` does not add CPU allocation requirements or reject fractional CPU requests.
+
+The node configuration `cpu: N` defines OS logical CPU IDs `0..N-1`, allocated in ascending available-ID order. CPU ID order does not imply physical-core or NUMA proximity. Binding errors or a mismatch when reading back the affinity prevent the task from starting; other CPU IDs are not substituted.
+
+Tasks launched by the container runtime currently ignore the CPU binding policy and retain their existing resource restrictions; a request carrying `threads` does not guarantee that binding is applied. Explicit CPU binding with `--external-launcher`, and modes such as `cores`, `sockets`, `ldoms`, `map_cpu`, and `mask_cpu`, are not supported. Combining this option with the currently unsupported distribution or CPU shape options is rejected. Use matching versions of the CraneSched components; this feature does not negotiate support with older components.
+
+Affinity is installed before the task prolog and user executable. Child processes and threads inherit it, but an application may change its affinity within its cgroup's allowed range. This option does not provide physical-core exclusivity or NUMA memory placement. In cgroup v2, an existing task cpuset may already restrict `none` to the same CPUs as `threads`.
+
 **--ntasks=<ntasks>**
 
 :   **Applies to:** `job`, `step`  

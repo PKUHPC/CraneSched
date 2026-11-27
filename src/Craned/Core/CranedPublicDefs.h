@@ -203,6 +203,7 @@ struct Config {
 
   std::string Hostname;
   CranedId CranedIdOfThisNode;
+  uint32_t CpuAffinityMaskBytes{};
 
   std::set<CranedId> NodeList;
   std::unordered_map<std::string, CranedId> NodeHostnameToCranedId;

@@ -8974,6 +8974,15 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job) {
         "range"));
 
   const auto& job_to_ctld = job->JobToCtld();
+  if (job_to_ctld.has_cpu_binding()) {
+    const auto& binding = job_to_ctld.cpu_binding();
+    if (binding.mode() != crane::grpc::CpuBinding::NONE &&
+        binding.mode() != crane::grpc::CpuBinding::THREADS) {
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                        "--cpu-bind accepts none or threads"));
+    }
+  }
   if (job_to_ctld.has_array_spec()) {
     if (job_to_ctld.type() != crane::grpc::JobType::Batch) {
       CRANE_DEBUG("Job #{} uses array_spec on non-batch job type {}.",
@@ -9559,6 +9568,14 @@ CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step) {
 
 CraneExpected<void> JobScheduler::CheckStepValidity(StepInCtld* step) {
   auto* job = step->job;
+  const auto& request = step->StepToCtld();
+  if (request.has_cpu_binding() &&
+      request.cpu_binding().mode() != crane::grpc::CpuBinding::NONE &&
+      request.cpu_binding().mode() != crane::grpc::CpuBinding::THREADS) {
+    CRANE_ERROR("Step #{}.{} has an invalid CPU binding mode", step->job_id,
+                step->StepId());
+    return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
+  }
   if (!CheckIfTimeLimitIsValid(step->time_limit))
     return std::unexpected(CraneErrCode::ERR_TIME_TIMIT_BEYOND);
 

@@ -110,6 +110,7 @@ int InitFromStdin(int argc, char** argv) {
   }
 #endif
   g_config.CranedIdOfThisNode = msg.craned_id();
+  g_config.CpuAffinityMaskBytes = msg.cpu_affinity_mask_bytes();
   g_config.CranedIdToNodeHostname.insert(
       msg.craned_id_to_node_hostname().begin(),
       msg.craned_id_to_node_hostname().end());

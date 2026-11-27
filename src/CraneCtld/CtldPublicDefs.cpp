@@ -1199,6 +1199,7 @@ void CommonStepInCtld::InitPrimaryStepFromJob(JobInCtld& job) {
     step.mutable_io_meta()->CopyFrom(job.JobToCtld().io_meta());
   }
   step.set_sh_script(job.JobToCtld().sh_script());
+  step.mutable_cpu_binding()->CopyFrom(job.JobToCtld().cpu_binding());
 
   step.set_extra_attr(job.extra_attr);
   step.set_cmd_line(job.cmd_line);
@@ -1301,6 +1302,9 @@ void CommonStepInCtld::SetFieldsByStepToCtld(
   task_epilog = step_to_ctld.task_epilog();
 
   *MutableStepToCtld() = step_to_ctld;
+  if (!StepToCtld().has_cpu_binding())
+    MutableStepToCtld()->mutable_cpu_binding()->set_mode(
+        crane::grpc::CpuBinding::THREADS);
 }
 
 crane::grpc::StepToD CommonStepInCtld::GetStepToD(
@@ -1324,6 +1328,8 @@ crane::grpc::StepToD CommonStepInCtld::GetStepToD(
   step_to_d.set_ntasks_per_node(this->ntasks_per_node_max);
   step_to_d.set_cpus_per_task(this->req_task_res_view.CpuCountDouble());
   step_to_d.set_external_launcher(this->external_launcher);
+  if (StepToCtld().has_cpu_binding())
+    step_to_d.mutable_cpu_binding()->CopyFrom(StepToCtld().cpu_binding());
 
   step_to_d.set_uid(uid);
   step_to_d.mutable_gids()->Assign(this->gids.begin(), this->gids.end());

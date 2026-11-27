@@ -725,7 +725,7 @@ ProcInstance::~ProcInstance() {
 
     // For crun non pty job, close out fd in CforedClient
     // For crun pty job, close tty fd in CforedClient
-    if (!m_parent_step_inst_->pty) close(crun_meta->stdin_write);
+    if (crun_meta && !m_parent_step_inst_->pty) close(crun_meta->stdin_write);
   }
 }
 
@@ -2444,7 +2444,66 @@ CraneErrCode ContainerInstance::SetupIdMappedMounts_(
   return CraneErrCode::SUCCESS;
 }
 
+std::expected<void, std::string> ProcInstance::PrepareCpuAffinity_() {
+  const auto& step = GetParentStep();
+  if (!step.has_cpu_binding() || !m_parent_step_inst_->IsCrun() ||
+      m_parent_step_inst_->IsDaemon() || step.external_launcher())
+    return {};
+  const auto& binding = step.cpu_binding();
+  if (binding.mode() != crane::grpc::CpuBinding::THREADS &&
+      binding.mode() != crane::grpc::CpuBinding::NONE)
+    return std::unexpected("Invalid CPU binding mode");
+
+  const auto& resource = step.task_res_map().at(task_id);
+  const bool bind = binding.mode() == crane::grpc::CpuBinding::THREADS &&
+                    !resource.cpu_ids().empty();
+  if (!bind && !binding.verbose()) return {};
+
+  const size_t bytes = g_config.CpuAffinityMaskBytes;
+  if (bytes == 0 || bytes % sizeof(unsigned long) != 0)
+    return std::unexpected("No usable CPU affinity mask size from craned");
+  const size_t words = bytes / sizeof(unsigned long);
+  auto& affinity = m_cpu_affinity_.emplace();
+  affinity.bind = bind;
+  affinity.effective.resize(words);
+
+  if (bind) {
+    affinity.requested.resize(words);
+    for (uint32_t id : resource.cpu_ids()) {
+      if (id / std::numeric_limits<unsigned long>::digits >= words)
+        return std::unexpected("CPU ID exceeds the CPU affinity mask capacity");
+      CPU_SET_S(id, bytes,
+                reinterpret_cast<cpu_set_t*>(affinity.requested.data()));
+    }
+  }
+  return {};
+}
+
+std::expected<void, std::string> ProcInstance::ApplyCpuAffinity_() {
+  auto& affinity = *m_cpu_affinity_;
+  const size_t bytes = affinity.effective.size() * sizeof(unsigned long);
+  if (affinity.bind && sched_setaffinity(0, bytes,
+                                         reinterpret_cast<const cpu_set_t*>(
+                                             affinity.requested.data())) != 0)
+    return std::unexpected(std::string("Cannot set CPU affinity: ") +
+                           std::strerror(errno));
+  CPU_ZERO_S(bytes, reinterpret_cast<cpu_set_t*>(affinity.effective.data()));
+  if (sched_getaffinity(
+          0, bytes, reinterpret_cast<cpu_set_t*>(affinity.effective.data())) !=
+      0)
+    return std::unexpected(std::string("Cannot read CPU affinity: ") +
+                           std::strerror(errno));
+  if (affinity.bind && affinity.requested != affinity.effective)
+    return std::unexpected("CPU affinity does not match the allocated CPU IDs");
+  return {};
+}
+
 CraneErrCode ProcInstance::Prepare() {
+  if (auto prepared = PrepareCpuAffinity_(); !prepared) {
+    CRANE_ERROR("CPU binding preparation failed for task {}: {}", task_id,
+                prepared.error());
+    return CraneErrCode::ERR_INVALID_PARAM;
+  }
   // Create cgroup for task.
   {
     CRANE_TRACE_SCOPE_FROM_REMOTE(task_cg_span, "cgroup/task_create",
@@ -2696,6 +2755,38 @@ CraneErrCode ProcInstance::Spawn() {
       _exit(EXIT_FAILURE);
     }
 
+    if (m_cpu_affinity_) {
+      if (auto applied = ApplyCpuAffinity_(); !applied) {
+        fmt::print(stderr, "CPU binding failed for task {}: {}\n", task_id,
+                   applied.error());
+        _exit(EXIT_FAILURE);
+      }
+      if (GetParentStep().cpu_binding().verbose()) {
+        const auto& requested =
+            GetParentStep().task_res_map().at(task_id).cpu_ids();
+        const auto& effective = m_cpu_affinity_->effective;
+        const size_t mask_bits =
+            effective.size() * std::numeric_limits<unsigned long>::digits;
+        const size_t mask_bytes = effective.size() * sizeof(unsigned long);
+        const auto* mask = reinterpret_cast<const cpu_set_t*>(effective.data());
+        auto effective_ids = std::views::iota(size_t{0}, mask_bits) |
+                             std::views::filter([=](size_t id) {
+                               return CPU_ISSET_S(id, mask_bytes, mask) != 0;
+                             });
+        fmt::print(stderr,
+                   "cpu-bind: node={} job={} step={} task={} mode={} bound={} "
+                   "allocated={} effective={}\n",
+                   g_config.CranedIdOfThisNode, g_config.JobId, g_config.StepId,
+                   task_id,
+                   GetParentStep().cpu_binding().mode() ==
+                           crane::grpc::CpuBinding::THREADS
+                       ? "threads"
+                       : "none",
+                   m_cpu_affinity_->bind, fmt::join(requested, ","),
+                   fmt::join(effective_ids, ","));
+      }
+    }
+
     child_process_ready.set_ok(true);
     ok = SerializeDelimitedToZeroCopyStream(child_process_ready, &ostream);
     ok &= ostream.Flush();
@@ -2778,10 +2869,6 @@ CraneErrCode ProcInstance::Spawn() {
                          [](const std::string& s) { return s.c_str(); }) |
                      std::ranges::to<std::vector<const char*>>();
     argv_ptrs.push_back(nullptr);
-
-    // TODO: Before exec, bind integer CPU cores from ResourceInNodeV3::CpuSet
-    // using sched_setaffinity(). Fractional CPU is handled by cgroup quota
-    // only. Integer cores should be pinned to the task process here.
 
     // Exec
     execv(argv_ptrs[0], const_cast<char* const*>(argv_ptrs.data()));
