@@ -1166,16 +1166,31 @@ bool CtldClient::RequestConfigFromCtld_(RegToken const& token) {
   }
   *req.mutable_token() = token;
 
-  grpc::ClientContext context;
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(1));
-
   google::protobuf::Empty reply;
 
   auto status = g_ctld_client_sm->RunRegistrationRpc([&] {
     CRANE_LOGGER_DEBUG(g_runtime_status.conn_logger,
                        "Requesting config from CraneCtld...");
-    return m_stub_->CranedTriggerReverseConn(&context, req, &reply);
+    // The FUTURE node may be created shortly after this craned starts, so
+    // retry briefly instead of waiting for the next register timeout.
+    grpc::Status result;
+    for (int retry = 0;; ++retry) {
+      grpc::ClientContext context;
+      context.set_deadline(std::chrono::system_clock::now() +
+                           std::chrono::seconds(1));
+
+      result = m_stub_->CranedTriggerReverseConn(&context, req, &reply);
+      if (!g_config.FutureMode ||
+          result.error_code() != grpc::StatusCode::FAILED_PRECONDITION ||
+          retry == kFutureConfigRetryTimes || m_stopping_)
+        break;
+      CRANE_LOGGER_INFO(g_runtime_status.conn_logger,
+                        "No matching FUTURE node yet; retrying config request: "
+                        "{}",
+                        result.error_message());
+      std::this_thread::sleep_for(kFutureConfigRetryInterval);
+    }
+    return result;
   });
   if (!status) return false;
   if (!status->ok()) {
