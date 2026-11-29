@@ -929,3 +929,232 @@ TEST_F(CranedIdOrderTest, RebuildingRanksUsesOnlyTheNewOrder) {
 }
 
 }  // namespace
+
+namespace {
+
+class InteractiveStepRecoveryTest : public ::testing::TestWithParam<int> {
+ protected:
+  void SetUp() override {
+    g_config.PriorityConfig.Type = Ctld::Config::Priority::Basic;
+    g_job_scheduler = std::make_unique<Ctld::JobScheduler>();
+    g_runtime_status.srv_ready.store(true);
+    service_ = std::make_unique<Ctld::CtldForInternalServiceImpl>(&controller_);
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(),
+                             &port);
+    builder.RegisterService(service_.get());
+    server_ = builder.BuildAndStart();
+    ASSERT_NE(server_, nullptr);
+    stub_ = crane::grpc::CraneCtldForInternal::NewStub(grpc::CreateChannel(
+        fmt::format("127.0.0.1:{}", port), grpc::InsecureChannelCredentials()));
+  }
+
+  void TearDown() override {
+    server_->Shutdown();
+    server_->Wait();
+    g_runtime_status.srv_ready.store(false);
+    g_job_scheduler.reset();
+  }
+
+  Ctld::CtldServer controller_;
+  std::unique_ptr<Ctld::CtldForInternalServiceImpl> service_;
+  std::unique_ptr<grpc::Server> server_;
+  std::unique_ptr<crane::grpc::CraneCtldForInternal::Stub> stub_;
+};
+
+TEST_P(InteractiveStepRecoveryTest, NotifiesFrontendAcrossReconnect) {
+  // Only persisted protobuf fields survive a controller restart.
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Batch;
+  job.SetJobId(42);
+  crane::grpc::StepInEmbeddedDb snapshot;
+  auto* request = snapshot.mutable_step_to_ctld();
+  request->set_job_id(42);
+  request->set_type(crane::grpc::Interactive);
+  request->mutable_interactive_meta()->set_cfored_name("login");
+  request->mutable_interactive_meta()->set_interactive_type(crane::grpc::Crun);
+  auto* runtime = snapshot.mutable_runtime_attr();
+  runtime->set_step_id(2);
+  runtime->set_step_type(crane::grpc::COMMON);
+  runtime->set_status(GetParam() == 2 ? crane::grpc::Completing
+                                      : crane::grpc::Running);
+  runtime->add_execution_nodes("node");
+  runtime->add_running_nodes("node");
+  runtime->set_pending_final_status(crane::grpc::Invalid);
+  if (GetParam() == 2) runtime->add_completing_nodes("node");
+  crane::grpc::StepInEmbeddedDb persisted;
+  ASSERT_TRUE(persisted.ParseFromString(snapshot.SerializeAsString()));
+  auto step = std::make_unique<Ctld::CommonStepInCtld>();
+  step->RecoverFromDb(job, persisted);
+  controller_.RestoreInteractiveStep(step.get());
+  ASSERT_TRUE(step->ia_meta.has_value());
+  EXPECT_EQ(step->ia_meta->cfored_name, "login");
+
+  auto complete = [&] {
+    Ctld::StepStatusChangeContext context;
+    google::protobuf::Timestamp now;
+    now.set_seconds(100);
+    step->StepStatusChange(crane::grpc::Completing, 0, "", "node", now,
+                           &context);
+    EXPECT_TRUE(context.craned_step_free_map["node"][42].contains(2));
+  };
+  if (GetParam() == 1) complete();
+
+  grpc::ClientContext connection;
+  connection.set_deadline(std::chrono::system_clock::now() +
+                          std::chrono::seconds(5));
+  auto stream = stub_->CforedStream(&connection);
+  crane::grpc::StreamCforedRequest registration;
+  registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+  registration.mutable_payload_cfored_reg()->set_cfored_name("login");
+  ASSERT_TRUE(stream->Write(registration));
+  crane::grpc::StreamCtldReply reply;
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  if (GetParam() != 0) {
+    ASSERT_TRUE(stream->Read(&reply));
+    EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_CANCEL_REQUEST);
+  }
+  if (GetParam() == 0) {
+    complete();
+    ASSERT_TRUE(stream->Read(&reply));
+    EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_CANCEL_REQUEST);
+  }
+  // Disconnect before confirming receipt; the next registration must replay
+  // the notification even if the first transport reported a successful write.
+  connection.TryCancel();
+  stream->Finish();
+
+  grpc::ClientContext reconnect;
+  reconnect.set_deadline(std::chrono::system_clock::now() +
+                         std::chrono::seconds(5));
+  stream = stub_->CforedStream(&reconnect);
+  ASSERT_TRUE(stream->Write(registration));
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_CANCEL_REQUEST);
+  EXPECT_EQ(reply.payload_job_cancel_request().job_id(), 42);
+  EXPECT_EQ(reply.payload_job_cancel_request().step_id(), 2);
+  crane::grpc::StreamCforedRequest completion;
+  completion.set_type(crane::grpc::StreamCforedRequest::JOB_COMPLETION_REQUEST);
+  completion.mutable_payload_job_complete_req()->set_job_id(42);
+  completion.mutable_payload_job_complete_req()->set_step_id(2);
+  ASSERT_TRUE(stream->Write(completion));
+  ASSERT_TRUE(stream->Read(&reply));
+  EXPECT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
+  reconnect.TryCancel();
+  stream->Finish();
+
+  // Confirmed cancellations are removed rather than replayed indefinitely.
+  grpc::ClientContext final_connection;
+  final_connection.set_deadline(std::chrono::system_clock::now() +
+                                std::chrono::seconds(5));
+  stream = stub_->CforedStream(&final_connection);
+  ASSERT_TRUE(stream->Write(registration));
+  ASSERT_TRUE(stream->Read(&reply));
+  EXPECT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  final_connection.TryCancel();
+  stream->Finish();
+}
+
+INSTANTIATE_TEST_SUITE_P(RestoredStep, InteractiveStepRecoveryTest,
+                         ::testing::Values(0, 1, 2), [](const auto& info) {
+                           return (std::array{"FinishAfterRegistration",
+                                              "FinishBeforeRegistration",
+                                              "AlreadyCompleting"}[info.param]);
+                         });
+
+}  // namespace
+
+namespace Ctld {
+
+class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
+ protected:
+  void SetUp() override {
+    g_config.PriorityConfig.Type = Config::Priority::Basic;
+    g_job_scheduler = std::make_unique<JobScheduler>();
+  }
+  void TearDown() override { g_job_scheduler.reset(); }
+
+  void CheckCompletionDuringConfiguration() {
+    auto job = std::make_unique<JobInCtld>();
+    job->SetJobId(42);
+    job->type = crane::grpc::Batch;
+    auto step = std::make_unique<CommonStepInCtld>();
+    auto* current = step.get();
+    step->job = job.get();
+    step->job_id = 42;
+    step->type = crane::grpc::Interactive;
+    step->SetStepId(2);
+    step->SetStepType(crane::grpc::COMMON);
+    step->SetStatus(crane::grpc::Configuring);
+    step->SetExecutionNodes({"node"});
+    step->SetConfiguringNodes({"node"});
+    step->SetPendingFinalStatus(crane::grpc::Invalid);
+    step->ia_meta.emplace();
+    step->ia_meta->has_been_cancelled_on_front_end = false;
+    bool acknowledged = false;
+    step->ia_meta->cb_step_cancel = [](auto) {
+      FAIL() << "Frontend already completed";
+    };
+    step->ia_meta->cb_step_completed = [&](auto args) {
+      acknowledged = args.send_completion_ack;
+    };
+    job->AddStep(std::move(step));
+    auto& scheduler = *g_job_scheduler;
+    scheduler.m_running_job_map_.emplace(42, std::move(job));
+    ASSERT_EQ(scheduler.TerminatePendingOrRunningIaStep(
+                  42, 2,
+                  GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed),
+              CraneErrCode::SUCCESS);
+    EXPECT_FALSE(acknowledged);
+    EXPECT_EQ(current->PendingFinalStatus(),
+              GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed);
+    // A duplicate request must preserve the first completion result.
+    ASSERT_EQ(scheduler.TerminatePendingOrRunningIaStep(
+                  42, 2,
+                  GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed),
+              CraneErrCode::SUCCESS);
+    EXPECT_EQ(current->PendingFinalStatus(),
+              GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed);
+
+    google::protobuf::Timestamp now;
+    now.set_seconds(100);
+    StepStatusChangeContext ready;
+    current->StepStatusChange(crane::grpc::Starting, 0, "", "node", now,
+                              &ready);
+    EXPECT_EQ(current->Status(), crane::grpc::Completing);
+    EXPECT_TRUE(ready.craned_step_exec_map.empty());
+    EXPECT_TRUE(ready.craned_cancel_steps["node"][42].contains(2));
+    StepStatusChangeContext completing;
+    current->StepStatusChange(crane::grpc::Completing, 0, "", "node", now,
+                              &completing);
+    EXPECT_TRUE(acknowledged);
+    EXPECT_TRUE(completing.craned_step_free_map["node"][42].contains(2));
+    StepStatusChangeContext finished;
+    current->StepStatusChange(crane::grpc::Cancelled, ExitCode::EC_TERMINATED,
+                              "", "node", now, &finished);
+    EXPECT_EQ(current->Status(),
+              GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed);
+    EXPECT_EQ(current->ExitCode(), GetParam() ? ExitCode::EC_TERMINATED : 0U);
+    EXPECT_EQ(scheduler.m_running_job_map_.at(42)->GetStep(2), nullptr);
+    EXPECT_EQ(finished.step_ptrs.size(), 1);
+  }
+};
+
+TEST_P(InteractiveStepCompletionTest, ReleasesBeforeSupervisorReady) {
+  CheckCompletionDuringConfiguration();
+}
+
+INSTANTIATE_TEST_SUITE_P(FrontendExit, InteractiveStepCompletionTest,
+                         ::testing::Bool(), [](const auto& info) {
+                           return info.param ? "Cancelled" : "Completed";
+                         });
+
+}  // namespace Ctld

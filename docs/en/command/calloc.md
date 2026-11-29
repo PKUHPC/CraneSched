@@ -1,8 +1,16 @@
 # calloc - Allocate Resources and Create Interactive Shell
 
-**calloc allocates resources using command-line specified parameters and creates a new interactive shell on the allocated compute nodes.**
+**calloc reserves compute resources and starts your default shell on the submission node.**
 
-calloc must be started on a node where `cfored` is running. When the task starts, it enters a new user terminal where you can directly work on the compute node.
+Run calloc on a node with `cfored`. The shell receives `CRANE_JOB_ID`; use `crun` inside it to execute work on the allocated compute nodes.
+
+When standard input is a pipe or a redirected file, calloc runs a non-interactive shell that reads commands from standard input. For example:
+
+```bash
+printf 'crun hostname\n' | calloc -N 1 -c 1 -t 0:3:0
+```
+
+The allocation is released when the shell exits, including when the shell cannot start or returns an error. Shell errors make calloc exit with a nonzero status after the release handshake.
 
 !!! tip
     Exiting the calloc shell will terminate the allocation and release the resources.
@@ -293,11 +301,11 @@ Use a signal name or number. The optional `@seconds` sets the lead time as an in
 
 ## Interactive Usage
 
-Once calloc allocates resources, you'll be placed in a new shell on the allocated compute node(s). You can:
+Once calloc allocates resources, it starts a new shell on the submission node. You can:
 
-1. **Run commands directly** on the compute nodes
+1. **Run commands with `crun`** on the compute nodes
 2. **Access all allocated nodes** via SSH
-3. **Use environment variable** `CRANE_JOB_NODELIST` to see allocated nodes
+3. **Use environment variable** `CRANE_JOB_ID` to identify the allocation
 4. **Run parallel tasks** across allocated nodes
 
 **Example session:**
@@ -309,8 +317,8 @@ $ calloc -N 2 -c 4 -p CPU
 $ hostname
 crane01
 
-$ echo $CRANE_JOB_NODELIST
-crane01;crane02
+$ echo $CRANE_JOB_ID
+42
 
 # Run commands on all nodes
 $ for node in crane01 crane02; do ssh $node hostname; done
@@ -337,7 +345,7 @@ $ exit
 
 | Command | Type | Usage |
 |---------|------|-------|
-| **calloc** | Interactive allocation | Get a shell on compute nodes |
+| **calloc** | Interactive allocation | Reserve resources and start a local shell |
 | **crun** | Interactive execution | Run a specific program interactively |
 | **cbatch** | Batch submission | Submit a script for later execution |
 

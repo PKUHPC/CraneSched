@@ -1,8 +1,16 @@
 # calloc - 分配资源并创建交互式 Shell
 
-**calloc 使用命令行指定的参数申请资源，并在分配的计算节点上创建一个新的交互式 shell。**
+**calloc 申请计算资源，并在提交节点启动用户的默认 shell。**
 
-calloc 必须在运行 `cfored` 的节点上启动。当任务启动时，会进入一个新的用户终端，您可以直接在计算节点上工作。
+calloc 必须在运行 `cfored` 的节点上启动。shell 中设置了 `CRANE_JOB_ID`，可使用 `crun` 在已分配的计算节点上执行任务。
+
+标准输入为管道或重定向文件时，calloc 启动非交互 shell，从标准输入读取命令。例如：
+
+```bash
+printf 'crun hostname\n' | calloc -N 1 -c 1 -t 0:3:0
+```
+
+shell 退出、启动失败或返回错误时都会释放分配。shell 出错时，calloc 在完成释放握手后以非零状态退出。
 
 !!! tip
     退出 calloc shell 将终止分配并释放资源。
@@ -281,11 +289,11 @@ calloc --time=00:30:00 --signal=USR1@120 -N 1 -p CPU
 
 ## 交互式使用
 
-一旦 calloc 分配了资源，您将进入分配的计算节点上的新 shell。您可以：
+calloc 分配资源后，会在提交节点启动新 shell。您可以：
 
-1. **直接在计算节点上运行命令**
+1. **使用 `crun` 在计算节点上运行命令**
 2. **通过 SSH 访问所有分配的节点**
-3. **使用环境变量** `CRANE_JOB_NODELIST` 查看分配的节点
+3. **使用环境变量** `CRANE_JOB_ID` 查看分配的作业 ID
 4. **在分配的节点上运行并行任务**
 
 **示例会话：**
@@ -297,8 +305,8 @@ $ calloc -N 2 -c 4 -p CPU
 $ hostname
 crane01
 
-$ echo $CRANE_JOB_NODELIST
-crane01;crane02
+$ echo $CRANE_JOB_ID
+42
 
 # 在所有节点上运行命令
 $ for node in crane01 crane02; do ssh $node hostname; done
@@ -325,7 +333,7 @@ $ exit
 
 | 命令 | 类型 | 用途 |
 |------|------|------|
-| **calloc** | 交互式分配 | 在计算节点上获取 shell |
+| **calloc** | 交互式分配 | 申请资源并启动本地 shell |
 | **crun** | 交互式执行 | 交互式运行特定程序 |
 | **cbatch** | 批处理提交 | 提交脚本以供稍后执行 |
 

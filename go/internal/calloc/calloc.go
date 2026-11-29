@@ -85,6 +85,10 @@ func ReplyReceiveRoutine(stream protos.CraneForeD_CallocStreamClient,
 }
 
 func StartCallocStream(job *protos.JobToCtld) error {
+	terminal, err := prepareTerminal()
+	if err != nil {
+		return util.WrapCraneErr(util.ErrorSystem, "Failed to prepare terminal: %s", err)
+	}
 	config := util.ParseConfig(FlagConfigFilePath)
 
 	var opts []grpc.DialOption
@@ -102,7 +106,6 @@ func StartCallocStream(job *protos.JobToCtld) error {
 		err := conn.Close()
 		if err != nil {
 			log.Errorf("Failed to close grpc conn: %s.", err)
-			os.Exit(util.ErrorNetwork)
 		}
 	}(conn)
 
@@ -115,7 +118,8 @@ func StartCallocStream(job *protos.JobToCtld) error {
 	var jobId uint32
 	var stepId uint32
 
-	terminalExitChannel := make(chan bool, 1)
+	terminalExitChannel := make(chan error, 1)
+	var terminalErr error
 	cancelRequestChannel := make(chan bool, 1)
 
 	state := ConnectCfored
@@ -226,10 +230,14 @@ CallocStateMachineLoop:
 			}
 
 		case JobRunning:
-			go StartTerminal(gVars.shellPath, jobId, cancelRequestChannel, terminalExitChannel)
+			go func() { terminalExitChannel <- terminal.run(gVars.shellPath, jobId, cancelRequestChannel) }()
 
 			select {
-			case <-terminalExitChannel:
+			case terminalErr = <-terminalExitChannel:
+				if terminalErr != nil {
+					state = JobKilling
+					continue
+				}
 				request = &protos.StreamCallocRequest{
 					Type: protos.StreamCallocRequest_JOB_COMPLETION_REQUEST,
 					Payload: &protos.StreamCallocRequest_PayloadJobCompleteReq{
@@ -275,7 +283,7 @@ CallocStateMachineLoop:
 
 				cancelRequestChannel <- true
 				<-terminalExitChannel
-				if cforedReply.Type == protos.StreamCallocReply_JOB_COMPLETION_ACK_REPLY {
+				if cforedReply != nil && cforedReply.Type == protos.StreamCallocReply_JOB_COMPLETION_ACK_REPLY {
 					break CallocStateMachineLoop
 				}
 			}
@@ -323,6 +331,11 @@ CallocStateMachineLoop:
 				}
 			}
 
+			// Completion is already in flight. A concurrent cancellation
+			// (or its replay after reconnect) does not replace the real ACK.
+			if cforedReply.Type == protos.StreamCallocReply_JOB_CANCEL_REQUEST {
+				continue
+			}
 			if cforedReply.Type != protos.StreamCallocReply_JOB_COMPLETION_ACK_REPLY {
 				return util.NewCraneErr(util.ErrorBackend,
 					fmt.Sprintf("Expect type JOB_COMPLETION_ACK_REPLY. Received: %s", cforedReply.Type.String()))
@@ -336,6 +349,9 @@ CallocStateMachineLoop:
 
 			break CallocStateMachineLoop
 		}
+	}
+	if terminalErr != nil {
+		return util.WrapCraneErr(util.ErrorGeneric, "Shell failed: %s", terminalErr)
 	}
 	// Check if connection finished normally
 	if state != WaitAck || gVars.connectionBroken {
@@ -358,6 +374,8 @@ func MainCalloc(cmd *cobra.Command, args []string) error {
 	}
 
 	gVars.globalCtx, gVars.globalCtxCancel = context.WithCancel(context.Background())
+	defer gVars.globalCtxCancel()
+	gVars.connectionBroken = false
 
 	if gVars.cwd, err = os.Getwd(); err != nil {
 		return util.WrapCraneErr(util.ErrorSystem, "Failed to get working directory: %s", err)

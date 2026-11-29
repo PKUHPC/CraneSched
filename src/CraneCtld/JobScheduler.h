@@ -1310,8 +1310,9 @@ class JobScheduler {
   crane::grpc::ExecInContainerStepReply ExecInContainerStep(
       const crane::grpc::ExecInContainerStepRequest& request);
 
-  CraneErrCode TerminatePendingOrRunningIaStep(job_id_t job_id,
-                                               step_id_t step_id) {
+  CraneErrCode TerminatePendingOrRunningIaStep(
+      job_id_t job_id, step_id_t step_id,
+      crane::grpc::JobStatus completion_status = crane::grpc::Invalid) {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -1343,7 +1344,8 @@ class JobScheduler {
       if (step->type == crane::grpc::Interactive) {
         auto& meta = step->ia_meta.value();
         bool cancelled_on_front_end =
-            meta.has_been_cancelled_on_front_end.load();
+            meta.has_been_cancelled_on_front_end.load() ||
+            completion_status == crane::grpc::Cancelled;
         meta.has_been_cancelled_on_front_end = true;
         if (step->Status() == crane::grpc::JobStatus::Pending) {
           m_cancel_job_queue_.enqueue(
@@ -1356,6 +1358,18 @@ class JobScheduler {
                 ? crane::grpc::TERMINATE_SOURCE_USER_CANCEL
                 : crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
 
+        if (step->Status() == crane::grpc::JobStatus::Configuring) {
+          // Resource allocation is reported before supervisors are ready.
+          // Preserve completion intent until their readiness reports arrive;
+          // the existing configuring cleanup path will skip execution.
+          const bool completed =
+              terminate_source ==
+              crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
+          step->SetPendingFinalResultIfUnset(
+              completed ? crane::grpc::Completed : crane::grpc::Cancelled,
+              completed ? 0U : ExitCode::EC_TERMINATED);
+          return CraneErrCode::SUCCESS;
+        }
         if (step->Status() == crane::grpc::JobStatus::Running)
           return TerminateRunningStepNoLock_(step, terminate_source);
         else
@@ -1431,6 +1445,8 @@ class JobScheduler {
 
  private:
   void RequeueRecoveredJobIntoPendingQueueLock_(std::unique_ptr<JobInCtld> job);
+
+  friend class InteractiveStepCompletionTest;
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
   void HandleFailToRecoverRngJob_(job_id_t job_id);

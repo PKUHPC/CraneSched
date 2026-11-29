@@ -20,6 +20,8 @@
 
 #include <grpcpp/server_context.h>
 
+#include <set>
+
 #include "CtldPublicDefs.h"
 // Precompiled header comes first!
 
@@ -251,6 +253,14 @@ class StreamWriterProxy {
   void SetWriter(std::shared_ptr<CforedStreamWriter> writer) {
     absl::MutexLock lock(&mtx_);
     writer_ = std::move(writer);
+    for (const auto& [job_id, step_id] : cancellations_)
+      writer_->WriteJobCancelRequest(job_id, step_id);
+    for (auto it = completions_.begin(); it != completions_.end();) {
+      if (writer_->WriteJobCompletionAckReply(it->first, it->second))
+        it = completions_.erase(it);
+      else
+        ++it;
+    }
   }
 
   /* Execute a callback with the current writer if it is still valid.
@@ -265,9 +275,32 @@ class StreamWriterProxy {
     if (writer_) func(*writer_);
   }
 
+  // Keep cancellation until the frontend's completion request confirms it
+  // was received. A successful gRPC Write alone does not establish delivery.
+  void RequestCancel(job_id_t job_id, step_id_t step_id) {
+    absl::MutexLock lock(&mtx_);
+    cancellations_.emplace(job_id, step_id);
+    if (writer_) writer_->WriteJobCancelRequest(job_id, step_id);
+  }
+
+  void AcknowledgeCancel(job_id_t job_id, step_id_t step_id) {
+    absl::MutexLock lock(&mtx_);
+    cancellations_.erase({job_id, step_id});
+  }
+
+  void Complete(job_id_t job_id, step_id_t step_id) {
+    absl::MutexLock lock(&mtx_);
+    if (!writer_ || !writer_->WriteJobCompletionAckReply(job_id, step_id))
+      completions_.emplace(job_id, step_id);
+    else
+      completions_.erase({job_id, step_id});
+  }
+
  private:
   absl::Mutex mtx_;
   std::shared_ptr<CforedStreamWriter> writer_ ABSL_GUARDED_BY(mtx_);
+  std::set<std::pair<job_id_t, step_id_t>> cancellations_ ABSL_GUARDED_BY(mtx_);
+  std::set<std::pair<job_id_t, step_id_t>> completions_ ABSL_GUARDED_BY(mtx_);
 };
 
 class CtldServer;
@@ -594,11 +627,19 @@ class CtldServer {
   /***
    * User must make sure that this constructor is called only once!
    */
-  explicit CtldServer(const Config::CraneCtldListenConf& listen_conf);
+  CtldServer() = default;
+
+  // Session routes exist during scheduler recovery, before RPC admission.
+  void Start(const Config::CraneCtldListenConf& listen_conf);
+  void RestoreInteractiveStep(CommonStepInCtld* step);
 
   void Wait() { m_server_->Wait(); }
 
  private:
+  InteractiveMeta MakeInteractiveMeta(const std::string& cfored_name);
+  std::shared_ptr<StreamWriterProxy> GetStreamProxy(
+      const std::string& cfored_name);
+
   template <typename K, typename V,
             typename Hash = absl::container_internal::hash_default_hash<K>>
   using HashMap = absl::flat_hash_map<K, V, Hash>;

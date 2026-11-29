@@ -1,13 +1,137 @@
 package calloc
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"github.com/spf13/cobra"
+	"google.golang.org/grpc"
 )
+
+type allocationServer struct {
+	protos.UnimplementedCraneForeDServer
+	completion      chan *protos.StreamCallocRequest_JobCompleteReq
+	disconnect      bool
+	cancelBeforeAck bool
+}
+
+func (s *allocationServer) CallocStream(stream protos.CraneForeD_CallocStreamServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if err := stream.Send(&protos.StreamCallocReply{
+		Type:    protos.StreamCallocReply_JOB_ID_REPLY,
+		Payload: &protos.StreamCallocReply_PayloadJobIdReply{PayloadJobIdReply: &protos.StreamCallocReply_JobIdReply{Ok: true, JobId: 42, StepId: 1}},
+	}); err != nil {
+		return err
+	}
+	if err := stream.Send(&protos.StreamCallocReply{
+		Type:    protos.StreamCallocReply_JOB_RES_ALLOC_REPLY,
+		Payload: &protos.StreamCallocReply_PayloadJobAllocReply{PayloadJobAllocReply: &protos.StreamCallocReply_JobResAllocatedReply{Ok: true}},
+	}); err != nil {
+		return err
+	}
+	if s.disconnect {
+		return nil
+	}
+	request, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	s.completion <- request.GetPayloadJobCompleteReq()
+	if s.cancelBeforeAck {
+		if err := stream.Send(&protos.StreamCallocReply{Type: protos.StreamCallocReply_JOB_CANCEL_REQUEST}); err != nil {
+			return err
+		}
+	}
+	return stream.Send(&protos.StreamCallocReply{
+		Type:    protos.StreamCallocReply_JOB_COMPLETION_ACK_REPLY,
+		Payload: &protos.StreamCallocReply_PayloadJobCompletionAckReply{PayloadJobCompletionAckReply: &protos.StreamCallocReply_JobCompletionAckReply{Ok: true}},
+	})
+}
+
+// Exercise the real shell and client state machine: failures after allocation
+// must complete the server handshake before being returned to the caller.
+func TestAllocationShellCleanup(t *testing.T) {
+	for _, name := range []string{"pipe", "completion_race", "start_failure", "shell_failure", "disconnect"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			listener, err := net.Listen("unix", filepath.Join(dir, "cfored.sock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := grpc.NewServer()
+			backend := &allocationServer{completion: make(chan *protos.StreamCallocRequest_JobCompleteReq, 1), disconnect: name == "disconnect", cancelBeforeAck: name == "completion_race"}
+			protos.RegisterCraneForeDServer(server, backend)
+			go server.Serve(listener)
+			defer server.Stop()
+			oldVars, oldConfig, oldStdin := gVars, FlagConfigFilePath, os.Stdin
+			defer func() { gVars, FlagConfigFilePath, os.Stdin = oldVars, oldConfig, oldStdin }()
+			FlagConfigFilePath = filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(FlagConfigFilePath, []byte(fmt.Sprintf("CraneBaseDir: %s\nCranedCforedSockPath: cfored.sock\nCraneCtldForInternalListenPort: \"10011\"\n", dir)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			gVars = GlobalVariables{shellPath: "/bin/sh"}
+			gVars.globalCtx, gVars.globalCtxCancel = context.WithTimeout(context.Background(), 5*time.Second)
+			defer gVars.globalCtxCancel()
+			input, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer input.Close()
+			os.Stdin = input
+			marker := filepath.Join(dir, "job-id")
+			script := fmt.Sprintf("printf '%%s' \"$CRANE_JOB_ID\" > '%s'\n", marker)
+			if name == "start_failure" {
+				gVars.shellPath = filepath.Join(dir, "missing-shell")
+			}
+			if name == "shell_failure" {
+				script = "exit 7\n"
+			}
+			if name == "disconnect" {
+				script = "sleep 30\n"
+			}
+			if _, err := writer.WriteString(script); err != nil {
+				t.Fatal(err)
+			}
+			writer.Close()
+			err = StartCallocStream(&protos.JobToCtld{})
+			if (err != nil) != (name == "start_failure" || name == "shell_failure" || name == "disconnect") {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			if name == "disconnect" {
+				return
+			}
+			select {
+			case completion := <-backend.completion:
+				want := protos.JobStatus_Completed
+				if name == "start_failure" || name == "shell_failure" {
+					want = protos.JobStatus_Cancelled
+				}
+				if completion == nil || completion.JobId != 42 || completion.StepId != 1 || completion.Status != want {
+					t.Fatalf("wrong completion: %v", completion)
+				}
+			default:
+				t.Fatal("client returned without releasing its allocation")
+			}
+			if name == "pipe" || name == "completion_race" {
+				data, err := os.ReadFile(marker)
+				if err != nil || string(data) != "42" {
+					t.Fatalf("shell did not execute with allocation environment: %q, %v", data, err)
+				}
+			}
+		})
+	}
+}
 
 func TestMainCallocRejectsInvalidSignal(t *testing.T) {
 	oldSignal := FlagSignal

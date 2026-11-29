@@ -36,6 +36,7 @@
 #include "Lua/LuaJobHandler.h"
 #include "Node/CranedMetaContainer.h"
 #include "RpcService/CranedKeeper.h"
+#include "RpcService/CtldGrpcServer.h"
 #include "crane/OS.h"
 #include "crane/PluginClient.h"
 #include "crane/PrologEpilogExecutor.h"
@@ -817,8 +818,13 @@ bool JobScheduler::Init() {
     ArrayManager::ProcessFinalParents(recovered_final_array_parents);
   }
 
-  for (auto& [job_id, job] : recovered_running_jobs)
+  for (auto& [job_id, job] : recovered_running_jobs) {
+    if (auto* primary = job->PrimaryStep(); primary != nullptr)
+      g_ctld_server->RestoreInteractiveStep(primary);
+    for (auto& [step_id, step] : job->Steps())
+      g_ctld_server->RestoreInteractiveStep(step.get());
     PutRecoveredJobIntoRunningQueueLock_(std::move(job));
+  }
 
   {
     std::unordered_map<
