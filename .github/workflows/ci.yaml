@@ -116,6 +116,7 @@ jobs:
       complete: ${{ steps.integration.outputs.complete }}
       expected: ${{ steps.integration.outputs.expected }}
       passed: ${{ steps.integration.outputs.passed }}
+      case_report: ${{ steps.integration.outputs.case_report }}
     env:
       CI_TEST_IMAGE: ${{ needs.build.outputs.test_image }}
       CI_ASSET_DIR: ${{ needs.build.outputs.asset_dir }}
