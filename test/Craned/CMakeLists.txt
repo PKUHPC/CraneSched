@@ -19,7 +19,7 @@ target_link_libraries(task_manager_test
         craned_common
         Utility_CriClient
         Utility_BindFs
-        Utility_Pmix)
+        Utility_Mpi)
 gtest_discover_tests(task_manager_test)
 
 # Exercise the production completion polling and config parser. The tests
