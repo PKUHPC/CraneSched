@@ -141,6 +141,19 @@ CtldClientStateMachine::CtldClientStateMachine() {
   CRANE_LOGGER_TRACE(m_logger_, "Start check ctld timeout of {} sec.",
                      g_config.CranedConf.CtldTimeoutSec);
 
+  // The matching FUTURE node may be created or corrected at any time, so a
+  // rejected machine keeps asking instead of waiting for the register timeout.
+  if (g_config.FutureMode) {
+    m_future_retry_handle_ = m_uvw_loop_->resource<uvw::timer_handle>();
+    m_future_retry_handle_->on<uvw::timer_event>(
+        [this](const uvw::timer_event&, uvw::timer_handle&) {
+          EvFutureRetry_();
+        });
+    m_future_retry_handle_->start(
+        std::chrono::seconds(kFutureConfigRetryIntervalSec),
+        std::chrono::seconds(kFutureConfigRetryIntervalSec));
+  }
+
   m_uvw_thread_ = std::thread([this] {
     util::SetCurrentThreadName("CtldCSMTimeThr");
     auto idle_handle = m_uvw_loop_->resource<uvw::idle_handle>();
@@ -376,6 +389,19 @@ void CtldClientStateMachine::EvTimeout_() {
   ActionRequestConfig_();
 }
 
+void CtldClientStateMachine::EvFutureNodeUnmatched(const RegToken& token) {
+  absl::MutexLock lk(&m_mtx_);
+  if (m_state_ == State::REQUESTING_CONFIG && token == m_reg_token_)
+    m_future_unmatched_ = true;
+}
+
+void CtldClientStateMachine::EvFutureRetry_() {
+  absl::MutexLock lk(&m_mtx_);
+  if (!m_future_unmatched_ || m_state_ != State::REQUESTING_CONFIG) return;
+  m_last_op_time_ = std::chrono::steady_clock::now();
+  ActionRequestConfig_();
+}
+
 bool CtldClientStateMachine::EvPingReply(bool success,
                                          const std::string& session_id) {
   absl::MutexLock lk(&m_mtx_);
@@ -404,6 +430,7 @@ void CtldClientStateMachine::ActionRequestConfig_() {
                      "check register operation timeout.",
                      StateToString(m_state_));
   m_check_reg_timeout_ = true;
+  m_future_unmatched_ = false;
   g_ctld_client->StopPingCtld();
   if (m_reg_token_.has_value()) CRANE_DEBUG("Reset register token.");
   m_reg_token_ = ToProtoTimestamp(std::chrono::steady_clock::now());
@@ -1147,31 +1174,21 @@ bool CtldClient::RequestConfigFromCtld_(RegToken const& token) {
   }
   *req.mutable_token() = token;
 
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() +
+                       std::chrono::seconds(1));
+
   google::protobuf::Empty reply;
-  grpc::Status status;
 
-  // The FUTURE node may be created shortly after this craned starts, so retry
-  // briefly instead of waiting for the next register timeout.
-  for (int retry = 0;; ++retry) {
-    grpc::ClientContext context;
-    context.set_deadline(std::chrono::system_clock::now() +
-                         std::chrono::seconds(1));
-
-    status = m_stub_->CranedTriggerReverseConn(&context, req, &reply);
-    if (!g_config.FutureMode ||
-        status.error_code() != grpc::StatusCode::FAILED_PRECONDITION ||
-        retry == kFutureConfigRetryTimes || m_stopping_)
-      break;
-    CRANE_LOGGER_INFO(g_runtime_status.conn_logger,
-                      "No matching FUTURE node yet; retrying config request: "
-                      "{}",
-                      status.error_message());
-    std::this_thread::sleep_for(kFutureConfigRetryInterval);
-  }
+  grpc::Status status =
+      m_stub_->CranedTriggerReverseConn(&context, req, &reply);
   if (!status.ok()) {
     CRANE_LOGGER_ERROR(
         g_runtime_status.conn_logger, "Notify CranedConnected failed: {}, {}",
         static_cast<int>(status.error_code()), status.error_message());
+    if (g_config.FutureMode &&
+        status.error_code() == grpc::StatusCode::FAILED_PRECONDITION)
+      g_ctld_client_sm->EvFutureNodeUnmatched(token);
     return false;
   }
   return true;
