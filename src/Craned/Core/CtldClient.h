@@ -93,6 +93,8 @@ class CtldClientStateMachine {
   bool EvGetRegisterReply(const crane::grpc::CranedRegisterReply& reply,
                           const Session& session);
   bool EvPingReply(bool success, const std::string& session_id);
+  // CraneCtld has no FUTURE node this machine can be mapped to yet.
+  void EvFutureNodeUnmatched(const RegToken& token);
 
   // Grpc Channel events
   void EvGrpcConnected();
@@ -138,6 +140,7 @@ class CtldClientStateMachine {
 
   // Internal application-level events
   void EvTimeout_();
+  void EvFutureRetry_();
 
   std::function<void(RegToken const&)> m_action_request_config_cb_;
 
@@ -154,6 +157,7 @@ class CtldClientStateMachine {
   State m_state_ ABSL_GUARDED_BY(m_mtx_) = State::DISCONNECTED;
   // Local recovery may still be running after a handshake times out.
   bool m_configure_in_progress_ ABSL_GUARDED_BY(m_mtx_) = false;
+  bool m_future_unmatched_ ABSL_GUARDED_BY(m_mtx_) = false;
 
   std::optional<RegToken> m_reg_token_ ABSL_GUARDED_BY(m_mtx_);
   std::optional<std::chrono::time_point<std::chrono::steady_clock>>
@@ -173,6 +177,7 @@ class CtldClientStateMachine {
 
   std::shared_ptr<uvw::loop> m_uvw_loop_;
   std::shared_ptr<uvw::timer_handle> m_timeout_handle_;
+  std::shared_ptr<uvw::timer_handle> m_future_retry_handle_;
   std::atomic_bool m_check_reg_timeout_{false};
 
   std::shared_ptr<spdlog::logger> m_logger_;
