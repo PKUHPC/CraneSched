@@ -23,9 +23,8 @@
 #include <set>
 #include <thread>
 
-#include "Protocol/Pmi1Codec.h"
-#include "Protocol/Pmi2Codec.h"
-#include "Server/Server.h"
+#include "PMI/Codec.h"
+#include "PMI/Server.h"
 #include "protos/mpi/Pmi.grpc.pb.h"
 
 namespace pmi {
@@ -155,4 +154,7 @@ struct Server::Impl : crane::grpc::mpi::pmi::Pmi::Service {
   void Decode_(Client& c);
   void IoLoop_();
 };
+
+std::string BuildProcessMapping(const crane::grpc::StepToD& step);
+
 }  // namespace pmi

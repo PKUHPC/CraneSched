@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include "Modex/ModexManager.h"
+#include "ModexManager.h"
 
 #ifdef HAVE_PMIX
 #  include <pmix_server.h>

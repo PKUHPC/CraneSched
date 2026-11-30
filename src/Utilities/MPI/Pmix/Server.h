@@ -32,7 +32,7 @@
 
 #include "Callbacks.h"
 #include "Collective/CollectiveManager.h"
-#include "Modex/ModexManager.h"
+#include "ModexManager.h"
 #include "StepControlClient.h"
 #include "Transport/PmixAsyncServer.h"
 #include "Transport/PmixClient.h"
@@ -134,5 +134,7 @@ class PmixServer {
   std::shared_ptr<uvw::loop> m_uvw_loop_;
   std::shared_ptr<uvw::timer_handle> m_cleanup_timer_handle_;
 };
+
+std::unique_ptr<mpi::Runtime> CreateRuntime();
 
 }  // namespace pmix

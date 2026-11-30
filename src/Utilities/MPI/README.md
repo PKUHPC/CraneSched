@@ -8,13 +8,13 @@ Vendor selectors and SDK library paths remain part of the user's environment.
 
 | Path | Responsibility |
 | --- | --- |
-| `Runtime.*`, `Environment.*` | Runtime selection, task channel ownership and replacement of inherited protocol identity |
+| `Runtime.*` | Runtime selection, task channel ownership and replacement of inherited protocol identity |
 | `StepControlClient.*`, `EndpointRendezvous.*` | Protocol-independent endpoint exchange and step termination |
-| `PMI/Runtime.*`, `PMI/Server/` | Local channels, step topology, KVS visibility, distributed fences and Ring scans |
-| `PMI/Protocol/` | Handshake, PMI-1 and PMI-2 dispatch, framing and reply encoding |
+| `PMI/Codec.*` | Shared PMI-1 and PMI-2 wire framing, parsing and integer helpers |
+| `PMI/Server.*`, `PMI/ServerProtocol.cpp`, `PMI/ServerCollective.cpp` | PMI runtime adapter, local channels, step topology, PMI-1/2 dispatch, KVS visibility, distributed fences and Ring scans |
 | `PMI/Client/` | Native C++ `libpmi` / `libpmi2` clients, public C headers and shared FD transport |
-| `Pmix/Server.*`, `Pmix/Namespace.cpp`, `Pmix/Operations.cpp` | PMIx lifecycle, namespace metadata and host operations |
-| `Pmix/Collective/`, `Pmix/Modex/`, `Pmix/Transport/` | Collective state, direct-modex completion and gRPC/UCX transport |
+| `Pmix/Server.*`, `Pmix/Namespace.cpp`, `Pmix/ModexManager.*` | PMIx runtime adapter, lifecycle, namespace metadata, host operations and direct-modex completion |
+| `Pmix/Collective/`, `Pmix/Transport/` | Collective state and gRPC/UCX transport |
 
 The PMI codecs have one implementation shared by the server and client. The
 installed `libpmi.so.0` and `libpmi2.so.0` ABIs and `crane/pmi1/pmi.h` /
