@@ -34,7 +34,6 @@
 #include "CforedClient.h"
 #include "CgroupManager.h"
 #include "CranedClient.h"
-#include "Environment.h"
 #include "SupervisorPublicDefs.h"
 #include "SupervisorServer.h"
 #include "crane/CriClient.h"

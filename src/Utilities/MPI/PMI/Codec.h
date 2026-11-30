@@ -18,12 +18,38 @@
 
 #pragma once
 
+#include <charconv>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 
-namespace pmi::pmi1 {
+namespace crane::pmi {
+
+template <typename Integer>
+inline std::optional<Integer> ParseInteger(std::string_view value) {
+  Integer result{};
+  auto [end, error] =
+      std::from_chars(value.data(), value.data() + value.size(), result);
+  if (error != std::errc{} || end != value.data() + value.size())
+    return std::nullopt;
+  return result;
+}
+
+inline std::optional<int> ParseInt(std::string_view value) {
+  return ParseInteger<int>(value);
+}
+
+}  // namespace crane::pmi
+
+namespace pmi {
+
+inline std::optional<uint32_t> ParseNumber(std::string_view value) {
+  return crane::pmi::ParseInteger<uint32_t>(value);
+}
+
+namespace pmi1 {
 
 using Fields = std::map<std::string, std::string>;
 
@@ -38,4 +64,23 @@ class Codec {
                                                const Fields& fields);
 };
 
-}  // namespace pmi::pmi1
+}  // namespace pmi1
+}  // namespace pmi
+
+namespace crane::pmi2 {
+
+using Fields = std::map<std::string, std::string>;
+
+class Codec final {
+ public:
+  static constexpr size_t kMaxFrame = 64 * 1024;
+  static constexpr size_t kMaxKey = 64;
+  static constexpr size_t kMaxValue = 1024;
+
+  static std::optional<Fields> ParseInit(std::string_view line);
+  static std::optional<Fields> ParseFrame(std::string_view body);
+  static std::string EncodeInit(const Fields& fields);
+  static std::optional<std::string> EncodeFrame(const Fields& fields);
+};
+
+}  // namespace crane::pmi2

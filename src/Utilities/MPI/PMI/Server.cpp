@@ -17,15 +17,48 @@
  */
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 
-#include "Server/State.h"
-#include "Server/Utilities.h"
+#include "PMI/ServerInternal.h"
+#include "StepControlClient.h"
 #include "crane/Logger.h"
 #include "fmt/format.h"
 
 namespace pmi {
+
+std::string BuildProcessMapping(const crane::grpc::StepToD& step) {
+  struct Block {
+    uint32_t first_node;
+    uint32_t node_count;
+    int ranks_per_node;
+  };
+  std::vector<Block> blocks;
+  // Consecutive equally sized nodes share one tuple, keeping large regular
+  // allocations within PMI2_MAX_VALLEN. Repeated runs still encode cyclic or
+  // nonuniform layouts without assuming a particular scheduler distribution.
+  for (int rank = 0; rank < step.task_node_list_size();) {
+    auto node = step.task_node_list(rank);
+    int begin = rank++;
+    while (rank < step.task_node_list_size() &&
+           step.task_node_list(rank) == node)
+      ++rank;
+    int count = rank - begin;
+    if (!blocks.empty() &&
+        blocks.back().first_node + blocks.back().node_count == node &&
+        blocks.back().ranks_per_node == count)
+      ++blocks.back().node_count;
+    else
+      blocks.push_back({node, 1, count});
+  }
+  std::string result = "(vector";
+  for (const auto& block : blocks)
+    result += fmt::format(",({},{},{})", block.first_node, block.node_count,
+                          block.ranks_per_node);
+  result += ')';
+  return result;
+}
 
 Server::Server() : impl_(std::make_unique<Impl>()) {}
 Server::~Server() = default;
@@ -192,4 +225,168 @@ void Server::TaskExited(uint32_t rank) {
     s.Fail_("rank exited before Finalize");
 }
 std::string Server::Port() const { return impl_->m_port_; }
+
+Server::Impl::~Impl() {
+  {
+    std::lock_guard lock(m_mutex_);
+    m_stopping_ = true;
+    if (m_outgoing_context_) m_outgoing_context_->TryCancel();
+    Wake_();
+    m_cv_.notify_all();
+  }
+  // Do not hold the state lock while gRPC joins handlers waiting on that
+  // lock.
+  if (m_rpc_server_) m_rpc_server_->Shutdown(std::chrono::system_clock::now());
+  if (m_collective_thread_.joinable()) m_collective_thread_.join();
+  if (m_io_thread_.joinable()) m_io_thread_.join();
+  if (m_wake_fd_ >= 0) close(m_wake_fd_);
+}
+
+void Server::Impl::Wake_() const {
+  uint64_t one = 1;
+  if (m_wake_fd_ >= 0) (void)write(m_wake_fd_, &one, sizeof(one));
+}
+
+void Server::Impl::Fail_(std::string_view reason) {
+  if (m_failed_ || m_stopping_) return;
+  CRANE_ERROR("[Step #{}.{}] PMI-2 failure: {}", m_step_.job_id(),
+              m_step_.step_id(), reason);
+  m_failed_ = true;
+  m_cv_.notify_all();
+  Wake_();
+}
+
+uint32_t Server::Impl::ProtocolVersion_() const {
+  return m_protocol_ ? static_cast<uint32_t>(*m_protocol_) : 0;
+}
+
+void Server::Impl::IoLoop_() {
+  std::vector<pollfd> fds;
+  std::vector<Client*> active;
+  for (;;) {
+    fds.clear();
+    active.clear();
+    fds.push_back({m_wake_fd_, POLLIN, 0});
+    {
+      std::lock_guard lock(m_mutex_);
+      if (m_stopping_ || m_failed_) break;
+      for (auto& [rank, c] : m_clients_) {
+        if (c->fd < 0) continue;
+        short events = POLLIN;
+        if (!c->output.empty()) events |= POLLOUT;
+        fds.push_back({c->fd, events, 0});
+        active.push_back(c.get());
+      }
+    }
+    int rc = poll(fds.data(), fds.size(), 100);
+    if (rc < 0 && errno == EINTR) continue;
+    std::lock_guard lock(m_mutex_);
+    if (rc < 0) {
+      Fail_("poll failed");
+      continue;
+    }
+    uint64_t count;
+    if (fds[0].revents & POLLIN) (void)read(m_wake_fd_, &count, sizeof(count));
+    for (size_t i = 0; i < active.size(); ++i) {
+      auto& c = *active[i];
+      if (c.fd < 0) continue;
+      auto events = fds[i + 1].revents;
+      if (events & (POLLIN | POLLHUP)) {
+        char buffer[8192];
+        auto bytes = recv(c.fd, buffer, sizeof(buffer), 0);
+        if (bytes > 0) {
+          if (c.input.empty())
+            c.deadline = std::chrono::steady_clock::now() + m_timeout_;
+          c.input.append(buffer, bytes);
+          Decode_(c);
+        } else if (bytes == 0 || (errno != EINTR && errno != EAGAIN &&
+                                  errno != EWOULDBLOCK)) {
+          close(std::exchange(c.fd, -1));
+          if (!c.finalized) Fail_("client disconnected before Finalize");
+        }
+      }
+      if (c.fd >= 0 && !c.output.empty() && (events & POLLOUT)) {
+        auto bytes = send(c.fd, c.output.data(), c.output.size(), MSG_NOSIGNAL);
+        if (bytes > 0)
+          c.output.erase(0, bytes);
+        else if (bytes < 0 && errno != EINTR && errno != EAGAIN &&
+                 errno != EWOULDBLOCK)
+          Fail_("client write failed");
+      }
+      if (c.fd >= 0 && c.closing && c.output.empty())
+        close(std::exchange(c.fd, -1));
+      if ((!c.initialized || !c.input.empty() || c.waiting) && !c.closing &&
+          c.deadline && std::chrono::steady_clock::now() >= *c.deadline)
+        Fail_("client request timed out");
+      if (events & (POLLERR | POLLNVAL)) Fail_("client channel failed");
+    }
+  }
+  // Invoke scheduler code outside the protocol lock. It may synchronously
+  // request task cleanup, which calls back into TaskExited().
+  bool report;
+  {
+    std::lock_guard lock(m_mutex_);
+    for (auto& [rank, c] : m_clients_)
+      if (c->fd >= 0) close(std::exchange(c->fd, -1));
+    report = m_failed_;
+  }
+  if (report) {
+    // Propagate only along tree edges. Each server reports failure once, so
+    // cancellation reaches all ranks without an all-to-all RPC storm.
+    std::vector<std::shared_ptr<crane::grpc::mpi::pmi::Pmi::Stub>> neighbors;
+    {
+      std::lock_guard lock(m_mutex_);
+      for (const auto& [id, stub] : m_peers_)
+        if (m_children_.contains(id) || m_parent_ == id)
+          neighbors.push_back(stub);
+    }
+    for (const auto& stub : neighbors) {
+      grpc::ClientContext context;
+      context.set_deadline(std::chrono::system_clock::now() +
+                           std::chrono::seconds(2));
+      crane::grpc::mpi::pmi::AbortRequest request;
+      crane::grpc::mpi::pmi::AbortReply reply;
+      request.set_job_id(m_step_.job_id());
+      request.set_step_id(m_step_.step_id());
+      request.set_craned_id(m_config_.CranedIdOfThisNode);
+      (void)stub->Abort(&context, request, &reply);
+    }
+    if (m_on_failure_) m_on_failure_();
+  }
+}
+
+namespace {
+class PmiRuntime final : public mpi::Runtime {
+ public:
+  bool Init(const mpi::Config& config,
+            const crane::grpc::StepToD& step) override {
+    m_step_client_ = std::make_unique<mpi::StepControlClient>(
+        step.job_id(), step.step_id(), config.CranedIdOfThisNode,
+        std::vector<CranedId>(step.nodelist().begin(), step.nodelist().end()),
+        crane::grpc::mpi::PROTOCOL_PMI);
+    m_step_client_->InitChannelAndStub(config.CranedUnixSocketPath);
+    if (!m_server_.Init(config, step,
+                        [this] { m_step_client_->TerminateSteps(); }))
+      return false;
+    return m_step_client_->ReportEndpoint(m_server_.Port());
+  }
+  std::optional<mpi::LaunchInfo> PrepareTask(uint32_t rank) override {
+    return m_server_.PrepareTask(rank);
+  }
+  bool ReceivePeers(
+      const std::vector<std::pair<CranedId, std::string>>& peers) override {
+    return m_server_.ReceivePeers(peers);
+  }
+  void TaskExited(uint32_t rank) override { m_server_.TaskExited(rank); }
+
+ private:
+  // The server joins its callbacks before the step client is destroyed.
+  std::unique_ptr<mpi::StepControlClient> m_step_client_;
+  Server m_server_;
+};
+}  // namespace
+std::unique_ptr<mpi::Runtime> CreateRuntime() {
+  return std::make_unique<PmiRuntime>();
+}
+
 }  // namespace pmi

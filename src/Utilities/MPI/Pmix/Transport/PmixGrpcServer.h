@@ -19,7 +19,7 @@
 #pragma once
 
 #include "Collective/CollectiveManager.h"
-#include "Modex/ModexManager.h"
+#include "ModexManager.h"
 #include "PmixAsyncServer.h"
 #include "StepControlClient.h"
 #include "Types.h"

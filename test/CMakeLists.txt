@@ -20,14 +20,13 @@ set(CRANE_UNIT_TEST_TARGETS
     misc_unqlite_test
     misc_cgroup_v2_fs_test
     misc_pam_util_test
-    mpi_environment_test
-    mpi_endpoint_test
+    mpi_test
 )
 if (CRANE_ENABLE_PMI2)
-    list(APPEND CRANE_UNIT_TEST_TARGETS pmi2_server_test pmi1_client_test pmi2_client_test)
+    list(APPEND CRANE_UNIT_TEST_TARGETS pmi_test)
 endif ()
 if (CRANE_ENABLE_PMIX)
-    list(APPEND CRANE_UNIT_TEST_TARGETS pmix_state_test)
+    list(APPEND CRANE_UNIT_TEST_TARGETS pmix_test)
 endif ()
 if (TARGET misc_bpf_device_test)
     list(APPEND CRANE_UNIT_TEST_TARGETS misc_bpf_device_test)

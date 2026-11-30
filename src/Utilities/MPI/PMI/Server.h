@@ -22,7 +22,7 @@
 #include <functional>
 #include <memory>
 
-#include "../../Runtime.h"
+#include "Runtime.h"
 
 namespace pmi {
 
@@ -48,5 +48,7 @@ class Server {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+std::unique_ptr<mpi::Runtime> CreateRuntime();
 
 }  // namespace pmi
