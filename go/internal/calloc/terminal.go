@@ -95,6 +95,15 @@ func (t *terminal) run(shellPath string, jobID uint32, cancel <-chan bool) (err 
 	go func() { exited <- process.Wait() }()
 	var killTimer *time.Timer
 	var killDeadline <-chan time.Time
+	var cancellationErr error
+	startCancellation := func(sig syscall.Signal) {
+		_ = syscall.Kill(-process.Process.Pid, sig)
+		if killTimer == nil {
+			cancellationErr = fmt.Errorf("shell cancelled by %s", sig)
+			killTimer = time.NewTimer(2 * time.Second)
+			killDeadline = killTimer.C
+		}
+	}
 	defer func() {
 		if killTimer != nil {
 			killTimer.Stop()
@@ -103,16 +112,24 @@ func (t *terminal) run(shellPath string, jobID uint32, cancel <-chan bool) (err 
 	for {
 		select {
 		case err := <-exited:
-			return err
+			if cancellationErr != nil {
+				// The shell can exit before descendants that ignored the signal.
+				// Finish cancelling its process group before stopping the timer.
+				_ = syscall.Kill(-process.Process.Pid, syscall.SIGKILL)
+			}
+			return errors.Join(err, cancellationErr)
 		case <-cancel:
 			cancel = nil
 			// Include commands running under a non-interactive shell. Bound
 			// cancellation even if the shell ignores SIGHUP.
-			_ = syscall.Kill(-process.Process.Pid, syscall.SIGHUP)
-			killTimer = time.NewTimer(2 * time.Second)
-			killDeadline = killTimer.C
+			startCancellation(syscall.SIGHUP)
 		case sig := <-signals:
-			_ = syscall.Kill(-process.Process.Pid, sig.(syscall.Signal))
+			switch sig {
+			case syscall.SIGHUP, syscall.SIGTERM:
+				startCancellation(sig.(syscall.Signal))
+			default:
+				_ = syscall.Kill(-process.Process.Pid, sig.(syscall.Signal))
+			}
 		case <-killDeadline:
 			_ = syscall.Kill(-process.Process.Pid, syscall.SIGKILL)
 			killDeadline = nil

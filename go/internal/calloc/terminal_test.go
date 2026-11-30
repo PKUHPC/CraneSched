@@ -3,10 +3,13 @@ package calloc
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -16,6 +19,105 @@ import (
 	"github.com/pkg/term/termios"
 	"golang.org/x/sys/unix"
 )
+
+func waitForShellPID(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("shell did not become ready: %s", path)
+	return 0
+}
+
+func TestTerminalCancellationCleansProcessGroup(t *testing.T) {
+	for _, name := range []string{"server_cancel", "sigterm", "sighup"} {
+		t.Run(name, func(t *testing.T) {
+			oldStdin := os.Stdin
+			defer func() { os.Stdin = oldStdin }()
+			input, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer input.Close()
+			defer writer.Close()
+			os.Stdin = input
+			dir := t.TempDir()
+			parentFile, childFile := filepath.Join(dir, "parent"), filepath.Join(dir, "child")
+			script := fmt.Sprintf("echo $$ > '%s'\n/bin/sh -c 'trap \"\" HUP TERM; echo $$ > \"%s\"; exec sleep 30'\n", parentFile, childFile)
+			if _, err := writer.WriteString(script); err != nil {
+				t.Fatal(err)
+			}
+			writer.Close()
+			terminal, err := prepareTerminal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cancel := make(chan bool, 1)
+			done := make(chan struct{})
+			var runErr error
+			go func() { runErr = terminal.run("/bin/sh", 42, cancel); close(done) }()
+			defer func() {
+				if data, err := os.ReadFile(parentFile); err == nil {
+					if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+						_ = syscall.Kill(-pid, syscall.SIGKILL)
+					}
+				}
+				select {
+				case cancel <- true:
+				default:
+				}
+				<-done
+			}()
+			child := waitForShellPID(t, childFile)
+			switch name {
+			case "server_cancel":
+				cancel <- true
+			case "sigterm":
+				err = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+			case "sighup":
+				err = syscall.Kill(os.Getpid(), syscall.SIGHUP)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(4 * time.Second):
+				t.Fatal("cancelled shell did not exit")
+			}
+			if runErr == nil {
+				t.Fatal("cancellation reported success")
+			}
+			// A killed orphan may remain a zombie until PID 1 reaps it.
+			deadline := time.Now().Add(time.Second)
+			for {
+				data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", child))
+				if os.IsNotExist(err) {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				fields := strings.Fields(string(data))
+				if len(fields) > 2 && fields[2] == "Z" {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("child survived cancellation: %s", data)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
 
 func TestTerminalPTYHelper(t *testing.T) {
 	shell := os.Getenv("CALLOC_TEST_SHELL")

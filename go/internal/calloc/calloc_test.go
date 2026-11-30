@@ -7,7 +7,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -62,8 +64,9 @@ func (s *allocationServer) CallocStream(stream protos.CraneForeD_CallocStreamSer
 // Exercise the real shell and client state machine: failures after allocation
 // must complete the server handshake before being returned to the caller.
 func TestAllocationShellCleanup(t *testing.T) {
-	for _, name := range []string{"pipe", "completion_race", "start_failure", "shell_failure", "disconnect"} {
+	for _, name := range []string{"pipe", "completion_race", "start_failure", "shell_failure", "disconnect", "sigterm_ignored", "sighup_ignored", "sigterm_exit_zero"} {
 		t.Run(name, func(t *testing.T) {
+			terminating := strings.HasPrefix(name, "sigterm_") || strings.HasPrefix(name, "sighup_")
 			dir := t.TempDir()
 			listener, err := net.Listen("unix", filepath.Join(dir, "cfored.sock"))
 			if err != nil {
@@ -100,12 +103,45 @@ func TestAllocationShellCleanup(t *testing.T) {
 			if name == "disconnect" {
 				script = "sleep 30\n"
 			}
+			if terminating {
+				script = fmt.Sprintf("trap '' TERM HUP\necho $$ > '%s'\nexec sleep 30\n", marker)
+				if name == "sigterm_exit_zero" {
+					script = fmt.Sprintf("trap 'exit 0' TERM\necho $$ > '%s'\nwhile :; do :; done\n", marker)
+				}
+			}
 			if _, err := writer.WriteString(script); err != nil {
 				t.Fatal(err)
 			}
 			writer.Close()
-			err = StartCallocStream(&protos.JobToCtld{})
-			if (err != nil) != (name == "start_failure" || name == "shell_failure" || name == "disconnect") {
+			if terminating {
+				done := make(chan struct{})
+				go func() { err = StartCallocStream(&protos.JobToCtld{}); close(done) }()
+				defer func() {
+					if data, readErr := os.ReadFile(marker); readErr == nil {
+						if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data))); parseErr == nil && pid > 0 {
+							_ = syscall.Kill(-pid, syscall.SIGKILL)
+						}
+					}
+					gVars.globalCtxCancel()
+					<-done
+				}()
+				waitForShellPID(t, marker)
+				sig := syscall.SIGTERM
+				if name == "sighup_ignored" {
+					sig = syscall.SIGHUP
+				}
+				if signalErr := syscall.Kill(os.Getpid(), sig); signalErr != nil {
+					t.Fatal(signalErr)
+				}
+				select {
+				case <-done:
+				case <-time.After(4 * time.Second):
+					t.Fatal("termination signal did not release the allocation")
+				}
+			} else {
+				err = StartCallocStream(&protos.JobToCtld{})
+			}
+			if (err != nil) != (name == "start_failure" || name == "shell_failure" || name == "disconnect" || terminating) {
 				t.Fatalf("unexpected result: %v", err)
 			}
 			if name == "disconnect" {
@@ -114,7 +150,7 @@ func TestAllocationShellCleanup(t *testing.T) {
 			select {
 			case completion := <-backend.completion:
 				want := protos.JobStatus_Completed
-				if name == "start_failure" || name == "shell_failure" {
+				if name == "start_failure" || name == "shell_failure" || terminating {
 					want = protos.JobStatus_Cancelled
 				}
 				if completion == nil || completion.JobId != 42 || completion.StepId != 1 || completion.Status != want {
