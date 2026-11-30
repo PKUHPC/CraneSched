@@ -470,14 +470,11 @@ class DedicatedResourceAllocator {
       CgroupInterface* cg);
 };
 
-// Allocates cgroup resources from ResourceInNodeV3:
-// CPU quota, memory limits, and GRES device access.
-// Note: cpuset is managed by CpuPoolManager separately.
 class ResourceInNodeV3Allocator {
  public:
-  // Task cgroups pass false here so they inherit the parent step policy.
   static bool Allocate(const ResourceInNodeV3& resource, CgroupInterface* cg,
-                       bool apply_device_policy = true);
+                       bool apply_device_policy = true,
+                       bool write_cpuset = true);
 };
 
 enum class StepSubgroup { None, System, User };
@@ -502,6 +499,8 @@ struct CgroupPathInfo {
   //   v2: always "" (cpuset is in unified hierarchy, no separate migration)
   std::string cpuset_cg_str;
 };
+
+enum class CgroupLevel : uint8_t { JOB, STEP, TASK };
 
 class CgroupManager {
  public:
@@ -551,8 +550,7 @@ class CgroupManager {
   static CraneExpected<std::unique_ptr<CgroupInterface>> AllocateAndGetCgroup(
       const std::string& cgroup_str,
       const crane::grpc::ResourceInNodeV3& resource, bool recover,
-      std::uint64_t min_mem = 0U, bool is_int_job = false,
-      bool apply_device_policy = true);
+      std::uint64_t min_mem = 0U, CgroupLevel level = CgroupLevel::STEP);
   static CraneExpected<std::unique_ptr<CgroupInterface>> CreateOrOpenCgroup(
       const std::string& cgroup_str, bool retrieve);
   static CraneErrCode SetCgroupResource(

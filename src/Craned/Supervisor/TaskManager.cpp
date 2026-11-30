@@ -2521,8 +2521,7 @@ CraneErrCode ProcInstance::Prepare() {
     auto cg_expt = CgroupManager::AllocateAndGetCgroup(
         CgroupManager::CgroupStrByTaskId(g_config.JobCgStr, g_config.StepId,
                                          task_id),
-        task_resource, false, 0U, false,
-        /* apply_device_policy = */ false);
+        task_resource, false, 0U, Common::CgroupLevel::TASK);
     if (!cg_expt.has_value()) {
       CRANE_WARN("[Step #{}.{}] Failed to allocate cgroup for task #{}: {}",
                  g_config.JobId, g_config.StepId, task_id,

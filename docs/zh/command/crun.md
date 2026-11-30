@@ -67,7 +67,7 @@ crun可以运行在两种模式下：
 
 真正由容器运行时启动的任务当前忽略 CPU binding 策略，继续使用已有资源限制；即使请求携带 `threads`，也不保证执行了绑核。`--external-launcher` 暂不支持显式 CPU binding。`cores`、`sockets`、`ldoms`、`map_cpu`、`mask_cpu` 等模式暂不支持；与尚未支持的 distribution 或 CPU shape 参数组合时会报错。请使用配套版本的 CraneSched 组件；本功能暂不与旧组件协商支持能力。
 
-亲和性在 task prolog 和用户程序执行前设置，后续子进程及线程会继承该设置。应用仍可在 cgroup 允许范围内修改自身 affinity。此参数不承诺物理 core 独占或 NUMA 内存放置。cgroup v2 下，已有 task cpuset 可能已使 `none` 与 `threads` 具有相同的有效 CPU 范围。
+亲和性在 task prolog 和用户程序执行前设置，后续子进程及线程会继承该设置。应用仍可在 cgroup 允许范围内修改自身 affinity。此参数不承诺物理 core 独占或 NUMA 内存放置。在 cgroup v2 下，各 task 继承 step 的有效 cpuset。使用 `none` 时，同一 step 的 task 可以使用相同的 CPU；使用 `threads` 时，每个 task 启动时绑定到自己分配的 CPU，随后可以在 step 允许的范围内自行改绑。
 
 **--ntasks-per-node=&lt;ntasks&gt;**
 

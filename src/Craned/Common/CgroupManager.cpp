@@ -832,10 +832,12 @@ CraneExpected<std::unique_ptr<CgroupInterface>>
 CgroupManager::AllocateAndGetCgroup(
     const std::string& cgroup_str,
     const crane::grpc::ResourceInNodeV3& resource, bool recover,
-    std::uint64_t min_mem, bool is_int_job, bool apply_device_policy) {
+    std::uint64_t min_mem, CgroupLevel level) {
   // NOLINTBEGIN(readability-suspicious-call-argument)
   std::unique_ptr<CgroupInterface> cg_unique_ptr{nullptr};
   if (GetCgroupVersion() == CgConstant::CgroupVersion::CGROUP_V1) {
+    const bool is_int_job =
+        level == CgroupLevel::JOB && !resource.cpu_ids().empty();
     cg_unique_ptr = CreateOrOpen_(
         cgroup_str,
         is_int_job ? CG_V1_INT_JOB_CONTROLLERS : CG_V1_BASE_CONTROLLERS,
@@ -884,8 +886,10 @@ CgroupManager::AllocateAndGetCgroup(
                              static_cast<double>(res_v3.GetCpuSet().cpu_count));
   resource_span.SetAttribute("mem_bytes",
                              static_cast<int64_t>(res_v3.GetMemoryBytes()));
-  bool ok = ResourceInNodeV3Allocator::Allocate(res_v3, cg_unique_ptr.get(),
-                                                apply_device_policy);
+  const bool apply_device_policy = level != CgroupLevel::TASK;
+  const bool write_cpuset = level != CgroupLevel::TASK || !IsCgV2();
+  bool ok = ResourceInNodeV3Allocator::Allocate(
+      res_v3, cg_unique_ptr.get(), apply_device_policy, write_cpuset);
   resource_span.SetAttribute("elapsed_ms", MsSince(set_resource_begin));
   if (!ok)
     resource_span.SetStatus(crane::StatusCode::kError, "set_resource_failed");
@@ -981,12 +985,11 @@ CgroupManager::AllocateAndGetCgroupForJob(
     bool recover, std::uint64_t min_mem) {
   ResourceInNodeV3 res_v3(resource);
   const auto& cpu_set = res_v3.GetCpuSet();
-  bool is_integer = cpu_set.IsInteger();
 
   auto path_info = MakeCgroupPathInfo(job_id, cpu_set);
 
   auto result = AllocateAndGetCgroup(path_info.cg_str, resource, recover,
-                                     min_mem, is_integer);
+                                     min_mem, CgroupLevel::JOB);
 
   return result;
 }
@@ -2287,15 +2290,16 @@ std::string CgroupManager::FormatCpusetString_(const std::set<uint32_t>& cpus) {
 
 bool ResourceInNodeV3Allocator::Allocate(const ResourceInNodeV3& resource,
                                          CgroupInterface* cg,
-                                         bool apply_device_policy) {
+                                         bool apply_device_policy,
+                                         bool write_cpuset) {
   bool ok = true;
 
-  // CPU: cpuset for INT jobs, quota for all
   const auto& cpu_set = resource.GetCpuSet();
-  if (cpu_set.IsInteger()) {
+  if (write_cpuset && cpu_set.IsInteger()) {
     std::unordered_set<uint32_t> cpu_ids(cpu_set.core_ids.begin(),
                                          cpu_set.core_ids.end());
-    ok &= cg->SetCpuSet(cpu_ids);
+    ok = cg->SetCpuSet(cpu_ids);
+    if (!ok && CgroupManager::IsCgV2()) return false;
   }
   if (cpu_set.cpu_count > cpu_t{0}) {
     ok &= cg->SetCpuCoreLimit(static_cast<double>(cpu_set.cpu_count));
