@@ -30,9 +30,9 @@
 #include <future>
 #include <thread>
 
-#include "Protocol/Pmi1Codec.h"
-#include "Server/Server.h"
-#include "Server/State.h"
+#include "PMI/Codec.h"
+#include "PMI/Server.h"
+#include "PMI/ServerInternal.h"
 #include "StepControlClient.h"
 #include "protos/Crane.grpc.pb.h"
 #include "protos/mpi/Pmi.grpc.pb.h"

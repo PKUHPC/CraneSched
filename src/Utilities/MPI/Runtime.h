@@ -84,4 +84,8 @@ class Runtime {
 
 std::unique_ptr<Runtime> CreateRuntime(std::string_view protocol);
 
+// Replace inherited task identity while preserving module/user SDK selectors.
+void MergeLaunchEnvironment(std::unordered_map<std::string, std::string>& env,
+                            const LaunchInfo& launch);
+
 }  // namespace mpi

@@ -18,6 +18,8 @@
 
 #include "Server.h"
 
+#include <algorithm>
+
 #include "Collective/Collective.h"
 #include "Transport/PmixGrpcClient.h"
 #include "Transport/PmixGrpcServer.h"
@@ -279,5 +281,135 @@ bool PmixServer::PmixInit_() {
 }
 
 #endif
+
+#ifdef HAVE_PMIX
+pmix_status_t PmixServer::Abort(const pmix_proc_t* /*pmix_proc*/,
+                                void* /*server_object*/, int status,
+                                const char msg[], pmix_proc_t /*pmix_procs*/[],
+                                size_t /*nprocs*/, pmix_op_cbfunc_t cbfunc,
+                                void* cbdata) {
+  CRANE_WARN("PMIx Abort invoked: status={}, msg={}", status, msg);
+  // Complete pending collectives before terminating the step so PMIx shutdown
+  // cannot wait for contributions from ranks that have already exited.
+  if (m_collective_manager_) m_collective_manager_->AbortAll();
+  if (m_modex_manager_) m_modex_manager_->DrainAllRequests();
+  if (m_step_client_) m_step_client_->TerminateSteps();
+  if (cbfunc) cbfunc(PMIX_SUCCESS, cbdata);
+  return PMIX_SUCCESS;
+}
+
+pmix_status_t PmixServer::FenceNb(const pmix_proc_t procs_v2[], size_t nprocs,
+                                  const pmix_info_t info[], size_t ninfo,
+                                  char* data, size_t ndata,
+                                  pmix_modex_cbfunc_t cbfunc, void* cbdata) {
+  CRANE_DEBUG("FenceNb: nprocs={}, ndata={}", nprocs, ndata);
+
+  std::vector<pmix_proc_t> procs;
+  procs.reserve(nprocs);
+  bool collect = false;
+
+  for (size_t i = 0; i < nprocs; i++) procs.emplace_back(procs_v2[i]);
+
+  if (info != nullptr) {
+    for (size_t i = 0; i < ninfo; i++) {
+      if (strncmp(info[i].key, PMIX_COLLECT_DATA, PMIX_MAX_KEYLEN) == 0) {
+        collect = true;
+        break;
+      }
+    }
+  }
+
+  if (data == nullptr && ndata > 0) {
+    CRANE_ERROR("FenceNb: non-zero ndata={} but null data pointer", ndata);
+    cbfunc(PMIX_ERROR, nullptr, 0, cbdata, nullptr, nullptr);
+    return PMIX_ERROR;
+  }
+
+  auto* srv = this;
+  CollectiveType type = ParseCollectiveType(srv->GetFenceType());
+  if (type == CollectiveType::kInvalid) {
+    type =
+        (collect && ndata > 0) ? CollectiveType::kRing : CollectiveType::kTree;
+  }
+
+  CRANE_TRACE("FenceNb: selected collective type={}", ToString(type));
+
+  auto coll = srv->GetCollectiveManager()->GetCollective(type, procs);
+  if (!coll) {
+    CRANE_ERROR("FenceNb: failed to obtain collective object for type={}",
+                ToString(type));
+    cbfunc(PMIX_ERROR, nullptr, 0, cbdata, nullptr, nullptr);
+    return PMIX_ERROR;
+  }
+
+  std::string local_data;
+  if (data != nullptr && ndata > 0) local_data.assign(data, ndata);
+  if (!coll->Contribute(local_data, cbfunc, cbdata)) {
+    CRANE_ERROR("FenceNb: failed to contribute local data to collective");
+    cbfunc(PMIX_ERROR, nullptr, 0, cbdata, nullptr, nullptr);
+    return PMIX_ERROR;
+  }
+
+  return PMIX_SUCCESS;
+}
+
+pmix_status_t PmixServer::DModex(const pmix_proc_t* proc,
+                                 const pmix_info_t* /*info*/, size_t /*ninfo*/,
+                                 pmix_modex_cbfunc_t cbfunc, void* cbdata) {
+  if (!proc || !cbfunc) return PMIX_ERR_BAD_PARAM;
+  if (!m_modex_manager_) return PMIX_ERR_INIT;
+  CRANE_DEBUG("DModex: proc=[{}:{}]", proc->nspace, proc->rank);
+  if (!m_modex_manager_->Get(proc->nspace, static_cast<int>(proc->rank), cbfunc,
+                             cbdata)) {
+    CRANE_ERROR("DModex: Get failed for [{}:{}]", proc->nspace, proc->rank);
+    // A synchronous error leaves completion to PMIx. Only accepted requests
+    // transfer callback ownership to ModexManager.
+    return PMIX_ERROR;
+  }
+  return PMIX_SUCCESS;
+}
+#endif
+
+namespace {
+class PmixRuntime final : public mpi::Runtime {
+ public:
+  bool Init(const mpi::Config& config,
+            const crane::grpc::StepToD& step) override {
+    m_config_ = config;
+    m_nodes_.assign(step.nodelist().begin(), step.nodelist().end());
+    return m_server_.Init(config, step);
+  }
+  std::optional<mpi::LaunchInfo> PrepareTask(uint32_t rank) override {
+    auto env = m_server_.SetupFork(rank);
+    if (!env) return std::nullopt;
+    mpi::LaunchInfo launch;
+    launch.env = std::move(*env);
+    return launch;
+  }
+  bool ReceivePeers(
+      const std::vector<std::pair<CranedId, std::string>>& peers) override {
+    auto* client = m_server_.GetPmixClient();
+    if (!client) return false;
+    for (const auto& [id, port] : peers) {
+      if (id == m_config_.CranedIdOfThisNode ||
+          std::ranges::find(m_nodes_, id) == m_nodes_.end() ||
+          !m_config_.CranedIdToNodeHostname.contains(id) ||
+          !m_config_.CranedIdToNodeAddr.contains(id))
+        return false;
+    }
+    for (const auto& [id, port] : peers) client->EmplacePmixStub(id, port);
+    return true;
+  }
+  void TaskExited(uint32_t) override {}
+
+ private:
+  mpi::Config m_config_;
+  std::vector<CranedId> m_nodes_;
+  pmix::PmixServer m_server_;
+};
+}  // namespace
+std::unique_ptr<mpi::Runtime> CreateRuntime() {
+  return std::make_unique<PmixRuntime>();
+}
 
 }  // namespace pmix

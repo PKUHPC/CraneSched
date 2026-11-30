@@ -18,12 +18,31 @@
 
 #include "Runtime.h"
 
-#include "Pmix/Runtime.h"
+#include <algorithm>
+#include <array>
+
+#include "Pmix/Server.h"
 #ifdef HAVE_PMI2
-#  include "PMI/Runtime.h"
+#  include "PMI/Server.h"
 #endif
 
 namespace mpi {
+namespace {
+
+bool IsInheritedIdentityVariable(std::string_view name) {
+  static constexpr std::array<std::string_view, 12> kPmiIdentityVariables{
+      "PMI_FD",         "PMI_RANK",       "PMI_SIZE",  "PMI_JOBID",
+      "PMI_LOCAL_RANK", "PMI_LOCAL_SIZE", "PMI_PORT",  "PMI_SPAWNED",
+      "PMI_ID",         "PMIX_NAMESPACE", "PMIX_RANK", "PMIX_SERVER_URI"};
+  return std::ranges::any_of(
+      kPmiIdentityVariables, [name](std::string_view prefix) {
+        return name == prefix ||
+               (prefix == "PMIX_SERVER_URI" && name.starts_with(prefix));
+      });
+}
+
+}  // namespace
+
 std::unique_ptr<Runtime> CreateRuntime(std::string_view protocol) {
 #ifdef HAVE_PMIX
   if (protocol == kMpiTypePmix) return pmix::CreateRuntime();
@@ -33,4 +52,14 @@ std::unique_ptr<Runtime> CreateRuntime(std::string_view protocol) {
 #endif
   return nullptr;
 }
+
+void MergeLaunchEnvironment(std::unordered_map<std::string, std::string>& env,
+                            const LaunchInfo& launch) {
+  std::erase_if(env, [](const auto& item) {
+    return IsInheritedIdentityVariable(item.first);
+  });
+  for (const auto& [name, value] : launch.env)
+    env.insert_or_assign(name, value);
+}
+
 }  // namespace mpi

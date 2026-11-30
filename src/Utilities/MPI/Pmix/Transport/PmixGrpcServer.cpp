@@ -19,7 +19,7 @@
 #include "PmixGrpcServer.h"
 
 #include "Collective/Collective.h"
-#include "Modex/ModexManager.h"
+#include "ModexManager.h"
 #include "Server.h"
 #include "crane/GrpcHelper.h"
 

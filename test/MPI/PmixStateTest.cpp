@@ -22,11 +22,11 @@
 #include <barrier>
 #include <thread>
 
-#include "Callbacks.h"
-#include "Collective/CollectiveManager.h"
-#include "Modex/ModexManager.h"
-#include "Server.h"
-#include "Transport/PmixClient.h"
+#include "Pmix/Callbacks.h"
+#include "Pmix/Collective/CollectiveManager.h"
+#include "Pmix/ModexManager.h"
+#include "Pmix/Server.h"
+#include "Pmix/Transport/PmixClient.h"
 
 namespace {
 class Stub final : public pmix::PmixStub {
