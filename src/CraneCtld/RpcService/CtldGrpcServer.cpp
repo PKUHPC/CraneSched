@@ -463,7 +463,7 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
           // req to cfored and a completion req from frontend) to kick cfored
           // statemachine. If found, will send ack when process status change.
           auto termination = g_job_scheduler->TerminatePendingOrRunningIaStep(
-              payload.job_id(), payload.step_id(), payload.status());
+              payload.job_id(), payload.step_id());
           if (auto proxy = proxy_weak_ptr.lock())
             proxy->AcknowledgeCancel(payload.job_id(), payload.step_id());
           if (termination != CraneErrCode::SUCCESS)

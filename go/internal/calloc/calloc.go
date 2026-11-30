@@ -234,10 +234,6 @@ CallocStateMachineLoop:
 
 			select {
 			case terminalErr = <-terminalExitChannel:
-				if terminalErr != nil {
-					state = JobKilling
-					continue
-				}
 				request = &protos.StreamCallocRequest{
 					Type: protos.StreamCallocRequest_JOB_COMPLETION_REQUEST,
 					Payload: &protos.StreamCallocRequest_PayloadJobCompleteReq{

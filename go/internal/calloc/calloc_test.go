@@ -149,11 +149,7 @@ func TestAllocationShellCleanup(t *testing.T) {
 			}
 			select {
 			case completion := <-backend.completion:
-				want := protos.JobStatus_Completed
-				if name == "start_failure" || name == "shell_failure" || terminating {
-					want = protos.JobStatus_Cancelled
-				}
-				if completion == nil || completion.JobId != 42 || completion.StepId != 1 || completion.Status != want {
+				if completion == nil || completion.JobId != 42 || completion.StepId != 1 {
 					t.Fatalf("wrong completion: %v", completion)
 				}
 			default:

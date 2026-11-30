@@ -3,6 +3,7 @@ package calloc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -100,7 +101,7 @@ func TestTerminalCancellationCleansProcessGroup(t *testing.T) {
 			deadline := time.Now().Add(time.Second)
 			for {
 				data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", child))
-				if os.IsNotExist(err) {
+				if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
 					break
 				}
 				if err != nil {

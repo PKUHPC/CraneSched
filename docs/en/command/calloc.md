@@ -12,7 +12,7 @@ printf 'crun hostname\n' | calloc -N 1 -c 1 -t 0:3:0
 
 The allocation is released when the shell exits, including when the shell cannot start or returns an error. Shell errors make calloc exit with a nonzero status after the release handshake.
 
-Sending `SIGTERM` or `SIGHUP` to calloc cancels the allocation. The signal is forwarded to the shell's process group, which is forcibly terminated after two seconds if the shell does not exit. If the shell exits earlier during cancellation, any remaining processes in that group are killed before the release handshake. A shell that handles the termination signal and exits successfully still counts as cancellation.
+Sending `SIGTERM` or `SIGHUP` to calloc stops the local shell and releases the allocation. The signal is forwarded to the shell's process group, which is forcibly terminated after two seconds if the shell does not exit. If the shell exits earlier during cancellation, any remaining processes in that group are killed before the release handshake.
 
 !!! tip
     Exiting the calloc shell will terminate the allocation and release the resources.

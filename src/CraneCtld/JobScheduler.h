@@ -1310,9 +1310,8 @@ class JobScheduler {
   crane::grpc::ExecInContainerStepReply ExecInContainerStep(
       const crane::grpc::ExecInContainerStepRequest& request);
 
-  CraneErrCode TerminatePendingOrRunningIaStep(
-      job_id_t job_id, step_id_t step_id,
-      crane::grpc::JobStatus completion_status = crane::grpc::Invalid) {
+  CraneErrCode TerminatePendingOrRunningIaStep(job_id_t job_id,
+                                               step_id_t step_id) {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -1344,8 +1343,7 @@ class JobScheduler {
       if (step->type == crane::grpc::Interactive) {
         auto& meta = step->ia_meta.value();
         bool cancelled_on_front_end =
-            meta.has_been_cancelled_on_front_end.load() ||
-            completion_status == crane::grpc::Cancelled;
+            meta.has_been_cancelled_on_front_end.load();
         meta.has_been_cancelled_on_front_end = true;
         if (step->Status() == crane::grpc::JobStatus::Pending) {
           m_cancel_job_queue_.enqueue(

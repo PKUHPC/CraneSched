@@ -39,7 +39,7 @@ func TestCallocDisconnectReleasesAllocation(t *testing.T) {
 				t.Helper()
 				r := receiveTest(t, c.requests)
 				p := r.GetPayloadJobCompleteReq()
-				if r.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST || p.JobId != 7001 || p.StepId != 1 || p.InteractiveType != protos.InteractiveJobType_Calloc || p.Status != protos.JobStatus_Cancelled {
+				if r.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST || p.JobId != 7001 || p.StepId != 1 || p.InteractiveType != protos.InteractiveJobType_Calloc {
 					t.Fatalf("wrong cleanup: %v", r)
 				}
 			}

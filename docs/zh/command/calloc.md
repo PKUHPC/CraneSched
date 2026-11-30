@@ -12,7 +12,7 @@ printf 'crun hostname\n' | calloc -N 1 -c 1 -t 0:3:0
 
 shell 退出、启动失败或返回错误时都会释放分配。shell 出错时，calloc 在完成释放握手后以非零状态退出。
 
-向 calloc 发送 `SIGTERM` 或 `SIGHUP` 会取消分配。信号会转发给 shell 所在进程组；若 shell 两秒内未退出，则强制终止该进程组。取消过程中 shell 提前退出时，也会在释放握手前强制终止同组的剩余进程。即使 shell 捕获终止信号后正常退出，本次分配仍按取消处理。
+向 calloc 发送 `SIGTERM` 或 `SIGHUP` 会终止本地 shell 并释放分配。信号会转发给 shell 所在进程组；若 shell 两秒内未退出，则强制终止该进程组。取消过程中 shell 提前退出时，也会在释放握手前强制终止同组的剩余进程。
 
 !!! tip
     退出 calloc shell 将终止分配并释放资源。

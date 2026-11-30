@@ -1098,7 +1098,7 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
     step->SetConfiguringNodes({"node"});
     step->SetPendingFinalStatus(crane::grpc::Invalid);
     step->ia_meta.emplace();
-    step->ia_meta->has_been_cancelled_on_front_end = false;
+    step->ia_meta->has_been_cancelled_on_front_end = GetParam();
     bool acknowledged = false;
     step->ia_meta->cb_step_cancel = [](auto) {
       FAIL() << "Frontend already completed";
@@ -1109,17 +1109,13 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
     job->AddStep(std::move(step));
     auto& scheduler = *g_job_scheduler;
     scheduler.m_running_job_map_.emplace(42, std::move(job));
-    ASSERT_EQ(scheduler.TerminatePendingOrRunningIaStep(
-                  42, 2,
-                  GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed),
+    ASSERT_EQ(scheduler.TerminatePendingOrRunningIaStep(42, 2),
               CraneErrCode::SUCCESS);
     EXPECT_FALSE(acknowledged);
     EXPECT_EQ(current->PendingFinalStatus(),
               GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed);
     // A duplicate request must preserve the first completion result.
-    ASSERT_EQ(scheduler.TerminatePendingOrRunningIaStep(
-                  42, 2,
-                  GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed),
+    ASSERT_EQ(scheduler.TerminatePendingOrRunningIaStep(42, 2),
               CraneErrCode::SUCCESS);
     EXPECT_EQ(current->PendingFinalStatus(),
               GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed);
@@ -1154,7 +1150,8 @@ TEST_P(InteractiveStepCompletionTest, ReleasesBeforeSupervisorReady) {
 
 INSTANTIATE_TEST_SUITE_P(FrontendExit, InteractiveStepCompletionTest,
                          ::testing::Bool(), [](const auto& info) {
-                           return info.param ? "Cancelled" : "Completed";
+                           return info.param ? "ServerCancelled"
+                                             : "ShellExited";
                          });
 
 }  // namespace Ctld
