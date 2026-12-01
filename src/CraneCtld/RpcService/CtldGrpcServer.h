@@ -664,6 +664,7 @@ class CtldServer {
   std::unique_ptr<Server> m_internal_server_;
 
   friend class CtldForInternalServiceImpl;
+  friend class CforedStreamTest;
 
   // external
   std::unique_ptr<CraneCtldServiceImpl> m_service_impl_;

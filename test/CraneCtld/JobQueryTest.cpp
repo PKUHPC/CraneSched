@@ -944,9 +944,9 @@ TEST_F(CranedIdOrderTest, RebuildingRanksUsesOnlyTheNewOrder) {
 
 }  // namespace
 
-namespace {
+namespace Ctld {
 
-class InteractiveStepRecoveryTest : public ::testing::TestWithParam<int> {
+class CforedStreamTest : public ::testing::Test {
  protected:
   void SetUp() override {
     g_config.PriorityConfig.Type = Ctld::Config::Priority::Basic;
@@ -971,10 +971,72 @@ class InteractiveStepRecoveryTest : public ::testing::TestWithParam<int> {
     g_job_scheduler.reset();
   }
 
+  void InvalidateWriter() {
+    controller_.GetStreamProxy("login")->WithWriter(
+        [](CforedStreamWriter& writer) { writer.Invalidate(); });
+  }
+
   Ctld::CtldServer controller_;
   std::unique_ptr<Ctld::CtldForInternalServiceImpl> service_;
   std::unique_ptr<grpc::Server> server_;
   std::unique_ptr<crane::grpc::CraneCtldForInternal::Stub> stub_;
+};
+
+TEST_F(CforedStreamTest, ReplaysFailedCompletionAckOnce) {
+  crane::grpc::StreamCforedRequest registration;
+  registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+  registration.mutable_payload_cfored_reg()->set_cfored_name("login");
+  crane::grpc::StreamCforedRequest barrier;
+  barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
+  barrier.mutable_payload_step_meta_req()->set_job_id(999);
+  barrier.mutable_payload_step_meta_req()->set_step_id(999);
+
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    grpc::ClientContext connection;
+    connection.set_deadline(std::chrono::system_clock::now() +
+                            std::chrono::seconds(5));
+    auto stream = stub_->CforedStream(&connection);
+    ASSERT_TRUE(stream->Write(registration));
+    crane::grpc::StreamCtldReply reply;
+    ASSERT_TRUE(stream->Read(&reply));
+    ASSERT_EQ(reply.type(),
+              crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+    if (attempt == 0) {
+      ASSERT_TRUE(stream->Write(barrier));
+      ASSERT_TRUE(stream->Read(&reply));
+      ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
+      // Force the handler's ACK write to fail without depending on transport
+      // buffering. The following metadata request makes the server close the
+      // stream, proving it has processed the completion before reconnecting.
+      InvalidateWriter();
+      crane::grpc::StreamCforedRequest completion;
+      completion.set_type(
+          crane::grpc::StreamCforedRequest::JOB_COMPLETION_REQUEST);
+      completion.mutable_payload_job_complete_req()->set_job_id(42);
+      completion.mutable_payload_job_complete_req()->set_step_id(2);
+      ASSERT_TRUE(stream->Write(completion));
+      ASSERT_TRUE(stream->Write(barrier));
+      EXPECT_FALSE(stream->Read(&reply));
+      EXPECT_TRUE(stream->Finish().ok());
+      continue;
+    }
+    ASSERT_TRUE(stream->Write(barrier));
+    ASSERT_TRUE(stream->Read(&reply));
+    if (attempt == 1) {
+      ASSERT_EQ(reply.type(),
+                crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
+      EXPECT_EQ(reply.payload_job_completion_ack().job_id(), 42);
+      EXPECT_EQ(reply.payload_job_completion_ack().step_id(), 2);
+      ASSERT_TRUE(stream->Read(&reply));
+    }
+    EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
+    connection.TryCancel();
+    stream->Finish();
+  }
+}
+
+class InteractiveStepRecoveryTest : public CforedStreamTest,
+                                    public ::testing::WithParamInterface<int> {
 };
 
 TEST_P(InteractiveStepRecoveryTest, NotifiesFrontendAcrossReconnect) {
@@ -1091,7 +1153,7 @@ INSTANTIATE_TEST_SUITE_P(RestoredStep, InteractiveStepRecoveryTest,
                                               "AlreadyCompleting"}[info.param]);
                          });
 
-}  // namespace
+}  // namespace Ctld
 
 namespace Ctld {
 

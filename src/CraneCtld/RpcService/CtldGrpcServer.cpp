@@ -470,12 +470,12 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
             state = StreamState::kWaitReConnect;
             break;
           }
-          if (auto proxy = proxy_weak_ptr.lock())
+          auto proxy = proxy_weak_ptr.lock();
+          if (proxy)
             proxy->AcknowledgeCancel(payload.job_id(), payload.step_id());
-          if (termination != CraneErrCode::SUCCESS)
-            stream_writer->WriteJobCompletionAckReply(payload.job_id(),
-                                                      payload.step_id());
-          else {
+          if (termination != CraneErrCode::SUCCESS) {
+            if (proxy) proxy->Complete(payload.job_id(), payload.step_id());
+          } else {
             CRANE_TRACE(
                 "[Step #{}.{}] Termination succeeded. "
                 "Leave JobCompletionAck to JobStatusChange.",
