@@ -89,8 +89,12 @@ func timeLimit(t *durationpb.Duration) v45.Number[v45.Int32] {
 	return v45.Numeric[v45.Int32](uint64(max(0, t.Seconds)+59)/60, false, t.Seconds >= util.MaxJobTimeLimit)
 }
 
-func (r row) paths(expand bool) (in, out, errout string) {
-	return r.ioPath("StdIn", expand), r.ioPath("StdOut", expand), r.ioPath("StdErr", expand)
+func (r row) reportPath(field string) (raw string, expanded *string) {
+	raw, _ = r.ioPath(field, false)
+	if value, ok := r.ioPath(field, true); ok {
+		expanded = &value
+	}
+	return raw, expanded
 }
 
 func jobReport(r row, o *options) v45.QueueJob {
@@ -178,8 +182,9 @@ func jobReport(r row, o *options) v45.QueueJob {
 	if len(j.DependencyStatus.GetPending()) > 0 {
 		result.Dependency, _ = r.value("Dependency", o)
 	}
-	result.StandardInput, result.StandardOutput, result.StandardError = r.paths(false)
-	result.StdinExpanded, result.StdoutExpanded, result.StderrExpanded = r.paths(true)
+	result.StandardInput, result.StdinExpanded = r.reportPath("StdIn")
+	result.StandardOutput, result.StdoutExpanded = r.reportPath("StdOut")
+	result.StandardError, result.StderrExpanded = r.reportPath("StdErr")
 	if rv := j.ReqTotalResView; rv != nil {
 		result.TRESReqStr = new(resourceTRES(rv, j.NodeNum, true))
 		if j.NodeNum != 0 {
@@ -282,7 +287,8 @@ func stepReport(r row, o *options) v45.QueueStep {
 		result.TRES.Allocation = new("")
 		result.Time.Limit = v45.Numeric[v45.Int32](0, false, true)
 	}
-	result.Stdin, result.Stdout, result.Stderr = r.paths(false)
-	result.StdinExpanded, result.StdoutExpanded, result.StderrExpanded = r.paths(true)
+	result.Stdin, result.StdinExpanded = r.reportPath("StdIn")
+	result.Stdout, result.StdoutExpanded = r.reportPath("StdOut")
+	result.Stderr, result.StderrExpanded = r.reportPath("StdErr")
 	return result
 }

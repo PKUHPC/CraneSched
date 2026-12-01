@@ -208,9 +208,9 @@ type QueueJob struct {
 	StandardInput            string                        `json:"standard_input" description:"Path to stdin file"`
 	StandardOutput           string                        `json:"standard_output" description:"Path to stdout file"`
 	StandardError            string                        `json:"standard_error" description:"Path to stderr file"`
-	StdinExpanded            string                        `json:"stdin_expanded" description:"Job stdin with expanded fields"`
-	StdoutExpanded           string                        `json:"stdout_expanded" description:"Job stdout with expanded fields"`
-	StderrExpanded           string                        `json:"stderr_expanded" description:"Job stderr with expanded fields"`
+	StdinExpanded            *string                       `json:"stdin_expanded" description:"Job stdin with expanded fields"`
+	StdoutExpanded           *string                       `json:"stdout_expanded" description:"Job stdout with expanded fields"`
+	StderrExpanded           *string                       `json:"stderr_expanded" description:"Job stderr with expanded fields"`
 	SubmitTime               *Number[uint64]               `json:"submit_time" description:"Time when the job was submitted (UNIX timestamp) (UNIX timestamp or time string recognized by Slurm (e.g., '[MM/DD[/YY]-]HH:MM[:SS]'); may also be infinite or unset) (64 bit integer number with flags)"`
 	SubmitLine               string                        `json:"submit_line" description:"Job submit line (e.g. 'sbatch -N3 job.sh job_arg'"`
 	SuspendTime              Number[uint64]                `json:"suspend_time" description:"Time the job was last suspended or resumed (UNIX timestamp) (UNIX timestamp or time string recognized by Slurm (e.g., '[MM/DD[/YY]-]HH:MM[:SS]'); may also be infinite or unset) (64 bit integer number with flags)" report:"-"`
@@ -317,9 +317,9 @@ type QueueStep struct {
 	Stderr         string         `json:"stderr" description:"Step stderr file path"`
 	Stdin          string         `json:"stdin" description:"Step stdin file path"`
 	Stdout         string         `json:"stdout" description:"Step stdout file path"`
-	StdinExpanded  string         `json:"stdin_expanded" description:"Step stdin with expanded fields"`
-	StdoutExpanded string         `json:"stdout_expanded" description:"Step stdout with expanded fields"`
-	StderrExpanded string         `json:"stderr_expanded" description:"Step stderr with expanded fields"`
+	StdinExpanded  *string        `json:"stdin_expanded" description:"Step stdin with expanded fields"`
+	StdoutExpanded *string        `json:"stdout_expanded" description:"Step stdout with expanded fields"`
+	StderrExpanded *string        `json:"stderr_expanded" description:"Step stderr with expanded fields"`
 	SubmitLine     *string        `json:"submit_line" description:"Full command used to submit the step"`
 	Task           QueueStepTask  `json:"task" report:"-"`
 	User           string         `json:"user" description:"User ID that owns the step"`

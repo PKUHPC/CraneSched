@@ -196,8 +196,8 @@ func TestStepReportsUseStepPatternsAndEffectiveGRES(t *testing.T) {
 	job := &pb.JobInfo{JobId: 42, Name: "batch", Type: pb.JobType_Batch, GresPerNode: gres("A", 2)}
 	step := &pb.StepInfo{StepId: 2, StepType: pb.StepType_COMMON, Cwd: "/work/%x", CranedList: "n[2-3]", IoMeta: &pb.IoMeta{OutputFilePattern: "rel-%J-%4j-%s-%N"}}
 	r := row{job: job, step: step}
-	if raw, expanded := r.ioPath("StdOut", false), r.ioPath("StdOut", true); raw != "rel-%J-%4j-%s-%N" || expanded != "/work/%x/rel-42.0-0042-0-n2" {
-		t.Fatalf("raw %q, expanded %q", raw, expanded)
+	if raw, expanded := r.reportPath("StdOut"); raw != "rel-%J-%4j-%s-%N" || expanded == nil || *expanded != "/work/%x/rel-42.0-0042-0-n2" {
+		t.Fatalf("unexpected raw or expanded StdOut: %q, %v", raw, expanded)
 	}
 	for _, tc := range []struct {
 		kind    pb.StepType

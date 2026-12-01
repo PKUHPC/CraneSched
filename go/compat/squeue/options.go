@@ -293,7 +293,14 @@ func parse(args []string, env map[string]string, diag io.Writer) (*options, erro
 	if err := o.selectIDs(); err != nil {
 		return nil, err
 	}
-	if err := o.selectStates(values["states"]); err != nil {
+	states, explicitStates := values["states"]
+	if !explicitStates && !(o.onlyState && o.serializer != "") {
+		states = "pending,running,suspended,completing,configuring"
+		if o.start {
+			states = "pending"
+		}
+	}
+	if err := o.selectStates(states); err != nil {
 		return nil, err
 	}
 
@@ -303,6 +310,9 @@ func parse(args []string, env map[string]string, diag io.Writer) (*options, erro
 	if o.steps {
 		o.req.FilterJobNames, o.req.FilterAccounts, o.req.FilterQos, o.req.FilterLicenses = nil, nil, nil, nil
 	} else {
+		if explicitStates && len(o.states) == 0 && !strings.EqualFold(states, "all") {
+			o.emptyFilter = true
+		}
 		o.req.FilterStates = o.states
 		o.req.FilterUids = o.users
 		o.req.OmitSteps = true
@@ -388,16 +398,6 @@ func (o *options) selectIDs() error {
 func (o *options) selectStates(val string) error {
 	if strings.EqualFold(val, "all") {
 		return nil
-	}
-	if val == "" {
-		if o.onlyState && o.serializer != "" {
-			return nil
-		}
-		if o.start {
-			val = "pending"
-		} else {
-			val = "pending,running,suspended,completing,configuring"
-		}
 	}
 	for _, input := range list(val) {
 		key := strings.ToUpper(input)

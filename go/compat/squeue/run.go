@@ -356,23 +356,50 @@ func (o *options) matchesStep(r row) bool {
 	})
 }
 
-// Slurm visits a record once per matching input selector. Multiple selectors
-// can refer to the same pending array bitmap.
+func containsArrayTask(spec *pb.ArraySpec, id uint32) bool {
+	return spec != nil && id >= spec.Start && id <= spec.End && (id-spec.Start)%max(1, spec.GetStride()) == 0
+}
+
+// Crane returns records in job ID order. Slurm splits off each child in the
+// pending record's list slot and appends the remaining bitmap at the tail.
 func (o *options) selectedStateRecords(jobs []*pb.JobInfo) []*pb.JobInfo {
 	if len(o.req.FilterJobIds) == 0 {
-		return jobs
+		ordered := slices.Clone(jobs)
+		pendingSlot := make(map[uint32]int)
+		for i, j := range jobs {
+			if j.ArraySpec != nil {
+				pendingSlot[j.JobId] = i
+			} else if a := j.ArrayTask; a != nil {
+				if slot, ok := pendingSlot[a.ArrayJobId]; ok {
+					ordered[slot], ordered[i] = j, ordered[slot]
+					pendingSlot[a.ArrayJobId] = i
+				}
+			}
+		}
+		return ordered
+	}
+
+	byID := make(map[uint32]*pb.JobInfo, len(jobs))
+	children := make(map[uint32][]*pb.JobInfo)
+	for _, j := range jobs {
+		byID[j.JobId] = j
+		if a := j.ArrayTask; a != nil {
+			children[a.ArrayJobId] = append(children[a.ArrayJobId], j)
+		}
 	}
 	var selected []*pb.JobInfo
 	for _, sel := range o.req.FilterJobIds {
-		for _, j := range jobs {
-			match := matchesJob(j, sel)
-			if spec := j.ArraySpec; spec != nil && sel.ArrayTaskId != nil && sel.JobId == j.JobId {
-				i := *sel.ArrayTaskId
-				match = i >= spec.Start && i <= spec.End && (i-spec.Start)%max(1, spec.GetStride()) == 0
+		// A named array is visited through Slurm's child index, newest
+		// materialized child first, followed by the remaining bitmap.
+		group := children[sel.JobId]
+		for i := len(group) - 1; i >= 0; i-- {
+			child := group[i]
+			if sel.ArrayTaskId == nil || *sel.ArrayTaskId == child.ArrayTask.TaskId {
+				selected = append(selected, child)
 			}
-			if match {
-				selected = append(selected, j)
-			}
+		}
+		if j := byID[sel.JobId]; j != nil && (sel.ArrayTaskId == nil || containsArrayTask(j.ArraySpec, *sel.ArrayTaskId)) {
+			selected = append(selected, j)
 		}
 	}
 	return selected
@@ -473,13 +500,15 @@ func (o *options) rows(reply *pb.QueryJobsInfoReply) ([]row, error) {
 					continue
 				}
 				if sel.ArrayTaskId == nil {
-					allTasks = true
-					break
+					// A whole-array selector wins only if it is the first match.
+					if len(indexes) == 0 {
+						allTasks = true
+						break
+					}
+					continue
 				}
-				i := *sel.ArrayTaskId
-				spec := j.ArraySpec
-				if i >= spec.Start && i <= spec.End && (i-spec.Start)%max(1, spec.GetStride()) == 0 {
-					indexes = append(indexes, i)
+				if containsArrayTask(j.ArraySpec, *sel.ArrayTaskId) {
+					indexes = append(indexes, *sel.ArrayTaskId)
 				}
 			}
 			if !allTasks {

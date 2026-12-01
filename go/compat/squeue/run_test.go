@@ -180,6 +180,9 @@ func TestQueueTextOutput(t *testing.T) {
 		{"reservation list", []string{"-h", "-R", `"other,Maint[01-02,04]"`, "-o", "%i|%v"}, nil, "8|Maint01\n", ""},
 		{"empty account matches no jobs", []string{"-h", "-A", "", "-o", "%i"}, nil, "", ""},
 		{"empty environment partition matches no jobs", []string{"-h", "-o", "%i"}, []string{"SQUEUE_PARTITION="}, "", ""},
+		{"empty state list", []string{"-hj8", "-t", "", "-o", "%i"}, nil, "", ""},
+		{"empty state environment in state text", []string{"--only-job-state", "-hj8", "-o", "%i"}, []string{"SQUEUE_STATES="}, "", ""},
+		{"nonempty state overrides empty environment", []string{"-hj8", "-t", "R", "-o", "%i"}, []string{"SQUEUE_STATES="}, "8\n", ""},
 		{"empty reservation selects no jobs", []string{"-h", "--reservation=", "-o", "%i"}, nil, "", ""},
 		{"single job in reservation", []string{"-hj8", "-R", "Maint01", "-o", "%i"}, nil, "8\n", ""},
 		{"reservation case mismatch on single job", []string{"-hj8", "-R", "maint01", "-o", "%i"}, nil, "", ""},
@@ -419,6 +422,10 @@ func TestPendingArraySelection(t *testing.T) {
 	}{
 		{[]string{"-j42"}, []string{"42_[1,3,5%1]"}},
 		{[]string{"-j42_3,42_5"}, []string{"42_[3,5]"}},
+		{[]string{"-j42_3,42,42_5"}, []string{"42_[3,5]"}},
+		{[]string{"-j42_2,42,42_5"}, []string{"42_[1,3,5%1]"}},
+		{[]string{"--only-job-state", "-j42_3,42"}, []string{"42_3", "42_3"}},
+		{[]string{"--only-job-state", "-j42,42_3"}, []string{"42_[1,3,5]", "42_[1,3,5]"}},
 		{[]string{"-r", "-j42_3,42_5"}, []string{"42_3", "42_5"}},
 		{[]string{"-j42_2"}, nil},
 		{[]string{"-r", "--json", "-j42"}, []string{"42_[1,3,5%1]"}},
@@ -442,6 +449,42 @@ func TestPendingArraySelection(t *testing.T) {
 		}
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("%v: %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestMixedArrayStateRecordOrder(t *testing.T) {
+	parent := &pb.JobInfo{JobId: 42, ArraySpec: &pb.ArraySpec{Start: 5, End: 5}}
+	child := func(id, task uint32) *pb.JobInfo {
+		return &pb.JobInfo{JobId: id, Status: pb.JobStatus_Running, ArrayTask: &pb.ArrayTaskIdentity{ArrayJobId: 42, TaskId: task}}
+	}
+	reply := &pb.QueryJobsInfoReply{JobInfoList: []*pb.JobInfo{parent, {JobId: 43}, child(44, 1), child(45, 3)}}
+	for _, tc := range []struct {
+		selector string
+		want     []string
+	}{
+		{"", []string{"44_1", "43", "45_3", "42_5"}},
+		{"42", []string{"45_3", "44_1", "42_5"}},
+		{"42_3,42,43", []string{"45_3", "45_3", "44_1", "42_5", "43"}},
+	} {
+		args := []string{"--only-job-state", "--json"}
+		if tc.selector != "" {
+			args = append(args, "-j"+tc.selector)
+		}
+		o, err := parse(args, nil, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := o.rows(reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, r := range rows {
+			got = append(got, r.id())
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%v: rows %v, want %v", args, got, tc.want)
 		}
 	}
 }

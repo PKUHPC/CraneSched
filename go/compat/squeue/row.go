@@ -348,7 +348,10 @@ func (r row) value(f string, o *options) (string, error) {
 	case "SchedNodes":
 		return cmp.Or(utils.CompressHosts(j.ScheduledNodes), "(null)"), nil
 	case "StdIn", "StdOut", "StdErr":
-		path := r.ioPath(f, o.expand)
+		path, ok := r.ioPath(f, o.expand)
+		if !ok {
+			return "", unsupported("expanding %S (SLUID) in " + f)
+		}
 		if r.step == nil {
 			return cmp.Or(path, "(null)"), nil
 		}
@@ -608,7 +611,7 @@ func gresParts(g *pb.GresMap, sep string) []string {
 	slices.Sort(parts)
 	return parts
 }
-func (r row) ioPath(field string, expand bool) string {
+func (r row) ioPath(field string, expand bool) (string, bool) {
 	j := r.job
 	meta, cwd := j.IoMeta, j.Cwd
 	if s := r.step; s != nil {
@@ -616,7 +619,7 @@ func (r row) ioPath(field string, expand bool) string {
 	}
 
 	if r.step != nil && r.step.StepType != pb.StepType_COMMON && j.Type == pb.JobType_Batch {
-		return ""
+		return "", true
 	}
 	output := meta.GetOutputFilePattern()
 	if output == "" && j.Type == pb.JobType_Batch {
@@ -632,27 +635,31 @@ func (r row) ioPath(field string, expand bool) string {
 		pattern = meta.GetErrorFilePattern()
 	}
 	if pattern == "" {
-		return ""
+		return "", true
 	}
 	if r.step != nil && (pattern == "all" || meta == nil) {
-		return ""
+		return "", true
 	}
 	if r.step != nil && !expand {
-		return pattern
+		return pattern, true
 	}
 	relative := !path.IsAbs(pattern)
 	if expand {
-		pattern = r.expandPath(pattern)
+		expanded, ok := r.expandPath(pattern)
+		if !ok {
+			return "", false
+		}
+		pattern = expanded
 	}
 	if relative && cwd != "" {
-		return strings.TrimSuffix(cwd, "/") + "/" + pattern
+		return strings.TrimSuffix(cwd, "/") + "/" + pattern, true
 	}
-	return pattern
+	return pattern, true
 }
 
-func (r row) expandPath(pattern string) string {
+func (r row) expandPath(pattern string) (string, bool) {
 	if strings.ContainsRune(pattern, '\\') {
-		return strings.ReplaceAll(pattern, "\\", "")
+		return strings.ReplaceAll(pattern, "\\", ""), true
 	}
 	j := r.job
 	master, task := j.JobId, uint32(math.MaxUint32-1)
@@ -694,6 +701,8 @@ func (r row) expandPath(pattern string) string {
 		switch pattern[i] {
 		case '%':
 			out.WriteByte('%')
+		case 'S':
+			return "", false
 		case 'A':
 			writeNumber(master)
 		case 'a':
@@ -733,7 +742,7 @@ func (r row) expandPath(pattern string) string {
 		}
 		i++
 	}
-	return out.String()
+	return out.String(), true
 }
 
 func taskRanges(ids []uint32) string {
