@@ -156,8 +156,8 @@ func TestStateTableArrayBitmap(t *testing.T) {
 }
 
 func TestLicenseRequestAndAllocation(t *testing.T) {
-	request := &pb.LicenseRequest{Entries: []*pb.LicenseRequest_Entry{
-		{Name: "fluent", Count: 2}, {Name: "ansys", Count: 1},
+	request := &pb.LicenseRequest{Entries: []*pb.JobToCtld_License{
+		{Key: "fluent", Count: 2}, {Key: "ansys", Count: 1},
 	}}
 	for _, tc := range []struct {
 		name                   string

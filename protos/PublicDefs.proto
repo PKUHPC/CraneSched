@@ -196,12 +196,8 @@ message SubmittedJobSize {
 }
 
 message LicenseRequest {
-  message Entry {
-    string name = 1;
-    uint32 count = 2;
-  }
   // Preserve submission order: the scheduler tries alternatives from the front.
-  repeated Entry entries = 1;
+  repeated JobToCtld.License entries = 1;
   bool any_of = 2;
 }
 
@@ -257,9 +253,12 @@ message JobToCtld {
   bool hold = 38;
   google.protobuf.Timestamp begin_time = 39;
 
-  // Read only to recover job submissions persisted before LicenseRequest.
-  repeated LicenseRequest.Entry legacy_licenses = 40;
-  bool legacy_licenses_or = 41;
+  message License {
+    string key = 1;
+    uint32 count = 2;
+  }
+  repeated License licenses_count = 40;
+  bool is_licenses_or = 41;
   optional string wckey = 42;
   string submit_hostname = 43;
   string submit_dir = 44;
@@ -278,7 +277,6 @@ message JobToCtld {
   // Array submission spec for this job. Child identity is runtime-only.
   ArraySpec array_spec = 58;
   SubmittedJobSize submitted_size = 60;
-  LicenseRequest requested_licenses = 61;
 }
 
 message JobInEmbeddedDb {

@@ -538,11 +538,12 @@ func MainCalloc(cmd *cobra.Command, args []string) error {
 	}
 
 	if FlagLicenses != "" {
-		licenses, err := util.ParseLicensesString(FlagLicenses)
+		licCount, isLicenseOr, err := util.ParseLicensesString(FlagLicenses)
 		if err != nil {
 			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --licenses value '%s'", FlagLicenses))
 		}
-		job.RequestedLicenses = licenses
+		job.LicensesCount = licCount
+		job.IsLicensesOr = isLicenseOr
 	}
 
 	job.SubmitDir, err = os.Getwd()

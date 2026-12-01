@@ -1746,7 +1746,7 @@ crane::grpc::JobInfo ProjectJobForQuery(
       request->set_any_of(source.requested_licenses().any_of());
       for (const auto& entry : source.requested_licenses().entries()) {
         auto* copy = request->add_entries();
-        copy->set_name(entry.name());
+        copy->set_key(entry.key());
         copy->set_count(entry.count());
       }
     }

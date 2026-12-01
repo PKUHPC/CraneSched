@@ -137,7 +137,9 @@ struct PdJobInScheduler {
   std::vector<std::variant<PdJobInScheduler*, RnJobInScheduler*>>
       preempted_jobs;
 
-  crane::grpc::LicenseRequest requested_licenses;
+  google::protobuf::RepeatedPtrField<crane::grpc::JobToCtld::License>
+      req_licenses;
+  bool is_license_or;
   std::unordered_map<LicenseId, uint32_t> actual_licenses;
 
   std::string reason;
@@ -170,7 +172,8 @@ struct PdJobInScheduler {
         qos_priority(job->qos_priority),
         account(job->account),
         priority(job->mandated_priority),
-        requested_licenses(job->JobToCtld().requested_licenses()),
+        req_licenses(job->JobToCtld().licenses_count()),
+        is_license_or(job->JobToCtld().is_licenses_or()),
         qos(job->qos),
         username(job->Username()),
         account_chain(job->account_chain) {}

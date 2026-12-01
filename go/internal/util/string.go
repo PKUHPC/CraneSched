@@ -752,7 +752,7 @@ func CheckMailType(mailtype string) bool {
 	return true
 }
 
-func ParseLicensesString(val string) (*protos.LicenseRequest, error) {
+func ParseLicensesString(val string) ([]*protos.JobToCtld_License, bool, error) {
 	tmpStr := strings.ReplaceAll(val, " ", "")
 	var licenseVec []string
 
@@ -760,7 +760,7 @@ func ParseLicensesString(val string) (*protos.LicenseRequest, error) {
 	hasPipe := strings.Contains(tmpStr, "|")
 
 	if hasComma && hasPipe {
-		return nil, fmt.Errorf("cannot mix AND (,) and OR (|) in licenses string")
+		return nil, hasPipe, fmt.Errorf("cannot mix AND (,) and OR (|) in licenses string")
 	}
 
 	if hasPipe {
@@ -769,29 +769,29 @@ func ParseLicensesString(val string) (*protos.LicenseRequest, error) {
 		licenseVec = strings.Split(tmpStr, ",")
 	}
 
-	request := &protos.LicenseRequest{AnyOf: hasPipe}
+	var entries []*protos.JobToCtld_License
 	pattern := regexp.MustCompile(`^([a-zA-Z]+(?:@[a-zA-Z0-9_]+)?):(\d+)$`)
 
 	for _, licenseCount := range licenseVec {
 		matches := pattern.FindStringSubmatch(licenseCount)
 		if matches == nil {
-			return nil, fmt.Errorf("invalid licenses string format")
+			return nil, hasPipe, fmt.Errorf("invalid licenses string format")
 		}
 		name := matches[1]
 		count, err := strconv.ParseUint(matches[2], 10, 32)
 		if err != nil {
-			return nil, err
+			return nil, hasPipe, err
 		}
 		if count <= 0 {
-			return nil, fmt.Errorf("license count must > 0")
+			return nil, hasPipe, fmt.Errorf("license count must > 0")
 		}
-		request.Entries = append(request.Entries, &protos.LicenseRequest_Entry{
-			Name:  name,
+		entries = append(entries, &protos.JobToCtld_License{
+			Key:   name,
 			Count: uint32(count),
 		})
 	}
 
-	return request, nil
+	return entries, hasPipe, nil
 }
 
 // CheckNodeList checks a comma-separated node list or hostlist expression.

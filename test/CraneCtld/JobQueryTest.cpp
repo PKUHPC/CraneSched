@@ -242,10 +242,10 @@ JobInfo MakeJob(uint32_t id = 71, uint32_t owner = 1001,
   auto* request = job.mutable_requested_licenses();
   request->set_any_of(true);
   auto* entry = request->add_entries();
-  entry->set_name("first-license");
+  entry->set_key("first-license");
   entry->set_count(1);
   entry = request->add_entries();
-  entry->set_name("test-license");
+  entry->set_key("test-license");
   entry->set_count(2);
   job.mutable_time_limit()->set_seconds(3600);
   job.mutable_start_time()->set_seconds(100);
@@ -728,8 +728,7 @@ TEST(JobQuery, QuerySchemaRequiresExplicitFieldClassification) {
                {"max_nodes", "tasks", "tasks_per_node"});
   ExpectFields(crane::grpc::LicenseRequest::descriptor(),
                {"entries", "any_of"});
-  ExpectFields(crane::grpc::LicenseRequest::Entry::descriptor(),
-               {"name", "count"});
+  ExpectFields(crane::grpc::JobToCtld::License::descriptor(), {"key", "count"});
   ExpectFields(crane::grpc::GresMap::descriptor(), {"name_gres_map"});
   ExpectFields(crane::grpc::GresCount::descriptor(), {"total", "specified"});
   ExpectFields(crane::grpc::ArraySpec::descriptor(),

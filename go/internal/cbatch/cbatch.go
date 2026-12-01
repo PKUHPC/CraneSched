@@ -226,11 +226,12 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 		job.Qos = FlagQos
 	}
 	if cmd.Flags().Changed("licenses") {
-		licenses, err := util.ParseLicensesString(FlagLicenses)
+		licCount, isLicenseOr, err := util.ParseLicensesString(FlagLicenses)
 		if err != nil {
 			return nil, fmt.Errorf("invalid argument: --licenses value '%s'", FlagLicenses)
 		}
-		job.RequestedLicenses = licenses
+		job.LicensesCount = licCount
+		job.IsLicensesOr = isLicenseOr
 	}
 	if cmd.Flags().Changed("chdir") {
 		job.Cwd = FlagCwd
@@ -463,11 +464,12 @@ func applyScriptArgs(cmd *cobra.Command, cbatchArgs []CbatchArg, job *protos.Job
 		case "--qos", "-q":
 			job.Qos = arg.val
 		case "--licenses", "-L":
-			licenses, err := util.ParseLicensesString(arg.val)
+			licCount, isLicenseOr, err := util.ParseLicensesString(arg.val)
 			if err != nil {
 				return fmt.Errorf("invalid argument: %s value '%s' in script", arg.name, arg.val)
 			}
-			job.RequestedLicenses = licenses
+			job.LicensesCount = licCount
+			job.IsLicensesOr = isLicenseOr
 		case "-D", "--chdir":
 			job.Cwd = arg.val
 		case "--exclude", "-x":

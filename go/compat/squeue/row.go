@@ -187,7 +187,7 @@ func (r row) userName() string {
 func requestedLicenses(request *pb.LicenseRequest) string {
 	parts := make([]string, 0, len(request.GetEntries()))
 	for _, entry := range request.GetEntries() {
-		parts = append(parts, entry.Name+":"+num(entry.Count))
+		parts = append(parts, entry.Key+":"+num(entry.Count))
 	}
 	if request.GetAnyOf() {
 		return strings.Join(parts, "|")
@@ -200,9 +200,9 @@ func allocatedLicenses(job *pb.JobInfo) string {
 	remaining := maps.Clone(job.AllocatedLicenses)
 	var parts []string
 	for _, entry := range job.RequestedLicenses.GetEntries() {
-		if count, ok := remaining[entry.Name]; ok {
-			parts = append(parts, entry.Name+":"+num(count))
-			delete(remaining, entry.Name)
+		if count, ok := remaining[entry.Key]; ok {
+			parts = append(parts, entry.Key+":"+num(count))
+			delete(remaining, entry.Key)
 		}
 	}
 	// Records without submission metadata can still carry actual allocations.

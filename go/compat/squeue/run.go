@@ -712,7 +712,7 @@ func matchesLicenses(filter []string, request *pb.LicenseRequest) bool {
 		return true
 	}
 	for _, entry := range request.GetEntries() {
-		if slices.Contains(filter, entry.Name) {
+		if slices.Contains(filter, entry.Key) {
 			return true
 		}
 		if request.AnyOf {

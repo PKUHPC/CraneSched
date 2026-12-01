@@ -1936,11 +1936,12 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 	}
 
 	if FlagLicenses != "" {
-		licenses, err := util.ParseLicensesString(FlagLicenses)
+		licCount, isLicenseOr, err := util.ParseLicensesString(FlagLicenses)
 		if err != nil {
 			return util.WrapCraneErr(util.ErrorCmdArg, "Invalid argument: %s.", err)
 		}
-		job.RequestedLicenses = licenses
+		job.LicensesCount = licCount
+		job.IsLicensesOr = isLicenseOr
 	}
 	if FlagGpusPerNode != "" {
 		if setGresGpusFlag {
