@@ -890,14 +890,9 @@ bool JobScheduler::Init() {
               }
               break;
             case crane::grpc::DependencyType::AFTER_OK:
-              if (status == crane::grpc::Completed && exit_code == 0) {
-                event_time = absl::FromUnixSeconds(time_end);
-              }
-              break;
             case crane::grpc::DependencyType::AFTER_NOT_OK:
-              if (exit_code != 0) {
-                event_time = absl::FromUnixSeconds(time_end);
-              }
+              event_time = TerminalDependencyEventTime(
+                  dep_type, status, exit_code, absl::FromUnixSeconds(time_end));
               break;
             default:
               std::unreachable();
@@ -5493,12 +5488,7 @@ void JobScheduler::CleanCancelJobQueueCb_() {
 
       job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER,
                                    cancel_time);
-      job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER_ANY,
-                                   cancel_time);
-      job->TriggerDependencyEvents(crane::grpc::AFTER_OK,
-                                   absl::InfiniteFuture());
-      job->TriggerDependencyEvents(crane::grpc::AFTER_NOT_OK,
-                                   absl::InfiniteFuture());
+      job->TriggerTerminalDependencyEvents(cancel_time);
 
       if (job->type == crane::grpc::Interactive) {
         auto& meta = std::get<InteractiveMeta>(job->meta);
