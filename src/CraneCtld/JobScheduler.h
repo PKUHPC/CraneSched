@@ -1666,7 +1666,7 @@ class JobScheduler {
   void RetryCompletingSteps_();
 
   CraneErrCode SetHoldForJobInRamAndDb_(job_id_t job_id, bool hold,
-                                        bool by_admin);
+                                        bool by_admin, bool from_timer = false);
 
   std::expected<void, std::string> CreateResv_(
       const crane::grpc::CreateReservationRequest& request);

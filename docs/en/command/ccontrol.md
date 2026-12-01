@@ -502,12 +502,15 @@ time must fit on the selected nodes without entering another reservation. FLEX
 does not guarantee that an arbitrarily long job can start or migrate a running
 job between nodes.
 
-New starts must occur before the reservation ends. Allocated jobs continue under
-their own time limits after expiry; pending jobs retain their reservation and
-report it as expired or missing. The expired reservation remains visible until
-its allocated jobs release their resources. `show reservation` displays `Flex`
-and marks retained expired reservations with `State=EXPIRED`. Ordinary
-reservations retain the requirement that the entire job fit in their window.
+New starts must occur before the reservation ends. Allocated FLEX jobs continue
+under their own time limits after expiry, and the reservation can be removed
+while those jobs are still running. When a reservation is deleted, either
+manually or by expiry cleanup, its pending jobs are detached from it and placed
+on administrator hold with reason `ReservationDeleted`. After an administrator
+releases the hold, those jobs compete for ordinary partition resources.
+`show reservation` displays `Flex` and marks retained expired reservations with
+`State=EXPIRED`. Ordinary reservations still require the entire job to fit in
+their window and cannot be deleted while they have allocated jobs.
 
 **Examples:**
 ```bash

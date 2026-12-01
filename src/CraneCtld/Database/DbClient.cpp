@@ -5441,8 +5441,9 @@ MongodbClient::document MongodbClient::JobInEmbeddedDbToDocument_(
           job_to_ctld.get_user_env(),
           // 30-34
           job_to_ctld.type(), job_to_ctld.extra_attr(),
-          job_to_ctld.reservation(), job_to_ctld.exclusive(),
-          allocated_res_view.GetCpuCount().raw_value(),
+          runtime_attr.has_reservation() ? runtime_attr.reservation()
+                                         : job_to_ctld.reservation(),
+          job_to_ctld.exclusive(), allocated_res_view.GetCpuCount().raw_value(),
           // 35-39
           static_cast<int64_t>(allocated_res_view.GetMemoryBytes()),
           allocated_res_view.GetGresMap(), pod_meta, container_meta,

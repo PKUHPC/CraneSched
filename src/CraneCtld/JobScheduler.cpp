@@ -1702,6 +1702,14 @@ void JobScheduler::ScheduleThread_() {
           continue;
         }
         auto& job = it->second;
+        if (job->Held()) {
+          job->pending_reason = job->HoldReason();
+          continue;
+        }
+        if (job->reservation != job_in_scheduler->reservation ||
+            job->ReservationCreationOrder() !=
+                job_in_scheduler->reservation_creation_order)
+          continue;
         job->SetCachedPriority(job_in_scheduler->priority);
         if (!job_in_scheduler->materializes_array_child ||
             !job->IsArrayParentStarted()) {
@@ -4075,33 +4083,31 @@ JobScheduler::SubmitJobToScheduler(std::unique_ptr<JobInCtld> job) {
 }
 
 CraneErrCode JobScheduler::SetHoldForJobInRamAndDb_(job_id_t job_id, bool hold,
-                                                    bool by_admin) {
-  m_pending_job_map_mtx_.Lock();
-
+                                                    bool by_admin,
+                                                    bool from_timer) {
+  LockGuard pending_guard(&m_pending_job_map_mtx_);
   auto pd_iter = m_pending_job_map_.find(job_id);
   if (pd_iter == m_pending_job_map_.end()) {
-    m_pending_job_map_mtx_.Unlock();
     CRANE_TRACE("Job #{} not in Pd queue for hold/release", job_id);
     return CraneErrCode::ERR_NON_EXISTENT;
   }
 
   JobInCtld* job = pd_iter->second.get();
-  if (!by_admin && job->Held() && job->RuntimeAttr().held_by_admin()) {
-    m_pending_job_map_mtx_.Unlock();
+  if (from_timer && job->HoldReason() == "ReservationDeleted")
+    return CraneErrCode::SUCCESS;
+  if (!by_admin && job->Held() && job->RuntimeAttr().held_by_admin())
     return CraneErrCode::ERR_USER_NO_PRIVILEGE;
-  }
+
+  const bool was_held = job->Held();
+  const bool was_held_by_admin = job->RuntimeAttr().held_by_admin();
+  const auto previous_reason = job->RuntimeAttr().hold_reason();
   job->SetHeld(hold, by_admin);
-
-  // Copy persisted data to prevent inconsistency.
-  job_db_id_t db_id = job->JobDbId();
-  auto runtime_attr = job->RuntimeAttr();
-
-  m_pending_job_map_mtx_.Unlock();
-
-  if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(0, db_id,
-                                                            runtime_attr))
+  if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+          0, job->JobDbId(), job->RuntimeAttr())) {
+    job->SetHeld(was_held, was_held_by_admin, previous_reason);
     CRANE_ERROR("Failed to update runtime attr of job #{} to DB", job_id);
-
+    return CraneErrCode::ERR_UPDATE_DATABASE;
+  }
   return CraneErrCode::SUCCESS;
 }
 
@@ -5202,39 +5208,84 @@ crane::grpc::DeleteReservationReply JobScheduler::DeleteResv(
 CraneExpectedRich<void> JobScheduler::DeleteResvMeta_(
     const ResvId& resv_id, std::optional<uint64_t> expected_creation_order) {
   g_meta_container->LockResReduceEvents();
+  absl::Cleanup unlock_events = [] {
+    g_meta_container->UnlockResReduceEvents();
+  };
+  LockGuard pending_guard(&m_pending_job_map_mtx_);
   absl::flat_hash_set<CranedId> craned_ids;
+  uint64_t creation_order;
   {
-    auto resv_meta_map = g_meta_container->GetResvMetaMapExclusivePtr();
+    auto resv_meta = g_meta_container->GetResvMetaPtr(resv_id);
     CRANE_TRACE("Deleting reservation {}", resv_id);
-    if (!resv_meta_map->contains(resv_id)) {
-      g_meta_container->UnlockResReduceEvents();
+    if (!resv_meta)
       return std::unexpected(FormatRichErr(
           CraneErrCode::ERR_NON_EXISTENT, "Reservation {} not found", resv_id));
-    }
 
-    const auto& resv_meta = resv_meta_map->at(resv_id).GetExclusivePtr();
-
-    if (expected_creation_order &&
-        resv_meta->creation_order != *expected_creation_order) {
-      g_meta_container->UnlockResReduceEvents();
+    creation_order = resv_meta->creation_order;
+    if (expected_creation_order && creation_order != *expected_creation_order)
       return std::unexpected(
           FormatRichErr(CraneErrCode::ERR_NON_EXISTENT,
                         "Reservation {} with creation order {} not found",
                         resv_id, *expected_creation_order));
-    }
 
-    if (!resv_meta->flex && !resv_meta->rn_job_res_map.empty()) {
-      g_meta_container->UnlockResReduceEvents();
+    if (!resv_meta->flex && !resv_meta->rn_job_res_map.empty())
       return std::unexpected(FormatRichErr(
           CraneErrCode::ERR_EXISTING_JOB,
           "Not allowed to delete reservation {} with running jobs", resv_id));
-    }
 
-    craned_ids = std::move(resv_meta->craned_ids);
-    resv_meta_map->erase(resv_id);
+    craned_ids = resv_meta->craned_ids;
   }
-  g_meta_container->AddResReduceEventsAndUnlock({resv_id});
 
+  std::vector<JobInCtld*> pending_jobs;
+  for (const auto& [_, job] : m_pending_job_map_) {
+    if (job->reservation == resv_id &&
+        job->ReservationCreationOrder() == creation_order)
+      pending_jobs.push_back(job.get());
+  }
+  if (!pending_jobs.empty()) {
+    txn_id_t txn_id{0};
+    if (!g_embedded_db_client->BeginVariableDbTransaction(&txn_id))
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_UPDATE_DATABASE,
+          "Failed to begin job hold transaction for reservation {}", resv_id));
+
+    bool ok = true;
+    for (const auto* job : pending_jobs) {
+      auto runtime_attr = job->RuntimeAttr();
+      runtime_attr.set_reservation("");
+      runtime_attr.set_reservation_creation_order(0);
+      runtime_attr.set_held(true);
+      runtime_attr.set_held_by_admin(true);
+      runtime_attr.set_hold_reason("ReservationDeleted");
+      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+              txn_id, job->JobDbId(), runtime_attr))
+        ok = false;
+    }
+    if (!g_embedded_db_client->CommitVariableDbTransaction(txn_id)) ok = false;
+    if (!ok)
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_UPDATE_DATABASE,
+          "Failed to persist job holds for reservation {}", resv_id));
+
+    for (auto* job : pending_jobs) job->HoldForDeletedReservation();
+  }
+
+  {
+    txn_id_t txn_id{0};
+    if (!g_embedded_db_client->BeginReservationDbTransaction(&txn_id))
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_UPDATE_DATABASE,
+          "Failed to begin deletion transaction for reservation {}", resv_id));
+    bool ok = g_embedded_db_client->DeleteReservationInfo(txn_id, resv_id);
+    if (!g_embedded_db_client->CommitReservationDbTransaction(txn_id))
+      ok = false;
+    if (!ok)
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_UPDATE_DATABASE,
+          "Failed to delete reservation {} from database", resv_id));
+  }
+
+  g_meta_container->GetResvMetaMapExclusivePtr()->erase(resv_id);
   for (const auto& craned_id : craned_ids) {
     auto craned_meta_ptr = g_meta_container->GetCranedMetaPtr(craned_id);
     if (!craned_meta_ptr) {
@@ -5253,22 +5304,8 @@ CraneExpectedRich<void> JobScheduler::DeleteResvMeta_(
     }
     reservation_resource_map.erase(it);
   }
-
-  // TODO: Implement Rollback?
-  {
-    txn_id_t txn_id{0};
-    auto ok = g_embedded_db_client->BeginReservationDbTransaction(&txn_id);
-    if (!ok)
-      CRANE_ERROR("Failed to begin transaction for reservation {}.", resv_id);
-
-    ok = g_embedded_db_client->DeleteReservationInfo(txn_id, resv_id);
-    if (!ok)
-      CRANE_ERROR("Failed to delete reservation {} from resv DB", resv_id);
-
-    ok = g_embedded_db_client->CommitReservationDbTransaction(txn_id);
-    if (!ok)
-      CRANE_ERROR("Failed to commit transaction for reservation {}.", resv_id);
-  }
+  g_meta_container->AddResReduceEventsAndUnlock({resv_id});
+  std::move(unlock_events).Cancel();
   return {};
 }
 
@@ -5350,7 +5387,7 @@ void JobScheduler::CleanJobTimerQueueCb_(
 
       auto on_timer_cb = [this, job_id](const uvw::timer_event&,
                                         uvw::timer_handle& handle) {
-        CraneErrCode err = SetHoldForJobInRamAndDb_(job_id, false, true);
+        CraneErrCode err = SetHoldForJobInRamAndDb_(job_id, false, true, true);
         if (err != CraneErrCode::SUCCESS)
           CRANE_ERROR("Failed to release job #{} after hold.", job_id);
 
@@ -5771,6 +5808,26 @@ void JobScheduler::CleanSubmitJobQueueCb_() {
       job_id_t id = accepted_jobs[pos].first->JobId();
       auto& job_id_promise = accepted_jobs[pos].second;
       auto* job = accepted_jobs[pos].first.get();
+      if (!job->reservation.empty()) {
+        bool reservation_deleted;
+        {
+          auto resv = g_meta_container->GetResvMetaPtr(job->reservation);
+          reservation_deleted =
+              !resv || resv->creation_order != job->ReservationCreationOrder();
+        }
+        if (reservation_deleted) {
+          job->HoldForDeletedReservation();
+          if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+                  0, job->JobDbId(), job->RuntimeAttr())) {
+            g_account_meta_container->FreeMetaSubmitResource(
+                *job, QosSubmitReserveCount_(*job));
+            job_id_promise.set_value(
+                std::unexpected(CraneErrCode::ERR_UPDATE_DATABASE));
+            jobs_to_purge[id] = job->JobDbId();
+            continue;
+          }
+        }
+      }
       std::vector<std::pair<crane::grpc::DependencyType, job_id_t>>
           running_deps;
       for (const auto& [dep_job_id, dep_info] : job->Dependencies().deps) {

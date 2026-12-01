@@ -1253,7 +1253,8 @@ struct JobInCtld {
   void SetActualLicenses(
       std::unordered_map<LicenseId, uint32_t>&& actual_licenses);
 
-  void SetHeld(bool val, bool by_admin = false);
+  void SetHeld(bool val, bool by_admin = false, std::string_view reason = {});
+  void HoldForDeletedReservation();
   std::string_view HoldReason() const;
   bool const& Held() const { return held; }
 
