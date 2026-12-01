@@ -1484,18 +1484,23 @@ MongodbClient::FetchJobStatus(const std::unordered_set<job_id_t>& job_ids) {
       job_id_doc.append(kvp("$in", job_id_array));
     }));
 
-    mongocxx::options::find options;
+    mongocxx::pipeline pipeline;
+    pipeline.match(filter.view());
+    AppendLatestJobDocumentStages_(pipeline, m_job_collection_name_);
+
     document projection;
     projection.append(kvp("job_id", 1));
     projection.append(kvp("state", 1));
     projection.append(kvp("exit_code", 1));
     projection.append(kvp("time_end", 1));
     projection.append(kvp("time_start", 1));
-    options.projection(projection.view());
+    pipeline.project(projection.view());
 
+    mongocxx::options::aggregate options;
+    options.allow_disk_use(true);
     mongocxx::cursor cursor =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].find(filter.view(),
-                                                                 options);
+        (*GetClient_())[m_db_name_][m_job_collection_name_].aggregate(pipeline,
+                                                                      options);
 
     for (auto view : cursor) {
       job_id_t fetched_job_id = view["job_id"].get_int32().value;

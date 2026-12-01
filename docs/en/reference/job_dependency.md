@@ -42,6 +42,9 @@ and when restoring dependencies on archived jobs after a controller restart.
 For example, `OutOfMemory` with exit code 0 satisfies `afternotok` and `afterany`,
 but not `afterok`; the recorded exit code remains unchanged. A job cancelled or
 reaching its deadline while pending also satisfies `afternotok`.
+For requeued jobs, intermediate failed attempts do not trigger terminal dependencies.
+Archived recovery uses the latest submission's final attempt, taking its status,
+exit code, and timestamps from the same record.
 
 ### Delay Time
 
