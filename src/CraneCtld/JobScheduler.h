@@ -1453,7 +1453,10 @@ class JobScheduler {
   };
 
   static FinalTransferResult ProcessFinalSteps_(
-      std::unordered_set<StepInCtld*> const& steps, bool purge = true);
+      std::unordered_set<StepInCtld*> const& steps,
+      std::vector<step_db_id_t>* deferred_purge = nullptr);
+  static void PurgeFinalSteps_(const std::vector<step_db_id_t>& db_ids,
+                               FinalTransferResult* result);
 
   static FinalTransferResult ProcessFinalJobs_(
       const std::unordered_set<JobInCtld*>& jobs);

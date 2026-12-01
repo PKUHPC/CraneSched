@@ -502,10 +502,12 @@ bool MongodbClient::InsertRecoveredJob(
     const crane::grpc::JobInEmbeddedDb& job_in_embedded_db) {
   document job_doc = JobInEmbeddedDbToDocument_(job_in_embedded_db);
 
-  // Create filter by job_id
   document filter;
   filter.append(kvp("job_id", static_cast<int32_t>(
                                   job_in_embedded_db.runtime_attr().job_id())));
+
+  filter.append(
+      kvp("requeue_count", job_in_embedded_db.runtime_attr().requeue_count()));
 
   // Use $set to update job fields, and $setOnInsert for steps array
   document update_doc;
@@ -1445,9 +1447,11 @@ bool MongodbClient::FetchJobStepRecords(
   return true;
 }
 
-bool MongodbClient::CheckJobDbIdExisted(int64_t job_db_id) {
+bool MongodbClient::CheckJobDbIdExisted(int64_t job_db_id,
+                                        int32_t requeue_count) {
   document doc;
-  doc.append(kvp("job_db_id", job_db_id));
+  doc.append(kvp("job_db_id", job_db_id), kvp("requeue_count", requeue_count),
+             kvp("has_job_info", true));
 
   try {
     bsoncxx::stdx::optional<bsoncxx::document::value> result =
@@ -1569,12 +1573,15 @@ MongodbClient::FetchArrayTaskAggregateInfo(job_id_t array_job_id) {
 
 bool MongodbClient::InsertRecoveredStep(
     crane::grpc::StepInEmbeddedDb const& step_in_embedded_db) {
-  document step_doc = StepInEmbeddedDbToDocument_(step_in_embedded_db);
-  job_id_t job_id = step_in_embedded_db.step_to_ctld().job_id();
+  const auto job_id = step_in_embedded_db.step_to_ctld().job_id();
+  const auto& attr = step_in_embedded_db.runtime_attr();
+  if (CheckStepExisted(job_id, attr.requeue_count(), attr.step_id()))
+    return true;
 
-  // Filter by job_id
+  document step_doc = StepInEmbeddedDbToDocument_(step_in_embedded_db);
   document filter;
-  filter.append(kvp("job_id", static_cast<int32_t>(job_id)));
+  filter.append(kvp("job_id", static_cast<int32_t>(job_id)),
+                kvp("requeue_count", attr.requeue_count()));
 
   // Use $push to append step, and $setOnInsert to create minimal document if
   // needed
@@ -1669,12 +1676,14 @@ bool MongodbClient::InsertSteps(const std::unordered_set<StepInCtld*>& steps) {
   return false;
 }
 
-bool MongodbClient::CheckStepExisted(job_id_t job_id, step_id_t step_id) {
+bool MongodbClient::CheckStepExisted(job_id_t job_id, int32_t requeue_count,
+                                     step_id_t step_id) {
   // Query for a job with the given job_id that contains a step with the given
   // step_id
   document filter;
   filter.append(kvp("job_id", static_cast<int32_t>(job_id)));
-  filter.append(kvp("steps.step_id", static_cast<int32_t>(step_id)));
+  filter.append(kvp("requeue_count", requeue_count),
+                kvp("steps.step_id", static_cast<int32_t>(step_id)));
 
   try {
     bsoncxx::stdx::optional<bsoncxx::document::value> result =

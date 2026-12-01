@@ -676,6 +676,7 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
                                    const CranedId& craned_id,
                                    const google::protobuf::Timestamp& timestamp,
                                    StepStatusChangeContext* context) {
+  if (IsFinishedStepStatus(Status())) return std::nullopt;
   const bool is_ctld_prolog_event = craned_id == kCtldPrologInternalNodeIndex;
   if (!is_ctld_prolog_event && !m_execute_nodes_.contains(craned_id)) {
     CRANE_WARN("[Step #{}.{}] Ignoring status {} from non-execution node {}.",
@@ -1976,6 +1977,50 @@ crane::grpc::JobStatus JobInCtld::QueryState(absl::Time now) const {
       EndTime() < now)
     return crane::grpc::Completing;
   return Status();
+}
+
+bool JobInCtld::RecoverTerminalStepOutcomes(
+    const std::vector<crane::grpc::StepInEmbeddedDb>& steps) {
+  const crane::grpc::RuntimeAttrOfStep* daemon = nullptr;
+  bool active_peer = false;
+  bool changed = false;
+  absl::Time last_finish = absl::InfinitePast();
+  for (const auto& step : steps) {
+    const auto& attr = step.runtime_attr();
+    if (attr.requeue_count() != RequeueCount()) continue;
+    if (!IsFinishedStepStatus(attr.status())) {
+      if (attr.step_type() != crane::grpc::DAEMON) active_peer = true;
+      continue;
+    }
+    last_finish =
+        std::max(last_finish, absl::FromUnixSeconds(attr.end_time().seconds()));
+    if (attr.step_type() == crane::grpc::DAEMON) {
+      daemon = &attr;
+      continue;
+    }
+    if (attr.step_type() == crane::grpc::PRIMARY &&
+        (PrimaryStepStatus() != attr.status() ||
+         PrimaryStepExitCode() != attr.exit_code())) {
+      SetPrimaryStepStatus(attr.status());
+      SetPrimaryStepExitCode(attr.exit_code());
+      changed = true;
+    }
+    if (attr.step_type() == crane::grpc::COMMON ||
+        (attr.step_type() == crane::grpc::PRIMARY && IsCrun()))
+      changed |= RecordStepExitStatus(attr.status(), attr.exit_code());
+  }
+  if (!daemon) return changed;
+  const bool primary_finished = IsFinishedStepStatus(PrimaryStepStatus());
+  if (active_peer && primary_finished) return changed;
+
+  // The daemon reports the allocation result if the primary never finished.
+  SetStatus(primary_finished ? PrimaryStepStatus() : daemon->status());
+  SetExitCode(primary_finished ? PrimaryStepExitCode() : daemon->exit_code());
+  if (last_finish > EndTime() + absl::Seconds(kEndTimeToleranceSec))
+    last_finish = EndTime();
+  SetEndTime(last_finish);
+  if (ShouldRequeue()) SetRequeueRequested(true);
+  return true;
 }
 
 bool JobInCtld::RequeueEligible() const {

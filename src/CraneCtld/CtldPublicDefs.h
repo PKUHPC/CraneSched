@@ -1248,6 +1248,8 @@ struct JobInCtld {
   int32_t RequeueCount() const { return requeue_count; }
 
   bool RecordStepExitStatus(crane::grpc::JobStatus step_status, uint32_t code);
+  bool RecoverTerminalStepOutcomes(
+      const std::vector<crane::grpc::StepInEmbeddedDb>& steps);
   bool RequeueEligible() const;
   bool ShouldRequeue() const;
   void ResetForRequeue();
@@ -1290,7 +1292,8 @@ struct JobInCtld {
   std::optional<std::unordered_set<CranedId>> AllocationCleanupNodes() const;
 
   bool AllStepsFinished() const {
-    return m_steps_.empty() && !m_primary_step_ && !m_daemon_step_;
+    return m_steps_.empty() && !m_primary_step_ &&
+           (!m_daemon_step_ || IsFinishedStepStatus(m_daemon_step_->Status()));
   }
 
   void AddStep(std::unique_ptr<CommonStepInCtld>&& step) {
