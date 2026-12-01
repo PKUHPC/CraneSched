@@ -858,6 +858,7 @@ func TestCtldReconnectDrainsBulkReplay(t *testing.T) {
 			}
 			c.replays <- replay
 			completed := make(map[uint32]bool, count)
+			acks := make([]*protos.StreamCtldReply, 0, count)
 			for range count {
 				r := receiveTest(t, c.requests)
 				p := r.GetPayloadJobCompleteReq()
@@ -865,7 +866,10 @@ func TestCtldReconnectDrainsBulkReplay(t *testing.T) {
 					t.Fatalf("unexpected or duplicate completion: %v", r)
 				}
 				completed[p.JobId] = true
-				c.replies <- completionAckTest(p.JobId)
+				acks = append(acks, completionAckTest(p.JobId))
+			}
+			for _, ack := range acks {
+				c.replies <- ack
 			}
 			// A subsequent reply proves the event loop consumed all completion
 			// ACKs, then another reconnect must not retry any of those completions.

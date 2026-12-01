@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <deque>
+#include <mutex>
 
 #include "Account/AccountDefs.h"
 #include "Array.h"
@@ -1313,6 +1314,7 @@ class JobScheduler {
 
   CraneErrCode TerminatePendingOrRunningIaStep(job_id_t job_id,
                                                step_id_t step_id) {
+    std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -1367,13 +1369,20 @@ class JobScheduler {
           step->SetPendingFinalResultIfUnset(
               completed ? crane::grpc::Completed : crane::grpc::Cancelled,
               completed ? 0U : ExitCode::EC_TERMINATED);
+        }
+        if (step->Status() == crane::grpc::Configuring ||
+            step->Status() == crane::grpc::Completing ||
+            step->completion_persistence_pending) {
+          step->completion_persistence_pending = true;
           if (!g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
                   0, step->StepDbId(), step->RuntimeAttr())) {
             CRANE_ERROR("[Step #{}.{}] Failed to persist completion intent.",
                         job_id, step_id);
             return CraneErrCode::ERR_SYSTEM_ERR;
           }
-          return CraneErrCode::SUCCESS;
+          step->completion_persistence_pending = false;
+          if (step->Status() == crane::grpc::Configuring)
+            return CraneErrCode::SUCCESS;
         }
         if (step->Status() == crane::grpc::JobStatus::Running)
           return TerminateRunningStepNoLock_(step, terminate_source);
@@ -1461,6 +1470,7 @@ class JobScheduler {
   void RequeueRecoveredJobIntoPendingQueueLock_(std::unique_ptr<JobInCtld> job);
 
   friend class InteractiveStepCompletionTest;
+  friend class CforedStreamTest;
   friend class ArrayRequeueCancellationTest;
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
@@ -1542,6 +1552,10 @@ class JobScheduler {
   std::expected<void, std::string> DeleteResvMeta_(const ResvId& resv_id);
 
   std::unique_ptr<SchedulerAlgo> m_node_selection_algo_;
+
+  // Acquire before job-map locks. Order status snapshots/commits with frontend
+  // completion writes so an older snapshot cannot overwrite durable intent.
+  std::mutex m_step_runtime_mtx_;
 
   // Ordered by job id. Those who comes earlier are in the head,
   // Because they have smaller job id.

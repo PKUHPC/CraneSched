@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <future>
 #include <limits>
 #include <list>
 #include <set>
@@ -13,6 +14,7 @@
 
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
+#include "Database/LegacyEmbeddedDbClient.h"
 // Test the production helpers without exporting them or replacing dependencies.
 #include "RpcService/CtldGrpcServer.cpp"
 #include "google/protobuf/util/message_differencer.h"
@@ -951,6 +953,11 @@ class CforedStreamTest : public ::testing::Test {
   void SetUp() override {
     g_config.PriorityConfig.Type = Ctld::Config::Priority::Basic;
     g_job_scheduler = std::make_unique<Ctld::JobScheduler>();
+    char path[] = "/tmp/crane-cfored-stream-XXXXXX";
+    ASSERT_NE(::mkdtemp(path), nullptr);
+    db_dir_ = path;
+    g_embedded_db_client = MakeEmbeddedDbClient("Unqlite");
+    ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
     g_runtime_status.srv_ready.store(true);
     service_ = std::make_unique<Ctld::CtldForInternalServiceImpl>(&controller_);
     grpc::ServerBuilder builder;
@@ -965,22 +972,265 @@ class CforedStreamTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    server_->Shutdown();
-    server_->Wait();
+    if (server_) {
+      server_->Shutdown();
+      server_->Wait();
+    }
     g_runtime_status.srv_ready.store(false);
     g_job_scheduler.reset();
+    g_embedded_db_client.reset();
+    std::filesystem::remove_all(db_dir_);
   }
+
+  void InstallJob(std::unique_ptr<JobInCtld> job) {
+    g_job_scheduler->m_running_job_map_.emplace(job->JobId(), std::move(job));
+  }
+
+  void RemoveJob() { g_job_scheduler->m_running_job_map_.erase(42); }
 
   void InvalidateWriter() {
     controller_.GetStreamProxy("login")->WithWriter(
         [](CforedStreamWriter& writer) { writer.Invalidate(); });
   }
 
+  class FaultStore : public IEmbeddedDb {
+   public:
+    explicit FaultStore(std::unique_ptr<IEmbeddedDb> store)
+        : store_(std::move(store)) {}
+    std::expected<void, DbErrorCode> Init(const std::string& path) override {
+      return store_->Init(path);
+    }
+    std::expected<void, DbErrorCode> Close() override {
+      return store_->Close();
+    }
+    std::expected<void, DbErrorCode> Store(txn_id_t txn, const std::string& key,
+                                           const void* data,
+                                           size_t len) override {
+      if (auto hook = std::exchange(before_store, {})) hook();
+      if (failure == "store") {
+        store_->Abort(txn);
+        return std::unexpected(DbErrorCode::OTHER);
+      }
+      return store_->Store(txn, key, data, len);
+    }
+    std::expected<size_t, DbErrorCode> Fetch(txn_id_t txn,
+                                             const std::string& key, void* data,
+                                             size_t* len) override {
+      return store_->Fetch(txn, key, data, len);
+    }
+    std::expected<void, DbErrorCode> Delete(txn_id_t txn,
+                                            const std::string& key) override {
+      return store_->Delete(txn, key);
+    }
+    std::expected<txn_id_t, DbErrorCode> Begin() override {
+      if (failure == "begin") return std::unexpected(DbErrorCode::OTHER);
+      return store_->Begin();
+    }
+    std::expected<void, DbErrorCode> Commit(txn_id_t txn) override {
+      if (failure == "commit") {
+        store_->Abort(txn);
+        return std::unexpected(DbErrorCode::OTHER);
+      }
+      return store_->Commit(txn);
+    }
+    std::expected<void, DbErrorCode> Abort(txn_id_t txn) override {
+      return store_->Abort(txn);
+    }
+    std::expected<void, DbErrorCode> IterateAllKv(KvIterFunc fn) override {
+      return store_->IterateAllKv(std::move(fn));
+    }
+    const std::string& DbPath() override { return store_->DbPath(); }
+    std::string failure;
+    std::function<void()> before_store;
+
+   private:
+    std::unique_ptr<IEmbeddedDb> store_;
+  };
+
+  FaultStore* InjectFault() {
+    auto& db = static_cast<LegacyEmbeddedDbClient&>(*g_embedded_db_client);
+    auto store = std::make_unique<FaultStore>(std::move(db.m_step_var_db_));
+    auto* fault = store.get();
+    db.m_step_var_db_ = std::move(store);
+    return fault;
+  }
+
+  CommonStepInCtld* InstallConfiguringStep() {
+    auto job = std::make_unique<JobInCtld>();
+    job->SetJobId(42);
+    job->type = crane::grpc::Batch;
+    auto step = std::make_unique<CommonStepInCtld>();
+    auto* current = step.get();
+    step->job = job.get();
+    step->job_id = 42;
+    step->SetStepType(crane::grpc::COMMON);
+    step->type = crane::grpc::Interactive;
+    step->SetStatus(crane::grpc::Configuring);
+    step->SetExecutionNodes({"a", "b"});
+    step->SetConfiguringNodes({"a", "b"});
+    step->SetPendingFinalStatus(crane::grpc::Invalid);
+    step->MutableStepToCtld()->set_job_id(42);
+    step->MutableStepToCtld()->set_type(crane::grpc::Interactive);
+    step->MutableStepToCtld()->mutable_interactive_meta()->set_cfored_name(
+        "login");
+    step->MutableStepToCtld()->mutable_interactive_meta()->set_interactive_type(
+        crane::grpc::Crun);
+    EXPECT_TRUE(g_embedded_db_client->AppendSteps({step.get()}));
+    step->SetStepId(2);
+    EXPECT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+        0, step->StepDbId(), step->RuntimeAttr()));
+    controller_.RestoreInteractiveStep(step.get());
+    job->AddStep(std::move(step));
+    InstallJob(std::move(job));
+    return current;
+  }
+
+  void PersistPartialStatus() {
+    auto& scheduler = *g_job_scheduler;
+    scheduler.m_job_status_change_pending_.push_back(
+        {.job_id = 42,
+         .step_id = 2,
+         .exit_code = 0,
+         .new_status = crane::grpc::Completing,
+         .craned_index = "a"});
+    scheduler.m_job_status_change_queue_size_ = 1;
+    scheduler.CleanJobStatusChangeQueueCb_();
+  }
+
+  bool JobMapsAvailable() {
+    auto& scheduler = *g_job_scheduler;
+    if (!scheduler.m_pending_job_map_mtx_.TryLock()) return false;
+    scheduler.m_pending_job_map_mtx_.Unlock();
+    if (!scheduler.m_running_job_map_mtx_.TryLock()) return false;
+    scheduler.m_running_job_map_mtx_.Unlock();
+    return true;
+  }
+
   Ctld::CtldServer controller_;
+  std::filesystem::path db_dir_;
   std::unique_ptr<Ctld::CtldForInternalServiceImpl> service_;
   std::unique_ptr<grpc::Server> server_;
   std::unique_ptr<crane::grpc::CraneCtldForInternal::Stub> stub_;
 };
+
+TEST_F(CforedStreamTest, CompletionWaitsForOlderStatusWrite) {
+  auto* step = InstallConfiguringStep();
+  auto* fault = InjectFault();
+  auto old_level = std::exchange(g_config.CraneCtldDebugLevel, "off");
+  g_db_client = std::make_unique<MongodbClient>();
+  absl::Cleanup cleanup = [&] {
+    g_db_client.reset();
+    spdlog::drop("mongodb");
+    g_runtime_status.db_logger.reset();
+    g_config.CraneCtldDebugLevel = std::move(old_level);
+  };
+  std::promise<void> writing, release, requested;
+  auto gate = release.get_future();
+  fault->before_store = [&] {
+    writing.set_value();
+    gate.wait();
+  };
+  auto status_write =
+      std::async(std::launch::async, [&] { PersistPartialStatus(); });
+  auto reached_write = writing.get_future().wait_for(std::chrono::seconds(5));
+  EXPECT_EQ(reached_write, std::future_status::ready);
+  EXPECT_TRUE(JobMapsAvailable());
+  auto completion = std::async(std::launch::async, [&] {
+    requested.set_value();
+    return g_job_scheduler->TerminatePendingOrRunningIaStep(42, 2);
+  });
+  requested.get_future().wait();
+  EXPECT_EQ(completion.wait_for(std::chrono::milliseconds(100)),
+            std::future_status::timeout);
+  release.set_value();
+  status_write.get();
+  EXPECT_EQ(completion.get(), CraneErrCode::SUCCESS);
+  auto db_id = step->StepDbId();
+  g_embedded_db_client.reset();
+  g_embedded_db_client = MakeEmbeddedDbClient("Unqlite");
+  ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
+  crane::grpc::StepInEmbeddedDb stored;
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
+  EXPECT_EQ(stored.runtime_attr().pending_final_status(),
+            crane::grpc::Completed);
+  CommonStepInCtld recovered;
+  recovered.RecoverFromDb(*step->job, stored);
+  StepStatusChangeContext ready;
+  recovered.StepStatusChange(crane::grpc::Starting, 0, "", "b", {}, &ready);
+  EXPECT_EQ(recovered.Status(), crane::grpc::Completing);
+  EXPECT_TRUE(ready.craned_step_exec_map.empty());
+}
+
+TEST_F(CforedStreamTest, CompletionRetryRequiresDurableCleanup) {
+  for (const auto* failure : {"begin", "store", "commit"}) {
+    SCOPED_TRACE(failure);
+    // Use a fresh job/store for each failure point.
+    auto* step = InstallConfiguringStep();
+    auto* fault = InjectFault();
+    fault->failure = failure;
+    crane::grpc::StreamCforedRequest registration, completion, barrier;
+    registration.set_type(
+        crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+    registration.mutable_payload_cfored_reg()->set_cfored_name("login");
+    completion.set_type(
+        crane::grpc::StreamCforedRequest::JOB_COMPLETION_REQUEST);
+    completion.mutable_payload_job_complete_req()->set_job_id(42);
+    completion.mutable_payload_job_complete_req()->set_step_id(2);
+    barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
+    barrier.mutable_payload_step_meta_req()->set_job_id(999);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      grpc::ClientContext connection;
+      connection.set_deadline(std::chrono::system_clock::now() +
+                              std::chrono::seconds(5));
+      auto stream = stub_->CforedStream(&connection);
+      ASSERT_TRUE(stream->Write(registration));
+      crane::grpc::StreamCtldReply reply;
+      ASSERT_TRUE(stream->Read(&reply));
+      ASSERT_EQ(reply.type(),
+                crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+      if (attempt == 2) fault->failure.clear();
+      ASSERT_TRUE(stream->Write(completion));
+      if (attempt < 2) {
+        EXPECT_FALSE(stream->Read(&reply));
+        EXPECT_TRUE(stream->Finish().ok());
+        EXPECT_TRUE(step->completion_persistence_pending);
+        if (attempt == 0) {
+          StepStatusChangeContext ready;
+          step->StepStatusChange(crane::grpc::Starting, 0, "", "a", {}, &ready);
+          step->StepStatusChange(crane::grpc::Starting, 0, "", "b", {}, &ready);
+          EXPECT_EQ(step->Status(), crane::grpc::Completing);
+          EXPECT_TRUE(ready.craned_step_exec_map.empty());
+          StepStatusChangeContext stopped;
+          step->StepStatusChange(crane::grpc::Completing, 0, "", "a", {},
+                                 &stopped);
+          step->StepStatusChange(crane::grpc::Completing, 0, "", "b", {},
+                                 &stopped);
+        }
+      } else {
+        ASSERT_TRUE(stream->Read(&reply));
+        EXPECT_EQ(reply.type(),
+                  crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
+        EXPECT_FALSE(step->completion_persistence_pending);
+        ASSERT_TRUE(stream->Write(barrier));
+        ASSERT_TRUE(stream->Read(&reply));
+        EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
+        connection.TryCancel();
+        stream->Finish();
+      }
+    }
+    const auto db_id = step->StepDbId();
+    g_embedded_db_client.reset();
+    g_embedded_db_client = MakeEmbeddedDbClient("Unqlite");
+    ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Completing);
+    EXPECT_EQ(stored.runtime_attr().pending_final_status(),
+              crane::grpc::Completed);
+    // The finished fixture job can now be replaced by the next case.
+    RemoveJob();
+  }
+}
 
 TEST_F(CforedStreamTest, ReplaysFailedCompletionAckOnce) {
   crane::grpc::StreamCforedRequest registration;
@@ -1041,9 +1291,9 @@ class InteractiveStepRecoveryTest : public CforedStreamTest,
 
 TEST_P(InteractiveStepRecoveryTest, NotifiesFrontendAcrossReconnect) {
   // Only persisted protobuf fields survive a controller restart.
-  Ctld::JobInCtld job;
-  job.type = crane::grpc::Batch;
-  job.SetJobId(42);
+  auto job = std::make_unique<Ctld::JobInCtld>();
+  job->type = crane::grpc::Batch;
+  job->SetJobId(42);
   crane::grpc::StepInEmbeddedDb snapshot;
   auto* request = snapshot.mutable_step_to_ctld();
   request->set_job_id(42);
@@ -1061,9 +1311,16 @@ TEST_P(InteractiveStepRecoveryTest, NotifiesFrontendAcrossReconnect) {
   if (GetParam() == 2) runtime->add_completing_nodes("node");
   crane::grpc::StepInEmbeddedDb persisted;
   ASSERT_TRUE(persisted.ParseFromString(snapshot.SerializeAsString()));
-  auto step = std::make_unique<Ctld::CommonStepInCtld>();
-  step->RecoverFromDb(job, persisted);
-  controller_.RestoreInteractiveStep(step.get());
+  auto owned_step = std::make_unique<Ctld::CommonStepInCtld>();
+  auto* step = owned_step.get();
+  step->RecoverFromDb(*job, persisted);
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({step}));
+  step->SetStepId(2);
+  ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+      0, step->StepDbId(), step->RuntimeAttr()));
+  job->AddStep(std::move(owned_step));
+  InstallJob(std::move(job));
+  controller_.RestoreInteractiveStep(step);
   ASSERT_TRUE(step->ia_meta.has_value());
   EXPECT_EQ(step->ia_meta->cfored_name, "login");
 
