@@ -11,7 +11,9 @@ in parallel. The final job reports the combined result. Fix formatting diagnosti
 - `publish_packages`: enable RPM publication; default is false.
 
 Build returns `rpm_dir`, `harness_sha`, `asset_dir` and `test_image` for downstream jobs.
-Integration runs four shards and reports completion and expected/passed counts.
+Integration runs four shards. Its live log shows the case counter for each shard.
+The CI result page shows case counts and percentages for each outcome and lists failed case IDs.
+Older suite revisions provide aggregate counts only.
 
 ## Configuration
 

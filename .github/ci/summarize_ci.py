@@ -2,6 +2,37 @@
 import json
 import os
 from pathlib import Path
+import re
+
+
+def case_summary(expected, passed, report):
+    if not expected:
+        return ['No case totals were reported.']
+
+    counts = {'Passed': passed}
+    failures = []
+    if report:
+        details = json.loads(report)
+        failures = details['failed']
+        skipped = details['skipped']
+        if (not isinstance(failures, list)
+                or not all(isinstance(case, str) and re.fullmatch(r'TC[0-9]+(?:\.[0-9]+)*|Case [1-9][0-9]*', case)
+                           for case in failures)
+                or type(skipped) is not int or skipped < 0 or passed + len(failures) + skipped > expected):
+            raise ValueError('Invalid integration case report')
+        counts.update(Failed=len(failures), Skipped=skipped, Incomplete=expected - passed - len(failures) - skipped)
+    else:
+        counts['Not passed'] = expected - passed
+
+    lines = [f'#### Integration cases ({expected} planned)', '',
+             '| Outcome | Cases | Share of planned |', '| --- | ---: | ---: |']
+    lines.extend(f'| {label} | {count} | {count / expected:.2%} |' for label, count in counts.items())
+    if failures:
+        lines.extend(['', '#### Failed cases', ''])
+        lines.extend(f'- `{case}`' for case in failures)
+    elif not report and passed < expected:
+        lines.extend(['', 'This run reported aggregate counts only. Failed case IDs are unavailable.'])
+    return lines
 
 
 def main():
@@ -18,10 +49,13 @@ def main():
                and results['publish'] == ('success' if upload else 'skipped'))
     lines = ['### Build, Test and Publish', '',
              f"- Build: {results['build']}",
-             f"- Integration: {results['integration']} ({passed}/{expected})",
+             f"- Integration: {results['integration']}",
              f"- Package upload: {results['publish']} (requested: {str(upload).lower()})"]
+    lines.extend(['', *case_summary(expected, passed, integration.get('case_report'))])
+    report = '\n'.join(lines)
     with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as summary:
-        summary.write('\n'.join(lines) + '\n')
+        summary.write(report + '\n')
+    print(report, flush=True)
     if not success:
         raise SystemExit('A required phase failed, was cancelled, skipped or incomplete.')
     print('All requested CI phases completed successfully.')
