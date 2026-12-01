@@ -260,8 +260,16 @@ bool JobScheduler::Init() {
     CRANE_ERROR("Failed to retrieve reservation info from embedded DB.");
     return false;
   }
+  for (const auto* queue : {&snapshot.pending_queue, &snapshot.running_queue,
+                            &snapshot.final_queue}) {
+    for (const auto& [_, job] : *queue) {
+      m_reservation_creation_order_ =
+          std::max(m_reservation_creation_order_.load(),
+                   job.runtime_attr().reservation_creation_order());
+    }
+  }
   std::vector<ResvId> reservation_order;
-  std::unordered_set<ResvId> failed_reservations;
+  std::set<std::pair<ResvId, uint64_t>> failed_reservations;
   for (const auto& [id, request] : resv_req_map) {
     reservation_order.push_back(id);
     m_reservation_creation_order_ = std::max(
@@ -277,7 +285,7 @@ bool JobScheduler::Init() {
     }
     if (!g_meta_container->RestoreReservation(request)) {
       CRANE_ERROR("Failed to restore reservation {}; continuing recovery", id);
-      failed_reservations.insert(id);
+      failed_reservations.emplace(id, request.creation_order());
       resv_req_map.erase(id);
       continue;
     }
@@ -486,7 +494,8 @@ bool JobScheduler::Init() {
 
       bool mark_job_as_failed = false;
 
-      if (failed_reservations.contains(job->reservation)) {
+      if (failed_reservations.contains(
+              {job->reservation, job->ReservationCreationOrder()})) {
         CRANE_ERROR(
             "Cannot restore pending job #{}: reservation {} failed recovery",
             job_id, job->reservation);
@@ -745,7 +754,9 @@ bool JobScheduler::Init() {
       job_id_t job_id = job_in_embedded_db.runtime_attr().job_id();
       if (job_in_embedded_db.runtime_attr().requeue_requested() &&
           failed_reservations.contains(
-              job_in_embedded_db.job_to_ctld().reservation())) {
+              {job_in_embedded_db.job_to_ctld().reservation(),
+               job_in_embedded_db.runtime_attr()
+                   .reservation_creation_order()})) {
         CRANE_ERROR(
             "Cannot requeue recovered job #{}: reservation {} failed recovery",
             job_id, job_in_embedded_db.job_to_ctld().reservation());
@@ -995,7 +1006,7 @@ bool JobScheduler::Init() {
                             orphaned_recovered_step_db_ids.end());
   g_embedded_db_client->PurgeEndedSteps(purged_step_db_ids);
 
-  for (const auto& id : failed_reservations) {
+  for (const auto& [id, _] : failed_reservations) {
     if (!g_embedded_db_client->DeleteReservationInfo(0, id)) {
       CRANE_ERROR("Failed to delete unrecoverable reservation {}", id);
       return false;
@@ -1287,7 +1298,8 @@ void JobScheduler::PutRecoveredJobIntoRunningQueueLock_(
     std::optional<ResourceV3> resv_allocated_res;
     {
       auto reservation = g_meta_container->GetResvMetaPtr(job->reservation);
-      if (reservation) {
+      if (reservation &&
+          reservation->creation_order == job->ReservationCreationOrder()) {
         resv_allocated_res.emplace();
         for (const auto& [node, res] : job->AllocatedRes().EachNodeResMap())
           if (reservation->craned_ids.contains(node))
@@ -1295,8 +1307,9 @@ void JobScheduler::PutRecoveredJobIntoRunningQueueLock_(
       }
     }
     if (resv_allocated_res)
-      g_meta_container->MallocResourceFromResv(job->reservation, job->JobId(),
-                                               *resv_allocated_res);
+      g_meta_container->MallocResourceFromResv(
+          job->reservation, job->ReservationCreationOrder(), job->JobId(),
+          *resv_allocated_res);
   }
   if (!job->licenses_count.empty())
     g_license_manager->MallocLicenseWhenRecoverRunning(job->licenses_count);
@@ -1705,7 +1718,8 @@ void JobScheduler::ScheduleThread_() {
         if (!job_in_scheduler->reservation.empty()) {
           auto resv_meta =
               g_meta_container->GetResvMetaPtr(job_in_scheduler->reservation);
-          if (!resv_meta) {
+          if (!resv_meta || resv_meta->creation_order !=
+                                job_in_scheduler->reservation_creation_order) {
             job_in_scheduler->reason = "Reservation deleted";
           } else if (absl::Now() >= resv_meta->end_time) {
             job_in_scheduler->reason = "Reservation Expired";
@@ -1829,8 +1843,8 @@ void JobScheduler::ScheduleThread_() {
               craned_id, launch_job->JobId(), launch_job->AllocatedRes());
         if (launch_job->reservation != "") {
           g_meta_container->MallocResourceFromResv(
-              launch_job->reservation, launch_job->JobId(),
-              job_in_scheduler->resv_allocated_res);
+              launch_job->reservation, launch_job->ReservationCreationOrder(),
+              launch_job->JobId(), job_in_scheduler->resv_allocated_res);
         }
 
         if (launch_job->ShouldLaunchOnAllNodes()) {
@@ -2297,8 +2311,9 @@ void JobScheduler::ScheduleThread_() {
           for (CranedId const& craned_id : job->CranedIds())
             g_meta_container->FreeResourceFromNode(craned_id, job->JobId());
           if (job->reservation != "")
-            g_meta_container->FreeResourceFromResv(job->reservation,
-                                                   job->JobId());
+            g_meta_container->FreeResourceFromResv(
+                job->reservation, job->ReservationCreationOrder(),
+                job->JobId());
           g_account_meta_container->FreeMetaResource(*job);
           if (!job->licenses_count.empty())
             g_license_manager->FreeLicense(job->licenses_count);
@@ -2718,9 +2733,10 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
 
       if (job->reservation != "") {
         auto resv_meta = g_meta_container->GetResvMetaPtr(job->reservation);
-        if (!resv_meta)
+        if (!resv_meta ||
+            resv_meta->creation_order != job->ReservationCreationOrder())
           return FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
-                               "Reservation '{}' does not exist",
+                               "Reservation instance '{}' no longer exists",
                                job->reservation);
         auto resv_end_time = resv_meta->end_time;
         if (!resv_meta->flex && time_limit_seconds &&
@@ -2750,48 +2766,6 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
       auto rn_iter = m_running_job_map_.find(job_id);
       if (rn_iter != m_running_job_map_.end()) {
         found = true, job = rn_iter->second.get();
-
-        if (job->reservation != "") {
-          const auto& reservation_meta =
-              g_meta_container->GetResvMetaPtr(job->reservation);
-          if (reservation_meta.get() == nullptr)
-            return FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
-                                 "Reservation '{}' does not exist",
-                                 job->reservation);
-          auto resv_end_time = reservation_meta->end_time;
-          absl::Duration new_time_limit =
-              time_limit_seconds ? absl::Seconds(time_limit_seconds.value())
-                                 : job->time_limit;
-          absl::Time new_deadline =
-              absl_deadline_time.value_or(job->deadline_time);
-          absl::Time new_end_time =
-              EffectiveJobEndTimeAfterTimeConstraintChange_(
-                  *job, new_time_limit, new_deadline);
-
-          if (!reservation_meta->flex && time_limit_seconds &&
-              resv_end_time <= new_end_time) {
-            CRANE_DEBUG("Job #{}'s time limit exceeds reservation end time",
-                        job_id);
-            return FormatRichErr(
-                CraneErrCode::ERR_INVALID_PARAM,
-                "New end time {} exceeds end time {} of non-FLEX reservation "
-                "'{}'",
-                absl::FormatTime(new_end_time), absl::FormatTime(resv_end_time),
-                job->reservation);
-          }
-
-          if (!reservation_meta->flex && absl_deadline_time &&
-              resv_end_time <= absl_deadline_time.value()) {
-            CRANE_DEBUG("Job #{}'s deadline time exceeds reservation end time",
-                        job_id);
-            return FormatRichErr(
-                CraneErrCode::ERR_INVALID_PARAM,
-                "Deadline {} extends beyond end time {} of non-FLEX "
-                "reservation '{}'",
-                absl::FormatTime(absl_deadline_time.value()),
-                absl::FormatTime(resv_end_time), job->reservation);
-          }
-        }
       }
     }
 
@@ -2844,8 +2818,8 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
         absl::Time new_end_time = EffectiveJobEndTimeAfterTimeConstraintChange_(
             *target, new_time_limit, new_deadline);
         if (auto err = g_meta_container->CheckReservationEndTime(
-                target->reservation, target->AllocatedRes(), target->EndTime(),
-                new_end_time);
+                target->reservation, target->ReservationCreationOrder(),
+                target->AllocatedRes(), target->EndTime(), new_end_time);
             err.code() != CraneErrCode::SUCCESS)
           return err;
         end_time_updates.emplace_back(target, new_end_time);
@@ -3354,8 +3328,8 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
           }
 
           if (auto err = g_meta_container->CheckReservationEndTime(
-                  job->reservation, job->AllocatedRes(), job->EndTime(),
-                  new_end_time);
+                  job->reservation, job->ReservationCreationOrder(),
+                  job->AllocatedRes(), job->EndTime(), new_end_time);
               err.code() != CraneErrCode::SUCCESS) {
             results.emplace_back(std::move(err));
             continue;
@@ -6468,8 +6442,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
             g_meta_container->FreeResourceFromNode(craned_id, job_id);
           }
           if (job->reservation != "")
-            g_meta_container->FreeResourceFromResv(job->reservation,
-                                                   job->JobId());
+            g_meta_container->FreeResourceFromResv(
+                job->reservation, job->ReservationCreationOrder(),
+                job->JobId());
         }
         ++resource_released_job_count;
 
@@ -8371,6 +8346,7 @@ void SchedulerAlgo::NodeSelect(
   // collected
   struct ResvInfo {
     absl::Time end_time;
+    uint64_t creation_order;
     bool flex{false};
     absl::flat_hash_map<CranedId, NodeState> nodes;
   };
@@ -8384,6 +8360,7 @@ void SchedulerAlgo::NodeSelect(
       auto resv_meta = reservation_meta.GetExclusivePtr();
       auto& resv_info = resv_node_state_map[reservation_id];
       resv_info.end_time = resv_meta->end_time;
+      resv_info.creation_order = resv_meta->creation_order;
       resv_info.flex = resv_meta->flex;
       if (now >= resv_meta->end_time) {
         continue;
@@ -8493,12 +8470,16 @@ void SchedulerAlgo::NodeSelect(
       }
       scheduler = &part_scheduler_map[job->partition_id];
     } else {
+      auto resv_it = resv_node_state_map.find(job->reservation);
+      if (resv_it == resv_node_state_map.end() ||
+          resv_it->second.creation_order != job->reservation_creation_order) {
+        job->reason = "Reservation Not Found";
+        continue;
+      }
       auto it = resv_scheduler_map.find(
           std::make_pair(job->partition_id, job->reservation));
       if (it == resv_scheduler_map.end()) {
-        job->reason = resv_node_state_map.contains(job->reservation)
-                          ? "Reservation Expired"
-                          : "Reservation Not Found";
+        job->reason = "Reservation Expired";
         continue;
       }
       scheduler = &it->second;
@@ -9294,10 +9275,13 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
 
     {
       CranedMetaContainer::ResvMetaPtr resv_meta;
-      if (!job->reservation.empty() &&
-          (!recovering || g_meta_container->GetResvMetaPtr(job->reservation))) {
-        if (!g_meta_container->GetResvMetaMapConstPtr()->contains(
-                job->reservation)) {
+      if (!job->reservation.empty()) {
+        resv_meta = g_meta_container->GetResvMetaPtr(job->reservation);
+        if (resv_meta && recovering &&
+            resv_meta->creation_order != job->ReservationCreationOrder()) {
+          auto resv_meta_to_release = std::move(resv_meta);
+        }
+        if (!resv_meta && !recovering) {
           CRANE_TRACE("Reservation {} not found for job #{}", job->reservation,
                       job->JobId());
           return std::unexpected(FormatRichErr(
@@ -9305,8 +9289,8 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
               "Invalid --reservation value '{}': reservation does not exist",
               job->reservation));
         }
-
-        resv_meta = g_meta_container->GetResvMetaPtr(job->reservation);
+      }
+      if (resv_meta) {
         if (!recovering && absl::Now() >= resv_meta->end_time)
           return std::unexpected(FormatRichErr(
               CraneErrCode::ERR_INVALID_PARAM,
@@ -9365,6 +9349,12 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
                   craned_id, job->reservation));
             }
           }
+        }
+        if (!recovering)
+          job->SetReservationCreationOrder(resv_meta->creation_order);
+        if (resv_meta->flex) {
+          // Release the reservation lock before acquiring node locks.
+          auto resv_meta_to_release = std::move(resv_meta);
         }
       }
 

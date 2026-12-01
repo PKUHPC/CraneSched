@@ -166,6 +166,7 @@ std::unique_ptr<JobInCtld> ArrayMeta::BuildChild(
   child->SetUsername(parent_job_->Username());
   child->SetQos(parent_job_->qos);
   child->SetTimeLimit(parent_job_->time_limit);
+  child->SetReservationCreationOrder(parent_job_->ReservationCreationOrder());
   child->account_chain = parent_job_->account_chain;
   child->req_node_res_view = parent_job_->req_node_res_view;
   child->req_task_res_view = parent_job_->req_task_res_view;

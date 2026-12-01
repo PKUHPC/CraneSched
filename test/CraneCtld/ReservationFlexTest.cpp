@@ -98,6 +98,7 @@ class ReservationFlexTest : public ::testing::Test {
                std::string node = "n1") {
     ResvMeta meta;
     meta.name = name;
+    meta.creation_order = 1;
     meta.start_time = At(start);
     meta.end_time = At(end);
     meta.flex = flex;
@@ -119,6 +120,8 @@ class ReservationFlexTest : public ::testing::Test {
     source.SetJobId(next_id_++);
     source.partition_id = partition;
     source.reservation = reservation;
+    if (auto meta = g_meta_container->GetResvMetaPtr(reservation))
+      source.SetReservationCreationOrder(meta->creation_order);
     source.time_limit = absl::Seconds(duration);
     source.node_num = nodes;
     source.ntasks = nodes;
@@ -189,9 +192,15 @@ TEST_F(ReservationFlexTest, OrdinaryReservationRetainsWindowRestriction) {
 TEST_F(ReservationFlexTest, ProtectsOtherReservationAndAdmissionCutoff) {
   Reserve("r", 90, 120);
   Reserve("other", 130, 160);
+  auto& stale = Pending("r", 10);
+  stale.reservation_creation_order = 2;
+  auto& legacy = Pending("r", 10);
+  legacy.reservation_creation_order = 0;
   auto& long_job = Pending("r", 31);
   auto& fits = Pending("r", 30);
   Schedule();
+  EXPECT_EQ(stale.reason, "Reservation Not Found");
+  EXPECT_EQ(legacy.reason, "Reservation Not Found");
   EXPECT_FALSE(long_job.reason.empty());
   EXPECT_EQ(long_job.reason, "Resource");
   EXPECT_TRUE(fits.reason.empty());
@@ -274,7 +283,8 @@ TEST_F(ReservationFlexTest,
   Reserve("r", 90, 120);
   auto& outside = Pending("r", 10, "n2");
   Schedule();
-  g_meta_container->MallocResourceFromResv("r", 1, outside.resv_allocated_res);
+  g_meta_container->MallocResourceFromResv("r", 1, 1,
+                                           outside.resv_allocated_res);
   {
     auto meta = g_meta_container->GetResvMetaPtr("r");
     EXPECT_TRUE(meta->rn_job_res_map.contains(1));
@@ -285,14 +295,17 @@ TEST_F(ReservationFlexTest,
   auto& mixed = Pending("r", 10, "", 4, 2);
   Schedule();
   ASSERT_TRUE(mixed.reason.empty());
-  g_meta_container->MallocResourceFromResv("r", 2, mixed.resv_allocated_res);
+  g_meta_container->MallocResourceFromResv("r", 1, 2, mixed.resv_allocated_res);
   {
     auto meta = g_meta_container->GetResvMetaPtr("r");
     EXPECT_EQ(meta->res_avail.View().CpuCountDouble(), 0);
     EXPECT_EQ(meta->rn_job_res_map.at(2).EachNodeResMap().size(), 1);
   }
-  g_meta_container->FreeResourceFromResv("r", 1);
-  g_meta_container->FreeResourceFromResv("r", 2);
+  g_meta_container->FreeResourceFromResv("r", 1, 1);
+  g_meta_container->FreeResourceFromResv("r", 2, 2);
+  EXPECT_TRUE(
+      g_meta_container->GetResvMetaPtr("r")->rn_job_res_map.contains(2));
+  g_meta_container->FreeResourceFromResv("r", 1, 2);
   auto meta = g_meta_container->GetResvMetaPtr("r");
   EXPECT_TRUE(meta->rn_job_res_map.empty());
   ExpectResources(meta->res_avail.View(), meta->res_total.View());
@@ -303,31 +316,70 @@ TEST_F(ReservationFlexTest,
   Reserve("r", 90, 120);
   Reserve("other", 140, 160, false, "n2");
   auto outside = Allocation("n2");
-  EXPECT_EQ(
-      g_meta_container->CheckReservationEndTime("r", outside, At(110), At(140))
-          .code(),
-      CraneErrCode::SUCCESS);
-  EXPECT_NE(
-      g_meta_container->CheckReservationEndTime("r", outside, At(110), At(141))
-          .code(),
-      CraneErrCode::SUCCESS);
   EXPECT_EQ(g_meta_container
-                ->CheckReservationEndTime("r", Allocation(), At(110), At(200))
+                ->CheckReservationEndTime("r", 1, outside, At(110), At(140))
                 .code(),
             CraneErrCode::SUCCESS);
-  EXPECT_NE(
-      g_meta_container->CheckReservationEndTime("", outside, At(110), At(141))
-          .code(),
-      CraneErrCode::SUCCESS);
-  EXPECT_EQ(g_meta_container
-                ->CheckReservationEndTime("missing", outside, At(110), At(120))
-                .code(),
-            CraneErrCode::SUCCESS);
-  g_meta_container->GetResvMetaPtr("r")->flex = false;
   EXPECT_NE(g_meta_container
-                ->CheckReservationEndTime("r", Allocation(), At(110), At(121))
+                ->CheckReservationEndTime("r", 1, outside, At(110), At(141))
                 .code(),
             CraneErrCode::SUCCESS);
+  EXPECT_EQ(
+      g_meta_container
+          ->CheckReservationEndTime("r", 1, Allocation(), At(110), At(200))
+          .code(),
+      CraneErrCode::SUCCESS);
+  EXPECT_NE(g_meta_container
+                ->CheckReservationEndTime("", 0, outside, At(110), At(141))
+                .code(),
+            CraneErrCode::SUCCESS);
+  EXPECT_EQ(
+      g_meta_container
+          ->CheckReservationEndTime("missing", 1, outside, At(110), At(120))
+          .code(),
+      CraneErrCode::SUCCESS);
+  g_meta_container->GetResvMetaPtr("r")->flex = false;
+  EXPECT_EQ(
+      g_meta_container
+          ->CheckReservationEndTime("r", 1, Allocation(), At(110), At(120))
+          .code(),
+      CraneErrCode::SUCCESS);
+  EXPECT_NE(
+      g_meta_container
+          ->CheckReservationEndTime("r", 1, Allocation(), At(110), At(121))
+          .code(),
+      CraneErrCode::SUCCESS);
+
+  g_meta_container->GetResvMetaMapExclusivePtr()->erase("r");
+  g_meta_container->GetCranedMetaPtr("n1")->resv_in_node_map.erase("r");
+  EXPECT_EQ(
+      g_meta_container
+          ->CheckReservationEndTime("r", 1, Allocation(), At(130), At(150))
+          .code(),
+      CraneErrCode::SUCCESS);
+  Reserve("r", 140, 160, false);
+  g_meta_container->GetResvMetaPtr("r")->creation_order = 2;
+  EXPECT_EQ(
+      g_meta_container
+          ->CheckReservationEndTime("r", 1, Allocation(), At(130), At(140))
+          .code(),
+      CraneErrCode::SUCCESS);
+  EXPECT_NE(
+      g_meta_container
+          ->CheckReservationEndTime("r", 1, Allocation(), At(130), At(150))
+          .code(),
+      CraneErrCode::SUCCESS);
+  g_meta_container->GetResvMetaPtr("r")->flex = true;
+  EXPECT_NE(
+      g_meta_container
+          ->CheckReservationEndTime("r", 1, Allocation(), At(130), At(150))
+          .code(),
+      CraneErrCode::SUCCESS);
+  EXPECT_EQ(
+      g_meta_container
+          ->CheckReservationEndTime("r", 1, Allocation(), At(130), At(125))
+          .code(),
+      CraneErrCode::SUCCESS);
 }
 
 TEST_F(ReservationFlexTest, RestoreExpiredFlexBeforeAllocatedJobReferences) {
@@ -343,7 +395,18 @@ TEST_F(ReservationFlexTest, RestoreExpiredFlexBeforeAllocatedJobReferences) {
   crane::grpc::CreateReservationRequest recovered;
   ASSERT_TRUE(recovered.ParseFromString(stored.SerializeAsString()));
   ASSERT_TRUE(g_meta_container->RestoreReservation(recovered));
-  g_meta_container->MallocResourceFromResv("expired", 42, {});
+  JobInCtld original_job;
+  original_job.SetJobId(42);
+  original_job.SetReservationCreationOrder(7);
+  crane::grpc::RuntimeAttrOfJob stored_runtime;
+  ASSERT_TRUE(stored_runtime.ParseFromString(
+      original_job.RuntimeAttr().SerializeAsString()));
+  JobInCtld restored_job;
+  restored_job.SetFieldsByRuntimeAttrOfJob(stored_runtime);
+  EXPECT_EQ(restored_job.ReservationCreationOrder(), 7);
+  g_meta_container->MallocResourceFromResv(
+      "expired", restored_job.ReservationCreationOrder(), restored_job.JobId(),
+      {});
   {
     auto meta = g_meta_container->GetResvMetaPtr("expired");
     EXPECT_TRUE(meta->flex);

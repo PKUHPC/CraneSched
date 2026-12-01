@@ -338,6 +338,7 @@ message RuntimeAttrOfJob {
   bool held_by_admin = 31;
   // POSIX wait status aggregated over completed application steps.
   optional uint32 max_step_wait_status = 32;
+  uint64 reservation_creation_order = 35;
 }
 
 message StepToCtld {

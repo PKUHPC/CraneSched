@@ -1186,6 +1186,13 @@ struct JobInCtld {
 
   // =================== Setter/Getter ===================
 
+  uint64_t ReservationCreationOrder() const {
+    return runtime_attr.reservation_creation_order();
+  }
+  void SetReservationCreationOrder(uint64_t value) {
+    runtime_attr.set_reservation_creation_order(value);
+  }
+
   void SetJobId(job_id_t id);
   job_id_t JobId() const { return job_id; }
 

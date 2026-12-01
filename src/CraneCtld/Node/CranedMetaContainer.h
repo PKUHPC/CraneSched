@@ -157,15 +157,17 @@ class CranedMetaContainer final {
 
   ResvMetaMapExclusivePtr GetResvMetaMapExclusivePtr();
 
-  void MallocResourceFromResv(ResvId resv_id, job_id_t job_id,
-                              const ResourceV3& res);
+  void MallocResourceFromResv(ResvId resv_id, uint64_t creation_order,
+                              job_id_t job_id, const ResourceV3& res);
 
-  void FreeResourceFromResv(ResvId resv_id, job_id_t job_id);
+  void FreeResourceFromResv(ResvId resv_id, uint64_t creation_order,
+                            job_id_t job_id);
 
   bool RestoreReservation(const crane::grpc::CreateReservationRequest& request);
 
   // Hold the running-job lock through this check and the end-time update.
   CraneRichError CheckReservationEndTime(const ResvId& reservation,
+                                         uint64_t creation_order,
                                          const ResourceV3& allocation,
                                          absl::Time old_end,
                                          absl::Time new_end);

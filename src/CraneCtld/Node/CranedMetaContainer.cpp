@@ -284,10 +284,11 @@ void CranedMetaContainer::FreeResourceFromNode(CranedId node_id,
 }
 
 void CranedMetaContainer::MallocResourceFromResv(ResvId resv_id,
+                                                 uint64_t creation_order,
                                                  job_id_t job_id,
                                                  const ResourceV3& res) {
   auto resv_meta = resv_meta_map_.GetValueExclusivePtr(resv_id);
-  if (!resv_meta) {
+  if (!resv_meta || resv_meta->creation_order != creation_order) {
     CRANE_ERROR("Try to malloc resource from an unknown reservation {}",
                 resv_id);
     return;
@@ -361,11 +362,12 @@ bool CranedMetaContainer::RestoreReservation(
 }
 
 CraneRichError CranedMetaContainer::CheckReservationEndTime(
-    const ResvId& reservation, const ResourceV3& allocation, absl::Time old_end,
-    absl::Time new_end) {
+    const ResvId& reservation, uint64_t creation_order,
+    const ResourceV3& allocation, absl::Time old_end, absl::Time new_end) {
   if (!reservation.empty()) {
     auto meta = GetResvMetaPtr(reservation);
-    if (meta && !meta->flex && new_end > meta->end_time)
+    if (meta && meta->creation_order == creation_order && !meta->flex &&
+        new_end > meta->end_time)
       return FormatRichErr(
           CraneErrCode::ERR_INVALID_PARAM,
           "New end time {} exceeds end time {} of non-FLEX reservation '{}'",
@@ -377,8 +379,11 @@ CraneRichError CranedMetaContainer::CheckReservationEndTime(
     auto node = GetCranedMetaPtr(node_id);
     CRANE_ASSERT(node);
     for (const auto& [owner, window] : node->resv_in_node_map) {
-      if (owner != reservation && window.first < new_end &&
-          window.second > old_end) {
+      if (window.first < new_end && window.second > old_end) {
+        if (owner == reservation) {
+          auto meta = GetResvMetaPtr(owner);
+          if (meta && meta->creation_order == creation_order) continue;
+        }
         CRANE_DEBUG("Job extension on {} conflicts with reservation {}",
                     node_id, owner);
         return FormatRichErr(
@@ -395,9 +400,10 @@ CraneRichError CranedMetaContainer::CheckReservationEndTime(
 }
 
 void CranedMetaContainer::FreeResourceFromResv(ResvId resv_id,
+                                               uint64_t creation_order,
                                                job_id_t job_id) {
   auto resv_meta = resv_meta_map_.GetValueExclusivePtr(resv_id);
-  if (!resv_meta) {
+  if (!resv_meta || resv_meta->creation_order != creation_order) {
     CRANE_DEBUG("Reservation {} already removed when freeing job {}", resv_id,
                 job_id);
     return;

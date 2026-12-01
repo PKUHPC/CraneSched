@@ -197,6 +197,7 @@ struct PdJobInScheduler {
 
   PartitionId partition_id;
   std::string reservation;
+  uint64_t reservation_creation_order;
 
   ResourceView req_node_res_view;
   ResourceView req_task_res_view;
@@ -249,6 +250,7 @@ struct PdJobInScheduler {
         time_limit(job->time_limit),
         partition_id(job->partition_id),
         reservation(job->reservation),
+        reservation_creation_order(job->ReservationCreationOrder()),
         req_node_res_view(job->req_node_res_view),
         req_task_res_view(job->req_task_res_view),
         req_total_res_view(job->req_total_res_view),
