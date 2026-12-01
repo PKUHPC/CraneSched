@@ -19,6 +19,7 @@
 #include "JobScheduler.h"
 
 #include <absl/cleanup/cleanup.h>
+#include <absl/strings/ascii.h>
 #include <absl/strings/str_join.h>
 #include <absl/time/internal/cctz/src/time_zone_if.h>
 #include <google/protobuf/util/time_util.h>
@@ -6974,6 +6975,62 @@ crane::grpc::QueryClusterInfoReply JobScheduler::QueryClusterInfo(
   return g_meta_container->QueryClusterInfo(request, completing_jobs);
 }
 
+JobInCtld* JobScheduler::FindLiveJobNoLock_(job_id_t job_id) {
+  auto pending_it = m_pending_job_map_.find(job_id);
+  if (pending_it != m_pending_job_map_.end()) {
+    return pending_it->second.get();
+  }
+  auto running_it = m_running_job_map_.find(job_id);
+  if (running_it != m_running_job_map_.end()) {
+    return running_it->second.get();
+  }
+  return nullptr;
+}
+
+JobScheduler::QueryJobSteps JobScheduler::ResolveQuerySelectorsNoLock_(
+    const google::protobuf::RepeatedPtrField<crane::grpc::JobIdSelector>&
+        selectors,
+    bool include_children, bool include_parent) {
+  QueryJobSteps job_steps;
+  for (const auto& selector : selectors) {
+    JobInCtld* selected_job = FindLiveJobNoLock_(selector.job_id());
+    std::unordered_set<step_id_t> selector_steps(selector.steps().begin(),
+                                                 selector.steps().end());
+
+    if (include_children && !selector.has_array_task_id() &&
+        selected_job != nullptr && selected_job->IsArrayParent()) {
+      MergeJobSteps(job_steps, selected_job->JobId(), selector_steps);
+      for (const auto& [task_id, child_job_id] :
+           m_array_manager_->MaterializedChildren(selected_job->JobId())) {
+        MergeJobSteps(job_steps, child_job_id, selector_steps);
+      }
+      continue;
+    }
+
+    auto resolution = m_array_manager_->ResolveJobIdSelector(selector);
+    if (const auto* resolved = std::get_if<Resolved>(&resolution.outcome)) {
+      MergeJobSteps(job_steps, resolved->job_id, resolved->steps);
+      continue;
+    }
+
+    if (include_parent && selector.has_array_task_id() &&
+        selected_job != nullptr && selected_job->IsArrayParent() &&
+        !m_array_manager_->MaterializedChildJobId(selected_job->JobId(),
+                                                  selector.array_task_id())) {
+      auto remaining =
+          m_array_manager_->RemainingTaskSpec(selected_job->JobId());
+      if (!remaining.has_value() ||
+          !ArrayUtil::ContainsTaskId(*remaining, selector.array_task_id())) {
+        continue;
+      }
+
+      MergeJobSteps(job_steps, selected_job->JobId(), selector_steps);
+    }
+  }
+
+  return job_steps;
+}
+
 void JobScheduler::QueryJobsInRam(
     const crane::grpc::QueryJobsInfoRequest* request,
     std::unordered_map<job_id_t, crane::grpc::JobInfo>* job_info_map,
@@ -6986,11 +7043,6 @@ void JobScheduler::QueryJobsInRam(
   const bool include_array_parent_container =
       (queue_query || accounting_query) && !request->option_query_steps_only();
   const bool include_live_array_children = queue_query || accounting_query;
-
-  std::unordered_map<job_id_t, std::unordered_set<step_id_t>> job_steps;
-  std::unordered_map<job_id_t, std::pair<job_id_t, array_task_id_t>>
-      array_selector_by_child_job_id;
-  const auto& req_steps = job_steps;
 
   auto job_rng_filter_time = [&](auto* job_ptr) {
     JobInCtld& job = *job_ptr;
@@ -7026,14 +7078,23 @@ void JobScheduler::QueryJobsInRam(
     return valid;
   };
 
-  bool no_accounts_constraint = request->filter_accounts().empty();
-  std::unordered_set<std::string> req_accounts(
-      request->filter_accounts().begin(), request->filter_accounts().end());
-  auto job_rng_filter_account = [&](auto* job_ptr) {
-    JobInCtld& job = *job_ptr;
-    return no_accounts_constraint || req_accounts.contains(job.account);
+  auto name_key = [&](const std::string& name) {
+    return request->case_insensitive_names() ? absl::AsciiStrToLower(name)
+                                             : name;
   };
-
+  auto name_filter = [&](const auto& names) {
+    std::unordered_set<std::string> keys;
+    for (const auto& name : names) keys.insert(name_key(name));
+    return keys;
+  };
+  const auto accounts = name_filter(request->filter_accounts());
+  const auto qos = name_filter(request->filter_qos());
+  const auto names = name_filter(request->filter_job_names());
+  const std::unordered_set<uint32_t> uids(request->filter_uids().begin(),
+                                          request->filter_uids().end());
+  auto job_rng_filter_account = [&](auto* job) {
+    return accounts.empty() || accounts.contains(name_key(job->account));
+  };
   std::unordered_set<std::string> req_reservations(
       request->filter_reservations().begin(),
       request->filter_reservations().end());
@@ -7047,24 +7108,15 @@ void JobScheduler::QueryJobsInRam(
                                             request->filter_users().end());
   auto job_rng_filter_username = [&](auto* job_ptr) {
     JobInCtld& job = *job_ptr;
-    return no_username_constraint || req_users.contains(job.Username());
+    return (no_username_constraint || req_users.contains(job.Username())) &&
+           (uids.empty() || uids.contains(job.uid));
   };
 
-  bool no_qos_constraint = request->filter_qos().empty();
-  std::unordered_set<std::string> req_qos(request->filter_qos().begin(),
-                                          request->filter_qos().end());
-  auto job_rng_filter_qos = [&](auto* job_ptr) {
-    JobInCtld& job = *job_ptr;
-    return no_qos_constraint || req_qos.contains(job.qos);
+  auto job_rng_filter_qos = [&](auto* job) {
+    return qos.empty() || qos.contains(name_key(job->qos));
   };
-
-  bool no_job_names_constraint = request->filter_job_names().empty();
-  std::unordered_set<std::string> req_job_names(
-      request->filter_job_names().begin(), request->filter_job_names().end());
-  auto job_rng_filter_name = [&](auto* job_ptr) {
-    JobInCtld& job = *job_ptr;
-    return no_job_names_constraint ||
-           req_job_names.contains(job.JobToCtld().name());
+  auto job_rng_filter_name = [&](auto* job) {
+    return names.empty() || names.contains(name_key(job->JobToCtld().name()));
   };
 
   bool no_partitions_constraint = request->filter_partitions().empty();
@@ -7080,16 +7132,13 @@ void JobScheduler::QueryJobsInRam(
   std::unordered_set<std::string> req_licenses(
       request->filter_licenses().begin(), request->filter_licenses().end());
   auto job_rng_filter_licenses = [&](auto* job_ptr) {
-    if (no_licenses_constraint) {
-      return true;
+    if (no_licenses_constraint) return true;
+    const auto& submission = job_ptr->JobToCtld();
+    for (const auto& license : submission.licenses_count()) {
+      if (req_licenses.contains(license.key())) return true;
+      if (submission.is_licenses_or()) break;
     }
-    for (auto& license : job_ptr->licenses_count) {
-      if (req_licenses.contains(license.first)) {
-        return true;
-      }
-    }
-
-    return no_licenses_constraint;
+    return false;
   };
 
   bool no_ids_constraint = request->filter_job_ids().empty();
@@ -7097,11 +7146,6 @@ void JobScheduler::QueryJobsInRam(
   bool no_job_states_constraint = request->filter_states().empty();
   std::unordered_set<int> req_job_states(request->filter_states().begin(),
                                          request->filter_states().end());
-  auto job_rng_filter_state = [&](auto* job_ptr) {
-    return no_job_states_constraint ||
-           req_job_states.contains(job_ptr->Status());
-  };
-
   bool no_job_types_constraint = request->filter_job_types().empty();
   std::unordered_set<int> req_job_types(request->filter_job_types().begin(),
                                         request->filter_job_types().end());
@@ -7122,30 +7166,23 @@ void JobScheduler::QueryJobsInRam(
     return false;
   };
 
-  auto get_job_ptr_by_id = [&](job_id_t job_id) -> JobInCtld* {
-    auto pending_it = m_pending_job_map_.find(job_id);
-    if (pending_it != m_pending_job_map_.end()) {
-      return pending_it->second.get();
-    }
-    auto running_it = m_running_job_map_.find(job_id);
-    if (running_it != m_running_job_map_.end()) {
-      return running_it->second.get();
-    }
-    return nullptr;
-  };
-
   auto job_rng_filter_array_child = [&](auto* job_ptr) {
     return include_live_array_children ||
            request->option_include_completed_jobs() ||
            !job_ptr->IsArrayChild() ||
-           array_selector_by_child_job_id.contains(job_ptr->JobId());
+           std::ranges::any_of(request->filter_job_ids(), [&](const auto& sel) {
+             return sel.has_array_task_id() &&
+                    job_ptr->RuntimeAttr().array_task().array_job_id() ==
+                        sel.job_id() &&
+                    job_ptr->RuntimeAttr().array_task().task_id() ==
+                        sel.array_task_id();
+           });
   };
 
   auto joined_filters = ranges::views::filter(job_rng_filter_account) |
                         ranges::views::filter(job_rng_filter_reservation) |
                         ranges::views::filter(job_rng_filter_name) |
                         ranges::views::filter(job_rng_filter_partition) |
-                        ranges::views::filter(job_rng_filter_state) |
                         ranges::views::filter(job_rng_filter_username) |
                         ranges::views::filter(job_rng_filter_time) |
                         ranges::views::filter(job_rng_filter_qos) |
@@ -7154,55 +7191,11 @@ void JobScheduler::QueryJobsInRam(
                         ranges::views::filter(job_rng_filter_nodename_list) |
                         ranges::views::filter(job_rng_filter_array_child);
 
-  auto consume_resolution = [&](const Resolution& resolution) {
-    if (!std::holds_alternative<Resolved>(resolution.outcome)) return;
-
-    const auto& r = std::get<Resolved>(resolution.outcome);
-    MergeJobSteps(job_steps, r.job_id, r.steps);
-    if (r.array_origin)
-      array_selector_by_child_job_id.try_emplace(r.job_id, *r.array_origin);
-  };
-
   LockGuard pending_guard(&m_pending_job_map_mtx_);
   LockGuard running_guard(&m_running_job_map_mtx_);
-
-  for (const auto& selector : request->filter_job_ids()) {
-    JobInCtld* selected_job = get_job_ptr_by_id(selector.job_id());
-    std::unordered_set<step_id_t> selector_steps(selector.steps().begin(),
-                                                 selector.steps().end());
-
-    if (include_live_array_children && !selector.has_array_task_id() &&
-        selected_job != nullptr && selected_job->IsArrayParent()) {
-      MergeJobSteps(job_steps, selected_job->JobId(), selector_steps);
-      for (const auto& [task_id, child_job_id] :
-           m_array_manager_->MaterializedChildren(selected_job->JobId())) {
-        MergeJobSteps(job_steps, child_job_id, selector_steps);
-        array_selector_by_child_job_id.try_emplace(
-            child_job_id, std::pair{selected_job->JobId(), task_id});
-      }
-      continue;
-    }
-
-    auto resolution = m_array_manager_->ResolveJobIdSelector(selector);
-    if (std::holds_alternative<Resolved>(resolution.outcome)) {
-      consume_resolution(resolution);
-      continue;
-    }
-
-    if (include_array_parent_container && selector.has_array_task_id() &&
-        selected_job != nullptr && selected_job->IsArrayParent() &&
-        !m_array_manager_->MaterializedChildJobId(selected_job->JobId(),
-                                                  selector.array_task_id())) {
-      auto remaining =
-          m_array_manager_->RemainingTaskSpec(selected_job->JobId());
-      if (!remaining.has_value() ||
-          !ArrayUtil::ContainsTaskId(*remaining, selector.array_task_id())) {
-        continue;
-      }
-
-      MergeJobSteps(job_steps, selected_job->JobId(), selector_steps);
-    }
-  }
+  const auto req_steps = ResolveQuerySelectorsNoLock_(
+      request->filter_job_ids(), include_live_array_children,
+      include_array_parent_container);
 
   auto append_step_fn = [&](auto* step_info_list, StepInCtld* step) {
     if (!step) return;
@@ -7242,6 +7235,10 @@ void JobScheduler::QueryJobsInRam(
       }
     }
 
+    const auto state = job.QueryState(now);
+    if (!no_job_states_constraint && !req_job_states.contains(state))
+      return std::nullopt;
+
     crane::grpc::JobInfo job_info;
     job.SetFieldsOfJobInfo(&job_info);
     job_info.mutable_elapsed_time()->set_seconds(
@@ -7251,25 +7248,15 @@ void JobScheduler::QueryJobsInRam(
     job_info.mutable_allocated_res_view()->set_cpu_count(
         ConvertCpuCountForClient(job.allocated_res_view.GetCpuCount()));
 
-    if (remaining_array_spec.has_value()) {
-      job_info.set_status(crane::grpc::JobStatus::Pending);
+    if (remaining_array_spec)
       *job_info.mutable_array_spec() = *remaining_array_spec;
+    job_info.set_status(state);
+    if (state == crane::grpc::Completing && job.Status() != state) {
+      job_info.mutable_elapsed_time()->set_seconds(
+          ToInt64Seconds(job.EndTime() - job.StartTime()));
     }
 
-    crane::grpc::JobStatus display_status = job_info.status();
-    if (!job.IsArrayParent() &&
-        (display_status == crane::grpc::JobStatus::Running ||
-         display_status == crane::grpc::JobStatus::Configuring)) {
-      absl::Time expected_end_time = job.EndTime();
-      if (expected_end_time < now) {
-        job_info.set_status(crane::grpc::JobStatus::Completing);
-        job_info.mutable_end_time()->set_seconds(
-            ToUnixSeconds(expected_end_time));
-        job_info.mutable_elapsed_time()->set_seconds(
-            ToInt64Seconds(expected_end_time - job.StartTime()));
-      }
-    }
-
+    if (request->omit_steps()) return job_info;
     auto* proto_steps = job_info.mutable_step_info_list();
     append_step_fn(proto_steps, job.DaemonStep());
     append_step_fn(proto_steps, job.PrimaryStep());
@@ -7286,7 +7273,8 @@ void JobScheduler::QueryJobsInRam(
 
   auto filtered_source_rng =
       req_steps | ranges::views::keys |
-      ranges::views::transform(get_job_ptr_by_id) |
+      ranges::views::transform(
+          [this](job_id_t id) { return FindLiveJobNoLock_(id); }) |
       ranges::views::filter([](auto* job_ptr) { return job_ptr != nullptr; });
 
   auto all_source_rng = pd_r_rng | ranges::views::transform([](auto& it) {
@@ -7359,44 +7347,62 @@ bool JobScheduler::QueryStepAndNodeRegex(
   return true;
 }
 
-void JobScheduler::QueryQueueStateSummary(
-    const crane::grpc::QueryQueueStateSummaryRequest* request,
-    crane::grpc::QueryQueueStateSummaryReply* response) {
-  std::unordered_set<int> req_job_states(request->filter_states().begin(),
-                                         request->filter_states().end());
-  const bool no_job_states_constraint = req_job_states.empty();
-
+void JobScheduler::QueryJobStates(
+    const crane::grpc::QueryJobStatesRequest* request,
+    crane::grpc::QueryJobStatesReply* response) {
+  const std::unordered_set<int> states(request->filter_states().begin(),
+                                       request->filter_states().end());
   std::map<int, uint64_t> counts;
-  uint64_t total = 0;
-
-  auto count_job = [&](const JobInCtld& job) {
-    if (job.IsArrayParent() && job.ArrayMaterializationComplete()) return;
-
-    const int status = job.IsArrayParent()
-                           ? static_cast<int>(crane::grpc::JobStatus::Pending)
-                           : static_cast<int>(job.Status());
-    if (!no_job_states_constraint && !req_job_states.contains(status)) return;
-    ++counts[status];
-    ++total;
+  const auto now = absl::Now();
+  auto visit = [&](const JobInCtld& job) {
+    std::optional<crane::grpc::ArraySpec> remaining;
+    if (job.IsArrayParent()) {
+      remaining = m_array_manager_->RemainingTaskSpec(job.JobId());
+      if (!remaining) return;
+    }
+    const auto state = job.QueryState(now);
+    if (!states.empty() && !states.contains(state)) return;
+    if (request->count_only()) {
+      ++counts[state];
+      return;
+    }
+    auto* record = response->add_jobs();
+    record->set_job_id(job.JobId());
+    record->set_state(state);
+    if (job.IsArrayChild())
+      *record->mutable_array_task() = job.RuntimeAttr().array_task();
+    if (remaining) *record->mutable_pending_array() = std::move(*remaining);
   };
-
-  LockGuard pending_guard(&m_pending_job_map_mtx_);
-  LockGuard running_guard(&m_running_job_map_mtx_);
-
-  for (const auto& [_, job] : m_pending_job_map_) {
-    count_job(*job);
+  {
+    LockGuard pending_guard(&m_pending_job_map_mtx_);
+    LockGuard running_guard(&m_running_job_map_mtx_);
+    if (request->filter_job_ids().empty()) {
+      for (const auto& [id, job] : m_pending_job_map_) visit(*job);
+      for (const auto& [id, job] : m_running_job_map_) visit(*job);
+    } else {
+      for (const auto& [id, steps] : ResolveQuerySelectorsNoLock_(
+               request->filter_job_ids(), true, true)) {
+        if (auto* job = FindLiveJobNoLock_(id)) visit(*job);
+      }
+    }
   }
-  for (const auto& [_, job] : m_running_job_map_) {
-    count_job(*job);
+  if (request->count_only()) {
+    uint64_t total = 0;
+    for (const auto& [state, count] : counts) {
+      auto* entry = response->add_state_counts();
+      entry->set_state(static_cast<crane::grpc::JobStatus>(state));
+      entry->set_count(count);
+      total += count;
+    }
+    response->set_total_count(total);
+  } else {
+    std::sort(response->mutable_jobs()->begin(),
+              response->mutable_jobs()->end(),
+              [](const auto& lhs, const auto& rhs) {
+                return lhs.job_id() < rhs.job_id();
+              });
   }
-
   response->set_ok(true);
-  response->set_total_count(total);
-  for (const auto& [status, count] : counts) {
-    auto* state_count = response->add_state_counts();
-    state_count->set_state(static_cast<crane::grpc::JobStatus>(status));
-    state_count->set_count(count);
-  }
 }
 
 void JobScheduler::QueryRnJobOnCtldForNodeConfig(

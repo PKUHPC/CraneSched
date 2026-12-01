@@ -1203,6 +1203,7 @@ struct JobInCtld {
 
   void SetStatus(crane::grpc::JobStatus val);
   crane::grpc::JobStatus Status() const { return status; }
+  crane::grpc::JobStatus QueryState(absl::Time now) const;
 
   void SetPrimaryStepExitCode(uint32_t val);
   uint32_t PrimaryStepExitCode() const { return primary_exit_code; }

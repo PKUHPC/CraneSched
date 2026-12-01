@@ -20,7 +20,7 @@ func TestConfiguringStateIncludesStartingJobs(t *testing.T) {
 		{JobId: 3, Status: pb.JobStatus_Running},
 	}}
 	for _, filter := range []string{"configuring", "CF"} {
-		o, err := parse([]string{"-t", filter}, nil, io.Discard)
+		o, err := parse([]string{"-v", "-t", filter}, nil, io.Discard)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -45,7 +45,7 @@ func TestConfiguringStateIncludesStartingJobs(t *testing.T) {
 }
 
 func TestJobAndStepQueueFields(t *testing.T) {
-	job := &pb.JobInfo{JobId: 17, Type: pb.JobType_Batch, SubmitHostname: "login", SubmittedSize: &pb.SubmittedJobSize{MaxNodes: 4}, MaxStepWaitStatus: new(uint32(7 << 8)), CpusPerTask: new(2.0), MaxNodes: new(uint32(4)), NodeNum: 2, Ntasks: new(uint32(2)), ReqTotalResView: &pb.ResourceView{CpuCount: 4}, AllocatedResView: &pb.ResourceView{CpuCount: 2}}
+	job := &pb.JobInfo{JobId: 17, Type: pb.JobType_Batch, SubmitHostname: "login", SubmittedSize: &pb.SubmittedJobSize{MaxNodes: 4}, MaxStepWaitStatus: new(uint32(7 << 8)), CpusPerTask: new(2.0), NodeNum: 2, Ntasks: new(uint32(2)), ReqTotalResView: &pb.ResourceView{CpuCount: 4}, AllocatedResView: &pb.ResourceView{CpuCount: 2}}
 	o := &options{}
 	check := func(r row, field, want string) {
 		t.Helper()
@@ -58,10 +58,10 @@ func TestJobAndStepQueueFields(t *testing.T) {
 	check(r, "DerivedEC", "7:0")
 	check(r, "AllocNodes", "login")
 	check(r, "MaxCPUs", "4")
-	check(r, "MaxNodes", "4")
+	check(r, "MaxNodes", "2")
 	check(r, "tres-per-task", "cpu=2")
 	report := jobReport(r, o)
-	if report.DerivedExitCode.ReturnCode.Number != 7 || report.MaxCPUs.Number != 0 || report.MaxNodes.Number != 4 {
+	if report.DerivedExitCode.ReturnCode.Number != 7 || report.MaxCPUs.Number != 0 || report.MaxNodes.Number != 2 {
 		t.Fatal(report)
 	}
 	job.Status = pb.JobStatus_Running
@@ -93,7 +93,7 @@ func TestJobAndStepQueueFields(t *testing.T) {
 }
 
 func TestSubmittedTaskLayout(t *testing.T) {
-	job := &pb.JobInfo{Status: pb.JobStatus_Pending, MaxNodes: new(uint32(1)), CpusPerTask: new(2.0)}
+	job := &pb.JobInfo{Status: pb.JobStatus_Pending, NodeNum: 1, CpusPerTask: new(2.0)}
 	r := row{job: job}
 	o := &options{}
 	for _, tc := range []struct {
@@ -115,7 +115,7 @@ func TestSubmittedTaskLayout(t *testing.T) {
 			}
 			report := jobReport(r, o)
 			if tc.size == nil {
-				if report.TasksPerNode != nil || report.MaxNodes != nil {
+				if _, err := r.value("MaxNodes", o); err == nil || report.TasksPerNode != nil || report.MaxNodes != nil {
 					t.Error("unknown submission produced task or node counts")
 				}
 				return
@@ -172,7 +172,7 @@ func TestLicenseRequestAndAllocation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request.AnyOf = tc.anyOf
-			r := row{job: &pb.JobInfo{RequestedLicenses: request, AllocatedLicenses: tc.granted}}
+			r := row{job: &pb.JobInfo{RequestedLicenses: request, LicensesCount: tc.granted}}
 			for field, want := range map[string]string{"Licenses": tc.wantRequest, "LicensesAlloc": cmp.Or(tc.wantGrant, "(null)")} {
 				if got, err := r.value(field, &options{}); err != nil || got != want {
 					t.Errorf("%s = %q, %v; want %q", field, got, err, want)
@@ -186,5 +186,30 @@ func TestLicenseRequestAndAllocation(t *testing.T) {
 				t.Errorf("structured licenses = %q, %q", report.Licenses, report.LicensesAllocated)
 			}
 		})
+	}
+}
+
+func TestStepReportsUseStepPatternsAndEffectiveGRES(t *testing.T) {
+	gres := func(name string, n uint64) *pb.GresMap {
+		return &pb.GresMap{NameGresMap: map[string]*pb.GresCount{"gpu": {Total: n, Specified: map[string]uint64{name: n}}}}
+	}
+	job := &pb.JobInfo{JobId: 42, Name: "batch", Type: pb.JobType_Batch, GresPerNode: gres("A", 2)}
+	step := &pb.StepInfo{StepId: 2, StepType: pb.StepType_COMMON, Cwd: "/work/%x", CranedList: "n[2-3]", IoMeta: &pb.IoMeta{OutputFilePattern: "rel-%J-%4j-%s-%N"}}
+	r := row{job: job, step: step}
+	if raw, expanded := r.ioPath("StdOut", false), r.ioPath("StdOut", true); raw != "rel-%J-%4j-%s-%N" || expanded != "/work/%x/rel-42.0-0042-0-n2" {
+		t.Fatalf("raw %q, expanded %q", raw, expanded)
+	}
+	for _, tc := range []struct {
+		kind    pb.StepType
+		request *pb.GresMap
+		want    string
+	}{
+		{pb.StepType_COMMON, nil, "gres/gpu:A:2"}, {pb.StepType_COMMON, gres("B", 1), "gres/gpu:B:1"},
+		{pb.StepType_PRIMARY, job.GresPerNode, ""}, {pb.StepType_DAEMON, job.GresPerNode, ""},
+	} {
+		step.StepType, step.GresPerNode = tc.kind, tc.request
+		if got := stepReport(r, &options{}).TRES.Per.Node; got != tc.want {
+			t.Errorf("%v: got %q, want %q", tc.kind, got, tc.want)
+		}
 	}
 }

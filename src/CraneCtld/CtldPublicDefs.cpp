@@ -1967,6 +1967,17 @@ bool JobInCtld::RecordStepExitStatus(crane::grpc::JobStatus step_status,
   return true;
 }
 
+crane::grpc::JobStatus JobInCtld::QueryState(absl::Time now) const {
+  if (IsArrayParent()) {
+    return ArrayMaterializationComplete() ? Status() : crane::grpc::Pending;
+  }
+  if ((Status() == crane::grpc::Running ||
+       Status() == crane::grpc::Configuring) &&
+      EndTime() < now)
+    return crane::grpc::Completing;
+  return Status();
+}
+
 bool JobInCtld::RequeueEligible() const {
   return type == crane::grpc::Batch && !job_to_ctld.no_requeue() &&
          (g_config.CtldConf.JobRequeue || requeue_if_failed);
@@ -2342,7 +2353,6 @@ void JobInCtld::SetFieldsOfJobInfo(crane::grpc::JobInfo* job_info) const {
     *job_info->mutable_io_meta() = job_to_ctld.io_meta();
   if (job_to_ctld.has_cpus_per_task())
     job_info->set_cpus_per_task(job_to_ctld.cpus_per_task());
-  job_info->set_max_nodes(node_num_max);
   if (job_to_ctld.has_submitted_size())
     *job_info->mutable_submitted_size() = job_to_ctld.submitted_size();
   if (job_to_ctld.batch_meta().has_script_path())
@@ -2362,7 +2372,7 @@ void JobInCtld::SetFieldsOfJobInfo(crane::grpc::JobInfo* job_info) const {
     *request->mutable_entries() = job_to_ctld.licenses_count();
     request->set_any_of(job_to_ctld.is_licenses_or());
   }
-  *job_info->mutable_allocated_licenses() = runtime_attr.actual_licenses();
+  *job_info->mutable_licenses_count() = runtime_attr.actual_licenses();
 
   if (const auto* array_spec = GetArraySpec(); array_spec != nullptr) {
     *job_info->mutable_array_spec() = *array_spec;

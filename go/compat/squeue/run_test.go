@@ -39,8 +39,8 @@ func TestQueuePresentation(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"case-insensitive filter and elapsed sort", []string{"-n", "RUNLONG", "-S", "M", "-h", "-o", "%i|%j|%M"}, "19|runlong|2:00\n7|RunLong|10:00\n"},
-		{"state-only records", []string{"--only-job-state", "-h", "-o", "%i|%t|%j|%P|%M"}, "7|R|(null)|(null)|0:00\n19|R|(null)|(null)|0:00\n"},
+		{"case-insensitive filter and elapsed sort", []string{"-v", "-n", "RUNLONG", "-S", "M", "-h", "-o", "%i|%j|%M"}, "19|runlong|2:00\n7|RunLong|10:00\n"},
+
 		{"sort by memory request per CPU or per node", []string{"-S", "m", "-o", "%i|%m"}, "7|1G\n19|2G\n"},
 		{"inclusive running-over", []string{"--running-over=10", "-h", "-O", "JobId:0|,TimeUsed:0"}, "7|10:00\n"},
 	} {
@@ -100,6 +100,23 @@ func (s *referenceQueue) QueryJobsInfo(_ context.Context, req *pb.QueryJobsInfoR
 	return reply, nil
 }
 
+func (s *referenceQueue) QueryJobStates(_ context.Context, req *pb.QueryJobStatesRequest) (*pb.QueryJobStatesReply, error) {
+	if req.Uid == nil || req.CountOnly {
+		return nil, status.Error(codes.InvalidArgument, "invalid state request")
+	}
+	reply := &pb.QueryJobStatesReply{Ok: true}
+	for _, j := range s.jobs {
+		if len(req.FilterJobIds) > 0 && !slices.ContainsFunc(req.FilterJobIds, func(sel *pb.JobIdSelector) bool { return sel.JobId == j.JobId }) {
+			continue
+		}
+		if len(req.FilterStates) > 0 && !slices.Contains(req.FilterStates, j.Status) {
+			continue
+		}
+		reply.Jobs = append(reply.Jobs, &pb.JobStateRecord{JobId: j.JobId, State: j.Status, ArrayTask: j.ArrayTask, PendingArray: j.ArraySpec})
+	}
+	return reply, nil
+}
+
 func serveQueue(t *testing.T, controller pb.CraneCtldServer) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -151,6 +168,7 @@ func TestQueueTextOutput(t *testing.T) {
 		{"command line overrides format and state environment", []string{"-hj7", "-o", "%T", "-t", "PD"}, []string{"SQUEUE_FORMAT2=Name:0", "SQUEUE_STATES=RUNNING"}, "PENDING\n", ""},
 		{"environment name filter", []string{"-hj7", "-o", "%i"}, []string{"SQUEUE_NAMES=missing"}, "", ""},
 		{"environment partition filter", []string{"-hj7", "-o", "%i"}, []string{"SQUEUE_PARTITION=other"}, "", ""},
+		{"state text uses identity and state", []string{"--only-job-state", "-hj8", "-o", "%i|%t|%j|%P|%M"}, nil, "8|R|(null)|(null)|0:00\n", ""},
 		{"state text filters on state records without a partition", []string{"--only-job-state", "-h", "-o", "%i"}, []string{"SQUEUE_PARTITION=cpu"}, "", ""},
 		{"state text filters on the synthetic UID", []string{"--only-job-state", "-hj8", "-o", "%i"}, []string{"SQUEUE_USERS=0"}, "8\n", ""},
 		{"pending job excluded by elapsed filter", []string{"-hj7", "--running-under=15", "-o", "%i"}, nil, "", ""},
@@ -160,6 +178,8 @@ func TestQueueTextOutput(t *testing.T) {
 		{"job filter matches secondary node alias", []string{"-hj8", "-w", "host03", "-o", "%i"}, nil, "8\n", ""},
 		{"step filter matches secondary node alias", []string{"-hs8.0", "-w", "host03", "-o", "%i"}, nil, "8.0\n", ""},
 		{"reservation list", []string{"-h", "-R", `"other,Maint[01-02,04]"`, "-o", "%i|%v"}, nil, "8|Maint01\n", ""},
+		{"empty account matches no jobs", []string{"-h", "-A", "", "-o", "%i"}, nil, "", ""},
+		{"empty environment partition matches no jobs", []string{"-h", "-o", "%i"}, []string{"SQUEUE_PARTITION="}, "", ""},
 		{"empty reservation selects no jobs", []string{"-h", "--reservation=", "-o", "%i"}, nil, "", ""},
 		{"single job in reservation", []string{"-hj8", "-R", "Maint01", "-o", "%i"}, nil, "8\n", ""},
 		{"reservation case mismatch on single job", []string{"-hj8", "-R", "maint01", "-o", "%i"}, nil, "", ""},
@@ -252,6 +272,30 @@ func TestReservationQueryScope(t *testing.T) {
 	}
 }
 
+func TestFilterScopeForJobsAndSteps(t *testing.T) {
+	o, err := parse([]string{"-p", "cpu", "-A", "LAB", "-n", "Compile", "-u", "10234", "-L", "gpu", "-q", "Normal", "-t", "PD"}, nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.nodeNames = map[string]bool{"n1": true}
+	req := o.queueRequest()
+	if !req.CaseInsensitiveNames || !req.OmitSteps || !slices.Equal(req.FilterNodenameList, []string{"n1"}) || !slices.Equal(req.FilterAccounts, []string{"LAB"}) || !slices.Equal(req.FilterUids, []uint32{10234}) || !slices.Equal(req.FilterStates, []pb.JobStatus{pb.JobStatus_Pending}) {
+		t.Fatal(req)
+	}
+	for _, args := range [][]string{{"-vs", "-j8"}, {"-vs", "-p", "cpu"}} {
+		o, err = parse(args, nil, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req = o.queueRequest(); len(req.FilterJobIds)+len(req.FilterPartitions) > 0 || req.OmitSteps {
+			t.Fatal(req)
+		}
+	}
+	if matchesFold([]string{"K"}, "K") || !matchesFold([]string{"LAB"}, "Lab") {
+		t.Fatal("expected ASCII name matching")
+	}
+}
+
 func TestQueueOptionDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		args           []string
@@ -286,9 +330,9 @@ func TestStepFiltersUseStepFacts(t *testing.T) {
 	}
 	j := &pb.JobInfo{JobId: 42, Type: pb.JobType_Batch, Status: pb.JobStatus_Running, ExecutionNode: []string{"n1"}, StepInfoList: []*pb.StepInfo{
 		{StepId: 1, StepType: pb.StepType_PRIMARY, Status: pb.JobStatus_Running, ExecutionNode: []string{"n1"}},
-		{StepId: 2, StepType: pb.StepType_COMMON, Status: pb.JobStatus_Running, ExecutionNode: []string{"n2"}},
+		{StepId: 2, StepType: pb.StepType_COMMON, Status: pb.JobStatus_Running, CranedList: "n[2-3]", ExecutionNode: []string{"n2"}},
 	}}
-	o.nodeNames = map[string]bool{"n2": true}
+	o.nodeNames = map[string]bool{"n3": true}
 	rows, e := o.rows(&pb.QueryJobsInfoReply{JobInfoList: []*pb.JobInfo{j}})
 	if e != nil || len(rows) != 1 || rows[0].stepID() != "42.0" {
 		t.Fatalf("steps %v, err %v", rows, e)
@@ -302,7 +346,7 @@ func TestJobSortWithoutAllocatedNodes(t *testing.T) {
 	array, held, active := pending(3, "array"), pending(1, "held"), pending(2, "running")
 	active.Status = pb.JobStatus_Running
 	active.StartTime = timestamppb.New(time.Unix(1700000000, 0))
-	active.ExecutionNode = []string{"n1"}
+	active.PendingReasonOrCranedList = &pb.JobInfo_CranedList{CranedList: "n1"}
 	for _, tc := range []struct {
 		order string
 		want  []string
@@ -379,6 +423,7 @@ func TestPendingArraySelection(t *testing.T) {
 		{[]string{"-j42_2"}, nil},
 		{[]string{"-r", "--json", "-j42"}, []string{"42_[1,3,5%1]"}},
 		{[]string{"-r", "--json", "-j42_1,42_5"}, []string{"42_[1,5]"}},
+		{[]string{"--only-job-state", "-j42_1,42_5"}, []string{"42_[1,5]", "42_[1,5]"}},
 		{[]string{"--only-job-state", "--yaml", "-j42_3"}, []string{"42_1", "42_3", "42_5"}},
 		{[]string{"--only-job-state", "--json", "-j42_2"}, nil},
 		{[]string{"--only-job-state", "--json", "-j42_1,42_5"}, []string{"42_1", "42_3", "42_5", "42_1", "42_3", "42_5"}},
@@ -431,7 +476,7 @@ func TestIterateRecoversAfterQueryFailure(t *testing.T) {
 }
 
 func TestQueueNodeInventory(t *testing.T) {
-	server := &referenceQueue{jobs: []*pb.JobInfo{{JobId: 12, ExecutionNode: []string{"slurm03"}, QueryVisibility: pb.QueryVisibility_QUERY_VISIBILITY_PUBLIC}}}
+	server := &referenceQueue{jobs: []*pb.JobInfo{{JobId: 12, PendingReasonOrCranedList: &pb.JobInfo_CranedList{CranedList: "slurm03"}, QueryVisibility: pb.QueryVisibility_QUERY_VISIBILITY_PUBLIC}}}
 	config := serveQueue(t, server)
 	for _, name := range []string{"slurm03", "host03", "host[03,09]"} {
 		var out, diag bytes.Buffer

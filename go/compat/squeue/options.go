@@ -73,7 +73,8 @@ type options struct {
 	parserAttached, customFormat, customLong, customSort bool
 	iterate, verbose                                     int
 	under, over                                          int64
-	licenses, users, names, accounts, qos                []string
+	users                                                []uint32
+	emptyFilter                                          bool
 	nodes                                                *utils.HostList
 	states                                               []pb.JobStatus
 	raw                                                  map[string]string
@@ -252,36 +253,42 @@ func parse(args []string, env map[string]string, diag io.Writer) (*options, erro
 		}
 	}
 	for k, e := range map[string]string{"accounts": "ACCOUNT", "name": "NAMES", "licenses": "LICENSES", "partitions": "PARTITION", "qos": "QOS", "states": "STATES", "users": "USERS"} {
-		if _, ok := values[k]; !ok {
-			values[k] = env["SQUEUE_"+e]
+		if v, set := env["SQUEUE_"+e]; set && !assigned(values, k) {
+			values[k] = v
 		}
 	}
-	o.accounts = list(values["accounts"])
+	o.req.FilterAccounts = list(values["accounts"])
 	o.req.FilterPartitions = list(values["partitions"])
-	if len(o.req.FilterPartitions) > 0 {
+	if assigned(values, "partitions") {
 		o.all = true
 	}
-	o.qos = list(values["qos"])
-	o.licenses = list(values["licenses"])
+	o.req.FilterQos = list(values["qos"])
+	o.req.FilterLicenses = list(values["licenses"])
 	if raw, ok := values["reservation"]; ok && !o.steps {
 		o.req.FilterReservations = reservationNames(raw, diag)
 	}
-	o.names = list(values["name"])
-	if values["users"] != "" {
-		o.users = []string{}
-	}
-	for _, v := range list(values["users"]) {
-		u, err := user.Lookup(v)
-		if err != nil {
-			uid, e := strconv.ParseUint(v, 10, 32)
-			if e != nil {
-				fmt.Fprintf(diag, "squeue: error: Invalid user: %s\n\n", v)
-				continue
-			}
-			o.users = append(o.users, strconv.FormatUint(uid, 10))
-		} else {
-			o.users = append(o.users, u.Uid)
+	o.req.FilterJobNames = list(values["name"])
+	for _, name := range list(values["users"]) {
+		value := name
+		if u, err := user.Lookup(name); err == nil {
+			value = u.Uid
 		}
+		uid, err := strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			fmt.Fprintf(diag, "squeue: error: Invalid user: %s\n\n", name)
+			continue
+		}
+		o.users = append(o.users, uint32(uid))
+	}
+	o.emptyFilter = (assigned(values, "users") && len(o.users) == 0) ||
+		(assigned(values, "partitions") && len(o.req.FilterPartitions) == 0)
+	if !o.steps {
+		o.emptyFilter = o.emptyFilter ||
+			(assigned(values, "licenses") && len(o.req.FilterLicenses) == 0) ||
+			(assigned(values, "reservation") && len(o.req.FilterReservations) == 0) ||
+			(assigned(values, "name") && len(o.req.FilterJobNames) == 0) ||
+			(assigned(values, "qos") && len(o.req.FilterQos) == 0) ||
+			(assigned(values, "accounts") && len(o.req.FilterAccounts) == 0)
 	}
 	if err := o.selectIDs(); err != nil {
 		return nil, err
@@ -294,7 +301,12 @@ func parse(args []string, env map[string]string, diag io.Writer) (*options, erro
 		return nil, fmt.Errorf("squeue: fatal: --running-over=%02d:%02d:%02d and --running-under=%02d:%02d:%02d will return 0 jobs.", o.over/3600, o.over/60%60, o.over%60, o.under/3600, o.under/60%60, o.under%60)
 	}
 	if o.steps {
-		o.licenses = nil
+		o.req.FilterJobNames, o.req.FilterAccounts, o.req.FilterQos, o.req.FilterLicenses = nil, nil, nil, nil
+	} else {
+		o.req.FilterStates = o.states
+		o.req.FilterUids = o.users
+		o.req.OmitSteps = true
+		o.req.CaseInsensitiveNames = true
 	}
 	o.req.OptionQueryStepsOnly = o.steps
 	return o, nil
@@ -452,7 +464,7 @@ func (o *options) printOptions(out io.Writer) error {
 			}
 		}
 		printList("job", list(o.jobIDs))
-		for i, n := range o.names {
+		for i, n := range list(o.raw["name"]) {
 			fmt.Fprintf(&b, "name_list[%d] = %d\n", i, n[0])
 		}
 		printList("licenses", list(o.raw["licenses"]))
@@ -470,7 +482,9 @@ func (o *options) printOptions(out io.Writer) error {
 			printList("state", names)
 		}
 		printList("step", list(o.stepIDs))
-		printList("user", o.users)
+		for i, uid := range o.users {
+			fmt.Fprintf(&b, "user_list[%d] = %d\n", i, uid)
+		}
 	}
 	b.WriteString("-----------------------------\n\n\n")
 	_, err := io.WriteString(out, b.String())

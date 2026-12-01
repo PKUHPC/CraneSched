@@ -1273,8 +1273,8 @@ TEST(JobInfoTest, RequeueKeepsLicenseAlternativesAndClearsGrants) {
   job.SetActualLicenses({{"a", 1}});
   crane::grpc::JobInfo running;
   job.SetFieldsOfJobInfo(&running);
-  ASSERT_EQ(running.allocated_licenses_size(), 1);
-  EXPECT_EQ(running.allocated_licenses().at("a"), 1U);
+  ASSERT_EQ(running.licenses_count_size(), 1);
+  EXPECT_EQ(running.licenses_count().at("a"), 1U);
   job.ResetForRequeue();
   crane::grpc::JobInfo pending;
   job.SetFieldsOfJobInfo(&pending);
@@ -1285,7 +1285,7 @@ TEST(JobInfoTest, RequeueKeepsLicenseAlternativesAndClearsGrants) {
   EXPECT_EQ(request.entries(0).count(), 2U);
   EXPECT_EQ(request.entries(1).key(), "a");
   EXPECT_EQ(request.entries(1).count(), 1U);
-  EXPECT_TRUE(pending.allocated_licenses().empty());
+  EXPECT_TRUE(pending.licenses_count().empty());
   EXPECT_TRUE(job.licenses_count.empty());
 }
 

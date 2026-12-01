@@ -1766,14 +1766,13 @@ crane::grpc::JobInfo ProjectJobForQuery(
       submitted->set_tasks(size.tasks());
       submitted->set_tasks_per_node(size.tasks_per_node());
     }
-    if (source.has_max_nodes()) result.set_max_nodes(source.max_nodes());
     if (source.has_memory_per_cpu())
       result.set_memory_per_cpu(source.memory_per_cpu());
     if (source.has_gres_per_node())
       CopyGres(source.gres_per_node(), result.mutable_gres_per_node());
     if (source.has_max_step_wait_status())
       result.set_max_step_wait_status(source.max_step_wait_status());
-    *result.mutable_allocated_licenses() = source.allocated_licenses();
+    *result.mutable_licenses_count() = source.licenses_count();
     *result.mutable_scheduled_nodes() = source.scheduled_nodes();
     if (source.has_array_spec()) {
       const auto& spec = source.array_spec();
@@ -1871,6 +1870,12 @@ grpc::Status CraneCtldServiceImpl::QueryJobsInfo(
                        request->option_include_completed_jobs()))
     return {grpc::StatusCode::INVALID_ARGUMENT,
             "Public queue details require a live queue query"};
+  if ((request->case_insensitive_names() || !request->filter_uids().empty() ||
+       request->omit_steps()) &&
+      (request->mode() != crane::grpc::QUERY_JOBS_INFO_QUEUE ||
+       request->option_include_completed_jobs()))
+    return {grpc::StatusCode::INVALID_ARGUMENT,
+            "Live queue options require a live queue query"};
   std::optional<uint32_t> authenticated_uid;
   bool is_admin = false;
   // A non-TLS UID is only a claim, including an explicit claim to be root.
@@ -1949,15 +1954,31 @@ grpc::Status CraneCtldServiceImpl::QueryJobsInfo(
   return grpc::Status::OK;
 }
 
-grpc::Status CraneCtldServiceImpl::QueryQueueStateSummary(
+grpc::Status CraneCtldServiceImpl::QueryJobStates(
     grpc::ServerContext* context,
-    const crane::grpc::QueryQueueStateSummaryRequest* request,
-    crane::grpc::QueryQueueStateSummaryReply* response) {
+    const crane::grpc::QueryJobStatesRequest* request,
+    crane::grpc::QueryJobStatesReply* response) {
+  response->Clear();
   if (!g_runtime_status.srv_ready.load(std::memory_order_acquire))
     return grpc::Status{grpc::StatusCode::UNAVAILABLE,
                         "CraneCtld Server is not ready"};
 
-  g_job_scheduler->QueryQueueStateSummary(request, response);
+  if (request->count_only() && !request->filter_job_ids().empty())
+    return {grpc::StatusCode::INVALID_ARGUMENT,
+            "Job IDs require a detailed state query"};
+  for (const auto& selector : request->filter_job_ids())
+    if (!selector.steps().empty())
+      return {grpc::StatusCode::INVALID_ARGUMENT,
+              "Job states do not accept step IDs"};
+  if (!request->count_only()) {
+    if (!request->has_uid())
+      return {grpc::StatusCode::INVALID_ARGUMENT, "Caller UID is required"};
+    if (g_config.ListenConf.TlsConfig.Enabled) {
+      if (auto error = CheckCertAndUIDAllowed_(context, request->uid()); error)
+        return {grpc::StatusCode::UNAUTHENTICATED, *error};
+    }
+  }
+  g_job_scheduler->QueryJobStates(request, response);
   return grpc::Status::OK;
 }
 

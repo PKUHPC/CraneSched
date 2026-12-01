@@ -1262,9 +1262,8 @@ class JobScheduler {
   crane::grpc::QueryClusterInfoReply QueryClusterInfo(
       const crane::grpc::QueryClusterInfoRequest& request);
 
-  void QueryQueueStateSummary(
-      const crane::grpc::QueryQueueStateSummaryRequest* request,
-      crane::grpc::QueryQueueStateSummaryReply* response);
+  void QueryJobStates(const crane::grpc::QueryJobStatesRequest* request,
+                      crane::grpc::QueryJobStatesReply* response);
 
   /*
    * Query step metadata and the node-regex of its allocated nodes
@@ -1430,6 +1429,14 @@ class JobScheduler {
   PmixPortsMetaMap& GetPmixPortsMetaMap() { return m_pmix_ports_meta_; }
 
  private:
+  JobInCtld* FindLiveJobNoLock_(job_id_t id);
+  using QueryJobSteps =
+      std::unordered_map<job_id_t, std::unordered_set<step_id_t>>;
+  QueryJobSteps ResolveQuerySelectorsNoLock_(
+      const google::protobuf::RepeatedPtrField<crane::grpc::JobIdSelector>&
+          selectors,
+      bool include_children, bool include_parent);
+
   void RequeueRecoveredJobIntoPendingQueueLock_(std::unique_ptr<JobInCtld> job);
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);

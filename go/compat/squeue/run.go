@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"github.com/PKUHPC/CraneSched/go/compat/utils"
 	pb "github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	"google.golang.org/protobuf/proto"
 )
 
 func Run(ctx context.Context, argv, environ []string, out, diag io.Writer) int {
@@ -180,28 +182,33 @@ func (o *options) loadInventory(ctx context.Context, session *utils.Session, nod
 	return nil
 }
 
-func (o *options) verboseJobTable() bool {
-	return o.verbose > 0 && o.serializer == "" && !o.steps && !o.onlyState
+func (o *options) verboseTable() bool {
+	return o.verbose > 0 && o.serializer == "" && !o.onlyState
 }
 
 func (o *options) queueRequest() *pb.QueryJobsInfoRequest {
 	ids := o.req.FilterJobIds
 	var selectors []*pb.JobIdSelector
 	switch {
-	case o.onlyState:
-		// Only job IDs enter the state query, even with SQUEUE_* defaults.
-		selectors = ids
 	case !o.steps && len(ids) == 1:
 		// Fetch the allocation to distinguish an unknown ID from a display mismatch.
 		selectors = []*pb.JobIdSelector{{JobId: ids[0].JobId}}
-	case o.steps && o.serializer != "" || o.verboseJobTable():
+	case o.steps && o.serializer != "" || o.verboseTable():
 		// Slurm serializes the full step snapshot and counts loaded jobs before filtering.
 	default:
-		return o.req
+		req := proto.Clone(o.req).(*pb.QueryJobsInfoRequest)
+		if !o.steps {
+			req.FilterNodenameList = slices.Sorted(maps.Keys(o.nodeNames))
+		} else if len(ids) == 0 {
+			for _, sel := range o.stepSelectors {
+				req.FilterJobIds = append(req.FilterJobIds, sel.job)
+			}
+		}
+		return req
 	}
 	return &pb.QueryJobsInfoRequest{
 		Mode: o.req.Mode, NumLimit: o.req.NumLimit, IncludePublicQueueDetails: true,
-		OptionQueryStepsOnly: o.steps, FilterJobIds: selectors,
+		OptionQueryStepsOnly: o.steps, OmitSteps: !o.steps, FilterJobIds: selectors,
 	}
 }
 
@@ -215,6 +222,24 @@ func (o *options) loadQueue(ctx context.Context, session *utils.Session, req *pb
 	err := session.Query(ctx, func(ctx context.Context, client pb.CraneCtldClient, uid uint32) error {
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
+		if o.onlyState {
+			stateReq := &pb.QueryJobStatesRequest{Uid: &uid, FilterJobIds: o.req.FilterJobIds}
+			if o.serializer == "" {
+				stateReq.FilterStates = o.states
+			}
+			states, err := client.QueryJobStates(ctx, stateReq)
+			if err != nil {
+				return err
+			}
+			reply = &pb.QueryJobsInfoReply{Ok: states.GetOk()}
+			for _, rec := range states.GetJobs() {
+				reply.JobInfoList = append(reply.JobInfoList, &pb.JobInfo{
+					JobId: rec.JobId, Status: rec.State, ArraySpec: rec.PendingArray,
+					ArrayTask: rec.ArrayTask, Username: "root",
+				})
+			}
+			return nil
+		}
 		var e error
 		reply, e = util.QueryJobsInfo(ctx, client, req)
 		return e
@@ -238,11 +263,11 @@ func (o *options) loadQueue(ctx context.Context, session *utils.Session, req *pb
 func (o *options) printFrame(out, diag io.Writer, argv []string, cols []column, report utils.DataParserOptions, reply *pb.QueryJobsInfoReply) error {
 	if o.verbose > 0 && !o.onlyState && o.serializer == "" {
 		n := len(reply.JobInfoList)
-		if !o.steps && len(o.req.FilterJobIds) != 1 && len(o.users) == 1 && o.users[0] != "0" {
+		if !o.steps && len(o.req.FilterJobIds) != 1 && len(o.users) == 1 && o.users[0] != 0 {
 			// Slurm loads a single non-root user's jobs directly.
 			n = 0
 			for _, j := range reply.JobInfoList {
-				if num(j.Uid) == o.users[0] {
+				if j.Uid == o.users[0] {
 					n++
 				}
 			}
@@ -253,7 +278,11 @@ func (o *options) printFrame(out, diag io.Writer, argv []string, cols []column, 
 				n += len(j.StepInfoList)
 			}
 		}
-		if _, err := fmt.Fprintf(out, "last_update_time=%d records=%d\n", time.Now().Unix(), n); err != nil {
+		lastUpdate := time.Now().Unix()
+		if !o.steps && (len(o.req.FilterJobIds) == 1 || len(o.users) == 1 && o.users[0] != 0) {
+			lastUpdate = 0
+		}
+		if _, err := fmt.Fprintf(out, "last_update_time=%d records=%d\n", lastUpdate, n); err != nil {
 			return err
 		}
 	}
@@ -294,12 +323,12 @@ func matchesJob(j *pb.JobInfo, sel *pb.JobIdSelector) bool {
 	return j.JobId == sel.JobId || a != nil && a.ArrayJobId == sel.JobId
 }
 
-func (o *options) matchesNodes(allocated string, execution []string) (bool, error) {
+func (o *options) matchesNodes(allocated string) (bool, error) {
 	if len(o.nodeNames) == 0 {
 		return true, nil
 	}
 	if allocated == "" {
-		return slices.ContainsFunc(execution, func(name string) bool { return o.nodeNames[name] }), nil
+		return false, nil
 	}
 	hosts, err := utils.ParseHostList(allocated)
 	if err != nil {
@@ -315,7 +344,7 @@ func (o *options) matchesNodes(allocated string, execution []string) (bool, erro
 
 func (o *options) matchesStep(r row) bool {
 	s := r.step
-	if s.Status == pb.JobStatus_Pending || o.users != nil && !slices.Contains(o.users, num(s.Uid)) ||
+	if s.Status == pb.JobStatus_Pending || o.users != nil && !slices.Contains(o.users, s.Uid) ||
 		len(o.req.FilterPartitions) > 0 && !slices.Contains(o.req.FilterPartitions, r.job.Partition) {
 		return false
 	}
@@ -327,59 +356,64 @@ func (o *options) matchesStep(r row) bool {
 	})
 }
 
-// The v45 state parser expands the pending bitmap for every matching selector,
-// even when a selector named just one member of that bitmap.
-func (o *options) stateRows(reply *pb.QueryJobsInfoReply) []row {
+// Slurm visits a record once per matching input selector. Multiple selectors
+// can refer to the same pending array bitmap.
+func (o *options) selectedStateRecords(jobs []*pb.JobInfo) []*pb.JobInfo {
+	if len(o.req.FilterJobIds) == 0 {
+		return jobs
+	}
+	var selected []*pb.JobInfo
+	for _, sel := range o.req.FilterJobIds {
+		for _, j := range jobs {
+			match := matchesJob(j, sel)
+			if spec := j.ArraySpec; spec != nil && sel.ArrayTaskId != nil && sel.JobId == j.JobId {
+				i := *sel.ArrayTaskId
+				match = i >= spec.Start && i <= spec.End && (i-spec.Start)%max(1, spec.GetStride()) == 0
+			}
+			if match {
+				selected = append(selected, j)
+			}
+		}
+	}
+	return selected
+}
+
+func stateReportRows(jobs []*pb.JobInfo) []row {
 	var rows []row
-	appendJob := func(j *pb.JobInfo, sel *pb.JobIdSelector) {
-		if util.IsPendingArrayParent(j) {
-			spec := j.ArraySpec
-			stride := max(1, spec.GetStride())
-			if sel != nil {
-				if sel.JobId != j.JobId {
-					return
-				}
-				if t := sel.ArrayTaskId; t != nil && (*t < spec.Start || *t > spec.End || (*t-spec.Start)%stride != 0) {
-					return
-				}
+	for _, j := range jobs {
+		if spec := j.ArraySpec; spec != nil {
+			for i := uint64(spec.Start); i <= uint64(spec.End); i += uint64(max(1, spec.GetStride())) {
+				rows = append(rows, row{job: j, task: new(uint32(i))})
 			}
-			for t := uint64(spec.Start); t <= uint64(spec.End); t += uint64(stride) {
-				rows = append(rows, row{job: j, task: new(uint32(t))})
-			}
-		} else if sel == nil || matchesJob(j, sel) {
+		} else {
 			r := row{job: j}
 			if child := j.ArrayTask; child != nil {
-				// v45 state IDs qualify the task with its own job record ID.
 				r.task = &child.TaskId
 			}
 			rows = append(rows, r)
-		}
-	}
-	if len(o.req.FilterJobIds) == 0 {
-		for _, j := range reply.JobInfoList {
-			appendJob(j, nil)
-		}
-	} else {
-		for _, sel := range o.req.FilterJobIds {
-			for _, j := range reply.JobInfoList {
-				appendJob(j, sel)
-			}
 		}
 	}
 	return rows
 }
 
 func (o *options) rows(reply *pb.QueryJobsInfoReply) ([]row, error) {
-	if o.onlyState && o.serializer != "" {
-		return o.stateRows(reply), nil
+	jobs := reply.JobInfoList
+	if o.onlyState {
+		jobs = o.selectedStateRecords(jobs)
+		if o.serializer != "" {
+			return stateReportRows(jobs), nil
+		}
+		// State records have no start time. The Slurm text presort reverses these ties.
+		jobs = slices.Clone(jobs)
+		slices.Reverse(jobs)
 	}
-	// An explicitly empty list matches no jobs; the RPC treats an empty list as unrestricted.
-	if !o.steps && assigned(o.raw, "reservation") && len(o.req.FilterReservations) == 0 {
+	// Serialized step and state reports use the loaded snapshot directly.
+	if o.emptyFilter && !(o.steps && o.serializer != "") {
 		return nil, nil
 	}
-	filterLoadedJobs := len(o.req.FilterJobIds) == 1 || o.verboseJobTable()
+	filterLoadedJobs := len(o.req.FilterJobIds) == 1 || o.verboseTable() || o.onlyState
 	var result []row
-	for _, j := range reply.JobInfoList {
+	for _, j := range jobs {
 		if o.steps {
 			for _, step := range j.StepInfoList {
 				r := row{job: j, step: step}
@@ -387,7 +421,7 @@ func (o *options) rows(reply *pb.QueryJobsInfoReply) ([]row, error) {
 					if !o.matchesStep(r) {
 						continue
 					}
-					match, err := o.matchesNodes(step.CranedList, step.ExecutionNode)
+					match, err := o.matchesNodes(step.CranedList)
 					if err != nil {
 						return nil, err
 					}
@@ -404,33 +438,24 @@ func (o *options) rows(reply *pb.QueryJobsInfoReply) ([]row, error) {
 			!slices.ContainsFunc(o.req.FilterJobIds, func(sel *pb.JobIdSelector) bool { return matchesJob(j, sel) }) {
 			continue
 		}
-		if o.onlyState {
-			// Text display filters see only the identity and state returned by Slurm.
-			j = &pb.JobInfo{JobId: j.JobId, ArrayTask: j.ArrayTask, ArraySpec: j.ArraySpec, Status: j.Status, Username: "root"}
+		if filterLoadedJobs {
+			if len(o.req.FilterReservations) > 0 && !slices.Contains(o.req.FilterReservations, j.Reservation) ||
+				len(o.req.FilterPartitions) > 0 && !slices.Contains(o.req.FilterPartitions, j.Partition) ||
+				!matchesLicenses(o.req.FilterLicenses, j.RequestedLicenses) ||
+				!matchesFold(o.req.FilterJobNames, j.Name) || !matchesFold(o.req.FilterAccounts, j.Account) || !matchesFold(o.req.FilterQos, j.Qos) ||
+				len(o.users) > 0 && !slices.Contains(o.users, j.Uid) ||
+				len(o.states) > 0 && !slices.Contains(o.states, j.Status) {
+				continue
+			}
+			match, err := o.matchesNodes(j.GetCranedList())
+			if err != nil {
+				return nil, err
+			}
+			if !match {
+				continue
+			}
 		}
-		if filterLoadedJobs && len(o.req.FilterReservations) > 0 && !slices.Contains(o.req.FilterReservations, j.Reservation) {
-			continue
-		}
-		if len(o.req.FilterPartitions) > 0 && !slices.Contains(o.req.FilterPartitions, j.Partition) {
-			continue
-		}
-		if !matchesLicenses(o.licenses, j.RequestedLicenses) {
-			continue
-		}
-		if !matchesFold(o.accounts, j.Account) || !matchesFold(o.qos, j.Qos) || !matchesFold(o.names, j.Name) {
-			continue
-		}
-		if o.users != nil && !slices.Contains(o.users, num(j.Uid)) || o.notUser == num(j.Uid) {
-			continue
-		}
-		if len(o.states) > 0 && !slices.Contains(o.states, j.Status) {
-			continue
-		}
-		match, err := o.matchesNodes(j.GetCranedList(), j.ExecutionNode)
-		if err != nil {
-			return nil, err
-		}
-		if !match {
+		if o.notUser == num(j.Uid) {
 			continue
 		}
 		if o.over > 0 || o.under > 0 {
@@ -591,13 +616,19 @@ func (o *options) sortRows(rows []row) error {
 			var err error
 			switch k.field {
 			case "NodeList", "Nodes":
-				hosts := r.job.ExecutionNode
+				allocated := r.job.GetCranedList()
 				if r.step != nil {
-					hosts = r.step.ExecutionNode
+					allocated = r.step.CranedList
 				}
-				for _, host := range hosts {
-					if v == "" || utils.HostLess(host, v) {
-						v = host
+				if allocated != "" {
+					hosts, err := utils.ParseHostList(allocated)
+					if err != nil {
+						return err
+					}
+					for host := range hosts.Names() {
+						if v == "" || utils.HostLess(host, v) {
+							v = host
+						}
 					}
 				}
 			case "id":
@@ -723,5 +754,22 @@ func matchesLicenses(filter []string, request *pb.LicenseRequest) bool {
 }
 
 func matchesFold(filter []string, value string) bool {
-	return len(filter) == 0 || slices.ContainsFunc(filter, func(s string) bool { return strings.EqualFold(s, value) })
+	return len(filter) == 0 || slices.ContainsFunc(filter, func(s string) bool {
+		if len(s) != len(value) {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			a, b := s[i], value[i]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				return false
+			}
+		}
+		return true
+	})
 }

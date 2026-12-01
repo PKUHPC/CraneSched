@@ -21,6 +21,7 @@ package util
 import (
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"maps"
 	"math"
 	"net"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1749,16 +1751,10 @@ func ParseInRamJobStatusList(statesStr string) ([]protos.JobStatus, error) {
 		}
 		stateSet[state] = true
 	}
-	if len(stateSet) == 1 {
-		for state := range stateSet {
-			if state == protos.JobStatus_Invalid {
-				return []protos.JobStatus{}, nil
-			} else {
-				return []protos.JobStatus{state}, nil
-			}
-		}
+	if stateSet[protos.JobStatus_Invalid] {
+		return nil, nil
 	}
-	return []protos.JobStatus{}, nil
+	return slices.Sorted(maps.Keys(stateSet)), nil
 }
 
 func ParseStringParamList(parameters string, splitStr string) ([]string, error) {

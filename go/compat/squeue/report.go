@@ -5,7 +5,6 @@
 package squeue
 
 import (
-	"cmp"
 	"io"
 	"math"
 	"strings"
@@ -246,7 +245,7 @@ func stepReport(r row, o *options) v45.QueueStep {
 	result := v45.QueueStep{
 		Cluster:   o.clusterName,
 		Name:      name,
-		Nodes:     cmp.Or(s.CranedList, utils.CompressHosts(s.ExecutionNode)),
+		Nodes:     s.CranedList,
 		Partition: j.Partition,
 		State:     []string{state},
 		ID:        r.stepID(),
@@ -265,7 +264,13 @@ func stepReport(r row, o *options) v45.QueueStep {
 		}
 		result.TRES.Allocation = new(resourceTRES(rv, s.NodeNum, false))
 	}
-	result.TRES.Per.Node = strings.Join(gresParts(s.GresPerNode, ":"), ",")
+	if !special {
+		gres := s.GresPerNode
+		if gres == nil {
+			gres = j.GresPerNode
+		}
+		result.TRES.Per.Node = strings.Join(gresParts(gres, ":"), ",")
+	}
 	if tres, ok := r.taskTRES(); ok {
 		result.TRES.Per.Task = new(tres)
 	}

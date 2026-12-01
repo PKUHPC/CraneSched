@@ -275,12 +275,11 @@ JobInfo MakeJob(uint32_t id = 71, uint32_t owner = 1001,
   condition->set_type(crane::grpc::AFTER_OK);
   condition->set_delay_seconds(60);
   job.mutable_io_meta()->set_output_file_pattern(kPrivate);
-  job.set_max_nodes(4);
   job.mutable_submitted_size()->set_tasks_per_node(2);
   job.set_memory_per_cpu(128);
   job.add_scheduled_nodes("node2");
   *job.mutable_gres_per_node() = res->gres_map();
-  (*job.mutable_allocated_licenses())["test-license"] = 2;
+  (*job.mutable_licenses_count())["test-license"] = 2;
   job.set_cmd_line(kPrivate);
   job.set_cwd(kPrivate);
   job.set_extra_attr(kPrivate);
@@ -622,6 +621,36 @@ TEST(JobQuery, PublicQueueDetailsRequireLiveQueue) {
   g_runtime_status.srv_ready = was_ready;
 }
 
+TEST(JobQuery, DetailedStatesRequireCallerAndCountsCannotProbeIndividualJobs) {
+  Ctld::CraneCtldServiceImpl service(nullptr);
+  grpc::ServerContext context;
+  crane::grpc::QueryJobStatesRequest request;
+  crane::grpc::QueryJobStatesReply reply;
+  const bool was_ready = g_runtime_status.srv_ready.exchange(true);
+  absl::Cleanup restore_ready = [&] { g_runtime_status.srv_ready = was_ready; };
+  EXPECT_EQ(service.QueryJobStates(&context, &request, &reply).error_code(),
+            grpc::StatusCode::INVALID_ARGUMENT);
+  request.set_count_only(true);
+  request.add_filter_job_ids()->set_job_id(2);
+  EXPECT_EQ(service.QueryJobStates(&context, &request, &reply).error_code(),
+            grpc::StatusCode::INVALID_ARGUMENT);
+}
+
+TEST(JobQuery, EffectiveStateUsesTheSameObservationTimeForLiveRecords) {
+  Ctld::JobInCtld job{};
+  const auto deadline = absl::FromUnixSeconds(100);
+  job.SetEndTime(deadline);
+  for (auto state : {crane::grpc::Running, crane::grpc::Configuring}) {
+    job.SetStatus(state);
+    EXPECT_EQ(job.QueryState(deadline), state);
+    EXPECT_EQ(job.QueryState(deadline + absl::Seconds(1)),
+              crane::grpc::Completing);
+    EXPECT_EQ(job.Status(), state);
+  }
+  job.MutableJobToCtld()->mutable_array_spec()->set_end(3);
+  EXPECT_EQ(job.QueryState(deadline), crane::grpc::Pending);
+}
+
 void ExpectFields(const google::protobuf::Descriptor* descriptor,
                   std::initializer_list<const char*> classified) {
   std::set<std::string> actual;
@@ -679,11 +708,10 @@ TEST(JobQuery, QuerySchemaRequiresExplicitFieldClassification) {
                                        "array_spec",
                                        "array_task",
                                        "io_meta",
-                                       "max_nodes",
                                        "memory_per_cpu",
                                        "gres_per_node",
                                        "scheduled_nodes",
-                                       "allocated_licenses",
+                                       "licenses_count",
                                        "requeue_eligible",
                                        "script_path",
                                        "cpus_per_task",

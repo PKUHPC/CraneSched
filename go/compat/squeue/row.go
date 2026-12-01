@@ -197,17 +197,13 @@ func requestedLicenses(request *pb.LicenseRequest) string {
 
 func allocatedLicenses(job *pb.JobInfo) string {
 	// Allocations are keyed by name. Use submission order when rendering.
-	remaining := maps.Clone(job.AllocatedLicenses)
+	remaining := maps.Clone(job.LicensesCount)
 	var parts []string
 	for _, entry := range job.RequestedLicenses.GetEntries() {
 		if count, ok := remaining[entry.Key]; ok {
 			parts = append(parts, entry.Key+":"+num(count))
 			delete(remaining, entry.Key)
 		}
-	}
-	// Records without submission metadata can still carry actual allocations.
-	for _, name := range slices.Sorted(maps.Keys(remaining)) {
-		parts = append(parts, name+":"+num(remaining[name]))
 	}
 	return strings.Join(parts, ";")
 }
@@ -246,7 +242,7 @@ func (r row) value(f string, o *options) (string, error) {
 		} else if s.StepType == pb.StepType_PRIMARY && j.Type == pb.JobType_Batch {
 			name = "batch"
 		}
-		hosts = cmp.Or(s.CranedList, utils.CompressHosts(s.ExecutionNode))
+		hosts = s.CranedList
 	}
 	if status == pb.JobStatus_Pending {
 		elapsed = 0
@@ -364,13 +360,14 @@ func (r row) value(f string, o *options) (string, error) {
 		}
 		return cmp.Or(strings.Join(gresParts(gres, ":"), ","), "N/A"), nil
 	case "MaxNodes":
-		if limit := r.maxNodes(); limit != nil && *limit > 0 {
-			return num(*limit), nil
+		limit := r.maxNodes()
+		if limit == nil {
+			if o.onlyState {
+				return "0", nil
+			}
+			return "", fmt.Errorf("squeue: error: submitted node limit is unavailable for job %d", j.JobId)
 		}
-		if j.SubmittedSize == nil && j.Status == pb.JobStatus_Pending && j.GetMaxNodes() > 0 {
-			return num(j.GetMaxNodes()), nil
-		}
-		return num(j.NodeNum), nil
+		return num(cmp.Or(*limit, j.NodeNum)), nil
 	case "NTPerNode":
 		if j.SubmittedSize == nil {
 			return "N/A", nil
@@ -532,7 +529,7 @@ func (r row) maxNodes() *uint32 {
 		return nil
 	}
 	if size.MaxNodes > 0 {
-		return j.MaxNodes // the effective bound after task-count validation
+		return &j.NodeNum // the effective bound after task-count validation
 	}
 	if n := cmp.Or(size.Tasks, size.TasksPerNode); n > 0 {
 		return new(n)
@@ -540,7 +537,7 @@ func (r row) maxNodes() *uint32 {
 	if j.GetCpusPerTask() > 1 {
 		return new(uint32(0))
 	}
-	return j.MaxNodes
+	return &j.NodeNum
 }
 
 func (r row) waitStatus(field string) *uint32 {
@@ -640,26 +637,103 @@ func (r row) ioPath(field string, expand bool) string {
 	if r.step != nil && (pattern == "all" || meta == nil) {
 		return ""
 	}
-	if !path.IsAbs(pattern) {
-		pattern = path.Join(cwd, pattern)
-	}
-	if !expand {
+	if r.step != nil && !expand {
 		return pattern
 	}
-	master := num(j.JobId)
-	task := "4294967294"
+	relative := !path.IsAbs(pattern)
+	if expand {
+		pattern = r.expandPath(pattern)
+	}
+	if relative && cwd != "" {
+		return strings.TrimSuffix(cwd, "/") + "/" + pattern
+	}
+	return pattern
+}
+
+func (r row) expandPath(pattern string) string {
+	if strings.ContainsRune(pattern, '\\') {
+		return strings.ReplaceAll(pattern, "\\", "")
+	}
+	j := r.job
+	master, task := j.JobId, uint32(math.MaxUint32-1)
 	if a := j.ArrayTask; a != nil {
-		master = num(a.ArrayJobId)
-		task = num(a.TaskId)
+		master, task = a.ArrayJobId, a.TaskId
 	}
 	if r.task != nil {
-		task = num(*r.task)
+		task = *r.task
 	}
 	node := ""
-	if len(j.ExecutionNode) > 0 {
+	if r.step != nil {
+		if hosts, err := utils.ParseHostList(r.step.CranedList); err == nil {
+			for name := range hosts.Names() {
+				node = name
+				break
+			}
+		}
+	} else if len(j.ExecutionNode) > 0 {
 		node = j.ExecutionNode[0]
 	}
-	return strings.NewReplacer("%%", "%", "%A", master, "%a", task, "%j", num(j.JobId), "%x", j.Name, "%u", j.Username, "%N", node, "%n", "0", "%t", "0").Replace(pattern)
+	var out strings.Builder
+	for i := 0; i < len(pattern); {
+		if pattern[i] != '%' {
+			out.WriteByte(pattern[i])
+			i++
+			continue
+		}
+		start := i
+		i++
+		width := 0
+		for i < len(pattern) && pattern[i] >= '0' && pattern[i] <= '9' {
+			width = min(10, width*10+int(pattern[i]-'0'))
+			i++
+		}
+		if i == len(pattern) {
+			break
+		}
+		writeNumber := func(n uint32) { fmt.Fprintf(&out, "%0*d", width, n) }
+		switch pattern[i] {
+		case '%':
+			out.WriteByte('%')
+		case 'A':
+			writeNumber(master)
+		case 'a':
+			writeNumber(task)
+		case 'b':
+			writeNumber(task % 10)
+		case 'j', 'J':
+			writeNumber(j.JobId)
+			if pattern[i] == 'J' && r.step != nil && r.stepSuffix() != "batch" {
+				out.WriteByte('.')
+				out.WriteString(r.stepSuffix())
+			}
+		case 's':
+			if r.step == nil || r.stepSuffix() == "batch" {
+				out.WriteString("batch")
+			} else if n, err := strconv.ParseUint(r.stepSuffix(), 10, 32); err == nil {
+				writeNumber(uint32(n))
+			} else {
+				out.WriteString(r.stepSuffix())
+			}
+		case 'r':
+			if r.step == nil {
+				writeNumber(uint32(j.RequeueCount))
+			} else {
+				writeNumber(0)
+			}
+		case 'n', 't':
+			writeNumber(0)
+		case 'N':
+			out.WriteString(node)
+		case 'u':
+			out.WriteString(r.userName())
+		case 'x':
+			out.WriteString(j.Name)
+		default:
+			out.WriteString(pattern[start : i+1])
+		}
+		i++
+	}
+	return out.String()
 }
 
 func taskRanges(ids []uint32) string {
