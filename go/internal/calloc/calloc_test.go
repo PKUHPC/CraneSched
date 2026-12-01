@@ -104,7 +104,7 @@ func TestAllocationShellCleanup(t *testing.T) {
 				script = "sleep 30\n"
 			}
 			if terminating {
-				script = fmt.Sprintf("trap '' TERM HUP\necho $$ > '%s'\nexec sleep 30\n", marker)
+				script = fmt.Sprintf("trap '' TERM HUP\nsleep 30 &\necho $! > '%s.child'\necho $$ > '%s'\nwait\n", marker, marker)
 				if name == "sigterm_exit_zero" {
 					script = fmt.Sprintf("trap 'exit 0' TERM\necho $$ > '%s'\nwhile :; do :; done\n", marker)
 				}
@@ -137,6 +137,9 @@ func TestAllocationShellCleanup(t *testing.T) {
 				case <-done:
 				case <-time.After(4 * time.Second):
 					t.Fatal("termination signal did not release the allocation")
+				}
+				if name == "sigterm_ignored" || name == "sighup_ignored" {
+					assertProcessExited(t, waitForShellPID(t, marker+".child"))
 				}
 			} else {
 				err = StartCallocStream(&protos.JobToCtld{})

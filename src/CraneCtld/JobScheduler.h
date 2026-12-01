@@ -26,6 +26,7 @@
 
 #include "Account/AccountDefs.h"
 #include "Array.h"
+#include "Database/EmbeddedDbClient.h"
 #include "Node/CranedMetaContainer.h"
 #include "protos/Crane.pb.h"
 
@@ -1366,6 +1367,12 @@ class JobScheduler {
           step->SetPendingFinalResultIfUnset(
               completed ? crane::grpc::Completed : crane::grpc::Cancelled,
               completed ? 0U : ExitCode::EC_TERMINATED);
+          if (!g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+                  0, step->StepDbId(), step->RuntimeAttr())) {
+            CRANE_ERROR("[Step #{}.{}] Failed to persist completion intent.",
+                        job_id, step_id);
+            return CraneErrCode::ERR_SYSTEM_ERR;
+          }
           return CraneErrCode::SUCCESS;
         }
         if (step->Status() == crane::grpc::JobStatus::Running)
@@ -1389,12 +1396,21 @@ class JobScheduler {
     std::vector<CommonStepInCtld*> steps;
     for (auto& [job_id, step_ids] : job_steps) {
       auto iter = m_running_job_map_.find(job_id);
-      if (iter == m_running_job_map_.end())
+      if (iter == m_running_job_map_.end()) {
+        if (terminate_source ==
+            crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT)
+          continue;
         return CraneErrCode::ERR_NON_EXISTENT;
+      }
       auto* job = iter->second.get();
       for (auto step_id : step_ids) {
         auto* step = job->GetStep(step_id);
-        if (!step) return CraneErrCode::ERR_NON_EXISTENT;
+        if (!step) {
+          if (terminate_source ==
+              crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT)
+            continue;
+          return CraneErrCode::ERR_NON_EXISTENT;
+        }
         steps.push_back(step);
       }
     }

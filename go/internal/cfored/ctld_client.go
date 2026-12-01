@@ -164,6 +164,10 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 	// acknowledges steps that have already gone. Keep it until the real ACK,
 	// including when Send succeeds but the connection loses the reply.
 	pendingCompletions := make(map[StepIdentifier]*protos.StreamCforedRequest)
+	// Cancellation is idempotent. A frontend waiting for its client to finish
+	// may not consume further Ctld replies; reconnect replay must not fill that
+	// session's channel and stop dispatch for every other frontend.
+	pendingCancellations := make(map[StepIdentifier]struct{})
 	// Track only requests actually sent on this stream. Requests still in the
 	// input queue can be sent once after reconnect; submissions must not be retried.
 	pendingJobIDs := make(map[int32]chan *protos.StreamCtldReply)
@@ -382,7 +386,23 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 				}
 				if reply.Type == protos.StreamCtldReply_JOB_COMPLETION_ACK_REPLY {
 					p := reply.GetPayloadJobCompletionAck()
-					delete(pendingCompletions, StepIdentifier{JobId: p.JobId, StepId: p.StepId})
+					step := StepIdentifier{JobId: p.JobId, StepId: p.StepId}
+					delete(pendingCompletions, step)
+					delete(pendingCancellations, step)
+				} else if reply.Type == protos.StreamCtldReply_JOB_CANCEL_REQUEST {
+					p := reply.GetPayloadJobCancelRequest()
+					step := StepIdentifier{JobId: p.JobId, StepId: p.StepId}
+					if _, delivered := pendingCancellations[step]; delivered {
+						gVars.ctldReplyChannelMapMtx.Lock()
+						active := gVars.ctldReplyChannelMapByStep[step] != nil
+						gVars.ctldReplyChannelMapMtx.Unlock()
+						if active || pendingCompletions[step] != nil {
+							continue
+						}
+						// The session may have left after an ACK raced a late
+						// cancellation. Confirm it through the removed-session path.
+					}
+					pendingCancellations[step] = struct{}{}
 				}
 				// Keep the original channel until allocation is delivered: the
 				// handler may not yet have moved its PID route to the step map.

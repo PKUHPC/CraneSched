@@ -464,6 +464,12 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
           // statemachine. If found, will send ack when process status change.
           auto termination = g_job_scheduler->TerminatePendingOrRunningIaStep(
               payload.job_id(), payload.step_id());
+          // Do not acknowledge an intent that could not be persisted. Closing
+          // this stream lets cfored retry its unacknowledged completion.
+          if (termination == CraneErrCode::ERR_SYSTEM_ERR) {
+            state = StreamState::kWaitReConnect;
+            break;
+          }
           if (auto proxy = proxy_weak_ptr.lock())
             proxy->AcknowledgeCancel(payload.job_id(), payload.step_id());
           if (termination != CraneErrCode::SUCCESS)

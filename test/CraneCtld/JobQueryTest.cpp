@@ -1059,6 +1059,13 @@ TEST_P(InteractiveStepRecoveryTest, NotifiesFrontendAcrossReconnect) {
   ASSERT_TRUE(stream->Read(&reply));
   EXPECT_EQ(reply.type(),
             crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  crane::grpc::StreamCforedRequest barrier;
+  barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
+  barrier.mutable_payload_step_meta_req()->set_job_id(999);
+  barrier.mutable_payload_step_meta_req()->set_step_id(999);
+  ASSERT_TRUE(stream->Write(barrier));
+  ASSERT_TRUE(stream->Read(&reply));
+  EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
   final_connection.TryCancel();
   stream->Finish();
 }
@@ -1079,8 +1086,23 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
   void SetUp() override {
     g_config.PriorityConfig.Type = Config::Priority::Basic;
     g_job_scheduler = std::make_unique<JobScheduler>();
+    char path[] = "/tmp/crane-interactive-completion-XXXXXX";
+    ASSERT_NE(::mkdtemp(path), nullptr);
+    db_dir_ = path;
+    OpenDatabase();
   }
-  void TearDown() override { g_job_scheduler.reset(); }
+  void TearDown() override {
+    g_job_scheduler.reset();
+    g_embedded_db_client.reset();
+    std::filesystem::remove_all(db_dir_);
+  }
+
+  void OpenDatabase() {
+    g_embedded_db_client = MakeEmbeddedDbClient("Unqlite");
+    ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
+  }
+
+  std::filesystem::path db_dir_;
 
   void CheckCompletionDuringConfiguration() {
     auto job = std::make_unique<JobInCtld>();
@@ -1097,6 +1119,17 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
     step->SetExecutionNodes({"node"});
     step->SetConfiguringNodes({"node"});
     step->SetPendingFinalStatus(crane::grpc::Invalid);
+    step->MutableStepToCtld()->set_job_id(42);
+    step->MutableStepToCtld()->set_type(crane::grpc::Interactive);
+    step->MutableStepToCtld()->mutable_interactive_meta()->set_cfored_name(
+        "login");
+    step->MutableStepToCtld()->mutable_interactive_meta()->set_interactive_type(
+        crane::grpc::Crun);
+    ASSERT_TRUE(g_embedded_db_client->AppendSteps({step.get()}));
+    // AppendSteps assigns IDs; use a common-step ID in this scheduler fixture.
+    step->SetStepId(2);
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStep(
+        0, step->StepDbId(), step->RuntimeAttr()));
     step->ia_meta.emplace();
     step->ia_meta->has_been_cancelled_on_front_end = GetParam();
     bool acknowledged = false;
@@ -1120,8 +1153,26 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
     EXPECT_EQ(current->PendingFinalStatus(),
               GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed);
 
+    // Reopen the real store before readiness, then reconstruct from only
+    // persisted fields. Completion intent must still prevent execution.
+    g_embedded_db_client.reset();
+    OpenDatabase();
+    crane::grpc::StepInEmbeddedDb persisted;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, current->StepDbId(),
+                                                        &persisted));
+    EXPECT_EQ(persisted.runtime_attr().pending_final_status(),
+              GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed);
+    CommonStepInCtld recovered;
+    recovered.RecoverFromDb(*scheduler.m_running_job_map_.at(42), persisted);
     google::protobuf::Timestamp now;
     now.set_seconds(100);
+    StepStatusChangeContext recovered_ready;
+    recovered.StepStatusChange(crane::grpc::Starting, 0, "", "node", now,
+                               &recovered_ready);
+    EXPECT_EQ(recovered.Status(), crane::grpc::Completing);
+    EXPECT_TRUE(recovered_ready.craned_step_exec_map.empty());
+    EXPECT_TRUE(recovered_ready.craned_cancel_steps["node"][42].contains(2));
+
     StepStatusChangeContext ready;
     current->StepStatusChange(crane::grpc::Starting, 0, "", "node", now,
                               &ready);
@@ -1142,7 +1193,58 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
     EXPECT_EQ(scheduler.m_running_job_map_.at(42)->GetStep(2), nullptr);
     EXPECT_EQ(finished.step_ptrs.size(), 1);
   }
+
+  void CheckDisconnectSkipsStaleSteps() {
+    auto& scheduler = *g_job_scheduler;
+    auto loop = uvw::loop::create();
+    scheduler.m_cancel_job_async_handle_ = loop->resource<uvw::async_handle>();
+    absl::Cleanup close = [&] {
+      scheduler.m_cancel_job_async_handle_->close();
+      loop->run();
+    };
+    auto job = std::make_unique<JobInCtld>();
+    job->SetJobId(42);
+    auto step = std::make_unique<CommonStepInCtld>();
+    step->job = job.get();
+    step->job_id = 42;
+    step->type = crane::grpc::Interactive;
+    step->SetStepId(2);
+    step->SetExecutionNodes({"node"});
+    step->SetStatus(crane::grpc::Running);
+    step->ia_meta.emplace();
+    job->AddStep(std::move(step));
+    scheduler.m_running_job_map_.emplace(42, std::move(job));
+    // A stale snapshot can contain either a removed job or a removed sibling.
+    std::unordered_map<job_id_t, std::unordered_set<step_id_t>> snapshot{
+        {42, {2}}};
+    if (GetParam())
+      snapshot[99].insert(2);
+    else
+      snapshot[42].insert(99);
+    EXPECT_EQ(scheduler.TerminateRunningStep(snapshot),
+              CraneErrCode::ERR_NON_EXISTENT);
+    JobScheduler::CancelJobQueueElem queued{
+        JobScheduler::CancelRunningJobQueueElem{}};
+    EXPECT_FALSE(scheduler.m_cancel_job_queue_.try_dequeue(queued));
+    ASSERT_EQ(scheduler.TerminateRunningStep(
+                  snapshot, crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT),
+              CraneErrCode::SUCCESS);
+    ASSERT_TRUE(scheduler.m_cancel_job_queue_.try_dequeue(queued));
+    const auto* termination =
+        std::get_if<JobScheduler::CancelRunningJobQueueElem>(&queued);
+    ASSERT_NE(termination, nullptr);
+    EXPECT_EQ(termination->job_id, 42);
+    EXPECT_EQ(termination->step_id, 2);
+    EXPECT_EQ(termination->craned_id, "node");
+    EXPECT_EQ(termination->terminate_source,
+              crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT);
+    EXPECT_FALSE(scheduler.m_cancel_job_queue_.try_dequeue(queued));
+  }
 };
+
+TEST_P(InteractiveStepCompletionTest, DisconnectSkipsStaleSteps) {
+  CheckDisconnectSkipsStaleSteps();
+}
 
 TEST_P(InteractiveStepCompletionTest, ReleasesBeforeSupervisorReady) {
   CheckCompletionDuringConfiguration();

@@ -97,25 +97,7 @@ func TestTerminalCancellationCleansProcessGroup(t *testing.T) {
 			if runErr == nil {
 				t.Fatal("cancellation reported success")
 			}
-			// A killed orphan may remain a zombie until PID 1 reaps it.
-			deadline := time.Now().Add(time.Second)
-			for {
-				data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", child))
-				if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
-					break
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				fields := strings.Fields(string(data))
-				if len(fields) > 2 && fields[2] == "Z" {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("child survived cancellation: %s", data)
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			assertProcessExited(t, child)
 		})
 	}
 }
@@ -181,5 +163,28 @@ func TestTerminalPTYRestoresState(t *testing.T) {
 				t.Fatalf("interactive shell did not execute: %s", output.String())
 			}
 		})
+	}
+}
+
+func assertProcessExited(t *testing.T, child int) {
+	t.Helper()
+	// A killed orphan may remain a zombie until PID 1 reaps it.
+	deadline := time.Now().Add(time.Second)
+	for {
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", child))
+		if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := strings.Fields(string(data))
+		if len(fields) > 2 && fields[2] == "Z" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("child survived cancellation: %s", data)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
