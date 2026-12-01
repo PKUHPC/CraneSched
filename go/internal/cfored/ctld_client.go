@@ -75,7 +75,7 @@ func deliverCtldReply(channel chan<- *protos.StreamCtldReply, reply *protos.Stre
 }
 
 // Route replies without holding the map lock across channel sends. If Ctld
-// cancels an already-removed session, the caller sends its completion directly;
+// cancels an already-removed session, return its completion to the caller;
 // enqueueing it on our own input channel could deadlock when that queue is full.
 func dispatchCtldReply(reply *protos.StreamCtldReply) *protos.StreamCforedRequest {
 	var channels []chan *protos.StreamCtldReply
@@ -140,10 +140,22 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 
 	var stream protos.CraneCtldForInternal_CforedStreamClient
 	var cancelStream context.CancelFunc
+	var writes chan *protos.StreamCforedRequest
+	var writeErrors chan error
+	var writerDone chan struct{}
+	stopWriter := func() {
+		if writes != nil {
+			close(writes)
+			<-writerDone
+			writes = nil
+			writeErrors = nil
+		}
+	}
 	defer func() {
 		if cancelStream != nil {
 			cancelStream()
 		}
+		stopWriter()
 		if client.ctldConn != nil {
 			client.ctldConn.Close()
 		}
@@ -157,41 +169,30 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 	pendingJobIDs := make(map[int32]chan *protos.StreamCtldReply)
 	pendingMetadata := make(map[int32]chan *protos.StreamCtldReply)
 	pendingAllocations := make(map[StepIdentifier]chan *protos.StreamCtldReply)
-	sendRequest := func(request *protos.StreamCforedRequest) error {
-		switch request.Type {
-		case protos.StreamCforedRequest_JOB_REQUEST, protos.StreamCforedRequest_STEP_REQUEST:
-			pid := request.GetPayloadJobReq().GetPid()
-			if request.Type == protos.StreamCforedRequest_STEP_REQUEST {
-				pid = request.GetPayloadStepReq().Pid
-			}
-			gVars.ctldReplyChannelMapMtx.Lock()
-			channel := gVars.ctldReplyChannelMapByPid[pid]
-			gVars.ctldReplyChannelMapMtx.Unlock()
-			if channel == nil {
-				return nil
-			}
-			pendingJobIDs[pid] = channel
-		case protos.StreamCforedRequest_STEP_META_REQUEST:
-			pid := request.GetPayloadStepMetaReq().CattachPid
-			gVars.ctldReplyChannelMapMtx.Lock()
-			channel := gVars.ctldReplyChannelMapForCattachByPid[pid]
-			gVars.ctldReplyChannelMapMtx.Unlock()
-			if channel == nil {
-				return nil
-			}
-			pendingMetadata[pid] = channel
-		}
+	// Only the event loop owns the outbox and pending maps. A request becomes
+	// an attempted submission when handed to the stream's sole writer; unsent
+	// requests remain queued across reconnects. Coalesce completion retries.
+	var outbox []*protos.StreamCforedRequest
+	enqueueRequest := func(request *protos.StreamCforedRequest) {
 		if request.Type == protos.StreamCforedRequest_JOB_COMPLETION_REQUEST {
 			p := request.GetPayloadJobCompleteReq()
 			step := StepIdentifier{JobId: p.JobId, StepId: p.StepId}
 			delete(pendingAllocations, step)
+			if pendingCompletions[step] != nil {
+				return
+			}
 			pendingCompletions[step] = request
 		}
-		// A flow-controlled Send must also unblock on process shutdown.
-		stopCancel := context.AfterFunc(gVars.globalCtx, cancelStream)
-		defer stopCancel()
-		return stream.Send(request)
+		outbox = append(outbox, request)
 	}
+	popRequest := func() {
+		outbox[0] = nil
+		outbox = outbox[1:]
+		if len(outbox) == 0 {
+			outbox = nil
+		}
+	}
+
 	state := StartReg
 	for {
 		switch state {
@@ -203,6 +204,7 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 			}
 			if cancelStream != nil {
 				cancelStream()
+				stopWriter()
 				client.ctldConn.Close()
 				// Ctld registration does not replay these replies. Fail only the
 				// incomplete handshakes, keeping established I/O sessions alive.
@@ -245,6 +247,18 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 				case <-time.After(time.Second):
 				}
 			}
+			// Rebuild completion retries from unacknowledged requests, preserving
+			// only submissions that have not been handed to the previous writer.
+			queued := outbox
+			outbox = nil
+			for _, request := range pendingCompletions {
+				outbox = append(outbox, request)
+			}
+			for _, request := range queued {
+				if request.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST {
+					outbox = append(outbox, request)
+				}
+			}
 			log.Trace("[Cfored<->Ctld] Enter START_REG state.")
 			// Retain the pre-existing connection retry policy: each registration
 			// attempt gets a fresh transport and backoff state. Sessions live above it.
@@ -270,6 +284,24 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 			}
 			client.ctldReplyChannel = make(chan *protos.StreamCtldReply, 8)
 			go client.CtldReplyReceiveRoutine(ctx, stream, client.ctldReplyChannel)
+			writes = make(chan *protos.StreamCforedRequest)
+			writeErrors = make(chan error, 1)
+			writerDone = make(chan struct{})
+			go func(stream protos.CraneCtldForInternal_CforedStreamClient, cancel context.CancelFunc,
+				requests <-chan *protos.StreamCforedRequest, errors chan<- error, done chan<- struct{}) {
+				defer close(done)
+				for request := range requests {
+					// Flow control must never stop the event loop from draining
+					// replies, and shutdown must interrupt a blocked Send.
+					stopCancel := context.AfterFunc(gVars.globalCtx, cancel)
+					err := stream.Send(request)
+					stopCancel()
+					if err != nil {
+						errors <- err
+						return
+					}
+				}
+			}(stream, cancel, writes, writeErrors, writerDone)
 			state = WaitReg
 
 		case WaitReg, WaitChannelReq:
@@ -279,14 +311,58 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 			if state == WaitChannelReq {
 				requests = gVars.cforedRequestCtldChannel
 			}
+			var send chan<- *protos.StreamCforedRequest
+			var next *protos.StreamCforedRequest
+			var route chan *protos.StreamCtldReply
+			var pid int32
+			if state == WaitChannelReq && len(outbox) != 0 {
+				next = outbox[0]
+				valid := true
+				switch next.Type {
+				case protos.StreamCforedRequest_JOB_REQUEST, protos.StreamCforedRequest_STEP_REQUEST,
+					protos.StreamCforedRequest_STEP_META_REQUEST:
+					gVars.ctldReplyChannelMapMtx.Lock()
+					switch next.Type {
+					case protos.StreamCforedRequest_JOB_REQUEST:
+						pid = next.GetPayloadJobReq().Pid
+						route = gVars.ctldReplyChannelMapByPid[pid]
+					case protos.StreamCforedRequest_STEP_REQUEST:
+						pid = next.GetPayloadStepReq().Pid
+						route = gVars.ctldReplyChannelMapByPid[pid]
+					case protos.StreamCforedRequest_STEP_META_REQUEST:
+						pid = next.GetPayloadStepMetaReq().CattachPid
+						route = gVars.ctldReplyChannelMapForCattachByPid[pid]
+					}
+					gVars.ctldReplyChannelMapMtx.Unlock()
+					valid = route != nil
+				case protos.StreamCforedRequest_JOB_COMPLETION_REQUEST:
+					p := next.GetPayloadJobCompleteReq()
+					valid = pendingCompletions[StepIdentifier{JobId: p.JobId, StepId: p.StepId}] == next
+				}
+				if !valid {
+					popRequest()
+					continue
+				}
+				send = writes
+			}
 			select {
 			case <-gVars.globalCtx.Done():
 				state = WaitAllFrontEnd
 			case request := <-requests:
-				if err := sendRequest(request); err != nil {
-					log.Errorf("[Cfored<->Ctld] Failed to forward %s: %s. Reconnecting...", request.Type, err)
-					state = StartReg
+				enqueueRequest(request)
+			case send <- next:
+				// Record before the next select can consume a reply. The writer
+				// never accesses these maps, even if Send finishes immediately.
+				switch next.Type {
+				case protos.StreamCforedRequest_JOB_REQUEST, protos.StreamCforedRequest_STEP_REQUEST:
+					pendingJobIDs[pid] = route
+				case protos.StreamCforedRequest_STEP_META_REQUEST:
+					pendingMetadata[pid] = route
 				}
+				popRequest()
+			case err := <-writeErrors:
+				log.Errorf("[Cfored<->Ctld] Failed to forward request: %s. Reconnecting...", err)
+				state = StartReg
 			case reply := <-client.ctldReplyChannel:
 				if reply == nil {
 					state = StartReg
@@ -301,13 +377,6 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 						log.Infof("[Cfored<->Ctld] Cfored %s successfully registered.", gVars.hostName)
 						gVars.ctldConnected.Store(true)
 						state = WaitChannelReq
-						for _, request := range pendingCompletions {
-							if err := sendRequest(request); err != nil {
-								log.Errorf("[Cfored<->Ctld] Failed to retry completion: %s", err)
-								state = StartReg
-								break
-							}
-						}
 					}
 					continue
 				}
@@ -353,10 +422,7 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 				// Ctld replaces its stream writer before sending registration ACK;
 				// an existing session's callback may therefore arrive first.
 				if request := dispatchCtldReply(reply); request != nil {
-					if err := sendRequest(request); err != nil {
-						log.Errorf("[Cfored<->Ctld] Failed to complete removed session: %s", err)
-						state = StartReg
-					}
+					enqueueRequest(request)
 				}
 			}
 
@@ -365,6 +431,7 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 			gVars.ctldConnected.Store(false)
 			// Only process shutdown reaches this state. Handlers observe globalCtx,
 			// release their own maps/I/O channels, and then decrement the counter.
+			stopWriter()
 			waitFrontEnds()
 			state = GracefulExit
 

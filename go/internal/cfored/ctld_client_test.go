@@ -23,6 +23,7 @@ import (
 type testCtldStream struct {
 	requests   chan *protos.StreamCforedRequest
 	replies    chan *protos.StreamCtldReply
+	replays    chan []*protos.StreamCtldReply
 	disconnect chan struct{}
 }
 
@@ -36,6 +37,7 @@ func (s *testCtld) CforedStream(stream protos.CraneCtldForInternal_CforedStreamS
 	c := &testCtldStream{
 		requests: make(chan *protos.StreamCforedRequest, 32),
 		replies:  make(chan *protos.StreamCtldReply, 32), disconnect: make(chan struct{}),
+		replays: make(chan []*protos.StreamCtldReply),
 	}
 	s.streams <- c
 	requests := make(chan *protos.StreamCforedRequest)
@@ -59,6 +61,14 @@ func (s *testCtld) CforedStream(stream protos.CraneCtldForInternal_CforedStreamS
 			return status.Error(codes.Unavailable, "test disconnect")
 		case <-stream.Context().Done():
 			return stream.Context().Err()
+		case replies := <-c.replays:
+			// Match Ctld registration: replay notifications synchronously before
+			// returning to the receive loop. The reader can buffer only one request.
+			for _, reply := range replies {
+				if err := stream.Send(reply); err != nil {
+					return err
+				}
+			}
 		case reply := <-c.replies:
 			if err := stream.Send(reply); err != nil {
 				return err
@@ -766,4 +776,84 @@ func TestFrontEndWaitRequiresCleanupAndRejectsNewAdmissions(t *testing.T) {
 	gVars.ctldReplyChannelMapMtx.Unlock()
 	gVars.frontEndWG.Done()
 	receiveTest(t, done)
+}
+
+func TestCtldReconnectDrainsBulkReplay(t *testing.T) {
+	for _, retry := range []bool{true, false} {
+		name := "completion_retries"
+		if !retry {
+			name = "removed_sessions_before_registration_ack"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := startCforedTest(t)
+			c := registerTest(t, f.ctld)
+			// Both directions exceed the gRPC flow-control buffers. Small batches
+			// hide the deadlock between Ctld replay and cfored completion sends.
+			const count = 20000
+			if retry {
+				for id := uint32(1); id <= count; id++ {
+					sendCtldRequest(&protos.StreamCforedRequest{
+						Type: protos.StreamCforedRequest_JOB_COMPLETION_REQUEST,
+						Payload: &protos.StreamCforedRequest_PayloadJobCompleteReq{
+							PayloadJobCompleteReq: &protos.StreamCforedRequest_JobCompleteReq{
+								CforedName: gVars.hostName, JobId: id, StepId: 1,
+								InteractiveType: protos.InteractiveJobType_Crun,
+							},
+						},
+					})
+					receiveTest(t, c.requests) // Lose the completion ACKs on disconnect.
+				}
+			}
+			close(c.disconnect)
+			c = receiveTest(t, f.ctld.streams)
+			if r := receiveTest(t, c.requests); r.Type != protos.StreamCforedRequest_CFORED_REGISTRATION {
+				t.Fatalf("expected registration, got %v", r)
+			}
+			var replay []*protos.StreamCtldReply
+			if retry {
+				replay = append(replay, registrationAckTest())
+			}
+			for id := uint32(1); id <= count; id++ {
+				replay = append(replay, &protos.StreamCtldReply{
+					Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
+					Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
+						PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{JobId: id, StepId: 1},
+					},
+				})
+			}
+			if !retry {
+				replay = append(replay, registrationAckTest())
+			}
+			c.replays <- replay
+			completed := make(map[uint32]bool, count)
+			for range count {
+				r := receiveTest(t, c.requests)
+				p := r.GetPayloadJobCompleteReq()
+				if p == nil || p.StepId != 1 || p.JobId < 1 || p.JobId > count || completed[p.JobId] {
+					t.Fatalf("unexpected or duplicate completion: %v", r)
+				}
+				completed[p.JobId] = true
+				c.replies <- completionAckTest(p.JobId)
+			}
+			// A subsequent reply proves the event loop consumed all completion
+			// ACKs, then another reconnect must not retry any of those completions.
+			barrier := make(chan *protos.StreamCtldReply, 1)
+			gVars.ctldReplyChannelMapMtx.Lock()
+			gVars.ctldReplyChannelMapByPid[count+1] = barrier
+			gVars.ctldReplyChannelMapMtx.Unlock()
+			c.replies <- &protos.StreamCtldReply{
+				Type: protos.StreamCtldReply_JOB_ID_REPLY,
+				Payload: &protos.StreamCtldReply_PayloadJobIdReply{
+					PayloadJobIdReply: &protos.StreamCtldReply_JobIdReply{Pid: count + 1},
+				},
+			}
+			receiveTest(t, barrier)
+			gVars.ctldReplyChannelMapMtx.Lock()
+			delete(gVars.ctldReplyChannelMapByPid, count+1)
+			gVars.ctldReplyChannelMapMtx.Unlock()
+			close(c.disconnect)
+			c = registerTest(t, f.ctld)
+			startCrunTest(t, f, c, count+2)
+		})
+	}
 }
