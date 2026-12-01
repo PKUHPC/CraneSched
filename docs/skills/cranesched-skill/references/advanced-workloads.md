@@ -155,9 +155,11 @@ cacct -j <anchor_job_id> -F
 | 类型 | 启动条件 |
 |---|---|
 | `after` | 依赖作业开始或取消，离开 Pending |
-| `afterok` | 依赖作业以 0 成功完成 |
-| `afternotok` | 依赖作业非 0 失败，包括超时或节点错误 |
+| `afterok` | 依赖作业状态为 `Completed` 且退出码为 0 |
+| `afternotok` | 依赖作业结束时状态不是 `Completed`，或退出码非 0 |
 | `afterany` | 依赖作业结束，不论成功失败 |
+
+`OutOfMemory` 或 `Cancelled` 即使退出码为 0，也满足 `afternotok`，不满足 `afterok`。完整规则见[作业依赖参考](../../../zh/reference/job_dependency.md)。
 
 基本示例：
 
