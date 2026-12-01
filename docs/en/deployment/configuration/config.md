@@ -243,12 +243,11 @@ Supervisors retain the value received at startup. A terminating step prevents
 its job from being suspended until cleanup completes. Failed termination is
 retried without restarting the grace period.
 
-Deploy Craned and csupervisor from the same release. New Supervisors require the
-Craned termination-registration RPC before signalling tasks; an older Craned
-cannot provide this handshake. If registration fails, the Supervisor keeps the
-first termination cause and retries before starting the grace period. Mixing a
-new Supervisor with an old Craned is unsupported. Upgrade both together, and let
-existing old Supervisors finish under their original termination behavior.
+Deploy Craned and csupervisor from the same release; mixed versions are
+unsupported. Let existing jobs finish before upgrading both together.
+Supervisors require the Craned termination-registration RPC before signalling
+tasks. If registration fails, the Supervisor keeps the first termination cause
+and retries before starting the grace period.
 
 `Craned.SupervisorCompletionTimeout` is the time Craned waits for a completing
 Supervisor before sending `SIGKILL`. Use a positive integer in seconds (default

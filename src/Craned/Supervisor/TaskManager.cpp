@@ -672,8 +672,9 @@ bool StepInstance::BeginTermination(TaskFinalizeCause cause,
     auto exec_id = task->GetExecId();
     if (!exec_id || !task->HasLiveProcesses()) continue;
     has_process = true;
-    // CRI owns its graceful stop. Failed stop/removal is retried without
-    // granting another grace period when the shared deadline expires.
+    // CRI owns its graceful stop. While the task remains live, failures are
+    // retried at the shared deadline without granting another grace period.
+    // After an exit event, finalization performs best-effort cleanup.
     if (std::holds_alternative<std::string>(*exec_id)) {
       if (task->Kill(SIGTERM) == CraneErrCode::SUCCESS)
         m_termination_killed_tasks_.insert(task_id);

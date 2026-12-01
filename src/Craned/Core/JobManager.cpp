@@ -2095,6 +2095,12 @@ CraneErrCode JobManager::PrepareStepTermination(job_id_t job_id,
   if (job->suspended) return CraneErrCode::ERR_INVALID_PARAM;
   it->second->termination_started = true;
   if (!job->cgroup) return CraneErrCode::ERR_CGROUP;
+  // Freezer is optional on cgroup v1. With no controller mounted, the job
+  // cannot be frozen and termination must not depend on thawing it.
+  if (!CgroupManager::IsCgV2() &&
+      !CgroupManager::IsMounted(
+          Common::CgConstant::Controller::FREEZE_CONTROLLER))
+    return CraneErrCode::SUCCESS;
   const auto path = job->cgroup->CgroupPath().string();
   const bool root_ok = CgroupManager::ThawCgroupByPath(path);
   const bool children_ok = CgroupManager::ThawChildCgroupsByPath(path);

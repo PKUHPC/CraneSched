@@ -297,6 +297,17 @@ TEST_F(TerminationSuspendTest,
   EXPECT_EQ(FreezeState("step"), "0");
 }
 
+TEST_F(TerminationSuspendTest, V1WithoutFreezerStillRegistersTermination) {
+  CgroupManager::SetCgroupVersion(Common::CgConstant::CgroupVersion::CGROUP_V1);
+  ASSERT_FALSE(CgroupManager::IsMounted(
+      Common::CgConstant::Controller::FREEZE_CONTROLLER));
+  EXPECT_EQ(manager_->PrepareStepTermination(42, 2), CraneErrCode::SUCCESS);
+  EXPECT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::ERR_INVALID_PARAM);
+  auto job = manager_->QueryJob(42);
+  absl::MutexLock lock(job->step_map_mtx.get());
+  EXPECT_TRUE(job->step_map.at(2)->termination_started);
+}
+
 TEST_F(TerminationSuspendTest, AutomaticThawAllowsTerminationRegistration) {
   ASSERT_NO_FATAL_FAILURE(StartPendingSignalChild());
   ASSERT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::SUCCESS);

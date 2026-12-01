@@ -234,9 +234,9 @@ Craned:
 继续使用启动时接收的值。步骤开始终止后，所属作业在清理完成前不能再暂停。
 终止失败会重试，不重新开始宽限期。
 
-Craned 和 csupervisor 必须使用同一版本部署。新 Supervisor 发信号前需要 Craned 的终止注册 RPC；
-注册失败时保留首次终止原因并重试，尚未开始宽限期。旧 Craned 不支持该握手，新 Supervisor
-不能与旧 Craned 混用。升级时一并更新两者，已有旧 Supervisor 按原终止行为运行至结束。
+Craned 和 csupervisor 必须使用同一版本部署，不支持新旧版本混用。升级前应等待已有作业结束，
+再一并更新两者。Supervisor 发信号前需要 Craned 的终止注册 RPC；注册失败时保留首次终止
+原因并重试，尚未开始宽限期。
 
 `Craned.SupervisorCompletionTimeout` 控制 Craned 等待 Supervisor 收尾退出的时间，单位为秒，
 取正整数，默认 `30`。超时后 Craned 发送 `SIGKILL`，保留已收到的步骤终态，缺少终态时报告失败。
