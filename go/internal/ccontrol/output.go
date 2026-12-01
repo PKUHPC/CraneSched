@@ -300,8 +300,8 @@ func formatNodeState(node *protos.CranedInfo) string {
 		return util.FormatSlurmNodeState(node.ResourceState, node.ControlState, node.PowerState)
 	}
 	stateStr := strings.ToLower(node.ResourceState.String()[6:])
-	if node.ControlState != protos.CranedControlState_CRANE_NONE {
-		stateStr += "(" + strings.ToLower(node.ControlState.String()[6:]) + ")"
+	if ctrl := util.FormatControlMask(util.ControlFlagsToMask(node.ControlState)); ctrl != "" {
+		stateStr += "(" + ctrl + ")"
 	}
 	stateStr += "[" + strings.ToLower(node.PowerState.String()[6:]) + "]"
 	return stateStr

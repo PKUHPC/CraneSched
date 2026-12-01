@@ -503,7 +503,41 @@ func ChangeJobExtraAttrs(jobStr string, valueMap map[UpdateJobParamFlags]string)
 	return SummarizeReply(rep)
 }
 
-func ChangeNodeState(nodeRegex string, state string, reason string) error {
+func parseControlFlagList(raw string) (uint32, error) {
+	if strings.TrimSpace(raw) == "" {
+		return util.ControlBitNone, nil
+	}
+	flagMap := map[string]uint32{
+		"drain":            util.ControlBitDrain,
+		"off":              util.ControlBitPowerOff,
+		"poweroff":         util.ControlBitPowerOff,
+		"power_down":       util.ControlBitPowerOff,
+		"poweroff_asap":    util.ControlBitPowerOffAsap,
+		"power_down_asap":  util.ControlBitPowerOffAsap,
+		"poweroff_force":   util.ControlBitPowerOffForce,
+		"power_down_force": util.ControlBitPowerOffForce,
+		"on":               util.ControlBitPowerOn,
+		"poweron":          util.ControlBitPowerOn,
+		"power_up":         util.ControlBitPowerOn,
+		"sleep":            util.ControlBitSleep,
+		"wake":             util.ControlBitWake,
+	}
+	var mask uint32
+	for item := range strings.SplitSeq(raw, ",") {
+		name := strings.ToLower(strings.TrimSpace(item))
+		if name == "" {
+			continue
+		}
+		bit, ok := flagMap[name]
+		if !ok {
+			return 0, util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid control flag given: %s.", item))
+		}
+		mask |= bit
+	}
+	return mask, nil
+}
+
+func ChangeNodeState(nodeRegex string, state string, reason string, setFlagsRaw string, clearFlagsRaw string) error {
 	nodeNames, ok := util.ParseHostList(nodeRegex)
 	if !ok {
 		return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid node pattern: %s.", nodeRegex))
@@ -513,30 +547,66 @@ func ChangeNodeState(nodeRegex string, state string, reason string) error {
 		return util.NewCraneErr(util.ErrorCmdArg, "No node provided.")
 	}
 
-	var req = &protos.ModifyCranedStateRequest{}
-	req.Uid = uint32(os.Getuid())
-	req.CranedIds = nodeNames
-	state = strings.ToLower(state)
-	switch state {
-	case "drain":
-		if reason == "" {
-			return util.NewCraneErr(util.ErrorCmdArg, "You must specify a reason when draining a node.")
+	req := &protos.ModifyCranedStateRequest{
+		Uid:       uint32(os.Getuid()),
+		CranedIds: nodeNames,
+		Reason:    reason,
+	}
+
+	var setMask, clearMask uint32
+	if state != "" {
+		switch strings.ToLower(state) {
+		case "drain":
+			if reason == "" {
+				return util.NewCraneErr(util.ErrorCmdArg, "You must specify a reason when draining a node.")
+			}
+			setMask |= util.ControlBitDrain
+		case "resume":
+			clearMask |= util.ControlBitDrain | util.ControlBitPowerOffAny
+			req.ResumeNode = true
+		case "on", "power_up", "poweron":
+			setMask |= util.ControlBitPowerOn
+			clearMask |= util.ControlBitPowerOffAny
+		case "off", "power_down", "poweroff":
+			setMask |= util.ControlBitPowerOff
+			clearMask |= util.ControlBitPowerOn
+		case "power_down_asap", "poweroff_asap":
+			setMask |= util.ControlBitPowerOffAsap
+			clearMask |= util.ControlBitPowerOn
+		case "power_down_force", "poweroff_force":
+			setMask |= util.ControlBitPowerOffForce
+			clearMask |= util.ControlBitPowerOn
+		case "sleep":
+			setMask |= util.ControlBitSleep
+		case "wake":
+			setMask |= util.ControlBitWake
+		default:
+			p := []string{"drain", "resume", "on", "off", "power_down", "power_down_asap", "power_down_force", "power_up", "sleep", "wake"}
+			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid state given: %s. Valid states are: %s.", state, strings.Join(p, ", ")))
 		}
-		req.NewState = protos.CranedControlState_CRANE_DRAIN
-		req.Reason = reason
-	case "resume":
-		req.NewState = protos.CranedControlState_CRANE_NONE
-	case "on":
-		req.NewState = protos.CranedControlState_CRANE_POWERON
-	case "off":
-		req.NewState = protos.CranedControlState_CRANE_POWEROFF
-	case "sleep":
-		req.NewState = protos.CranedControlState_CRANE_SLEEP
-	case "wake":
-		req.NewState = protos.CranedControlState_CRANE_WAKE
-	default:
-		p := []string{"drain", "resume", "on", "off", "sleep", "wake"}
-		return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid state given: %s. Valid states are: %s.", state, strings.Join(p, ", ")))
+	}
+
+	extraSet, err := parseControlFlagList(setFlagsRaw)
+	if err != nil {
+		return err
+	}
+	extraClear, err := parseControlFlagList(clearFlagsRaw)
+	if err != nil {
+		return err
+	}
+	setMask |= extraSet
+	clearMask |= extraClear
+	if setMask&util.ControlBitDrain != 0 && reason == "" {
+		return util.NewCraneErr(util.ErrorCmdArg, "You must specify a reason when draining a node.")
+	}
+	if setMask == util.ControlBitNone && clearMask == util.ControlBitNone && !req.ResumeNode {
+		return util.NewCraneErr(util.ErrorCmdArg, "You must specify state, setFlags, or clearFlags.")
+	}
+	if setMask != util.ControlBitNone {
+		req.SetFlags = util.MaskToControlFlags(setMask)
+	}
+	if clearMask != util.ControlBitNone {
+		req.ClearFlags = util.MaskToControlFlags(clearMask)
 	}
 
 	reply, err := stub.ModifyNode(context.Background(), req)

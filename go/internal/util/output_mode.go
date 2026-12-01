@@ -41,11 +41,18 @@ func IsSlurmOutputMode() bool {
 }
 
 func FormatSlurmNodeState(resourceState protos.CranedResourceState,
-	controlState protos.CranedControlState, powerState protos.CranedPowerState) string {
+	controlState *protos.CranedControlState, powerState protos.CranedPowerState) string {
 	states := []string{strings.ToLower(strings.TrimPrefix(resourceState.String(), "CRANE_"))}
+	controlMask := ControlFlagsToMask(controlState)
 
-	if controlState == protos.CranedControlState_CRANE_DRAIN {
+	if controlMask&ControlBitDrain != 0 {
 		states = append(states, "drain")
+	}
+	if controlMask&ControlBitPowerOffAny != 0 {
+		states = append(states, "power_down")
+	}
+	if controlMask&ControlBitPowerOn != 0 {
+		states = append(states, "power_up")
 	}
 
 	switch powerState {
@@ -59,7 +66,9 @@ func FormatSlurmNodeState(resourceState protos.CranedResourceState,
 		protos.CranedPowerState_CRANE_POWER_POWERING_ON:
 		states = append(states, "powering_up")
 	case protos.CranedPowerState_CRANE_POWER_RESUME_REQUESTED:
-		states = append(states, "power_up")
+		if controlMask&ControlBitPowerOn == 0 {
+			states = append(states, "power_up")
+		}
 	case protos.CranedPowerState_CRANE_POWER_RESUME_FAILED:
 		states = append(states, "resume_failed")
 	}

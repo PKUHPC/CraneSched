@@ -106,9 +106,18 @@ State Store::Load(const std::string& node) const {
   int version, phase, action;
   if (!(input >> version >> phase >> state.boot_time >> state.deadline >>
         state.sequence >> state.dispatched_at >> action) ||
-      version != 1 || phase < 0 || phase > static_cast<int>(Phase::Failed) ||
-      action < -1 || action > static_cast<int>(Action::ResumeFailed)) {
+      (version != 1 && version != 2) || phase < 0 ||
+      phase > static_cast<int>(Phase::Failed) || action < -1 ||
+      action > static_cast<int>(Action::ResumeFailed)) {
     throw std::runtime_error("invalid power state: " + path.string());
+  }
+  if (version == 2) {
+    int failure_kind = 0;
+    if (!(input >> state.control_flags >> failure_kind) || failure_kind < 0 ||
+        failure_kind > static_cast<int>(FailureKind::SuspendStillAlive)) {
+      throw std::runtime_error("invalid v2 power state: " + path.string());
+    }
+    state.failure_kind = static_cast<FailureKind>(failure_kind);
   }
   state.phase = static_cast<Phase>(phase);
   if (action >= 0) state.action = static_cast<Action>(action);
@@ -117,18 +126,20 @@ State Store::Load(const std::string& node) const {
 
 void Store::Save(const std::string& node, const State& state) const {
   std::ostringstream output;
-  output << 1 << ' ' << static_cast<int>(state.phase) << ' ' << state.boot_time
+  output << 2 << ' ' << static_cast<int>(state.phase) << ' ' << state.boot_time
          << ' ' << state.deadline << ' ' << state.sequence << ' '
          << state.dispatched_at << ' '
-         << (state.action ? static_cast<int>(*state.action) : -1) << '\n';
+         << (state.action ? static_cast<int>(*state.action) : -1) << ' '
+         << state.control_flags << ' ' << static_cast<int>(state.failure_kind)
+         << '\n';
   WriteAtomically(directory_ / "state" / NodeKey(node), output.str());
 }
 
-void Store::Dispatch(const std::string& node, const State& state) {
-  if (!state.action) return;
+bool Store::Dispatch(const std::string& node, const State& state) {
+  if (!state.action) return false;
   auto id = NodeKey(node) + "-" + std::to_string(state.sequence);
   auto path = directory_ / "actions" / (id + ".event");
-  if (std::filesystem::exists(path)) return;
+  if (std::filesystem::exists(path)) return false;
   std::ostringstream output;
   output << ActionName(*state.action) << ' ' << node << ' '
          << state.dispatched_at << ' ' << id << '\n';
@@ -137,6 +148,7 @@ void Store::Dispatch(const std::string& node, const State& state) {
     recent_suspend_.push_back(state.dispatched_at);
   if (*state.action == Action::Resume)
     recent_resume_.push_back(state.dispatched_at);
+  return true;
 }
 
 unsigned Store::Recent(Action action, int64_t now) {

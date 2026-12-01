@@ -18,7 +18,59 @@
 
 #include "Node/NodeDefs.h"
 
+#include <array>
+#include <utility>
+
 namespace Ctld {
+
+namespace {
+
+constexpr std::array<std::pair<ControlBit, crane::grpc::CranedControlFlag>, 8>
+    kControlBitProtoTable{{
+        {kControlDrain, crane::grpc::CRANE_CONTROL_DRAIN},
+        {kControlPowerOff, crane::grpc::CRANE_CONTROL_POWEROFF},
+        {kControlPowerOffAsap, crane::grpc::CRANE_CONTROL_POWEROFF_ASAP},
+        {kControlPowerOffForce, crane::grpc::CRANE_CONTROL_POWEROFF_FORCE},
+        {kControlPowerOn, crane::grpc::CRANE_CONTROL_POWERON},
+        {kControlSleep, crane::grpc::CRANE_CONTROL_SLEEP},
+        {kControlWake, crane::grpc::CRANE_CONTROL_WAKE},
+        {kControlUnregisterPower, crane::grpc::CRANE_CONTROL_UNREGISTER_POWER},
+    }};
+
+}  // namespace
+
+crane::grpc::CranedControlState ControlMaskToProto(ControlMask mask) {
+  crane::grpc::CranedControlState state;
+  for (const auto& [bit, flag] : kControlBitProtoTable) {
+    if (HasControlBit(mask, bit)) state.add_flags(flag);
+  }
+  return state;
+}
+
+ControlMask ControlMaskFromProto(const crane::grpc::CranedControlState& state) {
+  ControlMask mask = kControlNone;
+  for (int raw : state.flags()) {
+    const auto flag = static_cast<crane::grpc::CranedControlFlag>(raw);
+    for (const auto& [bit, known] : kControlBitProtoTable) {
+      if (flag == known) {
+        SetControlBits(mask, bit);
+        break;
+      }
+    }
+  }
+  return mask;
+}
+
+std::string FormatControlMask(ControlMask mask) {
+  if (mask == kControlNone) return "none";
+  std::string out;
+  for (const auto& [bit, flag] : kControlBitProtoTable) {
+    if (!HasControlBit(mask, bit)) continue;
+    if (!out.empty()) out.push_back(',');
+    out += crane::grpc::CranedControlFlag_Name(flag);
+  }
+  return out;
+}
 
 CranedRemoteMeta::CranedRemoteMeta(
     const crane::grpc::CranedRemoteMeta& grpc_meta)

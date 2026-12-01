@@ -44,6 +44,7 @@ struct PrologEpilogResult {
   bool timed_out{false};
   std::string failed_script;
   std::string output;
+  std::string stderr_output;
 };
 
 class PrologEpilogExecutor {
@@ -58,7 +59,8 @@ class PrologEpilogExecutor {
   PrologEpilogExecutor& operator=(const PrologEpilogExecutor&) = delete;
 
   void Submit(RunPrologEpilogArgs args, Callback callback);
-  void Shutdown();
+  void Shutdown(
+      std::chrono::milliseconds orphan_grace = std::chrono::milliseconds(0));
 
  private:
   struct PendingRun {
@@ -75,13 +77,17 @@ class PrologEpilogExecutor {
     pid_t pid{-1};
     bool child_exited{false};
     bool pipe_ended{false};
+    bool stderr_pipe_ended{true};
     bool has_error{false};
     bool timed_out{false};
     int exit_status{0};
     std::string output;
+    std::string stderr_output;
     std::string script_output;
+    std::string script_stderr;
     std::string current_script;
     std::shared_ptr<uvw::pipe_handle> pipe_handle;
+    std::shared_ptr<uvw::pipe_handle> stderr_pipe_handle;
     std::shared_ptr<uvw::timer_handle> timeout_timer;
   };
 
@@ -110,6 +116,10 @@ class PrologEpilogExecutor {
   std::mutex m_start_mtx_;
   std::condition_variable m_start_cv_;
   bool m_loop_ready_{false};
+
+  std::mutex m_active_mtx_;
+  std::condition_variable m_active_cv_;
+  size_t m_active_orphanable_{0};
 
   std::atomic_bool m_shutdown_requested_{false};
   std::thread m_loop_thread_;

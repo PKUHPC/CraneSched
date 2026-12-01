@@ -25,6 +25,13 @@ namespace Ctld::power {
 
 enum class Phase { Ready, Suspending, Off, ResumeRequested, Resuming, Failed };
 enum class Action { Suspend, Resume, ResumeFailed };
+enum class BootVerification { SystemBootTime, CranedStartTime };
+enum class FailureKind {
+  None = 0,
+  ResumeTimeout = 1,
+  ResumeProgramFailed = 2,
+  SuspendStillAlive = 3,
+};
 
 struct Policy {
   int64_t suspend_time{-1};
@@ -33,6 +40,10 @@ struct Policy {
   unsigned suspend_rate{60};
   unsigned resume_rate{300};
   int64_t check_interval{10};
+  int64_t program_timeout{60};
+  bool batch_dispatch{true};
+  bool fail_fast_on_program_error{false};
+  BootVerification boot_verification{BootVerification::SystemBootTime};
 };
 
 struct State {
@@ -42,6 +53,8 @@ struct State {
   uint64_t sequence{};
   int64_t dispatched_at{};
   std::optional<Action> action;
+  uint32_t control_flags{0};
+  FailureKind failure_kind{FailureKind::None};
 
   bool operator==(const State&) const = default;
 };
@@ -50,10 +63,15 @@ struct Observation {
   bool can_suspend{};
   bool has_demand{};
   int64_t idle_since{};
+  bool alive{};
+  bool has_jobs{};
+  bool manual_power_off{};
+  bool manual_power_on{};
 };
 
 State Advance(State state, const Policy& policy, Observation node, int64_t now,
               bool suspend_permitted, bool resume_permitted);
 bool AcceptRegistration(State& state, int64_t boot_time, int64_t now);
+bool FailResumeEarly(State& state, int64_t now);
 
 }  // namespace Ctld::power

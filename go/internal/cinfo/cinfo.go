@@ -39,9 +39,17 @@ var (
 		"down":  protos.CranedResourceState_CRANE_DOWN,
 	}
 
-	controlStateMap = map[string]protos.CranedControlState{
-		"none":  protos.CranedControlState_CRANE_NONE,
-		"drain": protos.CranedControlState_CRANE_DRAIN,
+	controlStateMap = map[string]uint32{
+		"none":           util.ControlBitNone,
+		"drain":          util.ControlBitDrain,
+		"poweroff":       util.ControlBitPowerOff,
+		"power-down":     util.ControlBitPowerOff,
+		"poweroff-asap":  util.ControlBitPowerOffAsap,
+		"poweroff-force": util.ControlBitPowerOffForce,
+		"poweron":        util.ControlBitPowerOn,
+		"power-up":       util.ControlBitPowerOn,
+		"sleep":          util.ControlBitSleep,
+		"wake":           util.ControlBitWake,
 	}
 
 	powerStateMap = map[string]protos.CranedPowerState{
@@ -85,7 +93,7 @@ func ConvertStates[T comparable](stateMap map[string]T, stateType string) ([]T, 
 func ConvertToResourceStates() ([]protos.CranedResourceState, error) {
 	return ConvertStates(resourceStateMap, "resource")
 }
-func ConvertToControlStates() ([]protos.CranedControlState, error) {
+func ConvertToControlStates() ([]uint32, error) {
 	return ConvertStates(controlStateMap, "control")
 }
 func ConvertToPowerStates() ([]protos.CranedPowerState, error) {
@@ -113,14 +121,23 @@ func ApplyResourceStateDefaults(states []protos.CranedResourceState) []protos.Cr
 		protos.CranedResourceState_CRANE_DOWN,
 	}
 }
-func ApplyControlStateDefaults(states []protos.CranedControlState) []protos.CranedControlState {
-	if len(states) > 0 {
-		return states
+func matchesControlFilter(nodeControl *protos.CranedControlState, filters []uint32) bool {
+	if len(filters) == 0 {
+		return true
 	}
-	return []protos.CranedControlState{
-		protos.CranedControlState_CRANE_NONE,
-		protos.CranedControlState_CRANE_DRAIN,
+	mask := util.ControlFlagsToMask(nodeControl)
+	for _, want := range filters {
+		if want == util.ControlBitNone {
+			if mask == util.ControlBitNone {
+				return true
+			}
+			continue
+		}
+		if mask&want != 0 {
+			return true
+		}
 	}
+	return false
 }
 func ApplyPowerStateDefaults(states []protos.CranedPowerState) []protos.CranedPowerState {
 	if len(states) > 0 {
@@ -167,12 +184,11 @@ func parseStateFilter() (func(*protos.CranedInfo) bool, error) {
 	}
 
 	resourceStateList = ApplyResourceStateDefaults(resourceStateList)
-	controlStateList = ApplyControlStateDefaults(controlStateList)
 	powerStateList = ApplyPowerStateDefaults(powerStateList)
 
 	return func(node *protos.CranedInfo) bool {
 		return slices.Contains(resourceStateList, node.ResourceState) &&
-			slices.Contains(controlStateList, node.ControlState) &&
+			matchesControlFilter(node.ControlState, controlStateList) &&
 			slices.Contains(powerStateList, node.PowerState)
 	}, nil
 }

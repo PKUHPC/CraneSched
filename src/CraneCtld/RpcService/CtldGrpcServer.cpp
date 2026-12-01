@@ -1340,8 +1340,14 @@ grpc::Status CraneCtldServiceImpl::ModifyNode(
     grpc::ServerContext* context,
     const crane::grpc::ModifyCranedStateRequest* request,
     crane::grpc::ModifyCranedStateReply* response) {
-  CRANE_TRACE("Received update state request: {}",
-              crane::grpc::CranedControlState_Name(request->new_state()));
+  const Ctld::ControlMask set_mask =
+      Ctld::ControlMaskFromProto(request->set_flags());
+  const Ctld::ControlMask clear_mask =
+      Ctld::ControlMaskFromProto(request->clear_flags());
+  CRANE_TRACE(
+      "Received update state request: set=[{}] clear=[{}] resume_node={}",
+      Ctld::FormatControlMask(set_mask), Ctld::FormatControlMask(clear_mask),
+      request->resume_node());
   if (auto msg = CheckCertAndUIDAllowed_(context, request->uid()); msg)
     return {grpc::StatusCode::UNAUTHENTICATED, msg.value()};
 
@@ -1371,24 +1377,16 @@ grpc::Status CraneCtldServiceImpl::ModifyNode(
     return grpc::Status::OK;
   }
 
-  if (request->new_state() == crane::grpc::CRANE_POWEROFF ||
-      request->new_state() == crane::grpc::CRANE_SLEEP ||
-      request->new_state() == crane::grpc::CRANE_WAKE ||
-      request->new_state() == crane::grpc::CRANE_POWERON ||
-      request->new_state() == crane::grpc::CRANE_UNREGISTER_POWER) {
-    if (!g_config.Plugin.Enabled || g_plugin_client == nullptr) {
-      for (const auto& crane_id : request->craned_ids()) {
-        response->add_not_modified_nodes(crane_id);
-        response->add_not_modified_reasons(
-            "Plugin system not available for update state");
-      }
-      return grpc::Status::OK;
-    }
-
+  if (g_config.Plugin.Enabled && g_plugin_client != nullptr &&
+      Ctld::HasControlBit(set_mask, Ctld::kControlLegacyPluginMask) &&
+      !Ctld::HasControlBit(set_mask, Ctld::kControlDrain |
+                                         Ctld::kControlPowerOffAsap |
+                                         Ctld::kControlPowerOffForce) &&
+      clear_mask == Ctld::kControlNone && !request->resume_node()) {
     for (const auto& crane_id : request->craned_ids()) {
-      if (request->new_state() == crane::grpc::CRANE_UNREGISTER_POWER) {
+      if (Ctld::HasControlBit(set_mask, Ctld::kControlUnregisterPower)) {
         g_plugin_client->UpdatePowerStateHookAsync(crane_id,
-                                                   request->new_state());
+                                                   request->set_flags());
         response->add_modified_nodes(crane_id);
         continue;
       }
@@ -1406,19 +1404,18 @@ grpc::Status CraneCtldServiceImpl::ModifyNode(
             "Node is managed by built-in PowerSaving");
         continue;
       }
-      const auto requested_state = request->new_state();
       const auto current_state = craned_meta->power_state;
 
-      if ((requested_state == crane::grpc::CranedControlState::CRANE_POWEROFF ||
-           requested_state == crane::grpc::CranedControlState::CRANE_SLEEP) &&
+      if (Ctld::HasControlBit(set_mask,
+                              Ctld::kControlPowerOff | Ctld::kControlSleep) &&
           current_state == crane::grpc::CranedPowerState::CRANE_POWER_ACTIVE) {
         response->add_not_modified_nodes(crane_id);
         response->add_not_modified_reasons(
             "Node is running, can't sleep or poweroff");
         continue;
       }
-      if ((requested_state == crane::grpc::CranedControlState::CRANE_WAKE ||
-           requested_state == crane::grpc::CranedControlState::CRANE_POWERON) &&
+      if (Ctld::HasControlBit(set_mask,
+                              Ctld::kControlWake | Ctld::kControlPowerOn) &&
           (current_state == crane::grpc::CranedPowerState::CRANE_POWER_IDLE ||
            current_state ==
                crane::grpc::CranedPowerState::CRANE_POWER_ACTIVE)) {
@@ -1428,12 +1425,11 @@ grpc::Status CraneCtldServiceImpl::ModifyNode(
         continue;
       }
 
-      CRANE_INFO("Updating state {} on node {}",
-                 crane::grpc::CranedControlState_Name(request->new_state()),
-                 crane_id);
+      CRANE_INFO("Updating state [{}] on node {}",
+                 Ctld::FormatControlMask(set_mask), crane_id);
 
       g_plugin_client->UpdatePowerStateHookAsync(crane_id,
-                                                 request->new_state());
+                                                 request->set_flags());
       response->add_modified_nodes(crane_id);
     }
 
@@ -3128,11 +3124,10 @@ grpc::Status CraneCtldServiceImpl::EnableAutoPowerControl(
     CRANE_INFO("Modifying auto power control status for node {}: enable={}",
                craned_id, request->enable());
 
-    // Use CRANE_NONE as a placeholder to leave the control state unchanged
-    // while toggling auto-power control
+    // Use empty control flags as a placeholder to leave the control state
+    // unchanged while toggling auto-power control
     g_plugin_client->UpdatePowerStateHookAsync(
-        craned_id, crane::grpc::CranedControlState::CRANE_NONE,
-        request->enable());
+        craned_id, crane::grpc::CranedControlState{}, request->enable());
 
     response->add_modified_nodes(craned_id);
   }

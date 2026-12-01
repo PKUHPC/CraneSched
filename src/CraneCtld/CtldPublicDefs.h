@@ -24,6 +24,7 @@
 #include <limits>
 #include <memory>
 
+#include "Node/PowerActionDriver.h"
 #include "Node/PowerSaving.h"
 #include "crane/TracerManager.h"
 #include "crane/Tracing.h"
@@ -221,8 +222,11 @@ struct Config {
   };
   PluginConfig Plugin;
 
+  std::string ConfigFilePath;
+  bool PowerSavingEnabled{false};
   bool PowerSavingSimulation{false};
   power::Policy PowerSaving;
+  power::ProgramConfig PowerSavingPrograms;
   std::set<CranedId> PowerSavingNodes;
   std::filesystem::path PowerSavingStateDir;
 

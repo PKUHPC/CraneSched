@@ -11,6 +11,7 @@ import (
 	logrus "github.com/sirupsen/logrus"
 
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/config"
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/types"
 )
@@ -270,7 +271,7 @@ func (db *InfluxDB) SaveNodeEvents(events []*protos.CranedEventInfo) error {
 
 		var stateValue int32
 		if controlState, ok := event.StateType.(*protos.CranedEventInfo_ControlState); ok {
-			stateValue = int32(controlState.ControlState)
+			stateValue = int32(util.ControlFlagsToMask(controlState.ControlState))
 		} else if powerState, ok := event.StateType.(*protos.CranedEventInfo_PowerState); ok {
 			stateValue = int32(powerState.PowerState)
 		} else {

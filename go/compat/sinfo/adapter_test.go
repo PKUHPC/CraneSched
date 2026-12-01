@@ -60,7 +60,9 @@ func TestCompletingAllocationProjection(t *testing.T) {
 
 			reply.Nodes[0].CleanupResources = &protos.ResourceInNodeV3{CpuCount: 4 - tc.active, MemoryBytes: 1 << 30}
 			if tc.drain {
-				reply.Nodes[0].ControlState = protos.CranedControlState_CRANE_DRAIN
+				reply.Nodes[0].ControlState = &protos.CranedControlState{
+					Flags: []protos.CranedControlFlag{protos.CranedControlFlag_CRANE_CONTROL_DRAIN},
+				}
 			}
 			o, err := parseCommand([]string{"sinfo", "-h", "-t", "completing", "-O", "StateCompact:0|,CPUsState:0|,NodeAIOT:0|,AllocMem:0"}, nil)
 			if err != nil {

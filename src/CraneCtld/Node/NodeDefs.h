@@ -66,6 +66,48 @@ struct NodeOutage {
   absl::Time time;
 };
 
+using ControlMask = uint32_t;
+
+enum ControlBit : ControlMask {
+  kControlNone = 0u,
+  kControlDrain = 1u << 0,
+  kControlPowerOff = 1u << 1,
+  kControlPowerOffAsap = 1u << 2,
+  kControlPowerOffForce = 1u << 3,
+  kControlPowerOn = 1u << 4,
+  kControlSleep = 1u << 5,
+  kControlWake = 1u << 6,
+  kControlUnregisterPower = 1u << 7,
+
+  kControlPowerOffAny =
+      kControlPowerOff | kControlPowerOffAsap | kControlPowerOffForce,
+  kControlPowerBuiltInMask = kControlPowerOffAny | kControlPowerOn,
+  kControlLegacyPluginMask = kControlPowerOff | kControlPowerOn |
+                             kControlSleep | kControlWake |
+                             kControlUnregisterPower,
+};
+
+constexpr bool HasControlBit(ControlMask mask, ControlMask bits) {
+  return (mask & bits) != 0;
+}
+
+constexpr void SetControlBits(ControlMask& mask, ControlMask bits) {
+  mask |= bits;
+}
+
+constexpr void ClearControlBits(ControlMask& mask, ControlMask bits) {
+  mask &= ~bits;
+}
+
+constexpr bool AcceptsNewJobs(ControlMask mask) {
+  return !HasControlBit(
+      mask, kControlDrain | kControlPowerOffAsap | kControlPowerOffForce);
+}
+
+crane::grpc::CranedControlState ControlMaskToProto(ControlMask mask);
+ControlMask ControlMaskFromProto(const crane::grpc::CranedControlState& state);
+std::string FormatControlMask(ControlMask mask);
+
 struct CranedMeta {
   CranedStaticMeta static_meta;
   CranedRemoteMeta remote_meta;
@@ -82,7 +124,7 @@ struct CranedMeta {
   ResourceInNodeV3 res_avail;
   ResourceInNodeV3 res_in_use;
 
-  bool drain{false};
+  ControlMask control_flags{kControlNone};
   std::string state_reason{""};
   std::optional<uint32_t> state_reason_uid;
   absl::Time state_reason_time{absl::UnixEpoch()};
@@ -96,6 +138,9 @@ struct CranedMeta {
 
   absl::flat_hash_map<ResvId, std::pair<absl::Time, absl::Time>>
       resv_in_node_map;
+
+  bool IsDrained() const { return HasControlBit(control_flags, kControlDrain); }
+  bool AcceptsNewJobs() const { return Ctld::AcceptsNewJobs(control_flags); }
 };
 
 // Present entries identify ending allocations; the set names nodes with

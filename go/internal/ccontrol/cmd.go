@@ -312,28 +312,33 @@ func executeUpdateCommand(command *CControlCommand) error {
 func executeUpdateNodeCommand(command *CControlCommand) error {
 	kvParams := command.GetKVMaps()
 
-	if err := checkEmptyKVParams(kvParams, []string{"state"}); err != nil {
-		return err
-	}
-
 	if FlagNodeName == "" {
 		return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintln("node name not specified"))
 	}
 
-	var state, reason string
+	var state, reason, setFlags, clearFlags string
 	for key, value := range kvParams {
 		switch strings.ToLower(key) {
 		case "state":
 			state = value
 		case "reason":
 			reason = value
+		case "setflags", "set_flags":
+			setFlags = value
+		case "clearflags", "clear_flags":
+			clearFlags = value
 		case "nodename", "node":
 			continue
 		default:
 			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("unknown attribute to modify: %s\n", key))
 		}
 	}
-	err := ChangeNodeState(FlagNodeName, state, reason)
+	if state == "" && setFlags == "" && clearFlags == "" {
+		if err := checkEmptyKVParams(kvParams, []string{"state"}); err != nil {
+			return err
+		}
+	}
+	err := ChangeNodeState(FlagNodeName, state, reason, setFlags, clearFlags)
 	if err != nil {
 		return util.WrapCraneErr(util.ErrorCmdArg, "change node state failed: %s\n", err)
 	}

@@ -23,7 +23,7 @@ type FlattenedData struct {
 	Avail           string
 	CranedListRegex string
 	ResourceState   protos.CranedResourceState
-	ControlState    protos.CranedControlState
+	ControlState    *protos.CranedControlState
 	PowerState      protos.CranedPowerState
 	CranedListCount uint64
 	HasNodes        bool
@@ -34,7 +34,7 @@ type FlattenedData struct {
 // totals and membership in the protobuf reply remain complete after filtering.
 func groupClusterNodes(reply *protos.QueryClusterInfoReply) map[string][]FlattenedData {
 	type stateKey struct {
-		control  protos.CranedControlState
+		control  uint32
 		resource protos.CranedResourceState
 		power    protos.CranedPowerState
 		reason   string
@@ -44,7 +44,7 @@ func groupClusterNodes(reply *protos.QueryClusterInfoReply) map[string][]Flatten
 		groups[part.Name] = make(map[stateKey][]string)
 	}
 	for _, node := range reply.Nodes {
-		key := stateKey{node.ControlState, node.ResourceState, node.PowerState, node.StateReason}
+		key := stateKey{util.ControlFlagsToMask(node.ControlState), node.ResourceState, node.PowerState, node.StateReason}
 		for _, part := range node.PartitionNames {
 			if group, ok := groups[part]; ok {
 				group[key] = append(group[key], node.Hostname)
@@ -65,7 +65,7 @@ func groupClusterNodes(reply *protos.QueryClusterInfoReply) map[string][]Flatten
 		for _, key := range keys {
 			row := base
 			hosts := groups[part.Name][key]
-			row.ResourceState, row.ControlState, row.PowerState = key.resource, key.control, key.power
+			row.ResourceState, row.ControlState, row.PowerState = key.resource, util.MaskToControlFlags(key.control), key.power
 			row.Reason, row.HasNodes = key.reason, true
 			row.CranedListCount, row.CranedListRegex = uint64(len(hosts)), util.HostNameListToStr(hosts)
 			rows[part.Name] = append(rows[part.Name], row)
@@ -244,8 +244,7 @@ func BuildStateString(cranedList FlattenedData) string {
 	}
 	stateStr := strings.ToLower(strings.TrimPrefix(cranedList.ResourceState.String(), "CRANE_"))
 
-	if cranedList.ControlState != protos.CranedControlState_CRANE_NONE {
-		controlState := strings.ToLower(strings.TrimPrefix(cranedList.ControlState.String(), "CRANE_"))
+	if controlState := util.FormatControlMask(util.ControlFlagsToMask(cranedList.ControlState)); controlState != "" {
 		stateStr += "(" + controlState + ")"
 	}
 

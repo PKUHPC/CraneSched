@@ -81,6 +81,7 @@ struct RnJobInScheduler {
   absl::Time end_time;
   ResourceV3 allocated_res;
   ResourceView allocated_res_view;
+  bool waiting_for_power{false};
 
   RnJobInScheduler(JobInCtld* job)
       : job_id(job->JobId()),
@@ -96,7 +97,8 @@ struct RnJobInScheduler {
         end_time(job->WaitingForPower() ? absl::Now() + absl::Hours(24 * 8)
                                         : job->EndTime()),
         allocated_res(job->AllocatedRes()),
-        allocated_res_view(job->allocated_res_view) {}
+        allocated_res_view(job->allocated_res_view),
+        waiting_for_power(job->WaitingForPower()) {}
 };
 
 using NodeResourceViewMap = absl::flat_hash_map<CranedId, ResourceView>;
@@ -1565,6 +1567,9 @@ class JobScheduler {
                                 absl::Time now)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_pending_job_map_mtx_,
                                     m_running_job_map_mtx_);
+  HashMap<CranedId, std::vector<power::ResumeJobContext>>
+  SnapshotPowerWaitingJobContexts_();
+  void CancelJobsOnNodeForForcePowerOff_(const CranedId& craned_id);
 
   std::thread m_step_schedule_thread_;
   void StepScheduleThread_();

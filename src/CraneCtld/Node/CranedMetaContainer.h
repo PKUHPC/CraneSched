@@ -22,6 +22,7 @@
 // Precompiled header comes first!
 
 #include "Node/NodeDefs.h"
+#include "Node/PowerActionDriver.h"
 #include "Node/PowerSavingStore.h"
 #include "crane/AtomicHashMap.h"
 #include "crane/Lock.h"
@@ -110,7 +111,11 @@ class CranedMetaContainer final {
                 const crane::grpc::CranedRemoteMeta& remote_meta,
                 const std::function<void()>& mark_connected = {});
   bool InitPowerSaving();
-  void UpdatePowerSaving(bool check_idle);
+  void ShutdownPowerSaving();
+  void SetForcePowerOffCallback(std::function<void(const CranedId&)> cb);
+  void UpdatePowerSaving(
+      bool check_idle, const std::function<std::vector<power::ResumeJobContext>(
+                           const CranedId&)>& job_context_fn = {});
   static bool NodeReady(const CranedMeta& node);
   static int NodePowerTier(const CranedMeta& node);
 
@@ -235,9 +240,18 @@ class CranedMetaContainer final {
   void SetGrpcReservationInfoByResvMeta_(const ResvMeta& meta,
                                          crane::grpc::ReservationInfo* info);
 
+  void OnPowerActionOutcome_(const power::ActionOutcome& outcome);
+  void ReconcileProbeResults_(
+      bool ok,
+      const std::unordered_map<std::string, power::ProbeState>& states);
+  static int64_t BootMarkerOf_(const crane::grpc::CranedRemoteMeta& meta);
+  static int64_t BootMarkerOf_(const CranedRemoteMeta& meta);
+
   std::vector<ResReduceEvent> m_res_reduce_events_
       ABSL_GUARDED_BY(m_res_reduce_events_mtx_);
   std::unique_ptr<power::Store> power_store_;
+  std::unique_ptr<power::ActionDriver> power_driver_;
+  std::function<void(const CranedId&)> force_power_off_cb_;
   bool logging_enabled{false};
   absl::Mutex
       m_res_reduce_events_mtx_;  // lock before get resv_meta & craned_meta

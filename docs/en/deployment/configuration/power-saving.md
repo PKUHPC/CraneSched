@@ -1,49 +1,50 @@
-# Power saving simulation
+# Power saving
 
-Built-in power saving is disabled by default. To use the simulation, build the
-controller and compute node services from the product source directory inside
-the matching Dev container.
+Built-in power saving is disabled by default and supports two modes:
 
-```bash
-cmake --preset ci-debug -DCRANE_POWER_SAVING_SIMULATION=ON
-cmake --build --preset ci-debug --parallel 4
-```
+- **External program mode (`Enabled: true`)**: asynchronously invokes administrator-configured `SuspendProgram`, `ResumeProgram`, optional `ResumeFailProgram`, and optional `ProbeProgram`.
+- **Simulation mode (`Simulation: true`)**: requires building with `-DCRANE_POWER_SAVING_SIMULATION=ON` and records local action receipts instead of executing external power scripts.
 
-After deploying the simulation build, add these settings to
-`/etc/crane/config.yaml`. Set `Nodes` to configured compute node names or a
-hostlist expression, then restart the controller.
+Built-in power saving is mutually exclusive with `plugin.yaml`; set `Enabled: false` in `plugin.yaml` when enabling it.
+
+## Configuration
+
+Add the following section to `/etc/crane/config.yaml`, set `Nodes` to configured compute node names or a hostlist expression, and restart `cranectld`:
 
 ```yaml
 PowerSaving:
-  Simulation: true
+  Enabled: true
+  Simulation: false
   Nodes: "crane[01-02]"
+  SuspendProgram: "/etc/crane/power/suspend.sh"
+  ResumeProgram: "/etc/crane/power/resume.sh"
+  ResumeFailProgram: "/etc/crane/power/resume_fail.sh"
+  ProbeProgram: ""
   SuspendTime: 600
   SuspendTimeout: 30
-  ResumeTimeout: 60
+  ResumeTimeout: 120
+  ProgramTimeout: 60
   SuspendRate: 60
   ResumeRate: 300
   CheckInterval: 10
+  BatchDispatch: true
+  FailFastOnProgramError: false
+  BootVerification: "system_boot_time"
 ```
 
-Time values are in seconds. `SuspendTime` defaults to `-1`, which disables idle
-suspension. Both timeouts and the check interval take positive integers. Rates
-are cluster-wide node counts per minute and `0` means unlimited. If you use
-`plugin.yaml`, set its `Enabled` option to `false`.
+All time values are in seconds. `SuspendTime` defaults to `-1` (idle suspension disabled). Timeouts and `CheckInterval` must be positive integers. Rates are cluster-wide node counts per minute (`0` means unlimited).
 
-An idle node enters the suspending state when its idle period expires and becomes
-powered off after the suspend timeout. Batch jobs submitted without an array or
-reservation can use powered-off nodes. The scheduler prefers ready nodes, then
-resuming nodes, then powered-off nodes. An allocated job stays in
-`Configuring` until all its nodes are ready. A resume timeout isolates the node
-as DOWN and requeues the job with the same ID.
-A node that registers a fresh boot late stays isolated until an administrator
-uses `ccontrol update nodeName=<node> state=resume`. Use `cinfo` or
-`ccontrol show node` to view the power state.
+- Program paths must be absolute regular executable files without group or world write bits.
+- Programs run asynchronously outside scheduler locks with `$1` set to the compressed hostlist (or a single node when `BatchDispatch: false`) and environment variables `CRANE_CONF` and `CRANE_POWER_ACTION` (`suspend`, `resume`, `resume-failed`).
+- `ResumeProgram` also receives `CRANE_RESUME_FILE`, pointing to a compact JSON file containing `all_nodes_resume` and a `jobs` array (`job_id`, `partition`, `nodes_alloc`, `nodes_resume`, `reservation`). The temporary file is removed when the program exits.
+- Optional `ProbeProgram` runs once asynchronously on controller startup and reads `<node> <on|off|unknown>` lines from stdout to reconcile offline power state drift.
+- `BootVerification` defaults to `system_boot_time`; use `craned_start_time` in environments that do not reboot the OS (such as S3 suspend or containerized compute nodes).
 
-State and action receipts are stored in `CraneBaseDir/cranectld/power-saving/`.
-The simulated adapter writes each receipt under `actions/` in the format
-`suspend|resume|resume-failed NODE UNIX_TIME ACTION_ID`. Tests can stop `craned`
-after observing the suspend receipt and start it with a newer
-`CRANE_SIMULATED_BOOT_TIME` in Unix seconds to simulate a fresh boot. Use a separate
-state directory for each independent simulation. This version simulates external
-power actions through receipts.
+## Scheduling and administrative control
+
+- Idle nodes enter `POWERING_OFF` after `SuspendTime` and transition to `POWEREDOFF` once `SuspendTimeout` elapses with `craned` disconnected. If `craned` is still alive at `SuspendTimeout`, the node is isolated as failed rather than marked powered off.
+- Plain batch jobs (without array or reservation) can be allocated to resuming or powered-off nodes. The scheduler prefers ready nodes, then resuming nodes, then powered-off nodes. Allocated jobs wait in `Configuring` until all nodes register, and preserve their waiting allocations across controller restarts.
+- Administrators can control nodes via `ccontrol update nodeName=<node> state=<drain|resume|off|on|power_down|power_down_asap|power_down_force|power_up>` or incremental `setFlags`/`clearFlags`. `DRAIN` and `POWEROFF_ASAP` are independent control bits: entering suspension clears only power-off intent bits and preserves `DRAIN`.
+- Resume timeouts isolate the node as `DOWN` and requeue the job with the same ID. Administrators can recover either an offline failed node (resetting it to `POWEREDOFF`) or a late-booted node (returning it to `IDLE`) with `ccontrol update nodeName=<node> state=resume`.
+
+State and action receipts are stored in `CraneBaseDir/cranectld/power-saving/`. In simulation mode, tests can stop `craned` after observing a suspend receipt under `actions/` and restart it with an increasing `CRANE_SIMULATED_BOOT_TIME` (Unix seconds).

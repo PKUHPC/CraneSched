@@ -87,9 +87,15 @@ void PrologEpilogExecutor::Submit(RunPrologEpilogArgs args, Callback callback) {
   m_submit_async_->send();
 }
 
-void PrologEpilogExecutor::Shutdown() {
+void PrologEpilogExecutor::Shutdown(std::chrono::milliseconds orphan_grace) {
   bool expected = false;
   if (!m_shutdown_requested_.compare_exchange_strong(expected, true)) return;
+
+  if (orphan_grace.count() > 0) {
+    std::unique_lock lk(m_active_mtx_);
+    m_active_cv_.wait_for(lk, orphan_grace,
+                          [this] { return m_active_orphanable_ == 0; });
+  }
 
   if (m_stop_async_) m_stop_async_->send();
   if (m_loop_thread_.joinable()) m_loop_thread_.join();
@@ -124,6 +130,10 @@ void PrologEpilogExecutor::DrainPendingRuns_() {
 
 void PrologEpilogExecutor::StartRun_(PendingRun run) {
   const uint64_t run_id = m_next_run_id_++;
+  if (run.args.orphan_on_shutdown) {
+    std::scoped_lock lk(m_active_mtx_);
+    ++m_active_orphanable_;
+  }
   ActiveRun active{
       .id = run_id,
       .args = std::move(run.args),
@@ -145,6 +155,7 @@ void PrologEpilogExecutor::StartNextScript_(uint64_t run_id) {
     CompleteRun_(run_id, PrologEpilogResult{
                              .ok = true,
                              .output = std::move(run.output),
+                             .stderr_output = std::move(run.stderr_output),
                          });
     return;
   }
@@ -166,10 +177,20 @@ void PrologEpilogExecutor::StartNextScript_(uint64_t run_id) {
     return;
   }
 
-  int stdout_pipe[2];
+  int stdout_pipe[2]{-1, -1};
   if (pipe(stdout_pipe) != 0) {
     CRANE_ERROR("Failed to create pipe for script '{}': {}", script,
                 strerror(errno));
+    FailRun_(run_id, 1, 0, false, script);
+    return;
+  }
+
+  int stderr_pipe[2]{-1, -1};
+  if (run.args.separate_stderr && pipe(stderr_pipe) != 0) {
+    CRANE_ERROR("Failed to create stderr pipe for script '{}': {}", script,
+                strerror(errno));
+    close(stdout_pipe[0]);
+    close(stdout_pipe[1]);
     FailRun_(run_id, 1, 0, false, script);
     return;
   }
@@ -184,122 +205,174 @@ void PrologEpilogExecutor::StartNextScript_(uint64_t run_id) {
   }
   envp.emplace_back(nullptr);
 
-  const char* exec_argv[] = {script.c_str(), nullptr};
+  std::vector<const char*> exec_argv;
+  exec_argv.reserve(run.args.script_args.size() + 2);
+  exec_argv.push_back(script.c_str());
+  for (const auto& arg : run.args.script_args) {
+    exec_argv.push_back(arg.c_str());
+  }
+  exec_argv.push_back(nullptr);
+
   pid_t pid = fork();
   if (pid == -1) {
     CRANE_ERROR("Failed to fork for script '{}': {}", script, strerror(errno));
     close(stdout_pipe[0]);
     close(stdout_pipe[1]);
+    if (run.args.separate_stderr) {
+      close(stderr_pipe[0]);
+      close(stderr_pipe[1]);
+    }
     FailRun_(run_id, 1, 0, false, script);
     return;
   }
 
   if (pid == 0) {
     close(stdout_pipe[0]);
-    if (dup2(stdout_pipe[1], STDOUT_FILENO) == -1 ||
-        dup2(stdout_pipe[1], STDERR_FILENO) == -1) {
+    if (run.args.separate_stderr) {
+      close(stderr_pipe[0]);
+      if (dup2(stdout_pipe[1], STDOUT_FILENO) == -1 ||
+          dup2(stderr_pipe[1], STDERR_FILENO) == -1) {
+        const char msg[] = "[Subprocess] dup2 failed\n";
+        write(STDERR_FILENO, msg, sizeof(msg) - 1);
+      }
       close(stdout_pipe[1]);
-      const char msg[] = "[Subprocess] dup2 failed\n";
-      write(STDERR_FILENO, msg, sizeof(msg) - 1);
+      close(stderr_pipe[1]);
+    } else {
+      if (dup2(stdout_pipe[1], STDOUT_FILENO) == -1 ||
+          dup2(stdout_pipe[1], STDERR_FILENO) == -1) {
+        close(stdout_pipe[1]);
+        const char msg[] = "[Subprocess] dup2 failed\n";
+        write(STDERR_FILENO, msg, sizeof(msg) - 1);
+      }
     }
 
     CloseFdInChild_();
     setpgid(0, 0);
 
     // Shells may reset privileges when real and effective IDs differ.
-    if (setresgid(run.args.run_gid, run.args.run_gid, run.args.run_gid) != 0) {
-      const char msg[] = "[Subprocess] setresgid failed\n";
-      write(STDERR_FILENO, msg, sizeof(msg) - 1);
-      _exit(EXIT_FAILURE);
-    }
-    if (setresuid(run.args.run_uid, run.args.run_uid, run.args.run_uid) != 0) {
-      const char msg[] = "[Subprocess] setresuid failed\n";
-      write(STDERR_FILENO, msg, sizeof(msg) - 1);
-      _exit(EXIT_FAILURE);
+    if (run.args.change_identity) {
+      if (setresgid(run.args.run_gid, run.args.run_gid, run.args.run_gid) !=
+          0) {
+        const char msg[] = "[Subprocess] setresgid failed\n";
+        write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        _exit(EXIT_FAILURE);
+      }
+      if (setresuid(run.args.run_uid, run.args.run_uid, run.args.run_uid) !=
+          0) {
+        const char msg[] = "[Subprocess] setresuid failed\n";
+        write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        _exit(EXIT_FAILURE);
+      }
     }
 
-    execvpe(exec_argv[0], const_cast<char* const*>(exec_argv), envp.data());
+    execvpe(exec_argv[0], const_cast<char* const*>(exec_argv.data()),
+            envp.data());
     const char msg[] = "[Subprocess] execvp failed\n";
     write(STDERR_FILENO, msg, sizeof(msg) - 1);
     _exit(EXIT_FAILURE);
   }
 
   close(stdout_pipe[1]);
+  if (run.args.separate_stderr) close(stderr_pipe[1]);
 
   run.pid = pid;
   run.child_exited = false;
   run.pipe_ended = false;
+  run.stderr_pipe_ended = !run.args.separate_stderr;
   run.has_error = false;
   run.timed_out = false;
   run.exit_status = 0;
   run.script_output.clear();
+  run.script_stderr.clear();
   run.current_script = script;
   m_pid_to_run_id_[pid] = run_id;
 
-  run.pipe_handle = m_loop_->uninitialized_resource<uvw::pipe_handle>(false);
-  if (int err = run.pipe_handle->init(); err != 0) {
-    CRANE_ERROR("Failed to init pipe_handle for '{}': {}", script,
-                uv_strerror(err));
-    close(stdout_pipe[0]);
-    run.pipe_handle.reset();
+  auto attach_pipe = [&](int fd, bool is_stderr) -> bool {
+    auto handle = m_loop_->uninitialized_resource<uvw::pipe_handle>(false);
+    if (int err = handle->init(); err != 0) {
+      CRANE_ERROR("Failed to init pipe_handle for '{}': {}", script,
+                  uv_strerror(err));
+      close(fd);
+      return false;
+    }
+    if (int err = handle->open(fd); err != 0) {
+      CRANE_ERROR("Failed to open pipe_handle for '{}': {}", script,
+                  uv_strerror(err));
+      close(fd);
+      if (!handle->closing()) handle->close();
+      return false;
+    }
+    handle->on<uvw::data_event>([this, run_id, is_stderr](
+                                    const uvw::data_event& event,
+                                    uvw::pipe_handle&) {
+      auto it = m_active_runs_.find(run_id);
+      if (it == m_active_runs_.end()) return;
+      ActiveRun& active = it->second;
+      if (event.length <= 0) return;
+      std::string& dst =
+          is_stderr ? active.script_stderr : active.script_output;
+      const size_t remain = active.args.output_size > dst.size()
+                                ? active.args.output_size - dst.size()
+                                : 0;
+      if (remain > 0) {
+        dst.append(event.data.get(), std::min<size_t>(event.length, remain));
+      }
+    });
+    handle->on<uvw::end_event>(
+        [this, run_id, is_stderr](const uvw::end_event&, uvw::pipe_handle& h) {
+          auto it = m_active_runs_.find(run_id);
+          if (it == m_active_runs_.end()) return;
+          if (!h.closing()) h.close();
+          if (is_stderr) {
+            it->second.stderr_pipe_handle.reset();
+            it->second.stderr_pipe_ended = true;
+          } else {
+            it->second.pipe_handle.reset();
+            it->second.pipe_ended = true;
+          }
+          TryFinishScript_(run_id);
+        });
+    handle->on<uvw::error_event>(
+        [this, run_id, is_stderr](uvw::error_event& event,
+                                  uvw::pipe_handle& h) {
+          auto it = m_active_runs_.find(run_id);
+          if (it == m_active_runs_.end()) return;
+          ActiveRun& active = it->second;
+          CRANE_WARN("Pipe error for script '{}'({}): {}.",
+                     active.current_script, active.pid, event.what());
+          if (!h.closing()) h.close();
+          if (is_stderr) {
+            active.stderr_pipe_handle.reset();
+            active.stderr_pipe_ended = true;
+          } else {
+            active.pipe_handle.reset();
+            active.pipe_ended = true;
+          }
+          active.has_error = true;
+          if (active.pid > 0) util::os::KillPg(active.pid);
+          TryFinishScript_(run_id);
+        });
+    handle->read();
+    if (is_stderr) {
+      run.stderr_pipe_handle = std::move(handle);
+    } else {
+      run.pipe_handle = std::move(handle);
+    }
+    return true;
+  };
+
+  if (!attach_pipe(stdout_pipe[0], false) ||
+      (run.args.separate_stderr && !attach_pipe(stderr_pipe[0], true))) {
+    if (run.args.separate_stderr && !run.stderr_pipe_handle &&
+        stderr_pipe[0] >= 0 && !run.pipe_handle) {
+      close(stderr_pipe[0]);
+    }
     run.pipe_ended = true;
+    run.stderr_pipe_ended = true;
     run.has_error = true;
     util::os::KillPg(pid);
     return;
   }
-  if (int err = run.pipe_handle->open(stdout_pipe[0]); err != 0) {
-    CRANE_ERROR("Failed to open pipe_handle for '{}': {}", script,
-                uv_strerror(err));
-    close(stdout_pipe[0]);
-    if (!run.pipe_handle->closing()) run.pipe_handle->close();
-    run.pipe_handle.reset();
-    run.pipe_ended = true;
-    run.has_error = true;
-    util::os::KillPg(pid);
-    return;
-  }
-
-  run.pipe_handle->on<uvw::data_event>(
-      [this, run_id](const uvw::data_event& event, uvw::pipe_handle&) {
-        auto it = m_active_runs_.find(run_id);
-        if (it == m_active_runs_.end()) return;
-        ActiveRun& run = it->second;
-        if (event.length <= 0) return;
-        const size_t remain =
-            run.args.output_size > run.script_output.size()
-                ? run.args.output_size - run.script_output.size()
-                : 0;
-        if (remain > 0) {
-          run.script_output.append(event.data.get(),
-                                   std::min<size_t>(event.length, remain));
-        }
-      });
-
-  run.pipe_handle->on<uvw::end_event>(
-      [this, run_id](const uvw::end_event&, uvw::pipe_handle& handle) {
-        auto it = m_active_runs_.find(run_id);
-        if (it == m_active_runs_.end()) return;
-        if (!handle.closing()) handle.close();
-        it->second.pipe_handle.reset();
-        it->second.pipe_ended = true;
-        TryFinishScript_(run_id);
-      });
-
-  run.pipe_handle->on<uvw::error_event>(
-      [this, run_id](uvw::error_event& event, uvw::pipe_handle& handle) {
-        auto it = m_active_runs_.find(run_id);
-        if (it == m_active_runs_.end()) return;
-        ActiveRun& run = it->second;
-        CRANE_WARN("Pipe error for script '{}'({}): {}.", run.current_script,
-                   run.pid, event.what());
-        if (!handle.closing()) handle.close();
-        run.pipe_handle.reset();
-        run.pipe_ended = true;
-        run.has_error = true;
-        if (run.pid > 0) util::os::KillPg(run.pid);
-        TryFinishScript_(run_id);
-      });
-  run.pipe_handle->read();
 
   run.timeout_timer = m_loop_->resource<uvw::timer_handle>();
   run.timeout_timer->on<uvw::timer_event>(
@@ -356,12 +429,15 @@ void PrologEpilogExecutor::TryFinishScript_(uint64_t run_id) {
   auto it = m_active_runs_.find(run_id);
   if (it == m_active_runs_.end()) return;
   ActiveRun& run = it->second;
-  if (!run.child_exited || !run.pipe_ended) return;
+  if (!run.child_exited || !run.pipe_ended || !run.stderr_pipe_ended) return;
 
   if (run.timeout_timer) {
     if (!run.timeout_timer->closing()) run.timeout_timer->close();
     run.timeout_timer.reset();
   }
+
+  run.output += run.script_output;
+  run.stderr_output += run.script_stderr;
 
   if (run.has_error) {
     FailRun_(run_id, 1, 0, run.timed_out, run.current_script);
@@ -376,7 +452,6 @@ void PrologEpilogExecutor::TryFinishScript_(uint64_t run_id) {
     return;
   }
 
-  run.output += run.script_output;
   run.script_index++;
   StartNextScript_(run_id);
 }
@@ -386,11 +461,19 @@ void PrologEpilogExecutor::CompleteRun_(uint64_t run_id,
   auto it = m_active_runs_.find(run_id);
   if (it == m_active_runs_.end()) return;
 
+  const bool orphanable = it->second.args.orphan_on_shutdown;
   CloseScriptHandles_(&it->second);
   Callback callback = std::move(it->second.callback);
   m_active_runs_.erase(it);
 
-  if (!m_shutdown_requested_.load(std::memory_order_acquire) && callback) {
+  if (orphanable) {
+    std::scoped_lock lk(m_active_mtx_);
+    if (m_active_orphanable_ > 0) --m_active_orphanable_;
+    if (m_active_orphanable_ == 0) m_active_cv_.notify_all();
+  }
+
+  if ((!m_shutdown_requested_.load(std::memory_order_acquire) || orphanable) &&
+      callback) {
     callback(std::move(result));
   }
 }
@@ -407,6 +490,7 @@ void PrologEpilogExecutor::FailRun_(uint64_t run_id, int exit_code,
                            .timed_out = timed_out,
                            .failed_script = std::move(failed_script),
                            .output = std::move(it->second.output),
+                           .stderr_output = std::move(it->second.stderr_output),
                        });
 }
 
@@ -418,7 +502,7 @@ void PrologEpilogExecutor::StopInLoop_() {
   }
 
   for (auto& [_, run] : m_active_runs_) {
-    if (run.pid > 0) {
+    if (run.pid > 0 && !run.args.orphan_on_shutdown) {
       util::os::KillPg(run.pid);
       int status = 0;
       waitpid(run.pid, &status, WNOHANG);
@@ -427,6 +511,11 @@ void PrologEpilogExecutor::StopInLoop_() {
   }
   m_active_runs_.clear();
   m_pid_to_run_id_.clear();
+  {
+    std::scoped_lock lk(m_active_mtx_);
+    m_active_orphanable_ = 0;
+    m_active_cv_.notify_all();
+  }
 
   if (m_poll_timer_ && !m_poll_timer_->closing()) m_poll_timer_->close();
   if (m_submit_async_ && !m_submit_async_->closing()) m_submit_async_->close();
@@ -441,6 +530,10 @@ void PrologEpilogExecutor::CloseScriptHandles_(ActiveRun* run) {
   if (run->pipe_handle) {
     if (!run->pipe_handle->closing()) run->pipe_handle->close();
     run->pipe_handle.reset();
+  }
+  if (run->stderr_pipe_handle) {
+    if (!run->stderr_pipe_handle->closing()) run->stderr_pipe_handle->close();
+    run->stderr_pipe_handle.reset();
   }
   if (run->timeout_timer) {
     if (!run->timeout_timer->closing()) run->timeout_timer->close();

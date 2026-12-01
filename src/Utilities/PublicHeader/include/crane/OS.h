@@ -48,14 +48,18 @@ struct NodeSpecInfo {
   double memory_gb;
 };
 
-// prolog or epilog
+// prolog or epilog (also reused for async power/health scripts)
 struct RunPrologEpilogArgs {
   std::vector<std::string> scripts;
+  std::vector<std::string> script_args;
   std::unordered_map<std::string, std::string> envs;
   uint32_t timeout_sec{60};
-  uid_t run_uid;
-  gid_t run_gid;
-  uint64_t output_size;
+  uid_t run_uid{0};
+  gid_t run_gid{0};
+  uint64_t output_size{65536};
+  bool change_identity{true};
+  bool separate_stderr{false};
+  bool orphan_on_shutdown{false};
   using ForkAndWatchFn =
       std::function<std::optional<std::pair<pid_t, std::future<int>>>(
           std::function<pid_t()> do_fork)>;

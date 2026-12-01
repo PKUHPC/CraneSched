@@ -144,8 +144,15 @@ gtest_discover_tests(ctld_public_defs_test)
 
 add_executable(power_saving_test PowerSavingTest.cpp
         ${PROJECT_SOURCE_DIR}/src/CraneCtld/Node/PowerSaving.cpp
-        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Node/PowerSavingStore.cpp)
+        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Node/PowerSavingStore.cpp
+        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Node/PowerActionDriver.cpp)
 target_include_directories(power_saving_test PRIVATE
         ${PROJECT_SOURCE_DIR}/src/CraneCtld)
-target_link_libraries(power_saving_test PRIVATE GTest::gtest_main)
+target_link_libraries(power_saving_test PRIVATE
+        GTest::gtest_main
+        Utility_PrologEpilogExecutor
+        Utility_PublicHeader
+        nlohmann_json
+        spdlog::spdlog
+        uvw)
 gtest_discover_tests(power_saving_test)

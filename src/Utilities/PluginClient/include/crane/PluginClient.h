@@ -92,7 +92,7 @@ class PluginClient {
   void DestroyCgroupHookAsync(job_id_t job_id, const std::string& cgroup);
 
   void UpdatePowerStateHookAsync(const std::string& craned_id,
-                                 crane::grpc::CranedControlState state,
+                                 const crane::grpc::CranedControlState& state,
                                  bool enable_auto_power_control = true);
 
   void RegisterCranedHookAsync(

@@ -163,6 +163,7 @@ void ParseConfig(int argc, char** argv) {
   std::string plugin_config_path =
       parsed_args["plugin-config"].as<std::string>();
   if (std::filesystem::exists(config_path)) {
+    g_config.ConfigFilePath = config_path;
     try {
       YAML::Node config = YAML::LoadFile(config_path);
 
@@ -679,42 +680,111 @@ void ParseConfig(int argc, char** argv) {
 
       g_config.BuildNodeOrderRanks();
 
-      if (auto power = config["PowerSaving"];
-          power && YamlValueOr<bool>(power["Simulation"], false)) {
+      if (auto power = config["PowerSaving"]; power) {
+        const bool simulation = YamlValueOr<bool>(power["Simulation"], false);
+        const bool enabled =
+            YamlValueOr<bool>(power["Enabled"], false) || simulation;
+        if (enabled) {
+          if (simulation) {
 #ifdef CRANE_POWER_SAVING_SIMULATION
-        g_config.PowerSavingSimulation = true;
-        auto& policy = g_config.PowerSaving;
-        policy.suspend_time = YamlValueOr<int64_t>(power["SuspendTime"], -1);
-        policy.suspend_timeout =
-            YamlValueOr<int64_t>(power["SuspendTimeout"], 30);
-        policy.resume_timeout =
-            YamlValueOr<int64_t>(power["ResumeTimeout"], 60);
-        policy.suspend_rate = YamlValueOr<unsigned>(power["SuspendRate"], 60);
-        policy.resume_rate = YamlValueOr<unsigned>(power["ResumeRate"], 300);
-        policy.check_interval =
-            YamlValueOr<int64_t>(power["CheckInterval"], 10);
-        std::list<std::string> nodes;
-        if (policy.suspend_time < -1 || policy.suspend_timeout <= 0 ||
-            policy.resume_timeout <= 0 || policy.check_interval <= 0 ||
-            policy.suspend_timeout > INT32_MAX ||
-            policy.resume_timeout > INT32_MAX ||
-            policy.check_interval > INT32_MAX ||
-            !util::ParseHostList(YamlValueOr<std::string>(power["Nodes"], ""),
-                                 &nodes) ||
-            nodes.empty() || std::ranges::any_of(nodes, [](const auto& node) {
-              return !g_config.Nodes.contains(node);
-            })) {
-          CRANE_CRITICAL("Invalid PowerSaving simulation configuration");
-          std::exit(1);
-        }
-        g_config.PowerSavingNodes.insert(nodes.begin(), nodes.end());
-        g_config.PowerSavingStateDir =
-            g_config.CraneBaseDir / "cranectld/power-saving";
+            g_config.PowerSavingSimulation = true;
 #else
-        CRANE_CRITICAL(
-            "PowerSaving simulation requires CRANE_POWER_SAVING_SIMULATION");
-        std::exit(1);
+            CRANE_CRITICAL(
+                "PowerSaving simulation requires "
+                "CRANE_POWER_SAVING_SIMULATION");
+            std::exit(1);
 #endif
+          }
+          g_config.PowerSavingEnabled = true;
+          auto& policy = g_config.PowerSaving;
+          policy.suspend_time = YamlValueOr<int64_t>(power["SuspendTime"], -1);
+          policy.suspend_timeout =
+              YamlValueOr<int64_t>(power["SuspendTimeout"], 30);
+          policy.resume_timeout =
+              YamlValueOr<int64_t>(power["ResumeTimeout"], 60);
+          policy.suspend_rate = YamlValueOr<unsigned>(power["SuspendRate"], 60);
+          policy.resume_rate = YamlValueOr<unsigned>(power["ResumeRate"], 300);
+          policy.check_interval =
+              YamlValueOr<int64_t>(power["CheckInterval"], 10);
+          policy.program_timeout =
+              YamlValueOr<int64_t>(power["ProgramTimeout"], 60);
+          policy.batch_dispatch =
+              YamlValueOr<bool>(power["BatchDispatch"], true);
+          policy.fail_fast_on_program_error =
+              YamlValueOr<bool>(power["FailFastOnProgramError"], false);
+
+          const std::string boot_mode = YamlValueOr<std::string>(
+              power["BootVerification"], "system_boot_time");
+          if (boot_mode == "system_boot_time") {
+            policy.boot_verification =
+                Ctld::power::BootVerification::SystemBootTime;
+          } else if (boot_mode == "craned_start_time") {
+            policy.boot_verification =
+                Ctld::power::BootVerification::CranedStartTime;
+          } else {
+            CRANE_CRITICAL("Invalid PowerSaving.BootVerification: '{}'",
+                           boot_mode);
+            std::exit(1);
+          }
+
+          std::list<std::string> nodes;
+          if (policy.suspend_time < -1 || policy.suspend_timeout <= 0 ||
+              policy.resume_timeout <= 0 || policy.check_interval <= 0 ||
+              policy.program_timeout <= 0 ||
+              policy.suspend_timeout > INT32_MAX ||
+              policy.resume_timeout > INT32_MAX ||
+              policy.check_interval > INT32_MAX ||
+              policy.program_timeout > INT32_MAX ||
+              !util::ParseHostList(YamlValueOr<std::string>(power["Nodes"], ""),
+                                   &nodes) ||
+              nodes.empty() || std::ranges::any_of(nodes, [](const auto& node) {
+                return !g_config.Nodes.contains(node);
+              })) {
+            CRANE_CRITICAL("Invalid PowerSaving configuration");
+            std::exit(1);
+          }
+          g_config.PowerSavingNodes.insert(nodes.begin(), nodes.end());
+          g_config.PowerSavingStateDir =
+              g_config.CraneBaseDir / "cranectld/power-saving";
+
+          if (!simulation) {
+            auto& programs = g_config.PowerSavingPrograms;
+            programs.suspend_program =
+                YamlValueOr<std::string>(power["SuspendProgram"], "");
+            programs.resume_program =
+                YamlValueOr<std::string>(power["ResumeProgram"], "");
+            programs.resume_fail_program =
+                YamlValueOr<std::string>(power["ResumeFailProgram"], "");
+            programs.probe_program =
+                YamlValueOr<std::string>(power["ProbeProgram"], "");
+            programs.config_file = g_config.ConfigFilePath;
+            programs.state_dir = g_config.PowerSavingStateDir;
+            programs.program_timeout = policy.program_timeout;
+            programs.batch_dispatch = policy.batch_dispatch;
+
+            std::string err;
+            if (!Ctld::power::ValidatePowerProgram(programs.suspend_program,
+                                                   &err) ||
+                !Ctld::power::ValidatePowerProgram(programs.resume_program,
+                                                   &err)) {
+              CRANE_CRITICAL("Invalid PowerSaving program: {}", err);
+              std::exit(1);
+            }
+            if (!programs.resume_fail_program.empty() &&
+                !Ctld::power::ValidatePowerProgram(programs.resume_fail_program,
+                                                   &err)) {
+              CRANE_WARN("Disabling invalid PowerSaving.ResumeFailProgram: {}",
+                         err);
+              programs.resume_fail_program.clear();
+            }
+            if (!programs.probe_program.empty() &&
+                !Ctld::power::ValidatePowerProgram(programs.probe_program,
+                                                   &err)) {
+              CRANE_WARN("Disabling invalid PowerSaving.ProbeProgram: {}", err);
+              programs.probe_program.clear();
+            }
+          }
+        }
       }
       g_config.CranedIdByAlias.clear();
       auto register_node_alias = [](const std::string& alias,
@@ -1220,6 +1290,7 @@ void DestroyCtldGlobalVariables() {
   g_craned_keeper.reset();
   // Craned keeper will query running job from scheduler
   g_job_scheduler.reset();
+  if (g_meta_container) g_meta_container->ShutdownPowerSaving();
 
   // In case that spdlog is destructed before g_embedded_db_client->Close()
   // in which log function is called.
@@ -1318,9 +1389,10 @@ void InitializeCtldGlobalVariables() {
   g_license_manager = std::make_unique<LicenseManager>();
   g_license_manager->Init(g_config.lic_id_to_count_map);
 
-  if (g_config.PowerSavingSimulation && g_config.Plugin.Enabled) {
+  if (g_config.PowerSavingEnabled && g_config.Plugin.Enabled) {
     CRANE_CRITICAL(
-        "PowerSaving simulation requires the plugin system to be disabled");
+        "Built-in PowerSaving requires the plugin system to be "
+        "disabled");
     std::exit(1);
   }
 

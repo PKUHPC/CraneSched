@@ -6,6 +6,7 @@ add_executable(cranectld
         Node/NodeDefs.cpp
         Node/PowerSaving.cpp
         Node/PowerSavingStore.cpp
+        Node/PowerActionDriver.cpp
         Node/CranedMetaContainer.h
         Node/CranedMetaContainer.cpp
         Database/DbClient.h

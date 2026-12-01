@@ -33,8 +33,9 @@ class Store {
   explicit Store(std::filesystem::path directory);
   State Load(const std::string& node) const;
   void Save(const std::string& node, const State& state) const;
-  void Dispatch(const std::string& node, const State& state);
+  bool Dispatch(const std::string& node, const State& state);
   unsigned Recent(Action action, int64_t now);
+  const std::filesystem::path& Directory() const { return directory_; }
 
  private:
   std::filesystem::path directory_;

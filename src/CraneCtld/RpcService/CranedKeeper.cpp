@@ -946,16 +946,26 @@ void CranedKeeper::PutNodeIntoUnavailSet(const std::string &crane_id,
 
   CRANE_TRACE("Put craned {} into unavail. Token: {}.", crane_id,
               ProtoTimestampToString(token));
+  InvalidateNodeIpCache(crane_id);
   util::lock_guard guard(m_unavail_craned_set_mtx_);
   m_unavail_craned_set_.emplace(crane_id, token);
 }
 
+namespace {
+
+absl::Mutex s_craned_id_to_ip_cache_map_mtx;
+std::unordered_map<CranedId, std::variant<ipv4_t, ipv6_t>>
+    s_craned_id_to_ip_cache_map;
+
+}  // namespace
+
+void CranedKeeper::InvalidateNodeIpCache(const CranedId &craned_id) {
+  util::lock_guard guard(s_craned_id_to_ip_cache_map_mtx);
+  s_craned_id_to_ip_cache_map.erase(craned_id);
+}
+
 void CranedKeeper::ConnectCranedNode_(CranedId const &craned_id,
                                       RegToken token) {
-  static Mutex s_craned_id_to_ip_cache_map_mtx;
-  static std::unordered_map<CranedId, std::variant<ipv4_t, ipv6_t>>
-      s_craned_id_to_ip_cache_map;
-
   std::string ip_addr;
 
   {

@@ -112,7 +112,8 @@ class CtldClientStateMachine {
   }
 
   // State Actions:
-  void ActionRequestConfig_();
+  void ActionRequestConfig_(
+      std::chrono::seconds retry_delay = std::chrono::seconds(0));
   void ActionConfigure_(const crane::grpc::ConfigureCranedRequest& config_req);
   void ActionRegister_(
       std::set<job_id_t>&& lost_jobs,
@@ -140,6 +141,7 @@ class CtldClientStateMachine {
   std::optional<RegToken> m_reg_token_ ABSL_GUARDED_BY(m_mtx_);
   std::optional<std::chrono::time_point<std::chrono::steady_clock>>
       m_last_op_time_ ABSL_GUARDED_BY(m_mtx_){std::nullopt};
+  uint32_t m_register_reject_count_ ABSL_GUARDED_BY(m_mtx_){0};
 
   absl::Mutex m_mtx_;
   std::atomic_bool m_stopping_{false};

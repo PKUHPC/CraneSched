@@ -681,7 +681,7 @@ TEST_F(NodeQueryTest, NativeOutageRetainsEventWithoutFormattingReason) {
   crane::grpc::ModifyCranedStateRequest request;
   request.add_craned_ids("n1");
   request.set_uid(1000);
-  request.set_new_state(crane::grpc::CRANE_DRAIN);
+  request.mutable_set_flags()->add_flags(crane::grpc::CRANE_CONTROL_DRAIN);
   request.set_reason("maintenance");
   nodes_.ChangeNodeState(request);
   nodes_.CranedDown("n1");
@@ -703,7 +703,9 @@ TEST_F(NodeQueryTest, NativeOutageRetainsEventWithoutFormattingReason) {
   nodes_.CranedDown("n1");
   nodes_.CranedUp("n1", {});
   ASSERT_TRUE(ReadNode().has_outage());
-  request.set_new_state(crane::grpc::CRANE_NONE);
+  request.clear_set_flags();
+  request.mutable_clear_flags()->add_flags(crane::grpc::CRANE_CONTROL_DRAIN);
+  request.set_resume_node(true);
   nodes_.ChangeNodeState(request);
   EXPECT_FALSE(ReadNode().has_outage());
   EXPECT_TRUE(ReadNode().state_reason().empty());
@@ -721,6 +723,87 @@ TEST_F(NodeQueryTest, ExpectedPowerDisconnectHasNoOutageEvent) {
   }
   nodes_.CranedDown("n1");
   EXPECT_FALSE(ReadNode().has_outage());
+}
+
+TEST_F(NodeQueryTest, ControlFlagsBitmapPreservesDrainAcrossPowerOffAsap) {
+  auto tmp_dir =
+      (std::filesystem::temp_directory_path() / "crane-ctrl-bitmap-XXXXXX")
+          .string();
+  ASSERT_NE(::mkdtemp(tmp_dir.data()), nullptr);
+  struct Guard {
+    std::filesystem::path dir;
+    ~Guard() { std::filesystem::remove_all(dir); }
+  } guard{tmp_dir};
+
+  g_config.PowerSavingEnabled = true;
+  g_config.PowerSavingSimulation = true;
+  g_config.PowerSavingNodes = {"n1"};
+  g_config.PowerSavingStateDir = tmp_dir;
+  ASSERT_TRUE(nodes_.InitPowerSaving());
+
+  // Round-trip bitmap conversion ignores unspecified and deduplicates flags.
+  crane::grpc::CranedControlState proto_in;
+  proto_in.add_flags(crane::grpc::CRANE_CONTROL_POWEROFF_ASAP);
+  proto_in.add_flags(crane::grpc::CRANE_CONTROL_UNSPECIFIED);
+  proto_in.add_flags(crane::grpc::CRANE_CONTROL_DRAIN);
+  proto_in.add_flags(crane::grpc::CRANE_CONTROL_DRAIN);
+  const auto mask = Ctld::ControlMaskFromProto(proto_in);
+  EXPECT_EQ(mask, Ctld::kControlDrain | Ctld::kControlPowerOffAsap);
+  const auto proto_out = Ctld::ControlMaskToProto(mask);
+  ASSERT_EQ(proto_out.flags_size(), 2);
+  EXPECT_EQ(proto_out.flags(0), crane::grpc::CRANE_CONTROL_DRAIN);
+  EXPECT_EQ(proto_out.flags(1), crane::grpc::CRANE_CONTROL_POWEROFF_ASAP);
+
+  // Set DRAIN first, then set POWEROFF_ASAP incrementally -> both bits remain.
+  crane::grpc::ModifyCranedStateRequest drain_req;
+  drain_req.add_craned_ids("n1");
+  drain_req.set_uid(1000);
+  drain_req.mutable_set_flags()->add_flags(crane::grpc::CRANE_CONTROL_DRAIN);
+  drain_req.set_reason("hw check");
+  auto r1 = nodes_.ChangeNodeState(drain_req);
+  ASSERT_EQ(r1.modified_nodes_size(), 1);
+
+  crane::grpc::ModifyCranedStateRequest asap_req;
+  asap_req.add_craned_ids("n1");
+  asap_req.set_uid(1000);
+  asap_req.mutable_set_flags()->add_flags(
+      crane::grpc::CRANE_CONTROL_POWEROFF_ASAP);
+  auto r2 = nodes_.ChangeNodeState(asap_req);
+  ASSERT_EQ(r2.modified_nodes_size(), 1);
+
+  auto info = ReadNode();
+  EXPECT_EQ(Ctld::ControlMaskFromProto(info.control_state()),
+            Ctld::kControlDrain | Ctld::kControlPowerOffAsap);
+
+  // Advancing PowerSaving suspends the idle node and clears ONLY POWEROFF_ASAP,
+  // preserving DRAIN.
+  nodes_.UpdatePowerSaving(false);
+  info = ReadNode();
+  EXPECT_EQ(info.power_state(), crane::grpc::CRANE_POWER_POWERING_OFF);
+  EXPECT_EQ(Ctld::ControlMaskFromProto(info.control_state()),
+            Ctld::kControlDrain);
+
+  // Offline Failed node can be recovered back to Off via resume_node=true.
+  nodes_.CranedDown("n1");
+  {
+    auto meta = nodes_.GetCranedMetaPtr("n1");
+    meta->power->phase = Ctld::power::Phase::Failed;
+    meta->power->failure_kind = Ctld::power::FailureKind::ResumeTimeout;
+    meta->power_state = crane::grpc::CRANE_POWER_RESUME_FAILED;
+  }
+  crane::grpc::ModifyCranedStateRequest resume_req;
+  resume_req.add_craned_ids("n1");
+  resume_req.set_uid(1000);
+  resume_req.mutable_clear_flags()->add_flags(crane::grpc::CRANE_CONTROL_DRAIN);
+  resume_req.set_resume_node(true);
+  auto r3 = nodes_.ChangeNodeState(resume_req);
+  ASSERT_EQ(r3.modified_nodes_size(), 1);
+  info = ReadNode();
+  EXPECT_EQ(info.power_state(), crane::grpc::CRANE_POWER_POWEREDOFF);
+  EXPECT_EQ(info.resource_state(), crane::grpc::CRANE_IDLE);
+  EXPECT_EQ(Ctld::ControlMaskFromProto(info.control_state()),
+            Ctld::kControlNone);
+  nodes_.ShutdownPowerSaving();
 }
 
 TEST_F(NodeQueryTest, SnapshotPreservesExactCleanupAndNativeHoldings) {

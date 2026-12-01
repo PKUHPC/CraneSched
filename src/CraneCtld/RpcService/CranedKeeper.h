@@ -201,6 +201,8 @@ class CranedKeeper {
   void PutNodeIntoUnavailSet(const std::string &crane_id,
                              const RegToken &token);
 
+  static void InvalidateNodeIpCache(const CranedId &craned_id);
+
  private:
   struct CqTag {
     enum Type : uint8_t { kInitializingCraned, kEstablishedCraned };

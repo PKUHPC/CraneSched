@@ -18,8 +18,13 @@
 
 #include "CtldClient.h"
 
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/sysinfo.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <random>
@@ -229,11 +234,20 @@ bool CtldClientStateMachine::EvGetRegisterReply(
   }
 
   if (reply.ok()) {
+    m_register_reject_count_ = 0;
     m_state_ = State::READY;
     ActionReady_();
   } else {
+    ++m_register_reject_count_;
+    const uint32_t shift = std::min<uint32_t>(m_register_reject_count_ - 1, 4u);
+    const auto delay =
+        std::chrono::seconds(std::min<uint32_t>(15u, 1u << shift));
+    CRANE_LOGGER_DEBUG(
+        m_logger_,
+        "CranedRegister rejected (attempt={}); backing off {}s before retry.",
+        m_register_reject_count_, delay.count());
     m_state_ = State::REQUESTING_CONFIG;
-    ActionRequestConfig_();
+    ActionRequestConfig_(delay);
   }
 
   return reply.ok();
@@ -302,7 +316,8 @@ bool CtldClientStateMachine::IsReadyNow() {
   return m_state_ == State::READY;
 }
 
-void CtldClientStateMachine::ActionRequestConfig_() {
+void CtldClientStateMachine::ActionRequestConfig_(
+    std::chrono::seconds retry_delay) {
   CRANE_LOGGER_DEBUG(m_logger_,
                      "Ctld client state machine has entered state {}, start "
                      "check register operation timeout.",
@@ -311,7 +326,18 @@ void CtldClientStateMachine::ActionRequestConfig_() {
   if (m_reg_token_.has_value()) CRANE_DEBUG("Reset register token.");
   m_reg_token_ = ToProtoTimestamp(std::chrono::steady_clock::now());
   if (m_action_request_config_cb_)
-    g_thread_pool->detach_task([tok = m_reg_token_.value(), this] {
+    g_thread_pool->detach_task([tok = m_reg_token_.value(), retry_delay, this] {
+      if (retry_delay.count() > 0) {
+        const auto deadline = std::chrono::steady_clock::now() + retry_delay;
+        while (!m_stopping_.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(200ms);
+        }
+        if (m_stopping_.load(std::memory_order_acquire)) return;
+        absl::MutexLock lk(&m_mtx_);
+        if (m_state_ != State::REQUESTING_CONFIG || m_reg_token_ != tok) return;
+        m_last_op_time_ = std::chrono::steady_clock::now();
+      }
       m_action_request_config_cb_(tok);
     });
 }
@@ -1036,6 +1062,17 @@ bool CtldClient::RequestConfigFromCtld_(RegToken const& token) {
 bool CtldClient::CranedRegister_(
     RegToken const& token, std::set<job_id_t> const& lost_jobs,
     std::unordered_map<job_id_t, std::set<step_id_t>> const& lost_steps) {
+  // Run startup HealthCheck synchronously before registering so a newly booted
+  // unhealthy node can drain itself before becoming eligible for scheduling.
+  if (!g_config.HealthCheck.Program.empty() &&
+      (g_config.HealthCheck.Interval > 0 ||
+       (g_config.HealthCheck.NodeState & START_ONLY))) {
+    bool expected = false;
+    if (m_health_check_init_.compare_exchange_strong(expected, true)) {
+      HealthCheck_();
+    }
+  }
+
   CRANE_LOGGER_DEBUG(g_runtime_status.conn_logger, "Sending CranedRegister.");
 
   crane::grpc::CranedRegisterRequest ready_request;
@@ -1279,52 +1316,149 @@ void CtldClient::StartHealthCheck() {
 }
 
 void CtldClient::HealthCheck_() {
-  subprocess_s subprocess{};
-  std::vector<const char*> argv = {g_config.HealthCheck.Program.c_str(),
-                                   nullptr};
-
-  // Health checks need Craned's environment, including HOME for CLI
-  // certificates and PATH for commands invoked by the script.
-  if (subprocess_create(argv.data(), subprocess_option_inherit_environment,
-                        &subprocess) != 0) {
-    CRANE_ERROR("HealthCheck subprocess creation failed: {}.", strerror(errno));
+  int stdout_pipe[2]{-1, -1};
+  int stderr_pipe[2]{-1, -1};
+  if (pipe(stdout_pipe) != 0) {
+    CRANE_ERROR("HealthCheck stdout pipe failed: {}.", strerror(errno));
+    return;
+  }
+  if (pipe(stderr_pipe) != 0) {
+    CRANE_ERROR("HealthCheck stderr pipe failed: {}.", strerror(errno));
+    close(stdout_pipe[0]);
+    close(stdout_pipe[1]);
     return;
   }
 
-  pid_t pid = subprocess.child;
-  int status = 0;
+  const std::string& program = g_config.HealthCheck.Program;
+  pid_t pid = fork();
+  if (pid < 0) {
+    CRANE_ERROR("HealthCheck fork failed: {}.", strerror(errno));
+    close(stdout_pipe[0]);
+    close(stdout_pipe[1]);
+    close(stderr_pipe[0]);
+    close(stderr_pipe[1]);
+    return;
+  }
+
+  if (pid == 0) {
+    setpgid(0, 0);
+    close(stdout_pipe[0]);
+    close(stderr_pipe[0]);
+    dup2(stdout_pipe[1], STDOUT_FILENO);
+    dup2(stderr_pipe[1], STDERR_FILENO);
+    close(stdout_pipe[1]);
+    close(stderr_pipe[1]);
+    util::os::CloseFdFrom(3);
+    // Health checks inherit Craned's environment (HOME/PATH) for CLI tools.
+    char* const argv[] = {const_cast<char*>(program.c_str()), nullptr};
+    execv(program.c_str(), argv);
+    _exit(127);
+  }
+
+  close(stdout_pipe[1]);
+  close(stderr_pipe[1]);
+
+  auto set_nonblock = [](int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  };
+  set_nonblock(stdout_pipe[0]);
+  set_nonblock(stderr_pipe[0]);
+
+  constexpr size_t kMaxCaptureBytes = 64 * 1024;
+  std::string stdout_str;
+  std::string stderr_str;
+  bool stdout_open = true;
+  bool stderr_open = true;
   bool child_exited = false;
+  bool timed_out = false;
+  int status = 0;
 
-  auto fut = std::async(std::launch::async,
-                        [pid, &status]() { return waitpid(pid, &status, 0); });
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(kMaxHealthCheckWaitTimeMs);
 
-  if (fut.wait_for(std::chrono::milliseconds(kMaxHealthCheckWaitTimeMs)) ==
-      std::future_status::ready) {
-    if (fut.get() == pid) {
+  auto drain_fd = [](int fd, std::string& dst, bool& open_flag) {
+    char buf[4096];
+    while (true) {
+      ssize_t n = read(fd, buf, sizeof(buf));
+      if (n > 0) {
+        if (dst.size() < kMaxCaptureBytes) {
+          dst.append(buf, std::min<size_t>(static_cast<size_t>(n),
+                                           kMaxCaptureBytes - dst.size()));
+        }
+      } else if (n == 0) {
+        open_flag = false;
+        break;
+      } else {
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        open_flag = false;
+        break;
+      }
+    }
+  };
+
+  while (!child_exited || stdout_open || stderr_open) {
+    if (!child_exited) {
+      pid_t rc = waitpid(pid, &status, WNOHANG);
+      if (rc == pid || (rc == -1 && errno == ECHILD)) {
+        child_exited = true;
+      }
+    }
+    if (!child_exited && std::chrono::steady_clock::now() >= deadline) {
+      timed_out = true;
+      util::os::KillPg(pid);
+      waitpid(pid, &status, 0);
       child_exited = true;
+    }
+
+    struct pollfd pfds[2];
+    nfds_t nfds = 0;
+    int out_idx = -1;
+    int err_idx = -1;
+    if (stdout_open) {
+      out_idx = static_cast<int>(nfds);
+      pfds[nfds++] = {stdout_pipe[0], POLLIN, 0};
+    }
+    if (stderr_open) {
+      err_idx = static_cast<int>(nfds);
+      pfds[nfds++] = {stderr_pipe[0], POLLIN, 0};
+    }
+    if (nfds == 0) {
+      if (!child_exited) std::this_thread::sleep_for(20ms);
+      continue;
+    }
+
+    int wait_ms = 50;
+    if (!child_exited) {
+      auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+      wait_ms = static_cast<int>(std::clamp<int64_t>(rem.count(), 1, 50));
+    }
+    int prc = poll(pfds, nfds, wait_ms);
+    if (prc > 0) {
+      if (out_idx >= 0 &&
+          (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+        drain_fd(stdout_pipe[0], stdout_str, stdout_open);
+      if (err_idx >= 0 &&
+          (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+        drain_fd(stderr_pipe[0], stderr_str, stderr_open);
+    } else if (prc == 0 && child_exited) {
+      if (stdout_open) drain_fd(stdout_pipe[0], stdout_str, stdout_open);
+      if (stderr_open) drain_fd(stderr_pipe[0], stderr_str, stderr_open);
+      break;
     }
   }
 
-  auto read_stream = [](std::FILE* f) {
-    std::string out;
-    char buf[4096];
-    while (std::fgets(buf, sizeof(buf), f)) out.append(buf);
-    return out;
-  };
+  close(stdout_pipe[0]);
+  close(stderr_pipe[0]);
 
-  if (!child_exited) {
-    kill(pid, SIGKILL);
-    waitpid(pid, &status, 0);
-    std::string stdout_str = read_stream(subprocess_stdout(&subprocess));
-    std::string stderr_str = read_stream(subprocess_stderr(&subprocess));
+  if (timed_out) {
     CRANE_ERROR("HealthCheck: Timeout. stdout: {}, stderr: {}", stdout_str,
                 stderr_str);
-    subprocess_destroy(&subprocess);
     return;
   }
 
-  std::string stdout_str = read_stream(subprocess_stdout(&subprocess));
-  std::string stderr_str = read_stream(subprocess_stderr(&subprocess));
   int exit_code = -1;
   if (WIFEXITED(status)) {
     exit_code = WEXITSTATUS(status);
@@ -1335,15 +1469,11 @@ void CtldClient::HealthCheck_() {
   }
   std::string is_success = exit_code == 0 ? "success" : "failed";
 
-  subprocess_destroy(&subprocess);
-
   CRANE_DEBUG("HealthCheck: {} (exit code: {}). stdout: {}, stderr: {}",
               is_success, exit_code, stdout_str, stderr_str);
 }
 
 bool CtldClient::NeedHealthCheck_() {
-  if (g_config.HealthCheck.NodeState & ANY) return true;
-
   grpc::ClientContext context;
   context.set_deadline(std::chrono::system_clock::now() +
                        std::chrono::seconds(kCranedRpcTimeoutSeconds));
@@ -1357,6 +1487,12 @@ bool CtldClient::NeedHealthCheck_() {
   }
 
   const auto craned_info = reply.craned_info_list()[0];
+  if (craned_info.power_state() != crane::grpc::CRANE_POWER_IDLE &&
+      craned_info.power_state() != crane::grpc::CRANE_POWER_ACTIVE) {
+    return false;
+  }
+
+  if (g_config.HealthCheck.NodeState & ANY) return true;
 
   using crane::grpc::CranedResourceState;
   if ((g_config.HealthCheck.NodeState & IDLE) &&
@@ -1371,8 +1507,11 @@ bool CtldClient::NeedHealthCheck_() {
       craned_info.resource_state() == CranedResourceState::CRANE_MIX)
     return true;
 
-  if ((g_config.HealthCheck.NodeState & NONDRAINED_IDLE) &&
-      craned_info.control_state() == crane::grpc::CRANE_NONE &&
+  const bool is_drained = std::ranges::any_of(
+      craned_info.control_state().flags(), [](int raw_flag) {
+        return raw_flag == crane::grpc::CRANE_CONTROL_DRAIN;
+      });
+  if ((g_config.HealthCheck.NodeState & NONDRAINED_IDLE) && !is_drained &&
       craned_info.resource_state() == CranedResourceState::CRANE_IDLE)
     return true;
 

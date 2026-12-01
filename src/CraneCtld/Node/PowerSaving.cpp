@@ -34,25 +34,43 @@ State Advance(State state, const Policy& policy, Observation node, int64_t now,
 
   switch (state.phase) {
   case Phase::Ready:
-    if (node.can_suspend && !node.has_demand && suspend_permitted &&
-        policy.suspend_time >= 0 &&
-        now - node.idle_since >= policy.suspend_time)
+    if (node.manual_power_off && !node.has_jobs && suspend_permitted) {
+      state.failure_kind = FailureKind::None;
       dispatch(Action::Suspend, Phase::Suspending, policy.suspend_timeout);
+    } else if (node.can_suspend && !node.has_demand && suspend_permitted &&
+               policy.suspend_time >= 0 &&
+               now - node.idle_since >= policy.suspend_time) {
+      state.failure_kind = FailureKind::None;
+      dispatch(Action::Suspend, Phase::Suspending, policy.suspend_timeout);
+    }
     break;
   case Phase::Suspending:
     if (now >= state.deadline) {
-      state.phase = Phase::Off;
       state.deadline = 0;
+      if (node.alive) {
+        state.phase = Phase::Failed;
+        state.failure_kind = FailureKind::SuspendStillAlive;
+      } else {
+        state.phase = Phase::Off;
+        state.failure_kind = FailureKind::None;
+      }
     }
     break;
   case Phase::Off:
-  case Phase::ResumeRequested:
-    state.phase = node.has_demand ? Phase::ResumeRequested : Phase::Off;
-    if (node.has_demand && resume_permitted)
+  case Phase::ResumeRequested: {
+    const bool want_resume = node.has_demand || node.manual_power_on;
+    state.phase = want_resume ? Phase::ResumeRequested : Phase::Off;
+    if (want_resume && resume_permitted) {
+      state.failure_kind = FailureKind::None;
       dispatch(Action::Resume, Phase::Resuming, policy.resume_timeout);
+    }
     break;
+  }
   case Phase::Resuming:
-    if (now >= state.deadline) dispatch(Action::ResumeFailed, Phase::Failed, 0);
+    if (now >= state.deadline) {
+      state.failure_kind = FailureKind::ResumeTimeout;
+      dispatch(Action::ResumeFailed, Phase::Failed, 0);
+    }
     break;
   case Phase::Failed:
     break;
@@ -65,9 +83,21 @@ bool AcceptRegistration(State& state, int64_t boot_time, int64_t now) {
       boot_time > state.boot_time) {
     state.phase = Phase::Ready;
     state.deadline = 0;
+    state.failure_kind = FailureKind::None;
   }
   if (state.phase != Phase::Ready) return false;
   state.boot_time = std::max(state.boot_time, boot_time);
+  return true;
+}
+
+bool FailResumeEarly(State& state, int64_t now) {
+  if (state.phase != Phase::Resuming) return false;
+  ++state.sequence;
+  state.action = Action::ResumeFailed;
+  state.phase = Phase::Failed;
+  state.dispatched_at = now;
+  state.deadline = 0;
+  state.failure_kind = FailureKind::ResumeProgramFailed;
   return true;
 }
 

@@ -302,17 +302,36 @@ bool JobScheduler::Init() {
           job->SetStatus(crane::grpc::Cancelled);
           job->SetEndTime(absl::Now());
           if (!ProcessFinalJobs_({job.get()}).ok) return false;
-        } else {
-          const auto submitted = job->SubmitTime();
-          job->ResetForRequeue();
-          job->SetSubmitTime(submitted);
-          if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
-                                                            job->RuntimeAttr()))
-            return false;
-          snapshot.pending_queue.emplace(job_db_id, job_in_embedded_db)
-              .first->second.mutable_runtime_attr()
-              ->CopyFrom(job->RuntimeAttr());
+          continue;
         }
+        bool keep_waiting =
+            g_config.PowerSavingEnabled && !job->RequeueRequested() &&
+            AcquireJobAttributes(job.get()) && !job->CranedIds().empty();
+        if (keep_waiting) {
+          for (const auto& craned_id : job->CranedIds()) {
+            auto meta = g_meta_container->GetCranedMetaPtr(craned_id);
+            if (!meta || CranedMetaContainer::NodePowerTier(*meta) < 0) {
+              keep_waiting = false;
+              break;
+            }
+          }
+        }
+        if (keep_waiting) {
+          CRANE_INFO(
+              "Preserving power-waiting job #{} across controller restart.",
+              job_id);
+          recovered_running_jobs.emplace(job_id, std::move(job));
+          continue;
+        }
+        const auto submitted = job->SubmitTime();
+        job->ResetForRequeue();
+        job->SetSubmitTime(submitted);
+        if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
+                                                          job->RuntimeAttr()))
+          return false;
+        snapshot.pending_queue.emplace(job_db_id, job_in_embedded_db)
+            .first->second.mutable_runtime_attr()
+            ->CopyFrom(job->RuntimeAttr());
         continue;
       }
       CRANE_TRACE("Restore job #{} from embedded running queue.", job->JobId());
@@ -656,6 +675,10 @@ bool JobScheduler::Init() {
   for (auto job_it = recovered_running_jobs.begin();
        job_it != recovered_running_jobs.end();) {
     auto& [job_id, job] = *job_it;
+    if (job->WaitingForPower()) {
+      ++job_it;
+      continue;
+    }
     auto it = step_snapshot.steps.find(job_id);
     if (it == step_snapshot.steps.end()) {
       job_it = mark_job_invalid(job.get());
@@ -836,6 +859,12 @@ bool JobScheduler::Init() {
     ArrayManager::ProcessFinalParents(recovered_final_array_parents);
   }
 
+  if (g_meta_container) {
+    g_meta_container->SetForcePowerOffCallback(
+        [this](const CranedId& craned_id) {
+          CancelJobsOnNodeForForcePowerOff_(craned_id);
+        });
+  }
   for (auto& [job_id, job] : recovered_running_jobs)
     PutRecoveredJobIntoRunningQueueLock_(std::move(job));
 
@@ -1535,6 +1564,44 @@ void JobScheduler::CollectPowerWaitingJobs_(
   }
 }
 
+HashMap<CranedId, std::vector<power::ResumeJobContext>>
+JobScheduler::SnapshotPowerWaitingJobContexts_() {
+  HashMap<CranedId, std::vector<power::ResumeJobContext>> contexts;
+  LockGuard running_guard(&m_running_job_map_mtx_);
+  for (const auto& [job_id, job] : m_running_job_map_) {
+    if (!job->WaitingForPower()) continue;
+    std::vector<std::string> alloc_nodes(job->CranedIds().begin(),
+                                         job->CranedIds().end());
+    power::ResumeJobContext ctx{
+        .job_id = job_id,
+        .partition = job->partition_id,
+        .nodes_alloc = power::FormatHostList(std::move(alloc_nodes)),
+        .nodes_resume = {},
+        .reservation = job->reservation,
+    };
+    for (const auto& craned_id : job->CranedIds()) {
+      contexts[craned_id].push_back(ctx);
+    }
+  }
+  return contexts;
+}
+
+void JobScheduler::CancelJobsOnNodeForForcePowerOff_(
+    const CranedId& craned_id) {
+  LockGuard running_guard(&m_running_job_map_mtx_);
+  LockGuard indexes_guard(&m_job_indexes_mtx_);
+  auto node_it = m_node_to_jobs_map_.find(craned_id);
+  if (node_it == m_node_to_jobs_map_.end()) return;
+  std::vector<job_id_t> job_ids(node_it->second.begin(), node_it->second.end());
+  for (job_id_t job_id : job_ids) {
+    auto job_it = m_running_job_map_.find(job_id);
+    if (job_it == m_running_job_map_.end()) continue;
+    CancelRunningJobNoLock_(
+        job_it->second.get(),
+        crane::grpc::TerminateSource::TERMINATE_SOURCE_USER_CANCEL);
+  }
+}
+
 void JobScheduler::ScheduleThread_() {
   util::SetCurrentThreadName("ScheduleThread");
 
@@ -1548,10 +1615,17 @@ void JobScheduler::ScheduleThread_() {
 
   auto next_power_check = absl::InfinitePast();
   while (!m_thread_stop_) {
-    if (g_config.PowerSavingSimulation) {
+    if (g_config.PowerSavingEnabled) {
       auto now = absl::Now();
       const bool check_idle = now >= next_power_check;
-      g_meta_container->UpdatePowerSaving(check_idle);
+      auto resume_jobs = SnapshotPowerWaitingJobContexts_();
+      g_meta_container->UpdatePowerSaving(
+          check_idle, [&](const CranedId& node_id) {
+            auto it = resume_jobs.find(node_id);
+            return it != resume_jobs.end()
+                       ? it->second
+                       : std::vector<power::ResumeJobContext>{};
+          });
       if (check_idle)
         next_power_check =
             now + absl::Seconds(g_config.PowerSaving.check_interval);
@@ -1569,7 +1643,7 @@ void JobScheduler::ScheduleThread_() {
     HashMap<CranedId, std::vector<job_id_t>> sched_loop_jobs_to_free;
 
     bool power_waiters = false;
-    if (g_config.PowerSavingSimulation) {
+    if (g_config.PowerSavingEnabled) {
       LockGuard running_guard(&m_running_job_map_mtx_);
       power_waiters = std::ranges::any_of(
           m_running_job_map_,
@@ -2490,8 +2564,14 @@ void JobScheduler::ScheduleThread_() {
       });
     }
 
-    if (g_config.PowerSavingSimulation)
-      g_meta_container->UpdatePowerSaving(false);
+    if (g_config.PowerSavingEnabled) {
+      auto resume_jobs = SnapshotPowerWaitingJobContexts_();
+      g_meta_container->UpdatePowerSaving(false, [&](const CranedId& node_id) {
+        auto it = resume_jobs.find(node_id);
+        return it != resume_jobs.end() ? it->second
+                                       : std::vector<power::ResumeJobContext>{};
+      });
+    }
     std::this_thread::sleep_for(
         std::chrono::milliseconds(kJobScheduleIntervalMs));
   }
@@ -2910,7 +2990,8 @@ CraneErrCode JobScheduler::ChangeJobTimeConstraint(
       }
       pending_updates.emplace_back(target, std::move(job_to_ctld));
 
-      if (target->Status() != crane::grpc::Pending) {
+      if (target->Status() != crane::grpc::Pending &&
+          !target->WaitingForPower()) {
         absl::Time new_end_time = EffectiveJobEndTimeAfterTimeConstraintChange_(
             *target, new_time_limit, new_deadline);
         end_time_updates.emplace_back(target, new_end_time);
@@ -7656,7 +7737,7 @@ bool SchedulerAlgo::LocalScheduler::CalculateRunningNodesAndStartTime_(
   if (GetNodesAndTrySchedule_(now, job, &nodes_to_sched)) {
     return MaterializeResource_(job);
   }
-  if (g_config.PowerSavingSimulation && job->can_wait_for_power) {
+  if (g_config.PowerSavingEnabled && job->can_wait_for_power) {
     auto ready_candidate = *job;
     for (int tier : {1, 2}) {
       auto candidate = ready_candidate;
@@ -8002,7 +8083,13 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
     for (const auto& qos : qit->second) {
       auto it = node->qos_job_map.find(qos);
       if (it != node->qos_job_map.end()) {
-        preemptable_set.insert(it->second.begin(), it->second.end());
+        for (const auto& candidate : it->second) {
+          if (auto* rn = std::get_if<RnJobInScheduler*>(&candidate);
+              rn && (*rn)->waiting_for_power) {
+            continue;
+          }
+          preemptable_set.insert(candidate);
+        }
       }
     }
   }

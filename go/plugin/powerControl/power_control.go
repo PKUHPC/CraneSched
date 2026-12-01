@@ -13,6 +13,7 @@ import (
 
 	"github.com/PKUHPC/CraneSched/go/api"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -139,8 +140,10 @@ func (p PowerControlPlugin) UpdatePowerStateHook(ctx *api.PluginContext) {
 	var err error
 	log.Infof("Updating power state to %v on node %s, enable_auto_power_control=%v", req.State, req.CranedId, req.EnableAutoPowerControl)
 
-	// Handle auto power control setting if this is a CRANE_NONE state with enable_auto_power_control parameter
-	if req.State == protos.CranedControlState_CRANE_NONE {
+	stateMask := util.ControlFlagsToMask(req.State)
+
+	// Handle auto power control setting if no control flags are set
+	if stateMask == util.ControlBitNone {
 		// This is a request to set the auto power control status
 		// Note: enable_auto_power_control=true means enable auto power control (exclude=false)
 		// enable_auto_power_control=false means disable auto power control (exclude=true)
@@ -159,14 +162,14 @@ func (p PowerControlPlugin) UpdatePowerStateHook(ctx *api.PluginContext) {
 	}
 
 	// Handle normal power state changes
-	switch req.State {
-	case protos.CranedControlState_CRANE_POWERON:
+	switch {
+	case stateMask&util.ControlBitPowerOn != 0:
 		err = manager.powerOnNode(req.CranedId)
-	case protos.CranedControlState_CRANE_POWEROFF:
+	case stateMask&util.ControlBitPowerOffAny != 0:
 		err = manager.powerOffNode(req.CranedId)
-	case protos.CranedControlState_CRANE_SLEEP:
+	case stateMask&util.ControlBitSleep != 0:
 		err = manager.sleepNode(req.CranedId)
-	case protos.CranedControlState_CRANE_WAKE:
+	case stateMask&util.ControlBitWake != 0:
 		err = manager.wakeUpNode(req.CranedId)
 	default:
 		log.Errorf("Unsupported power state: %v", req.State)

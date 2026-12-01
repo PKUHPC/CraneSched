@@ -526,12 +526,12 @@ void PluginClient::NodeEventHookAsync(
 }
 
 void PluginClient::UpdatePowerStateHookAsync(
-    const std::string& craned_id, crane::grpc::CranedControlState state,
+    const std::string& craned_id, const crane::grpc::CranedControlState& state,
     bool enable_auto_power_control) {
   auto request =
       std::make_unique<crane::grpc::plugin::UpdatePowerStateHookRequest>();
   request->set_craned_id(craned_id);
-  request->set_state(state);
+  request->mutable_state()->CopyFrom(state);
   request->set_enable_auto_power_control(enable_auto_power_control);
 
   HookEvent e{HookType::UPDATE_POWER_STATE,

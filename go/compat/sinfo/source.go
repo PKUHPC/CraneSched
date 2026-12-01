@@ -161,7 +161,11 @@ func adaptSnapshot(reply *protos.QueryClusterInfoReply, q query) (*snapshot, err
 		if sockets := uint64(detail.ConfiguredSockets); sockets != 0 && cpus != 0 && cpus%sockets == 0 {
 			n.Sockets, n.Cores, n.Threads = sockets, cpus/sockets, 1
 		}
-		n.State = nodeState{Base: "idle", NoRespond: !detail.Responding, Drain: detail.ControlState == protos.CranedControlState_CRANE_DRAIN}
+		n.State = nodeState{
+			Base:      "idle",
+			NoRespond: !detail.Responding,
+			Drain:     slices.Contains(detail.ControlState.GetFlags(), protos.CranedControlFlag_CRANE_CONTROL_DRAIN),
+		}
 		switch {
 		case !detail.Responding && !detail.HasRegistered:
 			n.State.Base = "unknown"
