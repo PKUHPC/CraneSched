@@ -87,6 +87,7 @@ RocksDb:
 
 !!! warning
     如果编译时没有启用 RocksDB 支持，配置 `CraneEmbeddedDbBackend: RocksDB` 会导致 CraneCtld 启动失败。需要回退 legacy 后端时，可改为 `Unqlite` 或 `BerkeleyDB`，并在保留或清理旧 embedded DB 路径后重启 CraneCtld。
+    如果旧配置省略了 `CraneEmbeddedDbBackend` 或将其设为 `null`，请在升级前于 `database.yaml` 中显式设置 `CraneEmbeddedDbBackend: Unqlite`，以继续使用原有的 UnQLite 数据库。
 
 ### Legacy 后端：Unqlite
 
