@@ -427,6 +427,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
 
     init_req.set_enable_slurm_compatible_env(g_config.EnableSlurmCompatibleEnv);
     init_req.set_thread_pool_size(g_config.Supervisor.ThreadPoolSize);
+    init_req.set_kill_wait_seconds(g_config.CranedConf.KillWaitSec);
 
     init_req.set_tracing_enabled(g_config.Tracing.Enabled);
     init_req.set_trace_level(

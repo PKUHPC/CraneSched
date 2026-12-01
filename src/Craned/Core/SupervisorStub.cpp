@@ -70,7 +70,7 @@ SupervisorStub::InitAndGetRecoveredMap() {
         auto sock_path = fmt::format("unix://{}", file.string());
         std::shared_ptr stub = std::make_shared<SupervisorStub>(sock_path);
 
-        CraneExpected<std::tuple<job_id_t, step_id_t, pid_t, StepStatus>>
+        CraneExpected<std::tuple<job_id_t, step_id_t, pid_t, StepStatus, bool>>
             supv_ids = stub->CheckStatus();
         if (!supv_ids) {
           CRANE_ERROR("CheckStepStatus for {} failed, removing it.",
@@ -84,12 +84,13 @@ SupervisorStub::InitAndGetRecoveredMap() {
           latch.count_down();
           return;
         }
-        auto [job_id, step_id, pid, status] = supv_ids.value();
+        auto [job_id, step_id, pid, status, terminating] = supv_ids.value();
         CRANE_DEBUG("[Step #{}.{}] Supervisor socket {} recovered, pid: {}",
                     job_id, step_id, file.string(), pid);
         absl::MutexLock lock(&mtx);
-        supervisor_status_map.emplace(std::make_pair(job_id, step_id),
-                                      SupervisorRecoverInfo{pid, status, stub});
+        supervisor_status_map.emplace(
+            std::make_pair(job_id, step_id),
+            SupervisorRecoverInfo{pid, status, stub, terminating});
 
         latch.count_down();
       });
@@ -147,7 +148,7 @@ CraneExpected<EnvMap> SupervisorStub::QueryStepEnv() {
   return std::unexpected(CraneErrCode::ERR_NON_EXISTENT);
 }
 
-CraneExpected<std::tuple<job_id_t, step_id_t, pid_t, StepStatus>>
+CraneExpected<std::tuple<job_id_t, step_id_t, pid_t, StepStatus, bool>>
 SupervisorStub::CheckStatus() {
   ClientContext context;
   context.set_wait_for_ready(true);
@@ -159,7 +160,8 @@ SupervisorStub::CheckStatus() {
   auto ok = m_stub_->CheckStatus(&context, request, &reply);
   if (ok.ok() && reply.ok()) {
     return std::make_tuple(reply.job_id(), reply.step_id(),
-                           reply.supervisor_pid(), reply.status());
+                           reply.supervisor_pid(), reply.status(),
+                           reply.termination_started());
   }
 
   CRANE_WARN("CheckStatus failed: reply {},{}", reply.ok(), ok.error_message());
@@ -191,13 +193,16 @@ CraneErrCode SupervisorStub::TerminateStep(
 
 CraneErrCode SupervisorStub::ChangeStepTimeConstraint(
     std::optional<int64_t> time_limit_seconds,
-    std::optional<int64_t> deadline_time) {
+    std::optional<int64_t> deadline_time, bool suspend_timer,
+    const std::string& suspend_token) {
   ClientContext context;
   context.set_wait_for_ready(true);
   context.set_deadline(std::chrono::system_clock::now() +
                        std::chrono::seconds(kCranedRpcTimeoutSeconds));
   crane::grpc::supervisor::ChangeStepTimeConstraintRequest request;
   crane::grpc::supervisor::ChangeStepTimeConstraintReply reply;
+  request.set_suspend_timer(suspend_timer);
+  request.set_suspend_token(suspend_token);
 
   if (time_limit_seconds) {
     request.set_time_limit_seconds(time_limit_seconds.value());

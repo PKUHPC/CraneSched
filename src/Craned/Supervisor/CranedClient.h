@@ -30,6 +30,7 @@ class CranedClient {
   ~CranedClient();
   void Shutdown();
   void InitChannelAndStub(const std::string& endpoint);
+  CraneErrCode PrepareStepTermination();
   void StepStatusChangeAsync(
       crane::grpc::JobStatus new_status, uint32_t exit_code,
       std::optional<std::string> reason,

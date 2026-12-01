@@ -43,6 +43,7 @@ class SupervisorStub {
     pid_t pid;
     StepStatus status;
     std::shared_ptr<SupervisorStub> supervisor_stub;
+    bool termination_started{false};
   };
   /**
    * @brief Query all existing supervisor for steps they hold.
@@ -56,13 +57,14 @@ class SupervisorStub {
   CraneErrCode ExecuteStep();
   ExecuteStepRpcResult ExecuteStepWithStatus();
   CraneExpected<EnvMap> QueryStepEnv();
-  CraneExpected<std::tuple<job_id_t, step_id_t, pid_t, StepStatus>>
+  CraneExpected<std::tuple<job_id_t, step_id_t, pid_t, StepStatus, bool>>
   CheckStatus();
 
   CraneErrCode TerminateStep(crane::grpc::TerminateSource terminate_source);
   CraneErrCode ChangeStepTimeConstraint(
       std::optional<int64_t> time_limit_seconds,
-      std::optional<int64_t> deadline_time);
+      std::optional<int64_t> deadline_time, bool suspend_timer = false,
+      const std::string& suspend_token = {});
   CraneErrCode MigrateSshProcToCg(pid_t pid);
   CraneErrCode ShutdownSupervisor();
   CraneErrCode ReceivePmixPort(

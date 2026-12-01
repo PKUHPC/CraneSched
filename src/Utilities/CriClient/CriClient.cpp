@@ -651,8 +651,11 @@ CraneExpectedRich<void> CriClient::StopContainer(
   StopContainerResponse response{};
 
   grpc::ClientContext context;
+  // The runtime may spend the full grace period stopping the container.
+  // Allow the configured RPC budget in addition to that intentional wait.
   context.set_deadline(std::chrono::system_clock::now() +
-                       m_config_.request_timeout);
+                       m_config_.request_timeout +
+                       std::chrono::seconds{std::max<int64_t>(timeout, 0)});
 
   request.set_container_id(container_id);
   request.set_timeout(timeout);

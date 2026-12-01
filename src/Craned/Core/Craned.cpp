@@ -289,6 +289,14 @@ void ParseCranedConfig(const YAML::Node& config) {
         YamlValueOr<uint32_t>(craned_config["ThreadPoolSize"], 0);
     conf.CgroupOpConcurrency =
         YamlValueOr<uint32_t>(craned_config["CgroupOpConcurrency"], 0);
+    if (const auto kill_wait = craned_config["KillWait"]) {
+      const auto seconds = kill_wait.as<int64_t>(-1);
+      if (seconds < 0 || seconds > 65533) {
+        CRANE_ERROR("Craned.KillWait must be an integer between 0 and 65533.");
+        std::exit(1);
+      }
+      conf.KillWaitSec = static_cast<uint32_t>(seconds);
+    }
     if (const auto timeout = craned_config["SupervisorCompletionTimeout"]) {
       conf.SupervisorCompletionTimeoutSec = timeout.as<uint32_t>(0);
       if (conf.SupervisorCompletionTimeoutSec == 0) {
@@ -1517,10 +1525,11 @@ void Recover(const crane::grpc::ConfigureCranedRequest& config_from_ctld) {
   for (const auto& [job_id, job_steps] : valid_steps) {
     const auto& proto_job_steps = config_from_ctld.job_steps().at(job_id);
     for (const auto& step_id : job_steps) {
-      auto& [pid, status, stub] =
+      auto& [pid, status, stub, terminating] =
           step_supv_map.at(std::make_pair(job_id, step_id));
       auto step_inst = std::make_unique<StepInstance>(
           proto_job_steps.steps().at(step_id), pid, status, stub);
+      step_inst->termination_started = terminating;
       step_map.emplace(std::make_pair(job_id, step_id), std::move(step_inst));
     }
   }

@@ -214,8 +214,29 @@ CranedListenPort: 10010
 Craned:
   PingInterval: 15        # 每 15 秒 ping cranectld
   CraneCtldTimeout: 5     # cranectld 连接超时时间
+  KillWait: 30
   SupervisorCompletionTimeout: 30
 ```
+
+<a id="killwait"></a>
+
+`Craned.KillWait` 控制计算节点任务在用户取消、运行时限或 Deadline 到期时的终止宽限期。
+默认 `30` 秒，接受 `0` 至 `65533` 的整数。与 Slurm 的作业/步骤终止路径一致，
+**实际最少等待 5 秒**，配置为 `0` 也不表示立即强杀。
+普通批处理和交互（`crun`）任务先收到 `SIGCONT`，再收到 `SIGTERM`；宽限期结束后，
+仍存活的任务进程收到 `SIGKILL`。提前退出的任务不必等满宽限期。重复取消不重新计时，
+也不覆盖已经开始处理的终止原因。即使信号处理函数成功退出，取消、超时和 Deadline
+仍按原有终态规则记账。资源在进程退出及现有清理流程完成后释放。
+
+容器任务把相同宽限期传给 CRI `StopContainer`，由运行时完成停止和强制终止。
+`calloc` 在登录节点启动的 shell 保留现有本地取消行为；正常完成和前端断线处理不变。
+所有计算节点应配置相同的值；重启 Craned 后对新启动的 Supervisor 生效，已有 Supervisor
+继续使用启动时接收的值。步骤开始终止后，所属作业在清理完成前不能再暂停。
+终止失败会重试，不重新开始宽限期。
+
+Craned 和 csupervisor 必须使用同一版本部署。新 Supervisor 发信号前需要 Craned 的终止注册 RPC；
+注册失败时保留首次终止原因并重试，尚未开始宽限期。旧 Craned 不支持该握手，新 Supervisor
+不能与旧 Craned 混用。升级时一并更新两者，已有旧 Supervisor 按原终止行为运行至结束。
 
 `Craned.SupervisorCompletionTimeout` 控制 Craned 等待 Supervisor 收尾退出的时间，单位为秒，
 取正整数，默认 `30`。超时后 Craned 发送 `SIGKILL`，保留已收到的步骤终态，缺少终态时报告失败。
