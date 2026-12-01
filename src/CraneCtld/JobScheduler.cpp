@@ -533,62 +533,6 @@ bool JobScheduler::Init() {
     }
   }
 
-  if (!snapshot.final_queue.empty()) {
-    CRANE_INFO("{} final job(s) might not have been put to mongodb.",
-               snapshot.final_queue.size());
-
-    std::unordered_map<job_id_t, job_db_id_t> db_ids;
-    for (auto& [db_id, job_in_embedded_db] : snapshot.final_queue) {
-      job_id_t job_id = job_in_embedded_db.runtime_attr().job_id();
-      if (job_in_embedded_db.runtime_attr().requeue_requested()) {
-        auto job = std::make_unique<JobInCtld>();
-        job->SetFieldsByJobToCtld(job_in_embedded_db.job_to_ctld());
-        job->SetFieldsByRuntimeAttrOfJob(job_in_embedded_db.runtime_attr());
-
-        g_db_client->InsertJob(job.get());
-        bool requeue_ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
-        if (requeue_ok) {
-          job->ResetForRequeue();
-          requeue_ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(
-              0, db_id, job->RuntimeAttr());
-        }
-        if (requeue_ok) {
-          if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount)
-            job->SetHeld(true);
-          if (job->deadline_time != infiniteFuture)
-            deadline_timer_vec.emplace_back(
-                job_id, absl::ToUnixSeconds(job->deadline_time));
-          RequeueRecoveredJobIntoPendingQueueLock_(std::move(job));
-        } else {
-          CRANE_ERROR("[Job #{}] Requeue DB ops failed, dropping.", job_id);
-          db_ids[job_id] = db_id;
-        }
-        continue;
-      }
-
-      const auto& attr = job_in_embedded_db.runtime_attr();
-      if (!g_db_client->CheckJobDbIdExisted(db_id, attr.requeue_count()) &&
-          !g_db_client->InsertRecoveredJob(job_in_embedded_db)) {
-        CRANE_ERROR("Failed to archive recovered job #{}", job_id);
-        return false;
-      }
-      if (attr.has_array_task()) {
-        recovered_terminal_array_children_to_track.emplace_back(
-            attr.array_task().array_job_id(), attr.array_task().task_id(),
-            job_id);
-      }
-
-      db_ids[job_id] = db_id;
-    }
-
-    if (!db_ids.empty()) {
-      ok = g_embedded_db_client->PurgeEndedJobs(db_ids);
-      if (!ok) {
-        CRANE_ERROR("Failed to call g_embedded_db_client->PurgeEndedJobs()");
-      }
-    }
-  }
-
   CRANE_INFO("{} step(s) fetched from DB.",
              std::ranges::fold_left(
                  step_snapshot.steps | std::views::values |
@@ -657,97 +601,33 @@ bool JobScheduler::Init() {
       job_it = mark_job_invalid(job.get());
       continue;
     }
-    for (auto&& step_info : it->second) {
-      step_id_t step_id = step_info.runtime_attr().step_id();
-      auto step_type = step_info.runtime_attr().step_type();
-      auto step_status = step_info.runtime_attr().status();
-      if (step_info.runtime_attr().requeue_count() != job->RequeueCount()) {
-        if (IsFinishedStepStatus(step_status))
-          completed_steps.emplace_back(std::move(step_info));
-        else
-          invalid_steps[job_id].emplace_back(std::move(step_info));
-        continue;
-      }
-      if (!IsFinishedStepStatus(step_status)) {
-        nonterminal_step_db_ids_by_job[job_id].push_back(
-            step_info.runtime_attr().step_db_id());
-      }
-      if (step_type == crane::grpc::StepType::INVALID) {
-        CRANE_ERROR("[Step #{}{}] Invalid step type, dropped!", job_id,
-                    step_id);
-        invalid_steps[job_id].emplace_back(std::move(step_info));
-        continue;
-      }
-
-      if (IsFinishedStepStatus(step_status)) {
-        CRANE_INFO("[Step #{}{}] Step is completed, put to mongodb!", job_id,
-                   step_id);
-        // A finished daemon may precede the last common step. Keep its
-        // durable record until that peer finishes, including across restarts.
-        if (step_type == crane::grpc::DAEMON) {
-          if (!g_db_client->InsertRecoveredStep(step_info)) return false;
-          auto daemon = std::make_unique<DaemonStepInCtld>();
-          daemon->RecoverFromDb(*job, step_info);
-          job->SetDaemonStep(std::move(daemon));
-          continue;
-        }
-        completed_steps.emplace_back(std::move(step_info));
-        continue;
-      }
-      std::unique_ptr<StepInCtld> step;
-      if (step_type == crane::grpc::StepType::DAEMON) {
-        step = std::make_unique<DaemonStepInCtld>();
+    auto& records = it->second;
+    std::vector<step_db_id_t> rejected;
+    const bool outcome_changed = RecoverJobSteps(*job, records, rejected);
+    orphaned_recovered_step_db_ids.insert(orphaned_recovered_step_db_ids.end(),
+                                          rejected.begin(), rejected.end());
+    if (outcome_changed && !g_embedded_db_client->UpdateRuntimeAttrOfJob(
+                               0, job->JobDbId(), job->RuntimeAttr())) {
+      CRANE_ERROR("Failed to checkpoint recovered steps for job #{}", job_id);
+      return false;
+    }
+    if (IsFinishedStepStatus(job->Status())) {
+      auto record = running_queue.extract(job->JobDbId());
+      *record.mapped().mutable_runtime_attr() = job->RuntimeAttr();
+      snapshot.final_queue.insert(std::move(record));
+      job_it = recovered_running_jobs.erase(job_it);
+      continue;  // Archive the remaining terminal records below.
+    }
+    for (auto& step : records) {
+      const auto& attr = step.runtime_attr();
+      if (!IsFinishedStepStatus(attr.status())) {
+        nonterminal_step_db_ids_by_job[job_id].push_back(attr.step_db_id());
+      } else if (attr.requeue_count() == job->RequeueCount() &&
+                 attr.step_type() == crane::grpc::DAEMON) {
+        // Its live peers still need the daemon checkpoint across restarts.
+        if (!g_db_client->InsertRecoveredStep(step)) return false;
       } else {
-        step = std::make_unique<CommonStepInCtld>();
-      }
-
-      step->RecoverFromDb(*job, step_info);
-      if (auto err_expt = AcquireStepAttributes(step.get());
-          !err_expt.has_value()) {
-        CRANE_ERROR(
-            "[Step #{}.{}] AcquireStepAttributes failed: {}, step dropped!",
-            job_id, step_id, CraneErrStr(err_expt.error()));
-        step.reset();
-        invalid_steps[job_id].emplace_back(std::move(step_info));
-
-        continue;
-      }
-
-      if (auto err_expt = CheckStepValidity(step.get());
-          !err_expt.has_value()) {
-        CRANE_ERROR("[Step #{}.{}] CheckStepValidity failed: {}, step dropped!",
-                    job_id, step_id, CraneErrStr(err_expt.error()));
-        step.reset();
-        invalid_steps[job_id].emplace_back(std::move(step_info));
-        continue;
-      }
-
-      if (step_status == crane::grpc::JobStatus::Pending) {
-        // Not support to recover pending step now. All pending steps are crun
-        // which can not recover now.
-        step.reset();
-        invalid_steps[job_id].emplace_back(std::move(step_info));
-        continue;
-      }
-
-      if (step_type == crane::grpc::StepType::DAEMON) {
-        if (IsFinishedStepStatus(job->PrimaryStepStatus()))
-          step->SetStatus(crane::grpc::Completing);
-        job->SetDaemonStep(std::unique_ptr<DaemonStepInCtld>(
-            static_cast<DaemonStepInCtld*>(step.release())));
-
-        CRANE_INFO("Daemon step recovered for job #{}", job->JobId());
-
-      } else if (step_type == crane::grpc::StepType::PRIMARY) {
-        CRANE_INFO("Primary step recovered for job #{}", job->JobId());
-
-        job->SetPrimaryStep(std::unique_ptr<CommonStepInCtld>(
-            static_cast<CommonStepInCtld*>(step.release())));
-      } else {
-        CRANE_INFO("Common step {} recovered for job #{}", step->StepId(),
-                   job->JobId());
-        job->AddStep(std::unique_ptr<CommonStepInCtld>(
-            static_cast<CommonStepInCtld*>(step.release())));
+        completed_steps.emplace_back(std::move(step));
       }
     }
 
@@ -776,6 +656,62 @@ bool JobScheduler::Init() {
       CRANE_ERROR("[Step #{}.{}] without a valid job, dropped.", job_id,
                   step_id);
       invalid_steps[job_id].emplace_back(std::move(step_info));
+    }
+  }
+
+  if (!snapshot.final_queue.empty()) {
+    CRANE_INFO("{} final job(s) might not have been put to mongodb.",
+               snapshot.final_queue.size());
+
+    std::unordered_map<job_id_t, job_db_id_t> db_ids;
+    for (auto& [db_id, job_in_embedded_db] : snapshot.final_queue) {
+      job_id_t job_id = job_in_embedded_db.runtime_attr().job_id();
+      if (job_in_embedded_db.runtime_attr().requeue_requested()) {
+        auto job = std::make_unique<JobInCtld>();
+        job->SetFieldsByJobToCtld(job_in_embedded_db.job_to_ctld());
+        job->SetFieldsByRuntimeAttrOfJob(job_in_embedded_db.runtime_attr());
+
+        g_db_client->InsertJob(job.get());
+        bool requeue_ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
+        if (requeue_ok) {
+          job->ResetForRequeue();
+          requeue_ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(
+              0, db_id, job->RuntimeAttr());
+        }
+        if (requeue_ok) {
+          if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount)
+            job->SetHeld(true);
+          if (job->deadline_time != infiniteFuture)
+            deadline_timer_vec.emplace_back(
+                job_id, absl::ToUnixSeconds(job->deadline_time));
+          RequeueRecoveredJobIntoPendingQueueLock_(std::move(job));
+        } else {
+          CRANE_ERROR("[Job #{}] Requeue DB ops failed, dropping.", job_id);
+          db_ids[job_id] = db_id;
+        }
+        continue;
+      }
+
+      const auto& attr = job_in_embedded_db.runtime_attr();
+      if (!g_db_client->CheckJobDbIdExisted(db_id, attr.requeue_count()) &&
+          !g_db_client->InsertRecoveredJob(job_in_embedded_db)) {
+        CRANE_ERROR("Failed to archive recovered job #{}", job_id);
+        return false;
+      }
+      if (attr.has_array_task()) {
+        recovered_terminal_array_children_to_track.emplace_back(
+            attr.array_task().array_job_id(), attr.array_task().task_id(),
+            job_id);
+      }
+
+      db_ids[job_id] = db_id;
+    }
+
+    if (!db_ids.empty()) {
+      ok = g_embedded_db_client->PurgeEndedJobs(db_ids);
+      if (!ok) {
+        CRANE_ERROR("Failed to call g_embedded_db_client->PurgeEndedJobs()");
+      }
     }
   }
 
@@ -5612,7 +5548,12 @@ void JobScheduler::CleanCancelJobQueueCb_() {
   std::unordered_set<StepInCtld*> pd_step_raw_ptrs;
   for (auto& step : pending_step_ptr_vec) pd_step_raw_ptrs.emplace(step.get());
 
-  ProcessFinalSteps_(pd_step_raw_ptrs);
+  auto result = ArchiveFinalSteps_(pd_step_raw_ptrs);
+  if (result.ok) {
+    std::vector<step_db_id_t> ids;
+    for (const auto* step : pd_step_raw_ptrs) ids.push_back(step->StepDbId());
+    PurgeFinalSteps_(ids, &result);
+  }
 }
 
 void JobScheduler::SubmitJobTimerCb_() {
@@ -6834,15 +6775,13 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   // Checkpoint live job outcomes before their terminal steps can be purged.
   auto now = std::chrono::steady_clock::now();
 
-  std::vector<step_db_id_t> archived_step_ids;
   FinalTransferResult final_step_result;
   {
     CRANE_TRACE_CHILD_NAMED(final_steps_span, db_commit_span,
                             "status_change/process_final_steps");
     final_steps_span.SetAttribute(
         "step_count", static_cast<int64_t>(context.step_raw_ptrs.size()));
-    final_step_result =
-        ProcessFinalSteps_(context.step_raw_ptrs, &archived_step_ids);
+    final_step_result = ArchiveFinalSteps_(context.step_raw_ptrs);
     final_steps_span.SetAttribute("ok", final_step_result.ok);
     final_steps_span.SetAttribute("persist_ms", final_step_result.persist_ms);
     final_steps_span.SetAttribute("mongo_insert_ms",
@@ -6853,7 +6792,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   }
   auto duration = std::chrono::steady_clock::now() - now;
   CRANE_TRACE(
-      "ProcessFinalSteps_ took {} ms",
+      "ArchiveFinalSteps_ took {} ms",
       std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
 
   now = std::chrono::steady_clock::now();
@@ -6899,17 +6838,11 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
   // Keep the terminal evidence while either a live or final job checkpoint
   // is outstanding. Recovery can replay it even if Mongo already has the step.
-  if (final_step_result.ok && final_job_result.ok && job_updates_ok) {
-    auto add_recovered_daemon = [&](const JobInCtld* job) {
-      auto* daemon = job->DaemonStep();
-      if (daemon && IsFinishedStepStatus(daemon->Status()))
-        archived_step_ids.push_back(daemon->StepDbId());
-    };
-    for (const auto* job : context.job_raw_ptrs) add_recovered_daemon(job);
-    for (const auto& job : context.requeue_jobs)
-      add_recovered_daemon(job.get());
-    PurgeFinalSteps_(archived_step_ids, &final_step_result);
-  } else if (!job_updates_ok && final_step_result.ok) {
+  PurgeFinalSteps_(
+      context.StepDbIdsToPurge(final_step_result.ok && final_job_result.ok &&
+                               job_updates_ok),
+      &final_step_result);
+  if (!job_updates_ok && final_step_result.ok) {
     final_step_result.ok = false;
     final_step_result.failed_stage = "job_runtime_update_failed";
   }
@@ -8408,9 +8341,8 @@ void SchedulerAlgo::NodeSelect(
   }
 }
 
-JobScheduler::FinalTransferResult JobScheduler::ProcessFinalSteps_(
-    std::unordered_set<StepInCtld*> const& steps,
-    std::vector<step_db_id_t>* deferred_purge) {
+JobScheduler::FinalTransferResult JobScheduler::ArchiveFinalSteps_(
+    std::unordered_set<StepInCtld*> const& steps) {
   FinalTransferResult result;
   if (steps.empty()) return result;
 
@@ -8471,10 +8403,6 @@ JobScheduler::FinalTransferResult JobScheduler::ProcessFinalSteps_(
           std::chrono::steady_clock::now() - mongo_begin)
           .count();
   result.mongo_inserted = true;
-  std::vector<step_db_id_t> ids;
-  auto& db_ids = deferred_purge ? *deferred_purge : ids;
-  for (const auto* step : steps) db_ids.push_back(step->StepDbId());
-  if (!deferred_purge) PurgeFinalSteps_(ids, &result);
   return result;
 }
 
@@ -9337,6 +9265,61 @@ CraneExpected<void> JobScheduler::HandleUnsetOptionalInStepToCtld(
       io_meta->set_open_mode_append(g_config.JobFileOpenModeAppend);
   }
   return {};
+}
+
+bool JobScheduler::RecoverJobSteps(
+    JobInCtld& job, std::vector<crane::grpc::StepInEmbeddedDb>& records,
+    std::vector<step_db_id_t>& rejected) {
+  // Keep the terminal evidence for replay/archival. Only peers actually
+  // admitted back into the allocation can postpone its completion.
+  std::erase_if(records, [&](const auto& record) {
+    const auto& attr = record.runtime_attr();
+    const bool terminal = IsFinishedStepStatus(attr.status());
+    const bool current = attr.requeue_count() == job.RequeueCount();
+    const auto type = attr.step_type();
+    if (type != crane::grpc::INVALID && terminal &&
+        (!current || type != crane::grpc::DAEMON))
+      return false;
+    if (!current || type == crane::grpc::INVALID ||
+        attr.status() == crane::grpc::Pending) {
+      rejected.push_back(attr.step_db_id());
+      return true;
+    }
+    std::unique_ptr<StepInCtld> step;
+    if (type == crane::grpc::DAEMON)
+      step = std::make_unique<DaemonStepInCtld>();
+    else
+      step = std::make_unique<CommonStepInCtld>();
+    step->RecoverFromDb(job, record);
+    if (!terminal) {
+      auto result = AcquireStepAttributes(step.get());
+      if (result) result = CheckStepValidity(step.get());
+      if (!result) {
+        CRANE_ERROR("[Step #{}.{}] Cannot recover step: {}", job.JobId(),
+                    attr.step_id(), CraneErrStr(result.error()));
+        rejected.push_back(attr.step_db_id());
+        return true;
+      }
+    }
+    if (type == crane::grpc::DAEMON) {
+      job.SetDaemonStep(std::unique_ptr<DaemonStepInCtld>(
+          static_cast<DaemonStepInCtld*>(step.release())));
+    } else {
+      auto peer = std::unique_ptr<CommonStepInCtld>(
+          static_cast<CommonStepInCtld*>(step.release()));
+      if (type == crane::grpc::PRIMARY)
+        job.SetPrimaryStep(std::move(peer));
+      else
+        job.AddStep(std::move(peer));
+    }
+    return false;
+  });
+  const bool changed = job.RecoverTerminalStepOutcomes(records);
+  if (auto* daemon = job.DaemonStep();
+      daemon && !IsFinishedStepStatus(daemon->Status()) &&
+      IsFinishedStepStatus(job.PrimaryStepStatus()))
+    daemon->SetStatus(crane::grpc::Completing);
+  return changed;
 }
 
 CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step) {

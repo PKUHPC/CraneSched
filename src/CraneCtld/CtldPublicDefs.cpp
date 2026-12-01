@@ -936,7 +936,6 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
                      absl::Nanoseconds(timestamp.nanos()));
 
     context->step_raw_ptrs.insert(this);
-    context->step_ptrs.emplace(job->ReleaseDaemonStep());
 
     if (std::optional pending_final_status = this->PendingFinalStatus();
         pending_final_status) {
@@ -949,15 +948,15 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
     CRANE_INFO("[Step #{}.{}] finished with status {}.", job_id, this->StepId(),
                this->Status());
-    // Daemon step terminated by user before primary step created
-    if (job->PrimaryStepStatus() == crane::grpc::JobStatus::Invalid) {
-      return std::pair{this->Status(), this->ExitCode()};
-    }
-    if (job->AllStepsFinished()) {
-      return std::make_pair(job->PrimaryStepStatus(),
-                            job->PrimaryStepExitCode());
-    }
-    return std::nullopt;
+    // Keep the terminal daemon on the allocation while another step still
+    // owns cleanup work. Its checkpoint must survive a controller restart.
+    if (IsFinishedStepStatus(job->PrimaryStepStatus()) &&
+        !job->AllStepsFinished())
+      return std::nullopt;
+    context->step_ptrs.emplace(job->ReleaseDaemonStep());
+    if (!IsFinishedStepStatus(job->PrimaryStepStatus()))
+      return std::pair{Status(), ExitCode()};
+    return std::pair{job->PrimaryStepStatus(), job->PrimaryStepExitCode()};
   }
 
   return std::nullopt;
@@ -1979,6 +1978,23 @@ crane::grpc::JobStatus JobInCtld::QueryState(absl::Time now) const {
   return Status();
 }
 
+std::vector<step_db_id_t> StepStatusChangeContext::StepDbIdsToPurge(
+    bool checkpoints_ok) const {
+  std::vector<step_db_id_t> ids;
+  if (!checkpoints_ok) return ids;
+  // Released steps belong to this batch. A retained daemon belongs to its
+  // job and becomes purgeable only in the batch that finishes that job.
+  for (const auto& step : step_ptrs) ids.push_back(step->StepDbId());
+  const auto add_daemon = [&](const JobInCtld* job) {
+    if (auto* daemon = job->DaemonStep();
+        daemon && IsFinishedStepStatus(daemon->Status()))
+      ids.push_back(daemon->StepDbId());
+  };
+  for (const auto* job : job_raw_ptrs) add_daemon(job);
+  for (const auto& job : requeue_jobs) add_daemon(job.get());
+  return ids;
+}
+
 bool JobInCtld::RecoverTerminalStepOutcomes(
     const std::vector<crane::grpc::StepInEmbeddedDb>& steps) {
   const crane::grpc::RuntimeAttrOfStep* daemon = nullptr;
@@ -1989,7 +2005,10 @@ bool JobInCtld::RecoverTerminalStepOutcomes(
     const auto& attr = step.runtime_attr();
     if (attr.requeue_count() != RequeueCount()) continue;
     if (!IsFinishedStepStatus(attr.status())) {
-      if (attr.step_type() != crane::grpc::DAEMON) active_peer = true;
+      if ((attr.step_type() == crane::grpc::COMMON ||
+           attr.step_type() == crane::grpc::PRIMARY) &&
+          attr.status() != crane::grpc::Pending)
+        active_peer = true;
       continue;
     }
     last_finish =

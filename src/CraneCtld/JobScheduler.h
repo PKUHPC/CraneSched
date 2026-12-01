@@ -1398,6 +1398,9 @@ class JobScheduler {
   static CraneExpectedRich<void> CheckJobValidity(JobInCtld* job);
 
   static CraneExpected<void> HandleUnsetOptionalInStepToCtld(StepInCtld* step);
+  static bool RecoverJobSteps(
+      JobInCtld& job, std::vector<crane::grpc::StepInEmbeddedDb>& records,
+      std::vector<step_db_id_t>& rejected);
   static CraneExpected<void> AcquireStepAttributes(StepInCtld* step);
   static CraneExpected<void> CheckStepValidity(StepInCtld* step);
 
@@ -1452,9 +1455,8 @@ class JobScheduler {
     bool mongo_inserted{false};
   };
 
-  static FinalTransferResult ProcessFinalSteps_(
-      std::unordered_set<StepInCtld*> const& steps,
-      std::vector<step_db_id_t>* deferred_purge = nullptr);
+  static FinalTransferResult ArchiveFinalSteps_(
+      std::unordered_set<StepInCtld*> const& steps);
   static void PurgeFinalSteps_(const std::vector<step_db_id_t>& db_ids,
                                FinalTransferResult* result);
 

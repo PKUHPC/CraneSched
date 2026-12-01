@@ -318,10 +318,9 @@ TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
     recovered.SetFieldsByRuntimeAttrOfJob(saved.runtime_attr());
     Ctld::EmbeddedDbClient::StepDbSnapshot steps;
     ASSERT_TRUE(db->RetrieveStepInfo(&steps));
-    ASSERT_TRUE(
-        recovered.RecoverTerminalStepOutcomes(steps.steps.at(job->JobId())));
-    ASSERT_TRUE(db->UpdateRuntimeAttrOfJob(0, recovered.JobDbId(),
-                                           recovered.RuntimeAttr()));
+    if (recovered.RecoverTerminalStepOutcomes(steps.steps.at(job->JobId())))
+      ASSERT_TRUE(db->UpdateRuntimeAttrOfJob(0, recovered.JobDbId(),
+                                             recovered.RuntimeAttr()));
   };
   Ctld::JobInCtld cleaning;
   restart(cleaning);
@@ -331,10 +330,25 @@ TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
   EXPECT_EQ(cleaning.RuntimeAttr().max_step_wait_status(), 3U << 8);
   ASSERT_TRUE(db->PurgeEndedSteps({primary->StepDbId(), common->StepDbId()}));
 
+  auto peer = MakeStep(job.get(), "worker");
+  peer->SetStatus(Running);
+  ASSERT_TRUE(db->AppendSteps({peer.get()}));
   daemon->SetStatus(Completed);
   daemon->SetEndTime(absl::FromUnixSeconds(109));
   ASSERT_TRUE(db->UpdateRuntimeAttrOfStep(0, daemon->StepDbId(),
                                           daemon->RuntimeAttr()));
+  db.reset();
+  db = open_db();
+  Ctld::JobInCtld still_running;
+  restart(still_running);
+  EXPECT_EQ(still_running.Status(), Running);
+  EXPECT_EQ(still_running.PrimaryStepExitCode(), 7U);
+
+  // Compare otherwise identical snapshots: only a recoverable peer can
+  // keep the allocation live after the daemon has confirmed cleanup.
+  peer->SetStatus(Pending);
+  ASSERT_TRUE(
+      db->UpdateRuntimeAttrOfStep(0, peer->StepDbId(), peer->RuntimeAttr()));
   db.reset();
   db = open_db();
   Ctld::JobInCtld finished;
@@ -345,6 +359,7 @@ TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
   Ctld::EmbeddedDbClient::DbSnapshot snapshot;
   ASSERT_TRUE(db->RetrieveLastSnapshot(&snapshot));
   EXPECT_TRUE(snapshot.running_queue.empty());
+  ASSERT_TRUE(snapshot.final_queue.contains(job->JobDbId()));
   EXPECT_EQ(snapshot.final_queue.at(job->JobDbId()).runtime_attr().exit_code(),
             7U);
   db.reset();
