@@ -90,6 +90,7 @@ RocksDb:
 
 !!! warning
     If CraneSched was built without RocksDB support, selecting `RocksDB` will cause CraneCtld startup to fail. Set `CraneEmbeddedDbBackend` to `Unqlite` or `BerkeleyDB` to roll back to a legacy backend.
+    If your previous configuration omitted `CraneEmbeddedDbBackend` or set it to `null`, set `CraneEmbeddedDbBackend: Unqlite` in `database.yaml` before upgrading to keep using your existing UnQLite database.
 
 #### Unqlite
 

@@ -976,7 +976,7 @@ void ParseConfig(int argc, char** argv) {
         g_config.CraneEmbeddedDbBackend =
             config["CraneEmbeddedDbBackend"].as<std::string>();
       } else {
-        g_config.CraneEmbeddedDbBackend = "Unqlite";
+        g_config.CraneEmbeddedDbBackend = "RocksDB";
       }
 
       if (!Ctld::IsValidCraneEmbeddedDbBackend(
