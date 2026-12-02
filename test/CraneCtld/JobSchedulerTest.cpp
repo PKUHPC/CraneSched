@@ -383,6 +383,86 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     }
   };
 
+  void CheckFailedAllocationRetry() {
+    auto& scheduler = *g_job_scheduler;
+    auto& accounts = *g_account_meta_container;
+    auto& store = static_cast<FailingStore&>(*g_embedded_db_client);
+    auto job = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld request;
+    request.set_type(crane::grpc::Batch);
+    request.set_uid(::getuid());
+    request.mutable_time_limit()->set_seconds(120);
+    job->SetFieldsByJobToCtld(request);
+    job->account_chain.emplace_back("test-account");
+    job->SetStatus(crane::grpc::Configuring);
+    ASSERT_TRUE(store.AppendJobsToPendingAndAdvanceJobIds({job.get()}, {}));
+    const auto db_id = job->JobDbId();
+    const auto id = job->JobId();
+    const auto qos = job->qos;
+    const auto username = job->Username();
+    accounts.UserAddJob(username, 1);
+    accounts.DoMallocResource_(id, username, job->account_chain, qos,
+                               job->partition_id,
+                               MetaResource{.resource = job->allocated_res_view,
+                                            .jobs_count = 1,
+                                            .submit_jobs_count = 1,
+                                            .wall_time = job->time_limit});
+    auto daemon = std::make_unique<DaemonStepInCtld>();
+    daemon->job = job.get();
+    daemon->job_id = id;
+    daemon->MutableStepToCtld()->set_job_id(id);
+    daemon->SetJobDbId(db_id);
+    daemon->SetStepType(crane::grpc::DAEMON);
+    daemon->SetStatus(crane::grpc::Configuring);
+    ASSERT_TRUE(store.AppendSteps({daemon.get()}));
+    const auto step_db_id = daemon->StepDbId();
+    job->SetDaemonStep(std::move(daemon));
+    job->SetStatus(crane::grpc::Failed);
+    job->SetExitCode(ExitCode::EC_CGROUP_ERR);
+    job->SetEndTime(absl::Now());
+    scheduler.m_failed_allocations_.push_back(std::move(job));
+
+    std::chrono::steady_clock::time_point failed_at;
+    store.fail_commit = true;
+    store.before_commit = [&] {
+      failed_at = std::chrono::steady_clock::now();
+      store.before_commit = [&] {
+        scheduler.m_thread_stop_ = true;
+        EXPECT_GE(std::chrono::steady_clock::now() - failed_at,
+                  std::chrono::milliseconds(kJobScheduleIntervalMs));
+        ASSERT_EQ(scheduler.m_failed_allocations_.size(), 1U);
+        ExpectSubmitSlots(*scheduler.m_failed_allocations_.front(), 1);
+        EXPECT_TRUE(accounts.UserHasJob(username));
+        crane::grpc::JobInEmbeddedDb active;
+        ASSERT_TRUE(store.FetchJobDataInDb(0, db_id, &active));
+        EXPECT_EQ(active.runtime_attr().status(), crane::grpc::Configuring);
+        EXPECT_EQ(store.GetOutboxStats().value().records, 0U);
+      };
+    };
+    scheduler.ScheduleThread_();
+    EXPECT_TRUE(scheduler.m_failed_allocations_.empty());
+    EXPECT_FALSE(accounts.UserHasJob(username));
+    accounts.m_qos_meta_map_.if_contains(qos, [](const auto& entry) {
+      EXPECT_EQ(entry.second.submit_jobs_count, 0U);
+      EXPECT_EQ(entry.second.jobs_count, 0U);
+    });
+    std::vector<EmbeddedDbClient::OutboxEntry> entries;
+    ASSERT_TRUE(store.ReadOutbox("", 3, &entries));
+    ASSERT_EQ(entries.size(), 2U);
+    crane::grpc::JobInEmbeddedDb archived_job;
+    crane::grpc::StepInEmbeddedDb archived_step;
+    ASSERT_TRUE(archived_job.ParseFromString(entries[0].value));
+    ASSERT_TRUE(archived_step.ParseFromString(entries[1].value));
+    EXPECT_EQ(archived_job.runtime_attr().job_db_id(), db_id);
+    EXPECT_EQ(archived_job.runtime_attr().status(), crane::grpc::Failed);
+    EXPECT_EQ(archived_job.runtime_attr().exit_code(), ExitCode::EC_CGROUP_ERR);
+    EXPECT_EQ(archived_step.runtime_attr().job_db_id(), db_id);
+    EXPECT_EQ(archived_step.runtime_attr().step_db_id(), step_db_id);
+    EXPECT_EQ(archived_step.runtime_attr().status(), crane::grpc::Failed);
+    EXPECT_EQ(archived_step.runtime_attr().exit_code(),
+              ExitCode::EC_CGROUP_ERR);
+  }
+
   void CheckCancellationPurgeOrdering() {
     using namespace std::chrono_literals;
     auto& scheduler = *g_job_scheduler;
@@ -848,6 +928,11 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
   std::filesystem::path db_dir_;
   std::shared_ptr<uvw::loop> loop_;
 };
+
+TEST_F(ArrayRequeueCancellationTest,
+       FailedAllocationRetriesAndReleasesQuotaAfterCommit) {
+  CheckFailedAllocationRetry();
+}
 
 TEST_F(ArrayRequeueCancellationTest,
        PurgeWaitsForDequeuedCancellationAndRefusesRetainedRetry) {
