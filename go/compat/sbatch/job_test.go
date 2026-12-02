@@ -1,0 +1,168 @@
+// Copyright (c) 2026 Peking University and Peking University
+// Changsha Institute for Computing and Digital Economy
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package sbatch
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	pb "github.com/PKUHPC/CraneSched/go/generated/protos"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
+)
+
+func TestMixedResourceRequest(t *testing.T) {
+	o := options{"gpus": "a100:2", "gres": "fpga:1", "nodes": "1"}
+	job, err := buildJob(script{name: "gpu", body: "#!/bin/sh\n:\n"}, o, map[string]string{}, t.TempDir(), []string{"sbatch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	devices := job.GresPerNode.NameGresMap
+	if devices["gpu"].GetSpecified()["a100"] != 2 || devices["fpga"].GetTotal() != 1 {
+		t.Fatalf("resources=%v", devices)
+	}
+	o["nodes"] = "2"
+	if _, err := buildJob(script{name: "gpu"}, o, map[string]string{}, t.TempDir(), nil); err == nil {
+		t.Fatal("per-job count was multiplied across nodes")
+	}
+}
+
+func TestArrayListPreservesMembership(t *testing.T) {
+	for _, tc := range []struct {
+		input                     string
+		start, end, stride, limit uint32
+	}{
+		{"5,1,3,3%2", 1, 5, 2, 2}, {"2-4,0,1%1", 0, 4, 0, 1}, {"7,7", 7, 7, 0, 0}, {"1,,2", 1, 2, 0, 0},
+	} {
+		a, err := batchArray(tc.input)
+		if err != nil || a.GetStart() != tc.start || a.GetEnd() != tc.end || a.GetStride() != tc.stride || a.GetMaxConcurrent() != tc.limit {
+			t.Errorf("%s gave %v, %v", tc.input, a, err)
+		}
+	}
+	for _, v := range []string{"1,2,5", ",,", "1-10001,2", "1,2%"} {
+		if _, err := batchArray(v); err == nil {
+			t.Errorf("accepted %q", v)
+		}
+	}
+}
+
+func TestBatchPathKeepsEscapedTokens(t *testing.T) {
+	got, err := batchPath("%%S-%J-%s-%1000j-%03b-%r", "/work")
+	if err != nil || got != "/work/%%S-%j-batch-%10j-%3b-%r" {
+		t.Fatalf("path=%q error=%v", got, err)
+	}
+	if _, err := batchPath("%S.out", "/work"); err == nil {
+		t.Fatal("expected SLUID capability diagnostic")
+	}
+}
+
+func TestDependencySelectors(t *testing.T) {
+	deps, err := (options{}).dependencies("AFTER:42+3:43?afterOK:44+5")
+	if err != nil || !deps.GetIsOr() || len(deps.GetDeps()) != 3 {
+		t.Fatalf("%v: %v", deps, err)
+	}
+	if deps.Deps[0].JobId != 42 || deps.Deps[0].DelaySeconds != 180 || deps.Deps[2].JobId != 44 || deps.Deps[2].Type != pb.DependencyType_AFTER_OK || deps.Deps[2].DelaySeconds != 0 {
+		t.Fatalf("unexpected conditions %v", deps.Deps)
+	}
+	deps, err = (options{}).dependencies("42,43")
+	if err != nil || len(deps.GetDeps()) != 2 || deps.Deps[0].Type != pb.DependencyType_AFTER_ANY {
+		t.Fatalf("bare job IDs: %v, %v", deps, err)
+	}
+}
+
+func TestCompatOptionsAndMappings(t *testing.T) {
+	dir := t.TempDir()
+	s := script{name: "t", body: "#!/bin/sh\n:\n"}
+
+	t.Run("gres_default_count_and_exclusive_aliases_and_infinite_time", func(t *testing.T) {
+		for _, excl := range []string{"", "exclusive", "allocation", "ALLOCATION"} {
+			j, err := buildJob(s, options{"gres": "gpu,fpga:xilinx", "exclusive": excl, "time": "-1"}, map[string]string{}, dir, nil)
+			if err != nil {
+				t.Fatalf("exclusive=%q: %v", excl, err)
+			}
+			if !j.Exclusive || j.TimeLimit.Seconds != util.MaxJobTimeLimit {
+				t.Fatalf("exclusive=%v time=%v", j.Exclusive, j.TimeLimit)
+			}
+			if j.GresPerNode.NameGresMap["gpu"].GetTotal() != 1 || j.GresPerNode.NameGresMap["fpga"].GetSpecified()["xilinx"] != 1 {
+				t.Fatalf("gres=%v", j.GresPerNode)
+			}
+		}
+		if _, err := buildJob(s, options{"exclusive": "bogus"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted invalid --exclusive=bogus")
+		}
+		if jReq, err := buildJob(s, options{"requeue": ""}, map[string]string{}, dir, nil); err != nil || !jReq.RequeueIfFailed {
+			t.Fatalf("requeue=%v err=%v", jReq.GetRequeueIfFailed(), err)
+		}
+		if _, err := buildJob(s, options{"requeue": "expedite"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted unsupported --requeue=expedite")
+		}
+		if _, err := buildJob(s, options{"requeue": "bogus"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted invalid --requeue=bogus")
+		}
+	})
+
+	t.Run("io_none_and_same_path_dedup", func(t *testing.T) {
+		j, err := buildJob(s, options{"input": "none", "output": "NONE", "error": "None"}, map[string]string{}, dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j.IoMeta.InputFilePattern != "/dev/null" || j.IoMeta.OutputFilePattern != "/dev/null" || j.IoMeta.ErrorFilePattern != "" {
+			t.Fatalf("io=%+v", j.IoMeta)
+		}
+		j2, err := buildJob(s, options{"output": "./none"}, map[string]string{}, dir, nil)
+		if err != nil || j2.IoMeta.OutputFilePattern != filepath.Join(dir, "none") {
+			t.Fatalf("io=%+v err=%v", j2.IoMeta, err)
+		}
+		j3, err := buildJob(s, options{"output": "combined.log", "error": "combined.log", "open-mode": "truncate"}, map[string]string{}, dir, nil)
+		if err != nil || j3.IoMeta.OutputFilePattern != filepath.Join(dir, "combined.log") || j3.IoMeta.ErrorFilePattern != "" {
+			t.Fatalf("same-path dedup failed: io=%+v err=%v", j3.IoMeta, err)
+		}
+	})
+
+	t.Run("nodelist_and_nodefile_defaults_and_precedence", func(t *testing.T) {
+		j, err := buildJob(s, options{"nodelist": "n1,n2,n1"}, map[string]string{}, dir, nil)
+		if err != nil || j.NodeNumMin != 2 || j.NodeNumMax != 2 || j.Ntasks != 2 {
+			t.Fatalf("nodelist default count failed: min=%d max=%d ntasks=%d err=%v", j.NodeNumMin, j.NodeNumMax, j.Ntasks, err)
+		}
+		if _, err := buildJob(s, options{"nodelist": "n1", "nodes": "2"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted -w n1 -N 2")
+		}
+		if _, err := buildJob(s, options{"nodelist": "n1,n2", "nodes": "1"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted -w n1,n2 -N 1")
+		}
+		hostFile := filepath.Join(dir, "hosts")
+		if err := os.WriteFile(hostFile, []byte("h1 h2 h3\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		o := options{}
+		o.set("nodelist", "n1")
+		o.set("nodefile", hostFile)
+		jFile, err := buildJob(s, o, map[string]string{}, dir, nil)
+		if err != nil || jFile.Nodelist != "h1,h2,h3" || jFile.NodeNumMin != 3 {
+			t.Fatalf("nodefile override failed: nodelist=%q min=%d err=%v", jFile.Nodelist, jFile.NodeNumMin, err)
+		}
+	})
+
+	t.Run("deadline_impossible_window_rejected", func(t *testing.T) {
+		if _, err := buildJob(s, options{"time": "60", "deadline": "now+5minutes"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted time > deadline window")
+		}
+		if _, err := buildJob(s, options{"time": "200000-00:00:00", "deadline": "now+5minutes"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted >292y time exceeding deadline window")
+		}
+		if _, err := buildJob(s, options{"begin": "now+10minutes", "deadline": "now+5minutes"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted deadline < begin")
+		}
+		if _, err := buildJob(s, options{"deadline": "now+5minutes"}, map[string]string{}, dir, nil); err != nil {
+			t.Fatalf("rejected deadline without explicit time limit: %v", err)
+		}
+		if _, err := buildJob(s, options{"time": "5", "deadline": "now+5minutes"}, map[string]string{}, dir, nil); err != nil {
+			t.Fatalf("rejected exact time == deadline window: %v", err)
+		}
+		if _, err := buildJob(s, options{"time": "2", "deadline": "now+5minutes"}, map[string]string{}, dir, nil); err != nil {
+			t.Fatalf("rejected feasible time + deadline: %v", err)
+		}
+	})
+}

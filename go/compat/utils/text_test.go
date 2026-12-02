@@ -68,3 +68,32 @@ func TestCommandTimezone(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSlurmDuration(t *testing.T) {
+	for _, tc := range []struct {
+		in       string
+		want     int64
+		infinite bool
+	}{
+		{"0", 0, false},
+		{"5", 300, false},
+		{"1:30", 90, false},
+		{"2:03:04", 7384, false},
+		{"1-2", 93600, false},
+		{"1-2:03", 93780, false},
+		{"1-2:03:04", 93784, false},
+		{"-1", 0, true},
+		{"infinite", 0, true},
+		{"UNLIMITED", 0, true},
+	} {
+		got, inf, err := ParseSlurmDuration(tc.in)
+		if err != nil || got != tc.want || inf != tc.infinite {
+			t.Errorf("%q: got (%d, %v, %v), want (%d, %v, nil)", tc.in, got, inf, err, tc.want, tc.infinite)
+		}
+	}
+	for _, bad := range []string{"", "-5", "1:2:3:4", "1-x", "abc"} {
+		if _, _, err := ParseSlurmDuration(bad); err == nil {
+			t.Errorf("accepted invalid duration %q", bad)
+		}
+	}
+}

@@ -23,7 +23,6 @@ import (
 	"github.com/PKUHPC/CraneSched/go/internal/cacct"
 	"github.com/PKUHPC/CraneSched/go/internal/cacctmgr"
 	"github.com/PKUHPC/CraneSched/go/internal/calloc"
-	"github.com/PKUHPC/CraneSched/go/internal/cbatch"
 	"github.com/PKUHPC/CraneSched/go/internal/ccancel"
 	"github.com/PKUHPC/CraneSched/go/internal/ccontrol"
 	"github.com/PKUHPC/CraneSched/go/internal/ceff"
@@ -56,7 +55,7 @@ For the second, we directly call the original command, so the amount of code wil
  However, it requires a series of processing on the args, which is likely to lead to some corner cases
  not being properly handled.
 
-To sum up, ccontrol, cacctmgr, cbatch, calloc, crun, ceff and creport are too complex or very same to their
+To sum up, ccontrol, cacctmgr, calloc, crun, ceff and creport are too complex or very same to their
  slurm counterparts, so we choose the 2nd way. The rest of the commands follow the 1st approach.
 */
 
@@ -80,7 +79,6 @@ func (w SlurmWrapper) SubCommands() []*cobra.Command {
 		sacct(),
 		sacctmgr(),
 		salloc(),
-		sbatch(),
 		scancel(),
 		scontrol(),
 		seff(),
@@ -91,7 +89,7 @@ func (w SlurmWrapper) SubCommands() []*cobra.Command {
 
 func (w SlurmWrapper) HasCommand(cmd string) bool {
 	return slices.Contains([]string{
-		"sacct", "sacctmgr", "salloc", "sbatch", "scancel",
+		"sacct", "sacctmgr", "salloc", "scancel",
 		"scontrol", "seff", "sreport", "srun",
 	}, cmd)
 }
@@ -824,64 +822,6 @@ func scancel() *cobra.Command {
 	return cmd
 }
 
-func sbatch() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:                "sbatch",
-		Short:              "Submit a batch job",
-		Long:               "",
-		GroupID:            "slurm",
-		DisableFlagParsing: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cbatch.RootCmd.Use = "sbatch [flags] file"
-			cbatch.RootCmd.InitDefaultHelpFlag()
-			// Slurm uses -V for version and -v for verbose.
-			cbatch.RootCmd.Flags().BoolP("version", "V", false, "version for sbatch")
-			for i, arg := range args {
-				if isSlurmVerboseArg(arg) {
-					args[i] = "--verbose"
-				} else if (arg == "-t" || arg == "--time") && i+1 < len(args) {
-					args[i+1] = cbatch.ConvertSlurmTimeFormat(args[i+1])
-				} else if strings.HasPrefix(arg, "--time=") {
-					args[i] = "--time=" + cbatch.ConvertSlurmTimeFormat(strings.TrimPrefix(arg, "--time="))
-				}
-			}
-
-			if err := cbatch.RootCmd.ParseFlags(args); err != nil {
-				log.Errorf("sbatch: error: %v", err)
-				os.Exit(util.ErrorCmdArg)
-			}
-			args = cbatch.RootCmd.Flags().Args()
-			if help, err := cbatch.RootCmd.Flags().GetBool("help"); err != nil || help {
-				return cbatch.RootCmd.Help()
-			}
-			if version, err := cbatch.RootCmd.Flags().GetBool("version"); err == nil && version {
-				fmt.Println(util.Version())
-				return nil
-			}
-			PrintSbatchIgnoreArgsMessage()
-			cbatch.RootCmd.PersistentPreRun(cmd, args)
-			if err := Validate(cbatch.RootCmd, args); err != nil {
-				log.Errorf("sbatch: error: %v", err)
-				os.Exit(util.ErrorCmdArg)
-			}
-			return cbatch.RootCmd.RunE(cbatch.RootCmd, args)
-		},
-	}
-	// not implement feature:
-	cmd.Flags().BoolVar(&cbatch.FlagParsable, "parsable", false, "")
-	cmd.Flags().BoolVarP(&cbatch.FlagVerbose, "verbose", "v", false, "")
-	cmd.Flags().StringVar(&cbatch.FlagNTasksPerSocket, "ntasks-per-socket", "", "")
-	cmd.Flags().StringVar(&cbatch.FlagCpuFreq, "cpu-freq", "", "")
-	cmd.Flags().StringVar(&cbatch.FlagPriority, "priority", "", "")
-	cmd.Flags().StringVar(&cbatch.FlagThreadsPerCore, "threads-per-core", "", "")
-	cmd.Flags().StringVarP(&cbatch.FlagDistribution, "distribution", "m", "", "")
-	cmd.Flags().StringVar(&cbatch.FlagSocketsPerNode, "sockets-per-node", "", "")
-	cmd.Flags().StringVar(&cbatch.FlagCoresPerSocket, "cores-per-socket", "", "")
-	cmd.Flags().BoolVar(&cbatch.FlagRequeue, "requeue", false, "")
-	cmd.Flags().StringVarP(&cbatch.FlagWait, "wait", "W", "", "")
-	return cmd
-}
-
 func scontrol() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:                "scontrol",
@@ -1313,35 +1253,5 @@ func PrintSallocIgnoreDummyArgsMessage() {
 	}
 	if calloc.FlagVerbose {
 		log.Warning("The feature --verbose/-v is not yet supported by Crane, the use is ignored.")
-	}
-}
-
-func PrintSbatchIgnoreArgsMessage() {
-	if cbatch.FlagVerbose {
-		log.Warning("The feature --verbose/-v is not yet supported by Crane, the use is ignored.")
-	}
-	if cbatch.FlagNTasksPerSocket != "" {
-		log.Warning("The feature --ntasks-per-socket is not yet supported by Crane, the use is ignored.")
-	}
-	if cbatch.FlagCpuFreq != "" {
-		log.Warning("The feature --cpu-freq is not yet supported by Crane, the use is ignored.")
-	}
-	if cbatch.FlagPriority != "" {
-		log.Warning("The feature --priority is not yet supported by Crane, the use is ignored.")
-	}
-	if cbatch.FlagThreadsPerCore != "" {
-		log.Warning("The feature --threads-per-core is not yet supported by Crane, the use is ignored.")
-	}
-	if cbatch.FlagDistribution != "" {
-		log.Warning("The feature --distribution/-m is not yet supported by Crane, the use is ignored.")
-	}
-	if cbatch.FlagSocketsPerNode != "" {
-		log.Warning("The feature --sockets-per-node is not yet supported by Crane, the use is ignored.")
-	}
-	if cbatch.FlagCoresPerSocket != "" {
-		log.Warning("The feature --cores-per-socket is not yet supported by Crane, the use is ignored.")
-	}
-	if cbatch.FlagWait != "" {
-		log.Warning("The feature --wait/-W is not yet supported by Crane, the use is ignored.")
 	}
 }

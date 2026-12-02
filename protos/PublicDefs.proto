@@ -523,10 +523,11 @@ message StepToD {
   optional ArrayTaskIdentity array_task = 39;
   bool external_launcher = 40;
   CpuBinding cpu_binding = 41;
-
   // Current endpoints of the nodes in nodelist, keyed by craned id. Nodes
   // bound at runtime are unknown to the craned-side configuration.
   map<string, NodeEndpoint> node_endpoints = 42;
+  // Requeue count of the owning job at dispatch time.
+  int32 requeue_count = 43;
 }
 
 message NodeEndpoint {
@@ -566,6 +567,8 @@ message BatchJobAdditionalMeta {
   string interpreter = 1;
   // Empty for --wrap; absent on submissions predating this field.
   optional string script_path = 2;
+  // Positional arguments passed to the batch script in invocation order.
+  repeated string arguments = 3;
 }
 
 message X11Meta {

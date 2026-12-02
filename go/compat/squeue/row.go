@@ -125,38 +125,14 @@ func duration(sec int64) string {
 	}
 }
 func slurmSeconds(s string) (int64, error) {
-	if s == "infinite" || s == "unlimited" {
-		return math.MaxInt64, nil
-	}
-	d, clock, days := strings.Cut(s, "-")
-	if !days {
-		clock = d
-		d = "0"
-	}
-	parts := strings.Split(clock, ":")
-	if len(parts) > 3 {
-		return 0, fmt.Errorf("invalid time")
-	}
-	if days {
-		for len(parts) < 3 {
-			parts = append(parts, "0")
-		}
-	} else if len(parts) == 1 {
-		parts = append(parts, "0")
-	}
-	ds, err := strconv.ParseUint(d, 10, 32)
+	sec, infinite, err := utils.ParseSlurmDuration(s)
 	if err != nil {
 		return 0, err
 	}
-	n := int64(0)
-	for _, p := range parts {
-		x, err := strconv.ParseUint(p, 10, 32)
-		if err != nil {
-			return 0, err
-		}
-		n = n*60 + int64(x)
+	if infinite {
+		return math.MaxInt64, nil
 	}
-	return int64(ds)*86400 + n, nil
+	return sec, nil
 }
 func (o *options) timestamp(stamp *timestamppb.Timestamp) string {
 	t, ok := util.ParseCraneTimestamp(stamp)

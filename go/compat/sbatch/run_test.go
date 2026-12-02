@@ -1,0 +1,373 @@
+// Copyright (c) 2026 Peking University and Peking University
+// Changsha Institute for Computing and Digital Economy
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package sbatch
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PKUHPC/CraneSched/go/compat/utils"
+	pb "github.com/PKUHPC/CraneSched/go/generated/protos"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type recorder struct {
+	pb.UnimplementedCraneCtldServer
+	jobs    chan *pb.JobToCtld
+	replies []*pb.QueryJobsInfoReply
+	errs    []error
+	queries int
+}
+
+func (r *recorder) SubmitBatchJob(ctx context.Context, req *pb.SubmitBatchJobRequest) (*pb.SubmitBatchJobReply, error) {
+	r.jobs <- req.Job
+	if req.Job.Name == "lost-response" {
+		return nil, status.Error(codes.Unavailable, "response lost")
+	}
+	return &pb.SubmitBatchJobReply{Ok: true, Payload: &pb.SubmitBatchJobReply_JobId{JobId: 97}}, nil
+}
+func (r *recorder) QueryJobsInfo(ctx context.Context, req *pb.QueryJobsInfoRequest) (*pb.QueryJobsInfoReply, error) {
+	if req.Mode != pb.QueryJobsInfoMode_QUERY_JOBS_INFO_ACCOUNTING || req.OmitSteps || !req.GetOptionIncludeCompletedJobs() || len(req.FilterJobIds) != 1 || req.FilterJobIds[0].JobId != 97 {
+		return nil, status.Error(codes.InvalidArgument, "unexpected wait query")
+	}
+	if len(r.replies) > 0 || len(r.errs) > 0 {
+		idx := r.queries
+		r.queries++
+		if idx < len(r.errs) && r.errs[idx] != nil {
+			return nil, r.errs[idx]
+		}
+		if len(r.replies) > 0 {
+			return r.replies[min(idx, len(r.replies)-1)], nil
+		}
+	}
+	return &pb.QueryJobsInfoReply{Ok: true, JobInfoList: []*pb.JobInfo{{JobId: 97, Status: pb.JobStatus_Failed, ExitCode: 7}}}, nil
+}
+
+func serveController(t *testing.T, r *recorder) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	pb.RegisterCraneCtldServer(srv, r)
+	go srv.Serve(listener)
+	t.Cleanup(srv.Stop)
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := os.WriteFile(cfg, []byte(fmt.Sprintf("ControlMachine: \"127.0.0.1\"\nCraneCtldListenPort: \"%d\"\n", port)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestSubmissionEffects(t *testing.T) {
+	r := &recorder{jobs: make(chan *pb.JobToCtld, 10)}
+	cfg := serveController(t, r)
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "job")
+	body := "#!/bin/sh\n#SBATCH -J 'from script' --mem=32M\ntrue\n#SBATCH --unsupported-after-body\n"
+	if err := os.WriteFile(scriptPath, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name               string
+		args, env          []string
+		code               int
+		out, diag, jobName string
+	}{
+		{"script", []string{scriptPath}, nil, 0, "Submitted batch job 97\n", "", "from script"},
+		{"environment", []string{"--parsable", scriptPath}, []string{"SBATCH_JOB_NAME=from env"}, 0, "97\n", "", "from env"},
+		{"CLI and script argv", []string{"-W", "-J", "cli", scriptPath, "", "a b", "--time=5"}, []string{"SBATCH_JOB_NAME=from env"}, 7, "Submitted batch job 97\n", "", "cli"},
+		{"all memory", []string{"--mem=0", "--wrap=:"}, nil, 1, "", "all memory", ""},
+		{"explicit memory overrides environment kind", []string{"--mem=1GB", "--wrap=:"}, []string{"SBATCH_MEM_PER_CPU=2"}, 0, "Submitted batch job 97\n", "", "wrap"},
+		{"explicit memory kinds conflict", []string{"--mem-per-cpu=1M", scriptPath}, nil, 1, "", "mutually exclusive", ""},
+		{"environment memory kinds conflict", []string{"--wrap=:"}, []string{"SBATCH_MEM_PER_NODE=2", "SBATCH_MEM_PER_CPU=8"}, 1, "", "SLURM_MEM_PER_CPU, SLURM_MEM_PER_GPU", ""},
+		{"malformed dependency", []string{"--dependency=afterok:not12", "--wrap=:"}, nil, 1, "", "Batch job submission failed: Job dependency problem", ""},
+		{"invalid prediction dependency", []string{"--test-only", "--dependency=garbage", "--wrap=:"}, nil, 1, "", "allocation failure: Job dependency problem", ""},
+		{"lost response", []string{"-Jlost-response", "--wrap=:"}, nil, 1, "", "could not be confirmed", "lost-response"},
+		{"scheduler prediction", []string{"--test-only", "--wrap=:"}, nil, 1, "", "not supported", ""},
+		{"constraint", []string{"-Cfeature", "--wrap=:"}, nil, 1, "", "not supported", ""},
+		{"conflicting script sources", []string{"--wrap=:", scriptPath}, nil, 1, "", "Script arguments not permitted", ""},
+		{"env verbose conflicts with CLI quiet", []string{"-Q", "--wrap=:"}, []string{"SBATCH_DEBUG=1"}, 1, "", "don't specify both --verbose (-v) and --quiet (-Q)", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, diag bytes.Buffer
+			code := execute(t.Context(), cfg, append([]string{"sbatch"}, tc.args...), tc.env, strings.NewReader(""), &out, &diag)
+			if code != tc.code || out.String() != tc.out || !strings.Contains(diag.String(), tc.diag) || (tc.diag == "" && diag.Len() != 0) {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out.String(), diag.String())
+			}
+			if tc.jobName == "" {
+				if len(r.jobs) != 0 {
+					t.Fatal("rejected command submitted a job")
+				}
+				return
+			}
+			if len(r.jobs) != 1 {
+				t.Fatalf("got %d submissions", len(r.jobs))
+			}
+			j := <-r.jobs
+			if j.Name != tc.jobName {
+				t.Errorf("name=%q", j.Name)
+			}
+			if tc.name == "explicit memory overrides environment kind" && (j.GetMemPerNode() != 1<<30 || j.MemPerCpu != nil) {
+				t.Errorf("memory=%v per cpu=%v", j.MemPerNode, j.MemPerCpu)
+			}
+			if tc.name == "CLI and script argv" {
+				if args := j.GetBatchMeta().Arguments; !slices.Equal(args, []string{"", "a b", "--time=5"}) || j.ShScript != body || j.GetMemPerNode() != 32<<20 {
+					t.Errorf("argv=%q mem=%d script=%q", args, j.GetMemPerNode(), j.ShScript)
+				}
+			}
+		})
+	}
+}
+
+func TestWaitExitStatus(t *testing.T) {
+	for _, tc := range []struct {
+		job  *pb.JobInfo
+		want int
+	}{
+		{&pb.JobInfo{Status: pb.JobStatus_Cancelled, ExitCode: 320}, 0},
+		{&pb.JobInfo{Status: pb.JobStatus_Cancelled, NodeNum: 1, ExecutionNode: []string{"n1"}, ExitCode: 271}, 1},
+		{&pb.JobInfo{Status: pb.JobStatus_Failed, ExitCode: 7}, 7},
+	} {
+		if got := waitExitStatus(tc.job); got != tc.want {
+			t.Errorf("status=%v exit=%d nodes=%d: got %d, want %d", tc.job.Status, tc.job.ExitCode, tc.job.NodeNum, got, tc.want)
+		}
+	}
+}
+
+func TestWaitArrayWaitsForRunningChildrenAndRejectsTruncatedResults(t *testing.T) {
+	spec := &pb.ArraySpec{Start: 0, End: 1}
+	parentCancelled := &pb.JobInfo{JobId: 97, ArraySpec: spec, Status: pb.JobStatus_Cancelled, ExitCode: 320}
+	childRunning := &pb.JobInfo{JobId: 98, ArrayTask: &pb.ArrayTaskIdentity{ArrayJobId: 97, TaskId: 0}, Status: pb.JobStatus_Running, NodeNum: 1, ExecutionNode: []string{"n1"}}
+	childKilled := &pb.JobInfo{JobId: 98, ArrayTask: &pb.ArrayTaskIdentity{ArrayJobId: 97, TaskId: 0}, Status: pb.JobStatus_Cancelled, NodeNum: 1, ExecutionNode: []string{"n1"}, ExitCode: 271}
+
+	newSession := func(t *testing.T, replies []*pb.QueryJobsInfoReply) (*utils.Session, *recorder) {
+		t.Helper()
+		r := &recorder{replies: replies}
+		session, err := utils.OpenSession(t.Context(), serveController(t, r))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = session.Close() })
+		return session, r
+	}
+
+	t.Run("waits for active child after parent cancellation", func(t *testing.T) {
+		session, r := newSession(t, []*pb.QueryJobsInfoReply{
+			{Ok: true, JobInfoList: []*pb.JobInfo{parentCancelled, childRunning}},
+			{Ok: true, JobInfoList: []*pb.JobInfo{parentCancelled, childKilled}},
+		})
+		code, err := waitJob(t.Context(), session, 97, spec)
+		if err != nil || code != 1 || r.queries != 2 {
+			t.Fatalf("code=%d err=%v queries=%d, want code=1 err=nil queries=2", code, err, r.queries)
+		}
+	})
+
+	t.Run("rejects truncated reply before deciding parent completion", func(t *testing.T) {
+		session, _ := newSession(t, []*pb.QueryJobsInfoReply{
+			{Ok: true, HasMore: true, JobInfoList: []*pb.JobInfo{parentCancelled}},
+		})
+		if _, err := waitJob(t.Context(), session, 97, spec); err == nil || !strings.Contains(err.Error(), "Incomplete status query") {
+			t.Fatalf("err=%v, want incomplete status query error", err)
+		}
+	})
+
+	t.Run("retries transient query error and fails permanent error", func(t *testing.T) {
+		orig := waitPollInterval
+		waitPollInterval = 10 * time.Millisecond
+		t.Cleanup(func() { waitPollInterval = orig })
+
+		r := &recorder{
+			errs:    []error{status.Error(codes.Unavailable, "ctld restarting"), nil},
+			replies: []*pb.QueryJobsInfoReply{nil, {Ok: true, JobInfoList: []*pb.JobInfo{{JobId: 97, Status: pb.JobStatus_Failed, ExitCode: 7}}}},
+		}
+		session, err := utils.OpenSession(t.Context(), serveController(t, r))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = session.Close() })
+		code, err := waitJob(t.Context(), session, 97, nil)
+		if err != nil || code != 7 || r.queries != 2 {
+			t.Fatalf("transient retry: code=%d err=%v queries=%d", code, err, r.queries)
+		}
+
+		rPerm := &recorder{errs: []error{status.Error(codes.PermissionDenied, "forbidden")}}
+		sessionPerm, err := utils.OpenSession(t.Context(), serveController(t, rPerm))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sessionPerm.Close() })
+		if _, err := waitJob(t.Context(), sessionPerm, 97, nil); status.Code(err) != codes.PermissionDenied || rPerm.queries != 1 {
+			t.Fatalf("permanent error: err=%v queries=%d", err, rPerm.queries)
+		}
+	})
+}
+
+func TestOverriddenInvalidOptionsAndRelativeScriptWithChdir(t *testing.T) {
+	r := &recorder{jobs: make(chan *pb.JobToCtld, 4)}
+	cfg := serveController(t, r)
+	root := t.TempDir()
+	submitDir := filepath.Join(root, "submit")
+	workDir := filepath.Join(root, "work")
+	for _, d := range []string{filepath.Join(submitDir, "sub"), filepath.Join(workDir, "sub")} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("overridden invalid directive fails before RPC", func(t *testing.T) {
+		badScript := filepath.Join(root, "bad-time.sh")
+		if err := os.WriteFile(badScript, []byte("#!/bin/sh\n#SBATCH --time=bad\ntrue\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, diag bytes.Buffer
+		code := execute(t.Context(), cfg, []string{"sbatch", "-t", "1", badScript}, nil, strings.NewReader(""), &out, &diag)
+		if code != 255 || !strings.Contains(diag.String(), "Invalid --time specification") || len(r.jobs) != 0 {
+			t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+		}
+	})
+
+	t.Run("overridden valid syntax capability option succeeds", func(t *testing.T) {
+		capScript := filepath.Join(root, "mem0.sh")
+		if err := os.WriteFile(capScript, []byte("#!/bin/sh\n#SBATCH --mem=0\ntrue\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, diag bytes.Buffer
+		code := execute(t.Context(), cfg, []string{"sbatch", "--mem=32M", capScript}, nil, strings.NewReader(""), &out, &diag)
+		if code != 0 || diag.Len() != 0 || len(r.jobs) != 1 {
+			t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+		}
+		<-r.jobs
+	})
+
+	t.Run("relative script lookup matches Slurm search_path with -D", func(t *testing.T) {
+		files := map[string]string{
+			filepath.Join(submitDir, "job.sh"):        "#!/bin/sh\necho from-submit-dot\n",
+			filepath.Join(workDir, "job.sh"):          "#!/bin/sh\necho from-work-dot\n",
+			filepath.Join(submitDir, "sub", "job.sh"): "#!/bin/sh\necho from-submit-sub\n",
+			filepath.Join(workDir, "sub", "job.sh"):   "#!/bin/sh\necho from-work-sub\n",
+		}
+		for p, content := range files {
+			if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+		if err := os.Chdir(submitDir); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ arg, wantBody string }{
+			{"./job.sh", "from-submit-dot"},
+			{"job.sh", "from-work-dot"},
+			{"sub/job.sh", "from-work-sub"},
+		} {
+			var out, diag bytes.Buffer
+			code := execute(t.Context(), cfg, []string{"sbatch", "-D", workDir, tc.arg}, nil, strings.NewReader(""), &out, &diag)
+			if code != 0 || len(r.jobs) != 1 {
+				t.Fatalf("%s: code=%d diag=%q", tc.arg, code, diag.String())
+			}
+			j := <-r.jobs
+			if !strings.Contains(j.ShScript, tc.wantBody) {
+				t.Fatalf("%s: script=%q want substring %q", tc.arg, j.ShScript, tc.wantBody)
+			}
+		}
+	})
+}
+
+func TestScriptDirectivesChdirAndSignal(t *testing.T) {
+	r := &recorder{jobs: make(chan *pb.JobToCtld, 4)}
+	cfg := serveController(t, r)
+	root := t.TempDir()
+	submitDir := filepath.Join(root, "submit")
+	absoluteDir := filepath.Join(root, "abs")
+	if err := os.MkdirAll(submitDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(submitDir); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(root, "directive.sh")
+
+	for _, tc := range []struct {
+		name      string
+		directive string
+		args      []string
+		wantCwd   string
+		wantOut   string
+	}{
+		{"dot", "#SBATCH --chdir=.\n#SBATCH -o rel.out", nil, submitDir, filepath.Join(submitDir, "rel.out")},
+		{"relative", "#SBATCH --chdir=results\n#SBATCH -o rel.out", nil, filepath.Join(submitDir, "results"), filepath.Join(submitDir, "results", "rel.out")},
+		{"parent", "#SBATCH --chdir=../results", nil, filepath.Join(root, "results"), "slurm-%j.out"},
+		{"absolute", "#SBATCH --chdir=" + absoluteDir, nil, absoluteDir, "slurm-%j.out"},
+		{"cli_overrides_script", "#SBATCH --chdir=" + absoluteDir, []string{"-D", "results"}, filepath.Join(submitDir, "results"), "slurm-%j.out"},
+	} {
+		t.Run("chdir/"+tc.name, func(t *testing.T) {
+			if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\n"+tc.directive+"\npwd\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var out, diag bytes.Buffer
+			code := execute(t.Context(), cfg, append(append([]string{"sbatch"}, tc.args...), scriptPath), nil, strings.NewReader(""), &out, &diag)
+			if code != 0 || diag.Len() != 0 || len(r.jobs) != 1 {
+				t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+			}
+			j := <-r.jobs
+			if j.Cwd != tc.wantCwd || j.SubmitDir != submitDir || j.GetIoMeta().GetOutputFilePattern() != tc.wantOut {
+				t.Fatalf("cwd=%q submitDir=%q out=%q, want %q / %q / %q", j.Cwd, j.SubmitDir, j.GetIoMeta().GetOutputFilePattern(), tc.wantCwd, submitDir, tc.wantOut)
+			}
+		})
+	}
+
+	t.Run("signal_valid_override_and_invalid", func(t *testing.T) {
+		if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\n#SBATCH --signal=B:USR1@0\ntrue\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, diag bytes.Buffer
+		if code := execute(t.Context(), cfg, []string{"sbatch", scriptPath}, nil, strings.NewReader(""), &out, &diag); code != 0 || len(r.jobs) != 1 {
+			t.Fatalf("script signal: code=%d diag=%q", code, diag.String())
+		}
+		if j := <-r.jobs; len(j.Signals) != 1 || j.Signals[0].SignalTime != 0 {
+			t.Fatalf("script signals=%v", j.Signals)
+		}
+
+		out.Reset()
+		diag.Reset()
+		if code := execute(t.Context(), cfg, []string{"sbatch", "--signal=R:64@65535", scriptPath}, nil, strings.NewReader(""), &out, &diag); code != 0 || len(r.jobs) != 1 {
+			t.Fatalf("cli override signal: code=%d diag=%q", code, diag.String())
+		}
+		if j := <-r.jobs; len(j.Signals) != 1 || j.Signals[0].SignalTime != 65535 {
+			t.Fatalf("cli override signals=%v", j.Signals)
+		}
+
+		if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\n#SBATCH --signal=R:USR1@65536\ntrue\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		diag.Reset()
+		if code := execute(t.Context(), cfg, []string{"sbatch", "--signal=USR1", scriptPath}, nil, strings.NewReader(""), &out, &diag); code != 1 || !strings.Contains(diag.String(), "Invalid --signal") || len(r.jobs) != 0 {
+			t.Fatalf("invalid script signal: code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+		}
+	})
+}

@@ -204,8 +204,10 @@ Expected output:
 ```
 cranesched-client_2.0.0_amd64.rpm
 cranesched-plugin_2.0.0_amd64.rpm
+cranesched-slurm-compat_2.0.0_amd64.rpm
 cranesched-client_2.0.0_amd64.deb
 cranesched-plugin_2.0.0_amd64.deb
+cranesched-slurm-compat_2.0.0_amd64.deb
 ```
 
 The package version is determined by the `VERSION` file in the repository root.
@@ -236,9 +238,9 @@ After generating the packages, follow the [Frontend Components Deployment Guide]
 
 ## Slurm-compatible commands
 
-The optional `cranesched-slurm-compat` RPM/DEB installs `sinfo` and `squeue`. Install this package only where the Crane implementation of the Slurm command name is required. It is separate from `cranesched-client`. All packages are built from the same product version.
+The optional `cranesched-slurm-compat` RPM/DEB installs `sinfo`, `squeue` and `sbatch`. Install this package only where the Crane implementation of the Slurm command name is required. It is separate from `cranesched-client`. All packages are built from the same product version.
 
-When upgrading a host configured with the old `alias squeue='cwrapper squeue'`, remove that line from `/etc/profile.d/cwrapper.sh`. Start a new login shell or run `unalias squeue` in each existing shell so that `squeue` invokes `/usr/bin/squeue`.
+When upgrading a host that configured `cwrapper` aliases in `/etc/profile.d/cwrapper.sh` for migrated commands (`sinfo`, `squeue`, `sbatch`), remove those lines and start a new login shell (or run `unalias`) so the standalone binaries under `/usr/bin/` are invoked directly.
 
 Service templates are read from the root `etc/`; CNI samples come from `etc/cni/` and package licenses from the root `LICENSE`. Run GoReleaser from `go/`; outputs remain in `go/build/dist/`. Official plugin YAML examples are in `etc/plugins/` and are supplied as deployment examples rather than automatically installed configuration.
 

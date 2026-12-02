@@ -358,9 +358,9 @@ In a batch script, `SLURM_NTASKS` describes the full job allocation while the sc
 
 ```bash
 #!/bin/bash
-#SBATCH --job-name=test_job
-#SBATCH --nodes=2
-#SBATCH --time=01:00:00
+#CBATCH --job-name=test_job
+#CBATCH --nodes=2
+#CBATCH --time=01:00:00
 
 echo "Job ID: $CRANE_JOB_ID"
 echo "Array Job ID: ${CRANE_ARRAY_JOB_ID:-N/A}"
