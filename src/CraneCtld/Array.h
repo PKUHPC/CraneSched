@@ -19,6 +19,7 @@
 #pragma once
 
 #include "CtldPublicDefs.h"
+#include "Database/EmbeddedDbClient.h"
 // Precompiled header comes first!
 
 #include <absl/container/flat_hash_map.h>
@@ -111,6 +112,9 @@ class ArrayMeta {
   bool has_any_materialized_{false};
   absl::flat_hash_map<array_task_id_t, job_id_t> child_job_id_by_task_id_;
   absl::flat_hash_set<job_id_t> unfinished_child_job_ids_;
+  std::unordered_map<array_task_id_t,
+                     std::pair<crane::grpc::JobStatus, uint32_t>>
+      terminal_results_;
   bool parent_start_event_triggered_{false};
   std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
       terminal_status_override_;
@@ -176,6 +180,9 @@ class ArrayManager {
   ArrayManager() = default;
 
   void RegisterParent(JobInCtld* parent);
+  bool RestoreArrayChildren(
+      const std::vector<EmbeddedDbClient::ArrayChildResult>& results,
+      const std::vector<JobInCtld*>& pending_children);
   CraneExpected<void> BindRecoveredRunningChildrenForParent(
       job_id_t array_job_id, const std::vector<JobInCtld*>& children);
   CraneExpected<void> TrackRecoveredTerminalChild(JobInCtld* child);
@@ -238,6 +245,16 @@ class ArrayManager {
   JobIdSelectorResolution ResolveJobIdSelector(
       const crane::grpc::JobIdSelector& selector) const;
 
+  // Called under the pending map lock. Stage parent settlement alongside the
+  // last child, then publish array progress and release quota after the write.
+  bool CommitTerminal(EmbeddedDbClient::TerminalBatch& batch,
+                      const std::unordered_set<JobInCtld*>& finished_jobs,
+                      const std::vector<job_id_t>& cancelled_parents,
+                      std::vector<FinalizedArrayParent>* finalized,
+                      bool recover = false);
+  static void CallPluginHookForFinalParents_(
+      const std::vector<FinalizedArrayParent>& parents);
+
   // Persistence / plugin hooks for final array parents.
   static void ProcessFinalParents(
       const std::vector<FinalizedArrayParent>& parents);
@@ -259,11 +276,6 @@ class ArrayManager {
 
   static crane::grpc::JobInEmbeddedDb BuildFinalParentRecord_(
       const JobInCtld& array_parent);
-  static void CallPluginHookForFinalParents_(
-      const std::vector<FinalizedArrayParent>& parents);
-  static void PersistAndTransferParentsToMongodb_(
-      const std::vector<FinalizedArrayParent>& parents);
-
   absl::flat_hash_map<job_id_t, std::unique_ptr<ArrayMeta>> m_metas_;
 };
 

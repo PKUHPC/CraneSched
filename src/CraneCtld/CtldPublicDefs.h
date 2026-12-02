@@ -605,6 +605,18 @@ struct StepInCtld;
 using StepInteractiveMeta = InteractiveMeta;
 
 struct StepStatusChangeContext {
+  // The scheduler publishes external effects after the RocksDB checkpoint.
+  std::vector<std::function<void()>>* deferred_effects{nullptr};
+  void AfterCommit(std::function<void()> fn) {
+    if (deferred_effects)
+      deferred_effects->push_back(std::move(fn));
+    else
+      fn();
+  }
+  template <typename F, typename Arg>
+  void Notify(F fn, Arg arg) {
+    AfterCommit([fn = std::move(fn), arg = std::move(arg)] { fn(arg); });
+  }
   /* ------------------------------ steps ------------------------------ */
 
   // Step to alloc
@@ -647,7 +659,7 @@ struct StepStatusChangeContext {
                                               bool jobs_checkpointed) const;
 
   // Jobs whose primary steps need batch AppendSteps after the main loop.
-  std::vector<JobInCtld*> pending_append_steps_jobs;
+  std::vector<StepInCtld*> new_primaries;
 
   // Jobs to requeue (collected during status change, processed after lock
   // release)
@@ -776,7 +788,10 @@ struct StepInCtld {
   void SetStepDbId(step_db_id_t id);
   step_db_id_t StepDbId() const { return m_step_db_id_; }
 
+  void SetJobDbId(job_db_id_t id) { m_runtime_attr_.set_job_db_id(id); }
   void SetRequeueCount(std::int32_t count);
+  void ApplyConfigurationReport(const crane::grpc::RuntimeAttrOfStep& next);
+  void RestoreStatusChange(const crane::grpc::RuntimeAttrOfStep& saved);
   std::int32_t RequeueCount() const { return m_requeue_count_; }
 
   void SetAllocatedRes(const ResourceV3& res);
@@ -839,6 +854,10 @@ struct StepInCtld {
     req_total_res_view = std::move(value);
     *m_runtime_attr_.mutable_requested_gres() =
         ToGrpcGresMap(req_total_res_view.GetGresMap());
+    m_runtime_attr_.set_requested_cpu_raw(
+        req_total_res_view.GetCpuCount().raw_value());
+    m_runtime_attr_.set_requested_memory_bytes(
+        req_total_res_view.GetMemoryBytes());
   }
 
   crane::grpc::RuntimeAttrOfStep const& RuntimeAttr() const {
@@ -1139,8 +1158,6 @@ struct JobInCtld {
   // Persisted to the database via RuntimeAttr.
   absl::Time suspend_time{absl::InfinitePast()};
 
-  bool array_parent_started{false};
-
   // Helper function
  public:
   // =================== Get Attr ==================
@@ -1171,10 +1188,19 @@ struct JobInCtld {
   crane::grpc::JobToCtld const& JobToCtld() const { return job_to_ctld; }
   crane::grpc::JobToCtld* MutableJobToCtld() { return &job_to_ctld; }
 
+  void SetAccountingWckey() {
+    runtime_attr.set_resolved_wckey(wckey);
+    runtime_attr.set_using_default_wckey(using_default_wckey);
+  }
+
   void SetReqTotalResView(ResourceView value) {
     req_total_res_view = std::move(value);
     *runtime_attr.mutable_requested_gres() =
         ToGrpcGresMap(req_total_res_view.GetGresMap());
+    runtime_attr.set_requested_cpu_raw(
+        req_total_res_view.GetCpuCount().raw_value());
+    runtime_attr.set_requested_memory_bytes(
+        req_total_res_view.GetMemoryBytes());
   }
 
   crane::grpc::RuntimeAttrOfJob const& RuntimeAttr() const {
@@ -1263,13 +1289,23 @@ struct JobInCtld {
       const std::vector<crane::grpc::StepInEmbeddedDb>& steps);
   bool RequeueEligible() const;
   bool ShouldRequeue() const;
-  void ResetForRequeue();
+  void ResetForRequeue(absl::Time submitted = absl::Now());
+  crane::grpc::RuntimeAttrOfJob RequeueSuccessor(absl::Time submitted) const;
+  std::function<void()> SaveStatusChange();
+  void ReturnDetachedStep(std::unique_ptr<StepInCtld> step);
 
   // Array job tracking accessors
   bool ArrayMaterializationComplete() const;
   void SetArrayMaterializationComplete(bool complete);
-  void SetArrayParentStarted(bool started) { array_parent_started = started; }
-  bool IsArrayParentStarted() const { return array_parent_started; }
+  void SetArrayParentStarted(bool started) {
+    runtime_attr.set_array_parent_started(started);
+  }
+  void SetArrayParentDbId(job_db_id_t id) {
+    runtime_attr.set_array_parent_db_id(id);
+  }
+  bool IsArrayParentStarted() const {
+    return runtime_attr.array_parent_started();
+  }
 
   void SetArrayTaskIdentity(job_id_t array_job_id, array_task_id_t task_id);
   [[nodiscard]] std::optional<job_id_t> ArrayJobId() const {

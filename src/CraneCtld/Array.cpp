@@ -68,7 +68,9 @@ uint32_t TaskIdByIndex(const crane::grpc::ArraySpec& array_spec,
 // ArrayMeta
 // ----------------------------------------------------------------------------
 
-ArrayMeta::ArrayMeta(JobInCtld* parent_job) : parent_job_(parent_job) {
+ArrayMeta::ArrayMeta(JobInCtld* parent_job)
+    : parent_job_(parent_job),
+      parent_start_event_triggered_(parent_job->IsArrayParentStarted()) {
   CRANE_ASSERT(parent_job_ != nullptr);
 }
 
@@ -163,6 +165,7 @@ std::unique_ptr<JobInCtld> ArrayMeta::BuildChild(
   child->SetFieldsByJobToCtld(child_job_to_ctld);
   child->SetStatus(crane::grpc::Pending);
   child->SetArrayTaskIdentity(parent_job_->JobId(), task_id);
+  child->SetArrayParentDbId(parent_job_->JobDbId());
   child->SetUsername(parent_job_->Username());
   child->SetQos(parent_job_->qos);
   child->SetTimeLimit(parent_job_->time_limit);
@@ -365,20 +368,11 @@ std::pair<crane::grpc::JobStatus, uint32_t> ArrayManager::BuildAggregateResult_(
                                  &any_failed, &max_exit_code);
   }
 
-  auto aggregate_info = g_db_client->FetchArrayTaskAggregateInfo(array_job_id);
-  if (!aggregate_info.has_value()) {
-    return {BuildArrayAggregateStatus(any_cancelled, any_exceed_time_limit,
-                                      any_out_of_memory, any_failed),
-            max_exit_code};
+  for (const auto& [task, outcome] : meta.terminal_results_) {
+    MergeArrayTaskTerminalStatus(outcome.first, outcome.second, &any_cancelled,
+                                 &any_exceed_time_limit, &any_out_of_memory,
+                                 &any_failed, &max_exit_code);
   }
-
-  max_exit_code = std::max(max_exit_code, aggregate_info->max_exit_code);
-  any_cancelled = any_cancelled || aggregate_info->any_cancelled;
-  any_exceed_time_limit =
-      any_exceed_time_limit || aggregate_info->any_exceed_time_limit;
-  any_out_of_memory = any_out_of_memory || aggregate_info->any_out_of_memory;
-  any_failed = any_failed || aggregate_info->any_failed;
-
   return {BuildArrayAggregateStatus(any_cancelled, any_exceed_time_limit,
                                     any_out_of_memory, any_failed),
           max_exit_code};
@@ -447,6 +441,30 @@ void ArrayManager::RegisterParent(JobInCtld* parent) {
   }
 
   m_metas_[parent_id] = std::move(meta);
+}
+
+bool ArrayManager::RestoreArrayChildren(
+    const std::vector<EmbeddedDbClient::ArrayChildResult>& results,
+    const std::vector<JobInCtld*>& pending_children) {
+  for (const auto& row : results) {
+    auto* meta = FindMeta_(row.parent_id);
+    if (!meta || meta->Parent().JobDbId() != row.parent_db_id) return false;
+    meta->TrackMaterialized(row.task_id, row.child_id);
+    meta->terminal_results_[row.task_id] = {row.status, row.exit_code};
+    if (row.start_time > 0) {
+      meta->parent_start_event_triggered_ = true;
+      meta->MutableParent().SetArrayParentStarted(true);
+    }
+  }
+  for (auto* child : pending_children) {
+    auto* meta = FindMeta_(*child->ArrayJobId());
+    if (!meta ||
+        meta->Parent().JobDbId() != child->RuntimeAttr().array_parent_db_id())
+      return false;
+    meta->TrackMaterialized(child);
+    meta->TrackUnfinishedChild(child->JobId());
+  }
+  return true;
 }
 
 CraneExpected<void> ArrayManager::BindRecoveredRunningChildrenForParent(
@@ -685,6 +703,8 @@ std::vector<ArrayManager::FinalizedArrayParent> ArrayManager::OnChildTerminal(
                child->ArrayJobId().has_value());
   auto* meta = FindMeta_(child->ArrayJobId().value());
   if (meta == nullptr) return final_parents;
+  meta->terminal_results_[*child->ArrayTaskId()] = {child->Status(),
+                                                    child->ExitCode()};
   meta->OnChildTerminal(child->JobId());
   TryFinalizeParentNoLock_(meta, &final_parents, final_jobs);
   return final_parents;
@@ -846,45 +866,91 @@ void ArrayManager::CallPluginHookForFinalParents_(
   g_plugin_client->EndHookAsync(std::move(jobs_post_comp));
 }
 
-void ArrayManager::PersistAndTransferParentsToMongodb_(
-    const std::vector<FinalizedArrayParent>& parents) {
-  if (parents.empty()) return;
-
-  txn_id_t txn_id;
-  g_embedded_db_client->BeginVariableDbTransaction(&txn_id);
-  for (const auto& parent : parents) {
-    if (parent.parent_job == nullptr) continue;
-    if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(
-            txn_id, parent.parent_job->JobDbId(),
-            parent.parent_job->RuntimeAttr()))
-      CRANE_ERROR(
-          "Failed to call UpdateRuntimeAttrOfJob() for array parent #{}",
-          parent.parent_job->JobId());
+bool ArrayManager::CommitTerminal(
+    EmbeddedDbClient::TerminalBatch& batch,
+    const std::unordered_set<JobInCtld*>& finished_jobs,
+    const std::vector<job_id_t>& cancelled_parents,
+    std::vector<FinalizedArrayParent>* finalized, bool recover) {
+  struct Settlement {
+    std::vector<JobInCtld*> children;
+    std::optional<crane::grpc::RuntimeAttrOfJob> parent;
+    bool finalize{false};
+  };
+  std::unordered_map<job_id_t, Settlement> changes;
+  for (auto* job : finished_jobs) {
+    if (auto parent = job->ArrayJobId())
+      changes[*parent].children.push_back(job);
   }
-  g_embedded_db_client->CommitVariableDbTransaction(txn_id);
-
-  for (const auto& parent : parents) {
-    if (parent.parent_job == nullptr) continue;
-    auto record = BuildFinalParentRecord_(*parent.parent_job);
-    if (!g_db_client->InsertRecoveredJob(record))
-      CRANE_ERROR("Failed to insert array parent #{} into MongoDB",
-                  parent.parent_job->JobId());
+  for (auto id : cancelled_parents) changes.try_emplace(id);
+  if (recover) {
+    for (const auto& [id, meta] : m_metas_) changes.try_emplace(id);
   }
-
-  std::unordered_map<job_id_t, job_db_id_t> db_ids;
-  for (const auto& parent : parents) {
-    if (parent.parent_job == nullptr) continue;
-    db_ids[parent.parent_job->JobId()] = parent.parent_job->JobDbId();
+  const auto now = absl::Now();
+  for (auto& [id, change] : changes) {
+    auto* meta = FindMeta_(id);
+    if (!meta) {
+      if (change.children.empty()) continue;
+      CRANE_ERROR("Cannot settle array child for missing parent #{}", id);
+      return false;
+    }
+    auto& parent = meta->MutableParent();
+    size_t ending = 0;
+    for (auto* child : change.children) {
+      if (meta->UnfinishedChildJobIds().contains(child->JobId())) ++ending;
+    }
+    change.finalize = ArrayMaterializationComplete_(parent) &&
+                      ending == meta->UnfinishedChildCount();
+    if (!change.finalize && !meta->TerminalStatusOverride()) continue;
+    auto record = BuildFinalParentRecord_(parent);
+    auto* attr = record.mutable_runtime_attr();
+    auto [status, code] = BuildAggregateResult_(*meta, finished_jobs);
+    if (!IsFinishedStepStatus(parent.Status())) {
+      attr->set_status(status);
+      attr->set_exit_code(code);
+      attr->mutable_end_time()->set_seconds(absl::ToUnixSeconds(now));
+      if (!meta->ParentStartEventTriggered() &&
+          (meta->TerminalStatusOverride() ||
+           status == crane::grpc::Cancelled)) {
+        attr->set_array_parent_started(true);
+        *attr->mutable_start_time() = attr->end_time();
+      }
+    }
+    change.parent = *attr;
+    if (change.finalize)
+      batch.jobs.push_back(std::move(record));
+    else
+      batch.active_jobs.push_back(*attr);
   }
-  if (!g_embedded_db_client->PurgeEndedJobs(db_ids))
-    CRANE_ERROR(
-        "Failed to call g_embedded_db_client->PurgeEndedJobs() "
-        "for final array parents");
+  if (!g_embedded_db_client->CommitTerminal(batch)) return false;
+  for (const auto& [id, change] : changes) {
+    auto* meta = FindMeta_(id);
+    if (!meta) continue;
+    for (auto* child : change.children) {
+      meta->terminal_results_[*child->ArrayTaskId()] = {child->Status(),
+                                                        child->ExitCode()};
+      meta->OnChildTerminal(child->JobId());
+    }
+    if (!change.parent) continue;
+    auto& parent = meta->MutableParent();
+    const auto& attr = *change.parent;
+    if (attr.array_parent_started() && !meta->ParentStartEventTriggered())
+      meta->MarkParentStarted(
+          absl::FromUnixSeconds(attr.start_time().seconds()));
+    parent.SetStatus(attr.status());
+    parent.SetExitCode(attr.exit_code());
+    parent.SetEndTimeByUnixSecond(attr.end_time().seconds());
+    if (!change.finalize) continue;
+    parent.TriggerTerminalDependencyEvents(parent.EndTime());
+    g_account_meta_container->FreeMetaSubmitResource(
+        parent, ArrayUtil::EffectiveRunLimit(parent.JobToCtld().array_spec()));
+    finalized->push_back({nullptr, id});
+    m_metas_.erase(id);
+  }
+  return true;
 }
 
 void ArrayManager::ProcessFinalParents(
     const std::vector<FinalizedArrayParent>& parents) {
-  PersistAndTransferParentsToMongodb_(parents);
   CallPluginHookForFinalParents_(parents);
 }
 

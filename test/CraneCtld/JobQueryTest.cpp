@@ -1113,12 +1113,14 @@ class CforedStreamTest : public ::testing::Test {
   class FaultStore : public RocksDbEmbeddedStore {
    public:
     bool fail_write{false};
+    bool fail_next_checkpoint{false};
+    size_t checkpoint_attempts{};
     std::function<void()> before_store;
-    bool UpdateRuntimeAttrOfStep(
-        txn_id_t txn, db_id_t id,
-        const crane::grpc::RuntimeAttrOfStep& attr) override {
+    bool CommitTerminal(const TerminalBatch& batch) override {
+      ++checkpoint_attempts;
       if (auto hook = std::exchange(before_store, {})) hook();
-      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfStep(txn, id, attr);
+      if (std::exchange(fail_next_checkpoint, false)) return false;
+      return RocksDbEmbeddedStore::CommitTerminal(batch);
     }
     bool UpdateRuntimeAttrOfStepIfExists(
         txn_id_t txn, db_id_t id,
@@ -1175,6 +1177,14 @@ class CforedStreamTest : public ::testing::Test {
     scheduler.CleanJobStatusChangeQueueCb_();
   }
 
+  void RetryStatus(bool interval_elapsed) {
+    if (interval_elapsed) g_job_scheduler->m_status_retry_after_ = {};
+    g_job_scheduler->CleanJobStatusChangeQueueCb_();
+  }
+  size_t QueuedStatusCount() const {
+    return g_job_scheduler->m_job_status_change_queue_size_.load();
+  }
+
   bool JobMapsAvailable() {
     auto& scheduler = *g_job_scheduler;
     if (!scheduler.m_pending_job_map_mtx_.TryLock()) return false;
@@ -1190,6 +1200,30 @@ class CforedStreamTest : public ::testing::Test {
   std::unique_ptr<grpc::Server> server_;
   std::unique_ptr<crane::grpc::CraneCtldForInternal::Stub> stub_;
 };
+
+TEST_F(CforedStreamTest, FailedPartialReportRetriesWithoutNodeResend) {
+  auto* step = InstallConfiguringStep();
+  const auto before = step->RuntimeAttr().SerializeAsString();
+  auto* store = InjectFault();
+  store->before_store = [&] {
+    EXPECT_EQ(step->RuntimeAttr().SerializeAsString(), before);
+  };
+  store->fail_next_checkpoint = true;
+  PersistPartialStatus();
+  EXPECT_EQ(step->RuntimeAttr().SerializeAsString(), before);
+  EXPECT_EQ(QueuedStatusCount(), 1U);
+  RetryStatus(false);
+  EXPECT_EQ(store->checkpoint_attempts, 1U);
+  RetryStatus(true);
+  EXPECT_EQ(store->checkpoint_attempts, 2U);
+  EXPECT_EQ(QueuedStatusCount(), 0U);
+  crane::grpc::StepInEmbeddedDb stored;
+  ASSERT_TRUE(store->FetchStepDataInDb(0, step->StepDbId(), &stored));
+  ASSERT_EQ(stored.runtime_attr().configuring_nodes_size(), 1);
+  EXPECT_EQ(stored.runtime_attr().configuring_nodes(0), "b");
+  ASSERT_EQ(step->RuntimeAttr().completing_nodes_size(), 1);
+  EXPECT_EQ(step->RuntimeAttr().completing_nodes(0), "a");
+}
 
 TEST_F(CforedStreamTest, CompletionWaitsForOlderStatusWrite) {
   auto* step = InstallConfiguringStep();

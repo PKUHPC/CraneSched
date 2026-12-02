@@ -365,90 +365,56 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
  protected:
   class FailingStore : public RocksDbEmbeddedStore {
    public:
-    bool fail_reset{false};
-    bool fail_pending{false};
-    bool failed{false};
-
-    bool ResetJobStepIdCounter(job_id_t job_id) override {
-      if (std::exchange(fail_reset, false)) {
-        failed = true;
-        return false;
-      }
-      return RocksDbEmbeddedStore::ResetJobStepIdCounter(job_id);
-    }
-    bool UpdateRuntimeAttrOfJob(
-        txn_id_t txn, db_id_t id,
-        const crane::grpc::RuntimeAttrOfJob& attr) override {
-      if (std::exchange(fail_pending, false)) {
-        failed = true;
-        return false;
-      }
-      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfJob(txn, id, attr);
+    bool fail_commit{false};
+    bool CommitTerminal(const TerminalBatch& batch) override {
+      if (std::exchange(fail_commit, false)) return false;
+      return RocksDbEmbeddedStore::CommitTerminal(batch);
     }
   };
 
-  void ExerciseFailedRequeue(bool fail_counter_reset) {
+  void ExerciseFailedRequeue(bool parent_deadline) {
     auto& scheduler = *g_job_scheduler;
     auto* parent = MakeParent(scheduler);
-    const auto parent_id = parent->JobId();
     auto& arrays = *scheduler.m_array_manager_;
     auto child = arrays.MaterializeChildForAllocation(parent, absl::Now());
-    ASSERT_NE(child, nullptr);
-    const auto child_id = child->JobId();
-    const auto child_db_id = child->JobDbId();
+    ASSERT_TRUE(child);
     child->SetCranedIds({"node0"});
+    child->SetStatus(crane::grpc::Running);
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, child->JobDbId(), child->RuntimeAttr()));
     child->SetStatus(crane::grpc::Failed);
     child->SetExitCode(17);
-    child->SetStartTime(absl::FromUnixSeconds(100));
-    child->SetEndTime(absl::FromUnixSeconds(120));
-    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
-        0, child_db_id, child->RuntimeAttr()));
-    const auto terminal_attr = child->RuntimeAttr();
-
-    auto step = std::make_unique<CommonStepInCtld>();
-    step->job = child.get();
-    step->job_id = child_id;
-    ASSERT_TRUE(g_embedded_db_client->AppendSteps({step.get()}));
-    auto* fault = static_cast<FailingStore*>(g_embedded_db_client.get());
-    fault->fail_reset = fail_counter_reset;
-    fault->fail_pending = !fail_counter_reset;
-
-    // Cover a recorded result before the drop and a later explicit cancel.
-    if (!fail_counter_reset)
-      arrays.RecordParentTerminalResult(parent_id, crane::grpc::Deadline,
+    if (parent_deadline)
+      arrays.RecordParentTerminalResult(parent->JobId(), crane::grpc::Deadline,
                                         ExitCode::EC_REACHED_DEADLINE);
-    std::vector<std::unique_ptr<JobInCtld>> jobs;
-    jobs.emplace_back(std::move(child));
-    auto final_parents = scheduler.ResetAndRequeueJobs_(jobs);
-    EXPECT_TRUE(fault->failed);
-    ASSERT_NE(jobs.front(), nullptr);
-    EXPECT_EQ(jobs.front()->RuntimeAttr().SerializeAsString(),
-              terminal_attr.SerializeAsString());
-    EXPECT_TRUE(arrays.UnfinishedChildJobIdsForParent(parent_id).empty());
-    EXPECT_FALSE(scheduler.m_pending_job_map_.contains(child_id));
+    EmbeddedDbClient::TerminalBatch batch;
+    crane::grpc::JobInEmbeddedDb snapshot;
+    *snapshot.mutable_job_to_ctld() = child->JobToCtld();
+    *snapshot.mutable_runtime_attr() = child->RuntimeAttr();
+    batch.jobs.push_back(snapshot);
+    batch.successors.emplace(child->JobDbId(),
+                             child->RequeueSuccessor(absl::Now()));
+    std::vector<ArrayManager::FinalizedArrayParent> finalized;
+    static_cast<FailingStore*>(g_embedded_db_client.get())->fail_commit = true;
+    EXPECT_FALSE(arrays.CommitTerminal(batch, {}, {}, &finalized));
     crane::grpc::JobInEmbeddedDb stored;
-    EXPECT_FALSE(
-        g_embedded_db_client->FetchJobDataInDb(0, child_db_id, &stored));
-    if (fail_counter_reset) {
-      EXPECT_TRUE(final_parents.empty());
-      EXPECT_TRUE(arrays.IsRegisteredParent(parent_id));
-      ExpectSubmitSlots(*parent, 1);
-      arrays.RecordParentTerminalResult(parent_id, crane::grpc::Cancelled,
-                                        ExitCode::EC_TERMINATED);
-      auto result = arrays.ApplyParentTerminalResult(parent_id, absl::Now());
-      final_parents = std::move(result.final_parents);
-      absl::MutexLock guard(&scheduler.m_pending_job_map_mtx_);
-      scheduler.SpliceFinalArrayParentsFromPendingMapNoLock_(final_parents);
-    }
-    ASSERT_EQ(final_parents.size(), 1U);
-    ASSERT_NE(final_parents.front().parent_job, nullptr);
-    EXPECT_EQ(final_parents.front().array_job_id, parent_id);
-    EXPECT_EQ(parent->Status(), fail_counter_reset ? crane::grpc::Cancelled
-                                                   : crane::grpc::Deadline);
-    EXPECT_FALSE(arrays.IsRegisteredParent(parent_id));
-    EXPECT_FALSE(scheduler.m_pending_job_map_.contains(parent_id));
-    ExpectSubmitSlots(*parent, 0);
-    EXPECT_FALSE(g_account_meta_container->UserHasJob(parent->Username()));
+    ASSERT_TRUE(
+        g_embedded_db_client->FetchJobDataInDb(0, child->JobDbId(), &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Running);
+    EXPECT_TRUE(finalized.empty());
+    std::vector<EmbeddedDbClient::OutboxEntry> outbox;
+    ASSERT_TRUE(g_embedded_db_client->ReadOutbox("", 10, &outbox));
+    EXPECT_TRUE(outbox.empty());
+    ASSERT_TRUE(arrays.CommitTerminal(batch, {}, {}, &finalized));
+    ASSERT_TRUE(
+        g_embedded_db_client->FetchJobDataInDb(0, child->JobDbId(), &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Pending);
+    EXPECT_EQ(stored.runtime_attr().requeue_count(), 1);
+    ASSERT_TRUE(g_embedded_db_client->ReadOutbox("", 10, &outbox));
+    EXPECT_EQ(outbox.size(), 1);
+    EXPECT_TRUE(finalized.empty());
+    EXPECT_EQ(arrays.UnfinishedChildJobIdsForParent(parent->JobId()).size(), 1);
+    ExpectSubmitSlots(*parent, 1);
   }
 
   void ExercisePendingChildCancellation() {
