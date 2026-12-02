@@ -37,9 +37,11 @@ import (
 )
 
 var (
-	stub         protos.CraneCtldClient
-	pluginClient protos.PluginQueryServiceClient
-	pluginConn   *grpc.ClientConn
+	stub                   protos.CraneCtldClient
+	pluginClient           protos.PluginQueryServiceClient
+	pluginConn             *grpc.ClientConn
+	lookupUserDisplayName  = util.LookupUserNameOrID
+	lookupGroupDisplayName = util.LookupGroupNameOrID
 )
 
 type ResourceUsageRecord struct {
@@ -270,14 +272,8 @@ func PrintJobInfo(jobInfo *protos.JobInfo, records []*ResourceUsageRecord) error
 	}
 
 	// Obtain user and group information
-	craneUser, err := user.LookupId(strconv.Itoa(int(jobInfo.Uid)))
-	if err != nil {
-		return fmt.Errorf("failed to get username for UID %d: %w", jobInfo.Uid, err)
-	}
-	group, err := user.LookupGroupId(strconv.Itoa(int(jobInfo.Gid)))
-	if err != nil {
-		return fmt.Errorf("failed to get groupname for GID %d: %w", jobInfo.Gid, err)
-	}
+	username := lookupUserDisplayName(jobInfo.Uid)
+	groupname := lookupGroupDisplayName(jobInfo.Gid)
 	if !isFirstCall {
 		fmt.Printf("\n")
 	} else {
@@ -289,7 +285,7 @@ func PrintJobInfo(jobInfo *protos.JobInfo, records []*ResourceUsageRecord) error
 			"Qos: %v\n"+
 			"User/Group: %s(%d)/%s(%d)\n"+
 			"Account: %v\n",
-		displayJobID, jobInfo.Qos, craneUser.Username, jobInfo.Uid, group.Name, jobInfo.Gid,
+		displayJobID, jobInfo.Qos, username, jobInfo.Uid, groupname, jobInfo.Gid,
 		jobInfo.Account)
 
 	if jobInfo.Status == protos.JobStatus_Pending || jobInfo.Status == protos.JobStatus_Running {
@@ -359,14 +355,8 @@ func PrintJobInfoInJson(jobInfo *protos.JobInfo, records []*ResourceUsageRecord)
 		return nil, fmt.Errorf("print job %v json info error: %w", displayJobID, err)
 	}
 
-	craneUser, err := user.LookupId(strconv.Itoa(int(jobInfo.Uid)))
-	if err != nil {
-		return nil, fmt.Errorf("failed to get username for UID %d: %w", jobInfo.Uid, err)
-	}
-	group, err := user.LookupGroupId(strconv.Itoa(int(jobInfo.Gid)))
-	if err != nil {
-		return nil, fmt.Errorf("failed to get groupname for GID %d: %w", jobInfo.Gid, err)
-	}
+	username := lookupUserDisplayName(jobInfo.Uid)
+	groupname := lookupGroupDisplayName(jobInfo.Gid)
 
 	if jobInfo.NodeNum == 0 {
 		return nil, fmt.Errorf("the number of nodes is empty")
@@ -389,9 +379,9 @@ func PrintJobInfoInJson(jobInfo *protos.JobInfo, records []*ResourceUsageRecord)
 		ArrayJobID:   arrayJobID,
 		ArrayTaskID:  arrayTaskID,
 		QoS:          jobInfo.Qos,
-		UserName:     craneUser.Username,
+		UserName:     username,
 		UID:          jobInfo.Uid,
-		GroupName:    group.Name,
+		GroupName:    groupname,
 		GID:          jobInfo.Gid,
 		Account:      jobInfo.Account,
 		JobState:     jobInfo.Status,

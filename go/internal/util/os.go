@@ -256,3 +256,35 @@ func ParseJobNestedEnv() (uint32, bool, error) {
 
 	return uint32(jobId), isStep, err
 }
+
+// LookupUserNameOrID returns the username for uid, falling back to the decimal
+// UID string when NSS resolution fails or returns an empty name.
+func LookupUserNameOrID(uid uint32) string {
+	return resolveDisplayNameOrID(uid, func(id string) (string, error) {
+		u, err := user.LookupId(id)
+		if err != nil {
+			return "", err
+		}
+		return u.Username, nil
+	})
+}
+
+// LookupGroupNameOrID returns the group name for gid, falling back to the
+// decimal GID string when NSS resolution fails or returns an empty name.
+func LookupGroupNameOrID(gid uint32) string {
+	return resolveDisplayNameOrID(gid, func(id string) (string, error) {
+		g, err := user.LookupGroupId(id)
+		if err != nil {
+			return "", err
+		}
+		return g.Name, nil
+	})
+}
+
+func resolveDisplayNameOrID(id uint32, lookup func(string) (string, error)) string {
+	idStr := strconv.FormatUint(uint64(id), 10)
+	if name, err := lookup(idStr); err == nil && name != "" {
+		return name
+	}
+	return idStr
+}
