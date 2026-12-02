@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pymongo
 import yaml
-from unqlite import UnQLite
 
 logger = logging.getLogger()
 # Suppress overly verbose logs from pymongo
@@ -47,7 +46,8 @@ def load_config(crane_path: str, db_path: str = None):
     host = db_config.get("DbHost")
     port = db_config.get("DbPort")
     dbname = db_config.get("DbName")
-    embedded_db_path = os.path.join(base_dir, db_config.get("CraneCtldDbPath", ""))
+    db_base = (global_config.get("Keepalived") or {}).get("CraneSharedBaseDir") or base_dir
+    embedded_db_path = os.path.join(db_base, db_config.get("CraneCtldDbPath") or "cranectld/embedded.db")
 
     if not all([username, password, host, port, dbname, embedded_db_path]):
         raise ValueError("Missing keys in DB config parameters.")
@@ -67,48 +67,45 @@ def wipe_collection(db, collection: Collection):
 
 
 def wipe_embedded(embedded_db_path: str, keep_id: bool):
-    """Remove embedded database files."""
+    """Clear the offline RocksDB in one batch, optionally retaining global IDs."""
+    path = Path(embedded_db_path + ".rocksdb")
+    if not path.exists():
+        return
+    if not (path / "CURRENT").is_file():
+        raise ValueError(f"Invalid RocksDB directory: {path}")
 
-    # Try to preserve task ID
-    var_db_path = embedded_db_path + "var"
-    next_task_id_key = "NI"
-    next_task_id_val = None
+    from rocksdict import Options, Rdict, WriteBatch, WriteOptions
 
-    if os.path.exists(var_db_path):
-        try:
-            db = UnQLite(var_db_path)
-            if next_task_id_key in db:
-                next_task_id_val = db[next_task_id_key]
-                logger.info(f"Found existing task ID data (len={len(next_task_id_val)})")
-            db.close()
-        except Exception as e:
-            logger.warning(f"Failed to read task ID from {var_db_path}: {e}")
-
-    db_dir = Path(embedded_db_path).parent
-    db_filename = Path(embedded_db_path).name
-
-    if db_dir.exists():
-        logger.debug(f"Removing files matching {db_filename}* in {db_dir}...")
-        for file in db_dir.glob(f"{db_filename}*"):
+    options = Options(raw_mode=True)
+    options.create_if_missing(False)
+    names = Rdict.list_cf(str(path), options)
+    families = {name: Options(raw_mode=True) for name in names if name != "default"}
+    db = Rdict(str(path), options, families)
+    try:
+        batch = WriteBatch(raw_mode=True)
+        for name in names:
+            handle = db.get_column_family_handle(name)
+            family = db.get_column_family(name)
             try:
-                file.unlink()
-            except Exception as e:
-                logger.error(f"Error removing file {file}: {e}")
-                raise e
-
-    # Restore task ID
-    if keep_id and next_task_id_val is not None:
-        try:
-            if not db_dir.exists():
-                db_dir.mkdir(parents=True, exist_ok=True)
-
-            db = UnQLite(var_db_path)
-            db[next_task_id_key] = next_task_id_val
-            db.close()
-            logger.info(f"Restored task ID to {var_db_path}")
-        except Exception as e:
-            logger.error(f"Error restoring task ID to {var_db_path}: {e}")
-            raise e
+                cursor = family.iter()
+                cursor.seek_to_last()
+                if cursor.valid():
+                    last = cursor.key()
+                    if last:
+                        batch.delete_range(b"", last, handle)
+                    batch.delete(last, handle)
+                cursor.status()
+                del cursor
+                if keep_id and name == "meta":
+                    for key in (b"meta/next_job_id", b"meta/next_job_db_id", b"meta/next_step_db_id"):
+                        batch.put(key, family[key], handle)
+            finally:
+                family.close()
+        write_options = WriteOptions()
+        write_options.sync = True
+        db.write(batch, write_options)
+    finally:
+        db.close()
 
 
 def wipe_mongo(db, collections: list[Collection]):
@@ -153,7 +150,7 @@ def parse_arguments():
     )
     parser.add_argument("--keep-id",
                         action="store_true",
-                        default="Keep embedded DB task ID(default: false).")
+                        help="Keep the next global job, job database and step database IDs.")
     parser.set_defaults(keep_id=False)
     parser.add_argument(
         "-C",

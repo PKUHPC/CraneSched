@@ -6844,7 +6844,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   db_commit_span.SetAttribute("batch_size", static_cast<int64_t>(actual_size));
   db_commit_span.SetAttribute("state_machine_ms", state_machine_ms);
   db_commit_span.SetAttribute("rpc_fanout_enqueue_ms", rpc_fanout_enqueue_ms);
-  db_commit_span.SetAttribute("aggregation_mode", g_config.JobAggregationMode);
   db_commit_span.SetAttribute("aggregation_pending_jobs",
                               g_db_client->PendingJobAggregationCount());
   db_commit_span.SetAttribute(
@@ -7043,8 +7042,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     mongo_insert_span.SetAttribute("purge_ms", final_job_result.purge_ms);
     mongo_insert_span.SetAttribute("plugin_hook_enqueue_ms",
                                    final_job_result.plugin_hook_enqueue_ms);
-    mongo_insert_span.SetAttribute("aggregation_mode",
-                                   g_config.JobAggregationMode);
     mongo_insert_span.SetAttribute("aggregation_pending_jobs",
                                    g_db_client->PendingJobAggregationCount());
     if (!final_job_result.ok)
@@ -7104,7 +7101,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
                               final_job_result.mongo_insert_ms);
   db_commit_span.SetAttribute("mongo_bulk_upsert_ms",
                               final_job_result.mongo_insert_ms);
-  db_commit_span.SetAttribute("aggregation_mode", g_config.JobAggregationMode);
   db_commit_span.SetAttribute("aggregation_pending_jobs",
                               g_db_client->PendingJobAggregationCount());
   db_commit_span.SetAttribute("total_elapsed_ms", total_elapsed_ms);
