@@ -1345,6 +1345,7 @@ crane::grpc::StepToD CommonStepInCtld::GetStepToD(
   step_to_d.set_step_type(this->step_type);
 
   step_to_d.set_job_id(this->job_id);
+  step_to_d.set_requeue_count(job->RequeueCount());
   step_to_d.set_step_id(m_step_id_);
   step_to_d.set_name(this->name);
 

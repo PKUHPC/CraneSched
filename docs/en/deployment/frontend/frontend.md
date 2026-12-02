@@ -93,7 +93,6 @@ systemctl status cplugind
 
 ```bash
 cat > /etc/profile.d/cwrapper.sh << 'EOCWRAPPER'
-alias sbatch='cwrapper sbatch'
 alias sacct='cwrapper sacct'
 alias sacctmgr='cwrapper sacctmgr'
 alias scancel='cwrapper scancel'

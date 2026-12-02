@@ -86,12 +86,14 @@ func (s *Session) connect(ctx context.Context) error {
 func (s *Session) Query(ctx context.Context, call func(context.Context, protos.CraneCtldClient, uint32) error) error {
 	return retryQuery(ctx, s.config.TlsConfig.Enabled, func() error {
 		return call(ctx, protos.NewCraneCtldClient(s.conn), s.uid)
-	}, func(ctx context.Context) error {
-		if err := util.DoSignAndSaveUserCertificateContext(ctx, s.config); err != nil {
-			return err
-		}
-		return s.connect(ctx)
-	})
+	}, s.renew)
+}
+
+func (s *Session) renew(ctx context.Context) error {
+	if err := util.DoSignAndSaveUserCertificateContext(ctx, s.config); err != nil {
+		return err
+	}
+	return s.connect(ctx)
 }
 
 func retryQuery(ctx context.Context, tls bool, call func() error, refresh func(context.Context) error) error {
@@ -119,4 +121,33 @@ func (s *Session) Close() error {
 		return s.conn.Close()
 	}
 	return nil
+}
+
+// SubmitBatchJob retries only an explicit rejection from the controller's
+// pre-admission certificate check. Transport errors have an unknown outcome.
+func (s *Session) SubmitBatchJob(ctx context.Context, job *protos.JobToCtld) (*protos.SubmitBatchJobReply, error) {
+	req := &protos.SubmitBatchJobRequest{Job: job}
+	return retrySubmitBatchJob(ctx, s.config.TlsConfig.Enabled, func() (*protos.SubmitBatchJobReply, error) {
+		return protos.NewCraneCtldClient(s.conn).SubmitBatchJob(ctx, req)
+	}, s.renew)
+}
+
+func retrySubmitBatchJob(ctx context.Context, tls bool, call func() (*protos.SubmitBatchJobReply, error), refresh func(context.Context) error) (*protos.SubmitBatchJobReply, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	reply, err := call()
+	if !tls || status.Code(err) != codes.Unauthenticated || status.Convert(err).Message() != "Certificate has expired" {
+		return reply, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := refresh(ctx); err != nil {
+		return nil, fmt.Errorf("renew rejected submission credential: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return call()
 }

@@ -358,9 +358,9 @@ Task prolog 使用准备好的任务环境，并可通过输出 `export name=val
 
 ```bash
 #!/bin/bash
-#SBATCH --job-name=test_job
-#SBATCH --nodes=2
-#SBATCH --time=01:00:00
+#CBATCH --job-name=test_job
+#CBATCH --nodes=2
+#CBATCH --time=01:00:00
 
 echo "作业 ID: $CRANE_JOB_ID"
 echo "数组作业 ID: ${CRANE_ARRAY_JOB_ID:-N/A}"

@@ -1,0 +1,653 @@
+// Copyright (c) 2026 Peking University and Peking University
+// Changsha Institute for Computing and Digital Economy
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package sbatch
+
+import (
+	"fmt"
+	"maps"
+	"math"
+	"os"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/PKUHPC/CraneSched/go/compat/utils"
+	pb "github.com/PKUHPC/CraneSched/go/generated/protos"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func absolutePath(dir, path string) string {
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(dir, path)
+}
+
+func validateOptionSyntax(name, v string, now time.Time, testOnly bool) error {
+	switch name {
+	case "cluster":
+		name = "clusters"
+	case "tasks-per-node":
+		name = "ntasks-per-node"
+	}
+	var err error
+	switch name {
+	case "nodes":
+		lo, hi, has := strings.Cut(v, "-")
+		var minNodes, maxNodes uint32
+		minNodes, err = count(lo)
+		if err == nil && has {
+			maxNodes, err = count(hi)
+			if err == nil && maxNodes < minNodes {
+				err = fmt.Errorf("invalid node range")
+			}
+		}
+		if err != nil {
+			return invalidOption("%q is not a valid node count", v)
+		}
+	case "ntasks", "ntasks-per-node", "cpus-per-task":
+		if _, err = count(v); err != nil {
+			return fmt.Errorf("Invalid numeric value %q for --%s.", v, name)
+		}
+	case "open-mode":
+		if len(v) == 0 || (strings.ToLower(v[:1]) != "a" && strings.ToLower(v[:1]) != "t") {
+			return invalidOption("Invalid --open-mode specification")
+		}
+	case "time":
+		if _, err = batchTime(v); err != nil {
+			return invalidOption("Invalid --time specification")
+		}
+	case "mem", "mem-per-cpu":
+		if _, err = memory(v); err != nil {
+			return invalidOption("Invalid --%s specification", name)
+		}
+	case "exclusive":
+		switch strings.ToLower(v) {
+		case "", "exclusive", "allocation", "oversubscribe", "user", "mcs", "topo":
+		default:
+			return invalidOption("Invalid --exclusive specification")
+		}
+	case "requeue":
+		switch strings.ToLower(v) {
+		case "", "1", "expedite":
+		default:
+			return invalidOption("Invalid --requeue specification")
+		}
+	case "array":
+		if strings.IndexFunc(v, func(r rune) bool { return (r < '0' || r > '9') && !strings.ContainsRune("-:,%", r) }) >= 0 {
+			o := options{}
+			if testOnly {
+				o["test-only"] = ""
+			}
+			return o.allocationError("Job Array ID includes unexpected non-numeric characters")
+		}
+	case "signal":
+		if _, err = util.ParseSignalParamString(v); err != nil {
+			return fmt.Errorf("Invalid --signal specification: %w", err)
+		}
+	case "licenses":
+		if _, _, err = licenses(v); err != nil {
+			return fmt.Errorf("Invalid --licenses specification: %w", err)
+		}
+	case "begin", "deadline":
+		if _, err = submissionDate(name, v, now); err != nil {
+			return err
+		}
+	case "gres":
+		if _, err = parseGresCompat(v); err != nil {
+			return fmt.Errorf("Invalid generic resource (gres) specification")
+		}
+	case "gpus", "gpus-per-node":
+		if _, err = util.ParseGpusPerNodeStr(v); err != nil {
+			return fmt.Errorf("Invalid --%s specification: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func buildJob(s script, o options, env map[string]string, cwd string, argv []string) (*pb.JobToCtld, error) {
+	now := time.Now().In(utils.CommandTimezone(env))
+	gids, err := util.CollectEffectiveGroups()
+	if err != nil {
+		return nil, err
+	}
+	host, err := os.Hostname()
+	if err != nil {
+		return nil, err
+	}
+	meta := &pb.BatchJobAdditionalMeta{ScriptPath: &s.path, Arguments: slices.Clone(s.args)}
+	j := &pb.JobToCtld{Type: pb.JobType_Batch, Uid: uint32(os.Getuid()), Gids: gids, Name: s.name, SubmitDir: cwd, Cwd: cwd, SubmitHostname: host, ShScript: s.body, CmdLine: strings.Join(argv, " "), TimeLimit: util.InvalidDuration(), IoMeta: &pb.IoMeta{}, Payload: &pb.JobToCtld_BatchMeta{BatchMeta: meta}}
+	attrs := util.JobExtraAttrs{}
+	for _, name := range slices.Sorted(maps.Keys(o)) {
+		v := o.get(name)
+		switch name {
+		case "verbose", "test-only", "wrap", "ignore-pbs", "quiet", "parsable", "wait", "export", "get-user-env", "export-file":
+		case "job-name":
+			j.Name = v
+		case "partition":
+			if strings.Contains(v, ",") {
+				return nil, unsupported("partition lists")
+			}
+			j.PartitionName = v
+		case "account":
+			j.Account = v
+		case "qos":
+			j.Qos = v
+		case "nodes":
+			lo, hi, has := strings.Cut(v, "-")
+			j.NodeNumMin, err = count(lo)
+			if err == nil && has {
+				j.NodeNumMax, err = count(hi)
+				if j.NodeNumMax < j.NodeNumMin {
+					err = fmt.Errorf("invalid node range")
+				}
+			} else {
+				j.NodeNumMax = j.NodeNumMin
+			}
+		case "ntasks":
+			j.Ntasks, err = count(v)
+		case "cpus-per-task":
+			var n uint32
+			n, err = count(v)
+			j.CpusPerTask = new(float64(n))
+		case "ntasks-per-node":
+			j.NtasksPerNode, err = count(v)
+		case "chdir":
+			j.Cwd = absolutePath(cwd, v)
+		case "nodelist":
+			j.Nodelist = v
+		case "nodefile":
+			var data []byte
+			data, err = os.ReadFile(absolutePath(cwd, v))
+			if err == nil {
+				j.Nodelist = strings.Join(strings.Fields(string(data)), ",")
+			}
+		case "exclude":
+			j.Excludes = v
+		case "input":
+			j.IoMeta.InputFilePattern = v
+		case "output":
+			j.IoMeta.OutputFilePattern = v
+		case "error":
+			j.IoMeta.ErrorFilePattern = v
+		case "open-mode":
+			if len(v) == 0 {
+				return nil, invalidOption("Invalid --open-mode specification")
+			}
+			switch strings.ToLower(v[:1]) {
+			case "a":
+				j.IoMeta.OpenModeAppend = new(true)
+			case "t":
+				j.IoMeta.OpenModeAppend = new(false)
+			default:
+				return nil, invalidOption("Invalid --open-mode specification")
+			}
+		case "array":
+			if strings.IndexFunc(v, func(r rune) bool { return (r < '0' || r > '9') && !strings.ContainsRune("-:,%", r) }) >= 0 {
+				return nil, o.allocationError("Job Array ID includes unexpected non-numeric characters")
+			}
+			j.ArraySpec, err = batchArray(v)
+		case "time":
+			j.TimeLimit, err = batchTime(v)
+		case "mem", "mem-per-cpu":
+			var n uint64
+			n, err = memory(v)
+			if err == nil && n == 0 {
+				return nil, unsupported("--" + name + "=0 (all memory on each allocated node)")
+			}
+			if name == "mem" {
+				j.MemPerNode = &n
+			} else {
+				j.MemPerCpu = &n
+			}
+		case "gres", "gpus", "gpus-per-node":
+			// Merge after node and task counts have been resolved.
+		case "exclusive":
+			switch strings.ToLower(v) {
+			case "", "exclusive", "allocation":
+				j.Exclusive = true
+			case "oversubscribe", "user", "mcs", "topo":
+				return nil, unsupported("--exclusive=" + v)
+			default:
+				return nil, invalidOption("Invalid --exclusive specification")
+			}
+		case "hold":
+			j.Hold = true
+		case "reservation":
+			j.Reservation = v
+		case "wckey":
+			j.Wckey = &v
+		case "dependency":
+			j.Dependencies, err = o.dependencies(v)
+			if err != nil {
+				return nil, err
+			}
+		case "signal":
+			j.Signals, err = util.ParseSignalParamString(v)
+		case "requeue":
+			switch strings.ToLower(v) {
+			case "", "1":
+				j.RequeueIfFailed = true
+			case "expedite":
+				return nil, unsupported("--requeue=expedite")
+			default:
+				return nil, invalidOption("Invalid --requeue specification")
+			}
+		case "no-requeue":
+			j.NoRequeue = true
+		case "comment":
+			attrs.Comment = v
+		case "mail-type":
+			attrs.MailType = strings.ToUpper(v)
+		case "mail-user":
+			attrs.MailUser = v
+		case "licenses":
+			j.LicensesCount, j.IsLicensesOr, err = licenses(v)
+		case "begin", "deadline":
+			t, e := submissionDate(name, v, now)
+			if e != nil {
+				return nil, e
+			}
+			if name == "begin" {
+				j.BeginTime = timestamppb.New(t)
+			} else {
+				j.DeadlineTime = timestamppb.New(t)
+			}
+		default:
+			return nil, unsupported("--" + name)
+		}
+		if err != nil {
+			switch name {
+			case "time", "mem", "mem-per-cpu":
+				return nil, invalidOption("Invalid --%s specification", name)
+			case "nodes":
+				return nil, invalidOption("%q is not a valid node count", v)
+			case "ntasks", "ntasks-per-node", "cpus-per-task":
+				return nil, fmt.Errorf("Invalid numeric value %q for --%s.", v, name)
+			}
+			return nil, fmt.Errorf("Invalid --%s specification: %w", name, err)
+		}
+	}
+	if j.DeadlineTime != nil {
+		deadline := j.DeadlineTime.AsTime()
+		if j.BeginTime != nil && deadline.Before(j.BeginTime.AsTime()) {
+			return nil, fmt.Errorf("Incompatible begin and deadline time specification")
+		}
+		if j.TimeLimit != nil && j.TimeLimit.Seconds > 0 && j.TimeLimit.Seconds < util.MaxJobTimeLimit {
+			earliestSec := now.Unix()
+			if j.BeginTime != nil && j.BeginTime.AsTime().Unix() > earliestSec {
+				earliestSec = j.BeginTime.AsTime().Unix()
+			}
+			if deadline.Unix()-earliestSec < j.TimeLimit.Seconds {
+				return nil, o.allocationError("Requested time limit is invalid (missing or exceeds some limit)")
+			}
+		}
+	}
+	if j.Nodelist != "" && !strings.Contains(j.Nodelist, "{") {
+		hl, err := utils.ParseHostList(j.Nodelist)
+		if err != nil {
+			return nil, fmt.Errorf("Invalid node list specified")
+		}
+		unique := map[string]struct{}{}
+		for hostName := range hl.Names() {
+			unique[hostName] = struct{}{}
+		}
+		if hostCount := uint32(len(unique)); hostCount > 0 {
+			if !o.has("nodes") {
+				j.NodeNumMin = hostCount
+				j.NodeNumMax = hostCount
+			} else {
+				if j.NodeNumMax < hostCount {
+					return nil, o.allocationError("Requested node configuration is not available")
+				}
+				if j.NodeNumMax > hostCount {
+					return nil, unsupported("requesting more nodes than --nodelist/--nodefile specifies")
+				}
+				if j.NodeNumMin < hostCount {
+					j.NodeNumMin = hostCount
+				}
+			}
+		}
+	}
+	for _, pattern := range []*string{&j.IoMeta.InputFilePattern, &j.IoMeta.OutputFilePattern, &j.IoMeta.ErrorFilePattern} {
+		if *pattern != "" {
+			if strings.EqualFold(*pattern, "none") {
+				*pattern = "/dev/null"
+				continue
+			}
+			translated, e := batchPath(*pattern, j.Cwd)
+			if e != nil {
+				return nil, e
+			}
+			*pattern = translated
+		}
+	}
+	if j.IoMeta.OutputFilePattern == "" {
+		j.IoMeta.OutputFilePattern = "slurm-%j.out"
+		if j.ArraySpec != nil {
+			j.IoMeta.OutputFilePattern = "slurm-%A_%a.out"
+		}
+	}
+	if j.IoMeta.ErrorFilePattern != "" && j.IoMeta.ErrorFilePattern == absolutePath(j.Cwd, j.IoMeta.OutputFilePattern) {
+		// Reuse stdout's open file description via dup2 instead of opening a
+		// second independent descriptor that can overwrite earlier writes.
+		j.IoMeta.ErrorFilePattern = ""
+	}
+	if attrs.MailType != "" && attrs.MailUser == "" {
+		u, e := user.Current()
+		if e != nil {
+			return nil, e
+		}
+		attrs.MailUser = u.Username
+	}
+	if err = attrs.Marshal(&j.ExtraAttr); err != nil {
+		return nil, err
+	}
+	if err = exportEnv(j, o, env); err != nil {
+		return nil, err
+	}
+	if err = util.CheckJobArgs(j); err != nil {
+		return nil, err
+	}
+	if err := setGres(j, o); err != nil {
+		return nil, err
+	}
+	return j, nil
+}
+func count(s string) (uint32, error) {
+	v, e := strconv.ParseUint(s, 10, 32)
+	if e != nil || v == 0 {
+		return 0, fmt.Errorf("expected positive integer, got %q", s)
+	}
+	return uint32(v), nil
+}
+func memory(s string) (uint64, error) {
+	if s == "" {
+		return 0, fmt.Errorf("empty memory size")
+	}
+	// The default unit is MiB. Slurm also accepts a trailing B after
+	// an explicit magnitude, e.g. 1GB, but not a bare byte count like 64B.
+	s = strings.ToUpper(s)
+	if len(s) >= 2 && s[len(s)-1] == 'B' && strings.ContainsRune("KMGT", rune(s[len(s)-2])) {
+		s = s[:len(s)-1]
+	}
+	shift := 20
+	if i := strings.IndexByte("KMGT", s[len(s)-1]); i >= 0 {
+		shift = 10 * (i + 1)
+		s = s[:len(s)-1]
+	}
+	n, e := strconv.ParseUint(s, 10, 64)
+	if e != nil || n > math.MaxUint64>>shift {
+		return 0, fmt.Errorf("invalid memory size")
+	}
+	b := n << shift
+	if b > math.MaxUint64-((1<<20)-1) {
+		return 0, fmt.Errorf("memory size overflow")
+	}
+	return (b + ((1 << 20) - 1)) >> 20 << 20, nil
+}
+func batchTime(s string) (*durationpb.Duration, error) {
+	sec, infinite, err := utils.ParseSlurmDuration(s)
+	if err != nil {
+		return nil, err
+	}
+	if infinite || sec == 0 {
+		return util.InvalidDuration(), nil
+	}
+	return &durationpb.Duration{Seconds: (sec + 59) / 60 * 60}, nil
+}
+func licenses(v string) ([]*pb.JobToCtld_License, bool, error) {
+	sep := ","
+	if strings.Contains(v, "|") {
+		sep = "|"
+	}
+	parts := strings.Split(v, sep)
+	for i, x := range parts {
+		if !strings.Contains(x, ":") {
+			parts[i] = x + ":1"
+		}
+	}
+	return util.ParseLicensesString(strings.Join(parts, sep))
+}
+
+func parseGresCompat(spec string) (*pb.GresMap, error) {
+	if strings.TrimSpace(spec) == "" {
+		return nil, fmt.Errorf("empty gres specification")
+	}
+	parts := strings.Split(spec, ",")
+	for i, item := range parts {
+		fields := strings.Split(item, ":")
+		switch len(fields) {
+		case 1:
+			if fields[0] != "" {
+				parts[i] = fields[0] + ":1"
+			}
+		case 2:
+			if fields[0] != "" && fields[1] != "" {
+				if _, err := strconv.ParseUint(fields[1], 10, 64); err != nil {
+					parts[i] = fields[0] + ":" + fields[1] + ":1"
+				}
+			}
+		}
+	}
+	return util.ParseGres(strings.Join(parts, ","))
+}
+
+// Crane allocates GRES per node. A per-job GPU count has the same meaning
+// on a single node; dividing it across a flexible allocation would change it.
+func setGres(j *pb.JobToCtld, o options) error {
+	if o.has("gres") {
+		var err error
+		j.GresPerNode, err = parseGresCompat(o.get("gres"))
+		if err != nil {
+			return fmt.Errorf("Invalid generic resource (gres) specification")
+		}
+	}
+	gpuFlag := "gpus-per-node"
+	if o.has("gpus") {
+		if j.NodeNumMax != 1 {
+			return unsupported("--gpus across multiple allocated nodes")
+		}
+		if o.has(gpuFlag) {
+			return fmt.Errorf("GPU count specified both per job and per node")
+		}
+		gpuFlag = "gpus"
+	}
+	if !o.has(gpuFlag) {
+		return nil
+	}
+	gpu, err := util.ParseGpusPerNodeStr(o.get(gpuFlag))
+	if err != nil {
+		return fmt.Errorf("Invalid --%s specification: %w", gpuFlag, err)
+	}
+	if j.GresPerNode == nil {
+		j.GresPerNode = gpu
+		return nil
+	}
+	if _, duplicate := j.GresPerNode.NameGresMap[util.GresGpuName]; duplicate {
+		return fmt.Errorf("GPU requested twice")
+	}
+	maps.Copy(j.GresPerNode.NameGresMap, gpu.NameGresMap)
+	return nil
+}
+
+// A Slurm array is a set. Convert lists to one native progression only when
+// its membership is identical, preserving the original concurrency limit.
+func batchArray(value string) (*pb.ArraySpec, error) {
+	if !strings.Contains(value, ",") {
+		return util.ParseArrayRangeSpec(value)
+	}
+	ranges, limit, limited := strings.Cut(value, "%")
+	ids := make(map[uint32]struct{})
+	for part := range strings.SplitSeq(ranges, ",") {
+		if part == "" {
+			continue
+		}
+		spec, err := util.ParseArrayRangeSpec(part)
+		if err != nil {
+			return nil, err
+		}
+		stride := uint64(max(1, spec.GetStride()))
+		for id := uint64(spec.Start); id <= uint64(spec.End); id += stride {
+			ids[uint32(id)] = struct{}{}
+			if len(ids) > util.MaxArrayTaskCount {
+				return nil, unsupported("arrays exceeding Crane's task count limit")
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("empty array index set")
+	}
+	tasks := slices.Sorted(maps.Keys(ids))
+	spec := &pb.ArraySpec{Start: tasks[0], End: tasks[len(tasks)-1]}
+	if limited {
+		n, err := count(limit)
+		if err != nil {
+			return nil, err
+		}
+		spec.MaxConcurrent = &n
+	}
+	if len(tasks) > 1 {
+		stride := tasks[1] - tasks[0]
+		for i := 2; i < len(tasks); i++ {
+			if tasks[i]-tasks[i-1] != stride {
+				return nil, unsupported("an array index set with uneven spacing")
+			}
+		}
+		if stride > 1 {
+			spec.Stride = &stride
+		}
+	}
+	return spec, nil
+}
+
+// Translate batch-only format tokens before Craned expands allocation values.
+func batchPath(pattern, cwd string) (string, error) {
+	if strings.Contains(pattern, "\\") {
+		return absolutePath(cwd, pattern), nil
+	}
+	var out strings.Builder
+	for i := 0; i < len(pattern); {
+		if pattern[i] != '%' {
+			out.WriteByte(pattern[i])
+			i++
+			continue
+		}
+		start := i
+		i++
+		width := 0
+		for i < len(pattern) && pattern[i] >= '0' && pattern[i] <= '9' {
+			width = min(10, width*10+int(pattern[i]-'0'))
+			i++
+		}
+		if i == len(pattern) {
+			out.WriteString(pattern[start:])
+			break
+		}
+		ch := pattern[i]
+		i++
+		switch ch {
+		case '%':
+			out.WriteString("%%")
+		case 'S':
+			return "", unsupported("expanding %S (SLUID) in a batch I/O path")
+		case 'J':
+			ch = 'j'
+			fallthrough
+		case 'A', 'a', 'b', 'j', 'r', 'n', 'N', 't', 'u', 'x':
+			out.WriteByte('%')
+			if width > 0 {
+				out.WriteString(strconv.Itoa(width))
+			}
+			out.WriteByte(ch)
+		case 's':
+			out.WriteString("batch")
+		default:
+			out.WriteString(pattern[start:i])
+		}
+	}
+	return absolutePath(cwd, out.String()), nil
+}
+
+// Parse entire selectors before constructing the RPC. A partially matched
+// numeric suffix must never change the job on which the submission depends.
+func (o options) dependencies(value string) (*pb.Dependencies, error) {
+	if value == "" || value == "0" {
+		return nil, nil
+	}
+	invalid := func() error { return o.allocationError("Job dependency problem") }
+	sep := ","
+	if strings.Contains(value, "?") {
+		if strings.Contains(value, ",") {
+			return nil, invalid()
+		}
+		sep = "?"
+	}
+	result := &pb.Dependencies{IsOr: sep == "?"}
+	seen := make(map[uint32]*pb.DependencyCondition)
+	for clause := range strings.SplitSeq(strings.ToLower(value), sep) {
+		kind, ids, typed := strings.Cut(clause, ":")
+		if !typed {
+			if clause == "singleton" {
+				return nil, unsupported("singleton job dependency")
+			}
+			kind, ids = "afterany", clause
+		}
+		var typ pb.DependencyType
+		switch kind {
+		case "after":
+			typ = pb.DependencyType_AFTER
+		case "afterany":
+			typ = pb.DependencyType_AFTER_ANY
+		case "afterok":
+			typ = pb.DependencyType_AFTER_OK
+		case "afternotok":
+			typ = pb.DependencyType_AFTER_NOT_OK
+		case "aftercorr", "expand", "afterburstbuffer":
+			return nil, unsupported(kind + " job dependency")
+		default:
+			return nil, invalid()
+		}
+		for target := range strings.SplitSeq(ids, ":") {
+			identifier, delay, delayed := strings.Cut(target, "+")
+			base, task, hasTask := strings.Cut(identifier, "_")
+			id, err := strconv.ParseUint(base, 10, 32)
+			if err != nil || id == 0 {
+				return nil, invalid()
+			}
+			if hasTask {
+				if _, err := strconv.ParseUint(task, 10, 32); task != "*" && err != nil {
+					return nil, invalid()
+				}
+				return nil, unsupported("array task dependency selectors")
+			}
+			var seconds uint64
+			if delayed {
+				minutes, err := strconv.ParseUint(delay, 10, 32)
+				if !typed || err != nil || minutes == 0 {
+					return nil, invalid()
+				}
+				if typ == pb.DependencyType_AFTER {
+					seconds = minutes * 60
+				}
+			}
+			condition := &pb.DependencyCondition{Type: typ, JobId: uint32(id), DelaySeconds: seconds}
+			if prior, ok := seen[condition.JobId]; ok {
+				if prior.Type != typ || prior.DelaySeconds != seconds {
+					return nil, unsupported("distinct dependency conditions for one job")
+				}
+				continue
+			}
+			result.Deps = append(result.Deps, condition)
+			seen[condition.JobId] = condition
+		}
+	}
+	return result, nil
+}

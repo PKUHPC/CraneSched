@@ -26,7 +26,6 @@ import (
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -55,7 +54,6 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 		return nil, err
 	}
 	job.Gids = gids
-	warnUnsupportedCLIFlags(cmd)
 
 	// Parse the script file or use wrapped script
 	cbatchArgs := make([]CbatchArg, 0)
@@ -706,16 +704,9 @@ func ParseCbatchScript(path string, args *[]CbatchArg, sh *[]string) error {
 		}
 
 		// Arguments
-		reC := regexp.MustCompile(`^#CBATCH`)
-		reS := regexp.MustCompile(`^#SBATCH`)
-		reL := regexp.MustCompile(`^#BSUB`)
 		var processor LineProcessor
-		if reC.MatchString(scanner.Text()) {
+		if strings.HasPrefix(scanner.Text(), "#CBATCH") {
 			processor = &cLineProcessor{}
-		} else if reS.MatchString(scanner.Text()) {
-			processor = &sLineProcessor{}
-		} else if reL.MatchString(scanner.Text()) {
-			processor = &lLineProcessor{}
 		} else {
 			processor = &defaultProcessor{}
 		}
@@ -729,56 +720,5 @@ func ParseCbatchScript(path string, args *[]CbatchArg, sh *[]string) error {
 	if err := scanner.Err(); err != nil {
 		return util.WrapCraneErr(util.ErrorCmdArg, "Failed to read the script file", err)
 	}
-	*args = FilterDummyArgs(*args)
 	return nil
-}
-
-var unsupportedFlags = map[string]string{
-	"ntasks-per-socket": "The feature --ntasks-per-socket is not yet supported by Crane, the use is ignored.",
-	"cpu-freq":          "The feature --cpu-freq is not yet supported by Crane, the use is ignored.",
-	"priority":          "The feature --priority is not yet supported by Crane, the use is ignored.",
-	"threads-per-core":  "The feature --threads-per-core is not yet supported by Crane, the use is ignored.",
-	"distribution":      "The feature --distribution/-m is not yet supported by Crane, the use is ignored.",
-	"m":                 "The feature --distribution/-m is not yet supported by Crane, the use is ignored.",
-	"sockets-per-node":  "The feature --sockets-per-node is not yet supported by Crane, the use is ignored.",
-	"cores-per-socket":  "The feature --cores-per-socket is not yet supported by Crane, the use is ignored.",
-	"wait":              "The feature --wait/-W is not yet supported by Crane, the use is ignored.",
-	"W":                 "The feature --wait/-W is not yet supported by Crane, the use is ignored.",
-}
-
-func warnUnsupportedCLIFlags(cmd *cobra.Command) {
-	for name, message := range unsupportedFlags {
-		if cmd.Flags().Changed(name) {
-			fmt.Fprintln(os.Stderr, message)
-		}
-	}
-}
-
-func unsupportedFlagMessage(name string) (string, bool) {
-	var key string
-	switch {
-	case len(name) == 2 && name[0] == '-':
-		key = name[1:]
-	case len(name) > 3 && strings.HasPrefix(name, "--"):
-		key = name[2:]
-	default:
-		return "", false
-	}
-
-	message, found := unsupportedFlags[key]
-	return message, found
-}
-
-func FilterDummyArgs(args []CbatchArg) []CbatchArg {
-	filteredArgs := make([]CbatchArg, 0, len(args))
-
-	for _, arg := range args {
-		if message, found := unsupportedFlagMessage(arg.name); found {
-			fmt.Fprintln(os.Stderr, message)
-		} else {
-			filteredArgs = append(filteredArgs, arg)
-		}
-	}
-
-	return filteredArgs
 }
