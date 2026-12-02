@@ -36,10 +36,13 @@ func nodeCommandParams(command *CControlCommand, allowed ...string) (map[string]
 	case DeleteCommand:
 		params = cmd.KeyValueParam
 	}
-	if command.GetID() != "" {
-		return nil, util.NewCraneErr(util.ErrorCmdArg, "Specify nodes with NodeName=<hostlist>.")
-	}
 	values := make(map[string]string)
+	if id := command.GetID(); id != "" {
+		if _, ok := command.Command.(DeleteCommand); !ok {
+			return nil, util.NewCraneErr(util.ErrorCmdArg, "Specify nodes with NodeName=<hostlist>.")
+		}
+		values["nodename"] = id
+	}
 	for _, param := range params {
 		key := strings.ToLower(param.Key)
 		known := false
@@ -99,7 +102,7 @@ func executeCreateNodeCommand(command *CControlCommand) error {
 	}
 	memory, err := util.ParseMemStringAsByte(params["realmemory"])
 	if err != nil || memory == 0 {
-		return util.NewCraneErr(util.ErrorCmdArg, "RealMemory must be a positive memory size (default unit: MiB).")
+		return util.NewCraneErr(util.ErrorCmdArg, "RealMemory must be a positive memory size with an optional unit of B, K, M, G or T (default: M).")
 	}
 	memoryValue := params["realmemory"]
 	multiplier := float64(1024 * 1024)
@@ -110,8 +113,10 @@ func executeCreateNodeCommand(command *CControlCommand) error {
 		multiplier = 1024
 	case 'G', 'g':
 		multiplier = 1024 * 1024 * 1024
+	case 'T', 't':
+		multiplier = 1024 * 1024 * 1024 * 1024
 	}
-	magnitude, err := strconv.ParseFloat(strings.TrimRight(memoryValue, "BKkMmGg"), 64)
+	magnitude, err := strconv.ParseFloat(strings.TrimRight(memoryValue, "BKkMmGgTt"), 64)
 	if err != nil || magnitude*multiplier >= math.Exp2(64) {
 		return util.NewCraneErr(util.ErrorCmdArg, "RealMemory exceeds the maximum supported size.")
 	}

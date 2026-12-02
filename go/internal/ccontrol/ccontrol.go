@@ -555,6 +555,10 @@ func ChangeNodeState(nodeRegex string, state string, reason string) error {
 		}
 	}
 
+	// A reset takes effect immediately, unlike the other state changes.
+	if req.NewState == protos.CranedControlState_CRANE_RESET_TO_FUTURE {
+		return summarizeNodeChanges("reset to FUTURE", reply.ModifiedNodes, reply.NotModifiedNodes, reply.NotModifiedReasons)
+	}
 	return SummarizeReply(reply)
 }
 

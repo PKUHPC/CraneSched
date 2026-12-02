@@ -31,6 +31,34 @@
 #include "protos/PublicDefs.pb.h"
 namespace Ctld {
 
+namespace {
+
+// Orders names by the value of their numeric parts: "n2" precedes "n10".
+bool NaturalLess(std::string_view a, std::string_view b) {
+  size_t i = 0, j = 0;
+  while (i < a.size() && j < b.size()) {
+    if (!absl::ascii_isdigit(a[i]) || !absl::ascii_isdigit(b[j])) {
+      if (a[i] != b[j]) return a[i] < b[j];
+      ++i;
+      ++j;
+      continue;
+    }
+    size_t i_end = std::min(a.find_first_not_of("0123456789", i), a.size());
+    size_t j_end = std::min(b.find_first_not_of("0123456789", j), b.size());
+    i = std::min(a.find_first_not_of('0', i), i_end);
+    j = std::min(b.find_first_not_of('0', j), j_end);
+    if (i_end - i != j_end - j) return i_end - i < j_end - j;
+    if (int cmp = a.substr(i, i_end - i).compare(b.substr(j, j_end - j)))
+      return cmp < 0;
+    i = i_end;
+    j = j_end;
+  }
+  if (i == a.size() && j == b.size()) return a < b;
+  return i == a.size();
+}
+
+}  // namespace
+
 void CranedMetaContainer::CranedUp(
     const CranedId& craned_id,
     const crane::grpc::CranedRemoteMeta& remote_meta) {
@@ -931,32 +959,41 @@ void CranedMetaContainer::RefreshPartitionNodeLists_(
 bool CranedMetaContainer::SaveNodeState_(
     const crane::grpc::NodeStateSnapshot& snapshot) {
   const std::string path = g_config.CraneCtldDbPath.string() + ".nodes";
-  const std::string temporary = path + ".tmp";
-  const std::string bytes = snapshot.SerializeAsString();
-  int fd =
-      open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd == -1) {
-    CRANE_ERROR("Cannot open node state {}: {}", temporary, strerror(errno));
-    return false;
-  }
-  size_t written = 0;
-  while (written < bytes.size()) {
-    ssize_t n = write(fd, bytes.data() + written, bytes.size() - written);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
-    written += n;
-  }
-  bool ok = written == bytes.size() && fsync(fd) == 0;
-  if (close(fd) != 0) ok = false;
-  if (ok) ok = rename(temporary.c_str(), path.c_str()) == 0;
-  if (!ok) {
-    CRANE_ERROR("Cannot save node state {}: {}", path, strerror(errno));
-    unlink(temporary.c_str());
-    return false;
+  // An empty state is stored as no file, so that an existing empty file can
+  // only be a damaged one.
+  if (snapshot.nodes().empty()) {
+    if (unlink(path.c_str()) != 0 && errno != ENOENT) {
+      CRANE_ERROR("Cannot remove node state {}: {}", path, strerror(errno));
+      return false;
+    }
+  } else {
+    const std::string temporary = path + ".tmp";
+    const std::string bytes = snapshot.SerializeAsString();
+    int fd =
+        open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd == -1) {
+      CRANE_ERROR("Cannot open node state {}: {}", temporary, strerror(errno));
+      return false;
+    }
+    size_t written = 0;
+    while (written < bytes.size()) {
+      ssize_t n = write(fd, bytes.data() + written, bytes.size() - written);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      written += n;
+    }
+    bool ok = written == bytes.size() && fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    if (ok) ok = rename(temporary.c_str(), path.c_str()) == 0;
+    if (!ok) {
+      CRANE_ERROR("Cannot save node state {}: {}", path, strerror(errno));
+      unlink(temporary.c_str());
+      return false;
+    }
   }
   auto directory = std::filesystem::path(path).parent_path();
   if (directory.empty()) directory = ".";
-  fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  int fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (fd == -1 || fsync(fd) != 0)
     CRANE_ERROR("Cannot sync node state directory {}: {}", directory.string(),
                 strerror(errno));
@@ -976,10 +1013,25 @@ void CranedMetaContainer::RestoreNodeState_() {
     CRANE_ERROR("Cannot parse node state {}.", path);
     std::exit(1);
   }
+  if (m_node_state_.nodes().empty()) {
+    CRANE_ERROR(
+        "Node state {} is empty, so runtime nodes and FUTURE mappings would "
+        "be lost. Restore it from a backup, or remove it to start without "
+        "them.",
+        path);
+    std::exit(1);
+  }
   std::unordered_set<std::string> restored;
   TreeSet<PartitionId> changed_part_ids;
-  for (const auto& state : m_node_state_.nodes()) {
+  bool adopted = false;
+  for (auto& state : *m_node_state_.mutable_nodes()) {
     const auto& definition = state.definition();
+    // A node created at runtime may be moved into YAML as a FUTURE node
+    // with the same definition; it then follows the rules of YAML nodes.
+    if (state.dynamic() && g_config.Nodes.contains(definition.name())) {
+      state.set_dynamic(false);
+      adopted = true;
+    }
     std::string error;
     if (!restored.emplace(definition.name()).second)
       error = "Duplicate persisted node.";
@@ -1022,8 +1074,8 @@ void CranedMetaContainer::RestoreNodeState_() {
         error +=
             " Restore the previous YAML and restart Ctld; drain jobs, "
             "remove reservations, stop the old Craned, then reset the "
-            "node to FUTURE before editing YAML. Keep the .nodes file "
-            "for job recovery.";
+            "node to FUTURE (or delete it if it was created at runtime) "
+            "before editing YAML. Keep the .nodes file for job recovery.";
     }
     if (!error.empty()) {
       CRANE_ERROR("Cannot restore node {}: {}", definition.name(), error);
@@ -1048,6 +1100,17 @@ void CranedMetaContainer::RestoreNodeState_() {
       std::exit(1);
     }
   }
+  if (adopted) {
+    // YAML nodes are only recorded while they are mapped.
+    auto* states = m_node_state_.mutable_nodes();
+    states->erase(std::remove_if(states->begin(), states->end(),
+                                 [](const auto& state) {
+                                   return !state.dynamic() &&
+                                          state.node_hostname().empty();
+                                 }),
+                  states->end());
+    if (!SaveNodeState_(m_node_state_)) std::exit(1);
+  }
   RefreshPartitionNodeLists_(changed_part_ids);
 }
 
@@ -1058,9 +1121,13 @@ crane::grpc::CreateNodesReply CranedMetaContainer::CreateNodes(
   std::unordered_set<std::string> names;
   std::vector<std::string> errors;
   for (const auto& definition : request.nodes()) {
-    errors.emplace_back(names.emplace(definition.name()).second
-                            ? ValidateNodeDefinition_(definition)
-                            : "Duplicate node name in request.");
+    if (!names.emplace(definition.name()).second)
+      errors.emplace_back("Duplicate node name in request.");
+    else if (definition.cpu() > kMaxDynamicNodeCpuCount)
+      errors.emplace_back(fmt::format("CPU count exceeds the limit of {}.",
+                                      kMaxDynamicNodeCpuCount));
+    else
+      errors.emplace_back(ValidateNodeDefinition_(definition));
   }
   if (std::ranges::any_of(errors,
                           [](const auto& error) { return error.empty(); })) {
@@ -1167,7 +1234,9 @@ std::vector<std::string> CranedMetaContainer::DeleteOrResetNodes_(
         errors[i] = "Node is required by the nodelist of pending jobs.";
       else if (node->alive)
         errors[i] = "Node is online. Stop its craned first.";
-      else if (!reset_to_future || node->future_mapped)
+      else if (reset_to_future && !node->future_mapped)
+        errors[i] = "Node is not mapped to a machine.";
+      else
         changed_ids.emplace(ids[i]);
     }
 
@@ -1283,21 +1352,29 @@ std::expected<CranedId, std::string> CranedMetaContainer::MatchFutureNode(
     return true;
   };
 
+  auto lacks_feature = [&](const CranedStaticMeta& meta) {
+    return !request.feature().empty() &&
+           std::ranges::none_of(meta.features, [&](const auto& feature) {
+             return absl::EqualsIgnoreCase(feature, request.feature());
+           });
+  };
+
   // A restarted craned on an already mapped machine reuses its previous
-  // mapping instead of claiming (and thus leaking) another node.
+  // mapping instead of claiming (and thus leaking) another node. A machine
+  // whose hostname has changed is recognized by its address.
   CranedId selected_id;
   {
     auto craned_map = craned_meta_map_.GetMapConstSharedPtr();
     for (const auto& [craned_id, craned_meta_ptr] : *craned_map) {
       auto craned_meta = craned_meta_ptr.GetExclusivePtr();
-      if (!craned_meta->static_meta.flags[NodeFlags::Future] ||
-          !craned_meta->future_mapped)
+      const auto& static_meta = craned_meta->static_meta;
+      if (!static_meta.flags[NodeFlags::Future] || !craned_meta->future_mapped)
         continue;
-      if (craned_meta->static_meta.node_hostname != request.hostname())
-        continue;
-
-      selected_id = craned_id;
-      break;
+      if (static_meta.node_hostname == request.hostname()) {
+        selected_id = craned_id;
+        break;
+      }
+      if (static_meta.node_addr == craned_addr) selected_id = craned_id;
     }
   }
   if (!selected_id.empty()) {
@@ -1307,30 +1384,53 @@ std::expected<CranedId, std::string> CranedMetaContainer::MatchFutureNode(
       if (request.cpu() <
               static_cast<uint32_t>(meta.res.GetCpuSet().cpu_count) ||
           real_mem_gb + kMemoryToleranceGB <
-              static_cast<double>(meta.res.GetMemoryBytes()) / kBytesPerGB ||
-          (!request.feature().empty() && std::ranges::none_of(
-                                             meta.features,
-                                             [&](const auto& feature) {
-                                               return absl::EqualsIgnoreCase(
-                                                   feature, request.feature());
-                                             }))) {
-        return std::unexpected(
-            "Hardware or feature no longer matches the mapped FUTURE node.");
+              static_cast<double>(meta.res.GetMemoryBytes()) / kBytesPerGB) {
+        return std::unexpected(fmt::format(
+            "Hardware no longer matches the mapped FUTURE node {}. Reset the "
+            "node to FUTURE to map this machine to another node.",
+            selected_id));
       }
       if (node->alive && meta.node_addr != craned_addr) {
         return std::unexpected(
             "FUTURE node is already online at another address.");
       }
+      // The feature only selects a node for the first mapping.
+      if (lacks_feature(meta))
+        CRANE_WARN(
+            "Craned {} keeps its mapping to FUTURE node {}, which "
+            "lacks the requested feature '{}'.",
+            request.hostname(), selected_id, request.feature());
     }
+    if (NodeHostnameConflicts_(selected_id, request.hostname()))
+      return std::unexpected(fmt::format("Hostname {} is used by another node.",
+                                         request.hostname()));
     if (!persist_mapping(selected_id))
       return std::unexpected("Failed to persist FUTURE mapping.");
-    craned_meta_map_[selected_id]->static_meta.node_addr = craned_addr;
+    {
+      auto node = craned_meta_map_[selected_id];
+      auto& meta = node->static_meta;
+      if (meta.node_hostname != request.hostname()) {
+        util::write_lock_guard lock(g_craned_id_by_alias_mtx);
+        if (meta.node_hostname != selected_id)
+          g_config.CranedIdByAlias.erase(meta.node_hostname);
+        if (request.hostname() != selected_id)
+          g_config.CranedIdByAlias[request.hostname()] = selected_id;
+        meta.node_hostname = request.hostname();
+      }
+      meta.node_addr = craned_addr;
+    }
     CRANE_INFO("Craned {} at {} reuses its mapping to FUTURE node {}.",
                request.hostname(), craned_addr, selected_id);
     return selected_id;
   }
 
-  std::vector<CranedId> candidates;
+  struct Candidate {
+    CranedId id;
+    bool reserved_by_feature;
+    uint32_t cpu;
+    uint64_t memory_bytes;
+  };
+  std::vector<Candidate> candidates;
   {
     auto craned_map = craned_meta_map_.GetMapConstSharedPtr();
     for (const auto& [craned_id, craned_meta_ptr] : *craned_map) {
@@ -1339,21 +1439,19 @@ std::expected<CranedId, std::string> CranedMetaContainer::MatchFutureNode(
       if (!static_meta.flags[NodeFlags::Future] || craned_meta->future_mapped)
         continue;
 
-      if (!request.feature().empty() &&
-          std::ranges::find_if(static_meta.features, [&](const auto& f) {
-            return absl::EqualsIgnoreCase(f, request.feature());
-          }) == static_meta.features.end())
-        continue;
+      if (lacks_feature(static_meta)) continue;
 
-      if (request.cpu() <
-          static_cast<uint32_t>(static_meta.res.GetCpuSet().cpu_count))
-        continue;
+      auto config_cpu =
+          static_cast<uint32_t>(static_meta.res.GetCpuSet().cpu_count);
+      if (request.cpu() < config_cpu) continue;
 
       double config_mem_gb =
           static_cast<double>(static_meta.res.GetMemoryBytes()) / kBytesPerGB;
       if (real_mem_gb + kMemoryToleranceGB < config_mem_gb) continue;
 
-      candidates.emplace_back(craned_id);
+      candidates.emplace_back(
+          craned_id, request.feature().empty() && !static_meta.features.empty(),
+          config_cpu, static_meta.res.GetMemoryBytes());
     }
   }
 
@@ -1364,17 +1462,28 @@ std::expected<CranedId, std::string> CranedMetaContainer::MatchFutureNode(
                     request.cpu(), real_mem_gb, request.feature()));
   }
 
-  // Pick the matching node with the smallest hostname for deterministic
-  // mapping, skipping nodes whose NodeHostname would conflict with another
-  // node. If the hostname is a NodeName, only that node itself can be chosen.
-  std::ranges::sort(candidates);
-  auto candidate_it = std::ranges::find_if(candidates, [&](const auto& id) {
-    return !NodeHostnameConflicts_(id, request.hostname());
+  // A machine that requests no feature leaves the nodes that carry features
+  // to the machines asking for them whenever it can. Among the rest, pick the
+  // node that wastes the least of the machine, then the smallest name for
+  // deterministic mapping. Nodes whose NodeHostname would conflict with
+  // another node are skipped: if the hostname is a NodeName, only that node
+  // itself can be chosen.
+  std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
+    if (a.reserved_by_feature != b.reserved_by_feature)
+      return b.reserved_by_feature;
+    if (a.cpu != b.cpu) return a.cpu > b.cpu;
+    if (a.memory_bytes != b.memory_bytes)
+      return a.memory_bytes > b.memory_bytes;
+    return NaturalLess(a.id, b.id);
   });
+  auto candidate_it =
+      std::ranges::find_if(candidates, [&](const Candidate& candidate) {
+        return !NodeHostnameConflicts_(candidate.id, request.hostname());
+      });
   if (candidate_it == candidates.end())
     return std::unexpected(fmt::format("Hostname {} is used by another node.",
                                        request.hostname()));
-  selected_id = *candidate_it;
+  selected_id = candidate_it->id;
 
   if (!persist_mapping(selected_id))
     return std::unexpected("Failed to persist FUTURE mapping.");

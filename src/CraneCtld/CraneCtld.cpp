@@ -831,14 +831,18 @@ void ParseConfig(int argc, char** argv) {
           if (part.default_mem_per_cpu == 0 && part.default_mem_per_node == 0) {
             uint64_t part_mem = 0;
             uint32_t part_cpu = 0;
+            // FUTURE nodes may never be mapped, so they must not raise the
+            // default above what the nodes that do exist can provide.
             for (const auto& node : part.nodes) {
+              if (g_config.Nodes[node]->flags[Ctld::NodeFlags::Future])
+                continue;
               part_cpu += g_config.Nodes[node]->cpu;
               part_mem += g_config.Nodes[node]->memory_bytes;
             }
             if (part_cpu == 0) {
               CRANE_ERROR(
-                  "Empty partition '{}': configure a positive DefaultMemPerCpu "
-                  "or DefaultMemPerNode before adding dynamic nodes.",
+                  "Partition '{}' has no non-FUTURE node: configure a positive "
+                  "DefaultMemPerCpu or DefaultMemPerNode.",
                   name);
               std::exit(1);
             }

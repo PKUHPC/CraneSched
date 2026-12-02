@@ -301,6 +301,8 @@ class SchedulerAlgo {
     const CranedId craned_id;
     const ResourceView res_total;
     const bool available;
+    // An unmapped FUTURE node becomes available once a machine joins it.
+    const bool unmapped_future;
     ResourceView res_avail;
     ResourceInNodeV3 res_avail_v3;
     std::vector<AllocatedRes> allocated_res;
@@ -316,10 +318,11 @@ class SchedulerAlgo {
         qos_job_map;
 
     NodeState(const CranedId& craned_id, const ResourceInNodeV3& res_total,
-              bool available)
+              bool available, bool unmapped_future = false)
         : craned_id(craned_id),
           res_total(res_total.ToResourceView()),
           available(available),
+          unmapped_future(unmapped_future),
           res_avail(res_total.ToResourceView()),
           res_avail_v3(res_total) {}
 

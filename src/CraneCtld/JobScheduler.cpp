@@ -7647,7 +7647,8 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
     }
     if (!node_state->available) {
       if (job->reason.empty()) {
-        job->reason = "Node Down or Drain";
+        job->reason =
+            node_state->unmapped_future ? "Node Future" : "Node Down or Drain";
       }
       continue;
     }
@@ -8152,12 +8153,15 @@ void SchedulerAlgo::NodeSelect(
           auto node_it = craned_meta_map->find(craned_id);
           if (node_it == craned_meta_map->end()) continue;
           auto craned_meta = node_it->second.GetExclusivePtr();
-          it =
-              node_state_map
-                  .emplace(craned_id,
-                           NodeState(craned_id, craned_meta->res_total,
-                                     craned_meta->alive && !craned_meta->drain))
-                  .first;
+          it = node_state_map
+                   .emplace(
+                       craned_id,
+                       NodeState(
+                           craned_id, craned_meta->res_total,
+                           craned_meta->alive && !craned_meta->drain,
+                           craned_meta->static_meta.flags[NodeFlags::Future] &&
+                               !craned_meta->future_mapped))
+                   .first;
         }
       }
     }

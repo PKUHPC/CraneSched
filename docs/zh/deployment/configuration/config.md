@@ -135,7 +135,7 @@ FUTURE 映射同时支持 `TLS.Enabled=true` 和 `TLS.Enabled=false`，控制器
 
 启用 TLS 时，`cranectld` 还会校验已认证的客户端证书。短 hostname 在证书校验和反向 TLS 连接时自动追加 `TLS.DomainSuffix`，例如 `worker01` 配合后缀 `crane.local` 使用 `worker01.crane.local`；完整 hostname 按上报值使用。FUTURE 节点沿用共享内部证书方案：控制器和计算节点部署同一份 `TLS.InternalCertFilePath` 证书与 `TLS.InternalKeyFilePath` 私钥。证书的 DNS SAN（缺省时使用 CN）须覆盖机器的 TLS 主机名；`*.crane.local` 这样的共享通配证书可供多台机器使用。普通用户证书不能用于节点映射。
 
-节点的调度资源以 FUTURE 定义为准，宿主机探测值仅用于确认资源足够。`config.yaml` 中的定义在 ctld 启动时加载；运行时新增节点通过 `ccontrol create node` 指定资源，定义及映射持久化到 `.nodes` 状态文件，无需修改配置或重启 ctld。
+节点的调度资源以 FUTURE 定义为准，宿主机探测值仅用于确认资源足够。`config.yaml` 中的定义在 ctld 启动时加载；运行时新增节点通过 `ccontrol create node` 指定资源，定义及映射持久化到 `.nodes` 状态文件，无需修改配置或重启 ctld。没有任何记录时该文件不存在；文件存在但为空会被视为损坏，控制器拒绝启动。运行时创建的节点可以用相同的定义写入 `config.yaml`，重启后按配置文件节点管理并保留绑定。
 
 FUTURE 定义必须省略 `gres` 或使用空列表；当前不支持动态设备初始化，非空 GRES 会导致配置校验失败。`craned -F` 的本地配置可以省略 `Nodes` 和 `Partitions`，`CranedForeground`、`Container` 等独立选项仍正常生效。
 
@@ -179,7 +179,7 @@ DefaultPartition: CPU
 - **name**：分区标识符
 - **nodes**：属于此分区的节点范围
 - **priority**：值越高优先级越高（影响调度）
-- **DefaultMemPerCpu**：每 CPU 默认内存（MB）。两个默认内存值均为零或省略时，在启动时按 YAML 分区节点计算一次。初始为空的分区必须显式配置正数 `DefaultMemPerCpu` 或 `DefaultMemPerNode`。后续增删节点不改变默认值，作业、步骤和分区查询使用同一个值。
+- **DefaultMemPerCpu**：每 CPU 默认内存（MB）。两个默认内存值均为零或省略时，在启动时按 YAML 分区中的非 FUTURE 节点计算一次。没有非 FUTURE 节点的分区必须显式配置正数 `DefaultMemPerCpu` 或 `DefaultMemPerNode`。后续增删节点不改变默认值，作业、步骤和分区查询使用同一个值。
 - **MaxMemPerCpu**：每个 CPU 的最大内存（MB）（0 = 无限制）
 - **MaxMemPerNode**：每个节点的最大内存（MB）（0 = 无限制）
 

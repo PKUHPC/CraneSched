@@ -492,12 +492,13 @@ ccontrol show node future01
 
 `NodeName`, `State`, `CPUs`, `RealMemory`, and `Partition` are required.
 `Partition` accepts existing partition names separated by commas. `Features` is an optional tag list.
-`Sockets` defaults to 1 and must divide the CPU count. Memory without a suffix is in MiB; B, K, M, and G are also accepted.
-Mapping requires at least the configured CPU count and memory, and a case-insensitive feature match.
+`Sockets` defaults to 1 and must divide the CPU count. Memory without a suffix is in MiB; B, K, M, G, and T are also accepted.
+Mapping requires at least the configured CPU count and memory, and a case-insensitive feature match. The memory tolerance is only 0.01G, so set `RealMemory` to the memory the machine actually reports (a nominal 8G machine usually reports less than 8G).
+When several unmapped placeholders qualify, a machine that requests no feature prefers nodes without features; then the node closest to the machine's CPU count and memory is chosen; ties are broken by the natural order of node names (`n2` before `n10`).
 This version supports FUTURE nodes with CPU, memory, socket, and feature definitions. CLOUD, EXTERNAL, dynamic GRES, and `-Z` registration are not supported.
 The compute daemon receives the mapped resource definition from the controller. Scheduling capacity uses the CPU and memory specified at creation, while detected host resources only establish that the machine has enough capacity. Its local configuration must still provide the controller connection and runtime settings. Runtime definitions are persisted without changing `config.yaml` or restarting ctld.
 
-`craned -F` joins asynchronously through the existing configuration and registration flow, initializing resources and recovering jobs after receiving its node definition. The same machine reuses its binding on reconnection; configuration failures retain that binding and retry through the same flow. Each connection has a separate session. After deletion or reassignment, registration, heartbeat, and state updates from an old session are rejected, including when machines share a certificate. Controller restarts restore persisted bindings and establish new sessions. The FUTURE admission protocol requires updating both ctld and craned.
+`craned -F` joins asynchronously through the existing configuration and registration flow, initializing resources and recovering jobs after receiving its node definition. The same machine reuses its binding on reconnection and is recognized by its source address if its hostname has changed; reconnecting with another feature keeps the binding and logs a warning. Configuration failures retain that binding and retry through the same flow. While no placeholder matches, craned retries every 2 seconds. A running craned whose node was reset or deleted is told to exit when it reconnects; restart `craned -F` to join again. Each connection has a separate session. After deletion or reassignment, registration, heartbeat, and state updates from an old session are rejected, including when machines share a certificate. Controller restarts restore persisted bindings and establish new sessions. The FUTURE admission protocol requires updating both ctld and craned.
 
 A new node appears as `State=future`; after mapping and registration it carries the `dynamic_future` marker.
 Definitions and actual machine mappings are persisted in a `.nodes` file beside the controller database path and restored on controller restart.
@@ -520,16 +521,19 @@ the node stops contributing to partition resources until it is mapped again.
 Binding removal is persisted across controller restarts. Job allocations,
 including completing jobs, and reservations prevent reset. Reset is also
 refused while the old craned is online; stop it first so it cannot reclaim
-the placeholder.
+the placeholder. Resetting a node that is not mapped is rejected. The drain
+state is not kept: the node is schedulable once a new machine is mapped.
 
 ```bash
 # Drain the node and wait for jobs and reservations to finish
 ccontrol update NodeName=future01 State=DRAIN Reason="scale-in"
 ccontrol delete node NodeName=future[01-02]
+# Equivalent
+ccontrol delete node future[01-02]
 ```
 
 Only nodes created at runtime can be deleted. Job allocations and reservations prevent deletion, and so does an online craned: stop it first.
-Batch operations return success or a failure reason for each node. Successful deletion removes the node from queries and partition membership and updates resource totals.
+Batch operations return success or a failure reason for each node. A node may also be named by the hostname of its mapped machine. Successful deletion removes the node from queries and partition membership and updates resource totals.
 Nodes defined in the configuration file cannot be deleted with this command.
 To reconnect the machine, create a placeholder and restart craned with `-F`.
 
