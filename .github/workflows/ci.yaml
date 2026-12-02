@@ -1,6 +1,10 @@
 name: Build, Test and Publish
 
 on:
+  pull_request:
+    branches: [master]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
     inputs:
       source_ref:
@@ -130,7 +134,7 @@ jobs:
   publish:
     name: Publish this build's RPMs
     needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' && inputs.publish_packages }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish_packages }}
     concurrency:
       group: crane-ci-publish-master-rhel10-amd64
       cancel-in-progress: false
@@ -160,7 +164,7 @@ jobs:
         run: bash .github/ci/upload_packages.sh
 
   summary:
-    name: CI result
+    name: ${{ github.event_name == 'workflow_dispatch' && 'CI result' || 'PR CI result' }}
     needs: [build, integration, publish]
     if: ${{ always() }}
     runs-on: crane-ci

@@ -1,8 +1,9 @@
 # Build, Test and Publish
 
-`ci.yaml` runs manually through `workflow_dispatch`. It checks formatting and native tests,
-builds RPMs and test assets, then runs full integration tests and optional package publication
-in parallel. The final job reports the combined result. Fix formatting diagnostics locally using the repository’s C++ and proto styles.
+Pull requests targeting `master` and merge queue entries run formatting, native tests,
+the RPM build and full integration tests on the proposed merge commit. The required
+`PR CI result` check reports the outcome. Manual runs can also opt in to RPM publication.
+Fix formatting diagnostics locally using the repository’s C++ and proto styles.
 
 ## Inputs and outputs
 
