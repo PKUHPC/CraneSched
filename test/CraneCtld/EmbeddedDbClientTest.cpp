@@ -12,12 +12,12 @@
 #include <unistd.h>
 
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "Database/EmbeddedDbClient.h"
-#include "Database/LegacyEmbeddedDbClient.h"
 #include "crane/Logger.h"
 
 namespace fs = std::filesystem;
@@ -78,7 +78,7 @@ void RunEmbeddedDbSmoke(const std::string& backend) {
   const std::string db_path = DbBasePath(backend);
   CleanupDbPath(db_path);
 
-  auto client = Ctld::MakeEmbeddedDbClient(backend);
+  auto client = Ctld::MakeEmbeddedDbClient();
   ASSERT_NE(client, nullptr);
   ASSERT_TRUE(client->Init(db_path));
 
@@ -128,7 +128,7 @@ void RunEmbeddedDbSmoke(const std::string& backend) {
 
   client.reset();
 
-  auto recovered_client = Ctld::MakeEmbeddedDbClient(backend);
+  auto recovered_client = Ctld::MakeEmbeddedDbClient();
   ASSERT_NE(recovered_client, nullptr);
   ASSERT_TRUE(recovered_client->Init(db_path));
 
@@ -165,17 +165,13 @@ void RunEmbeddedDbSmoke(const std::string& backend) {
 
 }  // namespace
 
-TEST(EmbeddedDbClientTest, UnqliteCurrentApiSmoke) {
-  RunEmbeddedDbSmoke("Unqlite");
-}
+TEST(EmbeddedDbClientTest, RocksDbStepCountersArePerJob) {
+  g_config.CraneEmbeddedDbBackend = "RocksDB";
 
-TEST(EmbeddedDbClientTest, UnqliteStepCountersArePerJob) {
-  g_config.CraneEmbeddedDbBackend = "Unqlite";
-
-  const std::string db_path = DbBasePath("UnqliteStepCounters");
+  const std::string db_path = DbBasePath("RocksDbStepCounters");
   CleanupDbPath(db_path);
 
-  auto client = Ctld::MakeEmbeddedDbClient("Unqlite");
+  auto client = Ctld::MakeEmbeddedDbClient();
   ASSERT_NE(client, nullptr);
   ASSERT_TRUE(client->Init(db_path));
 
@@ -210,24 +206,7 @@ TEST(EmbeddedDbClientTest, UnqliteStepCountersArePerJob) {
 
   client.reset();
 
-  Ctld::UnqliteDb step_var_db;
-  ASSERT_TRUE(step_var_db.Init(db_path + "step_var"));
-  bool has_legacy_map = false;
-  bool has_purged_job_counter = false;
-  bool has_reset_job_counter = false;
-  ASSERT_TRUE(step_var_db.IterateAllKv([&](std::string&& key,
-                                           std::vector<uint8_t>&&) {
-    has_legacy_map |= key == "NSI";
-    has_purged_job_counter |= key == fmt::format("NSI:{}", purged_job->JobId());
-    has_reset_job_counter |= key == fmt::format("NSI:{}", reset_job->JobId());
-    return true;
-  }));
-  EXPECT_FALSE(has_legacy_map);
-  EXPECT_TRUE(has_purged_job_counter);
-  EXPECT_TRUE(has_reset_job_counter);
-  ASSERT_TRUE(step_var_db.Close());
-
-  client = Ctld::MakeEmbeddedDbClient("Unqlite");
+  client = Ctld::MakeEmbeddedDbClient();
   ASSERT_NE(client, nullptr);
   ASSERT_TRUE(client->Init(db_path));
 
@@ -246,37 +225,23 @@ TEST(EmbeddedDbClientTest, UnqliteStepCountersArePerJob) {
   CleanupDbPath(db_path);
 }
 
-TEST(EmbeddedDbClientTest, UnqliteRejectsLegacyStepCounterMap) {
-  g_config.CraneEmbeddedDbBackend = "Unqlite";
-
-  const std::string db_path = DbBasePath("UnqliteLegacyStepCounter");
-  CleanupDbPath(db_path);
-
-  Ctld::UnqliteDb step_var_db;
-  ASSERT_TRUE(step_var_db.Init(db_path + "step_var"));
-  auto txn_id = step_var_db.Begin();
-  ASSERT_TRUE(txn_id.has_value());
-  uint32_t legacy_map_data = 0;
-  ASSERT_TRUE(step_var_db.Store(txn_id.value(), "NSI", &legacy_map_data,
-                                sizeof(legacy_map_data)));
-  ASSERT_TRUE(step_var_db.Commit(txn_id.value()));
-  ASSERT_TRUE(step_var_db.Close());
-
-  auto client = Ctld::MakeEmbeddedDbClient("Unqlite");
-  ASSERT_NE(client, nullptr);
-  EXPECT_FALSE(client->Init(db_path));
-
-  client.reset();
-  CleanupDbPath(db_path);
+TEST(EmbeddedDbClientTest, RejectsLegacyStoreWithoutCreatingRocksDB) {
+  const auto path = DbBasePath("legacy-only");
+  CleanupDbPath(path);
+  std::ofstream(path + "var") << "legacy";
+  auto client = Ctld::MakeEmbeddedDbClient();
+  EXPECT_FALSE(client->Init(path));
+  EXPECT_FALSE(fs::exists(path + ".rocksdb"));
+  EXPECT_EQ(fs::file_size(path + "var"), 6U);
+  CleanupDbPath(path);
 }
 
-#ifdef CRANE_HAVE_ROCKSDB
 TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
   using namespace crane::grpc;
   const auto path = DbBasePath("RocksDB-terminal-recovery");
   CleanupDbPath(path);
   const auto open_db = [&] {
-    auto db = Ctld::MakeEmbeddedDbClient("RocksDB");
+    auto db = Ctld::MakeEmbeddedDbClient();
     EXPECT_TRUE(db->Init(path));
     return db;
   };
@@ -369,4 +334,3 @@ TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
 TEST(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
   RunEmbeddedDbSmoke("RocksDB");
 }
-#endif

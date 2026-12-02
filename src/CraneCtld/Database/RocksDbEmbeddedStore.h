@@ -10,6 +10,10 @@
 
 #pragma once
 
+#include <rocksdb/db.h>
+#include <rocksdb/options.h>
+#include <rocksdb/write_batch.h>
+
 #include "Database/EmbeddedDbClient.h"
 
 namespace Ctld {
@@ -24,7 +28,7 @@ enum class RocksStoreKind : uint8_t {
   Reservation,
 };
 
-class RocksDbEmbeddedStore final : public EmbeddedDbClient {
+class RocksDbEmbeddedStore : public EmbeddedDbClient {
  public:
   ~RocksDbEmbeddedStore() override;
 
