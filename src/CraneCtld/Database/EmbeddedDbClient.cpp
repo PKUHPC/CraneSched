@@ -18,38 +18,12 @@
 
 #include "EmbeddedDbClient.h"
 
-#include "LegacyEmbeddedDbClient.h"
-
-#ifdef CRANE_HAVE_ROCKSDB
-#  include "RocksDbEmbeddedStore.h"
-#endif
+#include "RocksDbEmbeddedStore.h"
 
 namespace Ctld {
 
-std::unique_ptr<EmbeddedDbClient> MakeEmbeddedDbClient(
-    std::string_view backend) {
-  if (backend == "RocksDB") {
-#ifdef CRANE_HAVE_ROCKSDB
-    return std::make_unique<RocksDbEmbeddedStore>();
-#else
-    CRANE_ERROR(
-        "Select RocksDB as the embedded db but it's not been compiled.");
-    return nullptr;
-#endif
-  }
-
-  if (backend == "Unqlite") {
-    return std::make_unique<LegacyEmbeddedDbClient>(
-        LegacyEmbeddedDbBackend::Unqlite);
-  }
-
-  if (backend == "BerkeleyDB") {
-    return std::make_unique<LegacyEmbeddedDbClient>(
-        LegacyEmbeddedDbBackend::BerkeleyDB);
-  }
-
-  CRANE_ERROR("Invalid embedded database backend: {}", backend);
-  return nullptr;
+std::unique_ptr<EmbeddedDbClient> MakeEmbeddedDbClient() {
+  return std::make_unique<RocksDbEmbeddedStore>();
 }
 
 }  // namespace Ctld

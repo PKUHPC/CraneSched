@@ -72,12 +72,6 @@ endif ()
 
 option(CRANE_ENABLE_SCHED_ALGO_TRACE_LOG "Enable verbose scheduler algorithm trace logs" OFF)
 
-option(ENABLE_BERKELEY_DB "Enable Berkeley DB as the embedded db backend" OFF)
-
-option(ENABLE_UNQLITE "Enable Berkeley DB as the embedded db backend" ON)
-
-option(ENABLE_ROCKSDB "Enable RocksDB as the embedded db backend" ON)
-
 option(CRANE_ENABLE_LUA "Enable lua support" ON)
 
 option(CRANE_ENABLE_PMIX "Enable PMIx support" ON)
@@ -392,28 +386,6 @@ set(ZLIB_USE_STATIC_LIBS OFF)
 # EXCLUDE_FROM_ALL excludes all dependencies from being installed
 add_subdirectory(dependencies/cmake EXCLUDE_FROM_ALL)
 add_subdirectory(dependencies/CPM EXCLUDE_FROM_ALL)
-
-if (ENABLE_BERKELEY_DB)
-    message("Enable berkeley db as one of embedded db backend.")
-    find_package(BerkeleyDB REQUIRED)
-    if (BERKELEYDB_FOUND)
-        message("Berkeley DB found. Include: ${BERKELEY_DB_INCLUDE_DIR}; Libs: ${BERKELEY_DB_CXX_LIBRARIES}")
-    else ()
-        message(FATAL_ERROR "Berkeley DB was not found.")
-    endif ()
-endif ()
-
-if (ENABLE_UNQLITE)
-    message("Enable Unqlite as one of embedded db backend.")
-endif ()
-
-if (ENABLE_ROCKSDB)
-    message("Enable RocksDB as one of embedded db backend.")
-endif ()
-
-if (NOT (ENABLE_BERKELEY_DB AND BERKELEYDB_FOUND) AND NOT ENABLE_UNQLITE AND NOT ENABLE_ROCKSDB)
-    message(FATAL_ERROR "At least one embedded db backend should be enabled.")
-endif ()
 
 find_package(PAM REQUIRED)
 if (PAM_FOUND)

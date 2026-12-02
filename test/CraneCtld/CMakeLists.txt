@@ -38,8 +38,8 @@ add_executable(embedded_db_client_test
         ${PROJECT_SOURCE_DIR}/src/CraneCtld/CtldPublicDefs.cpp
         ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/EmbeddedDbClient.h
         ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/EmbeddedDbClient.cpp
-        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/LegacyEmbeddedDbClient.h
-        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/LegacyEmbeddedDbClient.cpp
+        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/RocksDbEmbeddedStore.h
+        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/RocksDbEmbeddedStore.cpp
 
         EmbeddedDbClientTest.cpp
         CtldTestStubs.cpp
@@ -71,23 +71,9 @@ target_link_libraries(embedded_db_client_test
         bs_thread_pool
         yaml-cpp
 
-        unqlite
+        rocksdb
         Backward::Interface
         )
-if (ENABLE_UNQLITE)
-    target_compile_definitions(embedded_db_client_test PRIVATE CRANE_HAVE_UNQLITE)
-endif ()
-if (ENABLE_ROCKSDB)
-    target_sources(embedded_db_client_test PRIVATE
-            ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/RocksDbEmbeddedStore.h
-            ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/RocksDbEmbeddedStore.cpp)
-    target_compile_definitions(embedded_db_client_test PRIVATE CRANE_HAVE_ROCKSDB)
-    if (TARGET rocksdb)
-        target_link_libraries(embedded_db_client_test rocksdb)
-    elseif (TARGET rocksdb-shared)
-        target_link_libraries(embedded_db_client_test rocksdb-shared)
-    endif ()
-endif ()
 target_include_directories(embedded_db_client_test PUBLIC
         ${PROJECT_SOURCE_DIR}/src/CraneCtld
         ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database)
@@ -98,8 +84,8 @@ add_executable(ctld_public_defs_test
         ${PROJECT_SOURCE_DIR}/src/CraneCtld/CtldPublicDefs.cpp
         ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/EmbeddedDbClient.h
         ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/EmbeddedDbClient.cpp
-        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/LegacyEmbeddedDbClient.h
-        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/LegacyEmbeddedDbClient.cpp
+        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/RocksDbEmbeddedStore.h
+        ${PROJECT_SOURCE_DIR}/src/CraneCtld/Database/RocksDbEmbeddedStore.cpp
 
         CtldPublicDefsTest.cpp
         CtldTestStubs.cpp
@@ -125,19 +111,11 @@ target_link_libraries(ctld_public_defs_test
 
         phmap
         nlohmann_json
-        unqlite
+        rocksdb
         range-v3::range-v3
         bs_thread_pool
         yaml-cpp
         Backward::Interface
         )
 target_include_directories(ctld_public_defs_test PUBLIC ${PROJECT_SOURCE_DIR}/src/CraneCtld)
-if (ENABLE_UNQLITE)
-    target_compile_definitions(ctld_public_defs_test PRIVATE CRANE_HAVE_UNQLITE)
-endif ()
-if (ENABLE_BERKELEY_DB AND BERKELEYDB_FOUND)
-    target_compile_definitions(ctld_public_defs_test PRIVATE CRANE_HAVE_BERKELEY_DB)
-    target_include_directories(ctld_public_defs_test PRIVATE ${BERKELEY_DB_INCLUDE_DIR})
-    target_link_libraries(ctld_public_defs_test ${BERKELEY_DB_CXX_LIBRARIES})
-endif ()
 gtest_discover_tests(ctld_public_defs_test)

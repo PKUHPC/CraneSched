@@ -28,13 +28,6 @@ namespace Ctld {
 
 using txn_id_t = uint32_t;
 
-inline constexpr std::array<std::string_view, 3> kCraneEmbeddedDbBackendValues{
-    "Unqlite", "BerkeleyDB", "RocksDB"};
-
-inline bool IsValidCraneEmbeddedDbBackend(std::string_view backend) {
-  return std::ranges::contains(kCraneEmbeddedDbBackendValues, backend);
-}
-
 class EmbeddedDbClient {
  public:
   using db_id_t = job_db_id_t;
@@ -170,8 +163,7 @@ class EmbeddedDbClient {
   virtual bool DeleteReservationInfo(txn_id_t txn_id, const ResvId& name) = 0;
 };
 
-std::unique_ptr<EmbeddedDbClient> MakeEmbeddedDbClient(
-    std::string_view backend);
+std::unique_ptr<EmbeddedDbClient> MakeEmbeddedDbClient();
 
 }  // namespace Ctld
 

@@ -979,11 +979,10 @@ void ParseConfig(int argc, char** argv) {
         g_config.CraneEmbeddedDbBackend = "RocksDB";
       }
 
-      if (!Ctld::IsValidCraneEmbeddedDbBackend(
-              g_config.CraneEmbeddedDbBackend)) {
-        CRANE_CRITICAL("Invalid CraneEmbeddedDbBackend '{}'. Valid values: {}",
-                       g_config.CraneEmbeddedDbBackend,
-                       fmt::join(Ctld::kCraneEmbeddedDbBackendValues, ", "));
+      if (g_config.CraneEmbeddedDbBackend != "RocksDB") {
+        CRANE_CRITICAL(
+            "Unsupported CraneEmbeddedDbBackend '{}'; expected RocksDB.",
+            g_config.CraneEmbeddedDbBackend);
         std::exit(1);
       }
 
@@ -1057,14 +1056,15 @@ void ParseConfig(int argc, char** argv) {
       }
 
       if (config["JobAggregationMode"]) {
-        g_config.JobAggregationMode =
-            config["JobAggregationMode"].as<std::string>();
-        if (g_config.JobAggregationMode != "async" &&
-            g_config.JobAggregationMode != "sync") {
-          CRANE_ERROR("Unknown JobAggregationMode '{}'. Valid: async|sync",
-                      g_config.JobAggregationMode);
+        if (config["JobAggregationMode"].as<std::string>() != "async") {
+          CRANE_CRITICAL(
+              "Only asynchronous job aggregation is supported. "
+              "Remove JobAggregationMode from the database configuration.");
           std::exit(1);
         }
+        CRANE_WARN(
+            "JobAggregationMode is deprecated; remove it from the database "
+            "configuration.");
       }
 
       g_config.JobAggregationWorkerBatchSize =
@@ -1297,8 +1297,7 @@ void InitializeCtldGlobalVariables() {
   }
 
   bool ok;
-  g_embedded_db_client =
-      Ctld::MakeEmbeddedDbClient(g_config.CraneEmbeddedDbBackend);
+  g_embedded_db_client = Ctld::MakeEmbeddedDbClient();
   ok = g_embedded_db_client &&
        g_embedded_db_client->Init(g_config.CraneCtldDbPath);
   if (!ok) {

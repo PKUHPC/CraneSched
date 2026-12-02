@@ -1795,8 +1795,8 @@ class StepLifecycleTest : public ::testing::Test {
     tmp_dir_ = std::filesystem::temp_directory_path() /
                ("crane_test_" + std::to_string(::getpid()));
     std::filesystem::create_directories(tmp_dir_);
-    g_config.CraneEmbeddedDbBackend = "Unqlite";
-    g_embedded_db_client = Ctld::MakeEmbeddedDbClient("Unqlite");
+    g_config.CraneEmbeddedDbBackend = "RocksDB";
+    g_embedded_db_client = Ctld::MakeEmbeddedDbClient();
     ASSERT_TRUE(g_embedded_db_client->Init(tmp_dir_.string()));
   }
   void TearDown() override {
