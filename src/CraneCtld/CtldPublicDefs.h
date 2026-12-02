@@ -641,7 +641,8 @@ struct StepStatusChangeContext {
   // Trace context lookup for RPC worker threads (job_id -> traceparent)
   std::unordered_map<job_id_t, std::string> job_traceparents;
 
-  std::vector<step_db_id_t> StepDbIdsToPurge(bool checkpoints_ok) const;
+  std::vector<step_db_id_t> FinishStepArchive(bool steps_archived,
+                                              bool jobs_checkpointed) const;
 
   // Jobs whose primary steps need batch AppendSteps after the main loop.
   std::vector<JobInCtld*> pending_append_steps_jobs;
@@ -860,6 +861,9 @@ struct DaemonStepInCtld : StepInCtld {
   std::string partition;
   std::string account;
   std::string qos;
+
+  // An unconfirmed terminal record stays in the embedded store for replay.
+  bool archive_confirmed{false};
 
   ~DaemonStepInCtld() override = default;
 

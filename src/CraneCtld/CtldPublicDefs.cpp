@@ -1978,16 +1978,20 @@ crane::grpc::JobStatus JobInCtld::QueryState(absl::Time now) const {
   return Status();
 }
 
-std::vector<step_db_id_t> StepStatusChangeContext::StepDbIdsToPurge(
-    bool checkpoints_ok) const {
+std::vector<step_db_id_t> StepStatusChangeContext::FinishStepArchive(
+    bool steps_archived, bool jobs_checkpointed) const {
   std::vector<step_db_id_t> ids;
-  if (!checkpoints_ok) return ids;
+  if (!steps_archived) return ids;
+  for (auto* step : step_raw_ptrs) {
+    if (step->StepType() == crane::grpc::DAEMON)
+      static_cast<DaemonStepInCtld*>(step)->archive_confirmed = true;
+  }
+  if (!jobs_checkpointed) return ids;
   // Released steps belong to this batch. A retained daemon belongs to its
   // job and becomes purgeable only in the batch that finishes that job.
   for (const auto& step : step_ptrs) ids.push_back(step->StepDbId());
   const auto add_daemon = [&](const JobInCtld* job) {
-    if (auto* daemon = job->DaemonStep();
-        daemon && IsFinishedStepStatus(daemon->Status()))
+    if (auto* daemon = job->DaemonStep(); daemon && daemon->archive_confirmed)
       ids.push_back(daemon->StepDbId());
   };
   for (const auto* job : job_raw_ptrs) add_daemon(job);

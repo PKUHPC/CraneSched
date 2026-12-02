@@ -626,6 +626,7 @@ bool JobScheduler::Init() {
                  attr.step_type() == crane::grpc::DAEMON) {
         // Its live peers still need the daemon checkpoint across restarts.
         if (!g_db_client->InsertRecoveredStep(step)) return false;
+        job->DaemonStep()->archive_confirmed = true;
       } else {
         completed_steps.emplace_back(std::move(step));
       }
@@ -6839,8 +6840,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   // Keep the terminal evidence while either a live or final job checkpoint
   // is outstanding. Recovery can replay it even if Mongo already has the step.
   PurgeFinalSteps_(
-      context.StepDbIdsToPurge(final_step_result.ok && final_job_result.ok &&
-                               job_updates_ok),
+      context.FinishStepArchive(final_step_result.mongo_inserted,
+                                final_job_result.ok && job_updates_ok),
       &final_step_result);
   if (!job_updates_ok && final_step_result.ok) {
     final_step_result.ok = false;
