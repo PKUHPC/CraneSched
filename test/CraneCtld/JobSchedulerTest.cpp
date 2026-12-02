@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -366,11 +367,141 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
   class FailingStore : public RocksDbEmbeddedStore {
    public:
     bool fail_commit{false};
+    std::function<void()> before_commit;
+    std::function<bool()> before_job_update;
+    bool UpdateRuntimeAttrOfJobIfExists(
+        txn_id_t txn, db_id_t id,
+        const crane::grpc::RuntimeAttrOfJob& attr) override {
+      if (before_job_update && !before_job_update()) return false;
+      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfJobIfExists(txn, id,
+                                                                  attr);
+    }
     bool CommitTerminal(const TerminalBatch& batch) override {
+      if (auto hook = std::exchange(before_commit, {})) hook();
       if (std::exchange(fail_commit, false)) return false;
       return RocksDbEmbeddedStore::CommitTerminal(batch);
     }
   };
+
+  void CheckCancellationPurgeOrdering() {
+    using namespace std::chrono_literals;
+    auto& scheduler = *g_job_scheduler;
+    auto* store = static_cast<FailingStore*>(g_embedded_db_client.get());
+    auto job = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld request;
+    request.set_type(crane::grpc::Batch);
+    request.set_uid(::getuid());
+    request.mutable_time_limit()->set_seconds(120);
+    job->SetFieldsByJobToCtld(request);
+    job->SetStatus(crane::grpc::Pending);
+    job->account_chain.emplace_back("test-account");
+    ASSERT_TRUE(store->AppendJobsToPendingAndAdvanceJobIds({job.get()}, {}));
+    g_account_meta_container->MallocMetaSubmitResource(*job, 1);
+    const auto db_id = job->JobDbId();
+    const auto id = job->JobId();
+    job->AddDependent(crane::grpc::AFTER_ANY, 910);
+    scheduler.m_cancel_job_queue_.enqueue(
+        JobScheduler::CancelPendingJobQueueElem{.job = std::move(job)});
+    ASSERT_TRUE(scheduler.m_pending_job_map_.empty());
+    EXPECT_FALSE(scheduler.PurgeJobHistory());
+    std::promise<void> entered, release, purge_started;
+    auto gate = release.get_future();
+    store->before_commit = [&] {
+      entered.set_value();
+      gate.wait();
+    };
+    store->fail_commit = true;
+    auto cancel = std::async(std::launch::async,
+                             [&] { scheduler.CleanCancelJobQueueCb_(); });
+    const auto reached = entered.get_future().wait_for(3s);
+    if (reached != std::future_status::ready) {
+      release.set_value();
+      cancel.get();
+      FAIL() << "cancellation did not reach durable commit";
+    }
+    auto purge = std::async(std::launch::async, [&] {
+      purge_started.set_value();
+      return scheduler.PurgeJobHistory();
+    });
+    purge_started.get_future().wait();
+    EXPECT_EQ(purge.wait_for(75ms), std::future_status::timeout);
+    release.set_value();
+    cancel.get();
+    EXPECT_FALSE(purge.get());
+    ASSERT_EQ(scheduler.m_cancel_retry_.size(), 1U);
+    auto& retained = std::get<JobScheduler::CancelPendingJobQueueElem>(
+        scheduler.m_cancel_retry_.front());
+    ASSERT_TRUE(retained.job);
+    ExpectSubmitSlots(*retained.job, 1);
+    crane::grpc::JobInEmbeddedDb stored;
+    ASSERT_TRUE(store->FetchJobDataInDb(0, db_id, &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Pending);
+    JobScheduler::DependencyEvent ev;
+    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(ev));
+    scheduler.m_cancel_retry_after_ = {};
+    scheduler.CleanCancelJobQueueCb_();
+    EXPECT_TRUE(scheduler.m_cancel_retry_.empty());
+    std::vector<EmbeddedDbClient::OutboxEntry> history;
+    ASSERT_TRUE(store->ReadOutbox("", 8, &history));
+    ASSERT_EQ(history.size(), 1U);
+    ASSERT_TRUE(stored.ParseFromString(history.front().value));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Cancelled);
+    EXPECT_EQ(stored.runtime_attr().job_id(), id);
+    ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(ev));
+    EXPECT_EQ(ev.dependent_job_id, 910U);
+    scheduler.CleanCancelJobQueueCb_();
+    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(ev));
+    g_account_meta_container->m_qos_meta_map_.if_contains(
+        request.qos(), [](const auto& entry) {
+          EXPECT_EQ(entry.second.submit_jobs_count, 0U);
+        });
+  }
+
+  void CheckHoldSerialization() {
+    using namespace std::chrono_literals;
+    auto& scheduler = *g_job_scheduler;
+    auto* job = MakeParent(scheduler);
+    auto* store = static_cast<FailingStore*>(g_embedded_db_client.get());
+    const auto id = job->JobId();
+    const auto db_id = job->JobDbId();
+    ASSERT_EQ(scheduler.SetHoldForJobInRamAndDb_(id, true, true),
+              CraneErrCode::SUCCESS);
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    store->before_job_update = [&] {
+      entered.set_value();
+      gate.wait();
+      return false;
+    };
+    auto clear = std::async(std::launch::async, [&] {
+      return scheduler.SetHoldForJobInRamAndDb_(id, false, true);
+    });
+    auto reached = entered.get_future().wait_for(3s);
+    if (reached != std::future_status::ready) {
+      release.set_value();
+      clear.get();
+      FAIL() << "release did not reach store";
+    }
+    const bool unlocked = scheduler.m_pending_job_map_mtx_.TryLock();
+    if (unlocked) scheduler.m_pending_job_map_mtx_.Unlock();
+    EXPECT_FALSE(unlocked);
+    release.set_value();
+    EXPECT_EQ(clear.get(), CraneErrCode::ERR_UPDATE_DATABASE);
+    EXPECT_TRUE(job->Held());
+    EXPECT_TRUE(job->RuntimeAttr().held_by_admin());
+    store->before_job_update = {};
+    ASSERT_EQ(scheduler.SetHoldForJobInRamAndDb_(id, false, true),
+              CraneErrCode::SUCCESS);
+    crane::grpc::JobInEmbeddedDb stored;
+    ASSERT_TRUE(store->FetchJobDataInDb(0, db_id, &stored));
+    EXPECT_FALSE(stored.runtime_attr().held());
+    EXPECT_FALSE(stored.runtime_attr().held_by_admin());
+    ASSERT_TRUE(store->PurgeEndedJobs({{id, db_id}}));
+    EXPECT_EQ(scheduler.SetHoldForJobInRamAndDb_(id, true, true),
+              CraneErrCode::ERR_UPDATE_DATABASE);
+    EXPECT_FALSE(job->Held());
+    EXPECT_FALSE(job->RuntimeAttr().held_by_admin());
+  }
 
   void ExerciseFailedRequeue(bool parent_deadline) {
     auto& scheduler = *g_job_scheduler;
@@ -718,11 +849,19 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
   std::shared_ptr<uvw::loop> loop_;
 };
 
-TEST_F(ArrayRequeueCancellationTest, FailedStepCounterResetAllowsLaterCancel) {
+TEST_F(ArrayRequeueCancellationTest,
+       PurgeWaitsForDequeuedCancellationAndRefusesRetainedRetry) {
+  CheckCancellationPurgeOrdering();
+}
+TEST_F(ArrayRequeueCancellationTest,
+       HoldReleaseSerializesWithPendingMapAndRestoresBothFlags) {
+  CheckHoldSerialization();
+}
+TEST_F(ArrayRequeueCancellationTest, FailedRequeueKeepsArrayChildUnfinished) {
   ExerciseFailedRequeue(true);
 }
 TEST_F(ArrayRequeueCancellationTest,
-       FailedPendingWriteFinalizesRecordedDeadline) {
+       FailedRequeueKeepsDeadlineParentUntilChildSettles) {
   ExerciseFailedRequeue(false);
 }
 TEST_F(ArrayRequeueCancellationTest, CancelAfterChildIsRequeued) {
