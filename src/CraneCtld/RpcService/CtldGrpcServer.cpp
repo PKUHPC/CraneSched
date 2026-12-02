@@ -178,6 +178,16 @@ grpc::Status CtldForInternalServiceImpl::CranedTriggerReverseConn(
     auto authentication =
         AuthenticateFutureNode(context, request->candidate().hostname());
     if (!authentication.ok()) return authentication;
+    // A craned whose node was reset or deleted while it kept running must not
+    // come back as another node behind the administrator's back.
+    if (const auto& candidate = request->candidate();
+        !candidate.mapped_node().empty()) {
+      auto node = g_meta_container->GetCranedMetaPtr(candidate.mapped_node());
+      if (!node || !node->future_mapped ||
+          node->static_meta.node_hostname != candidate.hostname())
+        return {grpc::StatusCode::PERMISSION_DENIED,
+                "The FUTURE node mapping of this machine was revoked"};
+    }
     auto mapping = g_meta_container->MatchFutureNode(
         request->candidate(), PeerIpFromContext(context));
     if (!mapping)
@@ -1446,7 +1456,11 @@ grpc::Status CraneCtldServiceImpl::DeleteNodes(
     return grpc::Status::OK;
   }
 
-  *response = g_meta_container->DeleteNodes(*request);
+  // Like node updates, deletion accepts the NodeHostname of a mapped node.
+  crane::grpc::DeleteNodesRequest normalized_request = *request;
+  for (auto& name : *normalized_request.mutable_node_names())
+    name = ResolveCranedIdAlias(name);
+  *response = g_meta_container->DeleteNodes(normalized_request);
   return grpc::Status::OK;
 }
 

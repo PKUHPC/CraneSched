@@ -52,6 +52,7 @@ Pending reasons are listed in judgment order from top to bottom. If a job satisf
 | `License` | Insufficient licenses | Currently insufficient license resources requested by the job |
 | `Resource` | Insufficient resources | Cluster does not have enough resources (CPU, memory, GPU, etc.) to satisfy job requirements |
 | `Resource Reserved` | Resources are reserved | Resources needed by the job are reserved by other reservations in future time periods |
+| `Node Future` | Waiting for node mapping | A FUTURE placeholder node needed by the job has no machine mapped yet; the job is scheduled once one joins |
 | `Priority` | Insufficient priority | Job priority is lower than other queued jobs, or concurrent job limit reached |
 
 For `ReservationDeleted`, use `ccontrol release <job_id>` to let the job compete for ordinary partition resources. The owner or an administrator can release it, unless an earlier administrator hold still applies. The reason remains `ReservationDeleted` until the hold is changed or released; an earlier timed hold does not release it automatically.

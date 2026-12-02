@@ -135,7 +135,7 @@ FUTURE mapping supports both `TLS.Enabled=true` and `TLS.Enabled=false`; use the
 
 When TLS is enabled, `cranectld` also verifies the authenticated client certificate. Short hostnames are qualified with `TLS.DomainSuffix` for certificate verification and reverse TLS connections; for example, `worker01` with suffix `crane.local` uses `worker01.crane.local`. Full hostnames are used as reported. FUTURE nodes use the existing shared internal certificate setup: deploy the same certificate and private key through `TLS.InternalCertFilePath` and `TLS.InternalKeyFilePath` on the controller and compute nodes. The certificate's DNS SANs (or CN when DNS SANs are absent) must cover the machine's TLS hostname; a shared wildcard certificate such as `*.crane.local` can cover multiple machines. User certificates cannot claim nodes.
 
-Scheduling uses the FUTURE definition's resources; detected host resources only establish that the machine has enough capacity. Definitions in `config.yaml` are loaded when ctld starts. Add nodes at runtime with `ccontrol create node` and specify their resources there; definitions and mappings are persisted in the `.nodes` state file without changing configuration or restarting ctld.
+Scheduling uses the FUTURE definition's resources; detected host resources only establish that the machine has enough capacity. Definitions in `config.yaml` are loaded when ctld starts. Add nodes at runtime with `ccontrol create node` and specify their resources there; definitions and mappings are persisted in the `.nodes` state file without changing configuration or restarting ctld. The file does not exist while there is nothing to record; an existing empty file is treated as damaged and ctld refuses to start. A node created at runtime may be moved into `config.yaml` with the same definition; after a restart it is managed as a configured node and keeps its binding.
 
 FUTURE definitions must omit `gres` or use an empty list; non-empty GRES is rejected because dynamic device initialization is not supported. A `craned -F` configuration may omit local `Nodes` and `Partitions`; independent options such as `CranedForeground` and `Container` still apply.
 
@@ -181,7 +181,7 @@ DefaultPartition: CPU
 - **name**: Partition identifier
 - **nodes**: Node range belonging to this partition
 - **priority**: Higher values = higher priority (affects scheduling)
-- **DefaultMemPerCpu**: Default memory per CPU in MB. When both memory defaults are zero or omitted, compute this once from the YAML partition nodes at startup. An initially empty partition must explicitly configure a positive `DefaultMemPerCpu` or `DefaultMemPerNode`. Node additions/removals do not change this default; jobs, steps and partition queries use the same value.
+- **DefaultMemPerCpu**: Default memory per CPU in MB. When both memory defaults are zero or omitted, compute this once from the non-FUTURE YAML nodes of the partition at startup. A partition without non-FUTURE nodes must explicitly configure a positive `DefaultMemPerCpu` or `DefaultMemPerNode`. Node additions/removals do not change this default; jobs, steps and partition queries use the same value.
 - **MaxMemPerCpu**: Maximum memory per CPU in MB (0 = no limit)
 - **MaxMemPerNode**: Maximum memory per node in MB (0 = no limit)
 

@@ -113,6 +113,8 @@ message FutureNodeCandidate {
   uint32 cpu = 2;
   uint64 memory_bytes = 3;
   string feature = 4;
+  // The FUTURE node this running craned was last configured as, if any.
+  string mapped_node = 5;
 }
 
 message DynamicNodeDefinition {

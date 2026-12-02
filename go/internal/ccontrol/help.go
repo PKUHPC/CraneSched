@@ -124,9 +124,9 @@ COMMANDS:
   create node NodeName=<hostlist> State=FUTURE CPUs=<count> RealMemory=<size>
               Partition=<partition-list> [Sockets=<count>] [Features=<feature-list>]
     Create FUTURE placeholders in existing partitions. RealMemory defaults to MiB;
-    suffixes B, K, M and G are supported. Sockets defaults to 1.
+    suffixes B, K, M, G and T are supported. Sockets defaults to 1.
 
-  delete node NodeName=<hostlist>
+  delete node <hostlist>|NodeName=<hostlist>
     Delete nodes created at runtime. Stop their craned first;
     nodes must have no allocated or completing jobs or reservations.
 

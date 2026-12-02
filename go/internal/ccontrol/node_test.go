@@ -126,6 +126,10 @@ func TestDeleteNodeReportsEachNode(t *testing.T) {
 		t.Fatalf("output=%q err=%v", output, err)
 	}
 
+	if _, err = runNodeCommand(t, "delete node f3", executeDeleteCommand); !slices.Equal(client.deleted.NodeNames, []string{"f3"}) {
+		t.Fatalf("deleted %v, err=%v", client.deleted.NodeNames, err)
+	}
+
 	// Attributes on delete must not change how other entities are named.
 	command, err := ParseCControlCommand("delete reservation r1")
 	if err != nil || command.GetID() != "r1" {

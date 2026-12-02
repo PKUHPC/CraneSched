@@ -128,7 +128,7 @@ func ParsePluginConfig(configFilePath string) (*PluginConfig, error) {
 }
 
 func ParseMemStringAsByte(mem string) (uint64, error) {
-	re := regexp.MustCompile(`^([0-9]+(\.?[0-9]*))([MmGgKkB]?)$`)
+	re := regexp.MustCompile(`^([0-9]+(\.?[0-9]*))([MmGgTtKkB]?)$`)
 	result := re.FindAllStringSubmatch(mem, -1)
 	if result == nil || len(result) != 1 {
 		return 0, fmt.Errorf("invalid memory format")
@@ -142,6 +142,8 @@ func ParseMemStringAsByte(mem string) (uint64, error) {
 		return uint64(1024 * 1024 * sz), nil
 	case "G", "g":
 		return uint64(1024 * 1024 * 1024 * sz), nil
+	case "T", "t":
+		return uint64(1024 * 1024 * 1024 * 1024 * sz), nil
 	case "K", "k":
 		return uint64(1024 * sz), nil
 	case "B":
@@ -1415,10 +1417,11 @@ func RemoveBracketsWithoutDashOrComma(input string) string {
 		} else {
 			leftBracketPos = rightBracketPos + 1
 		}
-		leftBracketPos = strings.Index(output[leftBracketPos:], "[")
-		if leftBracketPos != -1 {
-			leftBracketPos += leftBracketPos
+		nextBracketPos := strings.Index(output[leftBracketPos:], "[")
+		if nextBracketPos == -1 {
+			break
 		}
+		leftBracketPos += nextBracketPos
 	}
 	return output
 }

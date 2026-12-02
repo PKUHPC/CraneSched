@@ -1188,6 +1188,7 @@ bool CtldClient::RequestConfigFromCtld_(RegToken const& token) {
     candidate->set_memory_bytes(
         static_cast<uint64_t>(node_info.memory_gb * 1024 * 1024 * 1024));
     candidate->set_feature(g_config.FutureFeature);
+    candidate->set_mapped_node(g_config.CranedIdOfThisNode);
   } else {
     req.set_craned_id(g_config.CranedIdOfThisNode);
   }
@@ -1209,9 +1210,16 @@ bool CtldClient::RequestConfigFromCtld_(RegToken const& token) {
     CRANE_LOGGER_ERROR(
         g_runtime_status.conn_logger, "Notify CranedConnected failed: {}, {}",
         static_cast<int>(status->error_code()), status->error_message());
-    if (g_config.FutureMode &&
-        status->error_code() == grpc::StatusCode::FAILED_PRECONDITION)
-      g_ctld_client_sm->EvFutureNodeUnmatched(token);
+    if (g_config.FutureMode) {
+      if (status->error_code() == grpc::StatusCode::FAILED_PRECONDITION) {
+        g_ctld_client_sm->EvFutureNodeUnmatched(token);
+      } else if (status->error_code() == grpc::StatusCode::PERMISSION_DENIED) {
+        // The administrator took this machine out of the cluster. Restart
+        // craned to join it again.
+        CRANE_ERROR("FUTURE node mapping was revoked by CraneCtld. Exiting.");
+        kill(getpid(), SIGTERM);
+      }
+    }
     return false;
   }
   return true;

@@ -132,6 +132,42 @@ TEST_F(FutureNodeTest, MachineIsMatchedByResourcesFeatureAndHostname) {
   EXPECT_FALSE(Match("worker01", "10.0.1.5", 2));
 }
 
+TEST_F(FutureNodeTest, MappingPrefersTheClosestNodeWithoutFeatures) {
+  crane::grpc::CreateNodesRequest request;
+  for (const auto* name : {"d10", "d2"}) {
+    auto* definition = request.add_nodes();
+    definition->set_name(name);
+    definition->set_cpu(6);
+    definition->set_memory_bytes(8 * kGiB);
+    definition->set_sockets(2);
+    definition->add_partitions("batch");
+  }
+  ASSERT_EQ(g_meta_container->CreateNodes(request).created_nodes_size(), 2);
+
+  // f3 fits the machine best, but its feature was not requested. Among the
+  // others, the larger nodes win and their names are in natural order.
+  EXPECT_EQ(Match("worker01", "10.0.1.1", 8), "d2");
+  EXPECT_EQ(Match("worker02", "10.0.1.2", 8), "d10");
+  EXPECT_EQ(Match("worker03", "10.0.1.3", 8), "f1");
+  EXPECT_EQ(Match("worker04", "10.0.1.4", 8), "f2");
+  EXPECT_EQ(Match("worker05", "10.0.1.5", 8), "f3");
+}
+
+TEST_F(FutureNodeTest, MappedMachineKeepsItsNodeAfterRenameOrFeatureChange) {
+  ASSERT_EQ(Match("big01", "10.0.1.3", 8, "bigmem"), "f3");
+  // A renamed machine is recognized by its address.
+  EXPECT_EQ(Match("renamed01", "10.0.1.3", 8, "bigmem"), "f3");
+  EXPECT_EQ(ReadNode("f3").node_hostname(), "renamed01");
+  EXPECT_EQ(Ctld::ResolveCranedIdAlias("big01"), "big01");
+  EXPECT_EQ(Ctld::ResolveCranedIdAlias("renamed01"), "f3");
+  // The feature only selects a node for the first mapping.
+  EXPECT_EQ(Match("renamed01", "10.0.1.3", 8, "gpu"), "f3");
+
+  const auto reply = ResetToFuture({"f1"});
+  ASSERT_EQ(reply.not_modified_reasons_size(), 1);
+  EXPECT_EQ(reply.not_modified_reasons(0), "Node is not mapped to a machine.");
+}
+
 TEST_F(FutureNodeTest, StepCarriesEndpointsOfStaticAndFutureNodes) {
   ASSERT_EQ(Match("worker01", "10.0.1.1"), "f1");
   const std::vector<CranedId> craned_ids{"s1", "f1"};
@@ -223,6 +259,13 @@ TEST_F(FutureNodeTest, CreatedNodesAndBindingsSurviveRestart) {
   EXPECT_EQ(ReadNode("f2").resource_state(), crane::grpc::CRANE_FUTURE);
   // The restored binding is reused instead of claiming another node.
   EXPECT_EQ(Match("worker01", "10.0.1.1"), "d1");
+
+  // A created node moved into YAML with the same definition keeps its
+  // binding and is managed as a configured node from then on.
+  AddConfiguredNode("d1", 4, true);
+  RestartCtld();
+  EXPECT_FALSE(ReadNode("d1").dynamic());
+  EXPECT_EQ(ReadNode("worker01").hostname(), "d1");
 }
 
 }  // namespace
