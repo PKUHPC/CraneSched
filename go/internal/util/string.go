@@ -21,6 +21,7 @@ package util
 import (
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"maps"
 	"math"
 	"net"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -769,15 +771,12 @@ func ParseLicensesString(val string) ([]*protos.JobToCtld_License, bool, error) 
 		licenseVec = strings.Split(tmpStr, ",")
 	}
 
-	var licCount []*protos.JobToCtld_License
+	var entries []*protos.JobToCtld_License
 	pattern := regexp.MustCompile(`^([a-zA-Z]+(?:@[a-zA-Z0-9_]+)?):(\d+)$`)
 
 	for _, licenseCount := range licenseVec {
-		if !pattern.MatchString(licenseCount) {
-			return nil, hasPipe, fmt.Errorf("invalid licenses string format")
-		}
 		matches := pattern.FindStringSubmatch(licenseCount)
-		if len(matches) != 3 {
+		if matches == nil {
 			return nil, hasPipe, fmt.Errorf("invalid licenses string format")
 		}
 		name := matches[1]
@@ -788,13 +787,13 @@ func ParseLicensesString(val string) ([]*protos.JobToCtld_License, bool, error) 
 		if count <= 0 {
 			return nil, hasPipe, fmt.Errorf("license count must > 0")
 		}
-		licCount = append(licCount, &protos.JobToCtld_License{
+		entries = append(entries, &protos.JobToCtld_License{
 			Key:   name,
 			Count: uint32(count),
 		})
 	}
 
-	return licCount, hasPipe, nil
+	return entries, hasPipe, nil
 }
 
 // CheckNodeList checks a comma-separated node list or hostlist expression.
@@ -844,6 +843,11 @@ func CheckJobNameLength(name string) error {
 }
 
 func CheckJobArgs(job *protos.JobToCtld) error {
+	if job.SubmittedSize == nil {
+		job.SubmittedSize = &protos.SubmittedJobSize{
+			MaxNodes: job.NodeNumMax, Tasks: job.Ntasks, TasksPerNode: job.NtasksPerNode,
+		}
+	}
 	if job.MemPerNode != nil && job.MemPerCpu != nil {
 		return fmt.Errorf("--mem and --mem-per-cpu are mutually exclusive, " +
 			"please check your command line options, submission script, and environment variables")
@@ -1747,16 +1751,10 @@ func ParseInRamJobStatusList(statesStr string) ([]protos.JobStatus, error) {
 		}
 		stateSet[state] = true
 	}
-	if len(stateSet) == 1 {
-		for state := range stateSet {
-			if state == protos.JobStatus_Invalid {
-				return []protos.JobStatus{}, nil
-			} else {
-				return []protos.JobStatus{state}, nil
-			}
-		}
+	if stateSet[protos.JobStatus_Invalid] {
+		return nil, nil
 	}
-	return []protos.JobStatus{}, nil
+	return slices.Sorted(maps.Keys(stateSet)), nil
 }
 
 func ParseStringParamList(parameters string, splitStr string) ([]string, error) {

@@ -271,6 +271,101 @@ TEST(EmbeddedDbClientTest, UnqliteRejectsLegacyStepCounterMap) {
 }
 
 #ifdef CRANE_HAVE_ROCKSDB
+TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
+  using namespace crane::grpc;
+  const auto path = DbBasePath("RocksDB-terminal-recovery");
+  CleanupDbPath(path);
+  const auto open_db = [&] {
+    auto db = Ctld::MakeEmbeddedDbClient("RocksDB");
+    EXPECT_TRUE(db->Init(path));
+    return db;
+  };
+  auto db = open_db();
+  auto job = MakeJob("batch", Running);
+  job->SetFieldsByJobToCtld(job->JobToCtld());
+  job->SetCranedIds({"n1"});
+  job->SetPrimaryStepStatus(Invalid);
+  job->SetEndTimeByUnixSecond(1000);
+  ASSERT_TRUE(db->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+  auto daemon = MakeStep(job.get(), "daemon");
+  daemon->SetStepType(DAEMON);
+  daemon->SetStatus(Completing);
+  auto primary = MakeStep(job.get(), "batch");
+  primary->SetStepType(PRIMARY);
+  primary->SetStatus(Failed);
+  primary->SetExitCode(7);
+  primary->SetEndTime(absl::FromUnixSeconds(100));
+  auto common = MakeStep(job.get(), "worker");
+  common->SetStatus(Failed);
+  common->SetExitCode(3);
+  ASSERT_TRUE(db->AppendSteps({daemon.get(), primary.get(), common.get()}));
+
+  // The step transaction is durable, but the corresponding job checkpoint
+  // cannot be committed with an expired transaction handle.
+  Ctld::txn_id_t expired;
+  ASSERT_TRUE(db->BeginVariableDbTransaction(&expired));
+  ASSERT_TRUE(db->CommitVariableDbTransaction(expired));
+  job->SetPrimaryStepStatus(Failed);
+  job->SetPrimaryStepExitCode(7);
+  ASSERT_FALSE(
+      db->UpdateRuntimeAttrOfJob(expired, job->JobDbId(), job->RuntimeAttr()));
+  db.reset();
+  db = open_db();
+  const auto restart = [&](Ctld::JobInCtld& recovered) {
+    JobInEmbeddedDb saved;
+    ASSERT_TRUE(db->FetchJobDataInDb(0, job->JobDbId(), &saved));
+    recovered.SetFieldsByJobToCtld(saved.job_to_ctld());
+    recovered.SetFieldsByRuntimeAttrOfJob(saved.runtime_attr());
+    Ctld::EmbeddedDbClient::StepDbSnapshot steps;
+    ASSERT_TRUE(db->RetrieveStepInfo(&steps));
+    if (recovered.RecoverTerminalStepOutcomes(steps.steps.at(job->JobId())))
+      ASSERT_TRUE(db->UpdateRuntimeAttrOfJob(0, recovered.JobDbId(),
+                                             recovered.RuntimeAttr()));
+  };
+  Ctld::JobInCtld cleaning;
+  restart(cleaning);
+  EXPECT_EQ(cleaning.Status(), Running);
+  EXPECT_EQ(cleaning.PrimaryStepStatus(), Failed);
+  EXPECT_EQ(cleaning.PrimaryStepExitCode(), 7U);
+  EXPECT_EQ(cleaning.RuntimeAttr().max_step_wait_status(), 3U << 8);
+  ASSERT_TRUE(db->PurgeEndedSteps({primary->StepDbId(), common->StepDbId()}));
+
+  auto peer = MakeStep(job.get(), "worker");
+  peer->SetStatus(Running);
+  ASSERT_TRUE(db->AppendSteps({peer.get()}));
+  daemon->SetStatus(Completed);
+  daemon->SetEndTime(absl::FromUnixSeconds(109));
+  ASSERT_TRUE(db->UpdateRuntimeAttrOfStep(0, daemon->StepDbId(),
+                                          daemon->RuntimeAttr()));
+  db.reset();
+  db = open_db();
+  Ctld::JobInCtld still_running;
+  restart(still_running);
+  EXPECT_EQ(still_running.Status(), Running);
+  EXPECT_EQ(still_running.PrimaryStepExitCode(), 7U);
+
+  // Compare otherwise identical snapshots: only a recoverable peer can
+  // keep the allocation live after the daemon has confirmed cleanup.
+  peer->SetStatus(Pending);
+  ASSERT_TRUE(
+      db->UpdateRuntimeAttrOfStep(0, peer->StepDbId(), peer->RuntimeAttr()));
+  db.reset();
+  db = open_db();
+  Ctld::JobInCtld finished;
+  restart(finished);
+  EXPECT_EQ(finished.Status(), Failed);
+  EXPECT_EQ(finished.ExitCode(), 7U);
+  EXPECT_EQ(finished.EndTimeInUnixSecond(), 109);
+  Ctld::EmbeddedDbClient::DbSnapshot snapshot;
+  ASSERT_TRUE(db->RetrieveLastSnapshot(&snapshot));
+  EXPECT_TRUE(snapshot.running_queue.empty());
+  ASSERT_TRUE(snapshot.final_queue.contains(job->JobDbId()));
+  EXPECT_EQ(snapshot.final_queue.at(job->JobDbId()).runtime_attr().exit_code(),
+            7U);
+  db.reset();
+  CleanupDbPath(path);
+}
+
 TEST(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
   RunEmbeddedDbSmoke("RocksDB");
 }

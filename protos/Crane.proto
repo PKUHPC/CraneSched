@@ -714,6 +714,12 @@ message QueryJobsInfoRequest {
   QueryJobsInfoMode mode = 17;
   bool option_query_steps_only = 18;
   repeated string filter_reservations = 19;
+  // Public CLI fields for the live queue only.
+  bool include_public_queue_details = 20;
+  // Live job name, account and QoS filters. Partition and reservation names are exact.
+  bool case_insensitive_names = 21;
+  repeated uint32 filter_uids = 22;
+  bool omit_steps = 23;
 }
 
 message QueryJobsInfoReply {
@@ -722,19 +728,32 @@ message QueryJobsInfoReply {
   bool has_more = 3;  // More matching jobs exist beyond job_info_list.
 }
 
-message QueueStateCount {
+message JobStateCount {
   JobStatus state = 1;
   uint64 count = 2;
 }
 
-message QueryQueueStateSummaryRequest {
-  repeated JobStatus filter_states = 1;
+message QueryJobStatesRequest {
+  // UID is required for detailed state records and authenticated like
+  // QueryJobsInfo. Count-only queries do not return per-job data.
+  optional uint32 uid = 1;
+  repeated JobStatus filter_states = 2;
+  repeated JobIdSelector filter_job_ids = 3;
+  bool count_only = 4;
 }
 
-message QueryQueueStateSummaryReply {
+message JobStateRecord {
+  uint32 job_id = 1;
+  JobStatus state = 2;
+  optional ArrayTaskIdentity array_task = 3;
+  ArraySpec pending_array = 4;
+}
+
+message QueryJobStatesReply {
   bool ok = 1;
   uint64 total_count = 2;
-  repeated QueueStateCount state_counts = 3;
+  repeated JobStateCount state_counts = 3;
+  repeated JobStateRecord jobs = 4;
 }
 
 message QueryJobEfficiencyRequest {
@@ -1768,7 +1787,7 @@ service CraneCtld {
 
   rpc QueryJobsInfo(QueryJobsInfoRequest) returns (QueryJobsInfoReply);
 
-  rpc QueryQueueStateSummary(QueryQueueStateSummaryRequest) returns (QueryQueueStateSummaryReply);
+  rpc QueryJobStates(QueryJobStatesRequest) returns (QueryJobStatesReply);
 
   rpc CreateReservation(CreateReservationRequest) returns (CreateReservationReply);
 

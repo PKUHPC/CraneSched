@@ -116,6 +116,63 @@ class JobSchedulerTest : public ::testing::Test {
   decltype(g_config.Nodes) original_nodes_;
 };
 
+TEST_F(JobSchedulerTest, OnlyRestorablePeersKeepFinishedAllocationRunning) {
+  using namespace crane::grpc;
+  struct Case {
+    JobStatus peer_status;
+    bool valid_uid;
+    bool keep_running;
+  };
+  for (const Case test : {Case{Running, true, true}, Case{Pending, true, false},
+                          Case{Running, false, false}}) {
+    SCOPED_TRACE(::testing::Message() << "peer status=" << test.peer_status
+                                      << " valid uid=" << test.valid_uid);
+    Ctld::JobInCtld job{};
+    job.SetFieldsByJobToCtld(job_.JobToCtld());
+    job.SetJobId(job_.JobId());
+    job.SetCranedIds({"node0"});
+    job.SetAllocatedRes(::ResourceV3(job_.AllocatedRes()));
+    job.SetReqTotalResView(job_.req_total_res_view);
+    job.SetStatus(Running);
+    job.SetPrimaryStepStatus(Invalid);
+    job.SetEndTimeByUnixSecond(1000);
+    std::vector<StepInEmbeddedDb> records(3);
+    auto& peer = records[0];
+    *peer.mutable_step_to_ctld() = Request();
+    if (!test.valid_uid) peer.mutable_step_to_ctld()->set_uid(job.uid + 1);
+    auto* worker = peer.mutable_runtime_attr();
+    worker->set_step_id(2);
+    worker->set_step_db_id(22);
+    worker->set_step_type(COMMON);
+    worker->set_pending_final_status(Invalid);
+    worker->set_status(test.peer_status);
+    auto* daemon = records[1].mutable_runtime_attr();
+    daemon->set_step_type(DAEMON);
+    daemon->set_status(Completed);
+    daemon->set_pending_final_status(Invalid);
+    daemon->mutable_end_time()->set_seconds(109);
+    auto* primary = records[2].mutable_runtime_attr();
+    primary->set_step_type(PRIMARY);
+    primary->set_status(Failed);
+    primary->set_exit_code(7);
+    primary->mutable_end_time()->set_seconds(100);
+    std::vector<Ctld::step_db_id_t> rejected;
+    EXPECT_TRUE(Ctld::JobScheduler::RecoverJobSteps(job, records, rejected));
+    EXPECT_EQ(job.PrimaryStepExitCode(), 7U);
+    if (test.keep_running) {
+      EXPECT_EQ(job.Status(), Running);
+      EXPECT_NE(job.GetStep(2), nullptr);
+      EXPECT_TRUE(rejected.empty());
+    } else {
+      EXPECT_EQ(job.Status(), Failed);
+      EXPECT_EQ(job.ExitCode(), 7U);
+      EXPECT_EQ(job.EndTimeInUnixSecond(), 109);
+      EXPECT_EQ(job.GetStep(2), nullptr);
+      EXPECT_EQ(rejected, (std::vector<Ctld::step_db_id_t>{22}));
+    }
+  }
+}
+
 TEST_F(JobSchedulerTest, SchedulesFewerTasksWithInheritedNodeMemory) {
   auto step = MakeStep(Request(2));
   ASSERT_TRUE(Admit(step.get()).has_value());

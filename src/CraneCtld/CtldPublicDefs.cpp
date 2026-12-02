@@ -437,6 +437,12 @@ void StepInCtld::SetFieldsOfStepInfo(
   step_info->set_job_id(job_id);
   step_info->set_step_id(m_step_id_);
 
+  if (StepToCtld().has_io_meta())
+    *step_info->mutable_io_meta() = StepToCtld().io_meta();
+  if (StepToCtld().has_cpus_per_task())
+    step_info->set_cpus_per_task(StepToCtld().cpus_per_task());
+  if (StepToCtld().has_gres_per_node())
+    *step_info->mutable_gres_per_node() = StepToCtld().gres_per_node();
   step_info->set_name(name);
   step_info->set_cwd(cwd);
   step_info->set_extra_attr(extra_attr);
@@ -670,6 +676,7 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
                                    const CranedId& craned_id,
                                    const google::protobuf::Timestamp& timestamp,
                                    StepStatusChangeContext* context) {
+  if (IsFinishedStepStatus(Status())) return std::nullopt;
   const bool is_ctld_prolog_event = craned_id == kCtldPrologInternalNodeIndex;
   if (!is_ctld_prolog_event && !m_execute_nodes_.contains(craned_id)) {
     CRANE_WARN("[Step #{}.{}] Ignoring status {} from non-execution node {}.",
@@ -929,7 +936,6 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
                      absl::Nanoseconds(timestamp.nanos()));
 
     context->step_raw_ptrs.insert(this);
-    context->step_ptrs.emplace(job->ReleaseDaemonStep());
 
     if (std::optional pending_final_status = this->PendingFinalStatus();
         pending_final_status) {
@@ -942,15 +948,15 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
     CRANE_INFO("[Step #{}.{}] finished with status {}.", job_id, this->StepId(),
                this->Status());
-    // Daemon step terminated by user before primary step created
-    if (job->PrimaryStepStatus() == crane::grpc::JobStatus::Invalid) {
-      return std::pair{this->Status(), this->ExitCode()};
-    }
-    if (job->AllStepsFinished()) {
-      return std::make_pair(job->PrimaryStepStatus(),
-                            job->PrimaryStepExitCode());
-    }
-    return std::nullopt;
+    // Keep the terminal daemon on the allocation while another step still
+    // owns cleanup work. Its checkpoint must survive a controller restart.
+    if (IsFinishedStepStatus(job->PrimaryStepStatus()) &&
+        !job->AllStepsFinished())
+      return std::nullopt;
+    context->step_ptrs.emplace(job->ReleaseDaemonStep());
+    if (!IsFinishedStepStatus(job->PrimaryStepStatus()))
+      return std::pair{Status(), ExitCode()};
+    return std::pair{job->PrimaryStepStatus(), job->PrimaryStepExitCode()};
   }
 
   return std::nullopt;
@@ -1688,6 +1694,12 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       }
     }
 
+    // A crun step leaves the live query as soon as it finishes. Keep its
+    // process outcome on the allocation before releasing the step.
+    if ((!IsPrimaryStep() || job->IsCrun()) &&
+        job->RecordStepExitStatus(Status(), ExitCode()))
+      context->rn_job_raw_ptrs.insert(job);
+
     // Release step
     context->step_raw_ptrs.insert(this);
     if (this->IsPrimaryStep()) {
@@ -1917,6 +1929,7 @@ void JobInCtld::SetSuspendTime(absl::Time const& val) {
 void JobInCtld::SetActualLicenses(
     std::unordered_map<LicenseId, uint32_t>&& actual_licenses) {
   auto* mutable_map = runtime_attr.mutable_actual_licenses();
+  mutable_map->clear();
   for (const auto& [id, count] : actual_licenses) {
     mutable_map->insert({id, count});
   }
@@ -1934,18 +1947,120 @@ std::string_view JobInCtld::HoldReason() const {
   return runtime_attr.held_by_admin() ? "JobHeldAdmin" : "JobHeldUser";
 }
 
-bool JobInCtld::ShouldRequeue() const {
-  if (type != crane::grpc::Batch) return false;
-  if (job_to_ctld.no_requeue()) return false;
+bool JobInCtld::RecordStepExitStatus(crane::grpc::JobStatus step_status,
+                                     uint32_t code) {
+  if (!runtime_attr.has_max_step_wait_status()) return false;
 
-  bool requeue_allowed = g_config.CtldConf.JobRequeue || requeue_if_failed;
-  if (requeue_requested) return requeue_allowed;
+  // Scheduler failures have no process wait status. Recovery of old jobs
+  // likewise cannot reconstruct outcomes for previously removed steps.
+  if ((step_status == crane::grpc::Failed && code == 0) ||
+      step_status == crane::grpc::JobStatus::OutOfMemory ||
+      code == ExitCode::kTerminationSignalBase ||
+      code >= ExitCode::kCraneExitCodeBase) {
+    runtime_attr.clear_max_step_wait_status();
+    return true;
+  }
+  const uint32_t wait_status = code < ExitCode::kExitStatusNum
+                                   ? code << 8
+                                   : code - ExitCode::kTerminationSignalBase;
+  if (wait_status <= runtime_attr.max_step_wait_status()) return false;
+  runtime_attr.set_max_step_wait_status(wait_status);
+  return true;
+}
+
+crane::grpc::JobStatus JobInCtld::QueryState(absl::Time now) const {
+  if (IsArrayParent()) {
+    return ArrayMaterializationComplete() ? Status() : crane::grpc::Pending;
+  }
+  if ((Status() == crane::grpc::Running ||
+       Status() == crane::grpc::Configuring) &&
+      EndTime() < now)
+    return crane::grpc::Completing;
+  return Status();
+}
+
+std::vector<step_db_id_t> StepStatusChangeContext::FinishStepArchive(
+    bool steps_archived, bool jobs_checkpointed) const {
+  std::vector<step_db_id_t> ids;
+  if (!steps_archived) return ids;
+  for (auto* step : step_raw_ptrs) {
+    if (step->StepType() == crane::grpc::DAEMON)
+      static_cast<DaemonStepInCtld*>(step)->archive_confirmed = true;
+  }
+  if (!jobs_checkpointed) return ids;
+  // Released steps belong to this batch. A retained daemon belongs to its
+  // job and becomes purgeable only in the batch that finishes that job.
+  for (const auto& step : step_ptrs) ids.push_back(step->StepDbId());
+  const auto add_daemon = [&](const JobInCtld* job) {
+    if (auto* daemon = job->DaemonStep(); daemon && daemon->archive_confirmed)
+      ids.push_back(daemon->StepDbId());
+  };
+  for (const auto* job : job_raw_ptrs) add_daemon(job);
+  for (const auto& job : requeue_jobs) add_daemon(job.get());
+  return ids;
+}
+
+bool JobInCtld::RecoverTerminalStepOutcomes(
+    const std::vector<crane::grpc::StepInEmbeddedDb>& steps) {
+  const crane::grpc::RuntimeAttrOfStep* daemon = nullptr;
+  bool active_peer = false;
+  bool changed = false;
+  absl::Time last_finish = absl::InfinitePast();
+  for (const auto& step : steps) {
+    const auto& attr = step.runtime_attr();
+    if (attr.requeue_count() != RequeueCount()) continue;
+    if (!IsFinishedStepStatus(attr.status())) {
+      if ((attr.step_type() == crane::grpc::COMMON ||
+           attr.step_type() == crane::grpc::PRIMARY) &&
+          attr.status() != crane::grpc::Pending)
+        active_peer = true;
+      continue;
+    }
+    last_finish =
+        std::max(last_finish, absl::FromUnixSeconds(attr.end_time().seconds()));
+    if (attr.step_type() == crane::grpc::DAEMON) {
+      daemon = &attr;
+      continue;
+    }
+    if (attr.step_type() == crane::grpc::PRIMARY &&
+        (PrimaryStepStatus() != attr.status() ||
+         PrimaryStepExitCode() != attr.exit_code())) {
+      SetPrimaryStepStatus(attr.status());
+      SetPrimaryStepExitCode(attr.exit_code());
+      changed = true;
+    }
+    if (attr.step_type() == crane::grpc::COMMON ||
+        (attr.step_type() == crane::grpc::PRIMARY && IsCrun()))
+      changed |= RecordStepExitStatus(attr.status(), attr.exit_code());
+  }
+  if (!daemon) return changed;
+  const bool primary_finished = IsFinishedStepStatus(PrimaryStepStatus());
+  if (active_peer && primary_finished) return changed;
+
+  // The daemon reports the allocation result if the primary never finished.
+  SetStatus(primary_finished ? PrimaryStepStatus() : daemon->status());
+  SetExitCode(primary_finished ? PrimaryStepExitCode() : daemon->exit_code());
+  if (last_finish > EndTime() + absl::Seconds(kEndTimeToleranceSec))
+    last_finish = EndTime();
+  SetEndTime(last_finish);
+  if (ShouldRequeue()) SetRequeueRequested(true);
+  return true;
+}
+
+bool JobInCtld::RequeueEligible() const {
+  return type == crane::grpc::Batch && !job_to_ctld.no_requeue() &&
+         (g_config.CtldConf.JobRequeue || requeue_if_failed);
+}
+
+bool JobInCtld::ShouldRequeue() const {
+  if (!RequeueEligible()) return false;
+  if (requeue_requested) return true;
 
   // System-level failures trigger requeue if the cluster default allows
   // requeue or the job explicitly requested it.
   if (exit_code == ExitCode::EC_CRANED_DOWN ||
       exit_code == ExitCode::EC_RPC_ERR)
-    return requeue_allowed;
+    return true;
 
   return requeue_if_failed && status != crane::grpc::Completed &&
          status != crane::grpc::Cancelled;
@@ -1973,6 +2088,7 @@ void JobInCtld::ResetForRequeue() {
   allocated_res_view = ResourceView{};
   pending_reason.clear();
 
+  licenses_count.clear();
   runtime_attr.mutable_actual_licenses()->clear();
   runtime_attr.mutable_task_node_list()->Clear();
 
@@ -2132,8 +2248,17 @@ void JobInCtld::TriggerTerminalDependencyEvents(absl::Time end_time) {
                                       type, Status(), ExitCode(), end_time));
 }
 
+void JobInCtld::SetMemoryPerCpu(uint64_t bytes, uint64_t partition_max) {
+  if (partition_max != 0) bytes = std::min(bytes, partition_max);
+  effective_memory_per_cpu = bytes;
+  uint64_t per_task = req_task_res_view.CpuCountDouble() * bytes;
+  req_task_res_view.SetMemoryBytes(per_task);
+  req_task_res_view.SetMemorySwBytes(per_task);
+}
+
 void JobInCtld::SetFieldsByJobToCtld(crane::grpc::JobToCtld const& val) {
   job_to_ctld = val;
+  runtime_attr.set_max_step_wait_status(0);
 
   partition_id = (val.partition_name().empty()) ? g_config.DefaultPartition
                                                 : val.partition_name();
@@ -2175,13 +2300,8 @@ void JobInCtld::SetFieldsByJobToCtld(crane::grpc::JobToCtld const& val) {
     req_task_res_view.SetCpuCount(cpu_t(1));
   }
 
-  if (val.has_mem_per_cpu()) {
-    uint64_t mem_per_task =
-        static_cast<double>(req_task_res_view.GetCpuCount()) *
-        val.mem_per_cpu();
-    req_task_res_view.SetMemoryBytes(mem_per_task);
-    req_task_res_view.SetMemorySwBytes(mem_per_task);
-  }
+  effective_memory_per_cpu.reset();
+  if (val.has_mem_per_cpu()) SetMemoryPerCpu(val.mem_per_cpu());
 
   uid = val.uid();
   password_entry = std::make_unique<PasswordEntry>(uid);
@@ -2314,6 +2434,30 @@ void JobInCtld::SetFieldsOfJobInfo(crane::grpc::JobInfo* job_info) const {
   job_info->set_reservation(reservation);
 
   job_info->set_submit_hostname(submit_hostname);
+  if (job_to_ctld.has_io_meta())
+    *job_info->mutable_io_meta() = job_to_ctld.io_meta();
+  if (job_to_ctld.has_cpus_per_task())
+    job_info->set_cpus_per_task(job_to_ctld.cpus_per_task());
+  if (job_to_ctld.has_submitted_size())
+    *job_info->mutable_submitted_size() = job_to_ctld.submitted_size();
+  if (job_to_ctld.batch_meta().has_script_path())
+    job_info->set_script_path(job_to_ctld.batch_meta().script_path());
+  job_info->set_requeue_eligible(RequeueEligible());
+  if (runtime_attr.has_max_step_wait_status())
+    job_info->set_max_step_wait_status(runtime_attr.max_step_wait_status());
+  if (effective_memory_per_cpu)
+    job_info->set_memory_per_cpu(*effective_memory_per_cpu);
+  if (job_to_ctld.has_gres_per_node())
+    *job_info->mutable_gres_per_node() = job_to_ctld.gres_per_node();
+  if (Status() == crane::grpc::Pending)
+    job_info->mutable_scheduled_nodes()->Assign(scheduled_nodes.begin(),
+                                                scheduled_nodes.end());
+  if (!job_to_ctld.licenses_count().empty()) {
+    auto* request = job_info->mutable_requested_licenses();
+    *request->mutable_entries() = job_to_ctld.licenses_count();
+    request->set_any_of(job_to_ctld.is_licenses_or());
+  }
+  *job_info->mutable_licenses_count() = runtime_attr.actual_licenses();
 
   if (const auto* array_spec = GetArraySpec(); array_spec != nullptr) {
     *job_info->mutable_array_spec() = *array_spec;
@@ -2373,7 +2517,7 @@ void JobInCtld::SetFieldsOfJobInfo(crane::grpc::JobInfo* job_info) const {
   auto job_status = Status();
   job_info->set_status(job_status);
   if (job_status == crane::grpc::Pending) {
-    job_info->set_pending_reason(pending_reason);
+    *job_info->mutable_pending_reason() = held ? HoldReason() : pending_reason;
   } else {
     job_info->set_craned_list(allocated_craneds_regex);
   }
@@ -2386,9 +2530,6 @@ void JobInCtld::SetFieldsOfJobInfo(crane::grpc::JobInfo* job_info) const {
   if (using_default_wckey) wckey_info += "*";
   if (!wckey.empty()) wckey_info += wckey;
   job_info->set_wckey(wckey_info);
-
-  job_info->mutable_licenses_count()->insert(licenses_count.begin(),
-                                             licenses_count.end());
 
   auto* mutable_env = job_info->mutable_env();
   for (auto const& [k, v] : env) {

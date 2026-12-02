@@ -105,35 +105,35 @@ func QueryJobsInfo() (*protos.QueryJobsInfoReply, error) {
 	return reply, nil
 }
 
-func FillQueueStateSummaryReqByCobraFlags() (*protos.QueryQueueStateSummaryRequest, error) {
+func FillJobStatesReqByCobraFlags() (*protos.QueryJobStatesRequest, error) {
 	stateList, err := util.ParseInRamJobStatusList(FlagFilterStates)
 	if err != nil {
 		return nil, util.NewCraneErr(util.ErrorCmdArg, err.Error())
 	}
-	return &protos.QueryQueueStateSummaryRequest{FilterStates: stateList}, nil
+	return &protos.QueryJobStatesRequest{FilterStates: stateList, CountOnly: true}, nil
 }
 
-func QueryQueueStateSummary() (*protos.QueryQueueStateSummaryReply, error) {
+func QueryJobStates() (*protos.QueryJobStatesReply, error) {
 	config := util.ParseConfig(FlagConfigFilePath)
 	stub = util.GetStubToCtldByConfig(config)
 
-	req, err := FillQueueStateSummaryReqByCobraFlags()
+	req, err := FillJobStatesReqByCobraFlags()
 	if err != nil {
-		return &protos.QueryQueueStateSummaryReply{}, err
+		return &protos.QueryJobStatesReply{}, err
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	reply, err := stub.QueryQueueStateSummary(ctx, req)
+	reply, err := stub.QueryJobStates(ctx, req)
 	if err != nil {
 		return nil, util.NewCraneErrFromGrpc(util.ErrorNetwork, err, "Failed to query queue state summary")
 	}
 	return reply, nil
 }
 
-func QueryQueueStateSummaryOutput() error {
-	reply, err := QueryQueueStateSummary()
+func QueryJobStatesOutput() error {
+	reply, err := QueryJobStates()
 	if err != nil {
 		return err
 	}
@@ -177,7 +177,7 @@ func QueryQueueStateSummaryOutput() error {
 
 func Query() error {
 	if FlagCount {
-		return QueryQueueStateSummaryOutput()
+		return QueryJobStatesOutput()
 	}
 	reply, err := QueryJobsInfo()
 	if err != nil {

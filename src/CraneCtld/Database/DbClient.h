@@ -188,7 +188,7 @@ class MongodbClient {
       const crane::grpc::QueryJobsInfoRequest* request,
       std::unordered_map<job_id_t, crane::grpc::JobInfo>* job_info_map);
 
-  bool CheckJobDbIdExisted(int64_t job_db_id);
+  bool CheckJobDbIdExisted(int64_t job_db_id, int32_t requeue_count);
 
   // Fetch job status (state, exit_code, time_end, time_start)
   std::unordered_map<
@@ -202,7 +202,6 @@ class MongodbClient {
   bool InsertRecoveredStep(
       crane::grpc::StepInEmbeddedDb const& step_in_embedded_db);
   bool InsertSteps(const std::unordered_set<StepInCtld*>& steps);
-  bool CheckStepExisted(job_id_t job_id, step_id_t step_id);
 
   bool QueryJobSizeSummary(
       const crane::grpc::QueryJobSizeSummaryRequest* request,
@@ -225,6 +224,8 @@ class MongodbClient {
   void RecoverMissingAggregations_();
 
  private:
+  bool CheckStepExisted(job_id_t job_id, int32_t requeue_count,
+                        step_id_t step_id);
   [[nodiscard]] bool MongoVersionAtLeast_(int major, int minor) const {
     if (m_mongo_server_version_.major != major)
       return m_mongo_server_version_.major > major;

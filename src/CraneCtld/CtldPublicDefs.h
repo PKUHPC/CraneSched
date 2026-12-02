@@ -646,6 +646,9 @@ struct StepStatusChangeContext {
   // Trace context lookup for RPC worker threads (job_id -> traceparent)
   std::unordered_map<job_id_t, std::string> job_traceparents;
 
+  std::vector<step_db_id_t> FinishStepArchive(bool steps_archived,
+                                              bool jobs_checkpointed) const;
+
   // Jobs whose primary steps need batch AppendSteps after the main loop.
   std::vector<JobInCtld*> pending_append_steps_jobs;
 
@@ -864,6 +867,9 @@ struct DaemonStepInCtld : StepInCtld {
   std::string account;
   std::string qos;
 
+  // An unconfirmed terminal record stays in the embedded store for replay.
+  bool archive_confirmed{false};
+
   ~DaemonStepInCtld() override = default;
 
   void SetCtldPrologPending(bool pending) { m_ctld_prolog_pending_ = pending; }
@@ -939,6 +945,7 @@ struct JobInCtld {
 
   PartitionId partition_id;
 
+  std::optional<uint64_t> effective_memory_per_cpu;
   ResourceView req_node_res_view;
   ResourceView req_task_res_view;
   ResourceView req_total_res_view;
@@ -1125,6 +1132,7 @@ struct JobInCtld {
   std::vector<CranedId> executing_craned_ids;
   std::string allocated_craneds_regex;
   std::string pending_reason;
+  std::vector<CranedId> scheduled_nodes;
 
   double mandated_priority{0.0};
 
@@ -1209,6 +1217,7 @@ struct JobInCtld {
 
   void SetStatus(crane::grpc::JobStatus val);
   crane::grpc::JobStatus Status() const { return status; }
+  crane::grpc::JobStatus QueryState(absl::Time now) const;
 
   void SetPrimaryStepExitCode(uint32_t val);
   uint32_t PrimaryStepExitCode() const { return primary_exit_code; }
@@ -1252,6 +1261,10 @@ struct JobInCtld {
 
   int32_t RequeueCount() const { return requeue_count; }
 
+  bool RecordStepExitStatus(crane::grpc::JobStatus step_status, uint32_t code);
+  bool RecoverTerminalStepOutcomes(
+      const std::vector<crane::grpc::StepInEmbeddedDb>& steps);
+  bool RequeueEligible() const;
   bool ShouldRequeue() const;
   void ResetForRequeue();
 
@@ -1293,7 +1306,8 @@ struct JobInCtld {
   std::optional<std::unordered_set<CranedId>> AllocationCleanupNodes() const;
 
   bool AllStepsFinished() const {
-    return m_steps_.empty() && !m_primary_step_ && !m_daemon_step_;
+    return m_steps_.empty() && !m_primary_step_ &&
+           (!m_daemon_step_ || IsFinishedStepStatus(m_daemon_step_->Status()));
   }
 
   void AddStep(std::unique_ptr<CommonStepInCtld>&& step) {
@@ -1361,6 +1375,7 @@ struct JobInCtld {
                                absl::Time event_time);
   void TriggerTerminalDependencyEvents(absl::Time end_time);
 
+  void SetMemoryPerCpu(uint64_t bytes, uint64_t partition_max = 0);
   void SetFieldsByJobToCtld(crane::grpc::JobToCtld const& val);
 
   // Must be called after SetFieldsByJobToCtld!

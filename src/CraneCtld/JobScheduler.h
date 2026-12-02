@@ -1264,9 +1264,8 @@ class JobScheduler {
   crane::grpc::QueryClusterInfoReply QueryClusterInfo(
       const crane::grpc::QueryClusterInfoRequest& request);
 
-  void QueryQueueStateSummary(
-      const crane::grpc::QueryQueueStateSummaryRequest* request,
-      crane::grpc::QueryQueueStateSummaryReply* response);
+  void QueryJobStates(const crane::grpc::QueryJobStatesRequest* request,
+                      crane::grpc::QueryJobStatesReply* response);
 
   /*
    * Query step metadata and the node-regex of its allocated nodes
@@ -1436,6 +1435,9 @@ class JobScheduler {
   static CraneExpectedRich<void> CheckJobValidity(JobInCtld* job);
 
   static CraneExpected<void> HandleUnsetOptionalInStepToCtld(StepInCtld* step);
+  static bool RecoverJobSteps(
+      JobInCtld& job, std::vector<crane::grpc::StepInEmbeddedDb>& records,
+      std::vector<step_db_id_t>& rejected);
   static CraneExpected<void> AcquireStepAttributes(StepInCtld* step);
   static CraneExpected<void> CheckStepValidity(StepInCtld* step);
 
@@ -1467,6 +1469,14 @@ class JobScheduler {
   PmixPortsMetaMap& GetPmixPortsMetaMap() { return m_pmix_ports_meta_; }
 
  private:
+  JobInCtld* FindLiveJobNoLock_(job_id_t id);
+  using QueryJobSteps =
+      std::unordered_map<job_id_t, std::unordered_set<step_id_t>>;
+  QueryJobSteps ResolveQuerySelectorsNoLock_(
+      const google::protobuf::RepeatedPtrField<crane::grpc::JobIdSelector>&
+          selectors,
+      bool include_children, bool include_parent);
+
   void RequeueRecoveredJobIntoPendingQueueLock_(std::unique_ptr<JobInCtld> job);
 
   friend class InteractiveStepCompletionTest;
@@ -1486,10 +1496,10 @@ class JobScheduler {
     bool mongo_inserted{false};
   };
 
-  static FinalTransferResult ProcessFinalSteps_(
+  static FinalTransferResult ArchiveFinalSteps_(
       std::unordered_set<StepInCtld*> const& steps);
-  static FinalTransferResult PersistAndTransferStepsToMongodb_(
-      std::unordered_set<StepInCtld*> const& steps);
+  static void PurgeFinalSteps_(const std::vector<step_db_id_t>& db_ids,
+                               FinalTransferResult* result);
 
   static FinalTransferResult ProcessFinalJobs_(
       const std::unordered_set<JobInCtld*>& jobs);

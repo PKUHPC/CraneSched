@@ -388,10 +388,10 @@ class CraneCtldServiceImpl final : public crane::grpc::CraneCtld::Service {
       const crane::grpc::QueryJobsInfoRequest* request,
       crane::grpc::QueryJobsInfoReply* response) override;
 
-  grpc::Status QueryQueueStateSummary(
+  grpc::Status QueryJobStates(
       grpc::ServerContext* context,
-      const crane::grpc::QueryQueueStateSummaryRequest* request,
-      crane::grpc::QueryQueueStateSummaryReply* response) override;
+      const crane::grpc::QueryJobStatesRequest* request,
+      crane::grpc::QueryJobStatesReply* response) override;
 
   grpc::Status QueryCranedInfo(
       grpc::ServerContext* context,

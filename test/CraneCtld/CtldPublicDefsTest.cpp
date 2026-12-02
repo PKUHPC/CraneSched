@@ -282,6 +282,13 @@ TEST(CtldPublicDefs, HoldSourceSurvivesRecovery) {
     EXPECT_TRUE(recovered.Held());
     EXPECT_EQ(recovered.HoldReason(),
               by_admin ? "JobHeldAdmin" : "JobHeldUser");
+    recovered.pending_reason = "BeginTime";
+    crane::grpc::JobInfo info;
+    recovered.SetFieldsOfJobInfo(&info);
+    EXPECT_EQ(info.pending_reason(), recovered.HoldReason());
+    recovered.SetHeld(false);
+    recovered.SetFieldsOfJobInfo(&info);
+    EXPECT_EQ(info.pending_reason(), "BeginTime");
   }
 
   crane::grpc::JobToCtld request;
@@ -1271,6 +1278,102 @@ TEST(CtldStepStateMachineTest,
 
 // --- ShouldRequeue tests ---
 
+TEST(StepExitStatusTest, RetainsHighestProcessStatusAcrossRecovery) {
+  Ctld::JobInCtld job;
+  crane::grpc::JobToCtld request;
+  request.add_gids(0);
+  job.SetFieldsByJobToCtld(request);
+  EXPECT_EQ(job.RuntimeAttr().max_step_wait_status(), 0U);
+  EXPECT_TRUE(job.RecordStepExitStatus(crane::grpc::Failed, 256 + 15));
+  EXPECT_TRUE(job.RecordStepExitStatus(crane::grpc::Failed, 7));
+  EXPECT_FALSE(job.RecordStepExitStatus(crane::grpc::Failed, 2));
+  Ctld::JobInCtld recovered;
+  recovered.SetFieldsByRuntimeAttrOfJob(job.RuntimeAttr());
+  EXPECT_EQ(recovered.RuntimeAttr().max_step_wait_status(), 7U << 8);
+  EXPECT_TRUE(recovered.RecordStepExitStatus(crane::grpc::Failed,
+                                             ExitCode::EC_RPC_ERR));
+  EXPECT_FALSE(recovered.RuntimeAttr().has_max_step_wait_status());
+  EXPECT_FALSE(recovered.RecordStepExitStatus(crane::grpc::Completed, 0));
+}
+
+TEST(JobInfoTest, RequeueKeepsLicenseAlternativesAndClearsGrants) {
+  crane::grpc::JobToCtld submission;
+  submission.add_gids(0);
+  submission.set_is_licenses_or(true);
+  auto* first = submission.add_licenses_count();
+  first->set_key("z");
+  first->set_count(2);
+  auto* second = submission.add_licenses_count();
+  second->set_key("a");
+  second->set_count(1);
+  Ctld::JobInCtld job{};
+  job.SetFieldsByJobToCtld(submission);
+
+  job.SetActualLicenses({{"a", 1}});
+  crane::grpc::JobInfo running;
+  job.SetFieldsOfJobInfo(&running);
+  ASSERT_EQ(running.licenses_count_size(), 1);
+  EXPECT_EQ(running.licenses_count().at("a"), 1U);
+  job.ResetForRequeue();
+  crane::grpc::JobInfo pending;
+  job.SetFieldsOfJobInfo(&pending);
+  const auto& request = pending.requested_licenses();
+  ASSERT_EQ(request.entries_size(), 2);
+  EXPECT_TRUE(request.any_of());
+  EXPECT_EQ(request.entries(0).key(), "z");
+  EXPECT_EQ(request.entries(0).count(), 2U);
+  EXPECT_EQ(request.entries(1).key(), "a");
+  EXPECT_EQ(request.entries(1).count(), 1U);
+  EXPECT_TRUE(pending.licenses_count().empty());
+  EXPECT_TRUE(job.licenses_count.empty());
+}
+
+TEST(JobInfoTest, MemoryPerCpuReflectsEffectiveTaskRequest) {
+  constexpr uint64_t gib = 1ULL << 30;
+  Ctld::JobInCtld job{};
+  crane::grpc::JobToCtld request;
+  request.add_gids(0);
+  request.set_cpus_per_task(2);
+  request.set_mem_per_cpu(8 * gib);
+  job.SetFieldsByJobToCtld(request);
+  job.SetMemoryPerCpu(request.mem_per_cpu(), 4 * gib);
+  crane::grpc::JobInfo info;
+  job.SetFieldsOfJobInfo(&info);
+  ASSERT_TRUE(info.has_memory_per_cpu());
+  EXPECT_EQ(info.memory_per_cpu(), 4 * gib);
+  EXPECT_EQ(job.req_task_res_view.GetMemoryBytes(), 8 * gib);
+  EXPECT_EQ(job.JobToCtld().mem_per_cpu(), 8 * gib);
+}
+
+TEST(StepExitStatusTest, SyntheticFailureHasNoProcessExitStatus) {
+  Ctld::JobInCtld job;
+  crane::grpc::JobToCtld request;
+  request.add_gids(0);
+  job.SetFieldsByJobToCtld(request);
+  EXPECT_FALSE(job.RecordStepExitStatus(crane::grpc::Completed, 0));
+  ASSERT_TRUE(job.RuntimeAttr().has_max_step_wait_status());
+  EXPECT_EQ(job.RuntimeAttr().max_step_wait_status(), 0U);
+  EXPECT_TRUE(job.RecordStepExitStatus(crane::grpc::Failed, 0));
+  EXPECT_FALSE(job.RuntimeAttr().has_max_step_wait_status());
+}
+
+TEST(ShouldRequeueTest, EligibilityUsesClusterDefaultAndSubmissionFlags) {
+  const bool old_default = g_config.CtldConf.JobRequeue;
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Batch;
+  for (bool policy : {false, true}) {
+    g_config.CtldConf.JobRequeue = policy;
+    for (bool enabled : {false, true}) {
+      job.requeue_if_failed = enabled;
+      for (bool disabled : {false, true}) {
+        job.MutableJobToCtld()->set_no_requeue(disabled);
+        EXPECT_EQ(job.RequeueEligible(), !disabled && (enabled || policy));
+      }
+    }
+  }
+  g_config.CtldConf.JobRequeue = old_default;
+}
+
 TEST(ShouldRequeueTest, InteractiveJobNeverRequeues) {
   Ctld::JobInCtld job;
   job.type = crane::grpc::Interactive;
@@ -1549,6 +1652,57 @@ TEST(CtldStepStateMachineTest,
   EXPECT_EQ(result->first, crane::grpc::JobStatus::Failed);
   EXPECT_EQ(result->second, ExitCode::EC_CRANED_DOWN);
   EXPECT_EQ(job.DaemonStep(), nullptr);
+}
+
+TEST(CtldStepStateMachineTest, RetainsDaemonCheckpointUntilLastPeerFinishes) {
+  for (bool daemon_archived : {false, true}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "first Mongo step insert succeeded=" << daemon_archived);
+    Ctld::JobInCtld job{};
+    job.type = crane::grpc::Batch;
+    job.SetJobId(54);
+    job.SetStatus(crane::grpc::Running);
+    job.SetPrimaryStepStatus(crane::grpc::Failed);
+    job.SetPrimaryStepExitCode(7);
+    job.SetDaemonStep(MakeDaemonStep(&job, {"node-a"}));
+    auto* daemon = job.DaemonStep();
+    daemon->SetStepDbId(21);
+    daemon->SetStatus(crane::grpc::Completing);
+    auto peer = std::make_unique<Ctld::CommonStepInCtld>();
+    peer->type = crane::grpc::Interactive;
+    peer->job_id = job.JobId();
+    peer->SetStepType(crane::grpc::COMMON);
+    peer->SetStepId(2);
+    peer->SetStepDbId(22);
+    peer->SetExecutionNodes({"node-a"});
+    peer->SetRunningNodes({"node-a"});
+    peer->SetPendingFinalStatus(crane::grpc::Invalid);
+    peer->SetStatus(crane::grpc::Completing);
+    job.AddStep(std::move(peer));
+
+    {
+      Ctld::StepStatusChangeContext batch;
+      EXPECT_FALSE(daemon->StepStatusChange(
+          crane::grpc::Completed, 0, "", "node-a", TimestampAt(100), &batch));
+      ASSERT_TRUE(batch.step_raw_ptrs.contains(daemon));
+      EXPECT_TRUE(batch.FinishStepArchive(daemon_archived, true).empty());
+    }
+    Ctld::StepStatusChangeContext last_batch;
+    const auto result = job.GetStep(2)->StepStatusChange(
+        crane::grpc::Completed, 0, "", "node-a", TimestampAt(101), &last_batch);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->first, crane::grpc::Failed);
+    EXPECT_EQ(result->second, 7U);
+    last_batch.job_raw_ptrs.insert(&job);
+    ASSERT_FALSE(last_batch.step_raw_ptrs.contains(daemon));
+    EXPECT_TRUE(last_batch.FinishStepArchive(true, false).empty());
+    auto ids = last_batch.FinishStepArchive(true, true);
+    std::ranges::sort(ids);
+    if (daemon_archived)
+      EXPECT_EQ(ids, (std::vector<Ctld::step_db_id_t>{21, 22}));
+    else
+      EXPECT_EQ(ids, (std::vector<Ctld::step_db_id_t>{22}));
+  }
 }
 
 // --- Primary finished but daemon still pending ---
