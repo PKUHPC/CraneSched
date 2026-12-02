@@ -506,8 +506,10 @@ New starts must occur before the reservation ends. Allocated FLEX jobs continue
 under their own time limits after expiry, and the reservation can be removed
 while those jobs are still running. When a reservation is deleted, either
 manually or by expiry cleanup, its pending jobs are detached from it and placed
-on administrator hold with reason `ReservationDeleted`. After an administrator
-releases the hold, those jobs compete for ordinary partition resources.
+on hold with reason `ReservationDeleted`. The job owner or an administrator can
+release this hold, after which the jobs compete for ordinary partition resources.
+If a job was already held by an administrator, only an administrator can release
+it. The reason remains `ReservationDeleted` until the hold is changed or released.
 `show reservation` displays `Flex` and marks retained expired reservations with
 `State=EXPIRED`. Ordinary reservations still require the entire job to fit in
 their window and cannot be deleted while they have allocated jobs.

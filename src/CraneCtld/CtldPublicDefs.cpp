@@ -1958,7 +1958,7 @@ void JobInCtld::HoldForDeletedReservation() {
   job_to_ctld.clear_reservation();
   runtime_attr.set_reservation("");
   SetReservationCreationOrder(0);
-  SetHeld(true, true, "ReservationDeleted");
+  SetHeld(true, held && runtime_attr.held_by_admin(), "ReservationDeleted");
 }
 
 std::string_view JobInCtld::HoldReason() const {

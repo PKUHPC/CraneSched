@@ -5255,7 +5255,8 @@ CraneExpectedRich<void> JobScheduler::DeleteResvMeta_(
       runtime_attr.set_reservation("");
       runtime_attr.set_reservation_creation_order(0);
       runtime_attr.set_held(true);
-      runtime_attr.set_held_by_admin(true);
+      runtime_attr.set_held_by_admin(job->Held() &&
+                                     job->RuntimeAttr().held_by_admin());
       runtime_attr.set_hold_reason("ReservationDeleted");
       if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
               txn_id, job->JobDbId(), runtime_attr))

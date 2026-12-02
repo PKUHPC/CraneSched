@@ -303,37 +303,41 @@ TEST(CtldPublicDefs, HoldSourceSurvivesRecovery) {
   EXPECT_EQ(recovered.HoldReason(), "JobHeldUser");
 
   request.set_reservation("course");
-  Ctld::JobInCtld reserved;
-  reserved.SetFieldsByJobToCtld(request);
-  reserved.SetStatus(crane::grpc::Pending);
-  reserved.SetReservationCreationOrder(7);
-  reserved.HoldForDeletedReservation();
-  EXPECT_TRUE(reserved.reservation.empty());
-  EXPECT_TRUE(reserved.JobToCtld().reservation().empty());
-  EXPECT_EQ(reserved.ReservationCreationOrder(), 0);
-  ASSERT_TRUE(
-      saved.ParseFromString(reserved.RuntimeAttr().SerializeAsString()));
-  recovered.SetFieldsByJobToCtld(request);
-  recovered.SetFieldsByRuntimeAttrOfJob(saved);
-  EXPECT_TRUE(recovered.Held());
-  EXPECT_TRUE(recovered.RuntimeAttr().held_by_admin());
-  EXPECT_EQ(recovered.HoldReason(), "ReservationDeleted");
-  EXPECT_EQ(recovered.pending_reason, "ReservationDeleted");
-  EXPECT_TRUE(recovered.reservation.empty());
-  EXPECT_TRUE(recovered.JobToCtld().reservation().empty());
-  EXPECT_EQ(recovered.ReservationCreationOrder(), 0);
+  for (const auto& [held, by_admin] :
+       {std::pair{false, false}, {true, false}, {true, true}}) {
+    Ctld::JobInCtld reserved;
+    reserved.SetFieldsByJobToCtld(request);
+    reserved.SetStatus(crane::grpc::Pending);
+    reserved.SetHeld(held, by_admin);
+    reserved.SetReservationCreationOrder(7);
+    reserved.HoldForDeletedReservation();
+    EXPECT_TRUE(reserved.reservation.empty());
+    EXPECT_TRUE(reserved.JobToCtld().reservation().empty());
+    EXPECT_EQ(reserved.ReservationCreationOrder(), 0);
+    ASSERT_TRUE(
+        saved.ParseFromString(reserved.RuntimeAttr().SerializeAsString()));
+    recovered.SetFieldsByJobToCtld(request);
+    recovered.SetFieldsByRuntimeAttrOfJob(saved);
+    EXPECT_TRUE(recovered.Held());
+    EXPECT_EQ(recovered.RuntimeAttr().held_by_admin(), by_admin);
+    EXPECT_EQ(recovered.HoldReason(), "ReservationDeleted");
+    EXPECT_EQ(recovered.pending_reason, "ReservationDeleted");
+    EXPECT_TRUE(recovered.reservation.empty());
+    EXPECT_TRUE(recovered.JobToCtld().reservation().empty());
+    EXPECT_EQ(recovered.ReservationCreationOrder(), 0);
 
-  recovered.SetHeld(false, true);
-  EXPECT_TRUE(recovered.HoldReason().empty());
-  EXPECT_TRUE(recovered.pending_reason.empty());
-  EXPECT_FALSE(recovered.RuntimeAttr().held_by_admin());
-  ASSERT_TRUE(
-      saved.ParseFromString(recovered.RuntimeAttr().SerializeAsString()));
-  recovered.SetFieldsByJobToCtld(request);
-  recovered.SetFieldsByRuntimeAttrOfJob(saved);
-  EXPECT_FALSE(recovered.Held());
-  EXPECT_TRUE(recovered.reservation.empty());
-  EXPECT_TRUE(recovered.JobToCtld().reservation().empty());
+    recovered.SetHeld(false, by_admin);
+    EXPECT_TRUE(recovered.HoldReason().empty());
+    EXPECT_TRUE(recovered.pending_reason.empty());
+    EXPECT_FALSE(recovered.RuntimeAttr().held_by_admin());
+    ASSERT_TRUE(
+        saved.ParseFromString(recovered.RuntimeAttr().SerializeAsString()));
+    recovered.SetFieldsByJobToCtld(request);
+    recovered.SetFieldsByRuntimeAttrOfJob(saved);
+    EXPECT_FALSE(recovered.Held());
+    EXPECT_TRUE(recovered.reservation.empty());
+    EXPECT_TRUE(recovered.JobToCtld().reservation().empty());
+  }
 }
 
 TEST(CtldPublicDefs, JobRecoveryRetainsNormalizedGresRequest) {

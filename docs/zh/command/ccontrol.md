@@ -492,8 +492,9 @@ FLEX 作业仍须具有预留访问权限，并遵守现有优先级、分区、
 
 新启动必须早于预留结束时间。到期后，已分配的 FLEX 作业继续按自身时限运行，预留可以在
 这些作业运行期间被删除。手动删除或到期清理预留时，关联的待调度作业会解除预留绑定，
-进入管理员 hold，原因显示为 `ReservationDeleted`。管理员解除 hold 后，这些作业按普通
-分区资源参与调度。`show reservation` 显示 `Flex`，并对保留的过期预留显示 `State=EXPIRED`。
+进入 hold，原因显示为 `ReservationDeleted`。作业所有者或管理员解除 hold 后，这些作业按普通
+分区资源参与调度。如果作业此前已被管理员 hold，仍只能由管理员解除；在 hold 被修改或解除前，
+原因保持为 `ReservationDeleted`。`show reservation` 显示 `Flex`，并对保留的过期预留显示 `State=EXPIRED`。
 普通预留仍要求作业的完整时长放入预留窗口，有已分配作业时不能删除。
 
 **示例：**
