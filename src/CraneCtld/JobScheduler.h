@@ -23,9 +23,11 @@
 
 #include <atomic>
 #include <deque>
+#include <mutex>
 
 #include "Account/AccountDefs.h"
 #include "Array.h"
+#include "Database/EmbeddedDbClient.h"
 #include "Node/CranedMetaContainer.h"
 #include "protos/Crane.pb.h"
 
@@ -1312,6 +1314,7 @@ class JobScheduler {
 
   CraneErrCode TerminatePendingOrRunningIaStep(job_id_t job_id,
                                                step_id_t step_id) {
+    std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -1356,6 +1359,31 @@ class JobScheduler {
                 ? crane::grpc::TERMINATE_SOURCE_USER_CANCEL
                 : crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
 
+        if (step->Status() == crane::grpc::JobStatus::Configuring) {
+          // Resource allocation is reported before supervisors are ready.
+          // Preserve completion intent until their readiness reports arrive;
+          // the existing configuring cleanup path will skip execution.
+          const bool completed =
+              terminate_source ==
+              crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
+          step->SetPendingFinalResultIfUnset(
+              completed ? crane::grpc::Completed : crane::grpc::Cancelled,
+              completed ? 0U : ExitCode::EC_TERMINATED);
+        }
+        if (step->Status() == crane::grpc::Configuring ||
+            step->Status() == crane::grpc::Completing ||
+            step->completion_persistence_pending) {
+          step->completion_persistence_pending = true;
+          if (!g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+                  0, step->StepDbId(), step->RuntimeAttr())) {
+            CRANE_ERROR("[Step #{}.{}] Failed to persist completion intent.",
+                        job_id, step_id);
+            return CraneErrCode::ERR_SYSTEM_ERR;
+          }
+          step->completion_persistence_pending = false;
+          if (step->Status() == crane::grpc::Configuring)
+            return CraneErrCode::SUCCESS;
+        }
         if (step->Status() == crane::grpc::JobStatus::Running)
           return TerminateRunningStepNoLock_(step, terminate_source);
         else
@@ -1377,12 +1405,21 @@ class JobScheduler {
     std::vector<CommonStepInCtld*> steps;
     for (auto& [job_id, step_ids] : job_steps) {
       auto iter = m_running_job_map_.find(job_id);
-      if (iter == m_running_job_map_.end())
+      if (iter == m_running_job_map_.end()) {
+        if (terminate_source ==
+            crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT)
+          continue;
         return CraneErrCode::ERR_NON_EXISTENT;
+      }
       auto* job = iter->second.get();
       for (auto step_id : step_ids) {
         auto* step = job->GetStep(step_id);
-        if (!step) return CraneErrCode::ERR_NON_EXISTENT;
+        if (!step) {
+          if (terminate_source ==
+              crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT)
+            continue;
+          return CraneErrCode::ERR_NON_EXISTENT;
+        }
         steps.push_back(step);
       }
     }
@@ -1432,6 +1469,8 @@ class JobScheduler {
  private:
   void RequeueRecoveredJobIntoPendingQueueLock_(std::unique_ptr<JobInCtld> job);
 
+  friend class InteractiveStepCompletionTest;
+  friend class CforedStreamTest;
   friend class ArrayRequeueCancellationTest;
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
@@ -1513,6 +1552,10 @@ class JobScheduler {
   std::expected<void, std::string> DeleteResvMeta_(const ResvId& resv_id);
 
   std::unique_ptr<SchedulerAlgo> m_node_selection_algo_;
+
+  // Acquire before job-map locks. Order status snapshots/commits with frontend
+  // completion writes so an older snapshot cannot overwrite durable intent.
+  std::mutex m_step_runtime_mtx_;
 
   // Ordered by job id. Those who comes earlier are in the head,
   // Because they have smaller job id.

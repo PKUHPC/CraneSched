@@ -907,6 +907,9 @@ struct CommonStepInCtld : StepInCtld {
    * ----------- */
 
   std::string allocated_craneds_regex;
+  // A failed frontend completion write must not be ACKed by a later status
+  // callback. The frontend retries until its cleanup intent is durable.
+  bool completion_persistence_pending{false};
   // TODO: Schedule thread should fill in following job map
   std::unordered_map<task_id_t, ResourceInNodeV3> task_res_map;
   std::unordered_map<CranedId, std::set<task_id_t>> craned_task_map;

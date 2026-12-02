@@ -1606,11 +1606,12 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
                                 .send_completion_ack = false,
                                 .cfored_name = meta.cfored_name});
       } else {
-        // Send Completion Ack to frontend now.
-        meta.cb_step_completed({.job_id = job_id,
-                                .step_id = step_id,
-                                .send_completion_ack = true,
-                                .cfored_name = meta.cfored_name});
+        // Send Completion Ack only after the frontend's intent was persisted.
+        meta.cb_step_completed(
+            {.job_id = job_id,
+             .step_id = step_id,
+             .send_completion_ack = !this->completion_persistence_pending,
+             .cfored_name = meta.cfored_name});
       }
     }
 

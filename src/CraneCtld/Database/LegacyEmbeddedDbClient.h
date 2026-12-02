@@ -164,6 +164,7 @@ enum class LegacyEmbeddedDbBackend : uint8_t {
 
 class LegacyEmbeddedDbClient final : public EmbeddedDbClient {
   friend class ArrayRequeueCancellationTest;
+  friend class CforedStreamTest;
 
  public:
   explicit LegacyEmbeddedDbClient(LegacyEmbeddedDbBackend backend);

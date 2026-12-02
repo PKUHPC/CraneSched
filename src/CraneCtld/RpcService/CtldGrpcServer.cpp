@@ -245,13 +245,6 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
   std::string cfored_name;
   std::weak_ptr<StreamWriterProxy> proxy_weak_ptr;
 
-  std::function<void(const StepInteractiveMeta::StepResAllocArgs&)>
-      cb_step_res_allocated;
-  std::function<void(const StepInteractiveMeta::StepCancelArgs& args)>
-      cb_step_cancel;
-  std::function<void(const StepInteractiveMeta::StepCompeteArgs& args)>
-      cb_step_completed;
-
   CRANE_TRACE("CforedStream from {} created.", context->peer());
 
   StreamState state = StreamState::kWaitRegReq;
@@ -268,94 +261,16 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
 
         cfored_name = cfored_request.payload_cfored_reg().cfored_name();
 
-        m_ctld_server_->m_stream_proxy_mtx_.Lock();
-        auto iter =
-            m_ctld_server_->m_cfored_stream_proxy_map_.find(cfored_name);
-        if (iter != m_ctld_server_->m_cfored_stream_proxy_map_.end()) {
-          iter->second->SetWriter(stream_writer);
-          proxy_weak_ptr = iter->second;
-        } else {
-          auto proxy = std::make_shared<StreamWriterProxy>();
-          proxy->SetWriter(stream_writer);
-          m_ctld_server_->m_cfored_stream_proxy_map_[cfored_name] = proxy;
-          proxy_weak_ptr = proxy;
-        }
-        m_ctld_server_->m_stream_proxy_mtx_.Unlock();
-
-        cb_step_res_allocated =
-            [proxy_weak_ptr](const StepInteractiveMeta::StepResAllocArgs& arg) {
-              if (auto proxy = proxy_weak_ptr.lock(); proxy) {
-                proxy->WithWriter([&](CforedStreamWriter& writer) {
-                  writer.WriteJobResAllocReply(arg);
-                });
-              }
-            };
-        cb_step_cancel = [proxy_weak_ptr](
-                             StepInteractiveMeta::StepCancelArgs const& args) {
-          auto& [job_id, step_id] = args;
-          CRANE_TRACE("[Step #{}.{}] Sending JobCancelRequest in job_cancel",
-                      job_id, step_id);
-          if (auto proxy = proxy_weak_ptr.lock(); proxy) {
-            proxy->WithWriter([&](CforedStreamWriter& writer) {
-              writer.WriteJobCancelRequest(job_id, step_id);
-            });
-          }
-        };
-        cb_step_completed =
-            [this,
-             proxy_weak_ptr](StepInteractiveMeta::StepCompeteArgs const& args) {
-              auto& [job_id, step_id, send_completion_ack, cfored_name] = args;
-              CRANE_TRACE(
-                  "[Step #{}.{}] The completion callback of has been called.",
-                  job_id, step_id);
-              if (auto proxy = proxy_weak_ptr.lock(); proxy) {
-                proxy->WithWriter([&](CforedStreamWriter& writer) {
-                  if (send_completion_ack)
-                    writer.WriteJobCompletionAckReply(job_id, step_id);
-                });
-              } else {
-                CRANE_ERROR(
-                    "[Step #{}.{}] Stream writer of has been destroyed. "
-                    "JobCompletionAckReply will not be sent.",
-                    job_id, step_id);
-              }
-
-              m_ctld_server_->m_mtx_.Lock();
-
-              // If cfored disconnected, the cfored_name should have be
-              // removed from the map and the job completion callback is
-              // generated from cleaning the remaining jobs by calling
-              // g_job_scheduler->TerminateJob(), we should ignore this
-              // callback since the job id has already been cleaned.
-              auto iter =
-                  m_ctld_server_->m_cfored_running_jobs_.find(cfored_name);
-              if (iter != m_ctld_server_->m_cfored_running_jobs_.end()) {
-                auto& cfored_job_map = iter->second;
-                auto job_iter = cfored_job_map.find(job_id);
-                if (job_iter != cfored_job_map.end()) {
-                  auto& step_set = job_iter->second;
-                  bool present = step_set.erase(step_id);
-                  if (step_set.empty()) cfored_job_map.erase(job_iter);
-                  if (!present) {
-                    CRANE_ERROR(
-                        "[Step #{}.{}] not found in cfored {} running job map "
-                        "when handling job completion callback.",
-                        job_id, step_id, cfored_name);
-                  }
-                } else {
-                  CRANE_ERROR(
-                      "Job #{} not found in cfored {} running job map when "
-                      "handling job completion callback.",
-                      job_id, cfored_name);
-                }
-              }
-              m_ctld_server_->m_mtx_.Unlock();
-            };
+        auto proxy = m_ctld_server_->GetStreamProxy(cfored_name);
+        proxy_weak_ptr = proxy;
 
         CRANE_INFO("Cfored {} registered.", cfored_name);
 
         ok = stream_writer->WriteCforedRegistrationAck({});
         if (ok) {
+          // Registration must precede replay: cfored can now drain queued
+          // completion requests while we send recovered cancellations.
+          proxy->SetWriter(stream_writer);
           state = StreamState::kWaitMsg;
         } else {
           CRANE_ERROR(
@@ -382,11 +297,9 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
 
           CRANE_TRACE("[Job #{}] Recv JOB_REQUEST.", job->JobId());
 
-          InteractiveMeta meta;
-          meta.cfored_name = cfored_name;
-          meta.cb_step_res_allocated = cb_step_res_allocated;
-          meta.cb_step_cancel = cb_step_cancel;
-          meta.cb_step_completed = cb_step_completed;
+          auto meta = m_ctld_server_->MakeInteractiveMeta(cfored_name);
+          meta.interactive_type =
+              payload.job().interactive_meta().interactive_type();
           job->meta = std::move(meta);
 
           std::expected<std::pair<job_id_t, step_id_t>, std::string> result;
@@ -452,11 +365,9 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
           job_id_t job_id = payload.step().job_id();
           step->SetFieldsByStepToCtld(payload.step());
 
-          InteractiveMeta meta;
-          meta.cfored_name = cfored_name;
-          meta.cb_step_res_allocated = cb_step_res_allocated;
-          meta.cb_step_cancel = cb_step_cancel;
-          meta.cb_step_completed = cb_step_completed;
+          auto meta = m_ctld_server_->MakeInteractiveMeta(cfored_name);
+          meta.interactive_type =
+              payload.step().interactive_meta().interactive_type();
           step->ia_meta = std::move(meta);
 
           std::expected<std::pair<job_id_t, step_id_t>, std::string> result;
@@ -551,11 +462,20 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
           // Just send ack if step not found (finished step triggered a cancel
           // req to cfored and a completion req from frontend) to kick cfored
           // statemachine. If found, will send ack when process status change.
-          if (g_job_scheduler->TerminatePendingOrRunningIaStep(
-                  payload.job_id(), payload.step_id()) != CraneErrCode::SUCCESS)
-            stream_writer->WriteJobCompletionAckReply(payload.job_id(),
-                                                      payload.step_id());
-          else {
+          auto termination = g_job_scheduler->TerminatePendingOrRunningIaStep(
+              payload.job_id(), payload.step_id());
+          // Do not acknowledge an intent that could not be persisted. Closing
+          // this stream lets cfored retry its unacknowledged completion.
+          if (termination == CraneErrCode::ERR_SYSTEM_ERR) {
+            state = StreamState::kWaitReConnect;
+            break;
+          }
+          auto proxy = proxy_weak_ptr.lock();
+          if (proxy)
+            proxy->AcknowledgeCancel(payload.job_id(), payload.step_id());
+          if (termination != CraneErrCode::SUCCESS) {
+            if (proxy) proxy->Complete(payload.job_id(), payload.step_id());
+          } else {
             CRANE_TRACE(
                 "[Step #{}.{}] Termination succeeded. "
                 "Leave JobCompletionAck to JobStatusChange.",
@@ -3365,7 +3285,107 @@ grpc::Status CraneCtldServiceImpl::QueryJobSizeSummary(
   return grpc::Status::OK;
 }
 
-CtldServer::CtldServer(const Config::CraneCtldListenConf& listen_conf) {
+std::shared_ptr<StreamWriterProxy> CtldServer::GetStreamProxy(
+    const std::string& cfored_name) {
+  util::lock_guard guard(m_stream_proxy_mtx_);
+  auto& proxy = m_cfored_stream_proxy_map_[cfored_name];
+  if (!proxy) proxy = std::make_shared<StreamWriterProxy>();
+  return proxy;
+}
+
+InteractiveMeta CtldServer::MakeInteractiveMeta(
+    const std::string& cfored_name) {
+  std::weak_ptr<StreamWriterProxy> proxy_weak_ptr = GetStreamProxy(cfored_name);
+  InteractiveMeta meta{};
+  meta.cfored_name = cfored_name;
+  meta.cb_step_res_allocated =
+      [proxy_weak_ptr](const StepInteractiveMeta::StepResAllocArgs& arg) {
+        if (auto proxy = proxy_weak_ptr.lock(); proxy) {
+          proxy->WithWriter([&](CforedStreamWriter& writer) {
+            writer.WriteJobResAllocReply(arg);
+          });
+        }
+      };
+  meta.cb_step_cancel =
+      [proxy_weak_ptr](StepInteractiveMeta::StepCancelArgs const& args) {
+        auto& [job_id, step_id] = args;
+        CRANE_TRACE("[Step #{}.{}] Sending JobCancelRequest in job_cancel",
+                    job_id, step_id);
+        if (auto proxy = proxy_weak_ptr.lock(); proxy) {
+          proxy->RequestCancel(job_id, step_id);
+        }
+      };
+  meta.cb_step_completed =
+      [this, proxy_weak_ptr](StepInteractiveMeta::StepCompeteArgs const& args) {
+        auto& [job_id, step_id, send_completion_ack, cfored_name] = args;
+        CRANE_TRACE("[Step #{}.{}] The completion callback of has been called.",
+                    job_id, step_id);
+        if (auto proxy = proxy_weak_ptr.lock(); proxy) {
+          if (send_completion_ack) proxy->Complete(job_id, step_id);
+        } else {
+          CRANE_ERROR(
+              "[Step #{}.{}] Stream writer of has been destroyed. "
+              "JobCompletionAckReply will not be sent.",
+              job_id, step_id);
+        }
+
+        m_mtx_.Lock();
+
+        // If cfored disconnected, the cfored_name should have be
+        // removed from the map and the job completion callback is
+        // generated from cleaning the remaining jobs by calling
+        // g_job_scheduler->TerminateJob(), we should ignore this
+        // callback since the job id has already been cleaned.
+        auto iter = m_cfored_running_jobs_.find(cfored_name);
+        if (iter != m_cfored_running_jobs_.end()) {
+          auto& cfored_job_map = iter->second;
+          auto job_iter = cfored_job_map.find(job_id);
+          if (job_iter != cfored_job_map.end()) {
+            auto& step_set = job_iter->second;
+            bool present = step_set.erase(step_id);
+            if (step_set.empty()) cfored_job_map.erase(job_iter);
+            if (!present) {
+              CRANE_ERROR(
+                  "[Step #{}.{}] not found in cfored {} running job map "
+                  "when handling job completion callback.",
+                  job_id, step_id, cfored_name);
+            }
+          } else {
+            CRANE_ERROR(
+                "Job #{} not found in cfored {} running job map when "
+                "handling job completion callback.",
+                job_id, cfored_name);
+          }
+        }
+        m_mtx_.Unlock();
+      };
+
+  return meta;
+}
+
+void CtldServer::RestoreInteractiveStep(CommonStepInCtld* step) {
+  if (step->type != crane::grpc::Interactive ||
+      IsFinishedStepStatus(step->Status()))
+    return;
+  const auto& stored = step->StepToCtld().interactive_meta();
+  step->ia_meta = MakeInteractiveMeta(stored.cfored_name());
+  step->ia_meta->interactive_type = stored.interactive_type();
+  {
+    util::lock_guard guard(m_mtx_);
+    m_cfored_running_jobs_[stored.cfored_name()][step->job_id].insert(
+        step->StepId());
+  }
+  // Completing steps have already passed the transition that notifies crun.
+  // Re-issue the idempotent cancellation even if cfored has not registered yet.
+  if (step->Status() == crane::grpc::Completing) {
+    step->ia_meta->has_been_cancelled_on_front_end = true;
+    step->ia_meta->cb_step_cancel({step->job_id, step->StepId()});
+    step->ia_meta->cb_step_completed(
+        {step->job_id, step->StepId(), false, stored.cfored_name()});
+  }
+}
+
+void CtldServer::Start(const Config::CraneCtldListenConf& listen_conf) {
   std::string cranectld_listen_addr = listen_conf.CraneCtldListenAddr;
 
   // internal

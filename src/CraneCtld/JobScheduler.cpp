@@ -36,6 +36,7 @@
 #include "Lua/LuaJobHandler.h"
 #include "Node/CranedMetaContainer.h"
 #include "RpcService/CranedKeeper.h"
+#include "RpcService/CtldGrpcServer.h"
 #include "crane/OS.h"
 #include "crane/PluginClient.h"
 #include "crane/PrologEpilogExecutor.h"
@@ -818,8 +819,13 @@ bool JobScheduler::Init() {
     ArrayManager::ProcessFinalParents(recovered_final_array_parents);
   }
 
-  for (auto& [job_id, job] : recovered_running_jobs)
+  for (auto& [job_id, job] : recovered_running_jobs) {
+    if (auto* primary = job->PrimaryStep(); primary != nullptr)
+      g_ctld_server->RestoreInteractiveStep(primary);
+    for (auto& [step_id, step] : job->Steps())
+      g_ctld_server->RestoreInteractiveStep(step.get());
     PutRecoveredJobIntoRunningQueueLock_(std::move(job));
+  }
 
   {
     std::unordered_map<
@@ -6189,6 +6195,14 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   std::vector<ArrayManager::FinalizedArrayParent> final_array_parents;
   final_array_parents.reserve(actual_size);
 
+  std::unique_lock persistence_guard(m_step_runtime_mtx_);
+  struct StepRuntimeSnapshot {
+    job_id_t job_id;
+    step_id_t step_id;
+    step_db_id_t db_id;
+    crane::grpc::RuntimeAttrOfStep attr;
+  };
+  std::vector<StepRuntimeSnapshot> rn_steps;
   {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
@@ -6402,6 +6416,12 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       if (it->second.empty()) m_completing_step_ids_.erase(it);
     }
 
+    rn_steps.reserve(context.rn_step_raw_ptrs.size());
+    for (auto* step : context.rn_step_raw_ptrs) {
+      if (!context.step_raw_ptrs.contains(step))
+        rn_steps.push_back({step->job_id, step->StepId(), step->StepDbId(),
+                            step->RuntimeAttr()});
+    }
     SpliceFinalArrayParentsFromPendingMapNoLock_(final_array_parents);
   }  // Release m_pending_job_map_mtx_, m_running_job_map_mtx_ and
      // m_job_indexes_mtx_
@@ -6658,11 +6678,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       std::max<uint32_t>(1, g_config.CtldConf.StatusChangeDbCommitChunkSize);
 
   auto step_txn_begin = std::chrono::steady_clock::now();
-  std::vector<StepInCtld*> rn_steps;
-  rn_steps.reserve(context.rn_step_raw_ptrs.size());
-  for (auto* step : context.rn_step_raw_ptrs) {
-    if (!context.step_raw_ptrs.contains(step)) rn_steps.push_back(step);
-  }
   db_commit_span.SetAttribute("step_runtime_update_count",
                               static_cast<int64_t>(rn_steps.size()));
   for (size_t begin = 0; begin < rn_steps.size(); begin += db_chunk_size) {
@@ -6689,11 +6704,11 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       updates_span.SetAttribute("chunk_size",
                                 static_cast<int64_t>(end - begin));
       for (size_t i = begin; i < end; ++i) {
-        auto* step = rn_steps[i];
-        if (!g_embedded_db_client->UpdateRuntimeAttrOfStep(
-                txn_id, step->StepDbId(), step->RuntimeAttr())) {
+        const auto& step = rn_steps[i];
+        if (!g_embedded_db_client->UpdateRuntimeAttrOfStep(txn_id, step.db_id,
+                                                           step.attr)) {
           CRANE_ERROR("[Job #{}.{}] Failed to call UpdateRuntimeAttrOfStep()",
-                      step->job_id, step->StepId());
+                      step.job_id, step.step_id);
           updates_span.SetStatus(crane::StatusCode::kError,
                                  "step_update_failed");
         }
@@ -6715,6 +6730,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       }
     }
   }
+  persistence_guard.unlock();
   auto step_txn_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - step_txn_begin)
                          .count();

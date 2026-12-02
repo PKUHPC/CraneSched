@@ -23,6 +23,7 @@ import (
 type testCtldStream struct {
 	requests   chan *protos.StreamCforedRequest
 	replies    chan *protos.StreamCtldReply
+	replays    chan []*protos.StreamCtldReply
 	disconnect chan struct{}
 }
 
@@ -36,6 +37,7 @@ func (s *testCtld) CforedStream(stream protos.CraneCtldForInternal_CforedStreamS
 	c := &testCtldStream{
 		requests: make(chan *protos.StreamCforedRequest, 32),
 		replies:  make(chan *protos.StreamCtldReply, 32), disconnect: make(chan struct{}),
+		replays: make(chan []*protos.StreamCtldReply),
 	}
 	s.streams <- c
 	requests := make(chan *protos.StreamCforedRequest)
@@ -59,6 +61,14 @@ func (s *testCtld) CforedStream(stream protos.CraneCtldForInternal_CforedStreamS
 			return status.Error(codes.Unavailable, "test disconnect")
 		case <-stream.Context().Done():
 			return stream.Context().Err()
+		case replies := <-c.replays:
+			// Match Ctld registration: replay notifications synchronously before
+			// returning to the receive loop. The reader can buffer only one request.
+			for _, reply := range replies {
+				if err := stream.Send(reply); err != nil {
+					return err
+				}
+			}
 		case reply := <-c.replies:
 			if err := stream.Send(reply); err != nil {
 				return err
@@ -488,6 +498,38 @@ func TestCtldReconnectRetriesUnacknowledgedCompletion(t *testing.T) {
 		defer gVars.ctldReplyChannelMapMtx.Unlock()
 		return len(gVars.ctldReplyChannelMapByStep) == 0
 	})
+	// A pending-job cancellation callback can run after completion was ACKed.
+	// The retired session must confirm it, including if that ACK is lost again.
+	c.replies <- &protos.StreamCtldReply{
+		Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
+		Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
+			PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{JobId: 4001, StepId: 1},
+		},
+	}
+	late := receiveTest(t, c.requests)
+	if late.GetPayloadJobCompleteReq().GetJobId() != 4001 {
+		t.Fatalf("late cancellation was not confirmed: %v", late)
+	}
+	close(c.disconnect)
+	c = registerTest(t, f.ctld)
+	if retry := receiveTest(t, c.requests); !proto.Equal(late, retry) {
+		t.Fatalf("late cancellation confirmation changed on retry: %v", retry)
+	}
+	c.replies <- completionAckTest(4001)
+	barrier := make(chan *protos.StreamCtldReply, 1)
+	gVars.ctldReplyChannelMapMtx.Lock()
+	gVars.ctldReplyChannelMapByPid[4000] = barrier
+	gVars.ctldReplyChannelMapMtx.Unlock()
+	c.replies <- &protos.StreamCtldReply{
+		Type: protos.StreamCtldReply_JOB_ID_REPLY,
+		Payload: &protos.StreamCtldReply_PayloadJobIdReply{
+			PayloadJobIdReply: &protos.StreamCtldReply_JobIdReply{Pid: 4000},
+		},
+	}
+	receiveTest(t, barrier) // All earlier ACKs have been consumed before disconnect.
+	gVars.ctldReplyChannelMapMtx.Lock()
+	delete(gVars.ctldReplyChannelMapByPid, 4000)
+	gVars.ctldReplyChannelMapMtx.Unlock()
 	close(c.disconnect)
 	c = registerTest(t, f.ctld)
 	// The next request must be this new submission, not another retry of an
@@ -766,4 +808,172 @@ func TestFrontEndWaitRequiresCleanupAndRejectsNewAdmissions(t *testing.T) {
 	gVars.ctldReplyChannelMapMtx.Unlock()
 	gVars.frontEndWG.Done()
 	receiveTest(t, done)
+}
+
+func TestCtldReconnectDrainsBulkReplay(t *testing.T) {
+	for _, retry := range []bool{true, false} {
+		name := "completion_retries"
+		if !retry {
+			name = "removed_sessions_before_registration_ack"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := startCforedTest(t)
+			c := registerTest(t, f.ctld)
+			// Both directions exceed the gRPC flow-control buffers. Small batches
+			// hide the deadlock between Ctld replay and cfored completion sends.
+			const count = 20000
+			if retry {
+				for id := uint32(1); id <= count; id++ {
+					sendCtldRequest(&protos.StreamCforedRequest{
+						Type: protos.StreamCforedRequest_JOB_COMPLETION_REQUEST,
+						Payload: &protos.StreamCforedRequest_PayloadJobCompleteReq{
+							PayloadJobCompleteReq: &protos.StreamCforedRequest_JobCompleteReq{
+								CforedName: gVars.hostName, JobId: id, StepId: 1,
+								InteractiveType: protos.InteractiveJobType_Crun,
+							},
+						},
+					})
+					receiveTest(t, c.requests) // Lose the completion ACKs on disconnect.
+				}
+			}
+			close(c.disconnect)
+			c = receiveTest(t, f.ctld.streams)
+			if r := receiveTest(t, c.requests); r.Type != protos.StreamCforedRequest_CFORED_REGISTRATION {
+				t.Fatalf("expected registration, got %v", r)
+			}
+			var replay []*protos.StreamCtldReply
+			if retry {
+				replay = append(replay, registrationAckTest())
+			}
+			for id := uint32(1); id <= count; id++ {
+				replay = append(replay, &protos.StreamCtldReply{
+					Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
+					Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
+						PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{JobId: id, StepId: 1},
+					},
+				})
+			}
+			if !retry {
+				replay = append(replay, registrationAckTest())
+			}
+			c.replays <- replay
+			completed := make(map[uint32]bool, count)
+			acks := make([]*protos.StreamCtldReply, 0, count)
+			for range count {
+				r := receiveTest(t, c.requests)
+				p := r.GetPayloadJobCompleteReq()
+				if p == nil || p.StepId != 1 || p.JobId < 1 || p.JobId > count || completed[p.JobId] {
+					t.Fatalf("unexpected or duplicate completion: %v", r)
+				}
+				completed[p.JobId] = true
+				acks = append(acks, completionAckTest(p.JobId))
+			}
+			for _, ack := range acks {
+				c.replies <- ack
+			}
+			// A subsequent reply proves the event loop consumed all completion
+			// ACKs, then another reconnect must not retry any of those completions.
+			barrier := make(chan *protos.StreamCtldReply, 1)
+			gVars.ctldReplyChannelMapMtx.Lock()
+			gVars.ctldReplyChannelMapByPid[count+1] = barrier
+			gVars.ctldReplyChannelMapMtx.Unlock()
+			c.replies <- &protos.StreamCtldReply{
+				Type: protos.StreamCtldReply_JOB_ID_REPLY,
+				Payload: &protos.StreamCtldReply_PayloadJobIdReply{
+					PayloadJobIdReply: &protos.StreamCtldReply_JobIdReply{Pid: count + 1},
+				},
+			}
+			receiveTest(t, barrier)
+			gVars.ctldReplyChannelMapMtx.Lock()
+			delete(gVars.ctldReplyChannelMapByPid, count+1)
+			gVars.ctldReplyChannelMapMtx.Unlock()
+			close(c.disconnect)
+			c = registerTest(t, f.ctld)
+			startCrunTest(t, f, c, count+2)
+		})
+	}
+}
+
+func TestCtldReconnectCoalescesCancellationForSlowFrontend(t *testing.T) {
+	for _, name := range []string{"crun", "calloc"} {
+		t.Run(name, func(t *testing.T) {
+			f := startCforedTest(t)
+			c := registerTest(t, f.ctld)
+			const id = 21001
+			var receiveCancellation func()
+			var complete func()
+			if name == "crun" {
+				stream, _ := startCrunTest(t, f, c, id)
+				allocateCrunTest(t, c, stream, id)
+				valid := &atomic.Bool{}
+				valid.Store(true)
+				gSupervisorChanKeeper.supervisorUpAndSetMsgToSupervisorChannel(id, 1, "node1", nil, nil, valid, false)
+				if r, err := stream.Recv(); err != nil || r.Type != protos.StreamCrunReply_TASK_IO_FORWARD_READY {
+					t.Fatalf("I/O ready: %v, %v", r, err)
+				}
+				receiveCancellation = func() {
+					if r, err := stream.Recv(); err != nil || r.Type != protos.StreamCrunReply_STEP_CANCEL_REQUEST {
+						t.Fatalf("expected cancellation: %v, %v", r, err)
+					}
+				}
+				complete = func() {
+					gSupervisorChanKeeper.supervisorDownAndRemoveChannelToSupervisor(id, 1, "node1", valid, true)
+					if err := stream.Send(&protos.StreamCrunRequest{Type: protos.StreamCrunRequest_STEP_COMPLETION_REQUEST}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				stream, _ := submitCallocTest(t, f, c, id)
+				c.replies <- jobIDReplyTest(id)
+				if r, err := stream.Recv(); err != nil || !r.GetPayloadJobIdReply().GetOk() {
+					t.Fatalf("job ID: %v, %v", r, err)
+				}
+				c.replies <- &protos.StreamCtldReply{
+					Type: protos.StreamCtldReply_JOB_RES_ALLOC_REPLY,
+					Payload: &protos.StreamCtldReply_PayloadJobResAllocReply{
+						PayloadJobResAllocReply: &protos.StreamCtldReply_JobResAllocatedReply{JobId: id, StepId: 1, Ok: true},
+					},
+				}
+				if r, err := stream.Recv(); err != nil || r.Type != protos.StreamCallocReply_JOB_RES_ALLOC_REPLY {
+					t.Fatalf("allocation: %v, %v", r, err)
+				}
+				receiveCancellation = func() {
+					if r, err := stream.Recv(); err != nil || r.Type != protos.StreamCallocReply_JOB_CANCEL_REQUEST {
+						t.Fatalf("expected cancellation: %v, %v", r, err)
+					}
+				}
+				complete = func() {
+					if err := stream.Send(&protos.StreamCallocRequest{Type: protos.StreamCallocRequest_JOB_COMPLETION_REQUEST}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			cancelReply := &protos.StreamCtldReply{
+				Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
+				Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
+					PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{JobId: id, StepId: 1},
+				},
+			}
+			c.replies <- cancelReply
+			receiveCancellation()
+			// Hold the client's completion while Ctld repeatedly replays its
+			// unconfirmed cancellation. This exceeds the session channel size.
+			for range 3 {
+				close(c.disconnect)
+				c = registerTest(t, f.ctld)
+				c.replies <- cancelReply
+			}
+			startCrunTest(t, f, c, id+1) // Unrelated submission/reply must progress.
+			complete()
+			if r := receiveTest(t, c.requests); r.GetPayloadJobCompleteReq().GetJobId() != id {
+				t.Fatalf("expected slow frontend's completion: %v", r)
+			}
+			c.replies <- completionAckTest(id)
+			eventuallyTest(t, func() bool {
+				gVars.ctldReplyChannelMapMtx.Lock()
+				defer gVars.ctldReplyChannelMapMtx.Unlock()
+				return gVars.ctldReplyChannelMapByStep[StepIdentifier{JobId: id, StepId: 1}] == nil
+			})
+		})
+	}
 }
