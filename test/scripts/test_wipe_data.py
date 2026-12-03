@@ -102,7 +102,9 @@ class WipeDataTest(unittest.TestCase):
                 "argv",
                 ["wipe_data.py", "all", "--summary_table", "-C", str(config)],
             ), patch.object(wipe_data, "wipe_embedded") as local:
-                db.write_text("DbName: no\nDbReplSetName: my-set\n")
+                db.write_text(
+                    "DbName: no\nDbReplSetName: my-set\nDbUser: ''\nDbPassword: ''\n"
+                )
                 wipe_data.main()
                 mongo.MongoClient.assert_called_once_with(
                     host="localhost",
@@ -126,6 +128,7 @@ class WipeDataTest(unittest.TestCase):
                     "{}",
                     "DbName: ''\nDbReplSetName: prod",
                     "DbReplSetName: []",
+                    "DbReplSetName: prod\nDbName: first\nDbName: second",
                 ):
                     with self.subTest(settings=settings):
                         db.write_text(settings)
@@ -163,3 +166,29 @@ class WipeDataTest(unittest.TestCase):
     def test_ambiguous_relative_base_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "absolute"):
             wipe_data.embedded_directory({"CraneBaseDir": "relative"}, {})
+
+    def test_indirect_relative_config_requires_explicit_override(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root, "config.yaml")
+            config.write_text("DbConfigPath: database.yaml\n")
+            db = Path(root, "selected.yaml")
+            db.write_text(f"CraneCtldDbPath: {root}/jobs\n")
+            args = ["wipe_data.py", "embedded", "-C", str(config)]
+            with patch.object(sys, "argv", args), patch.object(
+                wipe_data, "wipe_embedded"
+            ) as wipe:
+                with self.assertRaisesRegex(ValueError, "DbConfigPath"):
+                    wipe_data.main()
+                wipe.assert_not_called()
+                args.extend(["-D", str(db)])
+                wipe_data.main()
+                wipe.assert_called_once_with(Path(root, "jobs.rocksdb"), False)
+
+    def test_duplicate_shared_directory_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root, "config.yaml")
+            config.write_text(
+                "Keepalived:\n  CraneSharedBaseDir: /first\n  CraneSharedBaseDir: /second\n"
+            )
+            with self.assertRaisesRegex(ValueError, "Duplicate.*CraneSharedBaseDir"):
+                wipe_data.load_yaml(config)
