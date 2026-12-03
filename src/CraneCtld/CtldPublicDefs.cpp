@@ -2481,7 +2481,7 @@ void JobInCtld::SetFieldsByRuntimeAttrOfJob(
     if (ShouldLaunchOnAllNodes()) {
       for (auto const& craned_id : craned_ids)
         executing_craned_ids.emplace_back(craned_id);
-    } else {
+    } else if (!craned_ids.empty()) {
       executing_craned_ids.emplace_back(craned_ids.front());
     }
 
