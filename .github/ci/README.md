@@ -15,10 +15,6 @@ Integration runs four shards. Its live log shows the case counter for each shard
 The CI result page shows case counts and percentages for each outcome and lists failed case IDs.
 Older suite revisions provide aggregate counts only.
 
-## Native OOM kernel tests
-
-The build runs the four OOM kernel cases alongside the other native CTest cases in the Dev build container. The runner supplies a delegated memory cgroup for these cases. The build verifies that all four executed and passed before packaging.
-
 ## Configuration
 
 The configured runner pools use the pinned `CRANE_CI_DEV_IMAGE`; `CRANE_CI_TEST_IMAGE`

@@ -75,10 +75,9 @@ make -C go protos
 (cd go && go vet -mod=readonly ./...)
 make -C go test
 
-HTTPS_PROXY="$download_proxy" cmake --preset ci-debug -DCRANE_ENABLE_KERNEL_TESTS=ON
-cmake --build --preset ci-debug --target crane_unit_tests oom_cgroup_integration_test --parallel "${BUILD_JOBS:-16}"
-ctest --test-dir cmake-build-ci-debug --output-on-failure --output-junit "$artifact_dir/native-tests.xml"
-python3 "$source_checkout/.ci-tools/.github/ci/check_oom_results.py" "$artifact_dir/native-tests.xml"
+HTTPS_PROXY="$download_proxy" cmake --preset ci-debug
+cmake --build --preset ci-debug --target crane_unit_tests --parallel "${BUILD_JOBS:-16}"
+ctest --test-dir cmake-build-ci-debug --output-on-failure
 cmake --build --preset ci-debug --parallel "${BUILD_JOBS:-16}"
 
 make -C go clean

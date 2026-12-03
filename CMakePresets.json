@@ -42,6 +42,7 @@
                 "CMAKE_C_COMPILER_LAUNCHER": "ccache",
                 "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
                 "CRANE_ENABLE_TESTS": "ON",
+                "CRANE_ENABLE_KERNEL_TESTS": "ON",
                 "CRANE_MIN_LOG_LEVEL": "TRACE",
                 "CRANE_NATIVE_ARCH_OPT": "OFF",
                 "CRANE_ENABLE_TRACING": "ON",
