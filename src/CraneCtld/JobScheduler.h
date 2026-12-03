@@ -1197,6 +1197,7 @@ class JobScheduler {
   ~JobScheduler();
 
   bool Init();
+  bool PurgeJobHistory();
 
   /// \return The future is set to an error code if job submission failed.
   /// Otherwise, it is set to newly allocated job id.
@@ -1486,27 +1487,6 @@ class JobScheduler {
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
   void HandleFailToRecoverRngJob_(job_id_t job_id);
 
-  struct FinalTransferResult {
-    bool ok{true};
-    std::string failed_stage;
-    int64_t persist_ms{0};
-    int64_t mongo_insert_ms{0};
-    int64_t purge_ms{0};
-    int64_t plugin_hook_enqueue_ms{0};
-    bool mongo_inserted{false};
-  };
-
-  static FinalTransferResult ArchiveFinalSteps_(
-      std::unordered_set<StepInCtld*> const& steps);
-  static void PurgeFinalSteps_(const std::vector<step_db_id_t>& db_ids,
-                               FinalTransferResult* result);
-
-  static FinalTransferResult ProcessFinalJobs_(
-      const std::unordered_set<JobInCtld*>& jobs);
-
-  // Move the parent unique_ptr out of m_pending_job_map_ into each
-  // bundle.parent_job. Must be called with m_pending_job_map_mtx_ held.
-  // Caller guarantees every bundle.array_job_id is present in the pending map.
   void SpliceFinalArrayParentsFromPendingMapNoLock_(
       std::vector<ArrayManager::FinalizedArrayParent>& parents)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_pending_job_map_mtx_);
@@ -1514,12 +1494,6 @@ class JobScheduler {
   static int64_t CallPluginHookForFinalJobs_(
       std::unordered_set<JobInCtld*> const& jobs);
 
-  static FinalTransferResult PersistAndTransferJobsToMongodb_(
-      std::unordered_set<JobInCtld*> const& jobs);
-
-  // Called after archiving the terminal attempts, outside scheduler map locks.
-  std::vector<ArrayManager::FinalizedArrayParent> ResetAndRequeueJobs_(
-      std::vector<std::unique_ptr<JobInCtld>>& jobs);
   static uint32_t QosSubmitReserveCount_(const JobInCtld& job);
   // Record the parent result and queue cancellation. For explicit parent
   // cancellation, also queue Pending children and return all tracked child IDs
@@ -1701,6 +1675,11 @@ class JobScheduler {
 
   std::shared_ptr<uvw::async_handle> m_cancel_job_async_handle_;
   ConcurrentQueue<CancelJobQueueElem> m_cancel_job_queue_;
+  std::shared_mutex m_accounting_producers_;
+  std::vector<CancelJobQueueElem> m_cancel_retry_;
+  std::chrono::steady_clock::time_point m_cancel_retry_after_{};
+  std::vector<std::unique_ptr<JobInCtld>> m_failed_allocations_;
+  HashMap<CranedId, std::vector<job_id_t>> m_failed_allocation_nodes_;
   void CancelJobAsyncCb_();
 
   std::shared_ptr<uvw::async_handle> m_clean_cancel_job_queue_handle_;
@@ -1753,6 +1732,7 @@ class JobScheduler {
   std::atomic_size_t m_job_status_change_queue_size_{0};
   // Accessed only by the job-status-change event loop. Older pending events
   // are drained before the next incoming batch to preserve strict FIFO order.
+  std::chrono::steady_clock::time_point m_status_retry_after_{};
   std::deque<JobStatusChangeArg> m_job_status_change_pending_;
   void JobStatusChangeAsyncCb_();
 

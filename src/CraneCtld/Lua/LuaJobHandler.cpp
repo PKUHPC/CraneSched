@@ -235,7 +235,11 @@ void LuaJobHandler::RegisterTypes_(const crane::LuaEnvironment& lua_env) {
         }),
     "type", &JobInCtld::type, "uid", &JobInCtld::uid,
     "gid", &JobInCtld::gid, "account", &JobInCtld::account,
-    "name", &JobInCtld::name,
+    "name", sol::property([](const JobInCtld& job) { return job.name; },
+                          [](JobInCtld& job, std::string name) {
+                            job.MutableJobToCtld()->set_name(name);
+                            job.name = std::move(name);
+                          }),
     "qos", sol::property([](const JobInCtld& t) { return t.qos; },
                          [](JobInCtld& t, std::string qos) {
                            t.SetQos(std::move(qos));

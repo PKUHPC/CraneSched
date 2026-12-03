@@ -303,6 +303,24 @@ TEST(CtldPublicDefs, HoldSourceSurvivesRecovery) {
   EXPECT_EQ(recovered.HoldReason(), "JobHeldUser");
 }
 
+TEST(CtldPublicDefs, RestoresTerminalArrayParentsWithoutAllocatedNodes) {
+  crane::grpc::JobToCtld submission;
+  submission.set_type(crane::grpc::Batch);
+  submission.mutable_array_spec()->set_end(1);
+  for (auto status : {crane::grpc::Cancelled, crane::grpc::Deadline}) {
+    crane::grpc::RuntimeAttrOfJob saved;
+    saved.set_status(status);
+    saved.set_array_children_expanded(true);
+    Ctld::JobInCtld parent;
+    parent.SetFieldsByJobToCtld(submission);
+    parent.SetFieldsByRuntimeAttrOfJob(saved);
+    EXPECT_TRUE(parent.IsArrayParent());
+    EXPECT_EQ(parent.Status(), status);
+    EXPECT_TRUE(parent.CranedIds().empty());
+    EXPECT_TRUE(parent.executing_craned_ids.empty());
+  }
+}
+
 TEST(CtldPublicDefs, JobRecoveryRetainsNormalizedGresRequest) {
   crane::grpc::JobToCtld request;
   request.set_type(crane::grpc::Batch);

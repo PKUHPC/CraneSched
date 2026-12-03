@@ -10,6 +10,7 @@
 
 #include "RocksDbEmbeddedStore.h"
 
+#include <google/protobuf/wire_format_lite.h>
 #include <rocksdb/cache.h>
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/slice_transform.h>
@@ -20,8 +21,9 @@ namespace Ctld {
 
 namespace {
 
-constexpr std::array<std::string_view, 6> kCfNames{
-    "job_fixed", "job_var", "step_fixed", "step_var", "reservation", "meta"};
+constexpr std::array<std::string_view, 8> kCfNames{
+    "job_fixed",   "job_var", "step_fixed", "step_var",
+    "reservation", "meta",    "outbox",     "array_results"};
 
 constexpr std::string_view kJobFixedPrefix = "job_fixed/";
 constexpr std::string_view kJobVarPrefix = "job_var/";
@@ -216,7 +218,8 @@ bool RocksDbEmbeddedStore::PurgeAllJobHistory() {
   };
 
   if (!delete_all(Cf::JobFixed) || !delete_all(Cf::JobVar) ||
-      !delete_all(Cf::StepFixed) || !delete_all(Cf::StepVar))
+      !delete_all(Cf::StepFixed) || !delete_all(Cf::StepVar) ||
+      !delete_all(Cf::Outbox) || !delete_all(Cf::ArrayResults))
     return false;
 
   {
@@ -275,6 +278,13 @@ bool RocksDbEmbeddedStore::RetrieveLastSnapshot(DbSnapshot* snapshot) {
         return false;
 
       JobStatus status = job_data.runtime_attr().status();
+      // A cancelled parent can still own unfinished children. Its active row
+      // exists until the local parent settlement is committed.
+      if (job_data.job_to_ctld().has_array_spec() &&
+          !job_data.runtime_attr().has_array_task()) {
+        snapshot->pending_queue.emplace(id, std::move(job_data));
+        continue;
+      }
       switch (status) {
       case crane::grpc::Pending:
         snapshot->pending_queue.emplace(id, std::move(job_data));
@@ -476,6 +486,205 @@ bool RocksDbEmbeddedStore::AppendJobsToPendingAndAdvanceJobIds(
   next_job_id_ = job_id;
   next_job_db_id_ = job_db_id;
   return true;
+}
+
+bool RocksDbEmbeddedStore::CommitTerminal(const TerminalBatch& change) {
+  if (change.jobs.empty() && change.steps.empty() &&
+      change.active_jobs.empty() && change.active_steps.empty() &&
+      change.purge_steps.empty() && change.new_primaries.empty())
+    return true;
+  absl::MutexLock lock(&step_id_mu_);
+  rocksdb::WriteBatch batch;
+  const auto archived_at = absl::ToUnixSeconds(absl::Now());
+  auto put_snapshot = [&](const std::string& key, auto snapshot) {
+    snapshot.set_archived_at_unix_seconds(archived_at);
+    return PutProto_(&batch, Cf::Outbox, key, snapshot);
+  };
+  auto next_db_id = next_step_db_id_;
+  struct PrimaryId {
+    StepInCtld* step;
+    step_db_id_t id;
+  };
+  std::vector<PrimaryId> assigned;
+  for (auto* step : change.new_primaries) {
+    const auto id = next_db_id++;
+    auto attr = step->RuntimeAttr();
+    attr.set_step_db_id(id);
+    if (attr.step_id() != kPrimaryStepId || attr.job_db_id() <= 0) return false;
+    if (IsFinishedStepStatus(attr.status())) {
+      StepInEmbeddedDb snapshot;
+      *snapshot.mutable_step_to_ctld() = step->StepToCtld();
+      *snapshot.mutable_runtime_attr() = attr;
+      const auto key = fmt::format("S/{}/{}/{}", attr.job_db_id(),
+                                   attr.requeue_count(), attr.step_id());
+      if (!put_snapshot(key, std::move(snapshot))) return false;
+    } else if (!PutProto_(&batch, Cf::StepFixed, StepFixedKey(id),
+                          step->StepToCtld()) ||
+               !PutProto_(&batch, Cf::StepVar, StepVarKey(id), attr))
+      return false;
+    auto it = next_step_id_map_.find(step->job_id);
+    const step_id_t next =
+        it == next_step_id_map_.end()
+            ? kPrimaryStepId + 1
+            : std::max<step_id_t>(it->second, kPrimaryStepId + 1);
+    if (!PutScalar_(&batch, Cf::Meta, NextStepIdKey(step->job_id), next))
+      return false;
+    assigned.push_back({step, id});
+  }
+  if (!assigned.empty() &&
+      !PutScalar_(&batch, Cf::Meta, MetaKey_(kNextStepDbIdKey), next_db_id))
+    return false;
+  for (const auto& attr : change.active_jobs) {
+    if (!PutProto_(&batch, Cf::JobVar, JobVarKey(attr.job_db_id()), attr))
+      return false;
+  }
+  for (const auto& attr : change.active_steps) {
+    if (!PutProto_(&batch, Cf::StepVar, StepVarKey(attr.step_db_id()), attr))
+      return false;
+  }
+  for (auto id : change.purge_steps) {
+    batch.Delete(Handle_(Cf::StepFixed), StepFixedKey(id));
+    batch.Delete(Handle_(Cf::StepVar), StepVarKey(id));
+  }
+  for (const auto& job : change.jobs) {
+    const auto& attr = job.runtime_attr();
+    const auto id = attr.job_db_id();
+    if (id <= 0 || !IsFinishedStepStatus(attr.status())) return false;
+    const auto key = fmt::format("J/{}/{}", id, attr.requeue_count());
+    if (!put_snapshot(key, job)) return false;
+    if (auto it = change.successors.find(id); it != change.successors.end()) {
+      if (it->second.job_db_id() != id ||
+          it->second.job_id() != attr.job_id() ||
+          it->second.requeue_count() != attr.requeue_count() + 1 ||
+          it->second.status() != crane::grpc::Pending)
+        return false;
+      if (!PutProto_(&batch, Cf::JobVar, JobVarKey(id), it->second))
+        return false;
+    } else {
+      if (attr.has_array_task()) {
+        if (attr.array_parent_db_id() <= 0) return false;
+        const auto key = fmt::format("{}/{}", attr.array_parent_db_id(),
+                                     attr.array_task().task_id());
+        crane::grpc::RuntimeAttrOfJob result;
+        result.set_array_parent_db_id(attr.array_parent_db_id());
+        *result.mutable_array_task() = attr.array_task();
+        result.set_job_id(attr.job_id());
+        result.set_status(attr.status());
+        result.set_exit_code(attr.exit_code());
+        *result.mutable_start_time() = attr.start_time();
+        if (!PutProto_(&batch, Cf::ArrayResults, key, result)) return false;
+      }
+      batch.Delete(Handle_(Cf::JobVar), JobVarKey(id));
+      batch.Delete(Handle_(Cf::JobFixed), JobFixedKey(id));
+    }
+    batch.Delete(Handle_(Cf::Meta), NextStepIdKey(attr.job_id()));
+  }
+  // Delete completed parents after collecting all child results in this batch.
+  for (const auto& job : change.jobs) {
+    if (job.job_to_ctld().has_array_spec() &&
+        !job.runtime_attr().has_array_task()) {
+      auto prefix = std::to_string(job.runtime_attr().job_db_id());
+      batch.DeleteRange(Handle_(Cf::ArrayResults), prefix + "/", prefix + "0");
+    }
+  }
+  for (const auto& step : change.steps) {
+    const auto& attr = step.runtime_attr();
+    if (attr.job_db_id() <= 0 || !IsFinishedStepStatus(attr.status()))
+      return false;
+    const auto key = fmt::format("S/{}/{}/{}", attr.job_db_id(),
+                                 attr.requeue_count(), attr.step_id());
+    if (!put_snapshot(key, step)) return false;
+    if (change.retain_steps.contains(attr.step_db_id())) {
+      if (!PutProto_(&batch, Cf::StepVar, StepVarKey(attr.step_db_id()), attr))
+        return false;
+    } else {
+      batch.Delete(Handle_(Cf::StepVar), StepVarKey(attr.step_db_id()));
+      batch.Delete(Handle_(Cf::StepFixed), StepFixedKey(attr.step_db_id()));
+    }
+  }
+  if (!WriteBatch_(&batch, "rocksdb_commit_terminal")) return false;
+  for (auto [step, id] : assigned) {
+    step->SetStepDbId(id);
+    auto& next = next_step_id_map_[step->job_id];
+    next = std::max<step_id_t>(next, kPrimaryStepId + 1);
+  }
+  next_step_db_id_ = next_db_id;
+  for (const auto& job : change.jobs)
+    next_step_id_map_.erase(job.runtime_attr().job_id());
+  return true;
+}
+
+bool RocksDbEmbeddedStore::ReadArrayResults(
+    std::vector<ArrayChildResult>* results) {
+  results->clear();
+  std::unique_ptr<rocksdb::Iterator> it(
+      db_->NewIterator(ReadOptions_(), Handle_(Cf::ArrayResults)));
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    crane::grpc::RuntimeAttrOfJob attr;
+    if (!ParseProto_(it->value().ToString(), &attr, it->key().ToString()) ||
+        !attr.has_array_task())
+      return false;
+    results->push_back(
+        {attr.array_parent_db_id(), attr.array_task().array_job_id(),
+         attr.array_task().task_id(), attr.job_id(), attr.status(),
+         attr.exit_code(), attr.start_time().seconds()});
+  }
+  return it->status().ok();
+}
+
+bool RocksDbEmbeddedStore::ReadOutbox(std::string_view after, size_t limit,
+                                      std::vector<OutboxEntry>* entries) {
+  entries->clear();
+  std::unique_ptr<rocksdb::Iterator> it(
+      db_->NewIterator(ReadOptions_(), Handle_(Cf::Outbox)));
+  it->Seek(rocksdb::Slice(after.data(), after.size()));
+  if (!after.empty() && it->Valid() && it->key().ToStringView() == after)
+    it->Next();
+  while (it->Valid() && entries->size() < limit) {
+    entries->push_back({it->key().ToString(), it->value().ToString()});
+    it->Next();
+  }
+  if (it->status().ok()) return true;
+  CRANE_ERROR("Outbox scan failed: {}", it->status().ToString());
+  entries->clear();
+  return false;
+}
+
+std::optional<EmbeddedDbClient::OutboxStats>
+RocksDbEmbeddedStore::GetOutboxStats() {
+  auto options = ReadOptions_();
+  options.fill_cache = false;
+  std::unique_ptr<rocksdb::Iterator> it(
+      db_->NewIterator(options, Handle_(Cf::Outbox)));
+  OutboxStats stats;
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    ++stats.records;
+    stats.bytes += it->key().size() + it->value().size();
+    // Both snapshot messages store the enqueue time in field 3. Skip the
+    // Job/Step payload without allocating or decoding either protobuf.
+    google::protobuf::io::CodedInputStream input(
+        reinterpret_cast<const uint8_t*>(it->value().data()),
+        it->value().size());
+    while (const auto tag = input.ReadTag()) {
+      if (tag == (3 << 3)) {
+        uint64_t seconds;
+        if (input.ReadVarint64(&seconds) && seconds > 0 &&
+            (stats.oldest_timestamp == 0 || seconds < stats.oldest_timestamp))
+          stats.oldest_timestamp = seconds;
+        break;
+      }
+      if (!google::protobuf::internal::WireFormatLite::SkipField(&input, tag))
+        break;
+    }
+  }
+  if (!it->status().ok()) return std::nullopt;
+  return stats;
+}
+
+bool RocksDbEmbeddedStore::ConfirmOutbox(const std::vector<std::string>& keys) {
+  rocksdb::WriteBatch batch;
+  for (const auto& key : keys) batch.Delete(Handle_(Cf::Outbox), key);
+  return keys.empty() || WriteBatch_(&batch, "rocksdb_confirm_outbox");
 }
 
 bool RocksDbEmbeddedStore::PurgeEndedJobs(
@@ -732,12 +941,6 @@ bool RocksDbEmbeddedStore::GetScalar_(Cf cf, std::string const& key,
   return true;
 }
 
-bool RocksDbEmbeddedStore::KeyExists_(Cf cf, std::string const& key) const {
-  std::string data;
-  auto status = db_->Get(ReadOptions_(), Handle_(cf), key, &data);
-  return status.ok();
-}
-
 bool RocksDbEmbeddedStore::StoreProto_(
     rocks_txn_id_t txn_id, RocksStoreKind kind, std::string const& key,
     google::protobuf::MessageLite const& value) {
@@ -760,7 +963,14 @@ bool RocksDbEmbeddedStore::StoreProto_(
 bool RocksDbEmbeddedStore::StoreProtoIfExists_(
     rocks_txn_id_t txn_id, RocksStoreKind kind, std::string const& key,
     google::protobuf::MessageLite const& value) {
-  if (!KeyExists_(CfFromStoreKind_(kind), key)) return true;
+  std::string existing;
+  const auto status =
+      db_->Get(ReadOptions_(), Handle_(CfFromStoreKind_(kind)), key, &existing);
+  if (!status.ok()) {
+    if (status.IsNotFound()) return kind != RocksStoreKind::JobVar;
+    CRANE_ERROR("Failed to check RocksDB key {}: {}", key, status.ToString());
+    return false;
+  }
   return StoreProto_(txn_id, kind, key, value);
 }
 

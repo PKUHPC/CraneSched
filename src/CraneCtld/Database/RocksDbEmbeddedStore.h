@@ -34,6 +34,12 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
 
   bool Init(std::string const& db_path) override;
   void Close();
+  bool ReadArrayResults(std::vector<ArrayChildResult>* results) override;
+  bool CommitTerminal(const TerminalBatch& change) override;
+  bool ReadOutbox(std::string_view after, size_t limit,
+                  std::vector<OutboxEntry>* entries) override;
+  std::optional<OutboxStats> GetOutboxStats() override;
+  bool ConfirmOutbox(const std::vector<std::string>& keys) override;
 
   bool ResetNextJobId(job_id_t next_job_id, db_id_t next_job_db_id) override;
   bool ResetNextStepDbId() override;
@@ -146,6 +152,8 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
     StepVar,
     Reservation,
     Meta,
+    Outbox,
+    ArrayResults,
     Count,
   };
 
@@ -178,7 +186,6 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
   bool GetScalar_(Cf cf, std::string const& key, T* value) const {
     return GetScalar_(cf, key, value, sizeof(T));
   }
-  bool KeyExists_(Cf cf, std::string const& key) const;
 
   bool StoreProto_(rocks_txn_id_t txn_id, RocksStoreKind kind,
                    std::string const& key,

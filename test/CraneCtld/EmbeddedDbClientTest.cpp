@@ -316,3 +316,59 @@ TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
 TEST(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
   RunEmbeddedDbSmoke("RocksDB");
 }
+
+TEST(EmbeddedDbClientTest, RequeueAndArchiveSurviveRestart) {
+  using namespace crane::grpc;
+  const auto path = DbBasePath("outbox-restart");
+  CleanupDbPath(path);
+  auto db = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(db->Init(path));
+  auto job = MakeJob("retry", Running);
+  ASSERT_TRUE(db->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+  auto step = MakeStep(job.get(), "attempt-zero");
+  step->SetJobDbId(job->JobDbId());
+  ASSERT_TRUE(db->AppendSteps({step.get()}));
+  job->SetStatus(Failed);
+  job->SetExitCode(17);
+  step->SetStatus(Failed);
+  step->SetExitCode(17);
+  Ctld::EmbeddedDbClient::TerminalBatch batch;
+  auto& prev = batch.jobs.emplace_back();
+  *prev.mutable_job_to_ctld() = job->JobToCtld();
+  *prev.mutable_runtime_attr() = job->RuntimeAttr();
+  auto& prev_step = batch.steps.emplace_back();
+  *prev_step.mutable_step_to_ctld() = step->StepToCtld();
+  *prev_step.mutable_runtime_attr() = step->RuntimeAttr();
+  job->ResetForRequeue();
+  batch.successors.emplace(job->JobDbId(), job->RuntimeAttr());
+  ASSERT_TRUE(db->CommitTerminal(batch));
+  db.reset();
+  db = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(db->Init(path));
+  std::vector<Ctld::EmbeddedDbClient::OutboxEntry> entries;
+  ASSERT_TRUE(db->ReadOutbox("", 1, &entries));
+  ASSERT_EQ(entries.size(), 1U);
+  JobInEmbeddedDb archived;
+  ASSERT_TRUE(archived.ParseFromString(entries[0].value));
+  EXPECT_EQ(archived.runtime_attr().exit_code(), 17U);
+  EXPECT_EQ(archived.runtime_attr().requeue_count(), 0);
+  const auto job_key = entries[0].key;
+  ASSERT_TRUE(db->ReadOutbox(job_key, 10, &entries));
+  ASSERT_EQ(entries.size(), 1U);
+  StepInEmbeddedDb archived_step;
+  ASSERT_TRUE(archived_step.ParseFromString(entries[0].value));
+  EXPECT_EQ(archived_step.runtime_attr().job_db_id(), job->JobDbId());
+  EXPECT_EQ(archived_step.runtime_attr().step_id(), 0U);
+  ASSERT_TRUE(db->ConfirmOutbox({job_key, entries[0].key}));
+  ASSERT_TRUE(db->ReadOutbox("", 10, &entries));
+  EXPECT_TRUE(entries.empty());
+  JobInEmbeddedDb active;
+  ASSERT_TRUE(db->FetchJobDataInDb(0, job->JobDbId(), &active));
+  EXPECT_EQ(active.runtime_attr().status(), Pending);
+  EXPECT_EQ(active.runtime_attr().requeue_count(), 1);
+  auto next = MakeStep(job.get(), "attempt-one");
+  ASSERT_TRUE(db->AppendSteps({next.get()}));
+  EXPECT_EQ(next->StepId(), 0);
+  db.reset();
+  CleanupDbPath(path);
+}

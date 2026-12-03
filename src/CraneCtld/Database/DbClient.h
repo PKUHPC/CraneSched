@@ -35,6 +35,7 @@
 #include <thread>
 
 #include "Account/AccountDefs.h"
+#include "Database/EmbeddedDbClient.h"
 #include "protos/Crane.grpc.pb.h"
 
 namespace Ctld {
@@ -106,7 +107,7 @@ class MongodbClient {
   };
 
   struct PendingJobAggregationInfo {
-    job_id_t job_id{0};
+    bsoncxx::types::bson_value::value document_id;
     JobAggregationInfo aggregation;
     bool has_usage{false};
     int64_t time_end{0};
@@ -156,6 +157,9 @@ class MongodbClient {
   ~MongodbClient();
   bool Init();
   bool Connect();
+  void StartAccountingWorkers();
+  void StopAccountingWorkers();
+  bool PurgeAccountingState();
 
   // Job summary (hour/day/month tables) relies on aggregation features.
   // - Queries use $unionWith (MongoDB >= 4.4)
@@ -170,10 +174,6 @@ class MongodbClient {
   }
 
   /* ----- Method of operating the job table ----------- */
-  bool InsertRecoveredJob(
-      crane::grpc::JobInEmbeddedDb const& job_in_embedded_db);
-  bool InsertJob(JobInCtld* job);
-  bool InsertJobs(const std::unordered_set<JobInCtld*>& jobs);
 
   bool FetchJobRecords(
       const crane::grpc::QueryJobsInfoRequest* request,
@@ -184,20 +184,21 @@ class MongodbClient {
       const crane::grpc::QueryJobsInfoRequest* request,
       std::unordered_map<job_id_t, crane::grpc::JobInfo>* job_info_map);
 
-  bool CheckJobDbIdExisted(int64_t job_db_id, int32_t requeue_count);
-
-  // Fetch job status (state, exit_code, time_end, time_start)
-  std::unordered_map<
-      job_id_t, std::tuple<crane::grpc::JobStatus, uint32_t, int64_t, int64_t>>
-  FetchJobStatus(const std::unordered_set<job_id_t>& job_ids);
-
-  std::optional<ArrayTaskAggregateInfo> FetchArrayTaskAggregateInfo(
-      job_id_t array_job_id);
+  struct HistoricalJobStatus {
+    job_db_id_t db_id;
+    int32_t attempt;
+    crane::grpc::JobStatus status;
+    uint32_t exit_code;
+    int64_t end_time;
+    int64_t start_time;
+    auto Version() const { return std::pair{db_id, attempt}; }
+    bool operator==(const HistoricalJobStatus&) const = default;
+  };
+  using JobStatusMap = std::unordered_map<job_id_t, HistoricalJobStatus>;
+  std::optional<JobStatusMap> FetchJobStatus(
+      const std::unordered_set<job_id_t>& ids);
 
   /* ----- Method of operating the step table ----------- */
-  bool InsertRecoveredStep(
-      crane::grpc::StepInEmbeddedDb const& step_in_embedded_db);
-  bool InsertSteps(const std::unordered_set<StepInCtld*>& steps);
 
   bool QueryJobSizeSummary(
       const crane::grpc::QueryJobSizeSummaryRequest* request,
@@ -207,13 +208,19 @@ class MongodbClient {
       grpc::ServerWriter<::crane::grpc::QueryJobSummaryReply>* stream);
 
  private:
-  bool CheckStepExisted(job_id_t job_id, int32_t requeue_count,
-                        step_id_t step_id);
   [[nodiscard]] bool MongoVersionAtLeast_(int major, int minor) const {
     if (m_mongo_server_version_.major != major)
       return m_mongo_server_version_.major > major;
     return m_mongo_server_version_.minor >= minor;
   }
+
+  void ArchiveWorkerLoop_();
+  void WriteArchiveBatch_(
+      std::span<const EmbeddedDbClient::OutboxEntry> entries);
+  std::thread archive_worker_;
+  std::mutex archive_wait_mutex_;
+  std::condition_variable archive_wakeup_;
+  std::mutex accounting_operation_mutex_;
 
   void StartJobAggregationWorker_();
   void StopJobAggregationWorker_();
@@ -665,7 +672,6 @@ class MongodbClient {
                               LicenseResourceInDb* resource);
   document LicenseResourceToDocument_(const LicenseResourceInDb& resource);
 
-  document JobInCtldToDocument_(JobInCtld* job);
   document JobInEmbeddedDbToDocument_(
       crane::grpc::JobInEmbeddedDb const& job_in_db);
 
@@ -682,7 +688,6 @@ class MongodbClient {
   void AppendJobIdSelectorClause_(
       const crane::grpc::QueryJobsInfoRequest* request, document& filter);
 
-  document StepInCtldToDocument_(StepInCtld* step);
   document StepInEmbeddedDbToDocument_(
       crane::grpc::StepInEmbeddedDb const& step);
   void ViewToStepInfo_(const bsoncxx::document::view& view,

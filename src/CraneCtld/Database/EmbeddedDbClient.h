@@ -34,11 +34,53 @@ class EmbeddedDbClient {
   using JobInEmbeddedDb = crane::grpc::JobInEmbeddedDb;
   using StepInEmbeddedDb = crane::grpc::StepInEmbeddedDb;
 
+  struct TerminalBatch {
+    std::vector<crane::grpc::RuntimeAttrOfJob> active_jobs;
+    std::vector<crane::grpc::RuntimeAttrOfStep> active_steps;
+    std::vector<step_db_id_t> purge_steps;
+    // New primary steps have a reserved logical ID but acquire their durable
+    // DB ID in the same transaction that admits or finishes them.
+    std::vector<StepInCtld*> new_primaries;
+    std::vector<JobInEmbeddedDb> jobs;
+    std::vector<StepInEmbeddedDb> steps;
+    // A requeued job retains its submission and starts a new attempt.
+    std::unordered_map<db_id_t, crane::grpc::RuntimeAttrOfJob> successors;
+    // A finished daemon may still be needed to reconstruct its live peers.
+    std::unordered_set<step_db_id_t> retain_steps;
+  };
+
+  struct OutboxEntry {
+    std::string key;
+    std::string value;
+  };
+
+  virtual bool CommitTerminal(const TerminalBatch& change) = 0;
+  virtual bool ReadOutbox(std::string_view after, size_t limit,
+                          std::vector<OutboxEntry>* entries) = 0;
+  struct OutboxStats {
+    size_t records{};
+    uint64_t bytes{};
+    int64_t oldest_timestamp{};
+  };
+  virtual std::optional<OutboxStats> GetOutboxStats() = 0;
+  virtual bool ConfirmOutbox(const std::vector<std::string>& keys) = 0;
+
   struct DbSnapshot {
     std::unordered_map<db_id_t, JobInEmbeddedDb> pending_queue;
     std::unordered_map<db_id_t, JobInEmbeddedDb> running_queue;
     std::unordered_map<db_id_t, JobInEmbeddedDb> final_queue;
   };
+
+  struct ArrayChildResult {
+    job_db_id_t parent_db_id;
+    job_id_t parent_id;
+    array_task_id_t task_id;
+    job_id_t child_id;
+    crane::grpc::JobStatus status;
+    uint32_t exit_code;
+    int64_t start_time;
+  };
+  virtual bool ReadArrayResults(std::vector<ArrayChildResult>* results) = 0;
 
   struct StepDbSnapshot {
     std::unordered_map<job_id_t, std::vector<StepInEmbeddedDb>> steps;
