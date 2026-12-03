@@ -97,12 +97,42 @@ jobs:
           HTTPS_PROXY: ${{ secrets.HTTPS_PROXY }}
         run: bash .ci-tools/.github/ci/build_product.sh
 
+      - name: Export the native OOM tests
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-oom-tests
+          path: ${{ runner.temp }}/native-oom.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
       - name: Prepare full-suite assets and push the Test image
         id: prepare
         env:
           CI_SUITE_REVISION: ${{ steps.suite.outputs.harness_sha }}
           CI_RPM_DIR: ${{ steps.build.outputs.rpm_dir }}
         run: python3 /etc/ci-launcher/launch.py --prepare
+
+  kernel:
+    name: Native OOM kernel tests
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: native-oom-tests
+          path: ${{ runner.temp }}
+      - name: Run the native CTest kernel suite
+        run: |
+          mkdir "$RUNNER_TEMP/native-oom"
+          tar -xzf "$RUNNER_TEMP/native-oom.tar.gz" -C "$RUNNER_TEMP/native-oom"
+          docker build -f .github/ci/oom-runtime.Dockerfile -t crane-oom-runtime .github/ci
+          bash .github/ci/run_native_oom.sh "$RUNNER_TEMP/native-oom" crane-oom-runtime
 
   integration:
     name: Full integration tests
@@ -161,7 +191,7 @@ jobs:
 
   summary:
     name: CI result
-    needs: [build, integration, publish]
+    needs: [build, integration, kernel, publish]
     if: ${{ always() }}
     runs-on: crane-ci
     timeout-minutes: 5

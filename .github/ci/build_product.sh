@@ -75,9 +75,16 @@ make -C go protos
 (cd go && go vet -mod=readonly ./...)
 make -C go test
 
-HTTPS_PROXY="$download_proxy" cmake --preset ci-debug
-cmake --build --preset ci-debug --target crane_unit_tests --parallel "${BUILD_JOBS:-16}"
-ctest --test-dir cmake-build-ci-debug --output-on-failure
+HTTPS_PROXY="$download_proxy" cmake --preset ci-debug -DCRANE_ENABLE_KERNEL_TESTS=ON
+cmake --build --preset ci-debug --target crane_unit_tests oom_cgroup_integration_test --parallel "${BUILD_JOBS:-16}"
+ctest --test-dir cmake-build-ci-debug --output-on-failure -LE '^kernel$'
+
+# Export the kernel target and its CTest discovery data to the kernel runner.
+kernel_dir=$(mktemp -d "$RUNNER_TEMP/native-oom.XXXXXXXX")
+craned_tests=cmake-build-ci-debug/test/Craned
+objcopy --strip-debug "$craned_tests/oom_cgroup_integration_test" "$kernel_dir/oom_cgroup_integration_test"
+cp "$craned_tests/oom_cgroup_integration_test[1]_tests.cmake" "$kernel_dir/CTestTestfile.cmake"
+tar -C "$kernel_dir" -czf "$RUNNER_TEMP/native-oom.tar.gz" CTestTestfile.cmake oom_cgroup_integration_test
 cmake --build --preset ci-debug --parallel "${BUILD_JOBS:-16}"
 
 make -C go clean

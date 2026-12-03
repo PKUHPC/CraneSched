@@ -15,6 +15,10 @@ Integration runs four shards. Its live log shows the case counter for each shard
 The CI result page shows case counts and percentages for each outcome and lists failed case IDs.
 Older suite revisions provide aggregate counts only.
 
+## Native OOM kernel tests
+
+The build exports the stripped native test executable and its CTest discovery file from the selected product revision. The kernel job runs the task, step, job and manual SIGKILL cases on a Linux VM in a disposable Rocky Linux 10 container with a private cgroup v2 namespace and a 512 MiB memory limit. The summary requires all four cases to execute and pass, including on reruns of the kernel job.
+
 ## Configuration
 
 The configured runner pools use the pinned `CRANE_CI_DEV_IMAGE`; `CRANE_CI_TEST_IMAGE`
