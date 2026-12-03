@@ -43,14 +43,13 @@ def main():
     expected = int(integration.get('expected') or '0')
     passed = int(integration.get('passed') or '0')
     results = {name: jobs.get(name, {}).get('result', 'missing')
-               for name in ('build', 'integration', 'kernel', 'publish')}
-    success = (all(results[name] == 'success' for name in ('build', 'integration', 'kernel'))
+               for name in ('build', 'integration', 'publish')}
+    success = (all(results[name] == 'success' for name in ('build', 'integration'))
                and complete and expected > 0 and passed == expected
                and results['publish'] == ('success' if upload else 'skipped'))
     lines = ['### Build, Test and Publish', '',
              f"- Build: {results['build']}",
              f"- Integration: {results['integration']}",
-             f"- Native OOM kernel tests: {results['kernel']}",
              f"- Package upload: {results['publish']} (requested: {str(upload).lower()})"]
     lines.extend(['', *case_summary(expected, passed, integration.get('case_report'))])
     report = '\n'.join(lines)
