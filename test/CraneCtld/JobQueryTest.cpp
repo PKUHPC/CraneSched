@@ -1103,8 +1103,6 @@ class CforedStreamTest : public ::testing::Test {
     g_job_scheduler->m_running_job_map_.emplace(job->JobId(), std::move(job));
   }
 
-  void RemoveJob() { g_job_scheduler->m_running_job_map_.erase(42); }
-
   void InvalidateWriter() {
     controller_.GetStreamProxy("login")->WithWriter(
         [](CforedStreamWriter& writer) { writer.Invalidate(); });

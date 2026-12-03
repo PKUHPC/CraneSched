@@ -1,7 +1,7 @@
 # EmbeddedDb settings
 # Embedded DB backend: RocksDB (default)
 CraneEmbeddedDbBackend: RocksDB
-# File path of CraneCtld embeded DB (Relative to CraneBaseDir, when set Keepalived, Relative to CraneSharedBaseDir)
+# Path prefix of the CraneCtld embedded database (Relative to CraneBaseDir, when set Keepalived, Relative to CraneSharedBaseDir)
 CraneCtldDbPath: cranectld/embedded.db
 RocksDb:
   SyncWrites: true
@@ -19,9 +19,9 @@ DbHost: localhost
 DbPort: 27017
 DbReplSetName: crane_rs
 DbName: crane_db
-# Job aggregation timeout in milliseconds for MongoDB operations.
+# Report query time limit in milliseconds.
 JobAggregationTimeoutMs: 600000
-# Job aggregation batch size for MongoDB operations.
+# Report query cursor batch size.
 JobAggregationBatchSize: 100
 JobAggregationWorkerBatchSize: 500
 JobAggregationPollIntervalMs: 200

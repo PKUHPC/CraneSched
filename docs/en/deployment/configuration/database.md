@@ -16,7 +16,7 @@ Complete `/etc/crane/database.yaml` example:
 # Embedded database backend: RocksDB
 CraneEmbeddedDbBackend: RocksDB
 
-# File path of CraneCtld embedded DB
+# Path prefix of the CraneCtld embedded database
 # Relative to CraneBaseDir (when Keepalived is set, relative to CraneSharedBaseDir)
 CraneCtldDbPath: cranectld/embedded.db
 
@@ -37,11 +37,15 @@ DbPort: 27017
 DbReplSetName: crane_rs
 DbName: crane_db
 
-# Job aggregation timeout in milliseconds for MongoDB operations
+# Report query time limit (ms)
 JobAggregationTimeoutMs: 600000
 
-# Job aggregation batch size for MongoDB operations
+# Report query cursor batch size
 JobAggregationBatchSize: 100
+JobAggregationWorkerBatchSize: 500
+JobAggregationPollIntervalMs: 200
+JobAggregationRetryBackoffMs: 500
+JobAggregationMaxRetryBackoffMs: 10000
 
 # ============ Vault Settings (Optional, for PKI/TLS) ============
 Vault:
@@ -65,9 +69,21 @@ The embedded database runs directly inside the CraneCtld process — no separate
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `CraneEmbeddedDbBackend` | String | `RocksDB` | Embedded database engine. Accepts `RocksDB`. |
-| `CraneCtldDbPath` | Path | `cranectld/embedded.db` | Database file storage path |
+| `CraneCtldDbPath` | Path | `cranectld/embedded.db` | Path prefix for the RocksDB directory. |
 
-CraneCtld stores its embedded state in the `<CraneCtldDbPath>.rocksdb` directory. Start a new deployment with an empty data path. The offline `wipe_data.py embedded` command requires Python packages PyMongo, PyYAML and rocksdict. Stop cranectld before opening its database. Use `--keep-id` to preserve the next global identifiers.
+Stop all controllers using the database before running `scripts/wipe_data.py embedded`. This command removes exactly the configured RocksDB directory. With `--keep-id`, the matching installed `cranectld` on PATH clears the database and retains the next public job ID, job database ID and step database ID. Python requires PyYAML, and MongoDB operations also require PyMongo.
+
+#### RocksDb settings
+
+| NAME | Default | Meaning |
+| --- | --- | --- |
+| `SyncWrites` | true | Sync the WAL before acknowledging each write. |
+| `ManualWalSyncIntervalMs` | 1000 | Interval between WAL syncs when SyncWrites is false; 0 disables the timer. |
+| `WriteBufferSizeMB` | 64 | Size of a memtable in MiB. |
+| `MaxWriteBufferNumber` | 4 | Maximum write buffers per column family. |
+| `TargetFileSizeBaseMB` | 64 | Base target size for SST files in MiB. |
+| `MaxBackgroundJobs` | 4 | Maximum background flush and compaction jobs. |
+| `Compression` | lz4 | SST compression: lz4, snappy, zlib, zstd or none. |
 
 ### Database Path
 
@@ -75,7 +91,7 @@ CraneCtld stores its embedded state in the `<CraneCtldDbPath>.rocksdb` directory
 CraneCtldDbPath: cranectld/embedded.db
 ```
 
-- **Relative path**: Relative to `CraneBaseDir` in `config.yaml` (default `/var/crane/`), so the actual path would be `/var/crane/cranectld/embedded.db`
+- **Relative path**: Relative to `CraneBaseDir` in `config.yaml` (default `/var/crane/`), so the actual path would be `/var/crane/cranectld/embedded.db.rocksdb/`
 - **Absolute path**: You can also specify an absolute path, e.g., `/data/crane/embedded.db`
 - **Keepalived environments**: If Keepalived HA is configured, the path is relative to `CraneSharedBaseDir`
 

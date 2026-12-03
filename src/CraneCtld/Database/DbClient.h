@@ -159,7 +159,6 @@ class MongodbClient {
 
   // Job summary (hour/day/month tables) relies on aggregation features.
   // - Queries use $unionWith (MongoDB >= 4.4)
-  // - Aggregation uses $merge (MongoDB >= 4.2)
   // We intentionally disable the feature on older servers to avoid crashes.
   [[nodiscard]] bool JobSummaryEnabled() const {
     return m_job_summary_enabled_;

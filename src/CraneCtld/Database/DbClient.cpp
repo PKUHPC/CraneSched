@@ -323,7 +323,7 @@ bool MongodbClient::Connect() {
 
     // Probe MongoDB server version for feature gating.
     // We must not crash on old servers (e.g. 4.0) that don't support
-    // aggregation stages used by job summary ($merge/$unionWith).
+    // the $unionWith stage used by job summary queries.
     try {
       using bsoncxx::builder::basic::kvp;
       using bsoncxx::builder::basic::make_document;

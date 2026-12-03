@@ -1829,17 +1829,17 @@ TEST(CtldStepStateMachineTest,
 class StepLifecycleTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    tmp_dir_ = std::filesystem::temp_directory_path() /
-               ("crane_test_" + std::to_string(::getpid()));
-    std::filesystem::create_directories(tmp_dir_);
-    g_config.CraneEmbeddedDbBackend = "RocksDB";
+    char dir[] = "/tmp/crane-step-lifecycle-XXXXXX";
+    ASSERT_NE(::mkdtemp(dir), nullptr);
+    tmp_dir_ = dir;
     g_embedded_db_client = Ctld::MakeEmbeddedDbClient();
-    ASSERT_TRUE(g_embedded_db_client->Init(tmp_dir_.string()));
+    ASSERT_TRUE(
+        g_embedded_db_client->Init((tmp_dir_ / "embedded.db").string()));
   }
   void TearDown() override {
     g_config.JobLifecycleHook.CranectldPrologs.clear();
     g_embedded_db_client.reset();
-    std::filesystem::remove_all(tmp_dir_);
+    if (!tmp_dir_.empty()) std::filesystem::remove_all(tmp_dir_);
   }
   std::filesystem::path tmp_dir_;
 };

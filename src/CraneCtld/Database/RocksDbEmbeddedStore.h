@@ -34,6 +34,7 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
 
   bool Init(std::string const& db_path) override;
   void Close();
+  static bool WipeKeepingIds(const std::filesystem::path& directory);
 
   bool ResetNextJobId(job_id_t next_job_id, db_id_t next_job_db_id) override;
   bool ResetNextStepDbId() override;
@@ -136,6 +137,7 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
   static std::string NextStepIdKey(job_id_t job_id);
 
  private:
+  bool Open_(bool create);
   bool BeginTransaction(RocksStoreKind kind, rocks_txn_id_t* txn_id);
   bool CommitTransaction(rocks_txn_id_t txn_id);
 
