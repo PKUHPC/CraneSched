@@ -12,6 +12,7 @@ set(CRANE_UNIT_TEST_TARGETS
     task_manager_test
     job_manager_test
     oom_monitor_test
+    oom_cgroup_integration_test
     embedded_db_client_test
     ctld_public_defs_test
     dedicated_resource_test
@@ -21,9 +22,6 @@ set(CRANE_UNIT_TEST_TARGETS
     misc_cgroup_v2_fs_test
     misc_pam_util_test
 )
-if (TARGET oom_cgroup_integration_test)
-    list(APPEND CRANE_UNIT_TEST_TARGETS oom_cgroup_integration_test)
-endif ()
 if (TARGET misc_bpf_device_test)
     list(APPEND CRANE_UNIT_TEST_TARGETS misc_bpf_device_test)
 endif ()
