@@ -1,0 +1,22 @@
+name: Check accounting cleanup
+
+on:
+  pull_request:
+    paths:
+      - scripts/wipe_data.py
+      - test/scripts/test_wipe_data.py
+      - .github/workflows/check-wipe-data.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - run: python3 -m venv "$RUNNER_TEMP/wipe-tests"
+      - run: '"$RUNNER_TEMP/wipe-tests/bin/pip" install PyYAML==6.0.3'
+      - run: '"$RUNNER_TEMP/wipe-tests/bin/python" -m unittest discover -v -s test/scripts'

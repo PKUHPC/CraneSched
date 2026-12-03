@@ -73,7 +73,7 @@
 | `CraneEmbeddedDbBackend` | 字符串 | `RocksDB` | 嵌入式数据库引擎，支持 `RocksDB` |
 | `CraneCtldDbPath` | 路径 | `cranectld/embedded.db` | RocksDB 目录的路径前缀。 |
 
-离线清库前停止所有使用该库的控制器。运行 `scripts/wipe_data.py embedded` 仅删除配置指向的 RocksDB 目录。指定 `--keep-id` 时，脚本调用 PATH 中与部署版本匹配的 `cranectld`，清库并保留下一作业号、作业数据库编号和 Step 数据库编号。Python 需要 PyYAML，操作 MongoDB 还需 PyMongo。
+使用与部署版本匹配的产品源码包内的脚本。离线清库前停止所有使用该库的控制器。运行 `scripts/wipe_data.py embedded` 仅删除配置指向的 RocksDB 目录。指定 `--keep-id` 时，脚本调用 PATH 中与部署版本匹配的 `cranectld`，清库并保留下一作业号、作业数据库编号和 Step 数据库编号。Python 需要 PyYAML，操作 MongoDB 还需 PyMongo。
 
 #### RocksDb 参数
 
@@ -85,7 +85,7 @@
 | `MaxWriteBufferNumber` | 4 | 每个列族最多使用的写缓冲区数。 |
 | `TargetFileSizeBaseMB` | 64 | SST 文件的基础目标大小（MiB）。 |
 | `MaxBackgroundJobs` | 4 | 后台刷盘和压缩任务数量上限。 |
-| `Compression` | lz4 | SST 压缩方式，可选 lz4、snappy、zlib、zstd 或 none。 |
+| `Compression` | lz4 | 发行包支持的 SST 压缩方式为 lz4 或 none。 |
 
 ### 数据库路径
 
