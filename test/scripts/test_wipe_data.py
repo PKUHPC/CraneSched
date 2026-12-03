@@ -139,6 +139,20 @@ class WipeDataTest(unittest.TestCase):
                         mongo.MongoClient.assert_not_called()
                         local.assert_not_called()
 
+    def test_mongo_explicit_database_config_is_the_only_file_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            database = Path(root, "database.yaml")
+            database.write_text("DbName: reports\nDbReplSetName: reporting-set\n")
+            mongo = MagicMock()
+            with patch.dict(sys.modules, {"pymongo": mongo}), patch.object(
+                sys, "argv", ["wipe_data.py", "mongo", "-D", str(database), "-j"]
+            ), patch.object(wipe_data, "load_yaml", wraps=wipe_data.load_yaml) as read:
+                wipe_data.main()
+                read.assert_called_once_with(str(database))
+                client = mongo.MongoClient.return_value.__enter__.return_value
+                client.__getitem__.assert_called_once_with("reports")
+                client["reports"]["job_table"].delete_many.assert_called_once_with({})
+
     def test_interrupted_reset_is_retryable(self):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root, "jobs.rocksdb")
