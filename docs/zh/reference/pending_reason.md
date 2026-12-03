@@ -42,6 +42,7 @@ Reason=Priority
 | 原因 | 说明 | 何时出现 |
 |------|------|----------|
 | `Held` | 作业被 hold | 作业以 hold 状态提交或被设置为 hold，需手动释放 |
+| `ReservationDeleted` | 预约删除后作业被 hold | 作业仍在排队时，预约被手动删除或到期清理；作业已解除预约绑定 |
 | `BeginTime` | 未到开始时间 | 作业设置了延迟开始时间（`--begin` 参数），需等待到达指定时间 |
 | `DependencyNeverSatisfied` | 依赖永远无法满足 | 要求依赖作业成功，实际失败，导致依赖条件无法满足 |
 | `Dependency` | 等待依赖满足 | 作业依赖的其他作业尚未满足条件（如未完成、未开始等）|
@@ -52,6 +53,8 @@ Reason=Priority
 | `Resource` | 资源不足 | 集群当前没有足够的资源（CPU、内存、GPU等）满足作业需求 |
 | `Resource Reserved` | 资源已被预留 | 作业需要的资源在未来时间段已被其他预留占用 |
 | `Priority` | 优先级不足 | 作业优先级低于其他排队作业，或达到并发作业数限制 |
+
+对于 `ReservationDeleted`，可通过 `ccontrol release <job_id>` 让作业使用普通分区资源参与调度。所有者或管理员可以解除 hold；如果此前已有管理员 hold，则仍需管理员解除。在 hold 被修改或解除前，原因保持为 `ReservationDeleted`，此前设置的限时 hold 不会自动解除它。
 
 ## 资源限制排队原因
 

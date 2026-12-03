@@ -221,6 +221,7 @@ StartTime=2025-01-15T10:30:00
 #### Show Reservations
 
 Display information about reservations.
+All registered Crane users can query reservations, including those they are not allowed to use. Administrator privileges are not required; unregistered system users cannot query reservations.
 
 ```bash
 # Show all reservations
@@ -568,7 +569,7 @@ Different operations require different permission levels:
 | Operation | Permission Required |
 |-----------|-------------------|
 | Show commands | User can view their own jobs; admin can view all |
-| Show reservation | All users, including system users not registered with Crane |
+| Show reservation | All registered Crane users; permission to use the reservation is not required |
 | Update node | Administrator only |
 | Update partition | Administrator only |
 | Update job | Job owner or administrator |

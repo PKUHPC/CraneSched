@@ -213,6 +213,7 @@ StartTime=2025-01-15T10:30:00
 #### 显示预留
 
 显示预留资源的信息。
+所有已注册的 Crane 用户均可查询预留，无需管理员权限，也无需具有该预留的使用权限。未注册为 Crane 用户的系统用户不能查询预留。
 
 ```bash
 # 显示所有预留
@@ -551,7 +552,7 @@ ccontrol --json show job 12345
 | 操作 | 所需权限 |
 |------|---------|
 | Show 命令 | 用户可查看自己的作业；管理员可查看所有 |
-| Show reservation | 所有用户，包括尚未注册为 Crane 用户的系统用户 |
+| Show reservation | 所有已注册的 Crane 用户，无需具有该预留的使用权限 |
 | Update node | 仅管理员 |
 | Update partition | 仅管理员 |
 | Update job | 作业所有者或管理员 |

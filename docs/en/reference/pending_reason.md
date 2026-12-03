@@ -42,6 +42,7 @@ Pending reasons are listed in judgment order from top to bottom. If a job satisf
 | Reason | Description | When It Appears |
 |--------|-------------|-----------------|
 | `Held` | Job is held | Job was submitted in held state or set to held, requires manual release |
+| `ReservationDeleted` | Job is held after reservation deletion | The reservation was deleted manually or by expiry cleanup while the job was pending; its reservation binding was cleared |
 | `BeginTime` | Start time not reached | Job has a delayed start time (`--begin` parameter), waiting for specified time |
 | `DependencyNeverSatisfied` | Dependency can never be satisfied | Required dependent job to succeed, but it actually failed, dependency conditions cannot be met |
 | `Dependency` | Waiting for dependency | Job dependencies have not been satisfied (dependent jobs not completed, not started, etc.) |
@@ -52,6 +53,8 @@ Pending reasons are listed in judgment order from top to bottom. If a job satisf
 | `Resource` | Insufficient resources | Cluster does not have enough resources (CPU, memory, GPU, etc.) to satisfy job requirements |
 | `Resource Reserved` | Resources are reserved | Resources needed by the job are reserved by other reservations in future time periods |
 | `Priority` | Insufficient priority | Job priority is lower than other queued jobs, or concurrent job limit reached |
+
+For `ReservationDeleted`, use `ccontrol release <job_id>` to let the job compete for ordinary partition resources. The owner or an administrator can release it, unless an earlier administrator hold still applies. The reason remains `ReservationDeleted` until the hold is changed or released; an earlier timed hold does not release it automatically.
 
 ## Resource Limit Pending Reasons
 

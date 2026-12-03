@@ -120,6 +120,7 @@ ccontrol --json show job <job_id>
 | Reason | 含义 | 下一步 |
 |---|---|---|
 | `Held` | 作业被 hold | 核对来源；明确授权后 release |
+| `ReservationDeleted` | 排队期间预约被删除，作业已解绑并 hold | 明确授权后 release 本人作业，按普通分区资源调度；此前已有管理员 hold 时仍需管理员解除 |
 | `BeginTime` | 未到延迟开始时间 | 核对时间与时区 |
 | `Dependency` | 等待依赖 | 查看上游状态和依赖详情 |
 | `DependencyNeverSatisfied` | 依赖已不可能满足 | 修正依赖并重新提交 |
