@@ -1,7 +1,8 @@
 # Build, Test and Publish
 
-Pull requests targeting `master` and merge queue entries run formatting, native tests,
-the RPM build and full integration tests on the proposed merge commit. The required
+Ready pull requests targeting `master` run formatting, native tests, the RPM build and full
+integration tests when opened, reopened, updated or marked ready for review. Draft PR events
+skip all jobs. Merge queue entries run the same checks on the queue candidate. The required
 `PR CI result` check reports the outcome. A push to `master` runs the workflow on the
 landed commit and automatically uploads its RPMs after a successful build. A newer push to
 `master` cancels the previous master push run, including queued work. Publication and

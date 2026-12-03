@@ -5,6 +5,7 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+    types: [opened, reopened, synchronize, ready_for_review]
   merge_group:
     branches: [master]
     types: [checks_requested]
@@ -26,7 +27,7 @@ on:
 
 # Only master pushes share a group. Other events keep their own run ID.
 concurrency:
-  group: crane-product-ci-${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master-push' || github.run_id }}
+  group: crane-product-ci-${{ github.event_name == 'push' && 'master-push' || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -39,6 +40,7 @@ defaults:
 jobs:
   build:
     name: Format, build and prepare tests
+    if: ${{ !github.event.pull_request.draft }}
     timeout-minutes: 150
     outputs:
       harness_sha: ${{ steps.suite.outputs.harness_sha }}
@@ -119,7 +121,6 @@ jobs:
   integration:
     name: Full integration tests
     needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: crane-ci
     timeout-minutes: 180
     container:
@@ -142,9 +143,7 @@ jobs:
   publish:
     name: Publish this build's RPMs
     needs: build
-    if: &publish_requested >-
-      ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') ||
-          (github.event_name == 'workflow_dispatch' && inputs.publish_packages) }}
+    if: &publish_requested ${{ github.event_name == 'push' || inputs.publish_packages }}
     concurrency:
       group: crane-ci-publish-master-rhel10-amd64
       cancel-in-progress: false
@@ -174,9 +173,13 @@ jobs:
         run: bash .github/ci/upload_packages.sh
 
   summary:
-    name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'PR CI result' || 'CI result' }}
+    # Reserve the required check name for merge candidates that run CI.
+    name: >-
+      ${{ (github.event_name == 'merge_group' ||
+           (github.event_name == 'pull_request' && !github.event.pull_request.draft))
+          && 'PR CI result' || 'CI result' }}
     needs: [build, integration, publish]
-    if: ${{ !cancelled() || github.event_name != 'push' }}
+    if: ${{ !github.event.pull_request.draft && (github.event_name != 'push' || !cancelled()) }}
     runs-on: crane-ci
     timeout-minutes: 5
     container:
