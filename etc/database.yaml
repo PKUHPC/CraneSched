@@ -1,5 +1,5 @@
 # EmbeddedDb settings
-# Embedded DB backend: RocksDB (default)
+# RocksDB is the only supported embedded database backend.
 CraneEmbeddedDbBackend: RocksDB
 # Path prefix of the CraneCtld embedded database (Relative to CraneBaseDir, when set Keepalived, Relative to CraneSharedBaseDir)
 CraneCtldDbPath: cranectld/embedded.db

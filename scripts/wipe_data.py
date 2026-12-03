@@ -157,7 +157,7 @@ def parse_arguments():
         "-D",
         "--db-config",
         default=None,
-        help="Path to the DB config. Default is the value in crane config.",
+        help="Path to the DB config. In mongo mode, this file alone is sufficient.",
     )
     parser.add_argument(
         "-a",
@@ -206,8 +206,8 @@ def parse_arguments():
 
 def main():
     args = parse_arguments()
-    config = load_yaml(args.config)
     db_config = args.db_config
+    config = load_yaml(args.config) if db_config is None or args.mode != "mongo" else {}
     if db_config is None:
         db_config = setting(config, "DbConfigPath", "/etc/crane/database.yaml")
         if not Path(db_config).is_absolute():
@@ -225,7 +225,7 @@ def main():
     replica_set = setting(database, "DbReplSetName")
     if replica_set is None:
         raise ValueError("DbReplSetName is required for MongoDB cleanup")
-    name = setting(database, "DbName", "crane_db")
+    db_name = setting(database, "DbName", "crane_db")
     user = database.get("DbUser")
     password = database.get("DbPassword") if user else None
     if any(
@@ -240,15 +240,18 @@ def main():
         replicaSet=replica_set,
         authSource="admin",
     ) as client:
-        db = client[name]
+        db = client[db_name]
         client.admin.command("ping")
         if args.mode == "all":
             wipe_embedded(directory, args.keep_id)
-        for name in selected_collections(args):
-            logger.info("Clearing %s.%s", db.name, name)
-            result = db[name].delete_many({})
+        for collection in selected_collections(args):
+            logger.info("Clearing %s.%s", db.name, collection)
+            result = db[collection].delete_many({})
             logger.info(
-                "Cleared %s.%s (%d documents)", db.name, name, result.deleted_count
+                "Cleared %s.%s (%d documents)",
+                db.name,
+                collection,
+                result.deleted_count,
             )
 
 
