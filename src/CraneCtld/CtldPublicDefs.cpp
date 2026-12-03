@@ -1943,6 +1943,7 @@ void JobInCtld::SetActualLicenses(
 }
 
 void JobInCtld::SetHeld(bool val, bool by_admin, std::string_view reason) {
+  if (!val && held && pending_reason == HoldReason()) pending_reason.clear();
   held = val;
   runtime_attr.set_held(held);
   runtime_attr.set_held_by_admin(val && by_admin);
@@ -1950,7 +1951,6 @@ void JobInCtld::SetHeld(bool val, bool by_admin, std::string_view reason) {
     runtime_attr.set_hold_reason(reason);
   else
     runtime_attr.clear_hold_reason();
-  pending_reason = HoldReason();
 }
 
 void JobInCtld::HoldForDeletedReservation() {

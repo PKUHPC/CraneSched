@@ -1276,6 +1276,23 @@ void JobScheduler::RequeueRecoveredJobIntoPendingQueueLock_(
 
   // The order of LockGuards matters.
   LockGuard pending_guard(&m_pending_job_map_mtx_);
+  if (!job->reservation.empty()) {
+    bool reservation_deleted;
+    {
+      auto resv = g_meta_container->GetResvMetaPtr(job->reservation);
+      reservation_deleted =
+          !resv || resv->creation_order != job->ReservationCreationOrder();
+    }
+    if (reservation_deleted) {
+      job->HoldForDeletedReservation();
+      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+              0, job->JobDbId(), job->RuntimeAttr())) {
+        CRANE_ERROR(
+            "Failed to persist reservation deletion hold for recovered job #{}",
+            job->JobId());
+      }
+    }
+  }
   const bool is_array_parent = job->IsArrayParent();
   if (is_array_parent) {
     m_array_manager_->RegisterParent(job.get());
@@ -8875,8 +8892,27 @@ JobScheduler::ResetAndRequeueJobs_(
     }
 
     LockGuard pending_guard(&m_pending_job_map_mtx_);
-    for (auto& job : requeued)
+    for (auto& job : requeued) {
+      if (!job->reservation.empty()) {
+        bool reservation_deleted;
+        {
+          auto resv = g_meta_container->GetResvMetaPtr(job->reservation);
+          reservation_deleted =
+              !resv || resv->creation_order != job->ReservationCreationOrder();
+        }
+        if (reservation_deleted) {
+          job->HoldForDeletedReservation();
+          if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+                  0, job->JobDbId(), job->RuntimeAttr())) {
+            CRANE_ERROR(
+                "Failed to persist reservation deletion hold for requeued job "
+                "#{}",
+                job->JobId());
+          }
+        }
+      }
       m_pending_job_map_.emplace(job->JobId(), std::move(job));
+    }
   }
   return final_parents;
 }
@@ -9495,7 +9531,8 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
       if (resv_meta && !resv_meta->flex) {
         for (const auto& [craned_id, resource] :
              resv_meta->res_total.EachNodeResMap()) {
-          if ((!job->included_nodes.empty() &&
+          if (!metas_ptr->craned_ids.contains(craned_id) ||
+              (!job->included_nodes.empty() &&
                !job->included_nodes.contains(craned_id)) ||
               job->excluded_nodes.contains(craned_id)) {
             continue;
