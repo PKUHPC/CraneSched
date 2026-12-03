@@ -24,6 +24,11 @@ on:
         default: false
         type: boolean
 
+# Only master pushes share a group. Other events keep their own run ID.
+concurrency:
+  group: crane-product-ci-${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master-push' || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -171,7 +176,7 @@ jobs:
   summary:
     name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'PR CI result' || 'CI result' }}
     needs: [build, integration, publish]
-    if: ${{ always() }}
+    if: ${{ !cancelled() || github.event_name != 'push' }}
     runs-on: crane-ci
     timeout-minutes: 5
     container:
