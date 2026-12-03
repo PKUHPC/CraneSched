@@ -1647,9 +1647,6 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return util.WrapCraneErr(util.ErrorCmdArg, "%v", err)
 		}
-		if FlagExternalLauncher {
-			return util.NewCraneErr(util.ErrorCmdArg, "--cpu-bind is not supported with --external-launcher")
-		}
 		for _, flag := range []string{"distribution", "extra-node-info", "ntasks-per-core"} {
 			if cmd.Flags().Changed(flag) {
 				return util.NewCraneErr(util.ErrorCmdArg, "--cpu-bind is not supported with --"+flag)
