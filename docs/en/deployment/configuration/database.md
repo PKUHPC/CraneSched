@@ -71,7 +71,7 @@ The embedded database runs directly inside the CraneCtld process — no separate
 | `CraneEmbeddedDbBackend` | String | `RocksDB` | Embedded database engine. Accepts `RocksDB`. |
 | `CraneCtldDbPath` | Path | `cranectld/embedded.db` | Path prefix for the RocksDB directory. |
 
-Stop all controllers using the database before running `scripts/wipe_data.py embedded`. This command removes exactly the configured RocksDB directory. With `--keep-id`, the matching installed `cranectld` on PATH clears the database and retains the next public job ID, job database ID and step database ID. Python requires PyYAML, and MongoDB operations also require PyMongo.
+From the matching product source distribution, stop all controllers using the database before running `scripts/wipe_data.py embedded`. This command removes exactly the configured RocksDB directory. With `--keep-id`, the matching installed `cranectld` on PATH clears the database and retains the next public job ID, job database ID and step database ID. Python requires PyYAML, and MongoDB operations also require PyMongo.
 
 #### RocksDb settings
 
@@ -83,7 +83,7 @@ Stop all controllers using the database before running `scripts/wipe_data.py emb
 | `MaxWriteBufferNumber` | 4 | Maximum write buffers per column family. |
 | `TargetFileSizeBaseMB` | 64 | Base target size for SST files in MiB. |
 | `MaxBackgroundJobs` | 4 | Maximum background flush and compaction jobs. |
-| `Compression` | lz4 | SST compression: lz4, snappy, zlib, zstd or none. |
+| `Compression` | lz4 | SST compression in the packaged build: lz4 or none. |
 
 ### Database Path
 

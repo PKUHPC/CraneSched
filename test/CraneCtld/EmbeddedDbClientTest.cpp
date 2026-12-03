@@ -322,6 +322,10 @@ TEST_F(EmbeddedDbClientTest, OfflineWipeKeepsOnlyGlobalIdentifiers) {
   EXPECT_FALSE(client->FetchJobDataInDb(0, old_job->JobDbId(), &old));
   crane::grpc::StepInEmbeddedDb old_step;
   EXPECT_FALSE(client->FetchStepDataInDb(0, step->StepDbId(), &old_step));
+  std::unordered_map<ResvId, crane::grpc::CreateReservationRequest>
+      reservations;
+  ASSERT_TRUE(client->RetrieveReservationInfo(&reservations));
+  EXPECT_TRUE(reservations.empty());
   auto next = MakeJob("after-wipe", crane::grpc::Running);
   ASSERT_TRUE(client->AppendJobsToPendingAndAdvanceJobIds({next.get()}));
   EXPECT_EQ(next->JobId(), 18);
@@ -329,6 +333,44 @@ TEST_F(EmbeddedDbClientTest, OfflineWipeKeepsOnlyGlobalIdentifiers) {
   auto next_step = MakeStep(next.get(), "new-step");
   ASSERT_TRUE(client->AppendSteps({next_step.get()}));
   EXPECT_EQ(next_step->StepDbId(), step->StepDbId() + 1);
+}
+
+TEST_F(EmbeddedDbClientTest,
+       MissingCounterAbortsOfflineWipeBeforeDeletingData) {
+  auto client = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(client->Init(db_path_));
+  auto job = MakeJob("survivor", crane::grpc::Pending);
+  ASSERT_TRUE(client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+  client.reset();
+
+  const auto directory = db_path_ + ".rocksdb";
+  rocksdb::Options options;
+  std::vector<std::string> families;
+  ASSERT_TRUE(
+      rocksdb::DB::ListColumnFamilies(options, directory, &families).ok());
+  std::vector<rocksdb::ColumnFamilyDescriptor> descriptors;
+  for (const auto& name : families) descriptors.emplace_back(name, options);
+  std::vector<rocksdb::ColumnFamilyHandle*> handles;
+  std::unique_ptr<rocksdb::DB> raw;
+  ASSERT_TRUE(
+      rocksdb::DB::Open(options, directory, descriptors, &handles, &raw).ok());
+  for (auto* handle : handles) {
+    if (handle->GetName() == "meta") {
+      EXPECT_TRUE(raw->Delete({}, handle, "meta/next_step_db_id").ok());
+    }
+    EXPECT_TRUE(raw->Flush({}, handle).ok());
+    EXPECT_TRUE(raw->DestroyColumnFamilyHandle(handle).ok());
+  }
+  raw.reset();
+  ASSERT_TRUE(std::ranges::any_of(
+      fs::directory_iterator(directory),
+      [](const auto& entry) { return entry.path().extension() == ".sst"; }));
+  EXPECT_FALSE(Ctld::RocksDbEmbeddedStore::WipeKeepingIds(directory));
+  client = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(client->Init(db_path_));
+  crane::grpc::JobInEmbeddedDb saved;
+  ASSERT_TRUE(client->FetchJobDataInDb(0, job->JobDbId(), &saved));
+  EXPECT_EQ(saved.job_to_ctld().name(), "survivor");
 }
 
 }  // namespace
