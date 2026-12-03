@@ -46,18 +46,6 @@ RocksDbEmbeddedStore::~RocksDbEmbeddedStore() { Close(); }
 bool RocksDbEmbeddedStore::Init(std::string const& db_path) {
   db_path_ = db_path + ".rocksdb";
   std::error_code ec;
-  if (!std::filesystem::exists(db_path_ / "CURRENT")) {
-    for (auto suffix : {"var", "fix", "step_var", "step_fix", "resv"}) {
-      auto legacy_path = db_path + suffix;
-      if (std::filesystem::exists(legacy_path)) {
-        CRANE_ERROR(
-            "Unsupported embedded database at {}. Configure a fresh RocksDB "
-            "path.",
-            legacy_path);
-        return false;
-      }
-    }
-  }
   std::filesystem::create_directories(db_path_, ec);
   if (ec) {
     CRANE_ERROR("Failed to create RocksDB directory {}: {}", db_path_.string(),
