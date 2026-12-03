@@ -18,7 +18,7 @@
     # 嵌入式数据库后端类型：RocksDB
     CraneEmbeddedDbBackend: RocksDB
 
-    # CraneCtld 嵌入式数据库文件路径
+    # CraneCtld 嵌入式数据库的路径前缀
     # 相对于 CraneBaseDir（如果配置了 Keepalived，则相对于 CraneSharedBaseDir）
     CraneCtldDbPath: cranectld/embedded.db
 
@@ -39,11 +39,15 @@
     DbReplSetName: crane_rs
     DbName: crane_db
 
-    # 作业聚合超时时间（毫秒），用于 MongoDB 聚合操作
+    # 报表查询超时（毫秒）
     JobAggregationTimeoutMs: 600000
 
-    # 作业聚合批次大小，用于 MongoDB 批量操作
+    # 报表查询游标批大小
     JobAggregationBatchSize: 100
+    JobAggregationWorkerBatchSize: 500
+    JobAggregationPollIntervalMs: 200
+    JobAggregationRetryBackoffMs: 500
+    JobAggregationMaxRetryBackoffMs: 10000
 
     # ============ Vault 配置（可选，用于 PKI/TLS） ============
     Vault:
@@ -67,9 +71,21 @@
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `CraneEmbeddedDbBackend` | 字符串 | `RocksDB` | 嵌入式数据库引擎，支持 `RocksDB` |
-| `CraneCtldDbPath` | 路径 | `cranectld/embedded.db` | 数据库文件存储路径 |
+| `CraneCtldDbPath` | 路径 | `cranectld/embedded.db` | RocksDB 目录的路径前缀。 |
 
-cranectld 的嵌入式状态保存在 `<CraneCtldDbPath>.rocksdb` 目录。新部署使用空数据路径。离线运行 `wipe_data.py embedded` 需要 PyMongo、PyYAML 和 rocksdict，操作前应停止 cranectld。`--keep-id` 保留下一组全局编号。
+离线清库前停止所有使用该库的控制器。运行 `scripts/wipe_data.py embedded` 仅删除配置指向的 RocksDB 目录。指定 `--keep-id` 时，脚本调用 PATH 中与部署版本匹配的 `cranectld`，清库并保留下一作业号、作业数据库编号和 Step 数据库编号。Python 需要 PyYAML，操作 MongoDB 还需 PyMongo。
+
+#### RocksDb 参数
+
+| 参数 | 默认值 | 用途 |
+| --- | --- | --- |
+| `SyncWrites` | true | 每次写入返回前同步 WAL。 |
+| `ManualWalSyncIntervalMs` | 1000 | 关闭同步写时的 WAL 同步间隔（毫秒），0 表示关闭定时同步。 |
+| `WriteBufferSizeMB` | 64 | 单个内存表的大小（MiB）。 |
+| `MaxWriteBufferNumber` | 4 | 每个列族最多使用的写缓冲区数。 |
+| `TargetFileSizeBaseMB` | 64 | SST 文件的基础目标大小（MiB）。 |
+| `MaxBackgroundJobs` | 4 | 后台刷盘和压缩任务数量上限。 |
+| `Compression` | lz4 | SST 压缩方式，可选 lz4、snappy、zlib、zstd 或 none。 |
 
 ### 数据库路径
 
@@ -77,7 +93,7 @@ cranectld 的嵌入式状态保存在 `<CraneCtldDbPath>.rocksdb` 目录。新�
 CraneCtldDbPath: cranectld/embedded.db
 ```
 
-- **相对路径**：相对于 `config.yaml` 中的 `CraneBaseDir`（默认 `/var/crane/`），即实际路径为 `/var/crane/cranectld/embedded.db`
+- **相对路径**：相对于 `config.yaml` 中的 `CraneBaseDir`（默认 `/var/crane/`），即实际路径为 `/var/crane/cranectld/embedded.db.rocksdb/`
 - **绝对路径**：也可以指定绝对路径，如 `/data/crane/embedded.db`
 - **Keepalived 环境**：如果配置了 Keepalived 高可用，路径相对于 `CraneSharedBaseDir`
 

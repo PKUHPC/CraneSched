@@ -1,143 +1,82 @@
 #!/usr/bin/env python3
 
 import argparse
+import fcntl
 import logging
 import os
+import shutil
+import subprocess
 import sys
-from enum import Enum
 from pathlib import Path
 
-import pymongo
 import yaml
 
-logger = logging.getLogger()
-# Suppress overly verbose logs from pymongo
-logging.getLogger("pymongo").setLevel(logging.INFO)
+logger = logging.getLogger(__name__)
+
+MONGO_TARGETS = {
+    "acct_table": ("acct_table",),
+    "qos_table": ("qos_table",),
+    "job_table": ("job_table",),
+    "user_table": ("user_table",),
+    "wckey_table": ("wckey_table",),
+    "resource_table": ("license_resource_table",),
+    "summary_table": ("acc_usage_hour_table", "acc_usage_day_table", "acc_usage_month_table"),
+}
 
 
-class Collection(Enum):
-    ACCT = "acct_table"
-    QOS = "qos_table"
-    JOB = "job_table"
-    USER = "user_table"
-    WCKEY = "wckey_table"
-    RESOURCE = "license_resource_table"
-
-    METADATA_TABLE = "metadata_table"
-    ACC_HOUR = "acc_usage_hour_table"
-    ACC_DAY = "acc_usage_day_table"
-    ACC_MONTH = "acc_usage_month_table"
+def selected_collections(args):
+    selected = [flag for flag in MONGO_TARGETS if getattr(args, flag)]
+    return [name for flag in (selected or MONGO_TARGETS) for name in MONGO_TARGETS[flag]]
 
 
-def load_config(crane_path: str, db_path: str = None):
-    """Load and validate configurations."""
-    global_config = _read_config(crane_path)
-
-    # db_path in param comes first
-    real_db_path = db_path if db_path else global_config.get("DbConfigPath")
-    base_dir = global_config.get("CraneBaseDir")
-    if not real_db_path or not base_dir:
-        raise ValueError("Missing keys in config (DbConfigPath, CraneBaseDir).")
-
-    db_config = _read_config(real_db_path)
-
-    username = db_config.get("DbUser")
-    password = db_config.get("DbPassword")
-    host = db_config.get("DbHost")
-    port = db_config.get("DbPort")
-    dbname = db_config.get("DbName")
-    db_base = (global_config.get("Keepalived") or {}).get("CraneSharedBaseDir") or base_dir
-    embedded_db_path = os.path.join(db_base, db_config.get("CraneCtldDbPath") or "cranectld/embedded.db")
-
-    if not all([username, password, host, port, dbname, embedded_db_path]):
-        raise ValueError("Missing keys in DB config parameters.")
-
-    return username, password, host, port, dbname, embedded_db_path
+def load_yaml(path):
+    with open(path, encoding="utf-8") as stream:
+        config = yaml.safe_load(stream)
+    if not isinstance(config, dict):
+        raise ValueError(f"Expected a YAML mapping in {path}")
+    return config
 
 
-def wipe_collection(db, collection: Collection):
-    """Delete all documents in a MongoDB collection."""
-    collection_name = collection.value
+def embedded_directory(config, database):
+    backend = database.get("CraneEmbeddedDbBackend")
+    if backend is not None and backend != "RocksDB":
+        raise ValueError("Unsupported CraneEmbeddedDbBackend; expected RocksDB")
+    base = config.get("CraneBaseDir", "/var/crane/")
+    if "Keepalived" in config:
+        ha = config["Keepalived"]
+        if not isinstance(ha, dict) or not ha.get("CraneSharedBaseDir"):
+            raise ValueError("Keepalived.CraneSharedBaseDir is required")
+        base = ha["CraneSharedBaseDir"]
+    prefix = database.get("CraneCtldDbPath")
+    if prefix is None:
+        prefix = "cranectld/embedded.db"
+    if not isinstance(prefix, str) or not prefix.strip() or not Path(prefix).name or Path(prefix).name == "..":
+        raise ValueError("CraneCtldDbPath must name a database prefix")
+    return Path(base) / (prefix + ".rocksdb")
+
+
+def wipe_embedded(directory, keep_id):
+    if directory.is_symlink():
+        raise ValueError(f"Refusing a symlinked database directory: {directory}")
     try:
-        logger.debug(f"Wiping collection {collection_name}...")
-        db[collection_name].delete_many({})
-    except Exception as e:
-        logger.error(f"Error wiping collection {collection_name}: {e}")
-        raise e
-
-
-def wipe_embedded(embedded_db_path: str, keep_id: bool):
-    """Clear the offline RocksDB in one batch, optionally retaining global IDs."""
-    path = Path(embedded_db_path + ".rocksdb")
-    if not path.exists():
+        directory.stat()
+    except FileNotFoundError:
+        logger.info("Embedded database already absent: %s", directory)
         return
-    if not (path / "CURRENT").is_file():
-        raise ValueError(f"Invalid RocksDB directory: {path}")
-
-    from rocksdict import Options, Rdict, WriteBatch, WriteOptions
-
-    options = Options(raw_mode=True)
-    options.create_if_missing(False)
-    names = Rdict.list_cf(str(path), options)
-    families = {name: Options(raw_mode=True) for name in names if name != "default"}
-    db = Rdict(str(path), options, families)
-    try:
-        batch = WriteBatch(raw_mode=True)
-        for name in names:
-            handle = db.get_column_family_handle(name)
-            family = db.get_column_family(name)
-            try:
-                cursor = family.iter()
-                cursor.seek_to_last()
-                if cursor.valid():
-                    last = cursor.key()
-                    if last:
-                        batch.delete_range(b"", last, handle)
-                    batch.delete(last, handle)
-                cursor.status()
-                del cursor
-                if keep_id and name == "meta":
-                    for key in (b"meta/next_job_id", b"meta/next_job_db_id", b"meta/next_step_db_id"):
-                        batch.put(key, family[key], handle)
-            finally:
-                family.close()
-        write_options = WriteOptions()
-        write_options.sync = True
-        db.write(batch, write_options)
-    finally:
-        db.close()
-
-
-def wipe_mongo(db, collections: list[Collection]):
-    """Handle MongoDB collection wiping based on user input."""
-    for c in collections:
-        wipe_collection(db, c)
-
-
-def wipe_summary_metadata(db):
-    """Delete only job summary metadata documents in metadata_table."""
-    try:
-        logger.debug("Wiping job summary metadata in metadata_table...")
-        db[Collection.METADATA_TABLE.value].delete_many({"_id": {"$regex": "^job_summary_"}})
-    except Exception as e:
-        logger.error(f"Error wiping job summary metadata: {e}")
-        raise e
-
-
-def connect_to_mongo(username, password, host, port, dbname):
-    """Establish a connection to MongoDB."""
-    try:
-        client = pymongo.MongoClient(
-            host=host,
-            port=int(port),
-            username=username,
-            password=password,
-            authSource="admin",
-        )
-        return client[dbname]
-    except Exception as e:
-        logger.error(f"Error: Failed to connect to MongoDB: {e}")
-        raise e
+    current = directory / "CURRENT"
+    if current.is_symlink() or not current.is_file():
+        raise ValueError(f"Missing RocksDB CURRENT file in {directory}")
+    if keep_id:
+        subprocess.run(["cranectld", "--wipe-keeping-ids", str(directory)], check=True)
+    else:
+        # RocksDB uses a POSIX record lock on LOCK for the lifetime of the writer.
+        fd = os.open(directory / "LOCK", os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            shutil.rmtree(directory)
+        finally:
+            os.close(fd)
+    logger.info("Cleared embedded database at %s", directory)
 
 
 def parse_arguments():
@@ -151,7 +90,6 @@ def parse_arguments():
     parser.add_argument("--keep-id",
                         action="store_true",
                         help="Keep the next global job, job database and step database IDs.")
-    parser.set_defaults(keep_id=False)
     parser.add_argument(
         "-C",
         "--config",
@@ -203,90 +141,41 @@ def parse_arguments():
     parser.add_argument(
         "-s", "--summary_table",
         action="store_true",
-        help="Include hour/day/month/summary_table in MongoDB wipe.",
+        help="Clear the hourly, daily and monthly usage collections.",
     )
     return parser.parse_args()
 
 
-def _read_config(path):
-    """Read configuration from a YAML file."""
-    try:
-        with open(path, "r") as file:
-            config = yaml.safe_load(file)
-        return config
-    except FileNotFoundError as e:
-        logger.error(f"Error: Configuration file {path} not found.")
-        raise e
-    except yaml.YAMLError as e:
-        logger.error(f"Error: Failed to parse YAML file {path}: {e}")
-        raise e
-
-
-def _main():
+def main():
     args = parse_arguments()
+    config = load_yaml(args.config)
+    database = load_yaml(args.db_config or config.get("DbConfigPath", "/etc/crane/database.yaml"))
+    directory = embedded_directory(config, database) if args.mode != "mongo" else None
+    if args.mode == "embedded":
+        wipe_embedded(directory, args.keep_id)
+        return
 
-    # Set logging for standalone run
-    global logger
-    logger = logging.getLogger(__name__)
-    logging.basicConfig(
-        level=logging.DEBUG,
-        format="[%(levelname)s] [%(filename)s:%(lineno)d] %(message)s",
-    )
+    from pymongo import MongoClient
 
-    # Load configurations
-    username, password, host, port, dbname, embedded_db_path = load_config(args.config, args.db_config)
-
-    logger.debug(f"MongoDB Config: {username}, {host}, {port}, {dbname}")
-    logger.debug(f"Embedded DB Config: {embedded_db_path}")
-
-    # Handle MongoDB cleanup
-    db = None
-    if args.mode in ["mongo", "all"]:
-        db = connect_to_mongo(username, password, host, port, dbname)
-        to_wipe = []
-        if not any([args.acct_table, args.qos_table, args.job_table, args.user_table, args.wckey_table, args.resource_table]):
-            to_wipe = [
-                Collection.ACCT,
-                Collection.QOS,
-                Collection.JOB,
-                Collection.USER,
-                Collection.WCKEY,
-                Collection.RESOURCE,
-                Collection.ACC_HOUR,
-                Collection.ACC_DAY,
-                Collection.ACC_MONTH
-            ]  # Default to all
-            wipe_summary_metadata(db)
-        else:
-            if args.acct_table:
-                to_wipe.append(Collection.ACCT)
-            if args.qos_table:
-                to_wipe.append(Collection.QOS)
-            if args.job_table:
-                to_wipe.append(Collection.JOB)
-            if args.user_table:
-                to_wipe.append(Collection.USER)
-            if args.wckey_table:
-                to_wipe.append(Collection.WCKEY)
-            if args.resource_table:
-                to_wipe.append(Collection.RESOURCE)
-            if args.summary_table:
-                to_wipe.append(Collection.ACC_HOUR)
-                to_wipe.append(Collection.ACC_DAY)
-                to_wipe.append(Collection.ACC_MONTH)
-                wipe_summary_metadata(db)
-        wipe_mongo(db, to_wipe)
-
-    # Handle embedded database cleanup
-    if args.mode in ["embedded", "all"]:
-        wipe_embedded(embedded_db_path, args.keep_id)
-
-    logger.info("Done.")
+    with MongoClient(host=database.get("DbHost") or "localhost",
+                     port=int(database.get("DbPort") or 27017),
+                     username=database.get("DbUser") or None,
+                     password=database.get("DbPassword") or None,
+                     authSource="admin") as client:
+        client.admin.command("ping")
+        db = client[database.get("DbName") or "crane_db"]
+        if args.mode == "all":
+            wipe_embedded(directory, args.keep_id)
+        for name in selected_collections(args):
+            logger.info("Clearing %s.%s", db.name, name)
+            result = db[name].delete_many({})
+            logger.info("Cleared %s.%s (%d documents)", db.name, name, result.deleted_count)
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     try:
-        _main()
-    except Exception as e:
-        logger.error(f"Error: {e}")
+        main()
+    except Exception as error:
+        logger.error("%s", error)
         sys.exit(1)

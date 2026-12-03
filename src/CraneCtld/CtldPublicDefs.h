@@ -256,7 +256,6 @@ struct Config {
   std::string CraneCtldDebugLevel;
   std::filesystem::path CraneCtldLogFile;
 
-  std::string CraneEmbeddedDbBackend;
   std::filesystem::path CraneCtldDbPath;
 
   struct RocksDbConfig {
