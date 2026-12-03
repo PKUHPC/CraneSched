@@ -38,6 +38,20 @@ def selected_collections(args):
 class ConfigLoader(yaml.SafeLoader):
     """Read scalar settings as yaml-cpp strings, preserving ordinary YAML nulls."""
 
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                raise ValueError(
+                    f"Expected a scalar configuration key at {key.start_mark}"
+                )
+            if key.value in seen:
+                raise ValueError(
+                    f"Duplicate configuration key {key.value!r} at {key.start_mark}"
+                )
+            seen.add(key.value)
+        return super().construct_mapping(node, deep=deep)
+
 
 ConfigLoader.yaml_implicit_resolvers = {
     char: [(tag, pattern) for tag, pattern in rules if tag.endswith(":null")]
@@ -193,9 +207,14 @@ def parse_arguments():
 def main():
     args = parse_arguments()
     config = load_yaml(args.config)
-    database = load_yaml(
-        args.db_config or setting(config, "DbConfigPath", "/etc/crane/database.yaml")
-    )
+    db_config = args.db_config
+    if db_config is None:
+        db_config = setting(config, "DbConfigPath", "/etc/crane/database.yaml")
+        if not Path(db_config).is_absolute():
+            raise ValueError(
+                "Relative DbConfigPath is ambiguous; specify the database config with -D"
+            )
+    database = load_yaml(db_config)
     directory = embedded_directory(config, database) if args.mode != "mongo" else None
     if args.mode == "embedded":
         wipe_embedded(directory, args.keep_id)
@@ -207,11 +226,17 @@ def main():
     if replica_set is None:
         raise ValueError("DbReplSetName is required for MongoDB cleanup")
     name = setting(database, "DbName", "crane_db")
+    user = database.get("DbUser")
+    password = database.get("DbPassword") if user else None
+    if any(
+        value is not None and not isinstance(value, str) for value in (user, password)
+    ):
+        raise ValueError("MongoDB credentials must be scalars")
     with MongoClient(
         host=setting(database, "DbHost", "localhost"),
         port=int(setting(database, "DbPort", "27017")),
-        username=setting(database, "DbUser"),
-        password=setting(database, "DbPassword"),
+        username=user or None,
+        password=password,
         replicaSet=replica_set,
         authSource="admin",
     ) as client:
