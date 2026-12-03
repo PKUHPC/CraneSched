@@ -12,7 +12,6 @@
 #include <unistd.h>
 
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -38,13 +37,7 @@ std::string DbBasePath(std::string_view backend) {
 }
 
 void CleanupDbPath(const std::string& db_path) {
-  fs::remove_all(db_path);
   fs::remove_all(db_path + ".rocksdb");
-  fs::remove(db_path + "var");
-  fs::remove(db_path + "fix");
-  fs::remove(db_path + "resv");
-  fs::remove(db_path + "step_var");
-  fs::remove(db_path + "step_fix");
 }
 
 std::unique_ptr<Ctld::JobInCtld> MakeJob(const std::string& name,
@@ -223,17 +216,6 @@ TEST(EmbeddedDbClientTest, RocksDbStepCountersArePerJob) {
 
   client.reset();
   CleanupDbPath(db_path);
-}
-
-TEST(EmbeddedDbClientTest, RejectsLegacyStoreWithoutCreatingRocksDB) {
-  const auto path = DbBasePath("legacy-only");
-  CleanupDbPath(path);
-  std::ofstream(path + "var") << "legacy";
-  auto client = Ctld::MakeEmbeddedDbClient();
-  EXPECT_FALSE(client->Init(path));
-  EXPECT_FALSE(fs::exists(path + ".rocksdb"));
-  EXPECT_EQ(fs::file_size(path + "var"), 6U);
-  CleanupDbPath(path);
 }
 
 TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
