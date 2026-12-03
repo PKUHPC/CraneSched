@@ -1,6 +1,8 @@
 name: Build, Test and Publish
 
 on:
+  push:
+    branches: [master]
   pull_request:
     branches: [master]
   merge_group:
@@ -135,7 +137,9 @@ jobs:
   publish:
     name: Publish this build's RPMs
     needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.publish_packages }}
+    if: &publish_requested >-
+      ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_packages) }}
     concurrency:
       group: crane-ci-publish-master-rhel10-amd64
       cancel-in-progress: false
@@ -165,7 +169,7 @@ jobs:
         run: bash .github/ci/upload_packages.sh
 
   summary:
-    name: ${{ github.event_name == 'workflow_dispatch' && 'CI result' || 'PR CI result' }}
+    name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'PR CI result' || 'CI result' }}
     needs: [build, integration, publish]
     if: ${{ always() }}
     runs-on: crane-ci
@@ -174,7 +178,7 @@ jobs:
       image: ${{ vars.CRANE_CI_DEV_IMAGE }}
     env:
       JOB_RESULTS: ${{ toJSON(needs) }}
-      PUBLISH_REQUESTED: ${{ inputs.publish_packages }}
+      PUBLISH_REQUESTED: *publish_requested
     steps:
       - name: Checkout CI scripts from the workflow revision
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5

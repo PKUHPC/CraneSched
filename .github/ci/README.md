@@ -2,7 +2,10 @@
 
 Pull requests targeting `master` and merge queue entries run formatting, native tests,
 the RPM build and full integration tests on the proposed merge commit. The required
-`PR CI result` check reports the outcome. Manual runs can also opt in to RPM publication.
+`PR CI result` check reports the outcome. A push to `master` runs the workflow on the
+landed commit and automatically uploads its RPMs after a successful build. Publication and
+integration run in parallel. Manual runs upload RPMs only when requested. Push and manual
+runs report `CI result`.
 Fix formatting diagnostics locally using the repository’s C++ and proto styles.
 
 ## Inputs and outputs
