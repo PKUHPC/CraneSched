@@ -17,7 +17,7 @@ Older suite revisions provide aggregate counts only.
 
 ## Native OOM kernel tests
 
-The build runs the task, step, job and manual SIGKILL cases in the same pinned Dev image as the compiler. The runner provides a per-build directory via CI_KERNEL_DIR and a separate 512 MiB cgroup for the kernel tests. All four cases must execute and pass before packaging proceeds.
+The build runs the four OOM kernel cases alongside the other native CTest cases in the Dev build container. The runner supplies a delegated memory cgroup for these cases. The build verifies that all four executed and passed before packaging.
 
 ## Configuration
 

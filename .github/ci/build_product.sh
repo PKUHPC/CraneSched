@@ -77,22 +77,8 @@ make -C go test
 
 HTTPS_PROXY="$download_proxy" cmake --preset ci-debug -DCRANE_ENABLE_KERNEL_TESTS=ON
 cmake --build --preset ci-debug --target crane_unit_tests oom_cgroup_integration_test --parallel "${BUILD_JOBS:-16}"
-ctest --test-dir cmake-build-ci-debug --output-on-failure -LE '^kernel$'
-
-# The runner supplies an isolated Dev container for this build's kernel suite.
-: "${CI_KERNEL_DIR:?missing per-build kernel test directory}"
-craned_tests=cmake-build-ci-debug/test/Craned
-objcopy --strip-debug "$craned_tests/oom_cgroup_integration_test" "$CI_KERNEL_DIR/oom_cgroup_integration_test"
-cp "$craned_tests/oom_cgroup_integration_test[1]_tests.cmake" "$CI_KERNEL_DIR/CTestTestfile.cmake"
-cp "$source_checkout/.ci-tools/.github/ci/run_native_oom.sh" "$CI_KERNEL_DIR/run.sh"
-touch "$CI_KERNEL_DIR/ready"
-if ! timeout 240 bash -c 'until [[ -f "$1/status" ]]; do sleep 1; done' _ "$CI_KERNEL_DIR"; then
-  echo '::error::Timed out waiting for native OOM kernel tests.'
-  exit 1
-fi
-cat "$CI_KERNEL_DIR/ctest.log"
-[[ $(<"$CI_KERNEL_DIR/status") == 0 ]]
-
+ctest --test-dir cmake-build-ci-debug --output-on-failure --output-junit "$artifact_dir/native-tests.xml"
+python3 "$source_checkout/.ci-tools/.github/ci/check_oom_results.py" "$artifact_dir/native-tests.xml"
 cmake --build --preset ci-debug --parallel "${BUILD_JOBS:-16}"
 
 make -C go clean

@@ -26,15 +26,6 @@ class OomCgroupIntegrationTest : public ::testing::Test {
   void SetUp() override {
     const char* base = std::getenv("CRANE_TEST_MEMORY_CGROUP_ROOT");
     if (!base) GTEST_SKIP() << "No delegated memory cgroup supplied";
-    auto score = ReadValue("/proc/self/oom_score_adj");
-    ASSERT_TRUE(score.has_value());
-    if (*score != -1000) {
-      if (!Write("/proc/self/oom_score_adj", "-1000"))
-        GTEST_SKIP() << "Cannot protect the test shell from OOM: lowering "
-                        "oom_score_adj requires CAP_SYS_RESOURCE";
-      original_oom_score_adj_ = *score;
-    }
-    ASSERT_EQ(ReadValue("/proc/self/oom_score_adj"), -1000);
     struct statfs fs{};
     ASSERT_EQ(statfs(base, &fs), 0);
     constexpr long kCgroupV1Magic = 0x27e0eb;
@@ -73,9 +64,6 @@ class OomCgroupIntegrationTest : public ::testing::Test {
       while (procs >> pid) kill(pid, SIGKILL);
       EXPECT_EQ(rmdir(it->c_str()), 0) << *it << ": " << strerror(errno);
     }
-    if (original_oom_score_adj_)
-      EXPECT_TRUE(Write("/proc/self/oom_score_adj",
-                        std::to_string(*original_oom_score_adj_)));
   }
 
   static bool Write(const std::filesystem::path& path, std::string_view value) {
@@ -118,13 +106,14 @@ class OomCgroupIntegrationTest : public ::testing::Test {
 
     int output[2];
     ASSERT_EQ(pipe2(output, O_CLOEXEC), 0);
-    // Keep the shell alive; allow the Python child to be the kernel's victim.
+    // Only the workload enters the constrained cgroup. The batch shell must
+    // survive both kills and report the child's status before exiting zero.
     std::string script =
-        "python3 -c 'import os, signal; "
-        "open(\"/proc/self/oom_score_adj\", \"w\").write(\"1000\"); ";
+        "(echo 0 > \"$1/cgroup.procs\" && "
+        "echo 1000 > /proc/self/oom_score_adj && exec python3 -c '";
     script += oom ? "a=bytearray(128*1024*1024)'"
-                  : "os.kill(os.getpid(), signal.SIGKILL)'";
-    script += "; rc=$?; echo python_rc=$rc; exit 0";
+                  : "import os, signal; os.kill(os.getpid(), signal.SIGKILL)'";
+    script += "); rc=$?; echo python_rc=$rc; exit 0";
 
     pid_t pid = fork();
     ASSERT_GE(pid, 0);
@@ -134,10 +123,9 @@ class OomCgroupIntegrationTest : public ::testing::Test {
           dup2(output[1], STDERR_FILENO) == -1)
         _exit(120);
       close(output[1]);
-      if (!Write(task_ / "cgroup.procs", std::to_string(getpid()))) _exit(121);
       // Bound failure time without introducing timing-based OOM assertions.
       execlp("timeout", "timeout", "--signal=KILL", "20s", "/bin/bash", "-c",
-             script.c_str(), nullptr);
+             script.c_str(), "oom-shell", task_.c_str(), nullptr);
       _exit(122);
     }
     close(output[1]);
@@ -174,7 +162,6 @@ class OomCgroupIntegrationTest : public ::testing::Test {
   }
 
   bool v2_{};
-  std::optional<int64_t> original_oom_score_adj_;
   std::filesystem::path root_, job_, step_, task_;
   std::vector<std::filesystem::path> paths_;
 };
