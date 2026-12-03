@@ -7,10 +7,13 @@
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstdlib>
 #include <fstream>
 #include <optional>
 
@@ -18,6 +21,50 @@
 
 namespace Craned::Supervisor {
 namespace {
+
+// The child paths use only system calls after fork; the monitor may own a
+// thread.
+bool WriteControlFile(const char* path, std::string_view value) {
+  const int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  const auto written =
+      TEMP_FAILURE_RETRY(write(fd, value.data(), value.size()));
+  const int closed = close(fd);
+  return written == static_cast<ssize_t>(value.size()) && closed == 0;
+}
+
+[[noreturn]] void RunWorkload(bool oom, size_t page_size) {
+  alarm(20);
+  if (!oom) {
+    kill(getpid(), SIGKILL);
+    _exit(EXIT_FAILURE);
+  }
+  // Prefer the allocating worker as the victim so the batch main can reap it.
+  if (!WriteControlFile("/proc/self/oom_score_adj", "1000"))
+    _exit(EXIT_FAILURE);
+  constexpr size_t kBytes = 128 * 1024 * 1024;
+  void* memory = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (memory == MAP_FAILED) _exit(EXIT_FAILURE);
+  auto* pages = static_cast<volatile unsigned char*>(memory);
+  for (size_t offset = 0; offset < kBytes; offset += page_size)
+    pages[offset] = 1;
+  // Reaching the end means the memory controller did not kill the worker.
+  _exit(EXIT_FAILURE);
+}
+
+[[noreturn]] void RunBatchMain(const char* task_procs, bool oom,
+                               size_t page_size) {
+  if (!WriteControlFile(task_procs, "0")) _exit(EXIT_FAILURE);
+  const pid_t worker = fork();  // Inherits the task cgroup.
+  if (worker < 0) _exit(EXIT_FAILURE);
+  if (worker == 0) RunWorkload(oom, page_size);
+  int status;
+  if (TEMP_FAILURE_RETRY(waitpid(worker, &status, 0)) != worker)
+    _exit(EXIT_FAILURE);
+  _exit(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL ? EXIT_SUCCESS
+                                                           : EXIT_FAILURE);
+}
 
 // Opt-in kernel test. The supplied directory must be a writable memory cgroup
 // with delegation to create child cgroups. Only the test's own subtree changes.
@@ -67,10 +114,7 @@ class OomCgroupIntegrationTest : public ::testing::Test {
   }
 
   static bool Write(const std::filesystem::path& path, std::string_view value) {
-    std::ofstream file(path);
-    file << value;
-    file.close();
-    return !file.fail();
+    return WriteControlFile(path.c_str(), value);
   }
 
   static std::optional<int64_t> ReadValue(const std::filesystem::path& path) {
@@ -104,47 +148,18 @@ class OomCgroupIntegrationTest : public ::testing::Test {
     ASSERT_TRUE(step.oom_monitor.Start(step_, job_, v2_));
     ASSERT_TRUE(step.oom_monitor.AddTask(task_));
 
-    int output[2];
-    ASSERT_EQ(pipe2(output, O_CLOEXEC), 0);
-    // Only the workload enters the constrained cgroup. The batch shell must
-    // survive both kills and report the child's status before exiting zero.
-    std::string script =
-        "(echo 0 > \"$1/cgroup.procs\" && "
-        "echo 1000 > /proc/self/oom_score_adj && exec python3 -c '";
-    script += oom ? "a=bytearray(128*1024*1024)'"
-                  : "import os, signal; os.kill(os.getpid(), signal.SIGKILL)'";
-    script += "); rc=$?; echo python_rc=$rc; exit 0";
-
-    pid_t pid = fork();
+    const auto task_procs = task_ / "cgroup.procs";
+    const long page_size = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page_size, 0);
+    const pid_t pid = fork();
     ASSERT_GE(pid, 0);
-    if (pid == 0) {
-      close(output[0]);
-      if (dup2(output[1], STDOUT_FILENO) == -1 ||
-          dup2(output[1], STDERR_FILENO) == -1)
-        _exit(120);
-      close(output[1]);
-      // Bound failure time without introducing timing-based OOM assertions.
-      execlp("timeout", "timeout", "--signal=KILL", "20s", "/bin/bash", "-c",
-             script.c_str(), "oom-shell", task_.c_str(), nullptr);
-      _exit(122);
-    }
-    close(output[1]);
-    std::string text;
-    char buffer[1024];
-    ssize_t n;
-    while ((n = read(output[0], buffer, sizeof(buffer))) != 0) {
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        break;
-      }
-      text.append(buffer, n);
-    }
-    close(output[0]);
+    if (pid == 0) RunBatchMain(task_procs.c_str(), oom, page_size);
+
     int status;
-    ASSERT_EQ(waitpid(pid, &status, 0), pid);
-    ASSERT_TRUE(WIFEXITED(status)) << text;
-    ASSERT_EQ(WEXITSTATUS(status), 0) << text;
-    ASSERT_NE(text.find("python_rc=137"), std::string::npos) << text;
+    ASSERT_EQ(TEMP_FAILURE_RETRY(waitpid(pid, &status, 0)), pid);
+    ASSERT_TRUE(WIFEXITED(status)) << "batch main wait status: " << status;
+    ASSERT_EQ(WEXITSTATUS(status), 0)
+        << "batch main must observe its worker die from SIGKILL";
 
     ProcInstance process(&step, 0);
     ASSERT_TRUE(process.HandleSigchld(pid, status));
@@ -153,8 +168,7 @@ class OomCgroupIntegrationTest : public ::testing::Test {
                           *process.GetFinalInfo());
     step.FinalizeOomStatus();
     EXPECT_EQ(step.final_termination_status.final_status_on_termination,
-              oom ? StepStatus::OutOfMemory : StepStatus::Completed)
-        << text;
+              oom ? StepStatus::OutOfMemory : StepStatus::Completed);
     EXPECT_EQ(step.final_termination_status.max_exit_code, 0);
     if (oom)
       EXPECT_FALSE(
