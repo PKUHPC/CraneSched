@@ -8,7 +8,9 @@ landed commit and automatically uploads its RPMs after a successful build. A new
 `master` cancels the previous master push run, including queued work. Publication and
 integration run in parallel. Manual runs upload RPMs only when requested. Push and manual
 runs report `CI result`. RPMs already uploaded when a run is cancelled remain in the package repository.
-Fix formatting diagnostics locally using the repository’s C++ and proto styles.
+To retry the same workflow run, open its Actions page and choose **Re-run all jobs**.
+To select new inputs, use **Run workflow**. Fix formatting diagnostics locally using
+the repository’s C++ and proto styles.
 
 ## Inputs and outputs
 
@@ -17,7 +19,8 @@ Fix formatting diagnostics locally using the repository’s C++ and proto styles
 - `publish_packages`: enable RPM publication; default is false.
 
 Build returns `rpm_dir`, `harness_sha`, `asset_dir` and `test_image` for downstream jobs.
-Integration runs four shards. Its live log shows the case counter for each shard.
+The integration log shows progress for each shard. The integration job sets the shard count
+in the [CI workflow](../workflows/ci.yaml).
 The CI result page shows case counts and percentages for each outcome and lists failed case IDs.
 Older suite revisions provide aggregate counts only.
 
