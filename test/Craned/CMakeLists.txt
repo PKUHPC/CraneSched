@@ -39,6 +39,7 @@ list(TRANSFORM job_manager_sources PREPEND "${PROJECT_SOURCE_DIR}/src/Craned/Cor
 get_target_property(job_manager_libraries craned LINK_LIBRARIES)
 add_executable(job_manager_test
         JobManagerTest.cpp
+        StepInstanceTest.cpp
         CranedConfigTest.cpp
         CtldClientShutdownTest.cpp
         ${job_manager_sources})

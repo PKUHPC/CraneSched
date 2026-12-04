@@ -30,32 +30,89 @@
 
 namespace Craned {
 using namespace std::literals::chrono_literals;
+namespace {
+
+int TerminateSourceStrength(crane::grpc::TerminateSource source) {
+  switch (source) {
+  case crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION:
+    return 0;
+  case crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT:
+    return 1;
+  case crane::grpc::TERMINATE_SOURCE_USER_CANCEL:
+  case crane::grpc::TERMINATE_SOURCE_PREEMPT:
+  default:
+    return 2;
+  }
+}
+
+StepInstance::Phase PhaseFromRecoveredStatus(StepStatus status,
+                                             bool is_daemon) {
+  if (IsFinishedStepStatus(status) || status == StepStatus::Completing)
+    return StepInstance::Phase::Completing;
+  switch (status) {
+  case StepStatus::Running:
+    return StepInstance::Phase::Running;
+  case StepStatus::Starting:
+    return is_daemon ? StepInstance::Phase::Running
+                     : StepInstance::Phase::Starting;
+  default:
+    return StepInstance::Phase::Configuring;
+  }
+}
+
+uint32_t RecoveredTerminalFallbackExitCode(StepStatus status) {
+  switch (status) {
+  case StepStatus::Completed:
+    return 0U;
+  case StepStatus::Cancelled:
+    return ExitCode::EC_TERMINATED;
+  case StepStatus::ExceedTimeLimit:
+    return ExitCode::EC_EXCEED_TIME_LIMIT;
+  case StepStatus::Deadline:
+    return ExitCode::EC_REACHED_DEADLINE;
+  default:
+    return 1U;
+  }
+}
+
+}  // namespace
+
 StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d)
     : job_id(step_to_d.job_id()),
       step_id(step_to_d.step_id()),
       supv_pid(0),
       step_to_d(step_to_d),
       requested_gids(step_to_d.gids().begin(), step_to_d.gids().end()),
-      status(StepStatus::Configuring) {}
+      phase_(Phase::Initializing) {}
 
 StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d,
                            pid_t supv_pid, StepStatus status,
-                           std::shared_ptr<SupervisorStub> supervisor_stub)
+                           std::shared_ptr<SupervisorStub> supervisor_stub,
+                           bool termination_started)
     : job_id(step_to_d.job_id()),
       step_id(step_to_d.step_id()),
       supv_pid(supv_pid),
       step_to_d(step_to_d),
       requested_gids(step_to_d.gids().begin(), step_to_d.gids().end()),
-      status(status),
-      supervisor_stub(supervisor_stub) {}
+      supervisor_stub(std::move(supervisor_stub)),
+      phase_(PhaseFromRecoveredStatus(
+          status, step_to_d.step_type() == crane::grpc::StepType::DAEMON)),
+      termination_started_(termination_started) {
+  if (IsFinishedStepStatus(status)) {
+    recovered_terminal_fallback_ = PendingTerminalStatus{
+        .final_status = status,
+        .exit_code = RecoveredTerminalFallbackExitCode(status),
+        .reason = "Recovered terminal step status",
+        .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime()};
+  }
+}
 
 void StepInstance::CleanUp(bool async) {
-  if (this->status != StepStatus::Completing &&
-      !IsFinishedStepStatus(this->status)) {
+  if (!IsCompletingOrCleaning()) {
     CRANE_WARN(
         "[Step #{}.{}] Cleaning up a step which is not in finished status, "
         "current status: {}.",
-        job_id, step_id, static_cast<int>(this->status));
+        job_id, step_id, static_cast<int>(Status()));
   }
 
   auto* cgroup = crane_cgroup.release();
@@ -607,94 +664,202 @@ CraneErrCode StepInstance::SpawnSupervisor(
   }
 }
 
-void StepInstance::GotNewStatus(const StepStatus& new_status) {
-  if (IsFinishedStepStatus(new_status)) {
-    if (status != StepStatus::Running && status != StepStatus::Completing &&
-        status != StepStatus::Starting && status != StepStatus::Configuring) {
-      CRANE_WARN(
-          "[Step {}.{}] Step status is not "
-          "Running/Completing/Starting/Configuring when receiving new finished "
-          "status {}, current status: {}.",
-          job_id, step_id, new_status, this->status);
-    }
+void StepInstance::CompleteInitialization() {
+  if (phase_ != Phase::Initializing) return;
 
-    status = new_status;
-    return;
+  if (pending_terminal_status_.has_value() ||
+      init_reported_status_ == StepStatus::Completing || !HasSupervisor()) {
+    phase_ = Phase::Completing;
+  } else if (IsDaemonStep() && init_reported_status_ == StepStatus::Running) {
+    phase_ = Phase::Running;
+  } else if (!IsDaemonStep() && init_reported_status_ == StepStatus::Starting) {
+    phase_ = Phase::Starting;
+  } else {
+    phase_ = Phase::Configuring;
+  }
+  init_reported_status_.reset();
+}
+
+bool StepInstance::ApplyStatusUpdate(StepStatus new_status) {
+  if (IsFinishedStepStatus(new_status) ||
+      new_status == StepStatus::Completing) {
+    if (phase_ == Phase::Initializing) {
+      init_reported_status_ = StepStatus::Completing;
+      return true;
+    }
+    if (phase_ == Phase::Configuring || phase_ == Phase::Starting ||
+        phase_ == Phase::Running) {
+      phase_ = Phase::Completing;
+      return true;
+    }
+    return true;
   }
 
   switch (new_status) {
+  case StepStatus::Starting:
+    if (IsDaemonStep()) {
+      CRANE_WARN(
+          "[Step {}.{}] Daemon step got invalid status 'Starting', current "
+          "status: {}.",
+          job_id, step_id, Status());
+      return false;
+    }
+    if (phase_ == Phase::Initializing) {
+      if (init_reported_status_ == StepStatus::Completing ||
+          pending_terminal_status_.has_value()) {
+        CRANE_WARN(
+            "[Step {}.{}] Ignoring late status 'Starting' after completion "
+            "during initialization.",
+            job_id, step_id);
+        return false;
+      }
+      init_reported_status_ = StepStatus::Starting;
+      return true;
+    }
+    if (phase_ == Phase::Configuring) {
+      phase_ = Phase::Starting;
+      return true;
+    }
+    if (phase_ == Phase::Starting) return true;
+    CRANE_WARN(
+        "[Step {}.{}] Ignoring late or backward status 'Starting' in status "
+        "{}.",
+        job_id, step_id, Status());
+    return false;
+
+  case StepStatus::Running:
+    if (phase_ == Phase::Initializing) {
+      if (!IsDaemonStep()) {
+        CRANE_WARN(
+            "[Step {}.{}] Ignoring status 'Running' while common step is "
+            "initializing.",
+            job_id, step_id);
+        return false;
+      }
+      if (init_reported_status_ == StepStatus::Completing ||
+          pending_terminal_status_.has_value()) {
+        CRANE_WARN(
+            "[Step {}.{}] Ignoring late status 'Running' after completion "
+            "during initialization.",
+            job_id, step_id);
+        return false;
+      }
+      init_reported_status_ = StepStatus::Running;
+      return true;
+    }
+    if (phase_ == Phase::Configuring) {
+      if (IsDaemonStep()) {
+        phase_ = Phase::Running;
+        return true;
+      }
+      CRANE_WARN(
+          "[Step {}.{}] Ignoring status 'Running' while common step is "
+          "configuring.",
+          job_id, step_id);
+      return false;
+    }
+    if (phase_ == Phase::Starting) {
+      phase_ = Phase::Running;
+      return true;
+    }
+    if (phase_ == Phase::Running) return true;
+    CRANE_WARN(
+        "[Step {}.{}] Ignoring late or backward status 'Running' in status {}.",
+        job_id, step_id, Status());
+    return false;
+
   case StepStatus::Configuring:
   case StepStatus::Pending:
-  case StepStatus::Invalid: {
+  case StepStatus::Invalid:
+  case StepStatus::Suspended:
+  default:
     CRANE_ERROR("[Step #{}.{}] Invalid new status received: {}, ignored.",
-                job_id, step_id, new_status);
+                job_id, step_id, static_cast<int>(new_status));
+    return false;
+  }
+}
+
+bool StepInstance::TryBeginExecute() {
+  if (!CanExecute()) return false;
+  phase_ = Phase::Running;
+  return true;
+}
+
+void StepInstance::RequestFree() { free_requested_ = true; }
+
+void StepInstance::RequestCancel(crane::grpc::TerminateSource source) {
+  if (!cancel_source_.has_value() ||
+      TerminateSourceStrength(source) >
+          TerminateSourceStrength(*cancel_source_)) {
+    cancel_source_ = source;
+  }
+  if (!IsDaemonStep()) termination_started_ = true;
+}
+
+void StepInstance::MarkTerminationStarted() { termination_started_ = true; }
+
+void StepInstance::MarkSilentCleanup() { silent_cleanup_ = true; }
+
+void StepInstance::RecordTerminalStatus(PendingTerminalStatus terminal) {
+  if (!pending_terminal_status_.has_value()) {
+    if (recovered_terminal_fallback_.has_value() &&
+        recovered_terminal_fallback_->final_status != StepStatus::Completed &&
+        terminal.final_status == StepStatus::Completed) {
+      // Supervisor reported a completion update, so do not stall waiting for
+      // another RPC on exit, while preserving the recovered failure outcome.
+      pending_terminal_status_ = *recovered_terminal_fallback_;
+      return;
+    }
+    pending_terminal_status_ = std::move(terminal);
     return;
   }
+  if (pending_terminal_status_->final_status == StepStatus::Completed &&
+      terminal.final_status != StepStatus::Completed) {
+    pending_terminal_status_ = std::move(terminal);
+  }
+}
 
-  case StepStatus::Running: {
-    if (status == StepStatus::Completing || IsFinishedStepStatus(status)) {
-      CRANE_WARN(
-          "[Step {}.{}] Ignoring late 'Running' status after reaching {}.",
-          job_id, step_id, this->status);
-      return;
-    }
-    if (this->IsDaemonStep()) {
-      if (status != StepStatus::Configuring)
-        CRANE_WARN(
-            "[Step {}.{}] Daemon step status is not 'Configuring' when "
-            "receiving new status 'Running', current status: {}.",
-            job_id, step_id, this->status);
-    } else {
-      if (status != StepStatus::Starting)
-        CRANE_WARN(
-            "[Step {}.{}] Step status is not 'Starting' when receiving new "
-            "status 'Running', current status: {}.",
-            job_id, step_id, this->status);
-    }
-    break;
-  }
-  case StepStatus::Starting: {
-    if (status == StepStatus::Completing || IsFinishedStepStatus(status)) {
-      CRANE_WARN(
-          "[Step {}.{}] Ignoring late 'Starting' status after reaching {}.",
-          job_id, step_id, this->status);
-      return;
-    }
-    if (this->IsDaemonStep()) {
-      CRANE_WARN(
-          "[Step {}.{}] Daemon step got invalid status 'Starting' current "
-          "status: {}.",
-          job_id, step_id, this->status);
-    } else {
-      if (status != StepStatus::Configuring)
-        CRANE_WARN(
-            "[Step {}.{}] Step status is not 'Configuring' when "
-            "receiving new status 'Starting', current status: {}.",
-            job_id, step_id, this->status);
-    }
-    break;
-  }
+void StepInstance::RecordFallbackTerminalStatus(
+    PendingTerminalStatus terminal) {
+  if (HasTerminalStatus()) return;
+  fallback_terminal_status_ = std::move(terminal);
+}
 
-  case StepStatus::Completing: {
-    // Starting -> Completing is used when a termination request reaches the
-    // supervisor before ExecuteStep gets a chance to launch tasks.
-    if (status != StepStatus::Running && status != StepStatus::Starting)
-      CRANE_WARN(
-          "[Step {}.{}] Step status is not 'Running/Starting' when receiving "
-          "new status 'Completing', current status: {}.",
-          job_id, step_id, this->status);
-    break;
-  }
-  default: {
-    std::unreachable();
-  }
-  }
+void StepInstance::RecordDaemonFailure(PendingTerminalStatus failure) {
+  if (failure.final_status == StepStatus::Completed) return;
+  if (!HasTerminalStatus() && !daemon_failure_.has_value())
+    daemon_failure_ = std::move(failure);
+}
 
-  status = new_status;
+std::optional<StepInstance::PendingTerminalStatus>
+StepInstance::ResolveFinalTerminalStatus() const {
+  if (silent_cleanup_) return std::nullopt;
+  const auto& terminal = TerminalStatus();
+  if (!terminal.has_value()) return std::nullopt;
+  if (terminal->final_status == StepStatus::Completed &&
+      daemon_failure_.has_value()) {
+    return daemon_failure_;
+  }
+  return terminal;
+}
+
+void StepInstance::BeginCleaning() {
+  if (phase_ == Phase::Initializing || phase_ == Phase::Cleaning) return;
+  phase_ = Phase::Cleaning;
+}
+
+void StepInstance::SetDaemonJobCleanup(DaemonJobCleanupCtx&& ctx) {
+  if (daemon_job_cleanup_.has_value()) return;
+  daemon_job_cleanup_.emplace(std::move(ctx));
+}
+
+std::optional<StepInstance::DaemonJobCleanupCtx>
+StepInstance::TakeDaemonJobCleanup() {
+  return std::exchange(daemon_job_cleanup_, std::nullopt);
 }
 
 void StepInstance::ExecuteStepAsync() {
-  this->GotNewStatus(StepStatus::Running);
+  if (!TryBeginExecute()) return;
 
   g_thread_pool->detach_task([job_id = job_id, step_id = step_id,
                               stub = supervisor_stub] {

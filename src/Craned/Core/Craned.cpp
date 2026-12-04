@@ -1557,8 +1557,7 @@ void Recover(const crane::grpc::ConfigureCranedRequest& config_from_ctld) {
       auto& [pid, status, stub, terminating] =
           step_supv_map.at(std::make_pair(job_id, step_id));
       auto step_inst = std::make_unique<StepInstance>(
-          proto_job_steps.steps().at(step_id), pid, status, stub);
-      step_inst->termination_started = terminating;
+          proto_job_steps.steps().at(step_id), pid, status, stub, terminating);
       step_map.emplace(std::make_pair(job_id, step_id), std::move(step_inst));
     }
   }

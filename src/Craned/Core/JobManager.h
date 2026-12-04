@@ -284,7 +284,7 @@ class JobManager {
       job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus new_status,
       uint32_t exit_code, std::optional<std::string> reason,
       std::optional<crane::grpc::JobStatus> final_status,
-      const google::protobuf::Timestamp& timestamp);
+      const google::protobuf::Timestamp& timestamp, bool is_fallback = false);
 
   // Contains all the jobs that are running on this Craned node.
   JobMap m_job_map_;
@@ -303,6 +303,9 @@ class JobManager {
   void DispatchStepInitialization_(job_id_t job_id, step_id_t step_id,
                                    std::string traceparent, EnvMap job_env);
   void ReportPrologFailure_(job_id_t job_id, step_id_t step_id);
+  void RecordPreStartCompleting_(
+      StepInstance& step, StepInstance::PendingTerminalStatus fallback,
+      const google::protobuf::Timestamp& completing_ts);
 
   void EvCleanGrpcExecuteStepQueueCb_();
 
