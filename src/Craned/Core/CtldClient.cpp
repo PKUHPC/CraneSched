@@ -309,6 +309,8 @@ void CtldClientStateMachine::EvTimeout_() {
 void CtldClientStateMachine::EvPingFailed() {
   absl::MutexLock lk(&m_mtx_);
   if (m_registration_stopped_) return;
+  // The channel reconnect event owns the next handshake after a disconnect.
+  if (m_state_ == State::DISCONNECTED) return;
   CRANE_LOGGER_DEBUG(m_logger_,
                      "Ping failed, current state {}, starting new handshake.",
                      StateToString(m_state_));

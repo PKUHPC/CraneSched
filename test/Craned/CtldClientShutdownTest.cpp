@@ -8,9 +8,11 @@
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <future>
 
+#include "../../src/Craned/Core/CranedServer.h"
 #include "../../src/Craned/Core/CtldClient.h"
 #include "spdlog/sinks/null_sink.h"
 
@@ -22,7 +24,10 @@ class CtldClientShutdownTest : public ::testing::Test {
   void SetUp() override {
     previous_logger_ = g_runtime_status.conn_logger;
     previous_timeout_ = g_config.CranedConf.CtldTimeoutSec;
+    previous_ping_interval_ = g_config.CranedConf.PingIntervalSec;
+    previous_craned_unix_socket_path_ = g_config.CranedUnixSockPath;
     g_config.CranedConf.CtldTimeoutSec = 30;
+    g_config.CranedConf.PingIntervalSec = 3600;
     log_pool_ = std::make_shared<spdlog::details::thread_pool>(32, 1);
     g_runtime_status.conn_logger = std::make_shared<spdlog::async_logger>(
         "ctld-client-shutdown-test",
@@ -31,11 +36,19 @@ class CtldClientShutdownTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    if (g_server) {
+      g_server->Shutdown();
+      g_server->Wait();
+      g_server.reset();
+    }
+    if (g_ctld_client) g_ctld_client->Shutdown();
     g_ctld_client.reset();
     g_ctld_client_sm.reset();
     g_thread_pool.reset();
     g_runtime_status.conn_logger = previous_logger_;
     g_config.CranedConf.CtldTimeoutSec = previous_timeout_;
+    g_config.CranedConf.PingIntervalSec = previous_ping_interval_;
+    g_config.CranedUnixSockPath = previous_craned_unix_socket_path_;
   }
 
   void TriggerExpiredTimeout(CtldClientStateMachine& machine) {
@@ -112,6 +125,8 @@ class CtldClientShutdownTest : public ::testing::Test {
  private:
   std::shared_ptr<spdlog::details::thread_pool> log_pool_;
   std::shared_ptr<spdlog::async_logger> previous_logger_;
+  uint32_t previous_ping_interval_{};
+  std::filesystem::path previous_craned_unix_socket_path_;
   uint32_t previous_timeout_{};
 };
 
@@ -128,6 +143,61 @@ TEST_F(CtldClientShutdownTest, IgnoresConnectionAndHeartbeatEventsAfterStop) {
 
   EXPECT_EQ(configuration_requests, 0);
   EXPECT_FALSE(machine.IsReadyNow());
+}
+
+TEST_F(CtldClientShutdownTest, ReconnectsAfterLateHeartbeatFailure) {
+  Config::CranedListenConf listen_conf{};
+  listen_conf.CranedListenAddr = "127.0.0.1";
+  listen_conf.CranedListenPort = "0";
+  g_config.CranedUnixSockPath =
+      fmt::format("/tmp/craned-reconnect-{}.sock", getpid());
+  listen_conf.UnixSocketListenAddr =
+      fmt::format("unix://{}", g_config.CranedUnixSockPath.string());
+  g_server = std::make_unique<CranedServer>(listen_conf);
+
+  bool controller_available = true;
+  std::vector<bool> requests_with_controller_available;
+  RegToken token;
+  CtldClientStateMachine machine;
+  g_ctld_client = std::make_unique<CtldClient>();
+  machine.SetActionRequestConfigCb([&](const RegToken& request_token) {
+    token = request_token;
+    requests_with_controller_available.push_back(controller_available);
+  });
+  machine.SetActionRegisterCb(
+      [](const CtldClientStateMachine::RegisterArg&) {});
+
+  machine.EvGrpcConnected();
+  g_thread_pool->wait();
+  ASSERT_EQ(requests_with_controller_available.size(), 1);
+  EXPECT_TRUE(requests_with_controller_available[0]);
+
+  crane::grpc::ConfigureCranedRequest configuration;
+  configuration.set_ok(true);
+  *configuration.mutable_token() = token;
+  ASSERT_TRUE(machine.EvRecvConfigFromCtld(configuration));
+  ASSERT_TRUE(machine.EvConfigurationDone(
+      token, std::set<job_id_t>{},
+      std::unordered_map<job_id_t, std::set<step_id_t>>{}));
+  g_thread_pool->wait();
+  crane::grpc::CranedRegisterReply reply;
+  reply.set_ok(true);
+  ASSERT_TRUE(machine.EvGetRegisterReply(reply, token));
+  g_thread_pool->wait();
+  g_ctld_client->StopPingCtld();
+  ASSERT_TRUE(machine.IsReadyNow());
+
+  controller_available = false;
+  machine.EvGrpcConnectionFailed();
+  machine.EvPingFailed();
+  g_thread_pool->wait();
+  ASSERT_EQ(requests_with_controller_available.size(), 1);
+
+  controller_available = true;
+  machine.EvGrpcConnected();
+  g_thread_pool->wait();
+  ASSERT_EQ(requests_with_controller_available.size(), 2);
+  EXPECT_TRUE(requests_with_controller_available[1]);
 }
 
 TEST_F(CtldClientShutdownTest, IgnoresLateEventsInEachHandshakeState) {
