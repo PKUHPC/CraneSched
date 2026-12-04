@@ -78,7 +78,7 @@ CraneBaseDir: /var/crane/
 ### Slurm 兼容环境
 
 ```yaml
-# 顶层配置；默认 false
+# 随仓库提供的顶层配置。省略该项时取 false。
 EnableSlurmCompatibleEnv: true
 ```
 
