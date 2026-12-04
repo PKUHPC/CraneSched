@@ -139,7 +139,7 @@ PriorityWeightJobSize: 0
 PriorityWeightPartition: 1000
 PriorityWeightQoS: 1000000
   
-EnableSlurmCompatibleEnv: false
+EnableSlurmCompatibleEnv: true
 
 #JobSubmitLuaScript: /path/to/your/job_submit.lua
 
