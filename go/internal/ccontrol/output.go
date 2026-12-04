@@ -27,7 +27,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"os/user"
 	"strconv"
 	"strings"
 	"time"
@@ -661,10 +660,7 @@ func printJobDetails(job *protos.JobInfo) error {
 	// id/name
 	fmt.Printf("JobId=%v JobName=%v\n", util.FormatJobId(job.JobId, job.ArrayTask), job.Name)
 	// user / group
-	userInfo, err := getUserGroupInfo(job)
-	if err != nil {
-		return err
-	}
+	userInfo := getUserGroupInfo(job)
 	fmt.Printf("\tUser=%s(%d) GroupId=%s(%d) Account=%v\n", userInfo.username, job.Uid, userInfo.groupname, job.Gid, job.Account)
 
 	// time
@@ -711,23 +707,16 @@ type userGroupInfo struct {
 	groupname string
 }
 
-func getUserGroupInfo(job *protos.JobInfo) (userGroupInfo, error) {
-	craneUser, err := user.LookupId(strconv.Itoa(int(job.Uid)))
-	if err != nil {
-		return userGroupInfo{}, util.NewCraneErr(util.ErrorGeneric,
-			fmt.Sprintf("Failed to get username for UID %d: %s", job.Uid, err))
-	}
+var (
+	lookupUserDisplayName  = util.LookupUserNameOrID
+	lookupGroupDisplayName = util.LookupGroupNameOrID
+)
 
-	group, err := user.LookupGroupId(strconv.Itoa(int(job.Gid)))
-	if err != nil {
-		return userGroupInfo{}, util.NewCraneErr(util.ErrorGeneric,
-			fmt.Sprintf("Failed to get groupname for GID %d: %s", job.Gid, err))
-	}
-
+func getUserGroupInfo(job *protos.JobInfo) userGroupInfo {
 	return userGroupInfo{
-		username:  craneUser.Username,
-		groupname: group.Name,
-	}, nil
+		username:  lookupUserDisplayName(job.Uid),
+		groupname: lookupGroupDisplayName(job.Gid),
+	}
 }
 
 type jobTimeInfo struct {
