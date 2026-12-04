@@ -1,6 +1,14 @@
 name: Build, Test and Publish
 
 on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+    types: [opened, reopened, synchronize, ready_for_review]
+  merge_group:
+    branches: [master]
+    types: [checks_requested]
   workflow_dispatch:
     inputs:
       source_ref:
@@ -17,6 +25,11 @@ on:
         default: false
         type: boolean
 
+# Only master pushes share a group. Other events keep their own run ID.
+concurrency:
+  group: crane-product-ci-${{ github.event_name == 'push' && 'master-push' || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -27,6 +40,7 @@ defaults:
 jobs:
   build:
     name: Format, build and prepare tests
+    if: ${{ !github.event.pull_request.draft }}
     timeout-minutes: 150
     outputs:
       harness_sha: ${{ steps.suite.outputs.harness_sha }}
@@ -107,7 +121,6 @@ jobs:
   integration:
     name: Full integration tests
     needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: crane-ci
     timeout-minutes: 180
     container:
@@ -130,7 +143,7 @@ jobs:
   publish:
     name: Publish this build's RPMs
     needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' && inputs.publish_packages }}
+    if: &publish_requested ${{ github.event_name == 'push' || inputs.publish_packages }}
     concurrency:
       group: crane-ci-publish-master-rhel10-amd64
       cancel-in-progress: false
@@ -160,16 +173,20 @@ jobs:
         run: bash .github/ci/upload_packages.sh
 
   summary:
-    name: CI result
+    # Reserve the required check name for merge candidates that run CI.
+    name: >-
+      ${{ (github.event_name == 'merge_group' ||
+           (github.event_name == 'pull_request' && !github.event.pull_request.draft))
+          && 'PR CI result' || 'CI result' }}
     needs: [build, integration, publish]
-    if: ${{ always() }}
+    if: ${{ !github.event.pull_request.draft && (github.event_name != 'push' || !cancelled()) }}
     runs-on: crane-ci
     timeout-minutes: 5
     container:
       image: ${{ vars.CRANE_CI_DEV_IMAGE }}
     env:
       JOB_RESULTS: ${{ toJSON(needs) }}
-      PUBLISH_REQUESTED: ${{ inputs.publish_packages }}
+      PUBLISH_REQUESTED: *publish_requested
     steps:
       - name: Checkout CI scripts from the workflow revision
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
