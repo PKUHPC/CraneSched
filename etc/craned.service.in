@@ -6,6 +6,10 @@ After=network.target nss-lookup.target
 User=root
 Group=root
 ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/craned
+# Keep supervisors and jobs alive when restarting craned.
+KillMode=process
+# Allow craned to manage job cgroups.
+Delegate=yes
 LimitMEMLOCK=infinity
 LimitSTACK=infinity
 
