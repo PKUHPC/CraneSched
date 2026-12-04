@@ -517,6 +517,7 @@ JobManager::JobManager() {
 }
 
 void JobManager::Start(std::function<void()> sigint_cb) {
+  if (m_uvw_thread_.joinable() || m_is_ending_now_) return;
   m_sigint_cb_ = std::move(sigint_cb);
   m_uvw_thread_ = std::thread([this]() {
     util::SetCurrentThreadName("JobMgrLoopThr");
@@ -525,7 +526,7 @@ void JobManager::Start(std::function<void()> sigint_cb) {
         [this](const uvw::idle_event&, uvw::idle_handle& h) {
           if (m_is_ending_now_) {
             h.parent().walk([](auto&& h) { h.close(); });
-            h.parent().stop();
+            return;
           }
           std::this_thread::sleep_for(50ms);
         });
@@ -581,7 +582,11 @@ CraneErrCode JobManager::Recover(
 JobManager::~JobManager() {
   CRANE_DEBUG("JobManager is being destroyed.");
   m_is_ending_now_ = true;
-  if (m_uvw_thread_.joinable()) m_uvw_thread_.join();
+  Wait();
+  if (m_uvw_loop_->alive()) {
+    m_uvw_loop_->walk([](auto&& handle) { handle.close(); });
+    m_uvw_loop_->run();
+  }
 }
 
 void JobManager::AllocJobs(std::vector<JobInD>&& jobs,

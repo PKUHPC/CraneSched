@@ -113,11 +113,18 @@ void CtldClientStateMachine::StopRegistration() {
     absl::MutexLock lock(&m_mtx_);
     m_registration_stopped_ = true;
     m_check_reg_timeout_ = false;
-    g_ctld_client->StopPingCtld();
+    if (g_ctld_client) g_ctld_client->StopPingCtld();
   }
 
   // Wait for any in-flight registration RPC before closing the listener.
   absl::WriterMutexLock lock(&m_registration_rpc_mtx_);
+}
+
+std::optional<Status> CtldClientStateMachine::RunRegistrationRpc(
+    absl::FunctionRef<Status()> rpc) {
+  absl::ReaderMutexLock lock(&m_registration_rpc_mtx_);
+  if (m_registration_stopped_) return std::nullopt;
+  return rpc();
 }
 
 void CtldClientStateMachine::Shutdown() {
@@ -399,16 +406,7 @@ void CtldClientStateMachine::ActionDisconnected_() {
     g_thread_pool->detach_task([this] { m_action_disconnected_cb_(); });
 }
 
-void CtldClient::Shutdown() {
-  m_stopping_ = true;
-  m_step_status_change_mtx_.Lock();
-  CRANE_INFO("Cleaning up status changes in CtldClient");
-
-  std::list<StepStatusChangeQueueElem> changes;
-  changes.splice(changes.begin(), std::move(m_step_status_change_list_));
-  m_step_status_change_mtx_.Unlock();
-  SendStatusChanges_(std::move(changes));
-}
+void CtldClient::Shutdown() { m_stopping_ = true; }
 
 CtldClient::CtldClient() {
   m_uvw_loop_ = uvw::loop::create();
@@ -966,6 +964,8 @@ void CtldClient::StepStatusChangeAsync(
   const auto enqueue_ts_ms = NowUnixMs();
   absl::MutexLock lock(&m_step_status_change_mtx_);
 
+  if (!m_accept_status_changes_) return;
+
   CRANE_TRACE(
       "[Step #{}.{}] Step status change added to queue, status {},code {}.",
       step_status_change.job_id, step_status_change.step_id,
@@ -1032,9 +1032,6 @@ CtldClient::GetAllStepStatusChange() {
 }
 
 bool CtldClient::RequestConfigFromCtld_(RegToken const& token) {
-  CRANE_LOGGER_DEBUG(g_runtime_status.conn_logger,
-                     "Requesting config from CraneCtld...");
-
   crane::grpc::CranedTriggerReverseConnRequest req;
   req.set_craned_id(g_config.CranedIdOfThisNode);
   *req.mutable_token() = token;
@@ -1045,16 +1042,16 @@ bool CtldClient::RequestConfigFromCtld_(RegToken const& token) {
 
   google::protobuf::Empty reply;
 
-  grpc::Status status;
-  {
-    absl::ReaderMutexLock lock(&g_ctld_client_sm->m_registration_rpc_mtx_);
-    if (g_ctld_client_sm->m_registration_stopped_) return false;
-    status = m_stub_->CranedTriggerReverseConn(&context, req, &reply);
-  }
-  if (!status.ok()) {
+  auto status = g_ctld_client_sm->RunRegistrationRpc([&] {
+    CRANE_LOGGER_DEBUG(g_runtime_status.conn_logger,
+                       "Requesting config from CraneCtld...");
+    return m_stub_->CranedTriggerReverseConn(&context, req, &reply);
+  });
+  if (!status) return false;
+  if (!status->ok()) {
     CRANE_LOGGER_ERROR(
         g_runtime_status.conn_logger, "Notify CranedConnected failed: {}, {}",
-        static_cast<int>(status.error_code()), status.error_message());
+        static_cast<int>(status->error_code()), status->error_message());
     return false;
   }
   return true;
@@ -1063,8 +1060,6 @@ bool CtldClient::RequestConfigFromCtld_(RegToken const& token) {
 bool CtldClient::CranedRegister_(
     RegToken const& token, std::set<job_id_t> const& lost_jobs,
     std::unordered_map<job_id_t, std::set<step_id_t>> const& lost_steps) {
-  CRANE_LOGGER_DEBUG(g_runtime_status.conn_logger, "Sending CranedRegister.");
-
   crane::grpc::CranedRegisterRequest ready_request;
   ready_request.set_craned_id(g_config.CranedIdOfThisNode);
   *ready_request.mutable_token() = token;
@@ -1109,15 +1104,14 @@ bool CtldClient::CranedRegister_(
                        std::chrono::seconds(1));
 
   crane::grpc::CranedRegisterReply ready_reply;
-  grpc::Status status;
-  {
-    absl::ReaderMutexLock lock(&g_ctld_client_sm->m_registration_rpc_mtx_);
-    if (g_ctld_client_sm->m_registration_stopped_) return false;
-    status = m_stub_->CranedRegister(&context, ready_request, &ready_reply);
-  }
-  if (!status.ok()) {
+  auto status = g_ctld_client_sm->RunRegistrationRpc([&] {
+    CRANE_LOGGER_DEBUG(g_runtime_status.conn_logger, "Sending CranedRegister.");
+    return m_stub_->CranedRegister(&context, ready_request, &ready_reply);
+  });
+  if (!status) return false;
+  if (!status->ok()) {
     CRANE_LOGGER_DEBUG(g_runtime_status.conn_logger,
-                       "CranedRegister failed: {}", status.error_message());
+                       "CranedRegister failed: {}", status->error_message());
     return false;
   }
 
@@ -1143,8 +1137,18 @@ void CtldClient::AsyncSendThread_() {
 
   while (true) {
     if (m_stopping_) {
-      absl::MutexLock lock(&m_step_status_change_mtx_);
-      if (m_step_status_change_list_.empty()) break;
+      // Take one final batch, including reports queued since Shutdown().
+      std::list<StepStatusChangeQueueElem> changes;
+      {
+        absl::MutexLock lock(&m_step_status_change_mtx_);
+        m_accept_status_changes_ = false;
+        changes.splice(changes.end(), m_step_status_change_list_);
+      }
+      if (!changes.empty() &&
+          m_ctld_channel_->GetState(false) == GRPC_CHANNEL_READY) {
+        SendStatusChanges_(std::move(changes));
+      }
+      break;
     }
 
     // Try to connect when not connected.
@@ -1184,7 +1188,7 @@ void CtldClient::AsyncSendThread_() {
 
     prev_grpc_state = grpc_state;
 
-    if (g_ctld_client_sm->IsReadyNow() == false) continue;
+    if (!g_ctld_client_sm->IsReadyNow()) continue;
 
     // StepStatusChange sending is done in this grpc channel maintaining thread
     // if the channel is connected.

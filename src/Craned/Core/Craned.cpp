@@ -1718,23 +1718,14 @@ void WaitForStopAndDoGvarFini() {
    */
   g_server->Wait();
 
-  /*
-   * No more status change from supervisor, clean up CtldClient, stop register
-   * this craned
-   */
-  g_ctld_client->Shutdown();
   g_craned_for_pam_server->Wait();
   g_ctld_client_sm->Shutdown();
-  g_ctld_client->Wait();
-
-  /* Called from
-   * PAM_SERVER, G_SERVER
-   * CtldClient: ActionConfigureCb
-   */
   g_job_mgr->Wait();
 
-  // The controller client can still have callbacks queued on the thread pool.
+  // Let queued callbacks finish reporting step status before the final send.
   g_thread_pool->wait();
+  g_ctld_client->Shutdown();
+  g_ctld_client->Wait();
 
   g_server.reset();
   g_craned_for_pam_server.reset();

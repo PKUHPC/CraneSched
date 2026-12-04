@@ -14,6 +14,35 @@
 namespace Craned {
 namespace {
 
+TEST(JobManagerLifecycleTest, ClosesSignalHandlesWithoutStart) {
+  struct sigaction original{};
+  ASSERT_EQ(sigaction(SIGTERM, nullptr, &original), 0);
+  {
+    JobManager manager;
+    struct sigaction installed{};
+    ASSERT_EQ(sigaction(SIGTERM, nullptr, &installed), 0);
+    EXPECT_NE(installed.sa_handler, original.sa_handler);
+  }
+  struct sigaction restored{};
+  ASSERT_EQ(sigaction(SIGTERM, nullptr, &restored), 0);
+  EXPECT_EQ(restored.sa_handler, original.sa_handler);
+}
+
+TEST(JobManagerLifecycleTest, DeliversBufferedSignalToFirstStartCallback) {
+  EXPECT_EXIT(
+      {
+        alarm(5);
+        int calls = 0;
+        JobManager manager;
+        if (kill(getpid(), SIGTERM) != 0) _exit(1);
+        manager.Start([&] { ++calls; });
+        manager.Start([&] { calls += 10; });
+        manager.Wait();
+        _exit(calls == 1 ? 0 : 2);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
 class JobManagerTest : public ::testing::Test {
  protected:
   void SetUp() override {
