@@ -57,10 +57,14 @@ void ExpectCascadeResultInCtld(
         job_result = result;
       }
     };
-    if (change.step_id() == kDaemonStepId)
+    if (change.step_id() == kDaemonStepId) {
       apply(job.DaemonStep());
-    else
+    } else if (change.step_id() == Ctld::kPrimaryStepId) {
       apply(job.PrimaryStep());
+    } else {
+      ADD_FAILURE() << "Unexpected step_id " << change.step_id()
+                    << " in status replay";
+    }
   }
   EXPECT_TRUE(job.AllStepsFinished());
   EXPECT_EQ(job.PrimaryStepStatus(), expected_status);

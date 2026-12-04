@@ -95,9 +95,15 @@ class TaskManagerLifecycleTest : public testing::Test {
     EXPECT_EQ(std::get<1>(shutdown), 0);
     EXPECT_FALSE(g_task_mgr->m_shutdown_status_queue_.try_dequeue(shutdown));
 
-    std::unique_lock lock(craned.mutex);
-    ASSERT_TRUE(craned.changed.wait_for(
-        lock, 5s, [&] { return !craned.changes.empty(); }));
+    {
+      std::unique_lock lock(craned.mutex);
+      ASSERT_TRUE(craned.changed.wait_for(
+          lock, 5s, [&] { return !craned.changes.empty(); }));
+    }
+    g_craned_client->Shutdown();
+    g_craned_client.reset();
+
+    std::lock_guard lock(craned.mutex);
     ASSERT_EQ(craned.changes.size(), 1);
     EXPECT_EQ(craned.changes.front().new_status(), StepStatus::Completing);
     EXPECT_TRUE(craned.changes.front().has_final_status());

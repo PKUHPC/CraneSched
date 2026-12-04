@@ -27,6 +27,28 @@
 namespace Craned {
 
 struct StepInstance {
+  enum class Phase : uint8_t {
+    Initializing,
+    Configuring,
+    Starting,
+    Running,
+    Completing,
+    Cleaning,
+  };
+
+  struct PendingTerminalStatus {
+    crane::grpc::JobStatus final_status;
+    uint32_t exit_code;
+    std::string reason;
+    google::protobuf::Timestamp timestamp;
+  };
+
+  struct DaemonJobCleanupCtx {
+    crane::grpc::ResourceInNodeV3 resource;
+    EnvMap epilog_env;
+    std::unique_ptr<CgroupInterface> job_cgroup;
+  };
+
   job_id_t job_id;
   step_id_t step_id;
 
@@ -45,32 +67,6 @@ struct StepInstance {
 
   crane::ManualSpan wait_execute_span;
 
-  std::atomic_bool err_before_supv_start{false};
-  // The Step stays in JobInD::step_map while allocation work is running.
-  bool initialization_pending{false};
-  bool free_requested{false};
-  std::optional<crane::grpc::TerminateSource> cancel_requested;
-  // Stored when Completing is received from supervisor.
-  // Used to send the real terminal status after cleanup.
-  struct PendingTerminalStatus {
-    crane::grpc::JobStatus final_status;
-    uint32_t exit_code;
-    std::string reason;
-    google::protobuf::Timestamp timestamp;
-  };
-  std::optional<PendingTerminalStatus> pending_terminal_status;
-  // Fallback for a child interrupted by daemon failure. This is not a
-  // supervisor completion report and must not satisfy the cleanup wait.
-  std::optional<PendingTerminalStatus> daemon_failure;
-
-  // When true, status changes from this step are NOT forwarded to CraneCtld.
-  // Used for invalid steps (not tracked by CraneCtld) that need local cleanup.
-  bool silent_cleanup{false};
-
-  // Protected by the job step-map lock; prevents freezing an active KillWait.
-  bool termination_started{false};
-
-  StepStatus status{StepStatus::Invalid};
   std::shared_ptr<SupervisorStub> supervisor_stub{nullptr};
 
   // job_id/step_id/system group
@@ -83,18 +79,12 @@ struct StepInstance {
   // Job's cgroup path info (for constructing child paths and cpuset migration).
   Common::CgroupPathInfo job_path_info;
 
-  struct DaemonJobCleanupCtx {
-    crane::grpc::ResourceInNodeV3 resource;
-    EnvMap epilog_env;
-    std::unique_ptr<CgroupInterface> job_cgroup;
-  };
-  std::optional<DaemonJobCleanupCtx> daemon_job_cleanup;
-
   explicit StepInstance(const crane::grpc::StepToD& step_to_d);
   // For step recovery
   explicit StepInstance(const crane::grpc::StepToD& step_to_d, pid_t supv_pid,
                         StepStatus status,
-                        std::shared_ptr<SupervisorStub> supervisor_stub);
+                        std::shared_ptr<SupervisorStub> supervisor_stub,
+                        bool termination_started = false);
   ~StepInstance() = default;
   void CleanUp(bool async = true);
 
@@ -106,9 +96,116 @@ struct StepInstance {
     return step_to_d.has_container_meta();
   }
 
-  [[nodiscard]] bool IsRunning() const noexcept {
-    return status == StepStatus::Running;
+  [[nodiscard]] Phase CurrentPhase() const noexcept { return phase_; }
+
+  [[nodiscard]] StepStatus Status() const noexcept {
+    switch (phase_) {
+    case Phase::Initializing:
+      return init_reported_status_.value_or(StepStatus::Configuring);
+    case Phase::Configuring:
+      return StepStatus::Configuring;
+    case Phase::Starting:
+      return StepStatus::Starting;
+    case Phase::Running:
+      return StepStatus::Running;
+    case Phase::Completing:
+    case Phase::Cleaning:
+      return StepStatus::Completing;
+    }
+    std::unreachable();
   }
+
+  // Status reported to Ctld during reconnect reconciliation. Preserves a
+  // recovered terminal outcome (e.g. Failed) so Ctld records it before
+  // starting cleanup, while ordinary Completing steps still report Completing.
+  [[nodiscard]] StepStatus SyncStatus() const noexcept {
+    if (recovered_terminal_fallback_.has_value()) {
+      return TerminalStatus()->final_status;
+    }
+    return Status();
+  }
+
+  [[nodiscard]] bool IsInitializing() const noexcept {
+    return phase_ == Phase::Initializing;
+  }
+
+  [[nodiscard]] bool IsConfiguring() const noexcept {
+    return phase_ == Phase::Configuring;
+  }
+
+  [[nodiscard]] bool IsCompletingOrCleaning() const noexcept {
+    return phase_ == Phase::Completing || phase_ == Phase::Cleaning;
+  }
+
+  [[nodiscard]] bool IsCleaning() const noexcept {
+    return phase_ == Phase::Cleaning;
+  }
+
+  [[nodiscard]] bool HasSupervisor() const noexcept { return supv_pid > 0; }
+
+  [[nodiscard]] bool IsFreeRequested() const noexcept {
+    return free_requested_;
+  }
+
+  [[nodiscard]] std::optional<crane::grpc::TerminateSource> CancelSource()
+      const noexcept {
+    return cancel_source_;
+  }
+
+  [[nodiscard]] bool HasNonNormalCancel() const noexcept {
+    return cancel_source_.has_value() &&
+           *cancel_source_ != crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
+  }
+
+  [[nodiscard]] bool HasStopIntent() const noexcept {
+    return free_requested_ || cancel_source_.has_value();
+  }
+
+  [[nodiscard]] bool IsSilentCleanup() const noexcept {
+    return silent_cleanup_;
+  }
+
+  [[nodiscard]] bool IsTerminationStarted() const noexcept {
+    return termination_started_;
+  }
+
+  [[nodiscard]] bool CanExecute() const noexcept {
+    return phase_ == Phase::Starting && !HasStopIntent();
+  }
+
+  [[nodiscard]] const std::optional<PendingTerminalStatus>& PendingTerminal()
+      const noexcept {
+    return pending_terminal_status_;
+  }
+
+  [[nodiscard]] const std::optional<PendingTerminalStatus>& TerminalStatus()
+      const noexcept {
+    if (pending_terminal_status_.has_value()) return pending_terminal_status_;
+    if (recovered_terminal_fallback_.has_value()) {
+      return recovered_terminal_fallback_;
+    }
+    return fallback_terminal_status_;
+  }
+
+  [[nodiscard]] bool HasTerminalStatus() const noexcept {
+    return TerminalStatus().has_value();
+  }
+
+  void CompleteInitialization();
+  bool ApplyStatusUpdate(StepStatus new_status);
+  bool TryBeginExecute();
+  void RequestFree();
+  void RequestCancel(crane::grpc::TerminateSource source);
+  void MarkTerminationStarted();
+  void MarkSilentCleanup();
+  void RecordTerminalStatus(PendingTerminalStatus terminal);
+  void RecordFallbackTerminalStatus(PendingTerminalStatus terminal);
+  void RecordDaemonFailure(PendingTerminalStatus failure);
+  [[nodiscard]] std::optional<PendingTerminalStatus>
+  ResolveFinalTerminalStatus() const;
+  void BeginCleaning();
+  void SetDaemonJobCleanup(DaemonJobCleanupCtx&& ctx);
+  std::optional<DaemonJobCleanupCtx> TakeDaemonJobCleanup();
 
   [[nodiscard]] std::string StepIdString() const noexcept {
     return std::format("{}.{}", job_id, step_id);
@@ -126,12 +223,23 @@ struct StepInstance {
                                ChildExitWatcher& exit_watcher,
                                std::optional<int>* early_exit_status = nullptr);
 
-  void GotNewStatus(const StepStatus& new_status);
-
   void ExecuteStepAsync();
 
   // Not implemented yet.
   CraneExpected<void> TerminateStep(
       crane::grpc::TerminateSource terminate_source);
+
+ private:
+  Phase phase_{Phase::Initializing};
+  std::optional<StepStatus> init_reported_status_;
+  bool free_requested_{false};
+  std::optional<crane::grpc::TerminateSource> cancel_source_;
+  bool silent_cleanup_{false};
+  bool termination_started_{false};
+  std::optional<PendingTerminalStatus> pending_terminal_status_;
+  std::optional<PendingTerminalStatus> recovered_terminal_fallback_;
+  std::optional<PendingTerminalStatus> fallback_terminal_status_;
+  std::optional<PendingTerminalStatus> daemon_failure_;
+  std::optional<DaemonJobCleanupCtx> daemon_job_cleanup_;
 };
 }  // namespace Craned

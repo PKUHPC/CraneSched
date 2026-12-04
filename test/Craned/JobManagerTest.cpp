@@ -68,9 +68,8 @@ class JobManagerTest : public ::testing::Test {
     spec.set_step_id(1);
     spec.set_step_type(crane::grpc::PRIMARY);
     spec.set_type(crane::grpc::Batch);
-    step_ = std::make_unique<StepInstance>(spec);
-    step_->status = StepStatus::Completing;
-    step_->supv_pid = pid_;
+    step_ = std::make_unique<StepInstance>(spec, pid_, StepStatus::Completing,
+                                           nullptr);
     state_ = CompletingStepState{.step = step_.get()};
   }
 
@@ -87,16 +86,16 @@ class JobManagerTest : public ::testing::Test {
     google::protobuf::Timestamp timestamp;
     timestamp.set_seconds(1700000000);
     timestamp.set_nanos(123456789);
-    step_->pending_terminal_status = StepInstance::PendingTerminalStatus{
+    step_->RecordTerminalStatus(StepInstance::PendingTerminalStatus{
         .final_status = StepStatus::Completed,
         .exit_code = 0,
         .reason = "reported result",
-        .timestamp = timestamp};
+        .timestamp = timestamp});
   }
 
   void ExpectReportedTerminal() {
-    ASSERT_TRUE(step_->pending_terminal_status.has_value());
-    const auto& terminal = *step_->pending_terminal_status;
+    ASSERT_TRUE(step_->PendingTerminal().has_value());
+    const auto& terminal = *step_->PendingTerminal();
     EXPECT_EQ(terminal.final_status, StepStatus::Completed);
     EXPECT_EQ(terminal.exit_code, 0U);
     EXPECT_EQ(terminal.reason, "reported result");
@@ -155,9 +154,49 @@ TEST_F(JobManagerTest, UnreportedResultStillFailsOnSupervisorTimeout) {
   ASSERT_TRUE(state_.sigkill_sent);
   ASSERT_NO_FATAL_FAILURE(ReapSupervisor());
   EXPECT_TRUE(PollAt(30200ms));
-  ASSERT_TRUE(step_->pending_terminal_status.has_value());
-  EXPECT_EQ(step_->pending_terminal_status->final_status, StepStatus::Failed);
-  EXPECT_EQ(step_->pending_terminal_status->exit_code, ExitCode::EC_RPC_ERR);
+  EXPECT_FALSE(step_->PendingTerminal().has_value());
+  ASSERT_TRUE(step_->TerminalStatus().has_value());
+  EXPECT_EQ(step_->TerminalStatus()->final_status, StepStatus::Failed);
+  EXPECT_EQ(step_->TerminalStatus()->exit_code, ExitCode::EC_RPC_ERR);
+}
+
+TEST_F(JobManagerTest, RecoveredTerminalPreservedOnTimeoutAndAfterSigkill) {
+  // Branch 1: After SIGKILL on a recovered terminal step, completion succeeds
+  // immediately without spinning through the 50-tick status-wait grace period.
+  crane::grpc::StepToD spec = step_->step_to_d;
+  step_ = std::make_unique<StepInstance>(spec, step_->supv_pid,
+                                         StepStatus::Completed, nullptr);
+  state_ = CompletingStepState{.step = step_.get()};
+  EXPECT_FALSE(PollAt(30s));
+  ASSERT_TRUE(state_.sigkill_sent);
+  ASSERT_NO_FATAL_FAILURE(ReapSupervisor());
+  EXPECT_TRUE(PollAt(30200ms));
+  EXPECT_EQ(state_.status_wait_count, 0);
+  ASSERT_TRUE(step_->ResolveFinalTerminalStatus().has_value());
+  EXPECT_EQ(step_->ResolveFinalTerminalStatus()->final_status,
+            StepStatus::Completed);
+  EXPECT_EQ(step_->ResolveFinalTerminalStatus()->exit_code, 0U);
+
+  // Branch 2: When a recovered terminal supervisor exits cleanly without
+  // sending a fresh RPC, waiting out the grace period preserves the recovered
+  // status instead of forcing Failed/EC_RPC_ERR.
+  auto cancelled = std::make_unique<StepInstance>(
+      spec, step_->supv_pid, StepStatus::Cancelled, nullptr);
+  CompletingStepState cancelled_state{.step = cancelled.get()};
+  bool done = false;
+  for (int i = 0; i < kMaxStatusWaitRetryCount + 5 && !done; ++i) {
+    done = CheckSupervisorCompletion_(
+        cancelled_state,
+        cancelled_state.completion_started_at + std::chrono::milliseconds(i));
+  }
+  EXPECT_TRUE(done);
+  EXPECT_EQ(cancelled_state.status_wait_count, kMaxStatusWaitRetryCount);
+  EXPECT_FALSE(cancelled->PendingTerminal().has_value());
+  ASSERT_TRUE(cancelled->ResolveFinalTerminalStatus().has_value());
+  EXPECT_EQ(cancelled->ResolveFinalTerminalStatus()->final_status,
+            StepStatus::Cancelled);
+  EXPECT_EQ(cancelled->ResolveFinalTerminalStatus()->exit_code,
+            ExitCode::EC_TERMINATED);
 }
 
 // Regular files stand in for cgroup controls. Exercise the actual locking,
@@ -334,7 +373,7 @@ TEST_F(TerminationSuspendTest, V1WithoutFreezerStillRegistersTermination) {
   EXPECT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::ERR_INVALID_PARAM);
   auto job = manager_->QueryJob(42);
   absl::MutexLock lock(job->step_map_mtx.get());
-  EXPECT_TRUE(job->step_map.at(2)->termination_started);
+  EXPECT_TRUE(job->step_map.at(2)->IsTerminationStarted());
 }
 
 TEST_F(TerminationSuspendTest, AutomaticThawAllowsTerminationRegistration) {
@@ -361,7 +400,7 @@ TEST_F(TerminationSuspendTest, RecoveredTerminationStillBlocksSuspend) {
   {
     auto job = manager_->QueryJob(job_id);
     absl::MutexLock lock(job->step_map_mtx.get());
-    job->step_map.at(step_id)->termination_started = terminating;
+    if (terminating) job->step_map.at(step_id)->MarkTerminationStarted();
   }
   EXPECT_EQ(manager_->SuspendJobByCgroup(job_id),
             CraneErrCode::ERR_INVALID_PARAM);

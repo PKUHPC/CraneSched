@@ -5,6 +5,7 @@
 #include "CranedPublicDefs.h"
 // Precompiled header comes first.
 
+#include <absl/cleanup/cleanup.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <poll.h>
@@ -186,9 +187,8 @@ class JobManagerLifecycleTest : public testing::Test {
     JobInD job(spec);
     job.cgroup = std::make_unique<TestCgroup>([this] { ++job_destroyed; });
     if (with_daemon) {
-      auto daemon = std::make_unique<StepInstance>(Spec(kDaemonStepId));
-      daemon->status = StepStatus::Running;
-      daemon->err_before_supv_start = true;
+      auto daemon = std::make_unique<StepInstance>(
+          Spec(kDaemonStepId), /*supv_pid=*/0, StepStatus::Running, nullptr);
       job.step_map.emplace(kDaemonStepId, std::move(daemon));
     }
     std::vector<JobInD> jobs;
@@ -257,11 +257,11 @@ class JobManagerLifecycleTest : public testing::Test {
   void PollSupervisor() { manager->EvCheckSupervisorRunning_(); }
   bool InitializationPending(step_id_t id) {
     auto job = manager->QueryJob(kJob);
-    return job->step_map.at(id)->initialization_pending;
+    return job->step_map.at(id)->IsInitializing();
   }
   void SetStatus(step_id_t id, StepStatus status) {
     auto job = manager->QueryJob(kJob);
-    job->step_map.at(id)->status = status;
+    job->step_map.at(id)->ApplyStatusUpdate(status);
   }
   EnvMap QueuedEnvironment() {
     JobManager::EvQueueAllocateStepElem elem;
@@ -278,6 +278,40 @@ class JobManagerLifecycleTest : public testing::Test {
   }
   size_t PendingCancels() {
     return manager->m_step_terminate_queue_.size_approx();
+  }
+  bool HasCancelRecorded(step_id_t id) {
+    auto job = manager->QueryJob(kJob);
+    if (!job) return false;
+    absl::MutexLock lk(job->step_map_mtx.get());
+    auto it = job->step_map.find(id);
+    return it != job->step_map.end() && it->second->CancelSource().has_value();
+  }
+  bool IsStepInRetryMap(step_id_t id) {
+    absl::MutexLock lk(&manager->m_free_job_step_mtx_);
+    return manager->m_completing_step_retry_map_.contains({kJob, id});
+  }
+  void SimulateDaemonCleanupInFlight() {
+    {
+      absl::MutexLock lk(&manager->m_free_job_step_mtx_);
+      ASSERT_EQ(
+          manager->m_completing_step_retry_map_.erase({kJob, kDaemonStepId}),
+          1u);
+    }
+    auto job = manager->QueryJob(kJob);
+    ASSERT_NE(job.get(), nullptr);
+    absl::MutexLock lk(job->step_map_mtx.get());
+    auto ctx = job->step_map.at(kDaemonStepId)->TakeDaemonJobCleanup();
+    ASSERT_TRUE(ctx.has_value());
+  }
+  void FinishSimulatedDaemonCleanup() {
+    {
+      auto job = manager->QueryJob(kJob);
+      ASSERT_NE(job.get(), nullptr);
+      absl::MutexLock lk(job->step_map_mtx.get());
+      job->step_map.erase(kDaemonStepId);
+    }
+    manager->ResolveStepCleanupWaiters_({kJob, kDaemonStepId},
+                                        CraneErrCode::SUCCESS);
   }
 
   void AttachSupervisor(step_id_t id, TestSupervisor& service,
@@ -314,7 +348,7 @@ class JobManagerLifecycleTest : public testing::Test {
     ProcessStatus();
   }
 
-  void PrepareSupervisorResult(step_id_t id) {
+  void PrepareSupervisorResult(step_id_t id, bool mark_starting = true) {
     // Substitute only cgroup/fork/startup. Keep the pending flag until the
     // production completion event is processed by libuv.
     std::vector<JobManager::EvQueueAllocateStepElem> skipped;
@@ -337,7 +371,9 @@ class JobManagerLifecycleTest : public testing::Test {
     auto job = manager->QueryJob(kJob);
     auto& step = *job->step_map.at(id);
     step.supv_pid = getpid();
-    step.status = StepStatus::Starting;
+    if (mark_starting) {
+      step.ApplyStatusUpdate(StepStatus::Starting);
+    }
     // Disable the periodic fallback: these tests must exercise the completion
     // event's wakeup, not accidentally pass on the Cancel retry timer.
     manager->m_terminate_step_timer_handle_->stop();
@@ -348,7 +384,7 @@ class JobManagerLifecycleTest : public testing::Test {
     manager->m_free_steps_async_handle_->send();
   }
 
-  void PrepareStartedPrimary() {
+  void PrepareStartedPrimary(step_id_t id = kPrimaryStepId) {
     // Keep a real, controlled PID alive until the fake supervisor has reported
     // its result. The cleanup poller must never target the test process.
     int pipe_fds[2];
@@ -363,20 +399,19 @@ class JobManagerLifecycleTest : public testing::Test {
     }
     close(pipe_fds[0]);
     ASSERT_GT(supervisor_pid, 0);
-    PrepareSupervisorResult(kPrimaryStepId);
+    PrepareSupervisorResult(id);
     {
       auto job = manager->QueryJob(kJob);
-      job->step_map.at(kPrimaryStepId)->supv_pid = supervisor_pid;
-      job->step_map.at(kPrimaryStepId)->status = StepStatus::Configuring;
+      job->step_map.at(id)->supv_pid = supervisor_pid;
     }
     manager->StepStatusChangeAsync(
-        kJob, kPrimaryStepId, StepStatus::Starting, 0, std::nullopt,
-        std::nullopt, google::protobuf::util::TimeUtil::GetCurrentTime());
+        kJob, id, StepStatus::Starting, 0, std::nullopt, std::nullopt,
+        google::protobuf::util::TimeUtil::GetCurrentTime());
     ProcessStatus();
   }
 
-  void JoinPrimaryInitialization() {
-    FinishInitialization(kPrimaryStepId);
+  void JoinPrimaryInitialization(step_id_t id = kPrimaryStepId) {
+    FinishInitialization(id);
     manager->EvCleanStepInitializationFinishedQueueCb_();
   }
 
@@ -386,6 +421,13 @@ class JobManagerLifecycleTest : public testing::Test {
         kJob, kPrimaryStepId, StepStatus::Completing, exit_code,
         std::move(reason), status,
         google::protobuf::util::TimeUtil::GetCurrentTime());
+    ProcessStatus();
+  }
+
+  void ReportInferredFailure(step_id_t id, StepStatus status,
+                             uint32_t exit_code, std::string reason) {
+    manager->SendCompletingAndTerminal_(kJob, id, status, exit_code,
+                                        std::move(reason));
     ProcessStatus();
   }
 
@@ -481,7 +523,7 @@ TEST_F(JobManagerLifecycleTest, FreeDuringPrologWaitsAndPreventsLaunch) {
   EXPECT_EQ(job_destroyed, 0);
   ReleaseProlog();
   ASSERT_TRUE(AwaitSuccessfulCleanup(first));
-  EXPECT_EQ(second.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(second));
   EXPECT_FALSE(HasStep(1));
   EXPECT_TRUE(HasStep(kDaemonStepId));
   ASSERT_EQ(ReportedStatuses().size(), 2);
@@ -875,7 +917,8 @@ TEST_F(JobManagerLifecycleTest, InitializationCompletionWakesDeferredCancel) {
   manager->TerminateStepAsync(kJob, 1,
                               crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
   // Consume the initial wakeup while initialization is pending.
-  ASSERT_TRUE(RunLoopUntil([&] { return PendingCancels() == 1; }));
+  ASSERT_TRUE(RunLoopUntil(
+      [&] { return PendingCancels() == 1 && HasCancelRecorded(1); }));
   EXPECT_EQ(supervisor.terminations, 0);
   FinishInitialization(1);
   ASSERT_TRUE(RunLoopUntil([&] { return supervisor.terminations == 1; }));
@@ -891,7 +934,10 @@ TEST_F(JobManagerLifecycleTest, WholeJobCancelResumesAfterChildInitialization) {
   AttachSupervisor(kDaemonStepId, daemon_supervisor, daemon_supervisor_server);
   manager->TerminateStepAsync(kJob, kDaemonStepId,
                               crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
-  ASSERT_TRUE(RunLoopUntil([&] { return PendingCancels() == 1; }));
+  ASSERT_TRUE(RunLoopUntil([&] {
+    return PendingCancels() == 1 && HasCancelRecorded(1) &&
+           HasCancelRecorded(kDaemonStepId);
+  }));
   EXPECT_EQ(supervisor.terminations, 0);
   EXPECT_EQ(daemon_supervisor.terminations, 0);
   FinishInitialization(1);
@@ -1392,9 +1438,10 @@ TEST_F(JobManagerLifecycleTest,
   // Only the single Prolog runner should occupy g_thread_pool; the remaining
   // pool thread must stay free for unrelated work (e.g., FreeSteps shutdown).
   ASSERT_TRUE(DriveUntil([] { return g_thread_pool->get_tasks_total() == 1; }));
-  std::promise<void> pool_probe;
-  g_thread_pool->detach_task([&] { pool_probe.set_value(); });
-  EXPECT_EQ(pool_probe.get_future().wait_for(2s), std::future_status::ready);
+  auto pool_probe = std::make_shared<std::promise<void>>();
+  auto pool_ready = pool_probe->get_future();
+  g_thread_pool->detach_task([pool_probe] { pool_probe->set_value(); });
+  EXPECT_EQ(pool_ready.wait_for(2s), std::future_status::ready);
 
   Pump();
   EXPECT_TRUE(InitializationPending(kPrimaryStepId));
@@ -1441,6 +1488,265 @@ TEST_F(JobManagerLifecycleTest,
     }
     EXPECT_TRUE(saw_completing) << "step " << id;
     EXPECT_TRUE(saw_failed) << "step " << id;
+  }
+}
+
+TEST_F(JobManagerLifecycleTest, ConfiguringToStartingWakesDeferredCancel) {
+  AddJob();
+  ASSERT_TRUE(Allocate(1));
+  // Simulate SpawnSupervisor finishing before SupervisorFinishInit(Starting).
+  PrepareSupervisorResult(1, /*mark_starting=*/false);
+  JoinPrimaryInitialization();
+  EXPECT_FALSE(InitializationPending(1));
+  EXPECT_EQ(manager->GetAllocatedJobSteps().at(kJob).at(1),
+            StepStatus::Configuring);
+
+  manager->TerminateStepAsync(kJob, 1,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ASSERT_TRUE(RunLoopUntil(
+      [&] { return HasCancelRecorded(1) && PendingCancels() == 1; }));
+  EXPECT_EQ(supervisor.terminations, 0);
+
+  // Supervisor reports Starting, leaving Phase::Configuring and waking cancel.
+  manager->StepStatusChangeAsync(
+      kJob, 1, StepStatus::Starting, 0, std::nullopt, std::nullopt,
+      google::protobuf::util::TimeUtil::GetCurrentTime());
+  ASSERT_TRUE(RunLoopUntil([&] { return supervisor.terminations == 1; }));
+  EXPECT_EQ(supervisor.source, crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  EXPECT_EQ(PendingCancels(), 0);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       DuplicateFreeDuringInFlightDaemonCleanupDoesNotRequeueOrUaf) {
+  AddJob();
+  auto freed1 = Free(kDaemonStepId);
+  ProcessFree();
+  ASSERT_TRUE(IsStepInRetryMap(kDaemonStepId));
+
+  // Simulate EvCheckSupervisorRunning_ erasing the daemon from the retry map
+  // and the detached Epilog worker calling TakeDaemonJobCleanup() before
+  // erasing the daemon StepInstance from job->step_map.
+  SimulateDaemonCleanupInFlight();
+  ASSERT_FALSE(IsStepInRetryMap(kDaemonStepId));
+
+  auto freed2 = Free(kDaemonStepId);
+  ProcessFree();
+  // The duplicate FreeSteps must NOT re-insert the soon-to-be-destroyed raw
+  // StepInstance* into m_completing_step_retry_map_.
+  EXPECT_FALSE(IsStepInRetryMap(kDaemonStepId));
+  {
+    auto job = manager->QueryJob(kJob);
+    ASSERT_NE(job.get(), nullptr);
+    absl::MutexLock lk(job->step_map_mtx.get());
+    EXPECT_TRUE(job->step_map.at(kDaemonStepId)->IsCleaning());
+    EXPECT_FALSE(
+        job->step_map.at(kDaemonStepId)->TakeDaemonJobCleanup().has_value());
+  }
+  EXPECT_EQ(freed2.wait_for(0s), std::future_status::timeout);
+
+  // Completing the in-flight cleanup destroys the daemon StepInstance and
+  // resolves both waiters; subsequent Poller ticks must be safe.
+  FinishSimulatedDaemonCleanup();
+  PollSupervisor();
+  ASSERT_EQ(freed1.wait_for(0s), std::future_status::ready);
+  ASSERT_EQ(freed2.wait_for(0s), std::future_status::ready);
+  EXPECT_EQ(freed1.get(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(freed2.get(), CraneErrCode::SUCCESS);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       AuthoritativeSupervisorCompletionReplacesInferredExecuteRpcFailure) {
+  AddJob();
+  ASSERT_TRUE(Allocate(kPrimaryStepId));
+  PrepareStartedPrimary();
+  JoinPrimaryInitialization();
+
+  // ExecuteStepAsync RPC failure reports an inferred Failed/EC_RPC_ERR
+  // fallback. A subsequent authoritative Supervisor report must still win.
+  ReportInferredFailure(kPrimaryStepId, StepStatus::Failed,
+                        ExitCode::EC_RPC_ERR,
+                        "Failed to execute step: rpc failed");
+  ReportPrimaryCompletion(StepStatus::Completed, 0, "");
+
+  auto freed = Free(kPrimaryStepId);
+  ProcessFree();
+  ReleaseSupervisor();
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+
+  bool saw_completed = false;
+  for (const auto& change : ReportedStatuses()) {
+    if (change.step_id == kPrimaryStepId &&
+        change.new_status == StepStatus::Completed) {
+      saw_completed = (change.exit_code == 0U);
+    }
+    if (change.step_id == kPrimaryStepId) {
+      EXPECT_NE(change.new_status, StepStatus::Failed);
+    }
+  }
+  EXPECT_TRUE(saw_completed);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       RecoveredFailedDaemonSyncsFailureNotCompleting) {
+  crane::grpc::JobToD job_spec;
+  job_spec.set_job_id(kJob);
+  job_spec.set_uid(getuid());
+  std::unordered_map<job_id_t, JobInD> jobs;
+  jobs.emplace(kJob, JobInD(job_spec));
+  absl::flat_hash_map<StepKey, std::unique_ptr<StepInstance>> steps;
+  steps.emplace(
+      StepKey{kJob, kDaemonStepId},
+      std::make_unique<StepInstance>(Spec(kDaemonStepId), /*supv_pid=*/0,
+                                     StepStatus::Failed, nullptr));
+  steps.emplace(
+      StepKey{kJob, kPrimaryStepId},
+      std::make_unique<StepInstance>(Spec(kPrimaryStepId), /*supv_pid=*/0,
+                                     StepStatus::Completing, nullptr));
+  ASSERT_EQ(manager->Recover(std::move(jobs), std::move(steps)),
+            CraneErrCode::SUCCESS);
+
+  const auto synced = manager->GetAllocatedJobSteps();
+  EXPECT_EQ(synced.at(kJob).at(kDaemonStepId), StepStatus::Failed);
+  EXPECT_EQ(manager->GetStepExitCode(kJob, kDaemonStepId), 1U);
+  EXPECT_EQ(synced.at(kJob).at(kPrimaryStepId), StepStatus::Completing);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       DaemonCleanupResolvesLateAuthoritativeCompletedBeforeErase) {
+  AddJob();
+  struct CleanupGate {
+    std::promise<void> entered;
+    std::promise<void> allow_finish;
+    std::shared_future<void> allow_finish_future{allow_finish.get_future()};
+    std::atomic_bool released{false};
+    void Release() {
+      if (!released.exchange(true)) allow_finish.set_value();
+    }
+  };
+  auto gate = std::make_shared<CleanupGate>();
+  absl::Cleanup ensure_released([gate] { gate->Release(); });
+
+  {
+    auto job = manager->QueryJob(kJob);
+    ASSERT_NE(job.get(), nullptr);
+    job->cgroup = std::make_unique<TestCgroup>([this, gate] {
+      gate->entered.set_value();
+      gate->allow_finish_future.wait();
+      ++job_destroyed;
+    });
+  }
+
+  // Record a synthetic Failed/EC_RPC_ERR fallback (same slot used by
+  // CheckSupervisorCompletion_ on timeout) before freeing the daemon, so the
+  // daemon enters cleanup with a fallback failure and no authoritative result.
+  ReportInferredFailure(kDaemonStepId, StepStatus::Failed, ExitCode::EC_RPC_ERR,
+                        "Timed out waiting for terminal status");
+
+  auto freed = Free(kDaemonStepId);
+  ProcessFree();
+  ASSERT_TRUE(IsStepInRetryMap(kDaemonStepId));
+
+  PollSupervisor();
+  ASSERT_FALSE(IsStepInRetryMap(kDaemonStepId));
+  ASSERT_EQ(gate->entered.get_future().wait_for(2s), std::future_status::ready);
+
+  {
+    auto job = manager->QueryJob(kJob);
+    ASSERT_NE(job.get(), nullptr);
+    absl::MutexLock lk(job->step_map_mtx.get());
+    const auto& daemon = job->step_map.at(kDaemonStepId);
+    EXPECT_FALSE(daemon->PendingTerminal().has_value());
+    ASSERT_TRUE(daemon->TerminalStatus().has_value());
+    EXPECT_EQ(daemon->TerminalStatus()->final_status, StepStatus::Failed);
+    EXPECT_EQ(daemon->TerminalStatus()->exit_code, ExitCode::EC_RPC_ERR);
+  }
+
+  // Deliver the supervisor's late authoritative Completed/0 before the worker
+  // erases the daemon step from job->step_map.
+  manager->StepStatusChangeAsync(
+      kJob, kDaemonStepId, StepStatus::Completing, 0U, "",
+      StepStatus::Completed,
+      google::protobuf::util::TimeUtil::GetCurrentTime());
+  ProcessStatus();
+
+  gate->Release();
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+  EXPECT_EQ(job_destroyed.load(), 1);
+
+  bool saw_completed = false;
+  for (const auto& change : ReportedStatuses()) {
+    if (change.step_id != kDaemonStepId) continue;
+    EXPECT_NE(change.new_status, StepStatus::Failed);
+    if (change.new_status == StepStatus::Completed && change.exit_code == 0U) {
+      saw_completed = true;
+    }
+  }
+  EXPECT_TRUE(saw_completed);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       ChangeStepTimeConstraintTreatsDeferredCompletingDuringInitAsNoOp) {
+  AddJob();
+  ASSERT_TRUE(Allocate(kPrimaryStepId));
+  ASSERT_TRUE(InitializationPending(kPrimaryStepId));
+
+  // Before completion is reported, an initializing step without a supervisor
+  // stub still returns ERR_RPC_FAILURE.
+  auto before =
+      manager->ChangeStepTimeConstraint(kJob, kPrimaryStepId, 60, std::nullopt);
+  ASSERT_FALSE(before.has_value());
+  EXPECT_EQ(before.error(), CraneErrCode::ERR_RPC_FAILURE);
+
+  // Once Completing is applied during Phase::Initializing (e.g. Prolog failed
+  // before spawn and status queue ran ahead of init join), time-constraint
+  // updates succeed as a no-op.
+  manager->StepStatusChangeAsync(
+      kJob, kPrimaryStepId, StepStatus::Completing, ExitCode::EC_PROLOG_ERR,
+      "Prolog failed", StepStatus::Failed,
+      google::protobuf::util::TimeUtil::GetCurrentTime());
+  ProcessStatus();
+  ASSERT_TRUE(InitializationPending(kPrimaryStepId));
+
+  auto after =
+      manager->ChangeStepTimeConstraint(kJob, kPrimaryStepId, 60, std::nullopt);
+  EXPECT_TRUE(after.has_value());
+}
+
+TEST_F(JobManagerLifecycleTest,
+       DaemonCascadeCancelsUnfinishedSecondaryCommonStep) {
+  AddJob();
+  constexpr step_id_t kSecondaryStepId = 2;
+  constexpr step_id_t kSkippedSecondaryStepId = 3;
+  ASSERT_TRUE(Allocate(kSecondaryStepId));
+  PrepareStartedPrimary(kSecondaryStepId);
+  JoinPrimaryInitialization(kSecondaryStepId);
+
+  // Also cover a secondary step that skipped supervisor startup and already
+  // entered pre-start Phase::Completing before the daemon cascade runs.
+  ASSERT_TRUE(Allocate(kSkippedSecondaryStepId));
+  JoinPrimaryInitialization(kSkippedSecondaryStepId);
+
+  auto freed = Free(kDaemonStepId);
+  ProcessFree();
+  EXPECT_EQ(supervisor.terminations, 1);
+  EXPECT_EQ(supervisor.source, crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+
+  manager->StepStatusChangeAsync(
+      kJob, kSecondaryStepId, StepStatus::Completing, ExitCode::EC_TERMINATED,
+      "", StepStatus::Cancelled,
+      google::protobuf::util::TimeUtil::GetCurrentTime());
+  ProcessStatus();
+  ReleaseSupervisor();
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+
+  for (step_id_t id : {kSecondaryStepId, kSkippedSecondaryStepId}) {
+    bool saw_cancelled = false;
+    for (const auto& change : ReportedStatuses()) {
+      if (change.step_id != id) continue;
+      EXPECT_NE(change.new_status, StepStatus::Completed) << "step " << id;
+      if (change.new_status == StepStatus::Cancelled) saw_cancelled = true;
+    }
+    EXPECT_TRUE(saw_cancelled) << "step " << id;
   }
 }
 }  // namespace Craned
