@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Peking University and Peking University
+// Changsha Institute for Computing and Digital Economy
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 #include "../../src/Craned/Supervisor/SupervisorPublicDefs.h"
 // Precompiled header comes first.
 

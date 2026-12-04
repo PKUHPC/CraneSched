@@ -889,15 +889,15 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
 
       EvQueueAllocateStepElem elem{.job_id = job_id,
                                    .step_id = step_id,
-                                   .traceparent = step_inst->traceparent,
-                                   .need_run_prolog = false};
+                                   .traceparent = step_inst->traceparent};
       {
         absl::MutexLock lk(job_ptr->step_map_mtx.get());
         auto daemon_it = job_ptr->step_map.find(kDaemonStepId);
         if (daemon_it != job_ptr->step_map.end() &&
-            daemon_it->second->free_requested) {
-          CRANE_WARN("[Step #{}.{}] Job daemon is being freed.", job_id,
-                     step_id);
+            (daemon_it->second->free_requested ||
+             daemon_it->second->cancel_requested.has_value())) {
+          CRANE_WARN("[Step #{}.{}] Job daemon is being freed or cancelled.",
+                     job_id, step_id);
           fail_step(job_id, step_id);
           continue;
         }
@@ -908,9 +908,7 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
             fail_step(job_id, step_id);
             continue;
           }
-          elem.need_run_prolog = !job_ptr->is_prolog_run;
           elem.job_env = job_ptr->GetJobEnvMap();
-          job_ptr->is_prolog_run = true;
         }
         job_ptr->step_map.emplace(step_id, std::move(step_inst));
         if (step_id == kDaemonStepId) elem.job_env = job_ptr->GetJobEnvMap();
@@ -1163,6 +1161,7 @@ void JobManager::HandleUnexpectedSupervisorExits_() {
     }
 
     bool resolved = false;
+    bool initializing = false;
     {
       absl::MutexLock step_lock(job_ptr->step_map_mtx.get());
       auto step_it = job_ptr->step_map.find(step_id);
@@ -1170,6 +1169,7 @@ void JobManager::HandleUnexpectedSupervisorExits_() {
         resolved = true;
       } else {
         auto* step = step_it->second.get();
+        initializing = step->initialization_pending;
         resolved = step->status == StepStatus::Completing ||
                    IsFinishedStepStatus(step->status);
       }
@@ -1179,6 +1179,7 @@ void JobManager::HandleUnexpectedSupervisorExits_() {
       resolved_keys.emplace_back(entry.key);
       continue;
     }
+    if (initializing) continue;
 
     if (entry.retry_count + 1 < kUnexpectedSupervisorExitGraceRetryCount) {
       retry_keys.emplace_back(entry.key);
@@ -1415,35 +1416,124 @@ void JobManager::EvCleanGrpcAllocStepsQueueCb_() {
 
     elem.ok_prom.set_value(CraneErrCode::SUCCESS);
 
-    g_thread_pool->detach_task([this, job_id = elem.job_id,
-                                step_id = elem.step_id,
-                                traceparent = elem.traceparent,
-                                need_run_prolog = elem.need_run_prolog,
-                                job_env = elem.job_env] {
-      absl::Cleanup finish_initialization = [this, job_id, step_id] {
-        m_step_initialization_finished_queue_.enqueue({job_id, step_id});
-        m_free_steps_async_handle_->send();
-      };
-      if (need_run_prolog) {
-        CRANE_TRACE_SCOPE_FROM_REMOTE(prolog_span, "step/prolog", traceparent);
-        prolog_span.SetAttribute("job_id", job_id);
-        prolog_span.SetAttribute("step_id", step_id);
-        if (!RunPrologWhenAllocSteps_(job_id, step_id, job_env)) {
-          prolog_span.SetStatus(crane::StatusCode::kError, "prolog_failed");
-          return;
-        }
-      }
-
-      LaunchStepMt_(job_id, step_id, job_env);
-    });
+    DispatchStepInitialization_(elem.job_id, elem.step_id,
+                                std::move(elem.traceparent),
+                                std::move(elem.job_env));
   }
 
   if (has_int_job) CgroupManager::WriteOverflowCpuset();
 }
 
+void JobManager::ReportPrologFailure_(job_id_t job_id, step_id_t step_id) {
+  SendCompletingAndTerminal_(
+      job_id, step_id, crane::grpc::JobStatus::Failed, ExitCode::EC_PROLOG_ERR,
+      fmt::format("Failed to run prolog for job#{} ", job_id));
+}
+
+void JobManager::DispatchStepInitialization_(job_id_t job_id, step_id_t step_id,
+                                             std::string traceparent,
+                                             EnvMap job_env) {
+  g_thread_pool->detach_task([this, job_id, step_id,
+                              traceparent = std::move(traceparent),
+                              job_env = std::move(job_env)]() mutable {
+    absl::Cleanup finish_initialization = [this, job_id, step_id] {
+      m_step_initialization_finished_queue_.enqueue({job_id, step_id});
+      m_free_steps_async_handle_->send();
+    };
+    if (step_id != kDaemonStepId) {
+      auto check_stop_intent =
+          [&](step_id_t target_step_id) -> std::shared_ptr<JobInD::PrologSync> {
+        auto job_ptr = m_job_map_.GetValueExclusivePtr(job_id);
+        if (!job_ptr) return nullptr;
+        absl::MutexLock lk(job_ptr->step_map_mtx.get());
+        auto it = job_ptr->step_map.find(target_step_id);
+        auto daemon = job_ptr->step_map.find(kDaemonStepId);
+        const bool daemon_stopping =
+            daemon != job_ptr->step_map.end() &&
+            (daemon->second->free_requested ||
+             daemon->second->cancel_requested.has_value());
+        if (it == job_ptr->step_map.end() || it->second->free_requested ||
+            it->second->cancel_requested.has_value() || daemon_stopping) {
+          return nullptr;
+        }
+        return job_ptr->prolog_sync;
+      };
+
+      auto prolog_sync = check_stop_intent(step_id);
+      if (!prolog_sync) return;
+
+      bool should_run_prolog = false;
+      bool prolog_failed = false;
+      {
+        absl::MutexLock prolog_lk(&prolog_sync->mtx);
+        switch (prolog_sync->state) {
+        case JobInD::PrologSync::State::NotStarted:
+          prolog_sync->state = JobInD::PrologSync::State::Running;
+          should_run_prolog = true;
+          break;
+        case JobInD::PrologSync::State::Running:
+          prolog_sync->waiters.push_back(JobInD::PrologSync::PendingStep{
+              .step_id = step_id,
+              .traceparent = std::move(traceparent),
+              .job_env = std::move(job_env)});
+          std::move(finish_initialization).Cancel();
+          return;
+        case JobInD::PrologSync::State::Succeeded:
+          break;
+        case JobInD::PrologSync::State::Failed:
+          prolog_failed = true;
+          break;
+        }
+      }
+
+      if (should_run_prolog) {
+        JobInD::PrologSync::State next_state =
+            JobInD::PrologSync::State::NotStarted;
+        absl::Cleanup publish_prolog_state = [&] {
+          std::vector<JobInD::PrologSync::PendingStep> waiters;
+          {
+            absl::MutexLock prolog_lk(&prolog_sync->mtx);
+            prolog_sync->state = next_state;
+            waiters.swap(prolog_sync->waiters);
+          }
+          for (auto& waiter : waiters) {
+            if (next_state == JobInD::PrologSync::State::Failed) {
+              ReportPrologFailure_(job_id, waiter.step_id);
+              m_step_initialization_finished_queue_.enqueue(
+                  {job_id, waiter.step_id});
+              m_free_steps_async_handle_->send();
+            } else {
+              DispatchStepInitialization_(job_id, waiter.step_id,
+                                          std::move(waiter.traceparent),
+                                          std::move(waiter.job_env));
+            }
+          }
+        };
+        if (!check_stop_intent(step_id)) return;
+        CRANE_TRACE_SCOPE_FROM_REMOTE(prolog_span, "step/prolog", traceparent);
+        prolog_span.SetAttribute("job_id", job_id);
+        prolog_span.SetAttribute("step_id", step_id);
+        if (!RunPrologWhenAllocSteps_(job_id, step_id, job_env)) {
+          prolog_span.SetStatus(crane::StatusCode::kError, "prolog_failed");
+          next_state = JobInD::PrologSync::State::Failed;
+          return;
+        }
+        next_state = JobInD::PrologSync::State::Succeeded;
+      } else if (prolog_failed) {
+        ReportPrologFailure_(job_id, step_id);
+        return;
+      }
+    }
+
+    LaunchStepMt_(job_id, step_id, job_env);
+  });
+}
+
 void JobManager::EvCleanStepInitializationFinishedQueueCb_() {
   StepKey key;
+  bool any_finished = false;
   while (m_step_initialization_finished_queue_.try_dequeue(key)) {
+    any_finished = true;
     // Failure statuses were queued before the completion notification. Apply
     // them before Free can move a never-started step to the cleanup path.
     EvCleanStepStatusChangeQueueCb_();
@@ -1458,12 +1548,16 @@ void JobManager::EvCleanStepInitializationFinishedQueueCb_() {
     if (step.supv_pid <= 0) step.err_before_supv_start = true;
     if (step.free_requested)
       m_free_steps_queue_.enqueue({key.first, key.second});
-    auto daemon = job->step_map.find(kDaemonStepId);
-    if (daemon != job->step_map.end() && daemon->second->free_requested)
-      m_free_steps_queue_.enqueue({key.first, kDaemonStepId});
+    if (key.second != kDaemonStepId) {
+      auto daemon = job->step_map.find(kDaemonStepId);
+      if (daemon != job->step_map.end() && daemon->second->free_requested)
+        m_free_steps_queue_.enqueue({key.first, kDaemonStepId});
+    }
   }
-  m_grpc_execute_step_async_handle_->send();
-  m_terminate_step_async_handle_->send();
+  if (any_finished) {
+    m_grpc_execute_step_async_handle_->send();
+    m_terminate_step_async_handle_->send();
+  }
 }
 
 void JobManager::Wait() {
@@ -1516,7 +1610,8 @@ CraneExpected<void> JobManager::ChangeStepTimeConstraint(
     if (step_it == job->step_map.end()) return true;
 
     auto status = step_it->second->status;
-    return status == StepStatus::Completing || IsFinishedStepStatus(status);
+    return step_it->second->err_before_supv_start ||
+           status == StepStatus::Completing || IsFinishedStepStatus(status);
   };
 
   std::shared_ptr<SupervisorStub> stub;
@@ -1537,7 +1632,8 @@ CraneExpected<void> JobManager::ChangeStepTimeConstraint(
     }
 
     auto status = step_it->second->status;
-    if (status == StepStatus::Completing || IsFinishedStepStatus(status))
+    if (step_it->second->err_before_supv_start ||
+        status == StepStatus::Completing || IsFinishedStepStatus(status))
       return {};
 
     // An accepted allocation can be visible before its supervisor exists.
@@ -1636,7 +1732,10 @@ CraneExpected<EnvMap> JobManager::QuerySshStepEnvVariables(job_id_t job_id,
       return std::unexpected{CraneErrCode::ERR_NON_EXISTENT};
     }
     stub = step_it->second->supervisor_stub;
-    if (!stub && step_it->second->initialization_pending)
+    if (!stub && (step_it->second->initialization_pending ||
+                  step_it->second->err_before_supv_start ||
+                  step_it->second->status == StepStatus::Completing ||
+                  IsFinishedStepStatus(step_it->second->status)))
       return std::unexpected{CraneErrCode::ERR_RPC_FAILURE};
     if (!stub) {
       CRANE_ERROR("[Step #{}.{}] Supervisor stub is null when query env",
@@ -1679,7 +1778,12 @@ void JobManager::EvCleanGrpcExecuteStepQueueCb_() {
       elem.ok_prom.set_value(CraneErrCode::ERR_NON_EXISTENT);
       continue;
     }
-    if (step_it->second->free_requested) {
+    auto daemon_it = job->step_map.find(kDaemonStepId);
+    if (step_it->second->free_requested ||
+        step_it->second->cancel_requested.has_value() ||
+        (daemon_it != job->step_map.end() &&
+         (daemon_it->second->free_requested ||
+          daemon_it->second->cancel_requested.has_value()))) {
       elem.ok_prom.set_value(CraneErrCode::SUCCESS);
       continue;
     }
@@ -1928,10 +2032,7 @@ bool JobManager::RunPrologWhenAllocSteps_(job_id_t job_id, step_id_t step_id,
       CRANE_DEBUG("[Step #{}.{}]: Prolog in AllocSteps failed status={}:{}",
                   job_id, step_id, status.exit_code, status.signal_num);
       g_ctld_client->UpdateNodeDrainState(true, "Prolog failed");
-      SendCompletingAndTerminal_(
-          job_id, step_id, crane::grpc::JobStatus::Failed,
-          ExitCode::EC_PROLOG_ERR,
-          fmt::format("Failed to run prolog for job#{} ", job_id));
+      ReportPrologFailure_(job_id, step_id);
       return false;
     }
     CRANE_DEBUG("[Step #{}.{}]: Prolog in AllocSteps success", job_id, step_id);
@@ -1945,6 +2046,14 @@ void JobManager::LaunchStepMt_(job_id_t job_id, step_id_t step_id,
   // safety. JobInstance will not be free during this function. Take care of
   // data race for job instance.
 
+  pid_t spawned_pid = 0;
+  std::optional<int> early_exit_status;
+  absl::Cleanup report_early_exit = [&] {
+    if (early_exit_status.has_value() && spawned_pid > 0) {
+      RecordUnexpectedSupervisorExit_(spawned_pid, *early_exit_status);
+    }
+  };
+
   auto job_ptr = m_job_map_.GetValueExclusivePtr(job_id);
   if (!job_ptr) {
     CRANE_ERROR("[Step #{}.{}] Failed to find job allocation", job_id, step_id);
@@ -1955,19 +2064,29 @@ void JobManager::LaunchStepMt_(job_id_t job_id, step_id_t step_id,
     return;
   }
   auto* job = job_ptr.get();
-  absl::MutexLock step_map_lock(job->step_map_mtx.get());
-  auto it = job->step_map.find(step_id);
-  if (it == job->step_map.end()) return;
-  auto* step = it->second.get();
-  auto daemon = job->step_map.find(kDaemonStepId);
-  if (step->free_requested ||
-      (daemon != job->step_map.end() && daemon->second->free_requested))
-    return;
+  StepInstance* step_ptr = nullptr;
+  {
+    absl::MutexLock step_map_lock(job->step_map_mtx.get());
+    auto it = job->step_map.find(step_id);
+    if (it == job->step_map.end()) return;
+    step_ptr = it->second.get();
+    auto daemon = job->step_map.find(kDaemonStepId);
+    if (step_ptr->free_requested || step_ptr->cancel_requested.has_value() ||
+        (daemon != job->step_map.end() &&
+         (daemon->second->free_requested ||
+          daemon->second->cancel_requested.has_value())))
+      return;
+  }
 
+  // initialization_pending keeps step_ptr alive in job->step_map until
+  // LaunchStepMt_ returns. Release step_map_mtx across blocking cgroup/NSS/
+  // fork/SupervisorReady I/O so EvSigchldCb_ does not stall the event loop,
+  // and publish supv_pid/supervisor_stub/err_before_supv_start under
+  // step_map_mtx.
   // Check if the step is acceptable.
   // We keep this container check here in case we support enabling/disabling
   // container functionality on parts of nodes in the future.
-  if (step->IsContainer() && !g_config.Container.Enabled) {
+  if (step_ptr->IsContainer() && !g_config.Container.Enabled) {
     CRANE_ERROR("Container support is disabled but job #{} requires it.",
                 job_id);
     SendCompletingAndTerminal_(job_id, step_id, crane::grpc::JobStatus::Failed,
@@ -2001,15 +2120,16 @@ void JobManager::LaunchStepMt_(job_id_t job_id, step_id_t step_id,
     }
   }
 
-  auto* step_ptr = step;
-
   // SpawnSupervisor reports failure before registering a supervisor when
   // setup, fork, or process-group isolation fails. In these cases, report the
   // step status manually instead of waiting for a supervisor callback.
   CraneErrCode err = step_ptr->Prepare(job->path_info);
   if (err != CraneErrCode::SUCCESS) {
     CRANE_ERROR("[Step #{}.{}] Failed to prepare.", job_id, step_id);
-    step_ptr->err_before_supv_start = true;
+    {
+      absl::MutexLock step_map_lock(job->step_map_mtx.get());
+      step_ptr->err_before_supv_start = true;
+    }
     const auto& prepare_reason = step_ptr->PrepareErrorReason();
     SendCompletingAndTerminal_(
         job_id, step_id, crane::grpc::JobStatus::Failed,
@@ -2021,9 +2141,13 @@ void JobManager::LaunchStepMt_(job_id_t job_id, step_id_t step_id,
             : prepare_reason);
     return;
   }
-  err = step_ptr->SpawnSupervisor(job_env);
+  err = step_ptr->SpawnSupervisor(job_env, *job->step_map_mtx, m_fork_reap_mu_,
+                                  m_exit_watcher_, &early_exit_status);
   if (err != CraneErrCode::SUCCESS) {
-    step_ptr->err_before_supv_start = true;
+    {
+      absl::MutexLock step_map_lock(job->step_map_mtx.get());
+      step_ptr->err_before_supv_start = true;
+    }
     SendCompletingAndTerminal_(
         job_id, step_id, crane::grpc::JobStatus::Failed,
         ExitCode::EC_SPAWN_FAILED,
@@ -2038,7 +2162,9 @@ void JobManager::LaunchStepMt_(job_id_t job_id, step_id_t step_id,
                                    step_ptr->traceparent);
     wait_span.SetAttribute("job_id", job_id);
     wait_span.SetAttribute("step_id", step_id);
+    absl::MutexLock step_map_lock(job->step_map_mtx.get());
     step_ptr->wait_execute_span = std::move(wait_span);
+    spawned_pid = step_ptr->supv_pid;
   }
 }
 
@@ -2068,6 +2194,11 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
 
     // Lambda to update step fields once we have the pointer.
     auto update_step = [&](StepInstance* step) {
+      const bool late_ready_after_completing =
+          (status_change.new_status == StepStatus::Starting ||
+           status_change.new_status == StepStatus::Running) &&
+          (step->status == StepStatus::Completing ||
+           IsFinishedStepStatus(step->status));
       step->GotNewStatus(status_change.new_status);
       if (pending_terminal) {
         auto& current = step->pending_terminal_status;
@@ -2078,7 +2209,7 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
           current = *pending_terminal;
         }
       }
-      should_forward = !step->silent_cleanup &&
+      should_forward = !late_ready_after_completing && !step->silent_cleanup &&
                        !(IsFinishedStepStatus(status_change.new_status) &&
                          step->pending_terminal_status.has_value());
     };
@@ -2243,12 +2374,22 @@ CraneErrCode JobManager::PrepareStepTermination(job_id_t job_id,
   auto job = m_job_map_.GetValueExclusivePtr(job_id);
   if (!job) return CraneErrCode::ERR_NON_EXISTENT;
   absl::MutexLock lock(job->step_map_mtx.get());
-  const auto it = job->step_map.find(step_id);
-  if (it == job->step_map.end()) return CraneErrCode::ERR_NON_EXISTENT;
-  // A completed suspend wins over a local timeout not yet registered.
-  // Explicit cancellation clears suspended and thaws in its own Craned path.
-  if (job->suspended) return CraneErrCode::ERR_INVALID_PARAM;
-  it->second->termination_started = true;
+  if (const auto it = job->step_map.find(step_id); it != job->step_map.end()) {
+    // A completed suspend wins over a local timeout not yet registered.
+    // Explicit cancellation clears suspended and thaws in its own Craned path.
+    if (job->suspended) return CraneErrCode::ERR_INVALID_PARAM;
+    it->second->termination_started = true;
+  } else {
+    absl::MutexLock retry_lock(&m_free_job_step_mtx_);
+    const auto retry_it =
+        m_completing_step_retry_map_.find(StepKey{job_id, step_id});
+    if (retry_it == m_completing_step_retry_map_.end() ||
+        retry_it->second.step == nullptr) {
+      return CraneErrCode::ERR_NON_EXISTENT;
+    }
+    if (job->suspended) return CraneErrCode::ERR_INVALID_PARAM;
+    retry_it->second.step->termination_started = true;
+  }
   if (!job->cgroup) return CraneErrCode::ERR_CGROUP;
   // Freezer is optional on cgroup v1. With no controller mounted, the job
   // cannot be frozen and termination must not depend on thawing it.
@@ -2266,6 +2407,12 @@ CraneErrCode JobManager::PrepareStepTermination(job_id_t job_id,
 CraneErrCode JobManager::SuspendJobByCgroup(job_id_t job_id) {
   std::shared_ptr<SupervisorStub> primary_stub;
   std::string job_cg_abs_path;
+  auto has_cleaning_step = [&]() {
+    absl::MutexLock retry_lock(&m_free_job_step_mtx_);
+    return std::ranges::any_of(
+        m_completing_step_retry_map_,
+        [job_id](const auto& entry) { return entry.first.first == job_id; });
+  };
   {
     auto job_ptr = m_job_map_.GetValueExclusivePtr(job_id);
     if (!job_ptr) {
@@ -2281,9 +2428,11 @@ CraneErrCode JobManager::SuspendJobByCgroup(job_id_t job_id) {
     job_cg_abs_path = job_ptr->cgroup->CgroupPath().string();
 
     absl::MutexLock lock(job_ptr->step_map_mtx.get());
-    if (std::ranges::any_of(job_ptr->step_map, [](const auto& entry) {
-          return entry.second->termination_started;
-        }))
+    if (std::ranges::any_of(job_ptr->step_map,
+                            [](const auto& entry) {
+                              return entry.second->termination_started;
+                            }) ||
+        has_cleaning_step())
       return CraneErrCode::ERR_INVALID_PARAM;
     auto step_it = job_ptr->step_map.find(kPrimaryStepId);
     if (step_it != job_ptr->step_map.end()) {
@@ -2321,9 +2470,11 @@ CraneErrCode JobManager::SuspendJobByCgroup(job_id_t job_id) {
     auto job = m_job_map_.GetValueExclusivePtr(job_id);
     if (!job || !job->cgroup) return CraneErrCode::ERR_NON_EXISTENT;
     absl::MutexLock lock(job->step_map_mtx.get());
-    if (std::ranges::any_of(job->step_map, [](const auto& entry) {
-          return entry.second->termination_started;
-        })) {
+    if (std::ranges::any_of(job->step_map,
+                            [](const auto& entry) {
+                              return entry.second->termination_started;
+                            }) ||
+        has_cleaning_step()) {
       CRANE_WARN("[Job #{}] Cannot suspend a terminating step.", job_id);
       return CraneErrCode::ERR_INVALID_PARAM;
     }
@@ -2479,6 +2630,12 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
       bool terminate_job = elem.step_id == kDaemonStepId;
       auto map_ptr = m_job_map_.GetMapExclusivePtr();
       if (!map_ptr->contains(elem.job_id)) {
+        if (elem.cancel_recorded) {
+          CRANE_DEBUG(
+              "[Step #{}.{}] Deferred terminate completed via job cleanup.",
+              elem.job_id, elem.step_id);
+          continue;
+        }
         CRANE_DEBUG(
             "[Step #{}.{}] Terminating a non-existent job, sending a status "
             "change",
@@ -2492,6 +2649,12 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
 
       absl::MutexLock lk(job_instance->step_map_mtx.get());
       if (!job_instance->step_map.contains(elem.step_id)) {
+        if (elem.cancel_recorded) {
+          CRANE_DEBUG(
+              "[Step #{}.{}] Deferred terminate completed via step cleanup.",
+              elem.job_id, elem.step_id);
+          continue;
+        }
         CRANE_DEBUG(
             "[Step #{}.{}] Terminating a non-existent step, sending a status "
             "change",
@@ -2502,18 +2665,80 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
             ExitCode::EC_TERMINATED, "Terminated non-existent step.");
         continue;
       }
-      auto& step = job_instance->step_map.at(elem.step_id);
-      if (step->initialization_pending ||
-          (step->status != StepStatus::Running &&
-           step->status != StepStatus::Starting)) {
-        if (step->status == StepStatus::Completing ||
-            IsFinishedStepStatus(step->status)) {
-          CRANE_DEBUG(
-              "[Step #{}.{}] Step is already {}, terminate request is "
-              "idempotently complete.",
-              elem.job_id, elem.step_id, step->status);
-          continue;
+      auto is_non_normal_cancel = [](crane::grpc::TerminateSource source) {
+        return source != crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
+      };
+      auto terminate_source_strength = [](crane::grpc::TerminateSource source) {
+        switch (source) {
+        case crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION:
+          return 0;
+        case crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT:
+          return 1;
+        case crane::grpc::TERMINATE_SOURCE_USER_CANCEL:
+        case crane::grpc::TERMINATE_SOURCE_PREEMPT:
+        default:
+          return 2;
         }
+      };
+      auto record_cancel = [&](StepInstance& target,
+                               crane::grpc::TerminateSource source) {
+        if (!target.cancel_requested.has_value() ||
+            terminate_source_strength(source) >
+                terminate_source_strength(*target.cancel_requested)) {
+          target.cancel_requested = source;
+        }
+        if (!target.IsDaemonStep()) target.termination_started = true;
+      };
+      auto report_pre_start_cancel = [&](StepInstance& target) {
+        if (target.pending_terminal_status ||
+            target.status == StepStatus::Completing ||
+            IsFinishedStepStatus(target.status)) {
+          return;
+        }
+        const auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
+        const bool non_normal = target.cancel_requested.has_value() &&
+                                is_non_normal_cancel(*target.cancel_requested);
+        target.pending_terminal_status = StepInstance::PendingTerminalStatus{
+            .final_status = non_normal ? crane::grpc::JobStatus::Cancelled
+                                       : crane::grpc::JobStatus::Completed,
+            .exit_code = non_normal ? ExitCode::EC_TERMINATED : 0U,
+            .reason =
+                non_normal
+                    ? "Step cancelled before supervisor startup"
+                    : "Step terminated normally before supervisor startup",
+            .timestamp = now};
+        target.status = StepStatus::Completing;
+        if (!target.silent_cleanup) {
+          g_ctld_client->StepStatusChangeAsync(StepStatusChangeQueueElem{
+              .job_id = elem.job_id,
+              .step_id = target.step_id,
+              .new_status = StepStatus::Completing,
+              .exit_code = target.pending_terminal_status->exit_code,
+              .timestamp = now});
+        }
+      };
+
+      auto& step = job_instance->step_map.at(elem.step_id);
+      const bool pre_start_cancel_ready =
+          !step->initialization_pending && step->err_before_supv_start &&
+          step->supv_pid <= 0 && step->status == StepStatus::Configuring;
+      const bool step_is_completing_or_finished =
+          step->status == StepStatus::Completing ||
+          IsFinishedStepStatus(step->status);
+      if (step->initialization_pending ||
+          (!pre_start_cancel_ready && !step_is_completing_or_finished &&
+           step->status != StepStatus::Running &&
+           step->status != StepStatus::Starting)) {
+        record_cancel(*step, elem.terminate_source);
+        if (terminate_job) {
+          for (auto& [id, child] : job_instance->step_map) {
+            if (id == kDaemonStepId) continue;
+            if (child->status != StepStatus::Completing &&
+                !IsFinishedStepStatus(child->status))
+              record_cancel(*child, elem.terminate_source);
+          }
+        }
+        elem.cancel_recorded = true;
         not_ready_elems.emplace_back(std::move(elem));
         CRANE_DEBUG(
             "[Step #{}.{}] Step not running/starting, current: {}, cannot "
@@ -2521,9 +2746,23 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
             elem.job_id, elem.step_id, step->status);
         continue;
       }
+      if (step_is_completing_or_finished &&
+          (!terminate_job || job_instance->step_map.size() <= 1)) {
+        CRANE_DEBUG(
+            "[Step #{}.{}] Step is already {}, terminate request is "
+            "idempotently complete.",
+            elem.job_id, elem.step_id, step->status);
+        continue;
+      }
+      if (!terminate_job && pre_start_cancel_ready) {
+        record_cancel(*step, elem.terminate_source);
+        report_pre_start_cancel(*step);
+        continue;
+      }
 
       std::set<step_id_t> terminate_step_ids;
       if (terminate_job) {
+        record_cancel(*step, elem.terminate_source);
         terminate_step_ids = job_instance->step_map | std::views::keys |
                              std::ranges::to<std::set>();
       } else {
@@ -2547,19 +2786,30 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
           std::ranges::any_of(job_instance->step_map, [](const auto& entry) {
             return entry.first != kDaemonStepId &&
                    (entry.second->initialization_pending ||
-                    entry.second->status == StepStatus::Configuring);
+                    (entry.second->status == StepStatus::Configuring &&
+                     !entry.second->err_before_supv_start));
           });
       for (auto step_id : terminate_step_ids) {
         auto& step_instance = job_instance->step_map.at(step_id);
         if (step_instance->initialization_pending ||
-            step_instance->status == StepStatus::Configuring ||
-            (step_id == kDaemonStepId && retry_job_termination))
+            (step_instance->status == StepStatus::Configuring &&
+             !step_instance->err_before_supv_start)) {
+          record_cancel(*step_instance, elem.terminate_source);
           continue;
+        }
+        if (step_id == kDaemonStepId && retry_job_termination) continue;
+        if (elem.terminated_steps.contains(step_id)) continue;
         if (step_instance->status == StepStatus::Completing ||
             IsFinishedStepStatus(step_instance->status))
           continue;
-        if (!step_instance->IsDaemonStep())
-          step_instance->termination_started = true;
+        record_cancel(*step_instance, elem.terminate_source);
+        if (step_instance->err_before_supv_start &&
+            step_instance->supv_pid <= 0 &&
+            step_instance->status == StepStatus::Configuring) {
+          report_pre_start_cancel(*step_instance);
+          elem.terminated_steps.insert(step_id);
+          continue;
+        }
         auto stub = step_instance->supervisor_stub;
         if (!stub) {
           CRANE_ERROR("[Step #{}.{}] Supervisor stub is null when terminating",
@@ -2567,9 +2817,11 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
           SendCompletingAndTerminal_(
               elem.job_id, step_id, StepStatus::Failed, ExitCode::EC_RPC_ERR,
               "Supervisor stub is null when terminating");
+          elem.terminated_steps.insert(step_id);
           continue;
         }
-        auto err = stub->TerminateStep(elem.terminate_source);
+        auto err = stub->TerminateStep(
+            step_instance->cancel_requested.value_or(elem.terminate_source));
         if (err != CraneErrCode::SUCCESS) {
           // Supervisor dead for some reason.
           CRANE_ERROR("[Step #{}.{}] Failed to terminate.", elem.job_id,
@@ -2578,9 +2830,13 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
               elem.job_id, step_id, crane::grpc::JobStatus::Cancelled,
               ExitCode::EC_TERMINATED, "Terminated failed.");
         }
+        elem.terminated_steps.insert(step_id);
         CRANE_TRACE("[Step #{}.{}] Terminated.", elem.job_id, step_id);
       }
-      if (retry_job_termination) not_ready_elems.emplace_back(std::move(elem));
+      if (retry_job_termination) {
+        elem.cancel_recorded = true;
+        not_ready_elems.emplace_back(std::move(elem));
+      }
     }
   }
   m_step_terminate_queue_.enqueue_bulk(
@@ -2665,7 +2921,12 @@ void JobManager::EvCleanFreeJobsQueueCb_() {
 
 void JobManager::EvCleanFreeStepsQueueCb_() {
   FreeStepElem elem;
-  std::vector<StepInstance*> steps_to_shutdown;
+  struct ShutdownTarget {
+    StepInstance* step;
+    std::shared_ptr<SupervisorStub> stub;
+    crane::grpc::TerminateSource terminate_source;
+  };
+  std::vector<ShutdownTarget> steps_to_shutdown;
   {
     std::vector<StepInstance*> steps_to_free;
     absl::flat_hash_set<StepKey> steps_to_free_keys;
@@ -2707,36 +2968,59 @@ void JobManager::EvCleanFreeStepsQueueCb_() {
             elem.job_id, elem.step_id);
         continue;
       }
-      if (step->supv_pid <= 0 && !step->pending_terminal_status) {
-        const auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-        step->pending_terminal_status = StepInstance::PendingTerminalStatus{
-            .final_status = StepStatus::Completed,
-            .exit_code = 0,
-            .reason = "Allocation released before supervisor startup",
-            .timestamp = now};
-        // A child skipped because its daemon failed did not execute
-        // successfully. Keep the daemon's result, unless initialization has
-        // already supplied the child's own terminal result above.
-        auto daemon = job->step_map.find(kDaemonStepId);
-        if (!step->IsDaemonStep() && daemon != job->step_map.end() &&
-            daemon->second->free_requested &&
-            daemon->second->pending_terminal_status &&
+      auto daemon = job->step_map.find(kDaemonStepId);
+      std::optional<StepInstance::PendingTerminalStatus> child_daemon_failure;
+      if (!step->IsDaemonStep() && daemon != job->step_map.end()) {
+        if (daemon->second->silent_cleanup) step->silent_cleanup = true;
+        if (daemon->second->pending_terminal_status.has_value() &&
             daemon->second->pending_terminal_status->final_status !=
                 StepStatus::Completed) {
-          step->pending_terminal_status =
-              daemon->second->pending_terminal_status;
+          child_daemon_failure = daemon->second->pending_terminal_status;
+        }
+      }
+      if (step->supv_pid <= 0 && !step->pending_terminal_status) {
+        const auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
+        auto is_cancel =
+            [](const std::optional<crane::grpc::TerminateSource>& source) {
+              return source.has_value() &&
+                     *source != crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
+            };
+        if (is_cancel(step->cancel_requested)) {
+          step->pending_terminal_status = StepInstance::PendingTerminalStatus{
+              .final_status = StepStatus::Cancelled,
+              .exit_code = ExitCode::EC_TERMINATED,
+              .reason = "Step cancelled before supervisor startup",
+              .timestamp = now};
+        } else if (child_daemon_failure.has_value()) {
+          // A child skipped because its daemon failed did not execute
+          // successfully. Keep the daemon's result, unless initialization has
+          // already supplied the child's own terminal result above.
+          step->pending_terminal_status = child_daemon_failure;
+        } else if (!step->IsDaemonStep() && daemon != job->step_map.end() &&
+                   is_cancel(daemon->second->cancel_requested)) {
+          step->pending_terminal_status = StepInstance::PendingTerminalStatus{
+              .final_status = StepStatus::Cancelled,
+              .exit_code = ExitCode::EC_TERMINATED,
+              .reason = "Job cancelled before supervisor startup",
+              .timestamp = now};
+        } else {
+          step->pending_terminal_status = StepInstance::PendingTerminalStatus{
+              .final_status = StepStatus::Completed,
+              .exit_code = 0,
+              .reason = "Allocation released before supervisor startup",
+              .timestamp = now};
         }
         step->status = StepStatus::Completing;
         if (!step->silent_cleanup) {
           // No supervisor will announce completion. Send cleanup intent on
           // this event-loop turn, before the poller can send the terminal.
           // A terminal-only report cannot release a Configuring step in Ctld.
-          g_ctld_client->StepStatusChangeAsync(
-              StepStatusChangeQueueElem{.job_id = elem.job_id,
-                                        .step_id = elem.step_id,
-                                        .new_status = StepStatus::Completing,
-                                        .exit_code = 0,
-                                        .timestamp = now});
+          g_ctld_client->StepStatusChangeAsync(StepStatusChangeQueueElem{
+              .job_id = elem.job_id,
+              .step_id = elem.step_id,
+              .new_status = StepStatus::Completing,
+              .exit_code = step->pending_terminal_status->exit_code,
+              .timestamp = now});
         }
       }
       if (step->IsDaemonStep()) {
@@ -2785,11 +3069,18 @@ void JobManager::EvCleanFreeStepsQueueCb_() {
             .epilog_env = job->GetJobEnvMap(),
             .job_cgroup = std::move(job->cgroup)};
         step->daemon_job_cleanup = std::move(cleanup_ctx);
+        if (!IsFinishedStepStatus(step->status)) {
+          step->status = StepStatus::Completing;
+        }
         steps_to_free.emplace_back(step.get());
         steps_to_free_keys.insert(key);
         continue;
       }
 
+      if (child_daemon_failure && !step->pending_terminal_status &&
+          !IsFinishedStepStatus(step->status) && !step->daemon_failure) {
+        step->daemon_failure = child_daemon_failure;
+      }
       steps_to_free.emplace_back(step.release());
       steps_to_free_keys.insert(key);
       job->step_map.erase(elem.step_id);
@@ -2811,15 +3102,22 @@ void JobManager::EvCleanFreeStepsQueueCb_() {
           (step->status == StepStatus::Completing ||
            IsFinishedStepStatus(step->status)))
         continue;
-      steps_to_shutdown.emplace_back(step);
+      steps_to_shutdown.push_back(
+          ShutdownTarget{.step = step,
+                         .stub = step->supervisor_stub,
+                         .terminate_source = step->cancel_requested.value_or(
+                             crane::grpc::TerminateSource::
+                                 TERMINATE_SOURCE_NORMAL_COMPLETION)});
     }
   }
 
   if (steps_to_shutdown.empty()) return;
   std::latch shutdown_latch(steps_to_shutdown.size());
 
-  for (auto* step : steps_to_shutdown) {
-    auto stub = step->supervisor_stub;
+  for (auto& target : steps_to_shutdown) {
+    auto* step = target.step;
+    auto stub = std::move(target.stub);
+    const auto terminate_source = target.terminate_source;
     if (!stub) {
       CRANE_ERROR("[Step #{}.{}] Supervisor stub is null when terminating",
                   step->job_id, step->step_id);
@@ -2827,26 +3125,26 @@ void JobManager::EvCleanFreeStepsQueueCb_() {
       continue;
     }
 
-    g_thread_pool->detach_task([step, stub = std::move(stub), &shutdown_latch] {
-      CraneErrCode err;
-      if (step->IsDaemonStep()) {
-        CRANE_TRACE("[Step #{}.{}] Shutting down daemon supervisor.",
-                    step->job_id, step->step_id);
-        err = stub->ShutdownSupervisor();
-      } else {
-        CRANE_TRACE(
-            "[Step #{}.{}] Terminating non-daemon supervisor for "
-            "cleanup.",
-            step->job_id, step->step_id);
-        err = stub->TerminateStep(
-            crane::grpc::TerminateSource::TERMINATE_SOURCE_NORMAL_COMPLETION);
-      }
-      if (err != CraneErrCode::SUCCESS) {
-        CRANE_ERROR("[Step #{}.{}] Failed to terminate supervisor.",
-                    step->job_id, step->step_id);
-      }
-      shutdown_latch.count_down();
-    });
+    g_thread_pool->detach_task(
+        [step, stub = std::move(stub), terminate_source, &shutdown_latch] {
+          CraneErrCode err;
+          if (step->IsDaemonStep()) {
+            CRANE_TRACE("[Step #{}.{}] Shutting down daemon supervisor.",
+                        step->job_id, step->step_id);
+            err = stub->ShutdownSupervisor();
+          } else {
+            CRANE_TRACE(
+                "[Step #{}.{}] Terminating non-daemon supervisor for "
+                "cleanup.",
+                step->job_id, step->step_id);
+            err = stub->TerminateStep(terminate_source);
+          }
+          if (err != CraneErrCode::SUCCESS) {
+            CRANE_ERROR("[Step #{}.{}] Failed to terminate supervisor.",
+                        step->job_id, step->step_id);
+          }
+          shutdown_latch.count_down();
+        });
   }
   shutdown_latch.wait();
 }
