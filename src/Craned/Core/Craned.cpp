@@ -1635,11 +1635,6 @@ void GlobalVariableInit() {
   g_server = std::make_unique<Craned::CranedServer>(g_config.ListenConf);
 
   g_job_mgr = std::make_unique<Craned::JobManager>();
-  g_job_mgr->SetSigintCallback([] {
-    g_server->Shutdown();
-    g_craned_for_pam_server->Shutdown();
-    CRANE_INFO("Grpc Server Shutdown() was called.");
-  });
 
   g_ctld_client_sm = std::make_unique<Craned::CtldClientStateMachine>();
   g_ctld_client = std::make_unique<Craned::CtldClient>();
@@ -1705,6 +1700,13 @@ void GlobalVariableInit() {
   g_craned_for_pam_server =
       std::make_unique<Craned::CranedForPamServer>(g_config.ListenConf);
 
+  g_job_mgr->Start([] {
+    g_ctld_client_sm->StopRegistration();
+    g_server->Shutdown();
+    g_craned_for_pam_server->Shutdown();
+    CRANE_INFO("Grpc Server Shutdown() was called.");
+  });
+
   // Make sure all grpc server is ready to receive requests.
   std::this_thread::sleep_for(1000ms);
 }
@@ -1716,23 +1718,14 @@ void WaitForStopAndDoGvarFini() {
    */
   g_server->Wait();
 
-  /*
-   * No more status change from supervisor, clean up CtldClient, stop register
-   * this craned
-   */
-  g_ctld_client->Shutdown();
   g_craned_for_pam_server->Wait();
   g_ctld_client_sm->Shutdown();
-  g_ctld_client->Wait();
-
-  /* Called from
-   * PAM_SERVER, G_SERVER
-   * CtldClient: ActionConfigureCb
-   */
   g_job_mgr->Wait();
 
-  // The controller client can still have callbacks queued on the thread pool.
+  // Let queued callbacks finish reporting step status before the final send.
   g_thread_pool->wait();
+  g_ctld_client->Shutdown();
+  g_ctld_client->Wait();
 
   g_server.reset();
   g_craned_for_pam_server.reset();

@@ -21,6 +21,7 @@
 #include "CranedPublicDefs.h"
 // Precompiled header comes first.
 
+#include "absl/functional/function_ref.h"
 #include "protos/Crane.grpc.pb.h"
 
 namespace Craned {
@@ -36,6 +37,8 @@ class CtldClientStateMachine {
  public:
   CtldClientStateMachine();
   ~CtldClientStateMachine();
+  void StopRegistration();
+  std::optional<Status> RunRegistrationRpc(absl::FunctionRef<Status()> rpc);
   void Shutdown();
   CtldClientStateMachine(CtldClientStateMachine const&) = delete;
   CtldClientStateMachine& operator=(CtldClientStateMachine const&) = delete;
@@ -88,6 +91,8 @@ class CtldClientStateMachine {
   bool IsReadyNow();
 
  private:
+  friend class CtldClientShutdownTest;
+
   enum class State : uint8_t {
     DISCONNECTED = 0,
     REQUESTING_CONFIG,
@@ -143,6 +148,9 @@ class CtldClientStateMachine {
       m_last_op_time_ ABSL_GUARDED_BY(m_mtx_){std::nullopt};
 
   absl::Mutex m_mtx_;
+  // Serialize shutdown with registration RPCs already queued on the pool.
+  absl::Mutex m_registration_rpc_mtx_;
+  std::atomic_bool m_registration_stopped_{false};
   std::atomic_bool m_stopping_{false};
 
   std::thread m_uvw_thread_;
@@ -218,6 +226,8 @@ class CtldClient {
   [[nodiscard]] CranedId GetCranedId() const { return m_craned_id_; };
 
  private:
+  friend class CtldClientShutdownTest;
+
   bool RequestConfigFromCtld_(RegToken const& token);
 
   bool CranedRegister_(
@@ -236,6 +246,8 @@ class CtldClient {
 
   absl::Mutex m_step_status_change_mtx_;
 
+  bool m_accept_status_changes_ ABSL_GUARDED_BY(m_step_status_change_mtx_){
+      true};
   std::list<StepStatusChangeQueueElem> m_step_status_change_list_
       ABSL_GUARDED_BY(m_step_status_change_mtx_);
 
