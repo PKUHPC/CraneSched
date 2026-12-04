@@ -81,6 +81,7 @@ struct JobInD {
   absl::flat_hash_map<step_id_t, std::unique_ptr<StepInstance>> step_map;
 
   bool is_prolog_run{false};
+  bool suspended{false};
 
   EnvMap GetJobEnvMap();
 };
@@ -148,6 +149,8 @@ class JobManager {
   std::map<job_id_t, std::map<step_id_t, StepStatus>> GetAllocatedJobSteps();
 
   std::vector<step_id_t> GetAllocatedJobSteps(job_id_t job_id);
+
+  CraneErrCode PrepareStepTermination(job_id_t job_id, step_id_t step_id);
 
   CraneErrCode SuspendJobByCgroup(job_id_t job_id);
 

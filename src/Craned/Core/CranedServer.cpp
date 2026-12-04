@@ -669,6 +669,17 @@ grpc::Status CranedServiceImpl::ExecInContainerStep(
   return Status::OK;
 }
 
+grpc::Status CranedServiceImpl::PrepareStepTermination(
+    grpc::ServerContext *context,
+    const crane::grpc::PrepareStepTerminationRequest *request,
+    crane::grpc::PrepareStepTerminationReply *response) {
+  if (!g_server->ReadyFor(RequestSource::SUPERVISOR))
+    return Status{grpc::StatusCode::UNAVAILABLE, "CranedServer is not ready"};
+  response->set_code(
+      g_job_mgr->PrepareStepTermination(request->job_id(), request->step_id()));
+  return Status::OK;
+}
+
 grpc::Status CranedServiceImpl::StepStatusChange(
     grpc::ServerContext *context,
     const crane::grpc::StepStatusChangeRequest *request,

@@ -134,6 +134,8 @@ message InitSupervisorRequest {
   }
   map<string, BpfDeviceIndices> bpf_device_indices = 35;
 
+  optional uint32 kill_wait_seconds = 36;
+
   bool tracing_enabled = 41;
   optional string traceparent = 42;  // W3C traceparent for distributed tracing
   string trace_level = 43;
@@ -166,11 +168,14 @@ message CheckStatusReply {
   int32 supervisor_pid = 3;
   JobStatus status = 4;
   bool ok = 5;
+  bool termination_started = 6;
 }
 
 message ChangeStepTimeConstraintRequest {
   optional int64 time_limit_seconds = 1;
   optional int64 deadline_time = 2;
+  bool suspend_timer = 3;
+  string suspend_token = 4;
 }
 
 message ChangeStepTimeConstraintReply {

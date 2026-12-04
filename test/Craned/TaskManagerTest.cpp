@@ -6,6 +6,7 @@
 // CRI signal enums must be included before system signal macros.
 
 #include <grp.h>
+#include <grpcpp/server_builder.h>
 #include <gtest/gtest.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
@@ -879,5 +880,434 @@ TEST_F(OomTerminationTest, OldKernelNotificationHandlesShellExitZero) {
 }
 
 }  // namespace
+
+namespace {
+
+// Use the real StepInstance termination state with a controllable clock. This
+// catches premature SIGKILL, renewed grace periods and loss of timeout causes.
+TEST(StepTermination, BatchAndInteractiveShareGracePeriodAndPreserveCause) {
+  for (bool interactive : {false, true}) {
+    for (auto cause :
+         {TaskFinalizeCause::CANCELLED_BY_USER, TaskFinalizeCause::TIMEOUT,
+          TaskFinalizeCause::DEADLINE}) {
+      SCOPED_TRACE(static_cast<int>(cause));
+      SCOPED_TRACE(interactive);
+      StepToSupv spec;
+      spec.set_type(interactive ? crane::grpc::Interactive
+                                : crane::grpc::Batch);
+      if (interactive)
+        spec.mutable_interactive_meta()->set_interactive_type(
+            crane::grpc::Crun);
+      StepInstance step(spec);
+      auto task = std::make_unique<ResidualTask>(&step, 0);
+      auto& process = *task;
+      step.AddTaskInstance(0, std::move(task));
+      const auto start = std::chrono::steady_clock::now();
+
+      ASSERT_TRUE(step.BeginTermination(cause, 30, start));
+      EXPECT_EQ(process.signals, (std::vector<int>{SIGCONT, SIGTERM}));
+      EXPECT_EQ(process.GetFinalInfo()->cause, cause);
+      step.CheckTermination(start + 29999ms);
+      EXPECT_EQ(process.signals, (std::vector<int>{SIGCONT, SIGTERM}));
+
+      // Neither a retry nor a different terminating cause extends the wait
+      // or changes the reason already being acted on.
+      EXPECT_FALSE(step.BeginTermination(TaskFinalizeCause::CANCELLED_BY_USER,
+                                         60, start + 29s));
+      EXPECT_FALSE(
+          step.BeginTermination(TaskFinalizeCause::TIMEOUT, 60, start + 29s));
+      EXPECT_EQ(process.GetFinalInfo()->cause, cause);
+      step.CheckTermination(start + 30s);
+      step.CheckTermination(start + 90s);
+      EXPECT_EQ(process.signals, (std::vector<int>{SIGCONT, SIGTERM, SIGKILL}));
+      EXPECT_EQ(process.GetFinalInfo()->cause, cause);
+    }
+  }
+}
+
+TEST(StepTermination, SkipsExitedTasksAndOnlyEscalatesRemainingProcesses) {
+  StepToSupv spec;
+  spec.set_type(crane::grpc::Batch);
+  StepInstance step(spec);
+  auto first = std::make_unique<ResidualTask>(&step, 0);
+  auto second = std::make_unique<ResidualTask>(&step, 1);
+  auto already_exited = std::make_unique<ResidualTask>(&step, 2);
+  auto& a = *first;
+  auto& b = *second;
+  auto& finished = *already_exited;
+  finished.GetFinalInfo()->raw_exit = TaskExitInfo{.value = 7};
+  step.AddTaskInstance(0, std::move(first));
+  step.AddTaskInstance(1, std::move(second));
+  step.AddTaskInstance(2, std::move(already_exited));
+  const auto start = std::chrono::steady_clock::now();
+
+  ASSERT_TRUE(step.BeginTermination(TaskFinalizeCause::TIMEOUT, 10, start));
+  a.GetFinalInfo()->raw_exit = TaskExitInfo{.value = 0};
+  step.CheckTermination(start + 10s);
+  EXPECT_EQ(a.signals, (std::vector<int>{SIGCONT, SIGTERM}));
+  EXPECT_EQ(a.GetFinalInfo()->cause, TaskFinalizeCause::TIMEOUT);
+  EXPECT_EQ(b.signals, (std::vector<int>{SIGCONT, SIGTERM, SIGKILL}));
+  EXPECT_TRUE(finished.signals.empty());
+  EXPECT_EQ(finished.GetFinalInfo()->cause, TaskFinalizeCause::TIMEOUT);
+  EXPECT_EQ(finished.GetFinalInfo()->raw_exit->value, 7);
+}
+
+TEST(StepTermination, SuccessfulEarlyExitCancelsEscalation) {
+  StepToSupv spec;
+  spec.set_type(crane::grpc::Batch);
+  StepInstance step(spec);
+  auto task = std::make_unique<ResidualTask>(&step, 0);
+  auto& process = *task;
+  step.AddTaskInstance(0, std::move(task));
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(
+      step.BeginTermination(TaskFinalizeCause::CANCELLED_BY_USER, 30, start));
+  process.GetFinalInfo()->raw_exit = TaskExitInfo{.value = 0};
+  step.CheckTermination(start + 1s);
+  step.CheckTermination(start + 30s);
+  EXPECT_EQ(process.signals, (std::vector<int>{SIGCONT, SIGTERM}));
+  EXPECT_EQ(process.GetFinalInfo()->cause,
+            TaskFinalizeCause::CANCELLED_BY_USER);
+  // Cleanup may remove tasks before any further timer callback.
+  step.RemoveTaskInstance(0);
+  step.CheckTermination(start + 60s);
+}
+
+TEST(StepTermination, MinimumGraceAndSignalFailureStillReachSigkill) {
+  for (uint32_t seconds : {0U, 4U, 5U, 60U}) {
+    SCOPED_TRACE(seconds);
+    StepToSupv spec;
+    StepInstance step(spec);
+    auto task = std::make_unique<ResidualTask>(&step, 0);
+    auto& process = *task;
+    process.result = CraneErrCode::ERR_GENERIC_FAILURE;
+    step.AddTaskInstance(0, std::move(task));
+    const auto start = std::chrono::steady_clock::now();
+    const auto wait = seconds < 5 ? 5s : std::chrono::seconds(seconds);
+    ASSERT_TRUE(step.BeginTermination(TaskFinalizeCause::CANCELLED_BY_USER,
+                                      seconds, start));
+    step.CheckTermination(start + wait - 1ms);
+    EXPECT_EQ(process.signals, (std::vector<int>{SIGCONT, SIGTERM}));
+    process.result = CraneErrCode::SUCCESS;
+    step.CheckTermination(start + wait);
+    EXPECT_EQ(process.signals, (std::vector<int>{SIGCONT, SIGTERM, SIGKILL}));
+  }
+}
+
+class NonProcessTerminationTask : public ResidualTask {
+ public:
+  using ResidualTask::ResidualTask;
+  std::optional<TaskExecId> GetExecId() const override { return exec_id; }
+  std::optional<TaskExecId> exec_id;
+};
+
+class LingeringTerminationTask : public ResidualTask {
+ public:
+  using ResidualTask::ResidualTask;
+  bool HasLiveProcesses() const override {
+    return ResidualTask::HasLiveProcesses() || lingering_process;
+  }
+
+  bool lingering_process{false};
+};
+
+TEST(StepTermination, MainExitDoesNotShortenGraceForLingeringProcesses) {
+  StepToSupv spec;
+  spec.set_type(crane::grpc::Batch);
+  StepInstance step(spec);
+  auto task = std::make_unique<LingeringTerminationTask>(&step, 0);
+  auto& process = *task;
+  step.AddTaskInstance(0, std::move(task));
+  const auto start = std::chrono::steady_clock::now();
+
+  ASSERT_TRUE(step.BeginTermination(TaskFinalizeCause::TIMEOUT, 30, start));
+  process.GetFinalInfo()->raw_exit = TaskExitInfo{.value = 0};
+  process.lingering_process = true;
+
+  step.CheckTermination(start + 29s);
+  EXPECT_TRUE(step.IsWaitingForTermination());
+  EXPECT_EQ(process.signals, (std::vector<int>{SIGCONT, SIGTERM}));
+  step.CheckTermination(start + 30s);
+  EXPECT_FALSE(step.IsWaitingForTermination());
+  EXPECT_EQ(process.signals, (std::vector<int>{SIGCONT, SIGTERM, SIGKILL}));
+}
+
+TEST(StepTermination, EmptyAllocationDoesNotNeedSignalsOrGrace) {
+  StepToSupv spec;
+  StepInstance step(spec);
+  auto task = std::make_unique<NonProcessTerminationTask>(&step, 0);
+  auto& process = *task;
+  step.AddTaskInstance(0, std::move(task));
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(step.BeginTermination(TaskFinalizeCause::TIMEOUT, 30, start));
+  step.CheckTermination(start + 60s);
+  EXPECT_TRUE(process.signals.empty());
+  EXPECT_FALSE(step.IsWaitingForTermination());
+  EXPECT_EQ(process.GetFinalInfo()->cause, TaskFinalizeCause::TIMEOUT);
+}
+
+TEST(StepTermination,
+     PendingRegistrationPreservesFirstCauseAndStartsGraceOnAck) {
+  StepToSupv spec;
+  StepInstance step(spec);
+  auto task = std::make_unique<ResidualTask>(&step, 0);
+  auto& process = *task;
+  step.AddTaskInstance(0, std::move(task));
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(step.RequestTermination(TaskFinalizeCause::TIMEOUT),
+            TaskFinalizeCause::TIMEOUT);
+  EXPECT_TRUE(step.IsTerminating());
+  EXPECT_FALSE(step.HasStartedTermination());
+  EXPECT_FALSE(step.IsWaitingForTermination());
+  EXPECT_EQ(step.RequestTermination(TaskFinalizeCause::CANCELLED_BY_USER),
+            TaskFinalizeCause::TIMEOUT);
+  step.CheckTermination(start + 30s);
+  EXPECT_TRUE(process.signals.empty());
+  ASSERT_TRUE(step.BeginTermination(TaskFinalizeCause::CANCELLED_BY_USER, 5,
+                                    start + 30s));
+  EXPECT_EQ(process.GetFinalInfo()->cause, TaskFinalizeCause::TIMEOUT);
+  step.CheckTermination(start + 34999ms);
+  EXPECT_EQ(process.signals, (std::vector<int>{SIGCONT, SIGTERM}));
+  step.CheckTermination(start + 35s);
+  EXPECT_EQ(process.signals, (std::vector<int>{SIGCONT, SIGTERM, SIGKILL}));
+}
+
+TEST(StepTermination, RetriesFailedSigkillWithoutRenewingGrace) {
+  StepToSupv spec;
+  StepInstance step(spec);
+  auto task = std::make_unique<ResidualTask>(&step, 0);
+  auto& process = *task;
+  step.AddTaskInstance(0, std::move(task));
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(step.BeginTermination(TaskFinalizeCause::TIMEOUT, 5, start));
+  process.result = CraneErrCode::ERR_GENERIC_FAILURE;
+  step.CheckTermination(start + 5s);
+  EXPECT_TRUE(step.IsWaitingForTermination());
+  EXPECT_FALSE(step.BeginTermination(TaskFinalizeCause::CANCELLED_BY_USER, 30,
+                                     start + 5100ms));
+  process.result = CraneErrCode::SUCCESS;
+  step.CheckTermination(start + 5200ms);
+  step.CheckTermination(start + 5400ms);
+  EXPECT_EQ(process.signals,
+            (std::vector<int>{SIGCONT, SIGTERM, SIGKILL, SIGKILL}));
+  EXPECT_FALSE(step.IsWaitingForTermination());
+  EXPECT_EQ(process.GetFinalInfo()->cause, TaskFinalizeCause::TIMEOUT);
+}
+
+}  // namespace
+
+// A local CRI endpoint verifies the actual request and cleanup lifecycle
+// without requiring a container runtime or spending the configured grace
+// period.
+class ContainerTerminationTest : public ::testing::Test {
+ protected:
+  class RuntimeService : public cri::api::RuntimeService::Service {
+   public:
+    grpc::Status StopContainer(grpc::ServerContext* context,
+                               const cri::api::StopContainerRequest* request,
+                               cri::api::StopContainerResponse*) override {
+      timeouts.push_back(request->timeout());
+      rpc_budget = context->deadline() - std::chrono::system_clock::now();
+      return fail_stop
+                 ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "stop failed")
+                 : grpc::Status::OK;
+    }
+    grpc::Status RemoveContainer(grpc::ServerContext*,
+                                 const cri::api::RemoveContainerRequest*,
+                                 cri::api::RemoveContainerResponse*) override {
+      ++remove_calls;
+      return fail_remove
+                 ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "remove failed")
+                 : grpc::Status::OK;
+    }
+    std::vector<int64_t> timeouts;
+    std::chrono::system_clock::duration rpc_budget{};
+    int remove_calls{0};
+    bool fail_stop{false};
+    bool fail_remove{false};
+  } service_;
+
+  void SetUp() override {
+    original_container_ = g_config.Container;
+    original_kill_wait_ = g_config.KillWaitSec;
+    std::string pattern = "/tmp/crane-termination-XXXXXX";
+    ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+    directory_ = pattern;
+    const auto endpoint = "unix:" + (directory_ / "cri.sock").string();
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials());
+    builder.RegisterService(&service_);
+    server_ = builder.BuildAndStart();
+    ASSERT_NE(server_, nullptr);
+    g_config.Container.Enabled = true;
+    g_config.Container.RuntimeEndpoint = endpoint;
+    g_config.Container.ImageEndpoint = endpoint;
+    g_config.Container.CriRequestTimeout = 1s;
+    g_config.KillWaitSec = 30;
+    StepToSupv spec;
+    step_ = std::make_unique<StepInstance>(spec);
+    ASSERT_EQ(step_->InitCriClient(), CraneErrCode::SUCCESS);
+  }
+
+  void TearDown() override {
+    step_.reset();
+    if (server_) server_->Shutdown();
+    if (!directory_.empty()) std::filesystem::remove_all(directory_);
+    g_config.Container = original_container_;
+    g_config.KillWaitSec = original_kill_wait_;
+  }
+
+  std::unique_ptr<ContainerInstance> MakeContainer(TaskFinalizeCause cause) {
+    auto container = std::make_unique<ContainerInstance>(step_.get(), 0);
+    container->m_container_id_ = "container-id";
+    container->GetFinalInfo()->cause = cause;
+    return container;
+  }
+
+  decltype(g_config.Container) original_container_;
+  uint32_t original_kill_wait_{};
+  std::filesystem::path directory_;
+  std::unique_ptr<grpc::Server> server_;
+  std::unique_ptr<StepInstance> step_;
+};
+
+TEST_F(ContainerTerminationTest,
+       CancelAndLimitsShareGraceAndCleanupIsIdempotent) {
+  for (auto cause : {TaskFinalizeCause::CANCELLED_BY_USER,
+                     TaskFinalizeCause::TIMEOUT, TaskFinalizeCause::DEADLINE}) {
+    SCOPED_TRACE(static_cast<int>(cause));
+    service_.timeouts.clear();
+    service_.remove_calls = 0;
+    auto container = MakeContainer(cause);
+    ASSERT_EQ(container->Kill(SIGTERM), CraneErrCode::SUCCESS);
+    EXPECT_EQ(service_.timeouts, (std::vector<int64_t>{30}));
+    EXPECT_GT(service_.rpc_budget, 30s);
+    ASSERT_EQ(container->Cleanup(), CraneErrCode::SUCCESS);
+    EXPECT_EQ(service_.timeouts.size(), 1);
+    EXPECT_EQ(service_.remove_calls, 1);
+    EXPECT_EQ(container->GetFinalInfo()->cause, cause);
+  }
+}
+
+TEST_F(ContainerTerminationTest, CleanupRetriesWithoutAnotherGracePeriod) {
+  auto container = MakeContainer(TaskFinalizeCause::TIMEOUT);
+  service_.fail_stop = true;
+  service_.fail_remove = true;
+  EXPECT_NE(container->Kill(SIGTERM), CraneErrCode::SUCCESS);
+  service_.fail_stop = false;
+  service_.fail_remove = false;
+  ASSERT_EQ(container->Cleanup(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(service_.timeouts, (std::vector<int64_t>{30, 0}));
+  EXPECT_EQ(service_.remove_calls, 2);
+}
+
+TEST_F(ContainerTerminationTest, TerminationPollRetriesFailedCriStop) {
+  auto container = MakeContainer(TaskFinalizeCause::DEADLINE);
+  auto& task = *container;
+  step_->AddTaskInstance(0, std::move(container));
+  const auto start = std::chrono::steady_clock::now();
+  service_.fail_stop = true;
+  service_.fail_remove = true;
+  ASSERT_TRUE(step_->BeginTermination(TaskFinalizeCause::DEADLINE, 30, start));
+  step_->CheckTermination(start + 29s);
+  EXPECT_EQ(service_.timeouts, (std::vector<int64_t>{30}));
+  step_->CheckTermination(start + 30s);
+  EXPECT_TRUE(step_->IsWaitingForTermination());
+  service_.fail_stop = false;
+  service_.fail_remove = false;
+  step_->CheckTermination(start + 30200ms);
+  step_->CheckTermination(start + 30400ms);
+  EXPECT_EQ(service_.timeouts, (std::vector<int64_t>{30, 0, 0}));
+  EXPECT_EQ(service_.remove_calls, 3);
+  EXPECT_FALSE(step_->IsWaitingForTermination());
+  EXPECT_EQ(task.GetFinalInfo()->cause, TaskFinalizeCause::DEADLINE);
+}
+
+class SuspendTimerTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    old_spec_ = g_config.StepSpec;
+    old_hooks_ = g_config.JobLifecycleHook;
+    g_config.JobLifecycleHook.Epilogs.clear();
+    g_config.StepSpec.Clear();
+    g_config.StepSpec.set_type(crane::grpc::Batch);
+    g_config.StepSpec.set_step_type(crane::grpc::PRIMARY);
+    g_config.StepSpec.mutable_start_time()->set_seconds(
+        absl::ToUnixSeconds(absl::Now()));
+    g_config.StepSpec.mutable_time_limit()->set_seconds(1000);
+    g_config.StepSpec.mutable_deadline_time()->set_seconds(
+        absl::ToUnixSeconds(absl::Now()) + 900);
+    manager_ = std::make_unique<TaskManager>();
+    manager_->m_step_.GotNewStatus(StepStatus::Starting);
+    manager_->m_step_.GotNewStatus(StepStatus::Running);
+  }
+  void TearDown() override {
+    if (manager_) {
+      manager_->Shutdown();
+      manager_.reset();
+    }
+    g_config.StepSpec = old_spec_;
+    g_config.JobLifecycleHook = old_hooks_;
+  }
+  void Change(std::optional<int64_t> limit, std::optional<int64_t> deadline,
+              bool suspend = false, const std::string& token = {}) {
+    auto future = manager_->ChangeStepTimeConstraintAsync(limit, deadline,
+                                                          suspend, token);
+    ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(future.get(), CraneErrCode::SUCCESS);
+  }
+  bool HasTimer() const {
+    return manager_->m_step_.termination_timer != nullptr;
+  }
+  const StepToSupv& Spec() const { return manager_->m_step_.GetStep(); }
+  std::unique_ptr<TaskManager> manager_;
+  StepToSupv old_spec_;
+  decltype(g_config.JobLifecycleHook) old_hooks_;
+};
+
+TEST_F(SuspendTimerTest, AbortRestoresCurrentConstraintsWithoutReplacingThem) {
+  const auto deadline = Spec().deadline_time().seconds();
+  Change(std::nullopt, std::nullopt, true, "attempt");
+  EXPECT_FALSE(HasTimer());
+  EXPECT_EQ(Spec().time_limit().seconds(), 1000);
+  EXPECT_EQ(Spec().deadline_time().seconds(), deadline);
+  // A concurrent operator update must survive rollback of suspend.
+  Change(500, deadline - 100);
+  Change(std::nullopt, std::nullopt, false, "attempt");
+  EXPECT_TRUE(HasTimer());
+  EXPECT_EQ(Spec().time_limit().seconds(), 500);
+  EXPECT_EQ(Spec().deadline_time().seconds(), deadline - 100);
+}
+
+TEST_F(SuspendTimerTest, AbortedRequestCannotDisableTimerWhenItArrivesLate) {
+  Change(std::nullopt, std::nullopt, false, "timed-out-attempt");
+  EXPECT_TRUE(HasTimer());
+  Change(std::nullopt, std::nullopt, true, "timed-out-attempt");
+  EXPECT_TRUE(HasTimer());
+  Change(std::nullopt, std::nullopt, true, "next-attempt");
+  EXPECT_FALSE(HasTimer());
+}
+
+TEST(CranedTerminationRegistration,
+     OldCranedDoesNotGrantUnprotectedTermination) {
+  std::string pattern = "/tmp/crane-registration-XXXXXX";
+  ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+  const std::filesystem::path directory(pattern);
+  const auto endpoint = "unix:" + (directory / "craned.sock").string();
+  crane::grpc::Craned::Service old_service;
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials());
+  builder.RegisterService(&old_service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  {
+    CranedClient client;
+    client.InitChannelAndStub(endpoint);
+    EXPECT_EQ(client.PrepareStepTermination(), CraneErrCode::ERR_RPC_FAILURE);
+    client.Shutdown();
+  }
+  server->Shutdown();
+  std::filesystem::remove_all(directory);
+}
 
 }  // namespace Craned::Supervisor

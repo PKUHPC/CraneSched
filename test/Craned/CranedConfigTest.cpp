@@ -49,6 +49,30 @@ TEST_F(CranedCompletionConfigTest, RejectsInvalidTimeoutWithFieldName) {
   }
 }
 
+TEST_F(CranedCompletionConfigTest, KillWaitDefaultsAndAcceptsBoundaries) {
+  ParseCranedConfig(YAML::Load("{}"));
+  EXPECT_EQ(g_config.CranedConf.KillWaitSec, 30U);
+  for (uint32_t seconds : {0U, 5U, 60U, 65533U}) {
+    ParseCranedConfig(
+        YAML::Load("Craned: {KillWait: " + std::to_string(seconds) + "}"));
+    EXPECT_EQ(g_config.CranedConf.KillWaitSec, seconds);
+  }
+}
+
+TEST_F(CranedCompletionConfigTest, RejectsInvalidKillWaitWithFieldName) {
+  for (const char* value : {"-1", "65534", "4294967296", "1.5", "invalid"}) {
+    SCOPED_TRACE(value);
+    EXPECT_EXIT(
+        {
+          spdlog::set_default_logger(spdlog::stderr_color_mt("killwait-test"));
+          ParseCranedConfig(
+              YAML::Load(std::string("Craned: {KillWait: ") + value + "}"));
+        },
+        ::testing::ExitedWithCode(1),
+        "Craned[.]KillWait must be an integer between 0 and 65533");
+  }
+}
+
 TEST(CranedStartupTest,
      RelativeLogPathSurvivesDirectorySetupAndWorkingDirectoryChange) {
   std::string pattern = "/tmp/crane-log-startup-XXXXXX";

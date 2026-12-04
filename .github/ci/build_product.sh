@@ -75,9 +75,12 @@ make -C go protos
 (cd go && go vet -mod=readonly ./...)
 make -C go test
 
-HTTPS_PROXY="$download_proxy" cmake --preset ci-debug
-cmake --build --preset ci-debug --target crane_unit_tests --parallel "${BUILD_JOBS:-16}"
-ctest --test-dir cmake-build-ci-debug --output-on-failure
+HTTPS_PROXY="$download_proxy" cmake --preset ci-debug -DCRANE_ENABLE_KERNEL_TESTS=ON
+cmake --build --preset ci-debug --target crane_unit_tests oom_cgroup_integration_test --parallel "${BUILD_JOBS:-16}"
+ctest --test-dir cmake-build-ci-debug --output-on-failure -LE kernel
+mkdir -p "$artifact_dir/native-tests"
+install -m 755 cmake-build-ci-debug/test/Craned/oom_cgroup_integration_test "$artifact_dir/native-tests/"
+printf 'CI_NATIVE_TEST_DIR=%s\n' "$artifact_dir/native-tests" >> "$GITHUB_ENV"
 cmake --build --preset ci-debug --parallel "${BUILD_JOBS:-16}"
 
 make -C go clean

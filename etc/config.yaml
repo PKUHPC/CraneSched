@@ -110,6 +110,9 @@ Craned:
   ThreadPoolSize: 0
   # Optional worker-local cgroup operation concurrency limit (0 = disabled)
   CgroupOpConcurrency: 0
+  # Grace period for user cancellation and time/deadline limits, in seconds.
+  # Range: 0-65533. Like Slurm, the effective minimum is 5 seconds.
+  KillWait: 30
   # Seconds to wait for a completing Supervisor to exit before SIGKILL.
   # Must be positive. A reported terminal status is preserved on timeout.
   SupervisorCompletionTimeout: 30

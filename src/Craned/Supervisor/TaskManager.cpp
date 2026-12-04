@@ -49,6 +49,17 @@
 namespace Craned::Supervisor {
 namespace {
 
+bool UsesKillWait_(TaskFinalizeCause cause) {
+  return cause == TaskFinalizeCause::CANCELLED_BY_USER ||
+         cause == TaskFinalizeCause::TIMEOUT ||
+         cause == TaskFinalizeCause::DEADLINE;
+}
+
+std::chrono::seconds KillWaitDuration_(uint32_t seconds) {
+  // Match Slurm's job/step termination path, including its minimum delay.
+  return std::chrono::seconds{std::max(seconds, 5U)};
+}
+
 template <typename SecurityContext>
 std::expected<void, std::string> SetContainerIdentity_(
     uid_t host_uid, std::span<const gid_t> host_gids,
@@ -602,8 +613,9 @@ bool StepInstance::AllTaskMainProcessesExited() const {
 }
 
 void StepInstance::CleanResidualProcesses() {
-  if (!IsCrun() || m_residual_processes_cleaned_ || AllTaskFinished() ||
-      !AllTaskMainProcessesExited())
+  if ((IsTerminating() && !HasStartedTermination()) ||
+      IsWaitingForTermination() || !IsCrun() || m_residual_processes_cleaned_ ||
+      AllTaskFinished() || !AllTaskMainProcessesExited())
     return;
 
   if (step_user_cg && step_user_cg->KillSubtree()) {
@@ -620,6 +632,95 @@ void StepInstance::CleanResidualProcesses() {
     }
   }
   m_residual_processes_cleaned_ = success;
+}
+
+TaskFinalizeCause StepInstance::RequestTermination(TaskFinalizeCause cause) {
+  if (!m_termination_cause_) {
+    CRANE_ASSERT(UsesKillWait_(cause));
+    m_termination_cause_ = cause;
+    for (const auto& [task_id, task] : m_task_map_)
+      task->GetFinalInfo()->cause = cause;
+  }
+  return *m_termination_cause_;
+}
+
+bool StepInstance::BeginTermination(TaskFinalizeCause cause,
+                                    uint32_t kill_wait_seconds,
+                                    std::chrono::steady_clock::time_point now) {
+  if (HasStartedTermination()) return false;
+  cause = RequestTermination(cause);
+  m_termination_started_ = true;
+
+  // SIGCONT does not thaw a freezer cgroup. Craned thaws suspended jobs before
+  // cancellation; the local time-limit/deadline path must do the same for any
+  // frozen task descendants before allowing their TERM handlers to run.
+  if (!g_config.JobCgStr.empty()) {
+    const auto job_cg_path =
+        (Common::CgConstant::kSystemCgPathPrefix /
+         Common::CgConstant::kRootCgNamePrefix / g_config.JobCgStr)
+            .string();
+    const bool root_ok = CgroupManager::ThawCgroupByPath(job_cg_path);
+    const bool children_ok = CgroupManager::ThawChildCgroupsByPath(job_cg_path);
+    if (!root_ok || !children_ok)
+      CRANE_WARN("[Step #{}.{}] Could not fully thaw job before termination.",
+                 job_id, step_id);
+  }
+
+  bool has_process = false;
+  for (const auto& [task_id, task] : m_task_map_) {
+    task->GetFinalInfo()->cause = cause;
+    auto exec_id = task->GetExecId();
+    if (!exec_id || !task->HasLiveProcesses()) continue;
+    has_process = true;
+    // CRI owns its graceful stop. While the task remains live, failures are
+    // retried at the shared deadline without granting another grace period.
+    // After an exit event, finalization performs best-effort cleanup.
+    if (std::holds_alternative<std::string>(*exec_id)) {
+      if (task->Kill(SIGTERM) == CraneErrCode::SUCCESS)
+        m_termination_killed_tasks_.insert(task_id);
+      continue;
+    }
+    for (int signal : {SIGCONT, SIGTERM}) {
+      if (task->Kill(signal) != CraneErrCode::SUCCESS) {
+        CRANE_WARN("[Task #{}] Failed to send termination signal {}.", task_id,
+                   signal);
+      }
+    }
+  }
+  if (has_process) {
+    m_kill_deadline_ = now + KillWaitDuration_(kill_wait_seconds);
+    CRANE_DEBUG("[Step #{}.{}] Waiting up to {} seconds for task termination.",
+                job_id, step_id, KillWaitDuration_(kill_wait_seconds).count());
+  }
+  return true;
+}
+
+void StepInstance::CheckTermination(std::chrono::steady_clock::time_point now) {
+  if (!m_kill_deadline_) return;
+  if (std::ranges::none_of(m_task_map_, [](const auto& entry) {
+        return entry.second->HasLiveProcesses();
+      })) {
+    m_kill_deadline_.reset();
+    return;
+  }
+  if (now < *m_kill_deadline_) return;
+  bool retry = false;
+  for (const auto& [task_id, task] : m_task_map_) {
+    if (!task->HasLiveProcesses() ||
+        m_termination_killed_tasks_.contains(task_id))
+      continue;
+    CRANE_INFO("[Task #{}] KillWait expired; forcing termination.", task_id);
+    if (task->Kill(SIGKILL) != CraneErrCode::SUCCESS) {
+      retry = true;
+      CRANE_WARN("[Task #{}] Failed to terminate after KillWait; will retry.",
+                 task_id);
+    } else {
+      m_termination_killed_tasks_.insert(task_id);
+    }
+  }
+  // Keep the original deadline after failure: the poll retries immediately
+  // without resending TERM or extending the grace period.
+  if (!retry) m_kill_deadline_.reset();
 }
 
 void StepInstance::InitOomMonitor() {
@@ -2075,38 +2176,46 @@ CraneErrCode ContainerInstance::Spawn() {
   return CraneErrCode::SUCCESS;
 }
 
-CraneErrCode ContainerInstance::Kill(int /*signum*/) {
-  // For containers, we ignore the signum parameter and use CRI to stop/cleanup
+CraneErrCode ContainerInstance::Kill(int signum) {
+  // CRI owns graceful stop and escalation. SIGKILL requests immediate stop.
   // Stop Container -> Remove Container. Pod is cleaned up in PodInstance.
+  if (m_container_id_.empty() || m_container_removed_)
+    return CraneErrCode::SUCCESS;
   auto* cri_client = m_parent_step_inst_->GetCriClient();
 
   // Step 1: Stop Container
-  if (!m_container_id_.empty()) {
-    auto stop_ret = cri_client->StopContainer(m_container_id_, 10);
+  if (!m_container_stopped_ && !m_final_info_.raw_exit.has_value()) {
+    const auto timeout = signum == SIGKILL ? 0
+                         : UsesKillWait_(m_final_info_.cause)
+                             ? KillWaitDuration_(g_config.KillWaitSec).count()
+                             : 10;
+    auto stop_ret = cri_client->StopContainer(m_container_id_, timeout);
     if (!stop_ret.has_value()) {
       const auto& rich_err = stop_ret.error();
       CRANE_ERROR("Failed to stop container {}: {}", m_container_id_,
                   rich_err.description());
       // Try best effort to remove container, continue even if stopping fails.
-    }
-
-    // Step 2: Remove Container
-    auto remove_ret = cri_client->RemoveContainer(m_container_id_);
-    if (!remove_ret.has_value()) {
-      const auto& rich_err = remove_ret.error();
-      CRANE_ERROR("Failed to remove container {}: {}", m_container_id_,
-                  rich_err.description());
-      return rich_err.code();
+    } else {
+      m_container_stopped_ = true;
     }
   }
+
+  // Step 2: Remove Container
+  auto remove_ret = cri_client->RemoveContainer(m_container_id_);
+  if (!remove_ret.has_value()) {
+    const auto& rich_err = remove_ret.error();
+    CRANE_ERROR("Failed to remove container {}: {}", m_container_id_,
+                rich_err.description());
+    return rich_err.code();
+  }
+  m_container_removed_ = true;
 
   return CraneErrCode::SUCCESS;
 }
 
 CraneErrCode ContainerInstance::Cleanup() {
-  // For container jobs, Kill() is idempotent.
-  // It's ok to call it twice to remove container.
-  return Kill(0);
+  // Do not grant another grace period when retrying failed termination.
+  return Kill(SIGKILL);
 }
 
 const TaskExitInfo& ContainerInstance::HandleContainerExited(
@@ -2896,6 +3005,12 @@ CraneErrCode ProcInstance::Kill(int signum) {
   return CraneErrCode::ERR_NON_EXISTENT;
 }
 
+bool ProcInstance::HasLiveProcesses() const {
+  // A batch shell or crun task can exit while children are still handling TERM.
+  return ITaskInstance::HasLiveProcesses() ||
+         (m_task_cg_ && !m_task_cg_->Empty());
+}
+
 CraneErrCode ProcInstance::Cleanup() {
   if (m_task_cg_) {
     int cnt = 0;
@@ -3445,13 +3560,17 @@ std::future<CraneExpected<EnvMap>> TaskManager::QueryStepEnvAsync() {
 }
 
 std::future<CraneErrCode> TaskManager::ChangeStepTimeConstraintAsync(
-    std::optional<int64_t> time_limit, std::optional<int64_t> deadline_time) {
+    std::optional<int64_t> time_limit, std::optional<int64_t> deadline_time,
+    bool suspend_timer, std::string suspend_token) {
   std::promise<CraneErrCode> ok_promise;
   auto ok_future = ok_promise.get_future();
 
-  ChangeStepTimeConstraintQueueElem elem{.ok_prom = std::move(ok_promise),
-                                         .time_limit = time_limit,
-                                         .deadline_time = deadline_time};
+  ChangeStepTimeConstraintQueueElem elem{
+      .ok_prom = std::move(ok_promise),
+      .time_limit = time_limit,
+      .deadline_time = deadline_time,
+      .suspend_timer = suspend_timer,
+      .suspend_token = std::move(suspend_token)};
 
   m_step_time_constraint_change_queue_.enqueue(std::move(elem));
   m_change_step_time_constraint_async_handle_->send();
@@ -3472,14 +3591,16 @@ void TaskManager::TerminatePodInDaemonStepAsync() {
 
 void TaskManager::CheckStatusAsync(
     crane::grpc::supervisor::CheckStatusReply* response) {
-  std::promise<StepStatus> status_promise;
+  std::promise<std::pair<StepStatus, bool>> status_promise;
   auto status_future = status_promise.get_future();
   m_grpc_check_status_queue_.enqueue(std::move(status_promise));
   m_grpc_check_status_async_handle_->send();
   response->set_job_id(g_config.JobId);
   response->set_step_id(g_config.StepId);
   response->set_supervisor_pid(getpid());
-  response->set_status(status_future.get());
+  const auto [status, terminating] = status_future.get();
+  response->set_status(status);
+  response->set_termination_started(terminating);
   response->set_ok(true);
 }
 
@@ -3647,6 +3768,14 @@ void TaskManager::EvStepTimerCb_(bool is_deadline) {
 }
 
 void TaskManager::EvCleanFinalizingTaskQueueCb_() {
+  // Task epilogs run synchronously on this loop. While terminating, defer
+  // them until all main processes exit so an epilog cannot delay SIGKILL
+  // for a different task which ignored SIGTERM.
+  if ((m_step_.IsTerminating() && !m_step_.HasStartedTermination()) ||
+      m_step_.IsWaitingForTermination() ||
+      (m_step_.IsTerminating() && !m_step_.AllTaskMainProcessesExited()))
+    return;
+
   task_id_t task_id;
   while (m_task_finalizing_queue_.try_dequeue(task_id)) {
     CRANE_INFO("[Task #{}] Stopped and is doing StepStatusChange...", task_id);
@@ -3944,7 +4073,22 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
 
     CRANE_ASSERT(!m_step_.AllTaskFinished());
 
-    int sig = m_step_.IsInteractive() ? SIGHUP : SIGTERM;
+    if (m_step_.HasStartedTermination()) continue;
+    const bool graceful = m_step_.IsTerminating() || UsesKillWait_(elem.cause);
+    if (graceful) {
+      elem.cause = m_step_.RequestTermination(elem.cause);
+      // Register before starting the grace clock so Craned serializes it
+      // against suspend, including locally triggered time limits/deadlines.
+      if (g_craned_client->PrepareStepTermination() != CraneErrCode::SUCCESS) {
+        not_ready_elems.emplace_back(elem);
+        break;  // Bound registration to one attempt per event-loop turn.
+      }
+      DelTerminationTimer_();
+      DelSignalTimers_();
+      m_step_.BeginTermination(elem.cause, g_config.KillWaitSec,
+                               std::chrono::steady_clock::now());
+    }
+    const int sig = graceful || !m_step_.IsInteractive() ? SIGTERM : SIGHUP;
 
     CRANE_TRACE("Terminating all running tasks (reason: {})...",
                 static_cast<int>(elem.cause));
@@ -3953,15 +4097,9 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
       auto* task = m_step_.GetTaskInstance(task_id);
       task->GetFinalInfo()->cause = elem.cause;
 
-      if (task->GetExecId().has_value()) {
-        // Will kill the following types of tasks:
-        // 1. Non-interactive Task
-        // 2. Interactive Task with a process running
-
-        // If termination request is sent by user, send SIGKILL to ensure that
-        // even freezing processes will be terminated immediately.
-        if (elem.cause == TaskFinalizeCause::CANCELLED_BY_USER) sig = SIGKILL;
-        task->Kill(sig);
+      if (auto exec_id = task->GetExecId(); exec_id.has_value()) {
+        // BeginTermination owns graceful stop and retries for both task kinds.
+        if (!graceful) task->Kill(sig);
       } else if (m_step_.IsInteractive()) {
         // Interactive steps such as calloc may have no local process to kill.
         // Preserve external termination causes (timeout/deadline/cancel) and
@@ -3980,6 +4118,11 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
 
   m_step_terminate_queue_.enqueue_bulk(
       std::make_move_iterator(not_ready_elems.begin()), not_ready_elems.size());
+
+  // This callback is also driven by the existing periodic termination poll.
+  m_step_.CheckTermination(std::chrono::steady_clock::now());
+  if (m_step_.IsTerminating() && m_step_.AllTaskMainProcessesExited())
+    m_task_finalizing_async_handle_->send();
 }
 
 void TaskManager::EvCleanChangeStepTimeConstraintQueueCb_() {
@@ -3989,7 +4132,8 @@ void TaskManager::EvCleanChangeStepTimeConstraintQueueCb_() {
   std::vector<ChangeStepTimeConstraintQueueElem> not_ready_elems;
   while (m_step_time_constraint_change_queue_.try_dequeue(elem)) {
     auto status = m_step_.GetStatus();
-    if (status == StepStatus::Completing || IsFinishedStepStatus(status)) {
+    if (m_step_.IsTerminating() || status == StepStatus::Completing ||
+        IsFinishedStepStatus(status)) {
       CRANE_DEBUG(
           "Change time constraint for a finished or completing step, ignored.");
       elem.ok_prom.set_value(CraneErrCode::SUCCESS);
@@ -4000,6 +4144,24 @@ void TaskManager::EvCleanChangeStepTimeConstraintQueueCb_() {
       not_ready_elems.emplace_back(std::move(elem));
       CRANE_DEBUG(
           "Step is not ready to change time constraint will check next time.");
+      continue;
+    }
+
+    if (!elem.suspend_token.empty()) {
+      if (!elem.suspend_timer) {
+        m_aborted_suspend_tokens_.insert(elem.suspend_token);
+      } else if (m_aborted_suspend_tokens_.contains(elem.suspend_token)) {
+        elem.ok_prom.set_value(CraneErrCode::SUCCESS);
+        continue;
+      }
+    }
+
+    if (elem.suspend_timer) {
+      // Suspend is reversible: retain the authoritative constraints so a
+      // failed freeze can rearm them without overwriting concurrent updates.
+      DelTerminationTimer_();
+      DelSignalTimers_();
+      elem.ok_prom.set_value(CraneErrCode::SUCCESS);
       continue;
     }
 
@@ -4307,9 +4469,9 @@ void TaskManager::EvGrpcQueryStepEnvCb_() {
 }
 
 void TaskManager::EvGrpcCheckStatusCb_() {
-  std::promise<StepStatus> elem;
+  std::promise<std::pair<StepStatus, bool>> elem;
   while (m_grpc_check_status_queue_.try_dequeue(elem)) {
-    elem.set_value(m_step_.GetStatus());
+    elem.set_value({m_step_.GetStatus(), m_step_.IsTerminating()});
   }
 }
 

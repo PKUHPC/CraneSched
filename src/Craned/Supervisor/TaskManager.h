@@ -236,6 +236,15 @@ class StepInstance {
   bool AllTaskMainProcessesExited() const;
   void CleanResidualProcesses();
 
+  // Event-loop owned. Keep the termination cause and deadline across retries.
+  TaskFinalizeCause RequestTermination(TaskFinalizeCause cause);
+  bool HasStartedTermination() const { return m_termination_started_; }
+  bool BeginTermination(TaskFinalizeCause cause, uint32_t kill_wait_seconds,
+                        std::chrono::steady_clock::time_point now);
+  void CheckTermination(std::chrono::steady_clock::time_point now);
+  bool IsTerminating() const { return m_termination_cause_.has_value(); }
+  bool IsWaitingForTermination() const { return m_kill_deadline_.has_value(); }
+
   EnvMap GetStepProcessEnv() const;
 
   // Build the environment visible to a task epilog in the supervisor parent.
@@ -255,6 +264,10 @@ class StepInstance {
 
  private:
   bool m_residual_processes_cleaned_{false};
+  std::optional<TaskFinalizeCause> m_termination_cause_;
+  bool m_termination_started_{false};
+  std::optional<std::chrono::steady_clock::time_point> m_kill_deadline_;
+  std::unordered_set<task_id_t> m_termination_killed_tasks_;
   bool m_has_natural_task_exit_{false};
   bool m_has_explicit_termination_{false};
   std::atomic<StepStatus> m_status_{StepStatus::Configuring};
@@ -312,6 +325,9 @@ class ITaskInstance {
   virtual CraneErrCode Cleanup() = 0;
 
   virtual std::optional<TaskExecId> GetExecId() const = 0;
+  virtual bool HasLiveProcesses() const {
+    return GetExecId().has_value() && !m_final_info_.raw_exit.has_value();
+  }
 
   // Set environment variables for the task instance. Can be overridden.
   virtual void InitEnvMap();
@@ -390,6 +406,7 @@ class PodInstance : public ITaskInstance {
 
 class ContainerInstance : public ITaskInstance {
   friend class ContainerMountIdentityTest;
+  friend class ContainerTerminationTest;
 
  public:
   explicit ContainerInstance(StepInstance* step_spec, task_id_t task_id)
@@ -450,6 +467,8 @@ class ContainerInstance : public ITaskInstance {
   std::string m_image_id_;
   std::string m_pod_id_;
   std::string m_container_id_;
+  bool m_container_stopped_{false};
+  bool m_container_removed_{false};
 
   cri::api::PodSandboxConfig m_pod_config_;
   cri::api::ContainerConfig m_container_config_;
@@ -520,6 +539,7 @@ class ProcInstance : public ITaskInstance {
   CraneErrCode Spawn() override;
   CraneErrCode Kill(int signum) override;
   CraneErrCode Cleanup() override;
+  bool HasLiveProcesses() const override;
 
   void InitEnvMap() override;
 
@@ -589,6 +609,8 @@ class ProcInstance : public ITaskInstance {
 };
 
 class TaskManager {
+  friend class SuspendTimerTest;
+
  public:
   explicit TaskManager();
   ~TaskManager();
@@ -694,7 +716,8 @@ class TaskManager {
   std::future<CraneExpected<EnvMap>> QueryStepEnvAsync();
 
   std::future<CraneErrCode> ChangeStepTimeConstraintAsync(
-      std::optional<int64_t> time_limit, std::optional<int64_t> deadline_time);
+      std::optional<int64_t> time_limit, std::optional<int64_t> deadline_time,
+      bool suspend_timer = false, std::string suspend_token = {});
 
   void TerminateStepAsync(TaskFinalizeCause cause);
 
@@ -727,6 +750,8 @@ class TaskManager {
     std::promise<CraneErrCode> ok_prom;
     std::optional<int64_t> time_limit{std::nullopt};
     std::optional<int64_t> deadline_time{std::nullopt};
+    bool suspend_timer{false};
+    std::string suspend_token;
   };
   void EvShutdownSupervisorCb_();
 
@@ -812,7 +837,8 @@ class TaskManager {
       m_grpc_query_step_env_queue_;
 
   std::shared_ptr<uvw::async_handle> m_grpc_check_status_async_handle_;
-  ConcurrentQueue<std::promise<StepStatus>> m_grpc_check_status_queue_;
+  ConcurrentQueue<std::promise<std::pair<StepStatus, bool>>>
+      m_grpc_check_status_queue_;
 
   std::shared_ptr<uvw::async_handle>
       m_grpc_migrate_ssh_proc_to_cgroup_async_handle_;
@@ -828,6 +854,7 @@ class TaskManager {
   std::atomic_bool m_allow_daemon_shutdown_{false};
 
   StepInstance m_step_;
+  std::unordered_set<std::string> m_aborted_suspend_tokens_;
   std::unordered_map<TaskExecId, task_id_t> m_exec_id_task_id_map_;
 };
 

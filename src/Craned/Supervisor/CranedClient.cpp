@@ -57,6 +57,20 @@ void CranedClient::InitChannelAndStub(const std::string& endpoint) {
   m_async_send_thread_ = std::thread([this] { AsyncSendThread_(); });
 }
 
+CraneErrCode CranedClient::PrepareStepTermination() {
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() +
+                       std::chrono::seconds{1});
+  crane::grpc::PrepareStepTerminationRequest request;
+  crane::grpc::PrepareStepTerminationReply reply;
+  request.set_job_id(g_config.JobId);
+  request.set_step_id(g_config.StepId);
+  const auto status =
+      m_stub_->PrepareStepTermination(&context, request, &reply);
+  if (!status.ok()) return CraneErrCode::ERR_RPC_FAILURE;
+  return reply.code();
+}
+
 void CranedClient::StepStatusChangeAsync(
     crane::grpc::JobStatus new_status, uint32_t exit_code,
     std::optional<std::string> reason,

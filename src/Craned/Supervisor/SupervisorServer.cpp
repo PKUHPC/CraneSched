@@ -75,8 +75,9 @@ grpc::Status SupervisorServiceImpl::ChangeStepTimeConstraint(
           ? std::optional<int64_t>(request->deadline_time())
           : std::nullopt;
 
-  auto ok = g_task_mgr->ChangeStepTimeConstraintAsync(time_limit_seconds,
-                                                      deadline_time);
+  auto ok = g_task_mgr->ChangeStepTimeConstraintAsync(
+      time_limit_seconds, deadline_time, request->suspend_timer(),
+      request->suspend_token());
   ok.wait();
   if (ok.get() != CraneErrCode::SUCCESS) {
     response->set_ok(false);

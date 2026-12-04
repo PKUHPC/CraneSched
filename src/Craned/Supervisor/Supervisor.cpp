@@ -272,6 +272,8 @@ int InitFromStdin(int argc, char** argv) {
 
   g_config.EnableSlurmCompatibleEnv = msg.enable_slurm_compatible_env();
   g_config.ThreadPoolSize = msg.thread_pool_size();
+  if (msg.has_kill_wait_seconds())
+    g_config.KillWaitSec = msg.kill_wait_seconds();
 
   auto log_level = StrToLogLevel(g_config.SupervisorDebugLevel);
   if (log_level.has_value()) {

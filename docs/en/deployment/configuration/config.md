@@ -216,8 +216,38 @@ CranedListenPort: 10010
 Craned:
   PingInterval: 15        # Ping cranectld every 15 seconds
   CraneCtldTimeout: 5     # Timeout for cranectld connection
+  KillWait: 30
   SupervisorCompletionTimeout: 30
 ```
+
+<a id="killwait"></a>
+
+`Craned.KillWait` controls the grace period for user cancellation, time limits,
+and deadlines of compute-node tasks. It defaults to `30` seconds and accepts
+integers from `0` through `65533`. Following Slurm's job/step termination path,
+the effective minimum is **5 seconds**, including when configured as `0`.
+Ordinary batch and interactive (`crun`) tasks receive `SIGCONT`, then `SIGTERM`;
+remaining task processes receive `SIGKILL` after the grace period. Tasks which
+exit earlier finish without waiting for the deadline. Repeated cancellation
+requests do not restart the grace period or replace the first termination cause.
+Cancellation, time-limit and deadline outcomes retain their existing accounting
+semantics, even if a signal handler exits successfully. Resource release follows
+the existing process-exit and cleanup sequence.
+
+Container tasks pass the same grace period to CRI `StopContainer`; the runtime
+performs graceful stop and forced termination. The login-node shell started by
+`calloc` retains its existing local cancellation behavior. Normal completion and
+frontend-disconnection handling are unchanged. Configure the same value on all
+compute nodes; restart Craned to apply it to newly started Supervisors. Existing
+Supervisors retain the value received at startup. A terminating step prevents
+its job from being suspended until cleanup completes. Failed termination is
+retried without restarting the grace period.
+
+Deploy Craned and csupervisor from the same release; mixed versions are
+unsupported. Let existing jobs finish before upgrading both together.
+Supervisors require the Craned termination-registration RPC before signalling
+tasks. If registration fails, the Supervisor keeps the first termination cause
+and retries before starting the grace period.
 
 `Craned.SupervisorCompletionTimeout` is the time Craned waits for a completing
 Supervisor before sending `SIGKILL`. Use a positive integer in seconds (default

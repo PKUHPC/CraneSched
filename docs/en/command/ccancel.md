@@ -322,7 +322,7 @@ After a job is cancelled:
 
 2. **SSH Access Revocation**: SSH access to the allocated nodes will be revoked for the user
 
-3. **Resource Release**: All allocated resources (CPUs, memory, GPUs) are immediately released and become available for other jobs
+3. **Resource Release**: Allocated resources become available for other jobs after task termination and cleanup complete.
 
 4. **Job State Update**: The job state changes to `CANCELLED` in the job history
 
@@ -334,11 +334,11 @@ After a job is cancelled:
 
 ## Important Notes
 
-1. **Immediate Effect**: Job cancellation takes effect immediately. Running jobs are terminated without grace period by default
+1. **Termination Grace Period**: Cancellation requests are accepted immediately. Running compute-node tasks are stopped using [Craned.KillWait](../deployment/configuration/config.md#killwait). A successful response does not mean that task cleanup has finished.
 
 2. **Multiple Jobs**: You can cancel multiple jobs at once using comma-separated job IDs or filter conditions
 
-3. **No Confirmation**: There is no confirmation prompt. Jobs are cancelled immediately upon command execution
+3. **No Confirmation**: The command submits cancellation requests without a confirmation prompt.
 
 4. **State Filtering**: Use `-t` to target specific job states to avoid accidentally cancelling jobs in unintended states
 
