@@ -94,14 +94,13 @@ def embedded_directory(config, database):
     return directory
 
 
-def wipe_embedded(directory, keep_id):
+def check_embedded(directory, keep_id):
     if directory.is_symlink():
         raise ValueError(f"Refusing a symlinked database directory: {directory}")
     try:
         directory.stat()
     except FileNotFoundError:
-        logger.info("Embedded database already absent: %s", directory)
-        return
+        return False
     current = directory / "CURRENT"
     lock = directory / "LOCK"
     if current.is_symlink() or not current.is_file():
@@ -109,12 +108,25 @@ def wipe_embedded(directory, keep_id):
         # empty directory or the original lock alone can remain at this point.
         if keep_id or any(entry != lock for entry in directory.iterdir()):
             raise ValueError(f"Missing RocksDB CURRENT file in {directory}")
-        if not lock.exists():
-            directory.rmdir()
-            return
+    if lock.is_symlink() or (lock.exists() and not lock.is_file()):
+        raise ValueError(f"Invalid RocksDB LOCK file in {directory}")
+    if current.exists() and not lock.is_file():
+        raise ValueError(f"Missing RocksDB LOCK file in {directory}")
+    return True
+
+
+def wipe_embedded(directory, keep_id):
+    if not check_embedded(directory, keep_id):
+        logger.info("Embedded database already absent: %s", directory)
+        return
+    current = directory / "CURRENT"
+    lock = directory / "LOCK"
     if keep_id:
         subprocess.run(["cranectld", "--wipe-keeping-ids", str(directory)], check=True)
     else:
+        if not lock.exists() and not current.exists():
+            directory.rmdir()
+            return
         fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW)
         try:
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -209,16 +221,26 @@ def main():
     db_config = args.db_config
     config = load_yaml(args.config) if db_config is None or args.mode != "mongo" else {}
     if db_config is None:
-        db_config = setting(config, "DbConfigPath", "/etc/crane/database.yaml")
-        if not Path(db_config).is_absolute():
+        db_config = config.get("DbConfigPath", "/etc/crane/database.yaml")
+        if not isinstance(db_config, str) or not Path(db_config).is_absolute():
             raise ValueError(
-                "Relative DbConfigPath is ambiguous; specify the database config with -D"
+                "DbConfigPath must be an absolute path; specify the database config with -D"
             )
     database = load_yaml(db_config)
     directory = embedded_directory(config, database) if args.mode != "mongo" else None
     if args.mode == "embedded":
         wipe_embedded(directory, args.keep_id)
         return
+
+    collections = selected_collections(args)
+    if (
+        args.mode == "all"
+        and not args.keep_id
+        and collections == list(MONGO_TARGETS["summary_table"])
+    ):
+        raise ValueError(
+            "all --summary_table retains job history and requires --keep-id"
+        )
 
     from pymongo import MongoClient
 
@@ -242,9 +264,14 @@ def main():
     ) as client:
         db = client[db_name]
         client.admin.command("ping")
-        if args.mode == "all":
-            wipe_embedded(directory, args.keep_id)
-        for collection in selected_collections(args):
+        if args.mode == "all" and check_embedded(directory, args.keep_id):
+            if args.keep_id and shutil.which("cranectld") is None:
+                raise FileNotFoundError("cranectld is required for --keep-id")
+            lock = directory / "LOCK"
+            if lock.exists():
+                with lock.open("r+") as writer:
+                    fcntl.lockf(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for collection in collections:
             logger.info("Clearing %s.%s", db.name, collection)
             result = db[collection].delete_many({})
             logger.info(
@@ -253,6 +280,15 @@ def main():
                 collection,
                 result.deleted_count,
             )
+
+    if args.mode == "all":
+        try:
+            wipe_embedded(directory, args.keep_id)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise RuntimeError(
+                f"MongoDB cleanup completed; embedded cleanup failed at {directory}: "
+                f"{error}. Keep cranectld offline and retry with the same arguments."
+            ) from error
 
 
 if __name__ == "__main__":

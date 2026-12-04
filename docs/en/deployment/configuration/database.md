@@ -73,6 +73,8 @@ The embedded database runs directly inside the CraneCtld process — no separate
 
 From the matching product source distribution, stop all controllers using the database before running `scripts/wipe_data.py embedded`. This command removes exactly the configured RocksDB directory. With `--keep-id`, the matching installed `cranectld` on PATH clears the database and retains the next public job ID, job database ID and step database ID. Python requires PyYAML, and MongoDB operations also require PyMongo.
 
+Use `mongo --summary_table` to clear only the three usage collections. Use `all --summary_table --keep-id` to also clear embedded state while retaining job history and identifiers. In `all` mode, keep the controller offline until both MongoDB and embedded cleanup have completed.
+
 #### RocksDb settings
 
 | NAME | Default | Meaning |

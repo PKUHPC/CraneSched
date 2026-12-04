@@ -78,13 +78,27 @@ class WipeDataTest(unittest.TestCase):
             lock.touch()
             with lock.open("r+") as held:
                 fcntl.lockf(held, fcntl.LOCK_EX)
-                probe = "import sys; from pathlib import Path; import wipe_data; wipe_data.wipe_embedded(Path(sys.argv[1]), False)"
+                probe = """
+import errno
+import sys
+from pathlib import Path
+import wipe_data
+
+try:
+    wipe_data.wipe_embedded(Path(sys.argv[1]), False)
+except OSError as error:
+    if error.errno not in (errno.EAGAIN, errno.EACCES):
+        raise
+else:
+    sys.exit("wipe succeeded while another process held LOCK")
+"""
                 result = subprocess.run(
                     [sys.executable, "-c", probe, str(directory)],
                     cwd=Path(wipe_data.__file__).parent,
                     capture_output=True,
+                    text=True,
                 )
-                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue((directory / "CURRENT").exists())
             wipe_data.wipe_embedded(directory, False)
             wipe_data.wipe_embedded(directory, True)
@@ -100,12 +114,22 @@ class WipeDataTest(unittest.TestCase):
             with patch.dict(sys.modules, {"pymongo": mongo}), patch.object(
                 sys,
                 "argv",
-                ["wipe_data.py", "all", "--summary_table", "-C", str(config)],
+                [
+                    "wipe_data.py",
+                    "all",
+                    "--keep-id",
+                    "--summary_table",
+                    "-C",
+                    str(config),
+                ],
             ), patch.object(wipe_data, "wipe_embedded") as local:
                 db.write_text(
                     "DbName: no\nDbReplSetName: my-set\nDbUser: ''\nDbPassword: ''\n"
                 )
                 wipe_data.main()
+                local.assert_called_once_with(
+                    Path(root, "cranectld/embedded.db.rocksdb"), True
+                )
                 mongo.MongoClient.assert_called_once_with(
                     host="localhost",
                     port=27017,
@@ -197,6 +221,75 @@ class WipeDataTest(unittest.TestCase):
                 args.extend(["-D", str(db)])
                 wipe_data.main()
                 wipe.assert_called_once_with(Path(root, "jobs.rocksdb"), False)
+
+    def test_explicit_null_database_config_is_rejected_before_target_access(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root, "config.yaml")
+            for value in ("", "null"):
+                with self.subTest(value=value), patch.object(
+                    sys, "argv", ["wipe_data.py", "all", "-C", str(config)]
+                ), patch.object(
+                    wipe_data, "load_yaml", wraps=wipe_data.load_yaml
+                ) as read:
+                    config.write_text(f"DbConfigPath: {value}\n")
+                    with self.assertRaisesRegex(ValueError, "DbConfigPath"):
+                        wipe_data.main()
+                    read.assert_called_once_with(str(config))
+
+    def test_all_summary_only_requires_keep_id_before_any_deletes(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root, "config.yaml")
+            db = Path(root, "database.yaml")
+            config.write_text(f"CraneBaseDir: {root}\nDbConfigPath: {db}\n")
+            db.write_text("DbReplSetName: test-set\n")
+            mongo = MagicMock()
+            with patch.dict(sys.modules, {"pymongo": mongo}), patch.object(
+                sys, "argv", ["wipe_data.py", "all", "-s", "-C", str(config)]
+            ), patch.object(wipe_data, "wipe_embedded") as local:
+                with self.assertRaisesRegex(ValueError, "--keep-id"):
+                    wipe_data.main()
+                mongo.MongoClient.assert_not_called()
+                local.assert_not_called()
+
+    def test_all_defers_local_reset_until_every_selected_delete_succeeds(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root, "config.yaml")
+            db = Path(root, "database.yaml")
+            config.write_text(f"CraneBaseDir: {root}\nDbConfigPath: {db}\n")
+            db.write_text("DbReplSetName: test-set\nCraneCtldDbPath: jobs\n")
+            directory = Path(root, "jobs.rocksdb")
+            directory.mkdir()
+            (directory / "CURRENT").write_text("MANIFEST-000001\n")
+            (directory / "LOCK").touch()
+            data = directory / "000001.sst"
+            data.write_bytes(b"fixture")
+            mongo = MagicMock()
+            client = mongo.MongoClient.return_value.__enter__.return_value
+            tables = {name: MagicMock() for name in ("qos_table", "job_table")}
+            client["crane_db"].__getitem__.side_effect = tables.__getitem__
+            with patch.dict(sys.modules, {"pymongo": mongo}), patch.object(
+                sys, "argv", ["wipe_data.py", "all", "-j", "-q", "-C", str(config)]
+            ):
+                for name, table in tables.items():
+                    with self.subTest(failed_collection=name):
+                        table.delete_many.side_effect = PermissionError(name)
+                        with self.assertRaises(PermissionError):
+                            wipe_data.main()
+                        self.assertEqual(data.read_bytes(), b"fixture")
+                        table.delete_many.side_effect = None
+                for table in tables.values():
+                    table.reset_mock()
+                with patch.object(
+                    wipe_data, "wipe_embedded", side_effect=OSError("I/O")
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "MongoDB cleanup completed.*I/O"
+                    ):
+                        wipe_data.main()
+                for table in tables.values():
+                    table.delete_many.assert_called_once_with({})
+                wipe_data.main()
+                self.assertFalse(directory.exists())
 
     def test_duplicate_shared_directory_rejected(self):
         with tempfile.TemporaryDirectory() as root:
