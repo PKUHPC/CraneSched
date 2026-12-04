@@ -80,7 +80,23 @@ struct JobInD {
   std::unique_ptr<absl::Mutex> step_map_mtx;
   absl::flat_hash_map<step_id_t, std::unique_ptr<StepInstance>> step_map;
 
-  bool is_prolog_run{false};
+  struct PrologSync {
+    enum class State : uint8_t {
+      NotStarted,
+      Running,
+      Succeeded,
+      Failed,
+    };
+    struct PendingStep {
+      step_id_t step_id;
+      std::string traceparent;
+      EnvMap job_env;
+    };
+    absl::Mutex mtx;
+    State state{State::NotStarted};
+    std::vector<PendingStep> waiters;
+  };
+  std::shared_ptr<PrologSync> prolog_sync{std::make_shared<PrologSync>()};
   bool suspended{false};
 
   EnvMap GetJobEnvMap();
@@ -204,7 +220,6 @@ class JobManager {
     job_id_t job_id;
     step_id_t step_id;
     std::string traceparent;
-    bool need_run_prolog;
     EnvMap job_env;
     std::promise<CraneErrCode> ok_prom;
   };
@@ -227,6 +242,8 @@ class JobManager {
     crane::grpc::TerminateSource terminate_source{
         crane::grpc::TERMINATE_SOURCE_USER_CANCEL};
     bool mark_as_orphaned{false};
+    bool cancel_recorded{false};
+    absl::flat_hash_set<step_id_t> terminated_steps;
     std::promise<void> terminate_prom;
   };
 
@@ -282,6 +299,10 @@ class JobManager {
   void EvSigintCb_();
 
   void EvCleanGrpcAllocStepsQueueCb_();
+
+  void DispatchStepInitialization_(job_id_t job_id, step_id_t step_id,
+                                   std::string traceparent, EnvMap job_env);
+  void ReportPrologFailure_(job_id_t job_id, step_id_t step_id);
 
   void EvCleanGrpcExecuteStepQueueCb_();
 

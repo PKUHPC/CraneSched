@@ -49,6 +49,7 @@ struct StepInstance {
   // The Step stays in JobInD::step_map while allocation work is running.
   bool initialization_pending{false};
   bool free_requested{false};
+  std::optional<crane::grpc::TerminateSource> cancel_requested;
   // Stored when Completing is received from supervisor.
   // Used to send the real terminal status after cleanup.
   struct PendingTerminalStatus {
@@ -119,7 +120,11 @@ struct StepInstance {
     return prepare_error_reason;
   }
 
-  CraneErrCode SpawnSupervisor(const EnvMap& job_env_map);
+  CraneErrCode SpawnSupervisor(const EnvMap& job_env_map,
+                               absl::Mutex& publish_mtx,
+                               std::mutex& fork_reap_mu,
+                               ChildExitWatcher& exit_watcher,
+                               std::optional<int>* early_exit_status = nullptr);
 
   void GotNewStatus(const StepStatus& new_status);
 

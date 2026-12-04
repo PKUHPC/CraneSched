@@ -83,6 +83,8 @@ class ChildExitWatcher {
     return false;
   }
 
+  bool Cancel(pid_t pid) { return waiters_.erase(pid) > 0; }
+
  private:
   absl::flat_hash_map<pid_t, std::promise<int>> waiters_;
 };

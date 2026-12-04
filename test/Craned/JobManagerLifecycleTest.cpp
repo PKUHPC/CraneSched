@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Peking University and Peking University
+// Changsha Institute for Computing and Digital Economy
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 #include "CranedPublicDefs.h"
 // Precompiled header comes first.
 
@@ -41,6 +45,13 @@ class TestSupervisor final
   std::atomic_int terminations{0};
   std::atomic<crane::grpc::TerminateSource> source{
       crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION};
+  std::mutex sources_mtx;
+  std::vector<crane::grpc::TerminateSource> sources;
+
+  std::vector<crane::grpc::TerminateSource> RecordedSources() {
+    std::lock_guard<std::mutex> lk(sources_mtx);
+    return sources;
+  }
 
   grpc::Status ExecuteStep(
       grpc::ServerContext*,
@@ -54,6 +65,10 @@ class TestSupervisor final
       grpc::ServerContext*,
       const crane::grpc::supervisor::TerminateStepRequest* request,
       crane::grpc::supervisor::TerminateStepReply* reply) override {
+    {
+      std::lock_guard<std::mutex> lk(sources_mtx);
+      sources.push_back(request->terminate_source());
+    }
     source = request->terminate_source();
     ++terminations;
     reply->set_ok(true);
@@ -133,8 +148,6 @@ class JobManagerLifecycleTest : public testing::Test {
     EXPECT_TRUE(
         DriveUntil([] { return g_thread_pool->get_tasks_total() == 0; }));
     g_thread_pool->wait();
-    manager->m_uvw_loop_->walk([](auto& handle) { handle.close(); });
-    manager->m_uvw_loop_->run();
     manager.reset();
     if (supervisor_server) supervisor_server->Shutdown();
     supervisor_server.reset();
@@ -220,6 +233,21 @@ class JobManagerLifecycleTest : public testing::Test {
     return false;
   }
 
+  testing::AssertionResult AwaitSuccessfulCleanup(
+      std::future<CraneErrCode>& freed) {
+    if (!DriveUntil(
+            [&] { return freed.wait_for(0s) == std::future_status::ready; })) {
+      return testing::AssertionFailure()
+             << "timed out waiting for step cleanup future";
+    }
+    const CraneErrCode code = freed.get();
+    if (code != CraneErrCode::SUCCESS) {
+      return testing::AssertionFailure()
+             << "cleanup returned " << static_cast<int>(code);
+    }
+    return testing::AssertionSuccess();
+  }
+
   void StartInitialization() { manager->EvCleanGrpcAllocStepsQueueCb_(); }
   void ProcessFree() { manager->EvCleanFreeStepsQueueCb_(); }
   void ProcessCancel() { manager->EvCleanTerminateStepQueueCb_(); }
@@ -288,8 +316,20 @@ class JobManagerLifecycleTest : public testing::Test {
   void PrepareSupervisorResult(step_id_t id) {
     // Substitute only cgroup/fork/startup. Keep the pending flag until the
     // production completion event is processed by libuv.
+    std::vector<JobManager::EvQueueAllocateStepElem> skipped;
     JobManager::EvQueueAllocateStepElem allocation;
-    ASSERT_TRUE(manager->m_grpc_alloc_step_queue_.try_dequeue(allocation));
+    bool found = false;
+    while (manager->m_grpc_alloc_step_queue_.try_dequeue(allocation)) {
+      if (allocation.step_id == id) {
+        found = true;
+        break;
+      }
+      skipped.push_back(std::move(allocation));
+    }
+    for (auto& elem : skipped) {
+      manager->m_grpc_alloc_step_queue_.enqueue(std::move(elem));
+    }
+    ASSERT_TRUE(found);
     ASSERT_EQ(allocation.step_id, id);
     allocation.ok_prom.set_value(CraneErrCode::SUCCESS);
     AttachSupervisor(id, supervisor, supervisor_server);
@@ -412,9 +452,7 @@ TEST_F(JobManagerLifecycleTest, AcceptedAllocationIsVisibleBeforeWorkerStarts) {
   EXPECT_TRUE(HasStep(1));
   EXPECT_EQ(freed.wait_for(0s), std::future_status::timeout);
   StartInitialization();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   EXPECT_FALSE(HasStep(1));
   auto repeated = Free(1);
   ProcessFree();
@@ -441,9 +479,7 @@ TEST_F(JobManagerLifecycleTest, FreeDuringPrologWaitsAndPreventsLaunch) {
   EXPECT_TRUE(ReportedStatuses().empty());
   EXPECT_EQ(job_destroyed, 0);
   ReleaseProlog();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return first.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(first.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(first));
   EXPECT_EQ(second.get(), CraneErrCode::SUCCESS);
   EXPECT_FALSE(HasStep(1));
   EXPECT_TRUE(HasStep(kDaemonStepId));
@@ -462,9 +498,7 @@ TEST_F(JobManagerLifecycleTest, PrologFailureJoinsAndPreservesFailure) {
   auto freed = Free(1);
   ProcessFree();
   ReleaseProlog();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   EXPECT_FALSE(HasStep(1));
   ASSERT_FALSE(ReportedStatuses().empty());
   EXPECT_EQ(ReportedStatuses().back().new_status, StepStatus::Failed);
@@ -486,9 +520,7 @@ TEST_F(JobManagerLifecycleTest, DaemonFreeWaitsForChildAndClosesAdmission) {
   EXPECT_EQ(job_destroyed, 0);
   EXPECT_EQ(daemon_freed.wait_for(0s), std::future_status::timeout);
   ReleaseProlog();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return daemon_freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(daemon_freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(daemon_freed));
   EXPECT_FALSE(HasStep(1));
   EXPECT_FALSE(HasStep(kDaemonStepId));
   EXPECT_EQ(job_destroyed, 1);
@@ -508,8 +540,14 @@ TEST_F(JobManagerLifecycleTest, WholeJobCancelDefersUninitializedChildren) {
   auto freed = Free(1);
   ProcessFree();
   StartInitialization();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+  const auto changes = ReportedStatuses();
+  ASSERT_EQ(changes.size(), 2u);
+  EXPECT_EQ(changes[0].step_id, 1);
+  EXPECT_EQ(changes[0].new_status, StepStatus::Completing);
+  EXPECT_EQ(changes[1].step_id, 1);
+  EXPECT_EQ(changes[1].new_status, StepStatus::Cancelled);
+  EXPECT_EQ(changes[1].exit_code, ExitCode::EC_TERMINATED);
 }
 
 TEST_F(JobManagerLifecycleTest, MissingDaemonRejectsAllocationWithoutThrowing) {
@@ -527,9 +565,7 @@ TEST_F(JobManagerLifecycleTest, DaemonEnvironmentIsCapturedAtAdmission) {
   ProcessFree();
   EXPECT_EQ(freed.wait_for(0s), std::future_status::timeout);
   StartInitialization();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   EXPECT_EQ(job_destroyed, 1);
   const auto changes = ReportedStatuses();
   ASSERT_EQ(changes.size(), 2);
@@ -562,9 +598,7 @@ TEST_F(JobManagerLifecycleTest, LaunchFailureJoinsWithoutPollingSupervisor) {
   ASSERT_FALSE(ReportedStatuses().empty());
   EXPECT_EQ(ReportedStatuses().back().new_status, StepStatus::Completing);
   auto freed = Free(1);
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   EXPECT_EQ(ReportedStatuses().back().new_status, StepStatus::Failed);
   EXPECT_EQ(ReportedStatuses().back().exit_code, ExitCode::EC_SPAWN_FAILED);
 }
@@ -574,22 +608,34 @@ TEST_F(JobManagerLifecycleTest, StartingStatusDoesNotEndInitialization) {
   ASSERT_TRUE(Allocate(1));
   // A supervisor status can reach the event loop before the worker joins.
   SetStatus(1, StepStatus::Starting);
+  auto executed = QueueExecute(1);
+  ProcessExecute();
+  EXPECT_EQ(executed.wait_for(0s), std::future_status::timeout);
   manager->TerminateStepAsync(kJob, 1,
                               crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
   ProcessCancel();
   ProcessStatus();
   EXPECT_EQ(PendingCancels(), 1);
   EXPECT_TRUE(ReportedStatuses().empty());
-  auto executed = QueueExecute(1);
+  // Once cancel is recorded, Execute yields instead of launching the step.
   ProcessExecute();
-  EXPECT_EQ(executed.wait_for(0s), std::future_status::timeout);
+  EXPECT_EQ(executed.wait_for(0s), std::future_status::ready);
   auto freed = Free(1);
   ProcessFree();
   StartInitialization();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  ProcessExecute();
-  EXPECT_EQ(executed.wait_for(0s), std::future_status::ready);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+  // Draining the deferred cancel after Free cleanup must not synthesize a
+  // duplicate "non-existent step" Completing/Cancelled report.
+  ProcessCancel();
+  ProcessStatus();
+  EXPECT_EQ(PendingCancels(), 0);
+  const auto changes = ReportedStatuses();
+  ASSERT_EQ(changes.size(), 2u);
+  EXPECT_EQ(changes[0].step_id, 1);
+  EXPECT_EQ(changes[0].new_status, StepStatus::Completing);
+  EXPECT_EQ(changes[1].step_id, 1);
+  EXPECT_EQ(changes[1].new_status, StepStatus::Cancelled);
+  EXPECT_EQ(changes[1].exit_code, ExitCode::EC_TERMINATED);
 }
 
 TEST_F(JobManagerLifecycleTest, RpcBeforeSupervisorExistsDoesNotFailStep) {
@@ -669,9 +715,7 @@ TEST_F(JobManagerLifecycleTest, DaemonCascadePreservesChildPrologFailure) {
   ProcessFree();
   EXPECT_EQ(freed.wait_for(0s), std::future_status::timeout);
   ReleaseProlog();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   ExpectControllerResult(StepStatus::Failed, ExitCode::EC_PROLOG_ERR);
 }
 
@@ -708,9 +752,7 @@ TEST_F(JobManagerLifecycleTest, DaemonFailureSurvivesStartedSupervisorCleanup) {
       before_completion.end());
   // This is the result emitted by TaskManager for NORMAL while Starting.
   ReportPrimaryCompletion(StepStatus::Completed);
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   ExpectControllerResult(StepStatus::Failed, 42);
   for (const auto& change : ReportedStatuses()) {
     if (change.step_id == kPrimaryStepId &&
@@ -730,9 +772,7 @@ TEST_F(JobManagerLifecycleTest, DaemonCascadeKeepsStartedChildFailure) {
   ProcessFree();
   EXPECT_EQ(supervisor.terminations, 0);
   ReleaseSupervisor();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   ExpectControllerResult(StepStatus::Failed, 17);
 }
 
@@ -748,9 +788,7 @@ TEST_F(JobManagerLifecycleTest, ChildFailureAfterFreeOverridesDaemonFailure) {
   // A later non-success report must not replace the child's original result.
   ReportPrimaryCompletion(StepStatus::Cancelled, 18, "late cancellation");
   ReleaseSupervisor();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   ExpectControllerResult(StepStatus::Failed, 17);
   const auto changes = ReportedStatuses();
   auto terminal = std::ranges::find_if(changes, [](const auto& change) {
@@ -771,9 +809,7 @@ TEST_F(JobManagerLifecycleTest, NormalDaemonCascadeReleasesStartedPrimary) {
   EXPECT_EQ(supervisor.terminations, 1);
   ReportPrimaryCompletion(StepStatus::Completed);
   ReleaseSupervisor();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   ExpectControllerResult(StepStatus::Completed, 0);
 }
 
@@ -788,9 +824,7 @@ TEST_F(JobManagerLifecycleTest, DaemonFailureKeepsAlreadyCompletedChildResult) {
   ProcessFree();
   EXPECT_EQ(supervisor.terminations, 0);
   ReleaseSupervisor();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   ExpectControllerResult(StepStatus::Completed, 0);
 }
 
@@ -800,9 +834,7 @@ TEST_F(JobManagerLifecycleTest, NormalDaemonCascadeKeepsSuccessfulCleanup) {
   auto freed = Free(kDaemonStepId);
   ProcessFree();
   StartInitialization();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   ExpectControllerResult(StepStatus::Completed, 0);
 }
 
@@ -814,9 +846,7 @@ TEST_F(JobManagerLifecycleTest, SilentDaemonCascadeDoesNotReportStatus) {
   auto freed = Free(kDaemonStepId);
   ProcessFree();
   StartInitialization();
-  ASSERT_TRUE(DriveUntil(
-      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
-  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
   EXPECT_TRUE(ReportedStatuses().empty());
 }
 
@@ -872,5 +902,544 @@ TEST_F(JobManagerLifecycleTest, WholeJobCancelResumesAfterChildInitialization) {
             crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
   EXPECT_EQ(PendingCancels(), 0);
   EXPECT_TRUE(ReportedStatuses().empty());
+}
+
+TEST_F(JobManagerLifecycleTest,
+       CancelDuringInitPreservesCancelledOnNormalDaemonFree) {
+  AddJob();
+  ASSERT_TRUE(Allocate(kPrimaryStepId));
+  manager->TerminateStepAsync(kJob, kPrimaryStepId,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  EXPECT_EQ(PendingCancels(), 1);
+  // Daemon finishes normally and cascades Free while primary is initializing.
+  manager->StepStatusChangeAsync(
+      kJob, kDaemonStepId, StepStatus::Completing, 0, "", StepStatus::Completed,
+      google::protobuf::util::TimeUtil::GetCurrentTime());
+  ProcessStatus();
+  auto freed = Free(kDaemonStepId);
+  ProcessFree();
+  StartInitialization();
+  ASSERT_TRUE(DriveUntil(
+      [&] { return freed.wait_for(0s) == std::future_status::ready; }));
+  ASSERT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  // Deferred cancel drained after daemon Free cleanup must be idempotent.
+  ProcessCancel();
+  ProcessStatus();
+  EXPECT_EQ(PendingCancels(), 0);
+  ExpectControllerResult(StepStatus::Cancelled, ExitCode::EC_TERMINATED);
+}
+
+TEST_F(JobManagerLifecycleTest, ExecuteYieldsToCancelRecordedDuringInit) {
+  AddJob();
+  ASSERT_TRUE(Allocate(1));
+  PrepareSupervisorResult(1);
+  manager->TerminateStepAsync(kJob, 1,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  auto executed = QueueExecute(1);
+  ProcessExecute();
+  ASSERT_EQ(executed.wait_for(0s), std::future_status::ready);
+  EXPECT_EQ(executed.get(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(supervisor.executions, 0);
+  FinishInitialization(1);
+  ASSERT_TRUE(RunLoopUntil([&] { return supervisor.terminations == 1; }));
+  EXPECT_EQ(supervisor.executions, 0);
+  EXPECT_EQ(supervisor.source, crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+}
+
+TEST_F(JobManagerLifecycleTest, CancelDuringInitWithoutFreeReportsCancelled) {
+  AddJob();
+  ASSERT_TRUE(Allocate(1));
+  manager->TerminateStepAsync(kJob, 1,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  EXPECT_EQ(PendingCancels(), 1);
+  StartInitialization();
+  ASSERT_TRUE(DriveUntil([&] { return !InitializationPending(1); }));
+  ProcessCancel();
+  ProcessStatus();
+  EXPECT_EQ(PendingCancels(), 0);
+  auto changes = ReportedStatuses();
+  ASSERT_FALSE(changes.empty());
+  EXPECT_EQ(changes.back().step_id, 1);
+  EXPECT_EQ(changes.back().new_status, StepStatus::Completing);
+  auto freed = Free(1);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+  changes = ReportedStatuses();
+  ASSERT_GE(changes.size(), 2u);
+  EXPECT_EQ(changes.back().step_id, 1);
+  EXPECT_EQ(changes.back().new_status, StepStatus::Cancelled);
+  EXPECT_EQ(changes.back().exit_code, ExitCode::EC_TERMINATED);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       SingleStepCancelDoesNotBlockSiblingButJobCancelClosesAdmission) {
+  AddJob();
+  ASSERT_TRUE(Allocate(1));
+  manager->TerminateStepAsync(kJob, 1,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  // Sibling allocation remains open after single-step cancel.
+  ASSERT_TRUE(Allocate(2));
+  // Whole-job cancel closes admission for subsequent steps.
+  manager->TerminateStepAsync(kJob, kDaemonStepId,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  EXPECT_FALSE(Allocate(3));
+  auto freed = Free(kDaemonStepId);
+  ProcessFree();
+  StartInitialization();
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+}
+
+TEST_F(JobManagerLifecycleTest,
+       NormalTerminateDuringInitReportsCompletedAndCanUpgradeToCancel) {
+  AddJob();
+  ASSERT_TRUE(Allocate(1));
+  manager->TerminateStepAsync(kJob, 1,
+                              crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION);
+  ProcessCancel();
+  StartInitialization();
+  ASSERT_TRUE(DriveUntil([&] { return !InitializationPending(1); }));
+  ProcessCancel();
+  auto freed = Free(1);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+  auto changes = ReportedStatuses();
+  ASSERT_EQ(changes.size(), 2u);
+  EXPECT_EQ(changes[0].new_status, StepStatus::Completing);
+  EXPECT_EQ(changes[1].new_status, StepStatus::Completed);
+  EXPECT_EQ(changes[1].exit_code, 0U);
+
+  // A subsequent real user cancel upgrades an earlier NORMAL_COMPLETION.
+  ASSERT_TRUE(Allocate(2));
+  manager->TerminateStepAsync(kJob, 2,
+                              crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION);
+  manager->TerminateStepAsync(kJob, 2,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  auto freed2 = Free(2);
+  ProcessFree();
+  StartInitialization();
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed2));
+  ProcessCancel();
+  ProcessStatus();
+  EXPECT_EQ(PendingCancels(), 0);
+  changes = ReportedStatuses();
+  ASSERT_EQ(changes.size(), 4u);
+  EXPECT_EQ(changes[2].step_id, 2);
+  EXPECT_EQ(changes[2].new_status, StepStatus::Completing);
+  EXPECT_EQ(changes[3].step_id, 2);
+  EXPECT_EQ(changes[3].new_status, StepStatus::Cancelled);
+  EXPECT_EQ(changes[3].exit_code, ExitCode::EC_TERMINATED);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       PreStartCancelRacedWithFreeEmitsCompletingOnceBeforeCancelled) {
+  AddJob();
+  ASSERT_TRUE(Allocate(1));
+  manager->TerminateStepAsync(kJob, 1,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  StartInitialization();
+  ASSERT_TRUE(DriveUntil([&] { return !InitializationPending(1); }));
+  ProcessCancel();
+  // Free and cleanup complete before ProcessStatus() drains any status queue.
+  auto freed = Free(1);
+  ProcessFree();
+  PollSupervisor();
+  ASSERT_EQ(freed.wait_for(0s), std::future_status::ready);
+  EXPECT_EQ(freed.get(), CraneErrCode::SUCCESS);
+  ProcessStatus();
+  const auto changes = ReportedStatuses();
+  ASSERT_EQ(changes.size(), 2u);
+  EXPECT_EQ(changes[0].step_id, 1);
+  EXPECT_EQ(changes[0].new_status, StepStatus::Completing);
+  EXPECT_EQ(changes[1].step_id, 1);
+  EXPECT_EQ(changes[1].new_status, StepStatus::Cancelled);
+  EXPECT_EQ(changes[1].exit_code, ExitCode::EC_TERMINATED);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       WholeJobCancelRetryDoesNotRedeliverToRunningSibling) {
+  AddJob();
+  ASSERT_TRUE(Allocate(1));
+  ASSERT_TRUE(Allocate(2));
+  PrepareSupervisorResult(1);
+  // Step 2 stays initializing; Step 1 finishes initialization into Running.
+  JoinPrimaryInitialization();
+  SetStatus(1, StepStatus::Running);
+  AttachSupervisor(kDaemonStepId, daemon_supervisor, daemon_supervisor_server);
+
+  manager->TerminateStepAsync(kJob, kDaemonStepId,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  EXPECT_EQ(supervisor.terminations, 1);
+  EXPECT_EQ(PendingCancels(), 1);
+  // A second retry tick while Step 2 is still initializing must not
+  // re-signal 1.
+  ProcessCancel();
+  EXPECT_EQ(supervisor.terminations, 1);
+
+  StartInitialization();
+  ASSERT_TRUE(DriveUntil([&] { return !InitializationPending(2); }));
+  ProcessCancel();
+  EXPECT_EQ(supervisor.terminations, 1);
+  EXPECT_EQ(daemon_supervisor.terminations, 1);
+  EXPECT_EQ(PendingCancels(), 0);
+  const auto changes = ReportedStatuses();
+  ASSERT_EQ(changes.size(), 1u);
+  EXPECT_EQ(changes[0].step_id, 2);
+  EXPECT_EQ(changes[0].new_status, StepStatus::Completing);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       FreeRacingDeferredCancelDeliversCancelSourceToSpawnedSupervisor) {
+  AddJob();
+  ASSERT_TRUE(Allocate(kPrimaryStepId));
+  PrepareStartedPrimary();
+  manager->TerminateStepAsync(kJob, kPrimaryStepId,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  EXPECT_EQ(PendingCancels(), 1);
+
+  auto freed = Free(kPrimaryStepId);
+  ProcessFree();
+  EXPECT_EQ(freed.wait_for(0s), std::future_status::timeout);
+
+  // Join initialization and run FreeSteps before ProcessCancel(), matching
+  // m_free_steps_async_handle_ running ahead of m_terminate_step_async_handle_.
+  JoinPrimaryInitialization();
+  ProcessFree();
+  EXPECT_EQ(supervisor.terminations, 1);
+  const auto sources = supervisor.RecordedSources();
+  ASSERT_EQ(sources.size(), 1u);
+  EXPECT_EQ(sources.front(), crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+
+  ReportPrimaryCompletion(StepStatus::Cancelled, ExitCode::EC_TERMINATED,
+                          "cancelled");
+  ReleaseSupervisor();
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+  ProcessCancel();
+  EXPECT_EQ(PendingCancels(), 0);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       UpgradedCancelSourceDeliveredFirstToSpawnedSupervisor) {
+  AddJob();
+  ASSERT_TRUE(Allocate(kPrimaryStepId));
+  PrepareStartedPrimary();
+  manager->TerminateStepAsync(kJob, kPrimaryStepId,
+                              crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION);
+  manager->TerminateStepAsync(kJob, kPrimaryStepId,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  EXPECT_EQ(PendingCancels(), 2);
+
+  JoinPrimaryInitialization();
+  ProcessCancel();
+  const auto sources = supervisor.RecordedSources();
+  ASSERT_FALSE(sources.empty());
+  EXPECT_EQ(sources.front(), crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  EXPECT_EQ(PendingCancels(), 0);
+
+  auto freed = Free(kPrimaryStepId);
+  ReportPrimaryCompletion(StepStatus::Cancelled, ExitCode::EC_TERMINATED,
+                          "cancelled");
+  ReleaseSupervisor();
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+}
+
+TEST_F(JobManagerLifecycleTest,
+       CancelledFirstStepLeavesPrologForAdmittedSibling) {
+  if (geteuid() != 0) GTEST_SKIP() << "Craned Prolog runs as root";
+  AddJob();
+  BlockProlog();
+  ASSERT_TRUE(Allocate(1));
+  manager->TerminateStepAsync(kJob, 1,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  // Step 2 is admitted before Step 1's worker runs and skips Prolog.
+  ASSERT_TRUE(Allocate(2));
+  StartInitialization();
+  ASSERT_TRUE(PrologEntered());
+  auto freed2 = Free(2);
+  auto freed1 = Free(1);
+  ProcessFree();
+  ReleaseProlog();
+  ASSERT_TRUE(DriveUntil([&] {
+    return freed1.wait_for(0s) == std::future_status::ready &&
+           freed2.wait_for(0s) == std::future_status::ready;
+  }));
+  EXPECT_EQ(freed1.get(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(freed2.get(), CraneErrCode::SUCCESS);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       QuerySshEnvOnCompletingPreStartDaemonDoesNotEmitRpcError) {
+  AddJob(/*with_daemon=*/false);
+  ASSERT_TRUE(Allocate(kDaemonStepId));
+  manager->TerminateStepAsync(kJob, kDaemonStepId,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  StartInitialization();
+  ASSERT_TRUE(
+      DriveUntil([&] { return !InitializationPending(kDaemonStepId); }));
+  // Post-join pre-start daemon (before ProcessCancel) must not be corrupted by
+  // time-constraint RPCs either.
+  auto time_res =
+      manager->ChangeStepTimeConstraint(kJob, kDaemonStepId, 60, std::nullopt);
+  EXPECT_TRUE(time_res.has_value());
+  ProcessStatus();
+  EXPECT_TRUE(ReportedStatuses().empty());
+
+  ProcessCancel();
+  const auto before = ReportedStatuses();
+  ASSERT_EQ(before.size(), 1u);
+  EXPECT_EQ(before[0].step_id, kDaemonStepId);
+  EXPECT_EQ(before[0].new_status, StepStatus::Completing);
+
+  auto env = manager->QuerySshStepEnvVariables(kJob, kDaemonStepId);
+  ASSERT_FALSE(env.has_value());
+  EXPECT_EQ(env.error(), CraneErrCode::ERR_RPC_FAILURE);
+  ProcessStatus();
+  EXPECT_EQ(ReportedStatuses().size(), 1u);
+
+  auto freed = Free(kDaemonStepId);
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+  const auto after = ReportedStatuses();
+  ASSERT_EQ(after.size(), 2u);
+  EXPECT_EQ(after[1].new_status, StepStatus::Cancelled);
+  EXPECT_EQ(after[1].exit_code, ExitCode::EC_TERMINATED);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       WholeJobCancelWithPreStartDaemonStillTerminatesRunningChild) {
+  AddJob(/*with_daemon=*/false);
+  ASSERT_TRUE(Allocate(kDaemonStepId));
+  ASSERT_TRUE(Allocate(kPrimaryStepId));
+  PrepareSupervisorResult(kPrimaryStepId);
+  JoinPrimaryInitialization();
+  SetStatus(kPrimaryStepId, StepStatus::Running);
+
+  // Daemon is still initializing when whole-job cancel arrives.
+  manager->TerminateStepAsync(kJob, kDaemonStepId,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  EXPECT_EQ(PendingCancels(), 1);
+  EXPECT_EQ(supervisor.terminations, 0);
+
+  // Daemon worker observes cancel intent and exits without spawning.
+  StartInitialization();
+  ASSERT_TRUE(
+      DriveUntil([&] { return !InitializationPending(kDaemonStepId); }));
+  ProcessCancel();
+  EXPECT_EQ(supervisor.terminations, 1);
+  EXPECT_EQ(supervisor.source, crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  EXPECT_EQ(PendingCancels(), 0);
+  const auto changes = ReportedStatuses();
+  ASSERT_EQ(changes.size(), 1u);
+  EXPECT_EQ(changes[0].step_id, kDaemonStepId);
+  EXPECT_EQ(changes[0].new_status, StepStatus::Completing);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       WholeJobCancelStillTerminatesChildWhenDaemonIsAlreadyCompleting) {
+  AddJob();
+  ASSERT_TRUE(Allocate(kPrimaryStepId));
+  // Child 1 is initializing when whole-job cancel arrives and defers.
+  manager->TerminateStepAsync(kJob, kDaemonStepId,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  EXPECT_EQ(PendingCancels(), 1);
+
+  // Daemon fails into Completing before Child 1 finishes initialization.
+  ReportDaemonFailure();
+  StartInitialization();
+  ASSERT_TRUE(
+      DriveUntil([&] { return !InitializationPending(kPrimaryStepId); }));
+
+  // Retrying whole-job cancel must still complete pre-start cancel for Child 1
+  // instead of short-circuiting on the daemon's Completing status.
+  ProcessCancel();
+  EXPECT_EQ(PendingCancels(), 0);
+  const auto changes = ReportedStatuses();
+  ASSERT_EQ(changes.size(), 2u);
+  EXPECT_EQ(changes[0].step_id, kDaemonStepId);
+  EXPECT_EQ(changes[0].new_status, StepStatus::Completing);
+  EXPECT_EQ(changes[1].step_id, kPrimaryStepId);
+  EXPECT_EQ(changes[1].new_status, StepStatus::Completing);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       ChildFreedBeforeFailedDaemonPreservesDaemonFailure) {
+  AddJob();
+  ASSERT_TRUE(Allocate(kPrimaryStepId));
+  ASSERT_TRUE(Allocate(2));
+  PrepareStartedPrimary();
+  JoinPrimaryInitialization();
+  // Step 2 has not started a supervisor; both are freed BEFORE kDaemonStepId
+  // after the daemon has already failed.
+  ReportDaemonFailure();
+  auto freed_started = Free(kPrimaryStepId);
+  auto freed_pre_start = Free(2);
+  ProcessFree();
+  StartInitialization();
+  ASSERT_TRUE(DriveUntil([&] {
+    return freed_pre_start.wait_for(0s) == std::future_status::ready;
+  }));
+  ReportPrimaryCompletion(StepStatus::Completed, 0, "freed before execute");
+  ReleaseSupervisor();
+  auto freed_daemon = Free(kDaemonStepId);
+  ASSERT_TRUE(DriveUntil([&] {
+    return freed_started.wait_for(0s) == std::future_status::ready &&
+           freed_pre_start.wait_for(0s) == std::future_status::ready &&
+           freed_daemon.wait_for(0s) == std::future_status::ready;
+  }));
+  EXPECT_EQ(freed_started.get(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(freed_pre_start.get(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(freed_daemon.get(), CraneErrCode::SUCCESS);
+
+  bool saw_primary_failed = false;
+  bool saw_pre_start_failed = false;
+  for (const auto& change : ReportedStatuses()) {
+    if (change.step_id == kPrimaryStepId &&
+        change.new_status == StepStatus::Failed) {
+      saw_primary_failed = (change.exit_code == 42U);
+    }
+    if (change.step_id == 2 && change.new_status == StepStatus::Failed) {
+      saw_pre_start_failed = (change.exit_code == 42U);
+    }
+    if (change.step_id == kPrimaryStepId || change.step_id == 2) {
+      EXPECT_NE(change.new_status, StepStatus::Completed);
+    }
+  }
+  EXPECT_TRUE(saw_primary_failed);
+  EXPECT_TRUE(saw_pre_start_failed);
+}
+
+TEST_F(JobManagerLifecycleTest,
+       PrepareStepTerminationSucceedsForChildMovedToCleanupRetryMap) {
+  AddJob();
+  ASSERT_TRUE(Allocate(kPrimaryStepId));
+  PrepareStartedPrimary();
+  JoinPrimaryInitialization();
+  SetStatus(kPrimaryStepId, StepStatus::Running);
+
+  auto freed = Free(kPrimaryStepId);
+  ProcessFree();
+  EXPECT_FALSE(HasStep(kPrimaryStepId));
+
+  // Child supervisor still needs PrepareStepTermination() to succeed after
+  // FreeSteps moves the step from step_map into m_completing_step_retry_map_.
+  EXPECT_EQ(manager->PrepareStepTermination(kJob, kPrimaryStepId),
+            CraneErrCode::SUCCESS);
+  EXPECT_EQ(manager->SuspendJobByCgroup(kJob), CraneErrCode::ERR_INVALID_PARAM);
+
+  ReportPrimaryCompletion(StepStatus::Cancelled, ExitCode::EC_TERMINATED,
+                          "cancelled during cleanup");
+  ReleaseSupervisor();
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed));
+}
+
+TEST_F(JobManagerLifecycleTest, StrongerCancelSupersedesFrontendDisconnect) {
+  AddJob();
+  ASSERT_TRUE(Allocate(kPrimaryStepId));
+  PrepareStartedPrimary();
+  JoinPrimaryInitialization();
+  SetStatus(kPrimaryStepId, StepStatus::Running);
+
+  manager->TerminateStepAsync(
+      kJob, kPrimaryStepId, crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT);
+  ProcessCancel();
+  EXPECT_EQ(supervisor.terminations, 1);
+  EXPECT_EQ(supervisor.source,
+            crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT);
+
+  // Normal completion must not downgrade disconnect, while USER_CANCEL must
+  // upgrade it so the supervisor escalates with SIGTERM/KillWait.
+  manager->TerminateStepAsync(kJob, kPrimaryStepId,
+                              crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION);
+  ProcessCancel();
+  EXPECT_EQ(supervisor.terminations, 2);
+  EXPECT_EQ(supervisor.source,
+            crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT);
+
+  manager->TerminateStepAsync(kJob, kPrimaryStepId,
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  ProcessCancel();
+  EXPECT_EQ(supervisor.terminations, 3);
+  EXPECT_EQ(supervisor.source, crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+
+  ReleaseSupervisor();
+}
+
+TEST_F(JobManagerLifecycleTest,
+       ConcurrentStepsWaitForPrologAndPropagateFailure) {
+  if (geteuid() != 0) GTEST_SKIP() << "Craned Prolog runs as root";
+  AddJob();
+  BlockProlog(/*exit_code=*/1);
+  // Allocate more concurrent steps than the 2-thread test pool to verify
+  // waiting siblings do not occupy worker threads while Prolog runs.
+  ASSERT_TRUE(Allocate(kPrimaryStepId));
+  ASSERT_TRUE(Allocate(2));
+  ASSERT_TRUE(Allocate(3));
+
+  StartInitialization();
+  ASSERT_TRUE(PrologEntered());
+
+  // Only the single Prolog runner should occupy g_thread_pool; the remaining
+  // pool thread must stay free for unrelated work (e.g., FreeSteps shutdown).
+  ASSERT_TRUE(DriveUntil([] { return g_thread_pool->get_tasks_total() == 1; }));
+  std::promise<void> pool_probe;
+  g_thread_pool->detach_task([&] { pool_probe.set_value(); });
+  EXPECT_EQ(pool_probe.get_future().wait_for(2s), std::future_status::ready);
+
+  Pump();
+  EXPECT_TRUE(InitializationPending(kPrimaryStepId));
+  EXPECT_TRUE(InitializationPending(2));
+  EXPECT_TRUE(InitializationPending(3));
+  EXPECT_TRUE(ReportedStatuses().empty());
+
+  // Free two of the three steps while Prolog is running so at least one
+  // PrologSync waiter is guaranteed to be freed mid-Prolog and still retain
+  // EC_PROLOG_ERR instead of synthesizing Completed/0.
+  auto freed2 = Free(2);
+  auto freed3 = Free(3);
+  ProcessFree();
+  EXPECT_EQ(freed2.wait_for(0s), std::future_status::timeout);
+  EXPECT_EQ(freed3.wait_for(0s), std::future_status::timeout);
+
+  ReleaseProlog();
+  ASSERT_TRUE(DriveUntil([&] {
+    return !InitializationPending(kPrimaryStepId) &&
+           freed2.wait_for(0s) == std::future_status::ready &&
+           freed3.wait_for(0s) == std::future_status::ready;
+  }));
+  EXPECT_EQ(freed2.get(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(freed3.get(), CraneErrCode::SUCCESS);
+
+  auto freed1 = Free(kPrimaryStepId);
+  ProcessFree();
+  ASSERT_TRUE(AwaitSuccessfulCleanup(freed1));
+
+  for (step_id_t id : {kPrimaryStepId, step_id_t{2}, step_id_t{3}}) {
+    bool saw_completing = false;
+    bool saw_failed = false;
+    for (const auto& change : ReportedStatuses()) {
+      if (change.step_id != id) continue;
+      EXPECT_NE(change.new_status, StepStatus::Completed) << "step " << id;
+      if (change.new_status == StepStatus::Completing &&
+          change.exit_code == ExitCode::EC_PROLOG_ERR) {
+        saw_completing = true;
+      }
+      if (change.new_status == StepStatus::Failed &&
+          change.exit_code == ExitCode::EC_PROLOG_ERR) {
+        saw_failed = true;
+      }
+    }
+    EXPECT_TRUE(saw_completing) << "step " << id;
+    EXPECT_TRUE(saw_failed) << "step " << id;
+  }
 }
 }  // namespace Craned

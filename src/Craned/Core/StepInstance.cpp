@@ -18,6 +18,7 @@
 
 #include "StepInstance.h"
 
+#include <absl/cleanup/cleanup.h>
 #include <google/protobuf/io/zero_copy_stream_impl.h>
 #include <google/protobuf/util/delimited_message_util.h>
 
@@ -173,7 +174,10 @@ CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
   return CraneErrCode::SUCCESS;
 }
 
-CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
+CraneErrCode StepInstance::SpawnSupervisor(
+    const EnvMap& job_env_map, absl::Mutex& publish_mtx,
+    std::mutex& fork_reap_mu, ChildExitWatcher& exit_watcher,
+    std::optional<int>* early_exit_status) {
   CRANE_TRACE_SCOPE_FROM_REMOTE(spawn_span, "step/supervisor_spawn",
                                 this->traceparent);
   spawn_span.SetAttribute("job_id", job_id);
@@ -213,11 +217,29 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
   // in the child proc will block forever.
   // auto res_in_node = job->job_spec.cgroup_spec.res_in_node;
 
-  pid_t child_pid = fork();
+  // Register child_pid with exit_watcher and publish supv_pid before
+  // EvSigchldCb_ can reap it. Holding fork_reap_mu lets abort_spawn check
+  // whether the child is still unreaped before signaling, preventing kills on
+  // a recycled PID on any Linux kernel without requiring pidfd syscalls.
+  pid_t child_pid = -1;
+  std::future<int> child_exit;
+  int fork_errno = 0;
+  fork_reap_mu.lock();
+  child_pid = fork();
+  if (child_pid != 0) {
+    if (child_pid > 0) {
+      child_exit = exit_watcher.Watch(child_pid);
+      absl::MutexLock lk(&publish_mtx);
+      this->supv_pid = child_pid;
+    } else {
+      fork_errno = errno;
+    }
+    fork_reap_mu.unlock();
+  }
 
   if (child_pid == -1) {
     CRANE_ERROR("[Step #{}.{}] fork() failed: {}", job_id, step_id,
-                strerror(errno));
+                strerror(fork_errno));
     spawn_span.SetStatus(crane::StatusCode::kError, "fork_failed");
 
     close(craned_supervisor_pipe[0]);
@@ -239,6 +261,24 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
     close(craned_supervisor_pipe[0]);
     int supervisor_craned_fd = supervisor_craned_pipe[0];
     close(supervisor_craned_pipe[1]);
+
+    auto close_pipes = [&] {
+      for (int* fd : {&craned_supervisor_fd, &supervisor_craned_fd}) {
+        if (*fd >= 0) close(std::exchange(*fd, -1));
+      }
+    };
+    absl::Cleanup abort_spawn = [&] {
+      {
+        std::unique_lock<std::mutex> reap_lock(fork_reap_mu);
+        if (exit_watcher.Cancel(child_pid)) {
+          kill(child_pid, SIGKILL);
+        }
+        absl::MutexLock lk(&publish_mtx);
+        this->supv_pid = 0;
+      }
+      if (crane_cgroup) crane_cgroup->KillAllProcesses(SIGKILL);
+      close_pipes();
+    };
 
     FileInputStream istream(supervisor_craned_fd);
     FileOutputStream ostream(craned_supervisor_fd);
@@ -407,9 +447,6 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
           Common::DeviceManager::GetCniGresAnnotations(dedicated_res);
       if (!cni_annos.has_value()) {
         CRANE_ERROR("[Step #{}.{}] {}", job_id, step_id, cni_annos.error());
-        crane_cgroup->KillAllProcesses(SIGKILL);
-        close(craned_supervisor_fd);
-        close(supervisor_craned_fd);
         return CraneErrCode::ERR_INVALID_PARAM;
       }
       if (!cni_annos->empty()) {
@@ -453,11 +490,6 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
                   job_id, step_id, strerror(ostream.GetErrno()));
       init_span.SetStatus(crane::StatusCode::kError, "init_send_failed");
       spawn_span.SetStatus(crane::StatusCode::kError, "init_send_failed");
-
-      crane_cgroup->KillAllProcesses(SIGKILL);
-
-      close(craned_supervisor_fd);
-      close(supervisor_craned_fd);
       return CraneErrCode::ERR_PROTOBUF;
     }
 
@@ -484,15 +516,10 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
 
       ready_span.SetStatus(crane::StatusCode::kError, "supervisor_not_ready");
       spawn_span.SetStatus(crane::StatusCode::kError, "supervisor_not_ready");
-      crane_cgroup->KillAllProcesses(SIGKILL);
-
-      close(craned_supervisor_fd);
-      close(supervisor_craned_fd);
       return CraneErrCode::ERR_PROTOBUF;
     }
 
-    close(craned_supervisor_fd);
-    close(supervisor_craned_fd);
+    close_pipes();
 
     // Migrate supervisor into the job's cgroup after it has finished
     // initialization. This avoids throttling supervisor startup by the
@@ -508,9 +535,20 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
                  job_id, step_id);
     }
 
-    this->supervisor_stub = std::make_shared<SupervisorStub>(job_id, step_id);
-
-    this->supv_pid = child_pid;
+    auto stub = std::make_shared<SupervisorStub>(job_id, step_id);
+    {
+      absl::MutexLock lk(&publish_mtx);
+      this->supervisor_stub = std::move(stub);
+    }
+    bool exited_early = false;
+    {
+      std::unique_lock<std::mutex> reap_lock(fork_reap_mu);
+      exited_early = !exit_watcher.Cancel(child_pid);
+    }
+    if (exited_early && early_exit_status != nullptr) {
+      *early_exit_status = child_exit.get();
+    }
+    std::move(abort_spawn).Cancel();
     return CraneErrCode::SUCCESS;
   } else {  // Child proc, NOLINT(readability-else-after-return)
     // Disable SIGABRT backtrace from child processes.
@@ -594,6 +632,12 @@ void StepInstance::GotNewStatus(const StepStatus& new_status) {
   }
 
   case StepStatus::Running: {
+    if (status == StepStatus::Completing || IsFinishedStepStatus(status)) {
+      CRANE_WARN(
+          "[Step {}.{}] Ignoring late 'Running' status after reaching {}.",
+          job_id, step_id, this->status);
+      return;
+    }
     if (this->IsDaemonStep()) {
       if (status != StepStatus::Configuring)
         CRANE_WARN(
@@ -610,6 +654,12 @@ void StepInstance::GotNewStatus(const StepStatus& new_status) {
     break;
   }
   case StepStatus::Starting: {
+    if (status == StepStatus::Completing || IsFinishedStepStatus(status)) {
+      CRANE_WARN(
+          "[Step {}.{}] Ignoring late 'Starting' status after reaching {}.",
+          job_id, step_id, this->status);
+      return;
+    }
     if (this->IsDaemonStep()) {
       CRANE_WARN(
           "[Step {}.{}] Daemon step got invalid status 'Starting' current "
