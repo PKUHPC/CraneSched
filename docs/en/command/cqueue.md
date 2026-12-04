@@ -18,7 +18,8 @@ Private fields such as command lines and comments are access-controlled and disp
 **-R, --reservation=&lt;name1,name2,...&gt;**
 
 :   Filter jobs by reservation name. Multiple names match any listed reservation and combine with other filters.
-The filter uses the reservation recorded on each job, including after the reservation has expired or been deleted.
+The filter uses the reservation name currently recorded on each job. Running FLEX jobs retain this name after the reservation expires or is deleted and still match the filter.
+When a reservation is deleted manually or by expiry cleanup, pending jobs are detached from it and held with reason `ReservationDeleted`; they no longer match its name.
 For step queries, it filters the parent jobs. This option cannot be combined with `--count`.
 Use `cqueue -R course -o "%j %t %v"` to show job IDs, states and reservation names.
 The Slurm adapter also supports `squeue -R course`

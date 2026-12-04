@@ -1186,6 +1186,13 @@ struct JobInCtld {
 
   // =================== Setter/Getter ===================
 
+  uint64_t ReservationCreationOrder() const {
+    return runtime_attr.reservation_creation_order();
+  }
+  void SetReservationCreationOrder(uint64_t value) {
+    runtime_attr.set_reservation_creation_order(value);
+  }
+
   void SetJobId(job_id_t id);
   job_id_t JobId() const { return job_id; }
 
@@ -1246,7 +1253,8 @@ struct JobInCtld {
   void SetActualLicenses(
       std::unordered_map<LicenseId, uint32_t>&& actual_licenses);
 
-  void SetHeld(bool val, bool by_admin = false);
+  void SetHeld(bool val, bool by_admin = false, std::string_view reason = {});
+  void HoldForDeletedReservation();
   std::string_view HoldReason() const;
   bool const& Held() const { return held; }
 

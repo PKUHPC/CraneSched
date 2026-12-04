@@ -1942,14 +1942,28 @@ void JobInCtld::SetActualLicenses(
   licenses_count = std::move(actual_licenses);
 }
 
-void JobInCtld::SetHeld(bool val, bool by_admin) {
+void JobInCtld::SetHeld(bool val, bool by_admin, std::string_view reason) {
+  if (!val && held && pending_reason == HoldReason()) pending_reason.clear();
   held = val;
   runtime_attr.set_held(held);
   runtime_attr.set_held_by_admin(val && by_admin);
+  if (val && !reason.empty())
+    runtime_attr.set_hold_reason(reason);
+  else
+    runtime_attr.clear_hold_reason();
+}
+
+void JobInCtld::HoldForDeletedReservation() {
+  reservation.clear();
+  job_to_ctld.clear_reservation();
+  runtime_attr.set_reservation("");
+  SetReservationCreationOrder(0);
+  SetHeld(true, held && runtime_attr.held_by_admin(), "ReservationDeleted");
 }
 
 std::string_view JobInCtld::HoldReason() const {
   if (!held) return {};
+  if (!runtime_attr.hold_reason().empty()) return runtime_attr.hold_reason();
   return runtime_attr.held_by_admin() ? "JobHeldAdmin" : "JobHeldUser";
 }
 
@@ -2372,7 +2386,13 @@ void JobInCtld::SetFieldsByRuntimeAttrOfJob(
   exit_code = runtime_attr.exit_code();
 
   held = runtime_attr.held();
+  pending_reason = HoldReason();
   cached_priority = runtime_attr.cached_priority();
+
+  if (runtime_attr.has_reservation()) {
+    reservation = runtime_attr.reservation();
+    job_to_ctld.set_reservation(reservation);
+  }
 
   if (status != crane::grpc::JobStatus::Pending) {
     craned_ids.assign(runtime_attr.craned_ids().begin(),
