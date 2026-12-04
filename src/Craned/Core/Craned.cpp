@@ -19,6 +19,7 @@
 #include "CranedPublicDefs.h"
 // Precompiled header comes first.
 
+#include <sched.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -26,6 +27,7 @@
 
 #include <array>
 #include <cxxopts.hpp>
+#include <limits>
 
 #include "CgroupManager.h"
 #include "CranedForPamServer.h"
@@ -49,6 +51,27 @@ using Craned::JobInD;
 using Craned::StepInstance;
 
 namespace {
+
+uint32_t ProbeCpuAffinityMaskBytes_() {
+  for (int cpu_count = CPU_SETSIZE;; cpu_count *= 2) {
+    const size_t bytes = CPU_ALLOC_SIZE(cpu_count);
+    cpu_set_t* mask = CPU_ALLOC(cpu_count);
+    if (!mask) {
+      CRANE_ERROR("Cannot allocate {} bytes for CPU affinity mask: {}", bytes,
+                  strerror(errno));
+      return 0;
+    }
+    const int rc = sched_getaffinity(0, bytes, mask);
+    const int err = errno;
+    CPU_FREE(mask);
+    if (rc == 0) return static_cast<uint32_t>(bytes);
+    if (err != EINVAL || cpu_count > std::numeric_limits<int>::max() / 2) {
+      CRANE_ERROR("Cannot probe CPU affinity mask size with {} bytes: {}",
+                  bytes, strerror(err));
+      return 0;
+    }
+  }
+}
 
 void RegisterNodeHostnameAliasOrExit_(const std::string& alias,
                                       const CranedId& craned_id) {
@@ -888,6 +911,7 @@ void ParseConfig(int argc, char** argv) {
 
           if (node["cpu"]) {
             uint32_t cpu_count = std::stoul(node["cpu"].as<std::string>());
+            node_res->GetCpuSet().cpu_count = cpu_t(cpu_count);
             for (uint32_t i = 0; i < cpu_count; ++i)
               node_res->GetCpuSet().core_ids.insert(i);
           } else
@@ -1593,6 +1617,8 @@ void GlobalVariableInit() {
 #ifdef CRANE_ENABLE_BPF
   if (!CgroupManager::InitializeDeviceControl()) std::exit(1);
 #endif
+
+  g_config.CpuAffinityMaskBytes = ProbeCpuAffinityMaskBytes_();
 
   // Initialize CPU pool (overflow cgroup and pool state)
   {

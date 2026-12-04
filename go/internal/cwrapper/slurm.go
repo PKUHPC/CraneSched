@@ -1126,11 +1126,11 @@ func srun() *cobra.Command {
 			return crun.RootCmd.RunE(crun.RootCmd, args)
 		},
 	}
+	cmd.Flags().StringVar(&crun.FlagCpuBind, "cpu-bind", "", "CPU affinity: threads or none, optionally with quiet or verbose")
 	// not implement features:
 	cmd.Flags().StringVarP(&crun.FlagNTasks, "ntasks", "n", "", "")
 	cmd.Flags().StringVar(&crun.FlagMultiProg, "multi-prog", "", "")
 	cmd.Flags().StringVarP(&crun.FlagOversubscribe, "oversubscribe", "s", "", "")
-	cmd.Flags().StringVar(&crun.FlagCpuBind, "cpu-bind", "", "")
 	cmd.Flags().StringVarP(&crun.FlagWait, "wait", "w", "", "")
 	cmd.Flags().StringVar(&crun.FlagMpi, "mpi", "", "")
 	cmd.Flags().StringVarP(&crun.FlagDependency, "dependency", "d", "", "")
@@ -1167,9 +1167,6 @@ func PrintSrunIgnoreDummyArgsMessage() {
 	}
 	if crun.FlagOversubscribe != "" {
 		log.Warning("The feature --oversubscribe/-s is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagCpuBind != "" {
-		log.Warning("The feature --cpu-bind is not yet supported by Crane, the use is ignored.")
 	}
 	if crun.FlagWait != "" {
 		log.Warning("The feature --wait/-w is not yet supported by Crane, the use is ignored.")

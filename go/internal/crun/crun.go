@@ -1607,10 +1607,52 @@ func shellJoinArgs(args []string) string {
 	return strings.Join(quoted, " ")
 }
 
+func parseCpuBinding(value string) (*protos.CpuBinding, error) {
+	binding := &protos.CpuBinding{}
+	modeSet, modifierSet := false, false
+	for _, part := range strings.Split(value, ",") {
+		switch token := strings.TrimSpace(part); token {
+		case "none", "threads":
+			if modeSet {
+				return nil, fmt.Errorf("--cpu-bind requires exactly one mode: none or threads")
+			}
+			modeSet = true
+			binding.Mode = protos.CpuBinding_THREADS
+			if token == "none" {
+				binding.Mode = protos.CpuBinding_NONE
+			}
+		case "quiet", "verbose":
+			if modifierSet {
+				return nil, fmt.Errorf("--cpu-bind accepts only one quiet or verbose modifier")
+			}
+			modifierSet = true
+			binding.Verbose = token == "verbose"
+		default:
+			return nil, fmt.Errorf("unsupported --cpu-bind value %q; use none or threads, optionally with quiet or verbose", token)
+		}
+	}
+	if !modeSet {
+		return nil, fmt.Errorf("--cpu-bind requires a mode: none or threads")
+	}
+	return binding, nil
+}
+
 func MainCrun(cmd *cobra.Command, args []string) error {
 	util.InitDiagLogger(FlagDebugLevel)
 
 	var err error
+	var cpuBinding *protos.CpuBinding
+	if cmd.Flags().Changed("cpu-bind") {
+		cpuBinding, err = parseCpuBinding(FlagCpuBind)
+		if err != nil {
+			return util.WrapCraneErr(util.ErrorCmdArg, "%v", err)
+		}
+		for _, flag := range []string{"distribution", "extra-node-info", "ntasks-per-core"} {
+			if cmd.Flags().Changed(flag) {
+				return util.NewCraneErr(util.ErrorCmdArg, "--cpu-bind is not supported with --"+flag)
+			}
+		}
+	}
 	var signals []*protos.Signal
 	if cmd.Flags().Changed("signal") {
 		signals, err = util.ParseInteractiveSignalParamString(FlagSignal)
@@ -1658,11 +1700,12 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 			Payload: &protos.JobToCtld_InteractiveMeta{
 				InteractiveMeta: &protos.InteractiveJobAdditionalMeta{},
 			},
-			ShScript: shellJoinArgs(args),
-			IoMeta:   &protos.IoMeta{},
-			CmdLine:  strings.Join(args, " "),
-			Cwd:      gVars.cwd,
-			Signals:  signals,
+			ShScript:   shellJoinArgs(args),
+			IoMeta:     &protos.IoMeta{},
+			CmdLine:    strings.Join(args, " "),
+			Cwd:        gVars.cwd,
+			Signals:    signals,
+			CpuBinding: cpuBinding,
 
 			Env: make(map[string]string), TaskProlog: FlagTaskProlog,
 			TaskEpilog: FlagTaskEpilog,
@@ -1692,6 +1735,7 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 			TaskEpilog: FlagTaskEpilog,
 		}
 		step.ExternalLauncher = FlagExternalLauncher
+		step.CpuBinding = cpuBinding
 		if err := setInheritedStepFieldsFromEnv(step); err != nil {
 			return err
 		}

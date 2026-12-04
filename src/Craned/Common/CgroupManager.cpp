@@ -59,6 +59,26 @@ constexpr char kCgroupOpSemaphoreEnv[] = "CRANE_CGROUP_OP_SEM_NAME";
 constexpr char kCgroupV2FastPathEnv[] = "CRANE_CGROUP_V2_FAST_PATH";
 constexpr char kCgroupV2CleanupModeEnv[] = "CRANE_CGROUP_V2_CLEANUP_MODE";
 
+std::optional<std::string> ReadParentCpusetMems(
+    const std::filesystem::path& cgroup_path) {
+  auto path = cgroup_path.parent_path() / "cpuset.effective_mems";
+  std::error_code ec;
+  bool has_effective_mems = std::filesystem::exists(path, ec);
+  if (ec) {
+    CRANE_ERROR("Cannot inspect {}: {}", path.string(), ec.message());
+    return std::nullopt;
+  }
+  if (!has_effective_mems) path = cgroup_path.parent_path() / "cpuset.mems";
+
+  std::ifstream input(path);
+  std::string mems;
+  if (!std::getline(input, mems) || mems.empty()) {
+    CRANE_ERROR("Cannot read non-empty memory node set from {}", path.string());
+    return std::nullopt;
+  }
+  return mems;
+}
+
 int64_t MsSince(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now() - start)
@@ -812,10 +832,12 @@ CraneExpected<std::unique_ptr<CgroupInterface>>
 CgroupManager::AllocateAndGetCgroup(
     const std::string& cgroup_str,
     const crane::grpc::ResourceInNodeV3& resource, bool recover,
-    std::uint64_t min_mem, bool is_int_job, bool apply_device_policy) {
+    std::uint64_t min_mem, CgroupLevel level) {
   // NOLINTBEGIN(readability-suspicious-call-argument)
   std::unique_ptr<CgroupInterface> cg_unique_ptr{nullptr};
   if (GetCgroupVersion() == CgConstant::CgroupVersion::CGROUP_V1) {
+    const bool is_int_job =
+        level == CgroupLevel::JOB && !resource.cpu_ids().empty();
     cg_unique_ptr = CreateOrOpen_(
         cgroup_str,
         is_int_job ? CG_V1_INT_JOB_CONTROLLERS : CG_V1_BASE_CONTROLLERS,
@@ -864,8 +886,10 @@ CgroupManager::AllocateAndGetCgroup(
                              static_cast<double>(res_v3.GetCpuSet().cpu_count));
   resource_span.SetAttribute("mem_bytes",
                              static_cast<int64_t>(res_v3.GetMemoryBytes()));
-  bool ok = ResourceInNodeV3Allocator::Allocate(res_v3, cg_unique_ptr.get(),
-                                                apply_device_policy);
+  const bool apply_device_policy = level != CgroupLevel::TASK;
+  const bool write_cpuset = level != CgroupLevel::TASK || !IsCgV2();
+  bool ok = ResourceInNodeV3Allocator::Allocate(
+      res_v3, cg_unique_ptr.get(), apply_device_policy, write_cpuset);
   resource_span.SetAttribute("elapsed_ms", MsSince(set_resource_begin));
   if (!ok)
     resource_span.SetStatus(crane::StatusCode::kError, "set_resource_failed");
@@ -961,12 +985,11 @@ CgroupManager::AllocateAndGetCgroupForJob(
     bool recover, std::uint64_t min_mem) {
   ResourceInNodeV3 res_v3(resource);
   const auto& cpu_set = res_v3.GetCpuSet();
-  bool is_integer = cpu_set.IsInteger();
 
   auto path_info = MakeCgroupPathInfo(job_id, cpu_set);
 
   auto result = AllocateAndGetCgroup(path_info.cg_str, resource, recover,
-                                     min_mem, is_integer);
+                                     min_mem, CgroupLevel::JOB);
 
   return result;
 }
@@ -1509,15 +1532,12 @@ bool CgroupV1::SetCpuSet(const std::unordered_set<uint32_t>& cpu_set) {
     return true;
   }
 
-  // cgroupv1 cpuset requires cpuset.mems to be set before cpuset.cpus.
-  // Set mems to "0" (all NUMA nodes) if not already set.
-  if (!m_cgroup_info_.SetControllerStr(
-          CgConstant::Controller::CPUSET_CONTROLLER,
-          CgConstant::ControllerFile::CPUSET_MEMS, "0")) {
-    CRANE_WARN("Failed to set cpuset.mems for cgroup {}",
-               m_cgroup_info_.GetCgroupName());
-    // Continue anyway — mems might already be inherited from parent
-  }
+  auto path = CgConstant::kSystemCgPathPrefix /
+              std::filesystem::path(CgConstant::GetControllerStringView(
+                  CgConstant::Controller::CPUSET_CONTROLLER)) /
+              m_cgroup_info_.GetCgroupName();
+  auto mems = ReadParentCpusetMems(path);
+  if (!mems || !SetCpusetMems(*mems)) return false;
 
   // Convert cpu_set to comma-separated string (e.g., "0,1,2,5")
   std::string cpu_list = absl::StrJoin(cpu_set, ",");
@@ -2090,6 +2110,7 @@ bool CgroupManager::WriteCpusetFile_(const std::filesystem::path& rel_path,
     return false;
   }
   ofs << value;
+  ofs.flush();
   if (!ofs.good()) {
     CRANE_WARN("Failed to write '{}' to {}", value, rel_path.string());
     return false;
@@ -2110,8 +2131,8 @@ bool CgroupManager::InitCpusetCgroup_(const std::string& cg_name,
     return false;
   }
 
-  // cgroupv1 cpuset requires mems set before cpus
-  if (!WriteCpusetFile_(path / "cpuset.mems", "0")) return false;
+  auto mems = ReadParentCpusetMems(path);
+  if (!mems || !WriteCpusetFile_(path / "cpuset.mems", *mems)) return false;
   if (!WriteCpusetFile_(path / "cpuset.cpus", cpus)) return false;
   return true;
 }
@@ -2269,15 +2290,16 @@ std::string CgroupManager::FormatCpusetString_(const std::set<uint32_t>& cpus) {
 
 bool ResourceInNodeV3Allocator::Allocate(const ResourceInNodeV3& resource,
                                          CgroupInterface* cg,
-                                         bool apply_device_policy) {
+                                         bool apply_device_policy,
+                                         bool write_cpuset) {
   bool ok = true;
 
-  // CPU: cpuset for INT jobs, quota for all
   const auto& cpu_set = resource.GetCpuSet();
-  if (cpu_set.IsInteger()) {
+  if (write_cpuset && cpu_set.IsInteger()) {
     std::unordered_set<uint32_t> cpu_ids(cpu_set.core_ids.begin(),
                                          cpu_set.core_ids.end());
-    ok &= cg->SetCpuSet(cpu_ids);
+    ok = cg->SetCpuSet(cpu_ids);
+    if (!ok && CgroupManager::IsCgV2()) return false;
   }
   if (cpu_set.cpu_count > cpu_t{0}) {
     ok &= cg->SetCpuCoreLimit(static_cast<double>(cpu_set.cpu_count));

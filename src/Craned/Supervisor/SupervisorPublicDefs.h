@@ -125,6 +125,7 @@ struct Config {
   uint64_t SupervisorMaxLogFileNum;
   uint32_t ThreadPoolSize{kDefaultSupervisorThreadPoolSize};
   CranedId CranedIdOfThisNode;
+  uint32_t CpuAffinityMaskBytes{};
   std::unordered_map<CranedId, std::string> CranedIdToNodeHostname;
   std::unordered_map<CranedId, std::string> CranedIdToNodeAddr;
 

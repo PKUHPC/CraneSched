@@ -137,6 +137,8 @@ message InitSupervisorRequest {
   bool tracing_enabled = 41;
   optional string traceparent = 42;  // W3C traceparent for distributed tracing
   string trace_level = 43;
+
+  uint32 cpu_affinity_mask_bytes = 44;  // Zero if the node could not determine the mask size.
 }
 
 message SupervisorReady {

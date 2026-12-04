@@ -47,6 +47,7 @@ var (
 	FlagGres               string
 	FlagDependency         string
 	FlagExternalLauncher   bool
+	FlagCpuBind            string
 
 	FlagInput       string
 	FlagOutput      string
@@ -79,7 +80,6 @@ var (
 	FlagNTasks        string
 	FlagMultiProg     string
 	FlagOversubscribe string
-	FlagCpuBind       string
 	FlagDeadline      string
 	FlagWait          string
 	FlagMpi           string
@@ -169,7 +169,7 @@ func init() {
 	RootCmd.Flags().StringVarP(&FlagDependency, "dependency", "d", "", "Conditions for job to execute")
 	RootCmd.Flags().StringVar(&FlagMultiProg, "multi-prog", "", "")
 	RootCmd.Flags().StringVar(&FlagOversubscribe, "oversubscribe", "", "")
-	RootCmd.Flags().StringVar(&FlagCpuBind, "cpu-bind", "", "")
+	RootCmd.Flags().StringVar(&FlagCpuBind, "cpu-bind", "", "CPU affinity: threads or none, optionally with quiet or verbose (for example verbose,threads)")
 	RootCmd.Flags().StringVar(&FlagWait, "wait", "", "")
 	RootCmd.Flags().BoolVar(&FlagVerbose, "verbose", false, "")
 	RootCmd.Flags().StringVar(&FlagError, "error", "", "")
