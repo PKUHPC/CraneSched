@@ -88,12 +88,11 @@ struct JobInD {
 /**
  * The class that manages all jobs and handles interrupts.
  * SIGINT and SIGCHLD are processed in JobManager.
- * Especially, outside caller can use SetSigintCallback() to
- * set the callback when SIGINT is triggered.
  */
 class JobManager {
  public:
   JobManager();
+  void Start(std::function<void()> sigint_cb);
 
   CraneErrCode Recover(
       std::unordered_map<job_id_t, JobInD>&& job_map,
@@ -183,13 +182,6 @@ class JobManager {
   // Wait internal libuv base loop to exit...
   void Wait();
   bool IsEnding() { return m_is_ending_now_; }
-
-  /***
-   * Set the callback function will be called when SIGINT is triggered.
-   * This function is not thread-safe.
-   * @param cb the callback function.
-   */
-  void SetSigintCallback(std::function<void()> cb);
 
  private:
   template <class T>

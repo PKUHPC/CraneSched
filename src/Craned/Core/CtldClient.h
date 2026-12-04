@@ -36,6 +36,7 @@ class CtldClientStateMachine {
  public:
   CtldClientStateMachine();
   ~CtldClientStateMachine();
+  void StopRegistration();
   void Shutdown();
   CtldClientStateMachine(CtldClientStateMachine const&) = delete;
   CtldClientStateMachine& operator=(CtldClientStateMachine const&) = delete;
@@ -88,6 +89,8 @@ class CtldClientStateMachine {
   bool IsReadyNow();
 
  private:
+  friend class CtldClient;
+
   enum class State : uint8_t {
     DISCONNECTED = 0,
     REQUESTING_CONFIG,
@@ -143,6 +146,9 @@ class CtldClientStateMachine {
       m_last_op_time_ ABSL_GUARDED_BY(m_mtx_){std::nullopt};
 
   absl::Mutex m_mtx_;
+  // Serialize shutdown with registration RPCs already queued on the pool.
+  absl::Mutex m_registration_rpc_mtx_;
+  std::atomic_bool m_registration_stopped_{false};
   std::atomic_bool m_stopping_{false};
 
   std::thread m_uvw_thread_;

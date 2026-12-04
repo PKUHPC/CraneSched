@@ -514,7 +514,10 @@ JobManager::JobManager() {
       [this](const uvw::async_event&, uvw::async_handle&) {
         EvCleanFreeStepsQueueCb_();
       });
+}
 
+void JobManager::Start(std::function<void()> sigint_cb) {
+  m_sigint_cb_ = std::move(sigint_cb);
   m_uvw_thread_ = std::thread([this]() {
     util::SetCurrentThreadName("JobMgrLoopThr");
     auto idle_handle = m_uvw_loop_->resource<uvw::idle_handle>();
@@ -1381,10 +1384,6 @@ void JobManager::EvCleanGrpcAllocStepsQueueCb_() {
 
 void JobManager::Wait() {
   if (m_uvw_thread_.joinable()) m_uvw_thread_.join();
-}
-
-void JobManager::SetSigintCallback(std::function<void()> cb) {
-  m_sigint_cb_ = std::move(cb);
 }
 
 // NOTE: V3 changed dedicated_res_in_node() -> gres() in proto.

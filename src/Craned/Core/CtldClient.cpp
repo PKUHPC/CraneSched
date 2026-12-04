@@ -108,6 +108,18 @@ CtldClientStateMachine::CtldClientStateMachine() {
 
 CtldClientStateMachine::~CtldClientStateMachine() { Shutdown(); }
 
+void CtldClientStateMachine::StopRegistration() {
+  {
+    absl::MutexLock lock(&m_mtx_);
+    m_registration_stopped_ = true;
+    m_check_reg_timeout_ = false;
+    g_ctld_client->StopPingCtld();
+  }
+
+  // Wait for any in-flight registration RPC before closing the listener.
+  absl::WriterMutexLock lock(&m_registration_rpc_mtx_);
+}
+
 void CtldClientStateMachine::Shutdown() {
   m_stopping_ = true;
   if (m_uvw_thread_.joinable()) m_uvw_thread_.join();
@@ -135,6 +147,7 @@ void CtldClientStateMachine::SetActionRegisterCb(
 bool CtldClientStateMachine::EvRecvConfigFromCtld(
     const crane::grpc::ConfigureCranedRequest& request) {
   absl::MutexLock lk(&m_mtx_);
+  if (m_registration_stopped_) return false;
   m_last_op_time_ = std::chrono::steady_clock::now();
 
   if (m_state_ != State::REQUESTING_CONFIG) {
@@ -178,6 +191,7 @@ bool CtldClientStateMachine::EvConfigurationDone(
     std::optional<std::unordered_map<job_id_t, std::set<step_id_t>>>
         lost_steps) {
   absl::MutexLock lk(&m_mtx_);
+  if (m_registration_stopped_) return false;
   m_last_op_time_ = std::chrono::steady_clock::now();
 
   if (m_state_ != State::CONFIGURING) {
@@ -214,6 +228,7 @@ bool CtldClientStateMachine::EvConfigurationDone(
 bool CtldClientStateMachine::EvGetRegisterReply(
     const crane::grpc::CranedRegisterReply& reply, const RegToken& token) {
   absl::MutexLock lk(&m_mtx_);
+  if (m_registration_stopped_) return false;
   m_last_op_time_ = std::chrono::steady_clock::now();
 
   if (m_state_ != State::REGISTERING) {
@@ -243,6 +258,7 @@ bool CtldClientStateMachine::EvGetRegisterReply(
 
 void CtldClientStateMachine::EvGrpcConnected() {
   absl::MutexLock lk(&m_mtx_);
+  if (m_registration_stopped_) return;
   m_last_op_time_ = std::chrono::steady_clock::now();
 
   if (m_state_ != State::DISCONNECTED) {
@@ -258,6 +274,7 @@ void CtldClientStateMachine::EvGrpcConnected() {
 
 void CtldClientStateMachine::EvGrpcConnectionFailed() {
   absl::MutexLock lk(&m_mtx_);
+  if (m_registration_stopped_) return;
   m_last_op_time_ = std::chrono::steady_clock::now();
 
   m_state_ = State::DISCONNECTED;
@@ -266,6 +283,7 @@ void CtldClientStateMachine::EvGrpcConnectionFailed() {
 
 void CtldClientStateMachine::EvTimeout_() {
   absl::MutexLock lk(&m_mtx_);
+  if (m_registration_stopped_) return;
   if (!m_last_op_time_.has_value() || m_state_ == State::DISCONNECTED) return;
   if (m_last_op_time_.value() +
           std::chrono::seconds(g_config.CranedConf.CtldTimeoutSec) >
@@ -283,6 +301,7 @@ void CtldClientStateMachine::EvTimeout_() {
 
 void CtldClientStateMachine::EvPingFailed() {
   absl::MutexLock lk(&m_mtx_);
+  if (m_registration_stopped_) return;
   CRANE_LOGGER_DEBUG(m_logger_,
                      "Ping failed, current state {}, starting new handshake.",
                      StateToString(m_state_));
@@ -1026,8 +1045,12 @@ bool CtldClient::RequestConfigFromCtld_(RegToken const& token) {
 
   google::protobuf::Empty reply;
 
-  grpc::Status status =
-      m_stub_->CranedTriggerReverseConn(&context, req, &reply);
+  grpc::Status status;
+  {
+    absl::ReaderMutexLock lock(&g_ctld_client_sm->m_registration_rpc_mtx_);
+    if (g_ctld_client_sm->m_registration_stopped_) return false;
+    status = m_stub_->CranedTriggerReverseConn(&context, req, &reply);
+  }
   if (!status.ok()) {
     CRANE_LOGGER_ERROR(
         g_runtime_status.conn_logger, "Notify CranedConnected failed: {}, {}",
@@ -1086,7 +1109,12 @@ bool CtldClient::CranedRegister_(
                        std::chrono::seconds(1));
 
   crane::grpc::CranedRegisterReply ready_reply;
-  auto status = m_stub_->CranedRegister(&context, ready_request, &ready_reply);
+  grpc::Status status;
+  {
+    absl::ReaderMutexLock lock(&g_ctld_client_sm->m_registration_rpc_mtx_);
+    if (g_ctld_client_sm->m_registration_stopped_) return false;
+    status = m_stub_->CranedRegister(&context, ready_request, &ready_reply);
+  }
   if (!status.ok()) {
     CRANE_LOGGER_DEBUG(g_runtime_status.conn_logger,
                        "CranedRegister failed: {}", status.error_message());

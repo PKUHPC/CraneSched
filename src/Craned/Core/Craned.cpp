@@ -1635,11 +1635,6 @@ void GlobalVariableInit() {
   g_server = std::make_unique<Craned::CranedServer>(g_config.ListenConf);
 
   g_job_mgr = std::make_unique<Craned::JobManager>();
-  g_job_mgr->SetSigintCallback([] {
-    g_server->Shutdown();
-    g_craned_for_pam_server->Shutdown();
-    CRANE_INFO("Grpc Server Shutdown() was called.");
-  });
 
   g_ctld_client_sm = std::make_unique<Craned::CtldClientStateMachine>();
   g_ctld_client = std::make_unique<Craned::CtldClient>();
@@ -1704,6 +1699,13 @@ void GlobalVariableInit() {
 
   g_craned_for_pam_server =
       std::make_unique<Craned::CranedForPamServer>(g_config.ListenConf);
+
+  g_job_mgr->Start([] {
+    g_ctld_client_sm->StopRegistration();
+    g_server->Shutdown();
+    g_craned_for_pam_server->Shutdown();
+    CRANE_INFO("Grpc Server Shutdown() was called.");
+  });
 
   // Make sure all grpc server is ready to receive requests.
   std::this_thread::sleep_for(1000ms);
