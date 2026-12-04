@@ -306,7 +306,7 @@ Task prolog 使用准备好的任务环境，并可通过输出 `export name=val
 
 ## Slurm 兼容环境变量
 
-在集群 `config.yaml` 顶层设置 `EnableSlurmCompatibleEnv: true` 后，CraneSched 会额外生成下列变量；默认值为 `false`。参见[集群配置](../deployment/configuration/config.md)。这些变量用于脚本和启动器兼容，不表示所有 Slurm 命令选项都已实现。
+随仓库提供的 `etc/config.yaml` 在顶层设置了 `EnableSlurmCompatibleEnv: true`，因此 CraneSched 会额外生成下列变量。如果集群配置省略该项，CraneSched 会使用 `false`。参见[集群配置](../deployment/configuration/config.md)。这些变量用于脚本和启动器兼容，不表示所有 Slurm 命令选项都已实现。
 
 下表描述计算节点任务在开关启用后的自动生成行为。关闭开关不会清除用户传播的 `SLURM_*` 变量，原生 PMIx 也仍会生成前述四个变量。控制节点钩子使用[控制节点 Prolog/Epilog](#控制节点-prologepilog)中单独列出的字段集合。
 

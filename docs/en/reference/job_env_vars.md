@@ -306,7 +306,7 @@ These PMIx additions replace same-name values in the prepared native task enviro
 
 ## Slurm-Compatible Environment Variables
 
-Set the top-level `EnableSlurmCompatibleEnv: true` in the cluster's `config.yaml` to generate the following additional variables; the default is `false`. See [Cluster Configuration](../deployment/configuration/config.md). These variables support scripts and launchers and do not imply support for every Slurm command option.
+The shipped `etc/config.yaml` sets `EnableSlurmCompatibleEnv: true` at the top level, so CraneSched generates the additional variables listed below. If the cluster configuration omits this setting, CraneSched uses `false`. See [Cluster Configuration](../deployment/configuration/config.md). These variables support scripts and launchers and do not imply support for every Slurm command option.
 
 These tables describe compute-node task environments with the switch enabled. Disabling it does not remove user-propagated `SLURM_*` variables, and native PMIx still supplies the four-variable subset described above. Controller hooks use the separate field set documented under [Controller Prolog/Epilog](#controller-prologepilog).
 
