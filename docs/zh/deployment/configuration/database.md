@@ -75,6 +75,8 @@
 
 使用与部署版本匹配的产品源码包内的脚本。离线清库前停止所有使用该库的控制器。运行 `scripts/wipe_data.py embedded` 仅删除配置指向的 RocksDB 目录。指定 `--keep-id` 时，脚本调用 PATH 中与部署版本匹配的 `cranectld`，清库并保留下一作业号、作业数据库编号和 Step 数据库编号。Python 需要 PyYAML，操作 MongoDB 还需 PyMongo。
 
+仅清理小时、日、月三张用量表时，使用 `mongo --summary_table`。如需同时清理本地状态并保留作业历史和编号，使用 `all --summary_table --keep-id`。在 `all` 模式下，等 MongoDB 和本地清理都成功后再启动控制器。
+
 #### RocksDb 参数
 
 | 参数 | 默认值 | 用途 |
