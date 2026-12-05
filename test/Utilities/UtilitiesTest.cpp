@@ -163,6 +163,22 @@ TEST(String, HostNameListToStrKeepsLeadingZeros) {
             "ss[08-10]");
 }
 
+TEST(String, ParseMemorySupportsEveryUnitAndRejectsOverflow) {
+  using util::ParseMemory;
+
+  EXPECT_EQ(ParseMemory("512B"), 512);
+  EXPECT_EQ(ParseMemory("2K"), 2ULL * 1024);
+  EXPECT_EQ(ParseMemory("2M"), 2ULL * 1024 * 1024);
+  EXPECT_EQ(ParseMemory("2G"), 2ULL * 1024 * 1024 * 1024);
+  EXPECT_EQ(ParseMemory("8T"), 8ULL * 1024 * 1024 * 1024 * 1024);
+
+  // A value whose bytes would wrap around is an error, not a small node.
+  EXPECT_FALSE(ParseMemory("17179869185G").has_value());
+  EXPECT_FALSE(ParseMemory("17179869185T").has_value());
+  EXPECT_FALSE(ParseMemory("2X").has_value());
+  EXPECT_FALSE(ParseMemory("").has_value());
+}
+
 namespace {
 class NumaTopologyTest : public ::testing::Test {
  protected:

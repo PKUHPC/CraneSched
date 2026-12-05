@@ -244,7 +244,7 @@ TEST_F(FutureNodeTest, CreatedNodesAndBindingsSurviveRestart) {
           "Node name or alias already exists.",
           "Sockets must be positive and evenly divide CPUs.",
           "Unknown partition missing.", "CPU count exceeds the limit of 65536.",
-          "Memory exceeds the limit of 8T."}));
+          "Memory exceeds the limit of 10T."}));
 
   // Both a created node and a configured FUTURE node are mapped.
   ASSERT_EQ(Match("worker01", "10.0.1.1"), "d1");

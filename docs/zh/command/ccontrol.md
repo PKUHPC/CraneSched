@@ -484,7 +484,7 @@ ccontrol show node future01
 `NodeName`、`State`、`CPUs`、`RealMemory` 和 `Partition` 必填。
 `Partition` 支持逗号分隔的已有分区，`Features` 为可选标签列表；`Sockets` 默认为 1，必须整除 CPU 数。
 `RealMemory` 无单位时按 MiB 解释，也支持 B、K、M、G、T。
-单节点资源上限为 65536 核和 8T 内存，`ccontrol` 和 `cranectld` 使用同一组限制，YAML 节点配置同样受其约束。
+单节点资源上限为 65536 核和 10T 内存，`ccontrol` 和 `cranectld` 使用同一组限制，YAML 节点配置同样受其约束。
 映射要求 CPU 数、物理内存不低于配置值，feature 匹配不区分大小写。内存容差仅 0.01G，`RealMemory` 应按机器实测内存填写（标称 8G 的机器实测通常不足 8G）。
 有多个空闲占位节点满足要求时：未指定 feature 的机器优先使用不带 feature 的节点；其次选择 CPU、内存最接近机器规格的节点；最后按节点名自然序（`n2` 先于 `n10`）选择。
 本轮仅支持 FUTURE，以及 CPU、内存、socket 和 feature 定义；不支持 CLOUD、EXTERNAL、动态 GRES 或 `-Z` 自注册。
