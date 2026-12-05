@@ -8,9 +8,15 @@
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
+#include <cstdlib>
+#include <filesystem>
 #include <future>
+#include <optional>
+#include <vector>
 
+#include "../../src/Craned/Core/CranedServer.h"
 #include "../../src/Craned/Core/CtldClient.h"
 #include "spdlog/sinks/null_sink.h"
 
@@ -22,7 +28,10 @@ class CtldClientShutdownTest : public ::testing::Test {
   void SetUp() override {
     previous_logger_ = g_runtime_status.conn_logger;
     previous_timeout_ = g_config.CranedConf.CtldTimeoutSec;
+    previous_ping_interval_ = g_config.CranedConf.PingIntervalSec;
+    previous_craned_unix_socket_path_ = g_config.CranedUnixSockPath;
     g_config.CranedConf.CtldTimeoutSec = 30;
+    g_config.CranedConf.PingIntervalSec = 3600;
     log_pool_ = std::make_shared<spdlog::details::thread_pool>(32, 1);
     g_runtime_status.conn_logger = std::make_shared<spdlog::async_logger>(
         "ctld-client-shutdown-test",
@@ -31,11 +40,38 @@ class CtldClientShutdownTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    if (g_server) {
+      g_server->Shutdown();
+      g_server->Wait();
+      g_server.reset();
+    }
+    if (g_ctld_client) g_ctld_client->Shutdown();
     g_ctld_client.reset();
     g_ctld_client_sm.reset();
     g_thread_pool.reset();
     g_runtime_status.conn_logger = previous_logger_;
     g_config.CranedConf.CtldTimeoutSec = previous_timeout_;
+    g_config.CranedConf.PingIntervalSec = previous_ping_interval_;
+    g_config.CranedUnixSockPath = previous_craned_unix_socket_path_;
+    if (!socket_dir_.empty()) {
+      std::error_code error;
+      std::filesystem::remove_all(socket_dir_, error);
+      EXPECT_FALSE(error) << error.message();
+    }
+  }
+
+  void StartRegistrationClient() {
+    char pattern[] = "/tmp/craned-reconnect-XXXXXX";
+    ASSERT_NE(mkdtemp(pattern), nullptr);
+    socket_dir_ = pattern;
+    g_config.CranedUnixSockPath = socket_dir_ / "craned.sock";
+    Config::CranedListenConf listen_conf{};
+    listen_conf.CranedListenAddr = "127.0.0.1";
+    listen_conf.CranedListenPort = "0";
+    listen_conf.UnixSocketListenAddr =
+        fmt::format("unix://{}", g_config.CranedUnixSockPath.string());
+    g_server = std::make_unique<CranedServer>(listen_conf);
+    g_ctld_client = std::make_unique<CtldClient>();
   }
 
   void TriggerExpiredTimeout(CtldClientStateMachine& machine) {
@@ -112,6 +148,9 @@ class CtldClientShutdownTest : public ::testing::Test {
  private:
   std::shared_ptr<spdlog::details::thread_pool> log_pool_;
   std::shared_ptr<spdlog::async_logger> previous_logger_;
+  uint32_t previous_ping_interval_{};
+  std::filesystem::path previous_craned_unix_socket_path_;
+  std::filesystem::path socket_dir_;
   uint32_t previous_timeout_{};
 };
 
@@ -129,6 +168,84 @@ TEST_F(CtldClientShutdownTest, IgnoresConnectionAndHeartbeatEventsAfterStop) {
   EXPECT_EQ(configuration_requests, 0);
   EXPECT_FALSE(machine.IsReadyNow());
 }
+
+enum class LatePingAt {
+  Disconnected,
+  RequestingConfig,
+  Configuring,
+  Registering
+};
+
+class CtldClientReconnectTest
+    : public CtldClientShutdownTest,
+      public ::testing::WithParamInterface<LatePingAt> {};
+
+TEST_P(CtldClientReconnectTest, ReconnectsAfterLateHeartbeatFailure) {
+  ASSERT_NO_FATAL_FAILURE(StartRegistrationClient());
+  std::vector<RegToken> requests;
+  CtldClientStateMachine machine;
+  machine.SetActionRequestConfigCb(
+      [&](const RegToken& token) { requests.push_back(token); });
+
+  // Deliver the old heartbeat once during the second connection. Each
+  // registration must finish with the token the controller first received.
+  auto complete_registration = [&](RegToken token,
+                                   std::optional<LatePingAt> late_ping) {
+    auto deliver_late_ping = [&](LatePingAt phase) {
+      if (late_ping == phase) {
+        machine.EvPingFailed();
+        g_thread_pool->wait();
+      }
+    };
+    deliver_late_ping(LatePingAt::RequestingConfig);
+    crane::grpc::ConfigureCranedRequest configuration;
+    configuration.set_ok(true);
+    *configuration.mutable_token() = token;
+    ASSERT_TRUE(machine.EvRecvConfigFromCtld(configuration));
+
+    deliver_late_ping(LatePingAt::Configuring);
+    ASSERT_TRUE(machine.EvConfigurationDone(
+        token, std::set<job_id_t>{},
+        std::unordered_map<job_id_t, std::set<step_id_t>>{}));
+
+    deliver_late_ping(LatePingAt::Registering);
+    crane::grpc::CranedRegisterReply reply;
+    reply.set_ok(true);
+    ASSERT_TRUE(machine.EvGetRegisterReply(reply, token));
+    ASSERT_TRUE(machine.IsReadyNow());
+  };
+
+  machine.EvGrpcConnected();
+  g_thread_pool->wait();
+  ASSERT_EQ(requests.size(), 1);
+  ASSERT_NO_FATAL_FAILURE(
+      complete_registration(requests.front(), std::nullopt));
+
+  g_ctld_client->StopPingCtld();
+  machine.EvGrpcConnectionFailed();
+  if (GetParam() == LatePingAt::Disconnected) machine.EvPingFailed();
+  g_thread_pool->wait();
+  ASSERT_EQ(requests.size(), 1);
+
+  machine.EvGrpcConnected();
+  g_thread_pool->wait();
+  ASSERT_EQ(requests.size(), 2);
+  ASSERT_NO_FATAL_FAILURE(complete_registration(requests.back(), GetParam()));
+  g_thread_pool->wait();
+  ASSERT_EQ(requests.size(), 2);
+
+  // A heartbeat failure for the current, registered node starts recovery.
+  machine.EvPingFailed();
+  g_thread_pool->wait();
+  EXPECT_FALSE(machine.IsReadyNow());
+  EXPECT_EQ(requests.size(), 3);
+}
+
+INSTANTIATE_TEST_SUITE_P(LateHeartbeat, CtldClientReconnectTest,
+                         ::testing::Values(LatePingAt::Disconnected,
+                                           LatePingAt::RequestingConfig,
+                                           LatePingAt::Configuring,
+                                           LatePingAt::Registering));
 
 TEST_F(CtldClientShutdownTest, IgnoresLateEventsInEachHandshakeState) {
   enum Phase { RequestingConfig, Configuring, Registering };

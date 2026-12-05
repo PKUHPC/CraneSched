@@ -309,6 +309,11 @@ void CtldClientStateMachine::EvTimeout_() {
 void CtldClientStateMachine::EvPingFailed() {
   absl::MutexLock lk(&m_mtx_);
   if (m_registration_stopped_) return;
+  if (m_state_ != State::READY) {
+    CRANE_LOGGER_DEBUG(m_logger_, "Ignoring late ping failure in state {}.",
+                       StateToString(m_state_));
+    return;
+  }
   CRANE_LOGGER_DEBUG(m_logger_,
                      "Ping failed, current state {}, starting new handshake.",
                      StateToString(m_state_));
