@@ -485,9 +485,9 @@ ccontrol create reservation <名称> startTime=<时间> duration=<时长> accoun
 - **nodes**（可选）：要预留的特定节点（逗号分隔列表）
 - **nodeCnt**（可选）：要预留的节点数量（在未指定nodes时使用）
 - **user**（可选）：与预留关联的用户
-- **flex**（可选，默认 `false`）：允许关联作业提前启动、跨预留结束时间运行，以及使用作业分区内的其他节点。支持 `--flex`、`--flex=true/false` 或 `flex=true/false`，仅在创建时设置。
+- **flex**（可选，默认 `false`）：允许关联作业提前启动、跨预留结束时间运行，以及使用作业分区内的其他节点。支持 `--flex`、`--flex=true/false` 或 `flex=true/false`，也可通过 update 修改。
 
-FLEX 作业仍须具有预留访问权限，并遵守现有优先级、分区、账户、QoS、节点和资源约束。
+FLEX 作业提交时须具有预留访问权限，并遵守现有优先级、分区、账户、QoS、节点和资源约束。
 调度时必须保证所选节点能容纳完整请求时长，且不侵入其他预留；FLEX 不保证任意长的
 作业都能立即启动，也不会在预留边界迁移运行中的作业。
 
@@ -512,6 +512,32 @@ ccontrol create reservation test_reservation startTime=2024-12-01T14:00:00 durat
 ERRO[0000] missing required fields: starttime          
 ERRO[0000] command execution failed
 ```
+
+#### 更新预留
+
+仅管理员可以更新已有预留。未指定的属性保持不变；本版本支持时间、访问名单和 FLEX，节点和分区不能修改。
+
+每个属性只能指定一次，包括同一属性的别名和不同大小写写法。
+
+```bash
+ccontrol update reservationName=<名称> [startTime=<时间>] [endTime=<时间> | duration=<时长>] [account=<名单>] [user=<名单>] [flex=true|false]
+
+ccontrol update reservationName=class duration=03:00:00
+ccontrol update reservationName=class flex=false
+ccontrol update reservationName=class account=students,teachers user=
+```
+
+- `startTime` 只能在预留开始前修改，新时间不能早于当前时间。只改开始时间时保留原时长。
+- `duration` 表示从预留开始算起的总时长，格式为 `[天-]HH:MM:SS`；不能与 `endTime` 同时指定。结束时间必须晚于开始时间和当前时间，过期预留不能更新。
+- `account` / `user` 替换相应完整名单；名称前加 `-` 表示拒绝名单，单个字段不能混用允许和拒绝名单。空值清空该类限制，但用户和账户名单至少保留一项。也接受 `accounts` / `users`。
+- 名单更新只影响之后的提交权限校验。已通过该校验的作业保留使用资格，包括排队、运行、重新排队的作业及数组中尚未运行的任务；控制器重启也不会撤销该资格。如需停止已有作业，管理员须另行取消。与 Slurm 不同，将已有作业的用户或账户移出允许名单或加入拒绝名单，不会导致更新被拒绝。
+- 缩短普通预留窗口或关闭 FLEX 时，检查关联的排队和已分配作业。排队作业的时限、BeginTime 和节点资源要求必须仍能满足；已分配作业的结束时间和实际节点必须符合新限制。错误包含冲突作业编号。
+- 时间修改不能与其他预留或不属于本预留实例的运行作业冲突。校验失败时不应用任何字段；成功更新保留原预留身份和作业绑定。
+
+Slurm 适配支持 `scontrol update ReservationName=class Duration=180 Flags=FLEX`，
+其中纯数字 Duration 的单位为分钟；`Flags=-FLEX` 可关闭 FLEX。
+`Flags=+FLEX`、`Flags+=FLEX` 和 `Flags-=FLEX` 也可使用。访问名单目前只支持完整允许名单替换，
+不支持 Slurm 的 `Users+=` / `Users-=`、带正负前缀的增量名单或相对时长修改。
 
 #### 删除预留
 
@@ -555,6 +581,7 @@ ccontrol --json show job 12345
 | Show reservation | 所有已注册的 Crane 用户，无需具有该预留的使用权限 |
 | Update node | 仅管理员 |
 | Update partition | 仅管理员 |
+| Update reservation | 仅管理员 |
 | Update job | 作业所有者或管理员 |
 | Hold/Release job | 作业所有者或管理员 |
 | Create reservation | 管理员或授权用户 |

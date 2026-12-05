@@ -571,6 +571,11 @@ class CraneCtldServiceImpl final : public crane::grpc::CraneCtld::Service {
       const crane::grpc::CreateReservationRequest* request,
       crane::grpc::CreateReservationReply* response) override;
 
+  grpc::Status UpdateReservation(
+      grpc::ServerContext* context,
+      const crane::grpc::UpdateReservationRequest* request,
+      crane::grpc::UpdateReservationReply* response) override;
+
   grpc::Status DeleteReservation(
       grpc::ServerContext* context,
       const crane::grpc::DeleteReservationRequest* request,

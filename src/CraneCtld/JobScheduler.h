@@ -1564,6 +1564,9 @@ class JobScheduler {
   crane::grpc::CreateReservationReply CreateResv(
       const crane::grpc::CreateReservationRequest& request);
 
+  CraneExpectedRich<void> UpdateResv(
+      const crane::grpc::UpdateReservationRequest& request);
+
   crane::grpc::DeleteReservationReply DeleteResv(
       const crane::grpc::DeleteReservationRequest& request);
 
@@ -1594,6 +1597,7 @@ class JobScheduler {
   friend class InteractiveStepCompletionTest;
   friend class CforedStreamTest;
   friend class ArrayRequeueCancellationTest;
+  friend class ReservationUpdateTest;
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
   void HandleFailToRecoverRngJob_(job_id_t job_id);
@@ -1671,9 +1675,29 @@ class JobScheduler {
   std::expected<void, std::string> CreateResv_(
       const crane::grpc::CreateReservationRequest& request);
 
+  static CraneExpectedRich<void> CheckResvUpdateRequest_(
+      const crane::grpc::UpdateReservationRequest& request);
+  static CraneExpectedRich<void> ApplyResvAccessUpdate_(
+      const crane::grpc::UpdateReservationRequest& request, ResvMeta* updated);
+  static CraneExpectedRich<void> ApplyResvTimeUpdate_(
+      const crane::grpc::UpdateReservationRequest& request, absl::Time now,
+      ResvMeta* updated);
+  static CraneExpectedRich<void> CheckResvJobForUpdate_(const ResvMeta& updated,
+                                                        const JobInCtld& job,
+                                                        bool pending,
+                                                        bool check_nodes,
+                                                        absl::Time now);
+  // The caller retains the node locks through persistence and window updates.
+  CraneExpectedRich<void> LockAndCheckResvNodes_(
+      const ResvMeta& updated,
+      CranedMetaContainer::CranedMetaRawMap& craned_meta_map,
+      std::vector<util::Synchronized<CranedMeta>::ExclusivePtr>* nodes)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_running_job_map_mtx_);
+
   CraneExpectedRich<void> DeleteResvMeta_(
       const ResvId& resv_id,
-      std::optional<uint64_t> expected_creation_order = std::nullopt);
+      std::optional<uint64_t> expected_creation_order = std::nullopt,
+      std::optional<absl::Time> expected_end_time = std::nullopt);
 
   std::unique_ptr<SchedulerAlgo> m_node_selection_algo_;
 

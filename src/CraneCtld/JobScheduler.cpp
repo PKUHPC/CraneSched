@@ -5028,10 +5028,12 @@ std::expected<void, std::string> JobScheduler::CreateResv_(
   g_meta_container->LockResReduceEvents();
   auto unlock_res_reduce_events =
       absl::MakeCleanup([&] { g_meta_container->UnlockResReduceEvents(); });
-  std::vector<CranedMetaContainer::CranedMetaPtr> craned_meta_vec;
+  std::optional<CranedMetaContainer::CranedMetaMapPtr> craned_meta_map;
+  std::vector<util::Synchronized<CranedMeta>::ExclusivePtr> craned_meta_vec;
   ResourceV3 allocated_res;
   {
     LockGuard running_guard(&m_running_job_map_mtx_);
+    craned_meta_map.emplace(g_meta_container->GetCranedMetaMapPtr());
     std::vector<CranedId> nodes_not_found;
     std::vector<CranedId> nodes_conflicted;
     std::list<CranedId> selected_craned_ids;
@@ -5055,11 +5057,12 @@ std::expected<void, std::string> JobScheduler::CreateResv_(
     };
 
     for (CranedId const& craned_id : craned_ids) {
-      auto craned_meta = g_meta_container->GetCranedMetaPtr(craned_id);
-      if (!craned_meta) {
+      auto it = (*craned_meta_map)->find(craned_id);
+      if (it == (*craned_meta_map)->end()) {
         nodes_not_found.emplace_back(craned_id);
         continue;
       }
+      auto craned_meta = it->second.GetExclusivePtr();
 
       if (!check_node(craned_id, *craned_meta)) continue;
 
@@ -5093,11 +5096,7 @@ std::expected<void, std::string> JobScheduler::CreateResv_(
     // selected members are reordered before retaining their node locks.
     OrderCranedIdListByNodeOrder(&selected_craned_ids);
     for (const CranedId& craned_id : selected_craned_ids) {
-      auto craned_meta = g_meta_container->GetCranedMetaPtr(craned_id);
-      if (!craned_meta) {
-        nodes_not_found.emplace_back(craned_id);
-        continue;
-      }
+      auto craned_meta = (*craned_meta_map)->at(craned_id).GetExclusivePtr();
 
       if (!check_node(craned_id, *craned_meta)) continue;
 
@@ -5135,13 +5134,13 @@ std::expected<void, std::string> JobScheduler::CreateResv_(
     craned_ids.push_back(id);
 
   const ResvId& resv_name = request.reservation_name();
+  std::vector<CranedId> affected_nodes_vec;
   {
     auto resv_meta_map = g_meta_container->GetResvMetaMapExclusivePtr();
     if (resv_meta_map->contains(resv_name)) {
       return std::unexpected("Reservation name already exists");
     }
 
-    std::vector<CranedId> affected_nodes_vec;
     for (auto& craned_meta : craned_meta_vec) {
       const auto& [it, ok] = craned_meta->resv_in_node_map.emplace(
           resv_name, std::make_pair(start_time, end_time));
@@ -5153,11 +5152,7 @@ std::expected<void, std::string> JobScheduler::CreateResv_(
       }
     }
     craned_meta_vec.clear();
-
-    g_meta_container->AddResReduceEventsAndUnlock(
-        {{.reduce_time = start_time,
-          .affected_nodes = std::move(affected_nodes_vec)}});
-    std::move(unlock_res_reduce_events).Cancel();
+    craned_meta_map.reset();
 
     creation_order = ++m_reservation_creation_order_;
     ResvMeta resv{.name = resv_name,
@@ -5211,10 +5206,366 @@ std::expected<void, std::string> JobScheduler::CreateResv_(
     if (!ok) CRANE_ERROR("Failed to commit txn for reservation {}.", resv_name);
   }
 
+  // Keep creation serialized with updates until its initial record commits.
+  g_meta_container->AddResReduceEventsAndUnlock(
+      {{.reduce_time = start_time,
+        .affected_nodes = std::move(affected_nodes_vec)}});
+  std::move(unlock_res_reduce_events).Cancel();
+
   m_resv_timer_queue_.enqueue(
       ResvTimerQueueElem{resv_name, end_time, creation_order});
   m_clean_resv_timer_queue_handle_->send();
 
+  return {};
+}
+
+CraneExpectedRich<void> JobScheduler::CheckResvUpdateRequest_(
+    const crane::grpc::UpdateReservationRequest& request) {
+  if (!request.has_start_time_unix_seconds() &&
+      !request.has_end_time_unix_seconds() && !request.has_duration_seconds() &&
+      !request.has_accounts() && !request.has_users() && !request.has_flex())
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                      "No reservation attributes specified"));
+  if (request.has_end_time_unix_seconds() && request.has_duration_seconds())
+    return std::unexpected(FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                                         "Specify either EndTime or Duration"));
+  if (request.has_duration_seconds() && request.duration_seconds() <= 0)
+    return std::unexpected(FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                                         "Duration must be positive"));
+
+  for (const auto& [list, users] : {std::pair{&request.accounts(), false},
+                                    std::pair{&request.users(), true}}) {
+    if (!list->allowed().empty() && !list->denied().empty())
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_INVALID_PARAM,
+          "Specify either allowed or denied {}", users ? "users" : "accounts"));
+    for (const auto* names : {&list->allowed(), &list->denied()}) {
+      for (const auto& name : *names) {
+        const bool exists =
+            users
+                ? static_cast<bool>(g_account_manager->GetExistedUserInfo(name))
+                : static_cast<bool>(
+                      g_account_manager->GetExistedAccountInfo(name));
+        if (!exists)
+          return std::unexpected(
+              FormatRichErr(CraneErrCode::ERR_INVALID_PARAM, "Invalid {}: {}",
+                            users ? "user" : "account", name));
+      }
+    }
+  }
+  return {};
+}
+
+CraneExpectedRich<void> JobScheduler::ApplyResvAccessUpdate_(
+    const crane::grpc::UpdateReservationRequest& request, ResvMeta* updated) {
+  if (request.has_accounts()) {
+    updated->accounts_black_list = request.accounts().allowed().empty();
+    const auto& names = updated->accounts_black_list
+                            ? request.accounts().denied()
+                            : request.accounts().allowed();
+    updated->accounts = {names.begin(), names.end()};
+  }
+  if (request.has_users()) {
+    updated->users_black_list = request.users().allowed().empty();
+    const auto& names = updated->users_black_list ? request.users().denied()
+                                                  : request.users().allowed();
+    updated->users = {names.begin(), names.end()};
+  }
+  if ((request.has_accounts() || request.has_users()) &&
+      updated->accounts.empty() && updated->users.empty())
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_INVALID_PARAM,
+        "Reservation must retain at least one user or account access list"));
+  return {};
+}
+
+CraneExpectedRich<void> JobScheduler::ApplyResvTimeUpdate_(
+    const crane::grpc::UpdateReservationRequest& request, absl::Time now,
+    ResvMeta* updated) {
+  const auto& name = updated->name;
+  const auto old_start = updated->start_time;
+  const auto old_end = updated->end_time;
+  if (old_end <= now)
+    return std::unexpected(FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                                         "Reservation {} has expired", name));
+  if (request.has_start_time_unix_seconds()) {
+    if (old_start <= now)
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_INVALID_PARAM,
+          "Cannot change StartTime of reservation {} after it has started",
+          name));
+    updated->start_time =
+        absl::FromUnixSeconds(request.start_time_unix_seconds());
+    if (updated->start_time < now)
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                        "StartTime must not be in the past"));
+    updated->end_time = updated->start_time + (old_end - old_start);
+  }
+  if (request.has_end_time_unix_seconds())
+    updated->end_time = absl::FromUnixSeconds(request.end_time_unix_seconds());
+  if (request.has_duration_seconds())
+    updated->end_time =
+        updated->start_time + absl::Seconds(request.duration_seconds());
+  if (updated->end_time <= updated->start_time || updated->end_time <= now ||
+      updated->end_time == absl::InfiniteFuture())
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                      "EndTime must be finite and later than StartTime and the "
+                      "current time"));
+  return {};
+}
+
+CraneExpectedRich<void> JobScheduler::CheckResvJobForUpdate_(
+    const ResvMeta& updated, const JobInCtld& job, bool pending,
+    bool check_nodes, absl::Time now) {
+  const auto& name = updated.name;
+  if (job.reservation != name ||
+      job.ReservationCreationOrder() != updated.creation_order)
+    return {};
+  const auto end =
+      pending
+          ? std::max({now, updated.start_time, job.begin_time}) + job.time_limit
+          : job.EndTime();
+  if (end > updated.end_time || (!pending && now < updated.start_time))
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_EXISTING_JOB,
+        "{} job {} does not fit the updated non-FLEX reservation window",
+        pending ? "Pending" : "Running", job.JobId()));
+  if (!check_nodes) return {};
+  if (!pending) {
+    for (const auto& node : job.CranedIds()) {
+      if (!updated.craned_ids.contains(node))
+        return std::unexpected(
+            FormatRichErr(CraneErrCode::ERR_EXISTING_JOB,
+                          "Running job {} uses node {} outside reservation {}",
+                          job.JobId(), node, name));
+    }
+    return {};
+  }
+  for (const auto& node : job.included_nodes) {
+    if (!updated.craned_ids.contains(node))
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_EXISTING_JOB,
+          "Pending job {} requests node {} outside reservation {}", job.JobId(),
+          node, name));
+  }
+  std::vector<uint64_t> capacities;
+  const auto& partition_nodes = g_config.Partitions.at(job.partition_id).nodes;
+  for (const auto& [node, resource] : updated.res_total.EachNodeResMap()) {
+    if (!partition_nodes.contains(node) ||
+        (!job.included_nodes.empty() && !job.included_nodes.contains(node)) ||
+        job.excluded_nodes.contains(node))
+      continue;
+    ResourceInNodeV3 node_res;
+    if (!job.req_node_res_view.GetFeasibleResourceInNode(resource, &node_res))
+      continue;
+    auto remaining_res = resource;
+    remaining_res -= node_res;
+    const auto remaining = remaining_res.ToResourceView();
+    const auto cpu_capacity =
+        static_cast<uint64_t>(remaining.GetCpuCount().raw_value() /
+                              job.req_task_res_view.GetCpuCount().raw_value());
+    const auto capacity =
+        std::min(cpu_capacity, remaining / job.req_task_res_view);
+    if (capacity >= job.ntasks_per_node_min)
+      capacities.push_back(
+          std::min<uint64_t>(capacity, job.ntasks_per_node_max));
+  }
+  std::ranges::sort(capacities, std::greater<>());
+  if (capacities.size() < job.node_num ||
+      std::accumulate(capacities.begin(), capacities.begin() + job.node_num,
+                      uint64_t{0}) < job.ntasks)
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_EXISTING_JOB,
+        "Pending job {} cannot fit the nodes of non-FLEX reservation {}",
+        job.JobId(), name));
+  return {};
+}
+
+CraneExpectedRich<void> JobScheduler::LockAndCheckResvNodes_(
+    const ResvMeta& updated,
+    CranedMetaContainer::CranedMetaRawMap& craned_meta_map,
+    std::vector<util::Synchronized<CranedMeta>::ExclusivePtr>* nodes) {
+  const auto& name = updated.name;
+  std::list<CranedId> node_ids(updated.craned_ids.begin(),
+                               updated.craned_ids.end());
+  OrderCranedIdListByNodeOrder(&node_ids);
+  for (const auto& id : node_ids) {
+    auto node = craned_meta_map.at(id).GetExclusivePtr();
+    for (const auto& [owner, window] : node->resv_in_node_map) {
+      if (owner != name && window.first < updated.end_time &&
+          window.second > updated.start_time)
+        return std::unexpected(FormatRichErr(
+            CraneErrCode::ERR_INVALID_PARAM,
+            "Updated reservation overlaps reservation {} on node {}", owner,
+            id));
+    }
+    for (const auto& [job_id, _] : node->rn_job_res_map) {
+      const auto& job = m_running_job_map_.at(job_id);
+      if (job->reservation == name &&
+          job->ReservationCreationOrder() == updated.creation_order)
+        continue;
+      if (job->EndTime() > updated.start_time)
+        return std::unexpected(FormatRichErr(
+            CraneErrCode::ERR_EXISTING_JOB,
+            "Updated reservation overlaps running job {} on node {}", job_id,
+            id));
+    }
+    nodes->push_back(std::move(node));
+  }
+  return {};
+}
+
+CraneExpectedRich<void> JobScheduler::UpdateResv(
+    const crane::grpc::UpdateReservationRequest& request) {
+  if (auto result = CheckResvUpdateRequest_(request); !result) return result;
+
+  g_meta_container->LockResReduceEvents();
+  absl::Cleanup unlock_events = [] {
+    g_meta_container->UnlockResReduceEvents();
+  };
+  LockGuard pending_guard(&m_pending_job_map_mtx_);
+  LockGuard running_guard(&m_running_job_map_mtx_);
+
+  const auto& name = request.reservation_name();
+  ResvMeta updated;
+  {
+    auto meta = g_meta_container->GetResvMetaPtr(name);
+    if (!meta)
+      return std::unexpected(FormatRichErr(CraneErrCode::ERR_NON_EXISTENT,
+                                           "Reservation {} not found", name));
+    updated.name = meta->name;
+    updated.creation_order = meta->creation_order;
+    updated.part_id = meta->part_id;
+    updated.start_time = meta->start_time;
+    updated.end_time = meta->end_time;
+    updated.flex = meta->flex;
+    updated.accounts_black_list = meta->accounts_black_list;
+    updated.users_black_list = meta->users_black_list;
+    updated.accounts = meta->accounts;
+    updated.users = meta->users;
+    updated.craned_ids = meta->craned_ids;
+    if (meta->flex && request.has_flex() && !request.flex())
+      updated.res_total = meta->res_total;
+  }
+  const auto now = absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+  const auto old_start = updated.start_time;
+  const auto old_end = updated.end_time;
+  const bool old_flex = updated.flex;
+  if (auto result = ApplyResvTimeUpdate_(request, now, &updated); !result)
+    return result;
+  if (request.has_flex()) updated.flex = request.flex();
+  if (auto result = ApplyResvAccessUpdate_(request, &updated); !result)
+    return result;
+
+  const bool restrict_window =
+      !updated.flex && (old_flex || updated.start_time > old_start ||
+                        updated.end_time < old_end);
+  if (restrict_window) {
+    for (const auto& [_, job] : m_pending_job_map_) {
+      if (auto result =
+              CheckResvJobForUpdate_(updated, *job, true, old_flex, now);
+          !result)
+        return result;
+    }
+    for (const auto& [_, job] : m_running_job_map_) {
+      if (auto result =
+              CheckResvJobForUpdate_(updated, *job, false, old_flex, now);
+          !result)
+        return result;
+    }
+  }
+
+  const bool window_changed =
+      old_start != updated.start_time || old_end != updated.end_time;
+  std::optional<CranedMetaContainer::CranedMetaMapPtr> craned_meta_map;
+  std::vector<util::Synchronized<CranedMeta>::ExclusivePtr> nodes;
+  if (window_changed) {
+    craned_meta_map.emplace(g_meta_container->GetCranedMetaMapPtr());
+    if (auto result =
+            LockAndCheckResvNodes_(updated, **craned_meta_map, &nodes);
+        !result)
+      return result;
+  }
+
+  crane::grpc::CreateReservationRequest persisted;
+  persisted.set_reservation_name(name);
+  persisted.set_creation_order(updated.creation_order);
+  persisted.set_start_time_unix_seconds(
+      absl::ToUnixSeconds(updated.start_time));
+  persisted.set_duration_seconds(
+      absl::ToInt64Seconds(updated.end_time - updated.start_time));
+  persisted.set_partition(updated.part_id);
+  persisted.set_craned_regex(util::HostNameListToStr(updated.craned_ids));
+  persisted.set_node_num(updated.craned_ids.size());
+  persisted.set_flex(updated.flex);
+  auto* accounts = updated.accounts_black_list
+                       ? persisted.mutable_denied_accounts()
+                       : persisted.mutable_allowed_accounts();
+  accounts->Assign(updated.accounts.begin(), updated.accounts.end());
+  auto* users = updated.users_black_list ? persisted.mutable_denied_users()
+                                         : persisted.mutable_allowed_users();
+  users->Assign(updated.users.begin(), updated.users.end());
+  txn_id_t txn_id{0};
+  if (!g_embedded_db_client->BeginReservationDbTransaction(&txn_id))
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_UPDATE_DATABASE,
+        "Failed to begin update transaction for reservation {}", name));
+  bool persisted_ok =
+      g_embedded_db_client->UpdateReservationInfo(txn_id, name, persisted);
+  if (!g_embedded_db_client->CommitReservationDbTransaction(txn_id))
+    persisted_ok = false;
+  if (!persisted_ok)
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_UPDATE_DATABASE,
+                      "Failed to persist reservation {} update", name));
+
+  {
+    auto meta = g_meta_container->GetResvMetaPtr(name);
+    CRANE_ASSERT(meta && meta->creation_order == updated.creation_order);
+    meta->start_time = updated.start_time;
+    meta->end_time = updated.end_time;
+    meta->flex = updated.flex;
+    meta->accounts_black_list = updated.accounts_black_list;
+    meta->users_black_list = updated.users_black_list;
+    meta->accounts = std::move(updated.accounts);
+    meta->users = std::move(updated.users);
+    for (auto& node : nodes)
+      node->resv_in_node_map.at(name) = {updated.start_time, updated.end_time};
+  }
+  nodes.clear();
+  craned_meta_map.reset();
+  if (old_end != updated.end_time) {
+    m_resv_timer_queue_.enqueue(
+        {name, updated.end_time, updated.creation_order});
+    m_clean_resv_timer_queue_handle_->send();
+  }
+  absl::Time part_reduce_time = absl::InfiniteFuture();
+  absl::Time resv_reduce_time = absl::InfiniteFuture();
+  if (updated.start_time < old_start) part_reduce_time = updated.start_time;
+  if (updated.end_time > old_end)
+    part_reduce_time =
+        std::min(part_reduce_time, std::max(old_end, updated.start_time));
+  if (!updated.flex) {
+    if (updated.start_time > old_start) resv_reduce_time = old_start;
+    if (updated.end_time < old_end)
+      resv_reduce_time =
+          std::min(resv_reduce_time, std::max(updated.end_time, old_start));
+  }
+  std::vector<CranedMetaContainer::ResReduceEvent> reductions;
+  if (part_reduce_time != absl::InfiniteFuture())
+    reductions.push_back({.reduce_time = part_reduce_time,
+                          .affected_nodes = {updated.craned_ids.begin(),
+                                             updated.craned_ids.end()}});
+  if (resv_reduce_time != absl::InfiniteFuture())
+    reductions.push_back({.reservation = name,
+                          .reduce_time = resv_reduce_time,
+                          .affected_nodes = {updated.craned_ids.begin(),
+                                             updated.craned_ids.end()}});
+  g_meta_container->AddResReduceEventsAndUnlock(std::move(reductions));
+  std::move(unlock_events).Cancel();
   return {};
 }
 
@@ -5236,7 +5587,8 @@ crane::grpc::DeleteReservationReply JobScheduler::DeleteResv(
 }
 
 CraneExpectedRich<void> JobScheduler::DeleteResvMeta_(
-    const ResvId& resv_id, std::optional<uint64_t> expected_creation_order) {
+    const ResvId& resv_id, std::optional<uint64_t> expected_creation_order,
+    std::optional<absl::Time> expected_end_time) {
   g_meta_container->LockResReduceEvents();
   absl::Cleanup unlock_events = [] {
     g_meta_container->UnlockResReduceEvents();
@@ -5257,6 +5609,11 @@ CraneExpectedRich<void> JobScheduler::DeleteResvMeta_(
           FormatRichErr(CraneErrCode::ERR_NON_EXISTENT,
                         "Reservation {} with creation order {} not found",
                         resv_id, *expected_creation_order));
+
+    if (expected_end_time && resv_meta->end_time != *expected_end_time)
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_NON_EXISTENT,
+          "Reservation {} cleanup timer has been superseded", resv_id));
 
     if (!resv_meta->flex && !resv_meta->rn_job_res_map.empty())
       return std::unexpected(FormatRichErr(
@@ -5457,7 +5814,9 @@ void JobScheduler::CleanResvTimerQueueCb_(
        timer_to_create) {
     {
       auto resv_meta = g_meta_container->GetResvMetaPtr(reservation_id);
-      if (!resv_meta || resv_meta->creation_order != creation_order) continue;
+      if (!resv_meta || resv_meta->creation_order != creation_order ||
+          resv_meta->end_time != end_time)
+        continue;
     }
 
     auto timer_it = m_resv_timer_handles_.find(reservation_id);
@@ -5466,9 +5825,9 @@ void JobScheduler::CleanResvTimerQueueCb_(
       m_resv_timer_handles_.erase(timer_it);
     }
 
-    auto on_timer_cb = [this, reservation_id, creation_order](
+    auto on_timer_cb = [this, reservation_id, creation_order, end_time](
                            const uvw::timer_event&, uvw::timer_handle& handle) {
-      auto err = DeleteResvMeta_(reservation_id, creation_order);
+      auto err = DeleteResvMeta_(reservation_id, creation_order, end_time);
 
       if (err.has_value() ||
           err.error().code() == CraneErrCode::ERR_NON_EXISTENT) {
@@ -9414,10 +9773,11 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
               job->partition_id, job->reservation, resv_meta->part_id));
         }
 
+        // ACL updates do not revoke access for already admitted jobs.
         // if passed, either not in the black list (true, true)
         // or in the white list (false, false)
-        if (resv_meta->accounts_black_list ^
-            !resv_meta->accounts.contains(job->account)) {
+        if (!recovering && (resv_meta->accounts_black_list ^
+                            !resv_meta->accounts.contains(job->account))) {
           CRANE_TRACE("Account {} not allowed for reservation {} for job #{}",
                       job->account, job->reservation, job->JobId());
           return std::unexpected(FormatRichErr(
@@ -9426,8 +9786,8 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
               "allowed account or choose another reservation",
               job->account, job->reservation));
         }
-        if (resv_meta->users_black_list ^
-            !resv_meta->users.contains(job->Username())) {
+        if (!recovering && (resv_meta->users_black_list ^
+                            !resv_meta->users.contains(job->Username()))) {
           CRANE_TRACE("User {} not allowed for reservation {} for job #{}",
                       job->Username(), job->reservation, job->JobId());
           return std::unexpected(FormatRichErr(

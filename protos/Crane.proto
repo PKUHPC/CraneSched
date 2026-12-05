@@ -830,6 +830,27 @@ message CreateReservationReply {
   string reason = 2;
 }
 
+message UpdateReservationRequest {
+  message AccessList {
+    repeated string allowed = 1;
+    repeated string denied = 2;
+  }
+
+  uint32 uid = 1;
+  string reservation_name = 2;
+  optional int64 start_time_unix_seconds = 3;
+  optional int64 end_time_unix_seconds = 4;
+  optional int64 duration_seconds = 5;
+  AccessList accounts = 6;
+  AccessList users = 7;
+  optional bool flex = 8;
+}
+
+message UpdateReservationReply {
+  bool ok = 1;
+  string reason = 2;
+}
+
 message DeleteReservationRequest {
   uint32 uid = 1;
   string reservation_name = 2;
@@ -1800,6 +1821,8 @@ service CraneCtld {
   rpc QueryJobStates(QueryJobStatesRequest) returns (QueryJobStatesReply);
 
   rpc CreateReservation(CreateReservationRequest) returns (CreateReservationReply);
+
+  rpc UpdateReservation(UpdateReservationRequest) returns (UpdateReservationReply);
 
   rpc DeleteReservation(DeleteReservationRequest) returns (DeleteReservationReply);
 

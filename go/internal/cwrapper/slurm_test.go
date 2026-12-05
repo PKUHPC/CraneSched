@@ -178,3 +178,31 @@ func (s *batchSubmissionRecorder) SubmitBatchJob(_ context.Context, req *protos.
 		Payload: &protos.SubmitBatchJobReply_JobId{JobId: 1},
 	}, nil
 }
+
+func TestNormalizeScontrolReservationUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"UPDATE", "ReservationName=class", "Duration=120", "Flags=FLEX"}, []string{"ccontrol", "update", "reservationname=class", "duration=0:120:0", "flex=true"}},
+		{[]string{"update", "Reservation=class", "Duration=1-02:00", "Flags-=FLEX"}, []string{"ccontrol", "update", "reservation=class", "duration=1-02:00:0", "flex=false"}},
+		{[]string{"update", "ReservationName=class", "Flags=-FLEX", "Accounts=research-team", "Users="}, []string{"ccontrol", "update", "reservationname=class", "flex=false", "accounts=research-team", "users="}},
+		{[]string{"update", "ReservationName=class", "Accounts='research-team'", `Users="alice,bob"`}, []string{"ccontrol", "update", "reservationname=class", "accounts='research-team'", `users="alice,bob"`}},
+		{[]string{"update", "ReservationName=class", "Accounts=''", `Users=""`}, []string{"ccontrol", "update", "reservationname=class", "accounts=''", `users=""`}},
+		{[]string{"update", "ReservationName=class", "Flags+=FLEX"}, []string{"ccontrol", "update", "reservationname=class", "flex=true"}},
+		{[]string{"update", "ReservationName=class", "Flags=+FLEX"}, []string{"ccontrol", "update", "reservationname=class", "flex=true"}},
+		{[]string{"update", "ReservationName=class", "Duration+=10", "Users-=bob"}, []string{"ccontrol", "update", "reservationname=class", "duration+=0:10:0", "users-=bob"}},
+		{[]string{"update", "JobId=1", "TimeLimit=120"}, []string{"ccontrol", "update", "job=1", "timelimit=120"}},
+	} {
+		got, err := normalizeScontrolReservationUpdate(normalizeScontrolArgs(tc.args))
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Errorf("args=%v: got %v, err=%v; want %v", tc.args, got, err, tc.want)
+		}
+	}
+	for _, option := range []string{"Flags=MAINT", "Flags=FLEX,MAINT", "Users=alice,-bob", "Accounts=+students", "Users='-bob'", `Users="alice,-bob"`, "Accounts='+students'", `Accounts="-students"`} {
+		_, err := normalizeScontrolReservationUpdate(normalizeScontrolArgs([]string{"update", "ReservationName=class", option}))
+		if err == nil {
+			t.Errorf("unsupported update %q accepted", option)
+		}
+	}
+}

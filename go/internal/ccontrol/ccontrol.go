@@ -669,6 +669,25 @@ func CreateReservation() error {
 	}
 }
 
+func UpdateReservation(req *protos.UpdateReservationRequest) error {
+	reply, err := stub.UpdateReservation(context.Background(), req)
+	if err != nil {
+		return util.NewCraneErrFromGrpc(util.ErrorNetwork, err, "Failed to update reservation")
+	}
+	if FlagJson {
+		fmt.Println(util.FmtJson.FormatReply(reply))
+		if !reply.GetOk() {
+			return &util.CraneError{Code: util.ErrorBackend}
+		}
+		return nil
+	}
+	if !reply.GetOk() {
+		return util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("Failed to update reservation: %s", reply.GetReason()))
+	}
+	fmt.Printf("Reservation %s updated successfully.\n", req.ReservationName)
+	return nil
+}
+
 func DeleteReservation(ReservationName string) error {
 	if strings.ToUpper(ReservationName) == "ALL" {
 		if !FlagForce {

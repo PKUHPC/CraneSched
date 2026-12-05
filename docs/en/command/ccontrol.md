@@ -495,10 +495,10 @@ ccontrol create reservation <name> startTime=<time> duration=<duration> account=
 - **nodes** (optional): Specific nodes to reserve (comma-separated list)
 - **nodeCnt** (optional): Number of nodes to reserve (used when nodes is not specified)
 - **user** (optional): User to associate with the reservation
-- **flex** (optional, default `false`): Allow associated jobs to start before the reservation, finish after it, and use other nodes in their partition. Accepts `--flex`, `--flex=true/false`, or `flex=true/false`; set at creation only.
+- **flex** (optional, default `false`): Allow associated jobs to start before the reservation, finish after it, and use other nodes in their partition. Accepts `--flex`, `--flex=true/false`, or `flex=true/false`; also modifiable with `update`.
 
-FLEX jobs still require access to the reservation and follow normal job priority,
-partition, account, QoS, node and resource constraints. The full requested run
+FLEX jobs require access to the reservation at submission and follow normal job
+priority, partition, account, QoS, node and resource constraints. The full requested run
 time must fit on the selected nodes without entering another reservation. FLEX
 does not guarantee that an arbitrarily long job can start or migrate a running
 job between nodes.
@@ -529,6 +529,33 @@ ccontrol create reservation test_reservation startTime=2024-12-01T14:00:00 durat
 ERRO[0000] missing required fields: starttime          
 ERRO[0000] command execution failed
 ```
+
+#### Update Reservation
+
+Only administrators can update an existing reservation. Omitted attributes are unchanged. This version supports times, access lists and FLEX; nodes and partition cannot be modified.
+
+Specify each attribute only once, including aliases and different capitalization of the same name.
+
+```bash
+ccontrol update reservationName=<name> [startTime=<time>] [endTime=<time> | duration=<duration>] [account=<list>] [user=<list>] [flex=true|false]
+
+ccontrol update reservationName=class duration=03:00:00
+ccontrol update reservationName=class flex=false
+ccontrol update reservationName=class account=students,teachers user=
+```
+
+- `startTime` can only be changed before the reservation starts and cannot be in the past. Changing only the start preserves the original duration.
+- `duration` is the total duration from the reservation start, in `[days-]HH:MM:SS` format. It cannot be combined with `endTime`. The end must be later than both the start and the current time; expired reservations cannot be updated.
+- `account` / `user` replace the respective complete list. Prefix names with `-` for a deny list; do not mix allowed and denied names in one field. An empty value removes that restriction, but at least one user or account list must remain. `accounts` / `users` are also accepted.
+- Access-list updates apply to subsequent submission permission checks. Jobs that already passed this check retain access, including pending and running jobs, requeued jobs and remaining array tasks. Restarting the controller does not revoke that access. Administrators must cancel existing jobs separately if they want to stop them. Unlike Slurm, an update is not rejected because an existing job's user or account is removed from the allowed list or added to a deny list.
+- Shortening an ordinary reservation window or disabling FLEX checks associated pending and allocated jobs. Pending jobs must still fit their time limit, BeginTime and node resource requirements; allocated jobs must fit the new end and node restrictions. Errors identify the conflicting job.
+- Time changes cannot conflict with other reservations or running jobs belonging to another reservation instance or no reservation. Validation failures leave all fields unchanged. Successful updates preserve the reservation identity and job bindings.
+
+The Slurm adapter supports `scontrol update ReservationName=class Duration=180 Flags=FLEX`,
+where a numeric Duration is in minutes. Use `Flags=-FLEX` to disable FLEX;
+`Flags=+FLEX`, `Flags+=FLEX` and `Flags-=FLEX` are also supported. Access-list updates currently
+accept complete allowed lists only. Slurm incremental lists (`Users+=`, `Users-=`,
+or signed names) and relative duration changes are not supported.
 
 #### Delete Reservation
 
@@ -572,6 +599,7 @@ Different operations require different permission levels:
 | Show reservation | All registered Crane users; permission to use the reservation is not required |
 | Update node | Administrator only |
 | Update partition | Administrator only |
+| Update reservation | Administrator only |
 | Update job | Job owner or administrator |
 | Hold/Release job | Job owner or administrator |
 | Create reservation | Administrator or authorized user |

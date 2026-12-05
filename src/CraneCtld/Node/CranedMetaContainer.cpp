@@ -168,6 +168,11 @@ CranedMetaContainer::GetCranedMetaMapConstPtr() {
   return craned_meta_map_.GetMapConstSharedPtr();
 }
 
+CranedMetaContainer::CranedMetaMapPtr
+CranedMetaContainer::GetCranedMetaMapPtr() {
+  return craned_meta_map_.GetMapSharedPtr();
+}
+
 CranedMetaContainer::ResvMetaMapConstPtr
 CranedMetaContainer::GetResvMetaMapConstPtr() {
   return resv_meta_map_.GetMapConstSharedPtr();

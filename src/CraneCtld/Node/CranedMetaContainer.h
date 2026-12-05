@@ -59,6 +59,7 @@ class CranedMetaContainer final {
       util::ScopeConstSharedPtr<AllPartitionsMetaRawMap, util::rw_mutex>;
   using CranedMetaMapConstPtr =
       util::ScopeConstSharedPtr<CranedMetaRawMap, util::rw_mutex>;
+  using CranedMetaMapPtr = CranedMetaAtomicMap::MapSharedPtr;
 
   using PartitionMetaPtr =
       util::ManagedScopeExclusivePtr<PartitionMeta,
@@ -122,6 +123,8 @@ class CranedMetaContainer final {
 
   CranedMetaMapConstPtr GetCranedMetaMapConstPtr();
 
+  CranedMetaMapPtr GetCranedMetaMapPtr();
+
   bool CheckCranedAllowed(const std::string& hostname) {
     return craned_meta_map_.Contains(hostname);
   };
@@ -177,7 +180,7 @@ class CranedMetaContainer final {
   // 1. Craned node down/drain: resources on nodes are reduced.
   // 2. Reservation created: resources on nodes are reduced.
   // 3. Reservation deleted: resources in reservation are reduced.
-  // 4. Reservation modified (not implemented): resources in old reservation and
+  // 4. Reservation modified: resources in old reservation and
   // on nodes of new reservation are reduced.
   struct ResReduceEvent {
     // Down/Drain invalidates every resource domain on the node for this cycle,
