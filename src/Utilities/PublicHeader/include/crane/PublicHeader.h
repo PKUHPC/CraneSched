@@ -600,10 +600,12 @@ struct NodeTopoInfo {
 };
 
 // Single-node resource limits, shared by configuration parsing, node creation
-// and craned so that every path accepts the same node definitions.
+// and craned so that every path accepts the same node definitions. The memory
+// limit stays above kMaxJobMemoryBytes, so that a permitted job can always fit
+// on a permitted node.
 inline constexpr uint32_t kMaxNodeCpuCount = 65536;
 inline constexpr uint64_t kMaxNodeMemoryBytes =
-    8ULL * 1024 * 1024 * 1024 * 1024;
+    10ULL * 1024 * 1024 * 1024 * 1024;
 
 /// @return Why these resources cannot describe a node, or an empty string if
 ///         they can.
