@@ -11,6 +11,7 @@
 #include <list>
 #include <set>
 #include <string>
+#include <string_view>
 
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
@@ -854,6 +855,52 @@ TEST_F(NodeQueryTest, ExpectedPowerDisconnectHasNoOutageEvent) {
   }
   nodes_.CranedDown("n1");
   EXPECT_FALSE(ReadNode().has_outage());
+}
+
+TEST_F(NodeQueryTest, NodeReductionsSurviveRecoveryAndReservationChanges) {
+  for (std::string_view action : {"down", "drain_rpc", "drain_internal"}) {
+    SCOPED_TRACE(action);
+    const auto now = absl::Now();
+    {
+      auto meta = nodes_.GetCranedMetaPtr("n1");
+      meta->resv_in_node_map["r"] = {now + absl::Hours(1),
+                                     now + absl::Hours(2)};
+    }
+    nodes_.StartLogging();
+    if (action == "down") {
+      nodes_.CranedDown("n1");
+      nodes_.CranedUp("n1", {});
+    } else {
+      if (action == "drain_rpc") {
+        crane::grpc::ModifyCranedStateRequest request;
+        request.add_craned_ids("n1");
+        request.set_new_state(crane::grpc::CRANE_DRAIN);
+        const auto reply = nodes_.ChangeNodeState(request);
+        EXPECT_EQ(reply.modified_nodes_size(), 1);
+      } else {
+        EXPECT_TRUE(nodes_.UpdateNodeDrainState("n1", true, "maintenance"));
+      }
+      EXPECT_TRUE(nodes_.UpdateNodeDrainState("n1", false, ""));
+    }
+    {
+      auto meta = nodes_.GetCranedMetaPtr("n1");
+      meta->resv_in_node_map["r"] = {now - absl::Hours(1),
+                                     now + absl::Hours(1)};
+      EXPECT_TRUE(meta->alive);
+      EXPECT_FALSE(meta->drain);
+    }
+    const auto reductions = nodes_.LockAndGetResReduceEvents();
+    nodes_.StopLoggingAndUnlock();
+    ASSERT_EQ(reductions.size(), 1);
+    EXPECT_TRUE(reductions[0].node_unavailable);
+    EXPECT_FALSE(reductions[0].reservation.has_value());
+    EXPECT_EQ(reductions[0].affected_nodes, (std::vector<CranedId>{"n1"}));
+
+    nodes_.StartLogging();
+    const auto next_cycle = nodes_.LockAndGetResReduceEvents();
+    nodes_.StopLoggingAndUnlock();
+    EXPECT_TRUE(next_cycle.empty());
+  }
 }
 
 TEST_F(NodeQueryTest, SnapshotPreservesExactCleanupAndNativeHoldings) {

@@ -1681,27 +1681,23 @@ void JobScheduler::ScheduleThread_() {
       // -  If the allocated nodes are still in the reservation and the
       //    reservation still has enough resource.
 
-      // Eearliest end time of new reservations on craned created during
-      // scheduling.
-      absl::flat_hash_map<CranedId, absl::Time> craned_id_change_time_map;
-      absl::flat_hash_set<ResvId> affected_resv_set;
+      absl::flat_hash_set<CranedId> unavailable_nodes;
+      absl::flat_hash_map<std::optional<ResvId>,
+                          absl::flat_hash_map<CranedId, absl::Time>>
+          resv_node_reduce_times;
       const auto& res_reduce_events =
           g_meta_container->LockAndGetResReduceEvents();
       for (const auto& event : res_reduce_events) {
-        if (std::holds_alternative<ResvId>(event.affected_resources)) {
-          affected_resv_set.insert(std::get<ResvId>(event.affected_resources));
-        } else {
-          auto& affected_nodes =
-              std::get<std::pair<absl::Time, std::vector<CranedId>>>(
-                  event.affected_resources);
-          absl::Time end_time = affected_nodes.first;
-          for (const CranedId& craned_id : affected_nodes.second) {
-            auto it = craned_id_change_time_map.find(craned_id);
-            if (it == craned_id_change_time_map.end() ||
-                it->second > end_time) {
-              craned_id_change_time_map[craned_id] = end_time;
-            }
-          }
+        if (event.node_unavailable) {
+          unavailable_nodes.insert(event.affected_nodes.begin(),
+                                   event.affected_nodes.end());
+          continue;
+        }
+        for (const auto& node : event.affected_nodes) {
+          auto it = resv_node_reduce_times[event.reservation]
+                        .try_emplace(node, absl::InfiniteFuture())
+                        .first;
+          it->second = std::min(it->second, event.reduce_time);
         }
       }
 
@@ -1739,7 +1735,7 @@ void JobScheduler::ScheduleThread_() {
           continue;
         }
         absl::Time end_time = job_in_scheduler->end_time;
-        bool check_node_changes = job_in_scheduler->reservation.empty();
+        bool flex = false;
         if (!job_in_scheduler->reservation.empty()) {
           auto resv_meta =
               g_meta_container->GetResvMetaPtr(job_in_scheduler->reservation);
@@ -1749,27 +1745,43 @@ void JobScheduler::ScheduleThread_() {
           } else if (absl::Now() >= resv_meta->end_time) {
             job_in_scheduler->reason = "Reservation Expired";
           } else if (resv_meta->flex) {
-            check_node_changes = true;
-          } else if (affected_resv_set.contains(
-                         job_in_scheduler->reservation)) {
-            if (resv_meta->end_time < end_time) {
+            flex = true;
+          } else {
+            if (job_in_scheduler->start_time < resv_meta->start_time ||
+                end_time > resv_meta->end_time)
               job_in_scheduler->reason = "Resource";
-            } else {
-              for (const CranedId& craned_id : job_in_scheduler->craned_ids) {
-                if (!resv_meta->craned_ids.contains(craned_id)) {
-                  job_in_scheduler->reason = "Reservation changed";
-                  break;
-                }
+            for (const auto& node : job_in_scheduler->craned_ids) {
+              if (!resv_meta->craned_ids.contains(node)) {
+                job_in_scheduler->reason = "Resource";
+                break;
               }
             }
           }
         }
-        if (check_node_changes) {
+        if (job_in_scheduler->reason.empty() &&
+            (!unavailable_nodes.empty() || !resv_node_reduce_times.empty())) {
+          std::optional<ResvId> reservation;
+          if (!job_in_scheduler->reservation.empty())
+            reservation = job_in_scheduler->reservation;
+          auto job_reduce_times = resv_node_reduce_times.find(reservation);
+          auto part_reduce_times =
+              flex ? resv_node_reduce_times.find(std::nullopt)
+                   : resv_node_reduce_times.end();
           for (const CranedId& craned_id : job_in_scheduler->craned_ids) {
-            auto it = craned_id_change_time_map.find(craned_id);
-            if (it != craned_id_change_time_map.end() &&
-                it->second < end_time) {
+            if (unavailable_nodes.contains(craned_id)) {
               job_in_scheduler->reason = "Resource changed";
+              break;
+            }
+            absl::Time reduce_time = absl::InfiniteFuture();
+            for (auto resv_it : {job_reduce_times, part_reduce_times}) {
+              if (resv_it == resv_node_reduce_times.end()) continue;
+              auto node_it = resv_it->second.find(craned_id);
+              if (node_it != resv_it->second.end())
+                reduce_time = std::min(reduce_time, node_it->second);
+            }
+            if (reduce_time < end_time) {
+              job_in_scheduler->reason = "Resource changed";
+              break;
             }
           }
         }
@@ -5143,7 +5155,8 @@ std::expected<void, std::string> JobScheduler::CreateResv_(
     craned_meta_vec.clear();
 
     g_meta_container->AddResReduceEventsAndUnlock(
-        {std::make_pair(start_time, std::move(affected_nodes_vec))});
+        {{.reduce_time = start_time,
+          .affected_nodes = std::move(affected_nodes_vec)}});
     std::move(unlock_res_reduce_events).Cancel();
 
     creation_order = ++m_reservation_creation_order_;
@@ -5322,7 +5335,10 @@ CraneExpectedRich<void> JobScheduler::DeleteResvMeta_(
     }
     reservation_resource_map.erase(it);
   }
-  g_meta_container->AddResReduceEventsAndUnlock({resv_id});
+  g_meta_container->AddResReduceEventsAndUnlock(
+      {{.reservation = resv_id,
+        .reduce_time = absl::Now(),
+        .affected_nodes = {craned_ids.begin(), craned_ids.end()}}});
   std::move(unlock_events).Cancel();
   return {};
 }
