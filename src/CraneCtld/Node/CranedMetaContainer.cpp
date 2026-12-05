@@ -990,9 +990,10 @@ std::string CranedMetaContainer::ValidateNodeDefinition_(
     return "Invalid node name.";
   if (craned_meta_map_.Contains(name) || ResolveCranedIdAlias(name) != name)
     return "Node name or alias already exists.";
-  if (!IsValidNodeResources(definition.cpu(), definition.memory_bytes(),
-                            definition.sockets()))
-    return "CPU and memory must be positive; sockets must evenly divide CPUs.";
+  if (auto error = NodeResourceError(
+          definition.cpu(), definition.memory_bytes(), definition.sockets());
+      !error.empty())
+    return error;
   if (definition.partitions().empty())
     return "At least one partition must be specified.";
   std::unordered_set<std::string> partitions;
@@ -1229,13 +1230,9 @@ crane::grpc::CreateNodesReply CranedMetaContainer::CreateNodes(
   std::unordered_set<std::string> names;
   std::vector<std::string> errors;
   for (const auto& definition : request.nodes()) {
-    if (!names.emplace(definition.name()).second)
-      errors.emplace_back("Duplicate node name in request.");
-    else if (definition.cpu() > kMaxDynamicNodeCpuCount)
-      errors.emplace_back(fmt::format("CPU count exceeds the limit of {}.",
-                                      kMaxDynamicNodeCpuCount));
-    else
-      errors.emplace_back(ValidateNodeDefinition_(definition));
+    errors.emplace_back(names.emplace(definition.name()).second
+                            ? ValidateNodeDefinition_(definition)
+                            : "Duplicate node name in request.");
   }
   if (std::ranges::any_of(errors,
                           [](const auto& error) { return error.empty(); })) {

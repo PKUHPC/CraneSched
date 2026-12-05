@@ -230,17 +230,21 @@ TEST_F(FutureNodeTest, CreatedNodesAndBindingsSurviveRestart) {
   add("s1-host", 4, "batch");
   add("d2", 3, "batch");
   add("d3", 4, "missing");
+  add("d4", kMaxNodeCpuCount + 1, "batch");
+  add("d5", 4, "batch");
+  request.mutable_nodes(6)->set_memory_bytes(kMaxNodeMemoryBytes + 1);
   const auto reply = g_meta_container->CreateNodes(request);
   ASSERT_EQ(reply.created_nodes_size(), 1);
   EXPECT_EQ(reply.created_nodes(0), "d1");
-  EXPECT_EQ(std::vector<std::string>(reply.not_created_reasons().begin(),
-                                     reply.not_created_reasons().end()),
-            (std::vector<std::string>{
-                "Duplicate node name in request.",
-                "Node name or alias already exists.",
-                "CPU and memory must be positive; sockets must evenly divide "
-                "CPUs.",
-                "Unknown partition missing."}));
+  EXPECT_EQ(
+      std::vector<std::string>(reply.not_created_reasons().begin(),
+                               reply.not_created_reasons().end()),
+      (std::vector<std::string>{
+          "Duplicate node name in request.",
+          "Node name or alias already exists.",
+          "Sockets must be positive and evenly divide CPUs.",
+          "Unknown partition missing.", "CPU count exceeds the limit of 65536.",
+          "Memory exceeds the limit of 8T."}));
 
   // Both a created node and a configured FUTURE node are mapped.
   ASSERT_EQ(Match("worker01", "10.0.1.1"), "d1");

@@ -594,12 +594,12 @@ void ParseConfig(int argc, char** argv) {
           // Default value is 1 when not specified.
           if (node["sockets"])
             node_ptr->node_topo_info.sockets = node["sockets"].as<uint32_t>();
-          if (!IsValidNodeResources(node_ptr->cpu, node_ptr->memory_bytes,
-                                    node_ptr->node_topo_info.sockets)) {
-            CRANE_ERROR(
-                "Invalid resources for node '{}': CPU and memory must be "
-                "positive; sockets must be positive and evenly divide CPUs.",
-                node["name"].Scalar());
+          if (auto error =
+                  NodeResourceError(node_ptr->cpu, node_ptr->memory_bytes,
+                                    node_ptr->node_topo_info.sockets);
+              !error.empty()) {
+            CRANE_ERROR("Invalid resources for node '{}': {}",
+                        node["name"].Scalar(), error);
             std::exit(1);
           }
 

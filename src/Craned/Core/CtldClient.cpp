@@ -69,10 +69,10 @@ int64_t ElapsedMs(std::chrono::steady_clock::time_point begin,
 
 bool ApplyFutureNodeDefinition(
     const crane::grpc::DynamicNodeDefinition& definition) {
-  if (definition.name().empty() ||
-      !IsValidNodeResources(definition.cpu(), definition.memory_bytes(),
-                            definition.sockets()) ||
-      definition.partitions().empty()) {
+  if (definition.name().empty() || definition.partitions().empty() ||
+      !NodeResourceError(definition.cpu(), definition.memory_bytes(),
+                         definition.sockets())
+           .empty()) {
     CRANE_ERROR("CraneCtld returned an invalid FUTURE node definition.");
     return false;
   }

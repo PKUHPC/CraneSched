@@ -609,9 +609,25 @@ struct NodeTopoInfo {
   std::vector<NumaNodeInfo> numa_nodes;
 };
 
-inline bool IsValidNodeResources(uint32_t cpu, uint64_t memory_bytes,
-                                 uint32_t sockets) {
-  return cpu > 0 && memory_bytes > 0 && sockets > 0 && cpu % sockets == 0;
+// Single-node resource limits, shared by configuration parsing, node creation
+// and craned so that every path accepts the same node definitions.
+inline constexpr uint32_t kMaxNodeCpuCount = 65536;
+inline constexpr uint64_t kMaxNodeMemoryBytes =
+    8ULL * 1024 * 1024 * 1024 * 1024;
+
+/// @return Why these resources cannot describe a node, or an empty string if
+///         they can.
+inline std::string NodeResourceError(uint32_t cpu, uint64_t memory_bytes,
+                                     uint32_t sockets) {
+  if (cpu == 0 || memory_bytes == 0) return "CPU and memory must be positive.";
+  if (cpu > kMaxNodeCpuCount)
+    return std::format("CPU count exceeds the limit of {}.", kMaxNodeCpuCount);
+  if (memory_bytes > kMaxNodeMemoryBytes)
+    return std::format("Memory exceeds the limit of {}T.",
+                       kMaxNodeMemoryBytes >> 40);
+  if (sockets == 0 || cpu % sockets != 0)
+    return "Sockets must be positive and evenly divide CPUs.";
+  return {};
 }
 
 // ResourceInNodeV3: Execution phase resource tracking for a single node
