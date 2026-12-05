@@ -59,9 +59,6 @@ constexpr uint32_t kCancelJobBatchNum = 1000;
 constexpr uint32_t kSubmitJobTimeoutMs = 500;
 constexpr uint32_t kSubmitJobBatchNum = 1000;
 
-// Far above any real machine, yet small enough to keep node creation cheap.
-constexpr uint32_t kMaxDynamicNodeCpuCount = 65536;
-
 // Clean JobStatusChangeQueue when timeout or exceeding batch num
 constexpr uint32_t kJobStatusChangeTimeoutMS = 100;
 constexpr uint32_t kJobStatusChangeBatchNum = 1000;

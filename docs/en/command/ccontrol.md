@@ -493,6 +493,7 @@ ccontrol show node future01
 `NodeName`, `State`, `CPUs`, `RealMemory`, and `Partition` are required.
 `Partition` accepts existing partition names separated by commas. `Features` is an optional tag list.
 `Sockets` defaults to 1 and must divide the CPU count. Memory without a suffix is in MiB; B, K, M, G, and T are also accepted.
+A node is limited to 65536 CPUs and 8T of memory; `ccontrol` and `cranectld` apply the same limits, and YAML node definitions are subject to them as well.
 Mapping requires at least the configured CPU count and memory, and a case-insensitive feature match. The memory tolerance is only 0.01G, so set `RealMemory` to the memory the machine actually reports (a nominal 8G machine usually reports less than 8G).
 When several unmapped placeholders qualify, a machine that requests no feature prefers nodes without features; then the node closest to the machine's CPU count and memory is chosen; ties are broken by the natural order of node names (`n2` before `n10`).
 This version supports FUTURE nodes with CPU, memory, socket, and feature definitions. CLOUD, EXTERNAL, dynamic GRES, and `-Z` registration are not supported.

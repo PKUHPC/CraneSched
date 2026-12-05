@@ -907,12 +907,11 @@ void ParseConfig(int argc, char** argv) {
           NodeTopoInfo node_topo;
           if (node["sockets"])
             node_topo.sockets = node["sockets"].as<uint32_t>();
-          if (!IsValidNodeResources(cpu_count, node_res->GetMemoryBytes(),
-                                    node_topo.sockets)) {
-            CRANE_ERROR(
-                "Invalid resources for node '{}': CPU and memory must be "
-                "positive; sockets must be positive and evenly divide CPUs.",
-                node["name"].Scalar());
+          if (auto error = NodeResourceError(
+                  cpu_count, node_res->GetMemoryBytes(), node_topo.sockets);
+              !error.empty()) {
+            CRANE_ERROR("Invalid resources for node '{}': {}",
+                        node["name"].Scalar(), error);
             std::exit(1);
           }
           for (uint32_t i = 0; i < cpu_count; ++i)
