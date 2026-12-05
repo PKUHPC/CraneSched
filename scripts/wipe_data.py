@@ -1,146 +1,149 @@
 #!/usr/bin/env python3
 
 import argparse
+import fcntl
 import logging
 import os
+import shutil
+import subprocess
 import sys
-from enum import Enum
 from pathlib import Path
 
-import pymongo
 import yaml
-from unqlite import UnQLite
 
-logger = logging.getLogger()
-# Suppress overly verbose logs from pymongo
-logging.getLogger("pymongo").setLevel(logging.INFO)
+logger = logging.getLogger(__name__)
 
-
-class Collection(Enum):
-    ACCT = "acct_table"
-    QOS = "qos_table"
-    JOB = "job_table"
-    USER = "user_table"
-    WCKEY = "wckey_table"
-    RESOURCE = "license_resource_table"
-
-    METADATA_TABLE = "metadata_table"
-    ACC_HOUR = "acc_usage_hour_table"
-    ACC_DAY = "acc_usage_day_table"
-    ACC_MONTH = "acc_usage_month_table"
+MONGO_TARGETS = {
+    "acct_table": ("acct_table",),
+    "qos_table": ("qos_table",),
+    "job_table": ("job_table",),
+    "user_table": ("user_table",),
+    "wckey_table": ("wckey_table",),
+    "resource_table": ("license_resource_table",),
+    "summary_table": (
+        "acc_usage_hour_table",
+        "acc_usage_day_table",
+        "acc_usage_month_table",
+    ),
+}
 
 
-def load_config(crane_path: str, db_path: str = None):
-    """Load and validate configurations."""
-    global_config = _read_config(crane_path)
-
-    # db_path in param comes first
-    real_db_path = db_path if db_path else global_config.get("DbConfigPath")
-    base_dir = global_config.get("CraneBaseDir")
-    if not real_db_path or not base_dir:
-        raise ValueError("Missing keys in config (DbConfigPath, CraneBaseDir).")
-
-    db_config = _read_config(real_db_path)
-
-    username = db_config.get("DbUser")
-    password = db_config.get("DbPassword")
-    host = db_config.get("DbHost")
-    port = db_config.get("DbPort")
-    dbname = db_config.get("DbName")
-    embedded_db_path = os.path.join(base_dir, db_config.get("CraneCtldDbPath", ""))
-
-    if not all([username, password, host, port, dbname, embedded_db_path]):
-        raise ValueError("Missing keys in DB config parameters.")
-
-    return username, password, host, port, dbname, embedded_db_path
+def selected_collections(args):
+    selected = [flag for flag in MONGO_TARGETS if getattr(args, flag)]
+    return [
+        name for flag in (selected or MONGO_TARGETS) for name in MONGO_TARGETS[flag]
+    ]
 
 
-def wipe_collection(db, collection: Collection):
-    """Delete all documents in a MongoDB collection."""
-    collection_name = collection.value
+class ConfigLoader(yaml.SafeLoader):
+    """Read scalar settings as yaml-cpp strings, preserving ordinary YAML nulls."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                raise ValueError(
+                    f"Expected a scalar configuration key at {key.start_mark}"
+                )
+            if key.value in seen:
+                raise ValueError(
+                    f"Duplicate configuration key {key.value!r} at {key.start_mark}"
+                )
+            seen.add(key.value)
+        return super().construct_mapping(node, deep=deep)
+
+
+ConfigLoader.yaml_implicit_resolvers = {
+    char: [(tag, pattern) for tag, pattern in rules if tag.endswith(":null")]
+    for char, rules in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
+def load_yaml(path):
+    with open(path, encoding="utf-8") as stream:
+        config = yaml.load(stream, Loader=ConfigLoader)
+    if not isinstance(config, dict):
+        raise ValueError(f"Expected a YAML mapping in {path}")
+    return config
+
+
+def setting(config, key, default=None):
+    value = config.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} must be a nonempty scalar")
+    return value
+
+
+def embedded_directory(config, database):
+    if setting(database, "CraneEmbeddedDbBackend", "RocksDB") != "RocksDB":
+        raise ValueError("Unsupported CraneEmbeddedDbBackend; expected RocksDB")
+    base = setting(config, "CraneBaseDir", "/var/crane/")
+    if "Keepalived" in config:
+        ha = config["Keepalived"]
+        if not isinstance(ha, dict) or not setting(ha, "CraneSharedBaseDir"):
+            raise ValueError("Keepalived.CraneSharedBaseDir is required")
+        base = ha["CraneSharedBaseDir"]
+    prefix = setting(database, "CraneCtldDbPath", "cranectld/embedded.db")
+    if prefix.split("/")[-1] in ("", ".", ".."):
+        raise ValueError("CraneCtldDbPath must name a database prefix")
+    directory = Path(base) / (prefix + ".rocksdb")
+    if not directory.is_absolute():
+        raise ValueError("Offline cleanup requires an absolute database location")
+    return directory
+
+
+def check_embedded(directory, keep_id):
+    if directory.is_symlink():
+        raise ValueError(f"Refusing a symlinked database directory: {directory}")
     try:
-        logger.debug(f"Wiping collection {collection_name}...")
-        db[collection_name].delete_many({})
-    except Exception as e:
-        logger.error(f"Error wiping collection {collection_name}: {e}")
-        raise e
+        directory.stat()
+    except FileNotFoundError:
+        return False
+    current = directory / "CURRENT"
+    lock = directory / "LOCK"
+    if current.is_symlink() or not current.is_file():
+        # A reset may have stopped during its final three removals. Only an
+        # empty directory or the original lock alone can remain at this point.
+        if keep_id or any(entry != lock for entry in directory.iterdir()):
+            raise ValueError(f"Missing RocksDB CURRENT file in {directory}")
+    if lock.is_symlink() or (lock.exists() and not lock.is_file()):
+        raise ValueError(f"Invalid RocksDB LOCK file in {directory}")
+    if current.exists() and not lock.is_file():
+        raise ValueError(f"Missing RocksDB LOCK file in {directory}")
+    return True
 
 
-def wipe_embedded(embedded_db_path: str, keep_id: bool):
-    """Remove embedded database files."""
-
-    # Try to preserve task ID
-    var_db_path = embedded_db_path + "var"
-    next_task_id_key = "NI"
-    next_task_id_val = None
-
-    if os.path.exists(var_db_path):
+def wipe_embedded(directory, keep_id):
+    if not check_embedded(directory, keep_id):
+        logger.info("Embedded database already absent: %s", directory)
+        return
+    current = directory / "CURRENT"
+    lock = directory / "LOCK"
+    if keep_id:
+        subprocess.run(["cranectld", "--wipe-keeping-ids", str(directory)], check=True)
+    else:
+        if not lock.exists() and not current.exists():
+            directory.rmdir()
+            return
+        fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW)
         try:
-            db = UnQLite(var_db_path)
-            if next_task_id_key in db:
-                next_task_id_val = db[next_task_id_key]
-                logger.info(f"Found existing task ID data (len={len(next_task_id_val)})")
-            db.close()
-        except Exception as e:
-            logger.warning(f"Failed to read task ID from {var_db_path}: {e}")
-
-    db_dir = Path(embedded_db_path).parent
-    db_filename = Path(embedded_db_path).name
-
-    if db_dir.exists():
-        logger.debug(f"Removing files matching {db_filename}* in {db_dir}...")
-        for file in db_dir.glob(f"{db_filename}*"):
-            try:
-                file.unlink()
-            except Exception as e:
-                logger.error(f"Error removing file {file}: {e}")
-                raise e
-
-    # Restore task ID
-    if keep_id and next_task_id_val is not None:
-        try:
-            if not db_dir.exists():
-                db_dir.mkdir(parents=True, exist_ok=True)
-
-            db = UnQLite(var_db_path)
-            db[next_task_id_key] = next_task_id_val
-            db.close()
-            logger.info(f"Restored task ID to {var_db_path}")
-        except Exception as e:
-            logger.error(f"Error restoring task ID to {var_db_path}: {e}")
-            raise e
-
-
-def wipe_mongo(db, collections: list[Collection]):
-    """Handle MongoDB collection wiping based on user input."""
-    for c in collections:
-        wipe_collection(db, c)
-
-
-def wipe_summary_metadata(db):
-    """Delete only job summary metadata documents in metadata_table."""
-    try:
-        logger.debug("Wiping job summary metadata in metadata_table...")
-        db[Collection.METADATA_TABLE.value].delete_many({"_id": {"$regex": "^job_summary_"}})
-    except Exception as e:
-        logger.error(f"Error wiping job summary metadata: {e}")
-        raise e
-
-
-def connect_to_mongo(username, password, host, port, dbname):
-    """Establish a connection to MongoDB."""
-    try:
-        client = pymongo.MongoClient(
-            host=host,
-            port=int(port),
-            username=username,
-            password=password,
-            authSource="admin",
-        )
-        return client[dbname]
-    except Exception as e:
-        logger.error(f"Error: Failed to connect to MongoDB: {e}")
-        raise e
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Keep the identity and writer lock until all data has been removed.
+            for entry in directory.iterdir():
+                if entry == current or entry == lock:
+                    continue
+                if not entry.is_symlink() and entry.is_dir():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            current.unlink(missing_ok=True)
+            lock.unlink()
+            directory.rmdir()
+        finally:
+            os.close(fd)
+    logger.info("Cleared embedded database at %s", directory)
 
 
 def parse_arguments():
@@ -151,10 +154,11 @@ def parse_arguments():
         choices=["mongo", "embedded", "all"],
         help="Mode of operation: 'mongo' (MongoDB only), 'embedded' (embedded DB only), 'all' (both MongoDB and embedded DB).",
     )
-    parser.add_argument("--keep-id",
-                        action="store_true",
-                        default="Keep embedded DB task ID(default: false).")
-    parser.set_defaults(keep_id=False)
+    parser.add_argument(
+        "--keep-id",
+        action="store_true",
+        help="Keep the next global job, job database and step database IDs.",
+    )
     parser.add_argument(
         "-C",
         "--config",
@@ -165,7 +169,7 @@ def parse_arguments():
         "-D",
         "--db-config",
         default=None,
-        help="Path to the DB config. Default is the value in crane config.",
+        help="Path to the DB config. In mongo mode, this file alone is sufficient.",
     )
     parser.add_argument(
         "-a",
@@ -204,92 +208,93 @@ def parse_arguments():
         help="Include resource_table in MongoDB wipe.",
     )
     parser.add_argument(
-        "-s", "--summary_table",
+        "-s",
+        "--summary_table",
         action="store_true",
-        help="Include hour/day/month/summary_table in MongoDB wipe.",
+        help="Clear the hourly, daily and monthly usage collections.",
     )
     return parser.parse_args()
 
 
-def _read_config(path):
-    """Read configuration from a YAML file."""
-    try:
-        with open(path, "r") as file:
-            config = yaml.safe_load(file)
-        return config
-    except FileNotFoundError as e:
-        logger.error(f"Error: Configuration file {path} not found.")
-        raise e
-    except yaml.YAMLError as e:
-        logger.error(f"Error: Failed to parse YAML file {path}: {e}")
-        raise e
-
-
-def _main():
+def main():
     args = parse_arguments()
+    db_config = args.db_config
+    config = load_yaml(args.config) if db_config is None or args.mode != "mongo" else {}
+    if db_config is None:
+        db_config = config.get("DbConfigPath", "/etc/crane/database.yaml")
+        if not isinstance(db_config, str) or not Path(db_config).is_absolute():
+            raise ValueError(
+                "DbConfigPath must be an absolute path; specify the database config with -D"
+            )
+    database = load_yaml(db_config)
+    directory = embedded_directory(config, database) if args.mode != "mongo" else None
+    if args.mode == "embedded":
+        wipe_embedded(directory, args.keep_id)
+        return
 
-    # Set logging for standalone run
-    global logger
-    logger = logging.getLogger(__name__)
-    logging.basicConfig(
-        level=logging.DEBUG,
-        format="[%(levelname)s] [%(filename)s:%(lineno)d] %(message)s",
-    )
+    collections = selected_collections(args)
+    if (
+        args.mode == "all"
+        and not args.keep_id
+        and collections == list(MONGO_TARGETS["summary_table"])
+    ):
+        raise ValueError(
+            "all --summary_table retains job history and requires --keep-id"
+        )
 
-    # Load configurations
-    username, password, host, port, dbname, embedded_db_path = load_config(args.config, args.db_config)
+    from pymongo import MongoClient
 
-    logger.debug(f"MongoDB Config: {username}, {host}, {port}, {dbname}")
-    logger.debug(f"Embedded DB Config: {embedded_db_path}")
+    replica_set = setting(database, "DbReplSetName")
+    if replica_set is None:
+        raise ValueError("DbReplSetName is required for MongoDB cleanup")
+    db_name = setting(database, "DbName", "crane_db")
+    user = database.get("DbUser")
+    password = database.get("DbPassword") if user else None
+    if any(
+        value is not None and not isinstance(value, str) for value in (user, password)
+    ):
+        raise ValueError("MongoDB credentials must be scalars")
+    with MongoClient(
+        host=setting(database, "DbHost", "localhost"),
+        port=int(setting(database, "DbPort", "27017")),
+        username=user or None,
+        password=password,
+        replicaSet=replica_set,
+        authSource="admin",
+    ) as client:
+        db = client[db_name]
+        client.admin.command("ping")
+        if args.mode == "all" and check_embedded(directory, args.keep_id):
+            if args.keep_id and shutil.which("cranectld") is None:
+                raise FileNotFoundError("cranectld is required for --keep-id")
+            lock = directory / "LOCK"
+            if lock.exists():
+                with lock.open("r+") as writer:
+                    fcntl.lockf(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for collection in collections:
+            logger.info("Clearing %s.%s", db.name, collection)
+            result = db[collection].delete_many({})
+            logger.info(
+                "Cleared %s.%s (%d documents)",
+                db.name,
+                collection,
+                result.deleted_count,
+            )
 
-    # Handle MongoDB cleanup
-    db = None
-    if args.mode in ["mongo", "all"]:
-        db = connect_to_mongo(username, password, host, port, dbname)
-        to_wipe = []
-        if not any([args.acct_table, args.qos_table, args.job_table, args.user_table, args.wckey_table, args.resource_table]):
-            to_wipe = [
-                Collection.ACCT,
-                Collection.QOS,
-                Collection.JOB,
-                Collection.USER,
-                Collection.WCKEY,
-                Collection.RESOURCE,
-                Collection.ACC_HOUR,
-                Collection.ACC_DAY,
-                Collection.ACC_MONTH
-            ]  # Default to all
-            wipe_summary_metadata(db)
-        else:
-            if args.acct_table:
-                to_wipe.append(Collection.ACCT)
-            if args.qos_table:
-                to_wipe.append(Collection.QOS)
-            if args.job_table:
-                to_wipe.append(Collection.JOB)
-            if args.user_table:
-                to_wipe.append(Collection.USER)
-            if args.wckey_table:
-                to_wipe.append(Collection.WCKEY)
-            if args.resource_table:
-                to_wipe.append(Collection.RESOURCE)
-            if args.summary_table:
-                to_wipe.append(Collection.ACC_HOUR)
-                to_wipe.append(Collection.ACC_DAY)
-                to_wipe.append(Collection.ACC_MONTH)
-                wipe_summary_metadata(db)
-        wipe_mongo(db, to_wipe)
-
-    # Handle embedded database cleanup
-    if args.mode in ["embedded", "all"]:
-        wipe_embedded(embedded_db_path, args.keep_id)
-
-    logger.info("Done.")
+    if args.mode == "all":
+        try:
+            wipe_embedded(directory, args.keep_id)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise RuntimeError(
+                f"MongoDB cleanup completed; embedded cleanup failed at {directory}: "
+                f"{error}. Keep cranectld offline and retry with the same arguments."
+            ) from error
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     try:
-        _main()
-    except Exception as e:
-        logger.error(f"Error: {e}")
+        main()
+    except Exception as error:
+        logger.error("%s", error)
         sys.exit(1)

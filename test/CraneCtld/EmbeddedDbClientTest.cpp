@@ -17,7 +17,7 @@
 #include <vector>
 
 #include "Database/EmbeddedDbClient.h"
-#include "Database/LegacyEmbeddedDbClient.h"
+#include "Database/RocksDbEmbeddedStore.h"
 #include "crane/Logger.h"
 
 namespace fs = std::filesystem;
@@ -32,20 +32,20 @@ class TestStepInCtld final : public Ctld::StepInCtld {
   }
 };
 
-std::string DbBasePath(std::string_view backend) {
-  return fmt::format("{}/embedded_db_client_test_{}_{}", CRANE_BUILD_DIRECTORY,
-                     backend, ::getpid());
-}
-
-void CleanupDbPath(const std::string& db_path) {
-  fs::remove_all(db_path);
-  fs::remove_all(db_path + ".rocksdb");
-  fs::remove(db_path + "var");
-  fs::remove(db_path + "fix");
-  fs::remove(db_path + "resv");
-  fs::remove(db_path + "step_var");
-  fs::remove(db_path + "step_fix");
-}
+class EmbeddedDbClientTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    char dir[] = "/tmp/crane-embedded-db-XXXXXX";
+    ASSERT_NE(::mkdtemp(dir), nullptr);
+    directory_ = dir;
+    db_path_ = (directory_ / "embedded.db").string();
+  }
+  void TearDown() override {
+    if (!directory_.empty()) fs::remove_all(directory_);
+  }
+  fs::path directory_;
+  std::string db_path_;
+};
 
 std::unique_ptr<Ctld::JobInCtld> MakeJob(const std::string& name,
                                          crane::grpc::JobStatus status) {
@@ -71,16 +71,10 @@ std::unique_ptr<TestStepInCtld> MakeStep(Ctld::JobInCtld* job,
   return step;
 }
 
-void RunEmbeddedDbSmoke(const std::string& backend) {
-  g_config.CraneEmbeddedDbBackend = backend;
-  g_config.RocksDb.SyncWrites = true;
-
-  const std::string db_path = DbBasePath(backend);
-  CleanupDbPath(db_path);
-
-  auto client = Ctld::MakeEmbeddedDbClient(backend);
+TEST_F(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
+  auto client = Ctld::MakeEmbeddedDbClient();
   ASSERT_NE(client, nullptr);
-  ASSERT_TRUE(client->Init(db_path));
+  ASSERT_TRUE(client->Init(db_path_));
 
   auto pending = MakeJob("pending-job", crane::grpc::Pending);
   auto running = MakeJob("running-job", crane::grpc::Running);
@@ -128,9 +122,9 @@ void RunEmbeddedDbSmoke(const std::string& backend) {
 
   client.reset();
 
-  auto recovered_client = Ctld::MakeEmbeddedDbClient(backend);
+  auto recovered_client = Ctld::MakeEmbeddedDbClient();
   ASSERT_NE(recovered_client, nullptr);
-  ASSERT_TRUE(recovered_client->Init(db_path));
+  ASSERT_TRUE(recovered_client->Init(db_path_));
 
   Ctld::EmbeddedDbClient::DbSnapshot snapshot;
   ASSERT_TRUE(recovered_client->RetrieveLastSnapshot(&snapshot));
@@ -160,24 +154,12 @@ void RunEmbeddedDbSmoke(const std::string& backend) {
       recovered_client->FetchStepDataInDb(0, step->StepDbId(), &step_in_db));
 
   recovered_client.reset();
-  CleanupDbPath(db_path);
 }
 
-}  // namespace
-
-TEST(EmbeddedDbClientTest, UnqliteCurrentApiSmoke) {
-  RunEmbeddedDbSmoke("Unqlite");
-}
-
-TEST(EmbeddedDbClientTest, UnqliteStepCountersArePerJob) {
-  g_config.CraneEmbeddedDbBackend = "Unqlite";
-
-  const std::string db_path = DbBasePath("UnqliteStepCounters");
-  CleanupDbPath(db_path);
-
-  auto client = Ctld::MakeEmbeddedDbClient("Unqlite");
+TEST_F(EmbeddedDbClientTest, RocksDbStepCountersArePerJob) {
+  auto client = Ctld::MakeEmbeddedDbClient();
   ASSERT_NE(client, nullptr);
-  ASSERT_TRUE(client->Init(db_path));
+  ASSERT_TRUE(client->Init(db_path_));
 
   auto purged_job = MakeJob("purged-job", crane::grpc::Running);
   auto reset_job = MakeJob("reset-job", crane::grpc::Running);
@@ -210,26 +192,9 @@ TEST(EmbeddedDbClientTest, UnqliteStepCountersArePerJob) {
 
   client.reset();
 
-  Ctld::UnqliteDb step_var_db;
-  ASSERT_TRUE(step_var_db.Init(db_path + "step_var"));
-  bool has_legacy_map = false;
-  bool has_purged_job_counter = false;
-  bool has_reset_job_counter = false;
-  ASSERT_TRUE(step_var_db.IterateAllKv([&](std::string&& key,
-                                           std::vector<uint8_t>&&) {
-    has_legacy_map |= key == "NSI";
-    has_purged_job_counter |= key == fmt::format("NSI:{}", purged_job->JobId());
-    has_reset_job_counter |= key == fmt::format("NSI:{}", reset_job->JobId());
-    return true;
-  }));
-  EXPECT_FALSE(has_legacy_map);
-  EXPECT_TRUE(has_purged_job_counter);
-  EXPECT_TRUE(has_reset_job_counter);
-  ASSERT_TRUE(step_var_db.Close());
-
-  client = Ctld::MakeEmbeddedDbClient("Unqlite");
+  client = Ctld::MakeEmbeddedDbClient();
   ASSERT_NE(client, nullptr);
-  ASSERT_TRUE(client->Init(db_path));
+  ASSERT_TRUE(client->Init(db_path_));
 
   auto purged_job_step_after_restart =
       MakeStep(purged_job.get(), "purged-job-step-after-restart");
@@ -243,41 +208,13 @@ TEST(EmbeddedDbClientTest, UnqliteStepCountersArePerJob) {
   EXPECT_EQ(reset_job_step_after_restart->StepDbId(), 6);
 
   client.reset();
-  CleanupDbPath(db_path);
 }
 
-TEST(EmbeddedDbClientTest, UnqliteRejectsLegacyStepCounterMap) {
-  g_config.CraneEmbeddedDbBackend = "Unqlite";
-
-  const std::string db_path = DbBasePath("UnqliteLegacyStepCounter");
-  CleanupDbPath(db_path);
-
-  Ctld::UnqliteDb step_var_db;
-  ASSERT_TRUE(step_var_db.Init(db_path + "step_var"));
-  auto txn_id = step_var_db.Begin();
-  ASSERT_TRUE(txn_id.has_value());
-  uint32_t legacy_map_data = 0;
-  ASSERT_TRUE(step_var_db.Store(txn_id.value(), "NSI", &legacy_map_data,
-                                sizeof(legacy_map_data)));
-  ASSERT_TRUE(step_var_db.Commit(txn_id.value()));
-  ASSERT_TRUE(step_var_db.Close());
-
-  auto client = Ctld::MakeEmbeddedDbClient("Unqlite");
-  ASSERT_NE(client, nullptr);
-  EXPECT_FALSE(client->Init(db_path));
-
-  client.reset();
-  CleanupDbPath(db_path);
-}
-
-#ifdef CRANE_HAVE_ROCKSDB
-TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
+TEST_F(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
   using namespace crane::grpc;
-  const auto path = DbBasePath("RocksDB-terminal-recovery");
-  CleanupDbPath(path);
   const auto open_db = [&] {
-    auto db = Ctld::MakeEmbeddedDbClient("RocksDB");
-    EXPECT_TRUE(db->Init(path));
+    auto db = Ctld::MakeEmbeddedDbClient();
+    EXPECT_TRUE(db->Init(db_path_));
     return db;
   };
   auto db = open_db();
@@ -363,10 +300,77 @@ TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
   EXPECT_EQ(snapshot.final_queue.at(job->JobDbId()).runtime_attr().exit_code(),
             7U);
   db.reset();
-  CleanupDbPath(path);
 }
 
-TEST(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
-  RunEmbeddedDbSmoke("RocksDB");
+TEST_F(EmbeddedDbClientTest, OfflineWipeKeepsOnlyGlobalIdentifiers) {
+  auto client = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(client->Init(db_path_));
+  ASSERT_TRUE(client->ResetNextJobId(17, 81));
+  auto old_job = MakeJob("before-wipe", crane::grpc::Running);
+  ASSERT_TRUE(client->AppendJobsToPendingAndAdvanceJobIds({old_job.get()}));
+  auto step = MakeStep(old_job.get(), "old-step");
+  ASSERT_TRUE(client->AppendSteps({step.get()}));
+  ASSERT_TRUE(client->UpdateReservationInfo(0, "old-reservation", {}));
+  client.reset();
+
+  const auto path = db_path_ + ".rocksdb";
+  ASSERT_TRUE(Ctld::RocksDbEmbeddedStore::WipeKeepingIds(path));
+  ASSERT_TRUE(Ctld::RocksDbEmbeddedStore::WipeKeepingIds(path));
+  client = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(client->Init(db_path_));
+  crane::grpc::JobInEmbeddedDb old;
+  EXPECT_FALSE(client->FetchJobDataInDb(0, old_job->JobDbId(), &old));
+  crane::grpc::StepInEmbeddedDb old_step;
+  EXPECT_FALSE(client->FetchStepDataInDb(0, step->StepDbId(), &old_step));
+  std::unordered_map<ResvId, crane::grpc::CreateReservationRequest>
+      reservations;
+  ASSERT_TRUE(client->RetrieveReservationInfo(&reservations));
+  EXPECT_TRUE(reservations.empty());
+  auto next = MakeJob("after-wipe", crane::grpc::Running);
+  ASSERT_TRUE(client->AppendJobsToPendingAndAdvanceJobIds({next.get()}));
+  EXPECT_EQ(next->JobId(), 18);
+  EXPECT_EQ(next->JobDbId(), 82);
+  auto next_step = MakeStep(next.get(), "new-step");
+  ASSERT_TRUE(client->AppendSteps({next_step.get()}));
+  EXPECT_EQ(next_step->StepDbId(), step->StepDbId() + 1);
 }
-#endif
+
+TEST_F(EmbeddedDbClientTest,
+       MissingCounterAbortsOfflineWipeBeforeDeletingData) {
+  auto client = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(client->Init(db_path_));
+  auto job = MakeJob("survivor", crane::grpc::Pending);
+  ASSERT_TRUE(client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+  client.reset();
+
+  const auto directory = db_path_ + ".rocksdb";
+  rocksdb::Options options;
+  std::vector<std::string> families;
+  ASSERT_TRUE(
+      rocksdb::DB::ListColumnFamilies(options, directory, &families).ok());
+  std::vector<rocksdb::ColumnFamilyDescriptor> descriptors;
+  for (const auto& name : families) descriptors.emplace_back(name, options);
+  std::vector<rocksdb::ColumnFamilyHandle*> handles;
+  std::unique_ptr<rocksdb::DB> raw;
+  ASSERT_TRUE(
+      rocksdb::DB::Open(options, directory, descriptors, &handles, &raw).ok());
+  for (auto* handle : handles) {
+    if (handle->GetName() == "meta") {
+      EXPECT_TRUE(raw->Delete({}, handle, "meta/next_step_db_id").ok());
+    }
+    EXPECT_TRUE(raw->Flush({}, handle).ok());
+    EXPECT_TRUE(raw->DestroyColumnFamilyHandle(handle).ok());
+  }
+  raw.reset();
+  ASSERT_TRUE(std::ranges::any_of(
+      fs::directory_iterator(directory),
+      [](const auto& entry) { return entry.path().extension() == ".sst"; }));
+  EXPECT_FALSE(Ctld::RocksDbEmbeddedStore::WipeKeepingIds(directory));
+  client = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(client->Init(db_path_));
+  crane::grpc::JobInEmbeddedDb saved;
+  ASSERT_TRUE(client->FetchJobDataInDb(0, job->JobDbId(), &saved));
+  EXPECT_EQ(saved.job_to_ctld().name(), "survivor");
+}
+
+}  // namespace

@@ -15,10 +15,10 @@
 ??? example "展开查看 /etc/crane/database.yaml 完整配置示例"
     ```yaml
     # ============ 嵌入式数据库配置 ============
-    # 嵌入式数据库后端类型：RocksDB（默认）、Unqlite 或 BerkeleyDB
+    # 嵌入式数据库后端类型：RocksDB
     CraneEmbeddedDbBackend: RocksDB
 
-    # CraneCtld 嵌入式数据库文件路径
+    # CraneCtld 嵌入式数据库的路径前缀
     # 相对于 CraneBaseDir（如果配置了 Keepalived，则相对于 CraneSharedBaseDir）
     CraneCtldDbPath: cranectld/embedded.db
 
@@ -39,11 +39,15 @@
     DbReplSetName: crane_rs
     DbName: crane_db
 
-    # 作业聚合超时时间（毫秒），用于 MongoDB 聚合操作
+    # 报表查询超时（毫秒）
     JobAggregationTimeoutMs: 600000
 
-    # 作业聚合批次大小，用于 MongoDB 批量操作
+    # 报表查询游标批大小
     JobAggregationBatchSize: 100
+    JobAggregationWorkerBatchSize: 500
+    JobAggregationPollIntervalMs: 200
+    JobAggregationRetryBackoffMs: 500
+    JobAggregationMaxRetryBackoffMs: 10000
 
     # ============ Vault 配置（可选，用于 PKI/TLS） ============
     Vault:
@@ -66,47 +70,24 @@
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `CraneEmbeddedDbBackend` | 字符串 | `RocksDB` | 嵌入式数据库引擎，可选 `RocksDB`、`Unqlite` 或 `BerkeleyDB` |
-| `CraneCtldDbPath` | 路径 | `cranectld/embedded.db` | 数据库文件存储路径 |
+| `CraneEmbeddedDbBackend` | 字符串 | `RocksDB` | 嵌入式数据库引擎，支持 `RocksDB` |
+| `CraneCtldDbPath` | 路径 | `cranectld/embedded.db` | RocksDB 目录的路径前缀。 |
 
-### 默认后端：RocksDB
+使用与部署版本匹配的产品源码包内的脚本。离线清库前停止所有使用该库的控制器。运行 `scripts/wipe_data.py embedded` 仅删除配置指向的 RocksDB 目录。指定 `--keep-id` 时，脚本调用 PATH 中与部署版本匹配的 `cranectld`，清库并保留下一作业号、作业数据库编号和 Step 数据库编号。Python 需要 PyYAML，操作 MongoDB 还需 PyMongo。
 
-[RocksDB](https://rocksdb.org/) 是嵌入式持久化 KV 存储。CraneSched 默认使用 RocksDB 作为 embedded DB 后端，以支撑更大的 pending 队列和高吞吐状态更新。
+仅清理小时、日、月三张用量表时，使用 `mongo --summary_table`。如需同时清理本地状态并保留作业历史和编号，使用 `all --summary_table --keep-id`。在 `all` 模式下，等 MongoDB 和本地清理都成功后再启动控制器。
 
-```yaml
-CraneEmbeddedDbBackend: RocksDB
-RocksDb:
-  SyncWrites: true
-  ManualWalSyncIntervalMs: 1000
-  WriteBufferSizeMB: 64
-  MaxWriteBufferNumber: 4
-  TargetFileSizeBaseMB: 64
-  MaxBackgroundJobs: 4
-  Compression: lz4
-```
+#### RocksDb 参数
 
-!!! warning
-    如果编译时没有启用 RocksDB 支持，配置 `CraneEmbeddedDbBackend: RocksDB` 会导致 CraneCtld 启动失败。需要回退 legacy 后端时，可改为 `Unqlite` 或 `BerkeleyDB`，并在保留或清理旧 embedded DB 路径后重启 CraneCtld。
-    如果旧配置省略了 `CraneEmbeddedDbBackend` 或将其设为 `null`，请在升级前于 `database.yaml` 中显式设置 `CraneEmbeddedDbBackend: Unqlite`，以继续使用原有的 UnQLite 数据库。
-
-### Legacy 后端：Unqlite
-
-[Unqlite](https://unqlite.org/) 是一个嵌入式的 NoSQL 数据库引擎，零配置、无需外部依赖。
-
-```yaml
-CraneEmbeddedDbBackend: Unqlite
-```
-
-!!! note
-    Unqlite 对单次事务中的记录数有约 900,000 条的上限限制，这会影响待执行队列的最大容量。
-
-### Legacy 后端：BerkeleyDB
-
-```yaml
-CraneEmbeddedDbBackend: BerkeleyDB
-```
-
-BerkeleyDB 需要编译时启用对应支持，并安装 BerkeleyDB 开发库。如果编译产物不包含 BerkeleyDB 支持，选择该后端会导致启动失败。
+| 参数 | 默认值 | 用途 |
+| --- | --- | --- |
+| `SyncWrites` | true | 每次写入返回前同步 WAL。 |
+| `ManualWalSyncIntervalMs` | 1000 | 关闭同步写时的 WAL 同步间隔（毫秒），0 表示关闭定时同步。 |
+| `WriteBufferSizeMB` | 64 | 单个内存表的大小（MiB）。 |
+| `MaxWriteBufferNumber` | 4 | 每个列族最多使用的写缓冲区数。 |
+| `TargetFileSizeBaseMB` | 64 | SST 文件的基础目标大小（MiB）。 |
+| `MaxBackgroundJobs` | 4 | 后台刷盘和压缩任务数量上限。 |
+| `Compression` | lz4 | 发行包支持的 SST 压缩方式为 lz4 或 none。 |
 
 ### 数据库路径
 
@@ -114,7 +95,7 @@ BerkeleyDB 需要编译时启用对应支持，并安装 BerkeleyDB 开发库。
 CraneCtldDbPath: cranectld/embedded.db
 ```
 
-- **相对路径**：相对于 `config.yaml` 中的 `CraneBaseDir`（默认 `/var/crane/`），即实际路径为 `/var/crane/cranectld/embedded.db`
+- **相对路径**：相对于 `config.yaml` 中的 `CraneBaseDir`（默认 `/var/crane/`），即实际路径为 `/var/crane/cranectld/embedded.db.rocksdb/`
 - **绝对路径**：也可以指定绝对路径，如 `/data/crane/embedded.db`
 - **Keepalived 环境**：如果配置了 Keepalived 高可用，路径相对于 `CraneSharedBaseDir`
 
@@ -289,22 +270,16 @@ DbName: crane_db
 
 ## 3. 作业聚合参数
 
-作业聚合参数控制鹤思将已完成作业批量写入 MongoDB 的行为，影响系统性能和数据库写入效率。
+后台线程将已结束作业的用量汇总到小时、日和月记录。
 
-```yaml
-JobAggregationTimeoutMs: 600000
-JobAggregationBatchSize: 100
-```
-
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `JobAggregationTimeoutMs` | 整数 | `600000`（10 分钟） | 作业聚合超时时间（毫秒）。超过此时间后，即使未达到批次大小也会触发写入 |
-| `JobAggregationBatchSize` | 整数 | `100` | 作业聚合批次大小。累积到此数量的已完成作业后触发批量写入 |
-
-!!! tip "调优建议"
-    - **高吞吐量集群**（大量短作业）：可增大 `JobAggregationBatchSize`（如 500）以减少 MongoDB 写入频率
-    - **低吞吐量集群**：可减小 `JobAggregationTimeoutMs`（如 60000，即 1 分钟）以更快地看到作业历史记录
-    - 两个条件满足其一即触发写入：超时 **或** 达到批次大小
+| 参数 | 默认值 | 用途 |
+| --- | --- | --- |
+| `JobAggregationTimeoutMs` | 600000 | 报表聚合查询超时（毫秒）。 |
+| `JobAggregationBatchSize` | 100 | 报表查询游标的批大小。 |
+| `JobAggregationWorkerBatchSize` | 500 | 后台每批汇总的已结束作业数。 |
+| `JobAggregationPollIntervalMs` | 200 | 后台空闲扫描间隔（毫秒）。 |
+| `JobAggregationRetryBackoffMs` | 500 | 失败后的初始重试间隔（毫秒）。 |
+| `JobAggregationMaxRetryBackoffMs` | 10000 | 最大重试间隔（毫秒）。 |
 
 ---
 
@@ -357,10 +332,7 @@ chown crane:crane /etc/crane/database.yaml
 
 ### 嵌入式数据库相关
 
-**启动时报数据库后端错误**：
-
-- 检查 `CraneEmbeddedDbBackend` 拼写是否正确（区分大小写：`RocksDB`、`Unqlite` 或 `BerkeleyDB`）
-- 如果使用 `RocksDB` 或 `BerkeleyDB`，确认编译产物包含对应 backend 支持
+**启动时报数据库后端错误**：核对 RocksDB 路径与后端名称。
 
 **数据库文件权限问题**：
 

@@ -13,7 +13,7 @@
 #include "Accounting/AccountMetaContainer.h"
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
-#include "Database/LegacyEmbeddedDbClient.h"
+#include "Database/RocksDbEmbeddedStore.h"
 #include "JobScheduler.h"
 
 namespace {
@@ -363,56 +363,28 @@ TEST_F(JobSchedulerTest, ChecksCapacityWithinNodeFilters) {
 namespace Ctld {
 class ArrayRequeueCancellationTest : public ::testing::Test {
  protected:
-  class FailingStore : public IEmbeddedDb {
+  class FailingStore : public RocksDbEmbeddedStore {
    public:
-    FailingStore(std::unique_ptr<IEmbeddedDb> store, bool fail_delete)
-        : store_(std::move(store)), fail_delete_(fail_delete) {}
-    std::expected<void, DbErrorCode> Init(const std::string& path) override {
-      return store_->Init(path);
-    }
-    std::expected<void, DbErrorCode> Close() override {
-      return store_->Close();
-    }
-    std::expected<void, DbErrorCode> Store(txn_id_t txn, const std::string& key,
-                                           const void* data,
-                                           size_t len) override {
-      if (!fail_delete_ && !failed) {
-        failed = true;
-        return std::unexpected(DbErrorCode::OTHER);
-      }
-      return store_->Store(txn, key, data, len);
-    }
-    std::expected<size_t, DbErrorCode> Fetch(txn_id_t txn,
-                                             const std::string& key, void* buf,
-                                             size_t* len) override {
-      return store_->Fetch(txn, key, buf, len);
-    }
-    std::expected<void, DbErrorCode> Delete(txn_id_t txn,
-                                            const std::string& key) override {
-      if (fail_delete_ && !failed) {
-        failed = true;
-        return std::unexpected(DbErrorCode::OTHER);
-      }
-      return store_->Delete(txn, key);
-    }
-    std::expected<txn_id_t, DbErrorCode> Begin() override {
-      return store_->Begin();
-    }
-    std::expected<void, DbErrorCode> Commit(txn_id_t txn) override {
-      return store_->Commit(txn);
-    }
-    std::expected<void, DbErrorCode> Abort(txn_id_t txn) override {
-      return store_->Abort(txn);
-    }
-    std::expected<void, DbErrorCode> IterateAllKv(KvIterFunc fn) override {
-      return store_->IterateAllKv(std::move(fn));
-    }
-    const std::string& DbPath() override { return store_->DbPath(); }
+    bool fail_reset{false};
+    bool fail_pending{false};
     bool failed{false};
 
-   private:
-    std::unique_ptr<IEmbeddedDb> store_;
-    bool fail_delete_;
+    bool ResetJobStepIdCounter(job_id_t job_id) override {
+      if (std::exchange(fail_reset, false)) {
+        failed = true;
+        return false;
+      }
+      return RocksDbEmbeddedStore::ResetJobStepIdCounter(job_id);
+    }
+    bool UpdateRuntimeAttrOfJob(
+        txn_id_t txn, db_id_t id,
+        const crane::grpc::RuntimeAttrOfJob& attr) override {
+      if (std::exchange(fail_pending, false)) {
+        failed = true;
+        return false;
+      }
+      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfJob(txn, id, attr);
+    }
   };
 
   void ExerciseFailedRequeue(bool fail_counter_reset) {
@@ -437,12 +409,9 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     step->job = child.get();
     step->job_id = child_id;
     ASSERT_TRUE(g_embedded_db_client->AppendSteps({step.get()}));
-    auto& db = static_cast<LegacyEmbeddedDbClient&>(*g_embedded_db_client);
-    auto& store = fail_counter_reset ? db.m_step_var_db_ : db.m_variable_db_;
-    auto failing =
-        std::make_unique<FailingStore>(std::move(store), fail_counter_reset);
-    auto* fault = failing.get();
-    store = std::move(failing);
+    auto* fault = static_cast<FailingStore*>(g_embedded_db_client.get());
+    fault->fail_reset = fail_counter_reset;
+    fault->fail_pending = !fail_counter_reset;
 
     // Cover a recorded result before the drop and a later explicit cancel.
     if (!fail_counter_reset)
@@ -761,7 +730,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     char path[] = "/tmp/crane-array-requeue-XXXXXX";
     ASSERT_NE(::mkdtemp(path), nullptr);
     db_dir_ = path;
-    g_embedded_db_client = MakeEmbeddedDbClient("Unqlite");
+    g_embedded_db_client = std::make_unique<FailingStore>();
     ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
     g_account_meta_container = std::make_unique<AccountMetaContainer>();
     g_job_scheduler = std::make_unique<JobScheduler>();
@@ -783,7 +752,6 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
   std::shared_ptr<uvw::loop> loop_;
 };
 
-#ifdef CRANE_HAVE_UNQLITE
 TEST_F(ArrayRequeueCancellationTest, FailedStepCounterResetAllowsLaterCancel) {
   ExerciseFailedRequeue(true);
 }
@@ -807,5 +775,4 @@ TEST_F(ArrayRequeueCancellationTest,
        ParentDeadlineKeepsResultAfterLaterCancel) {
   ExerciseDeadlineBeforeCancel();
 }
-#endif
 }  // namespace Ctld

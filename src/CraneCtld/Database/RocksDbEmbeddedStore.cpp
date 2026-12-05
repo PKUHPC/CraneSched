@@ -51,9 +51,37 @@ bool RocksDbEmbeddedStore::Init(std::string const& db_path) {
     return false;
   }
 
+  if (!Open_(true)) return false;
+  if (!InitMeta_()) return false;
+  if (!LoadNextStepIdCache_()) return false;
+
+  if (!g_config.RocksDb.SyncWrites &&
+      g_config.RocksDb.ManualWalSyncIntervalMs > 0) {
+    manual_wal_thread_stop_ = false;
+    manual_wal_thread_ = std::thread([this] {
+      while (!manual_wal_thread_stop_) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(
+            g_config.RocksDb.ManualWalSyncIntervalMs));
+        if (manual_wal_thread_stop_ || db_ == nullptr) break;
+        auto status = db_->SyncWAL();
+        if (!status.ok())
+          CRANE_WARN("RocksDB SyncWAL failed: {}", ToString_(status));
+      }
+    });
+  }
+
+  CRANE_INFO(
+      "Embedded DB backend RocksDB initialized at {}, sync_writes={}, "
+      "manual_wal_sync_ms={}, compression={}",
+      db_path_.string(), g_config.RocksDb.SyncWrites,
+      g_config.RocksDb.ManualWalSyncIntervalMs, g_config.RocksDb.Compression);
+  return true;
+}
+
+bool RocksDbEmbeddedStore::Open_(bool create) {
   rocksdb::Options options;
-  options.create_if_missing = true;
-  options.create_missing_column_families = true;
+  options.create_if_missing = create;
+  options.create_missing_column_families = create;
   options.IncreaseParallelism(ToRocksDbInt(g_config.RocksDb.MaxBackgroundJobs));
   options.write_buffer_size = MiB(g_config.RocksDb.WriteBufferSizeMB);
   options.max_write_buffer_number =
@@ -87,30 +115,56 @@ bool RocksDbEmbeddedStore::Init(std::string const& db_path) {
     cf_handles_[i] = opened_handles[i + 1];
   }
 
-  if (!InitMeta_()) return false;
-  if (!LoadNextStepIdCache_()) return false;
-
-  if (!g_config.RocksDb.SyncWrites &&
-      g_config.RocksDb.ManualWalSyncIntervalMs > 0) {
-    manual_wal_thread_stop_ = false;
-    manual_wal_thread_ = std::thread([this] {
-      while (!manual_wal_thread_stop_) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(
-            g_config.RocksDb.ManualWalSyncIntervalMs));
-        if (manual_wal_thread_stop_ || db_ == nullptr) break;
-        auto status = db_->SyncWAL();
-        if (!status.ok())
-          CRANE_WARN("RocksDB SyncWAL failed: {}", ToString_(status));
-      }
-    });
-  }
-
-  CRANE_INFO(
-      "Embedded DB backend RocksDB initialized at {}, sync_writes={}, "
-      "manual_wal_sync_ms={}, compression={}",
-      db_path_.string(), g_config.RocksDb.SyncWrites,
-      g_config.RocksDb.ManualWalSyncIntervalMs, g_config.RocksDb.Compression);
   return true;
+}
+
+bool RocksDbEmbeddedStore::WipeKeepingIds(
+    const std::filesystem::path& directory) {
+  RocksDbEmbeddedStore store;
+  store.db_path_ = directory;
+  if (!store.Open_(false)) return false;
+
+  rocksdb::WriteBatch batch;
+  // One range tombstone and the inclusive last key cover arbitrary binary keys.
+  auto clear = [&](rocksdb::ColumnFamilyHandle* handle) {
+    std::unique_ptr<rocksdb::Iterator> iter(
+        store.db_->NewIterator(ReadOptions_(), handle));
+    iter->SeekToLast();
+    auto status = iter->status();
+    if (status.ok() && iter->Valid()) {
+      if (!iter->key().empty())
+        status = batch.DeleteRange(handle, "", iter->key());
+      if (status.ok()) status = batch.Delete(handle, iter->key());
+    }
+    if (!status.ok())
+      CRANE_ERROR("Cannot clear {}: {}", handle->GetName(), status.ToString());
+    return status.ok();
+  };
+  if (!clear(store.default_cf_handle_)) return false;
+  for (auto* handle : store.cf_handles_)
+    if (!clear(handle)) return false;
+  if (batch.Count() == 0) return true;
+
+  job_id_t job_id;
+  db_id_t job_db_id, step_db_id;
+  auto retain = [&](std::string_view name, auto* value) {
+    auto key = MetaKey_(name);
+    if (!store.GetScalar_(Cf::Meta, key, value) || *value <= 0) {
+      CRANE_ERROR("Missing or invalid identifier {} in {}", name,
+                  directory.string());
+      return false;
+    }
+    return store.PutScalar_(&batch, Cf::Meta, key, *value);
+  };
+  if (!retain(kNextJobIdKey, &job_id) || !retain(kNextJobDbIdKey, &job_db_id) ||
+      !retain(kNextStepDbIdKey, &step_db_id))
+    return false;
+  rocksdb::WriteOptions options;
+  options.sync = true;
+  auto status = store.db_->Write(options, &batch);
+  if (!status.ok())
+    CRANE_ERROR("Failed to wipe {}: {}", directory.string(), status.ToString());
+  return status.ok();
 }
 
 void RocksDbEmbeddedStore::Close() {

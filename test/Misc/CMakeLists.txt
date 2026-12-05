@@ -5,14 +5,6 @@ endif ()
 
 include(GoogleTest)
 
-add_executable(misc_unqlite_test UnqliteTest.cpp)
-target_link_libraries(misc_unqlite_test
-        GTest::gtest GTest::gtest_main
-        unqlite
-        ${_PROTOBUF_LIBPROTOBUF}
-)
-gtest_discover_tests(misc_unqlite_test)
-
 add_executable(misc_cgroup_v2_fs_test CgroupV2FsTest.cpp)
 target_link_libraries(misc_cgroup_v2_fs_test
         GTest::gtest GTest::gtest_main

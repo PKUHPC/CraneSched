@@ -10,6 +10,10 @@
 
 #pragma once
 
+#include <rocksdb/db.h>
+#include <rocksdb/options.h>
+#include <rocksdb/write_batch.h>
+
 #include "Database/EmbeddedDbClient.h"
 
 namespace Ctld {
@@ -24,12 +28,13 @@ enum class RocksStoreKind : uint8_t {
   Reservation,
 };
 
-class RocksDbEmbeddedStore final : public EmbeddedDbClient {
+class RocksDbEmbeddedStore : public EmbeddedDbClient {
  public:
   ~RocksDbEmbeddedStore() override;
 
   bool Init(std::string const& db_path) override;
   void Close();
+  static bool WipeKeepingIds(const std::filesystem::path& directory);
 
   bool ResetNextJobId(job_id_t next_job_id, db_id_t next_job_db_id) override;
   bool ResetNextStepDbId() override;
@@ -132,6 +137,7 @@ class RocksDbEmbeddedStore final : public EmbeddedDbClient {
   static std::string NextStepIdKey(job_id_t job_id);
 
  private:
+  bool Open_(bool create);
   bool BeginTransaction(RocksStoreKind kind, rocks_txn_id_t* txn_id);
   bool CommitTransaction(rocks_txn_id_t txn_id);
 
