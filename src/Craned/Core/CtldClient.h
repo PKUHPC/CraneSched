@@ -235,6 +235,7 @@ class CtldClient {
       std::unordered_map<job_id_t, std::set<step_id_t>> const& lost_steps);
 
   void AsyncSendThread_();
+  void OnPingTimer_(absl::FunctionRef<bool()> ping);
   bool Ping_();
 
   bool SendStatusChanges_(std::list<StepStatusChangeQueueElem>&& changes);

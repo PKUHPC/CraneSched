@@ -86,6 +86,13 @@ class CtldClientShutdownTest : public ::testing::Test {
     return machine.m_registration_stopped_;
   }
 
+  void RunDuePing(absl::FunctionRef<bool()> ping) {
+    g_ctld_client->m_last_active_time_ =
+        std::chrono::steady_clock::now() -
+        std::chrono::seconds(g_config.CranedConf.PingIntervalSec);
+    g_ctld_client->OnPingTimer_(ping);
+  }
+
   static void CheckSenderShutdown(bool connected) {
     class Controller : public CraneCtldForInternal::Service {
      public:
@@ -239,6 +246,10 @@ TEST_P(CtldClientReconnectTest, ReconnectsAfterLateHeartbeatFailure) {
   g_thread_pool->wait();
   EXPECT_FALSE(machine.IsReadyNow());
   EXPECT_EQ(requests.size(), 3);
+  RunDuePing([] {
+    ADD_FAILURE() << "Sent a heartbeat while recovering registration";
+    return true;
+  });
 }
 
 INSTANTIATE_TEST_SUITE_P(LateHeartbeat, CtldClientReconnectTest,
@@ -246,6 +257,52 @@ INSTANTIATE_TEST_SUITE_P(LateHeartbeat, CtldClientReconnectTest,
                                            LatePingAt::RequestingConfig,
                                            LatePingAt::Configuring,
                                            LatePingAt::Registering));
+
+TEST_F(CtldClientShutdownTest,
+       FailedPingReturningAfterRegistrationKeepsHeartbeat) {
+  ASSERT_NO_FATAL_FAILURE(StartRegistrationClient());
+  CtldClientStateMachine machine;
+  RegToken token;
+  machine.SetActionRequestConfigCb([&](const RegToken& t) { token = t; });
+  auto begin_registration = [&] {
+    machine.EvGrpcConnected();
+    g_thread_pool->wait();
+    crane::grpc::ConfigureCranedRequest configuration;
+    configuration.set_ok(true);
+    *configuration.mutable_token() = token;
+    return machine.EvRecvConfigFromCtld(configuration) &&
+           machine.EvConfigurationDone(
+               token, std::set<job_id_t>{},
+               std::unordered_map<job_id_t, std::set<step_id_t>>{});
+  };
+  crane::grpc::CranedRegisterReply reply;
+  reply.set_ok(true);
+  ASSERT_TRUE(begin_registration());
+  ASSERT_TRUE(machine.EvGetRegisterReply(reply, token));
+
+  // An old RPC is already in flight. Schedule the registration reply after
+  // its failure event releases the state-machine lock but before it returns
+  // the failure to the timer.
+  bool registered_again = false;
+  RunDuePing([&] {
+    g_ctld_client->StopPingCtld();
+    machine.EvGrpcConnectionFailed();
+    EXPECT_TRUE(begin_registration());
+    machine.EvPingFailed();
+    registered_again = machine.EvGetRegisterReply(reply, token);
+    return false;
+  });
+  ASSERT_TRUE(registered_again);
+  ASSERT_TRUE(machine.IsReadyNow());
+
+  bool sent = false;
+  RunDuePing([&] {
+    sent = true;
+    return true;
+  });
+  EXPECT_TRUE(sent)
+      << "Registration succeeded but the next heartbeat was suppressed";
+}
 
 TEST_F(CtldClientShutdownTest, IgnoresLateEventsInEachHandshakeState) {
   enum Phase { RequestingConfig, Configuring, Registering };

@@ -319,6 +319,8 @@ void CtldClientStateMachine::EvPingFailed() {
                      StateToString(m_state_));
   m_last_op_time_ = std::chrono::steady_clock::now();
 
+  // Stop heartbeats under the same lock that re-enables them in ActionReady_.
+  g_ctld_client->StopPingCtld();
   g_server->SetGrpcSrvReady(false);
   m_state_ = State::REQUESTING_CONFIG;
   ActionRequestConfig_();
@@ -413,25 +415,23 @@ void CtldClientStateMachine::ActionDisconnected_() {
 
 void CtldClient::Shutdown() { m_stopping_ = true; }
 
+void CtldClient::OnPingTimer_(absl::FunctionRef<bool()> ping) {
+  if (!m_ping_ctld_) return;
+  if (m_last_active_time_.load(std::memory_order_acquire) +
+          std::chrono::seconds(g_config.CranedConf.PingIntervalSec) >
+      std::chrono::steady_clock::now())
+    return;
+
+  if (ping()) UpdateLastActiveTime();
+}
+
 CtldClient::CtldClient() {
   m_uvw_loop_ = uvw::loop::create();
 
   m_ping_handle_ = m_uvw_loop_->resource<uvw::timer_handle>();
   m_ping_handle_->on<uvw::timer_event>(
-      [this](const uvw::timer_event&, uvw::timer_handle& h) {
-        if (!m_ping_ctld_) return false;
-        if (m_last_active_time_.load(std::memory_order_acquire) +
-                std::chrono::seconds(g_config.CranedConf.PingIntervalSec) >
-            std::chrono::steady_clock::now())
-          return true;
-
-        const bool success = Ping_();
-        if (!success)
-          m_ping_ctld_ = false;
-        else
-          UpdateLastActiveTime();
-
-        return success;
+      [this](const uvw::timer_event&, uvw::timer_handle&) {
+        OnPingTimer_([this] { return Ping_(); });
       });
 
   if (g_config.HealthCheck.Interval > 0 &&
