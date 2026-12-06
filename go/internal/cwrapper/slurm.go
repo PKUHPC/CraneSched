@@ -130,6 +130,9 @@ func sacct() *cobra.Command {
 						convertedArgs = append(convertedArgs, convertSacctFormat(args[i+1]))
 						i++
 					}
+				case strings.HasPrefix(arg, "-o="):
+					convertedArgs = append(convertedArgs,
+						"-o="+convertSacctFormat(strings.TrimPrefix(arg, "-o=")))
 				case strings.HasPrefix(arg, "--format="):
 					convertedArgs = append(convertedArgs,
 						"--format="+convertSacctFormat(strings.TrimPrefix(arg, "--format=")))

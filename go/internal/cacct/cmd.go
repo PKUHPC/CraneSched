@@ -44,6 +44,7 @@ var (
 	FlagFull             bool
 	FlagJson             bool
 	FlagDeadlineTime     bool
+	flagFormatExplicit   bool
 
 	RootCmd = &cobra.Command{
 		Use:           "cacct [flags]",
@@ -64,6 +65,11 @@ var (
 					return util.NewCraneErr(util.ErrorCmdArg, "Output line number limit must be greater than 0.")
 				}
 			}
+
+			flagFormatExplicit = cmd.Flags().Changed("format")
+			defer func() {
+				flagFormatExplicit = false
+			}()
 
 			return QueryJob()
 		},
@@ -166,7 +172,8 @@ Examples:
 
 Note: If the format is invalid or unrecognized, the program will terminate with an error message.
 `)
-	RootCmd.Flags().BoolVarP(&FlagFull, "full", "F", false, "Display full information (If not set, only display 30 characters per cell)")
+	RootCmd.Flags().BoolVarP(&FlagFull, "full", "F", false,
+		"Display full information without 30-character cell truncation (with -o/--format, uses the specified format)")
 	RootCmd.Flags().Uint32VarP(&FlagNumLimit, "max-lines", "m", util.DefaultCacctMaxLines,
 		"Limit the number of jobs returned")
 	RootCmd.Flags().BoolVar(&FlagJson, "json", false, "Output in JSON format")

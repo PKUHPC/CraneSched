@@ -21,6 +21,8 @@ import (
 	"github.com/PKUHPC/CraneSched/go/internal/cacctmgr"
 	"github.com/PKUHPC/CraneSched/go/internal/cbatch"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestNormalizeSacctmgrArgsAcceptsNameFilters(t *testing.T) {
@@ -161,9 +163,155 @@ func TestBatchWorkingDirectoryCommandProcess(t *testing.T) {
 	case "sbatch":
 		os.Args = append([]string{"cwrapper"}, args...)
 		ParseCmdArgs()
+	case "sacct":
+		os.Args = append([]string{"cwrapper"}, args...)
+		ParseCmdArgs()
 	default:
 		t.Fatalf("unexpected command %q", args[0])
 	}
+}
+
+func TestSacctFullAndFormatCombinations(t *testing.T) {
+	const longJobName = "very_long_slurm_accounting_job_name_over_thirty_chars"
+	const start = int64(1_700_000_000)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := &protos.QueryJobsInfoReply{
+		Ok: true,
+		JobInfoList: []*protos.JobInfo{
+			{
+				JobId:                     4930,
+				Name:                      longJobName,
+				Username:                  "alice",
+				Partition:                 "gpu-a100",
+				Account:                   "ml",
+				NodeNum:                   1,
+				Status:                    protos.JobStatus_Failed,
+				ExitCode:                  1,
+				Qos:                       "normal",
+				Priority:                  100,
+				TimeLimit:                 durationpb.New(10 * time.Minute),
+				StartTime:                 timestamppb.New(time.Unix(start, 0)),
+				EndTime:                   timestamppb.New(time.Unix(start+15, 0)),
+				SubmitTime:                timestamppb.New(time.Unix(start-5, 0)),
+				ElapsedTime:               durationpb.New(15 * time.Second),
+				ReqTotalResView:           &protos.ResourceView{CpuCount: 4, MemoryBytes: 1024 * 1024 * 1024},
+				AllocatedResView:          &protos.ResourceView{CpuCount: 4, MemoryBytes: 1024 * 1024 * 1024},
+				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn001"},
+				QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+			},
+		},
+	}
+	server := grpc.NewServer()
+	protos.RegisterCraneCtldServer(server, &sacctQueryServer{reply: reply})
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		if err := <-serveDone; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Errorf("serve sacct query server: %v", err)
+		}
+	})
+
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	config := fmt.Sprintf("ControlMachine: %q\nCraneCtldListenPort: %q\nCraneCtldForInternalListenPort: %q\n", host, port, port)
+	if err := os.WriteFile(configPath, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runSacct := func(t *testing.T, sacctArgs ...string) (string, error) {
+		t.Helper()
+		args := []string{"-test.run=^TestBatchWorkingDirectoryCommandProcess$", "--", "sacct", "--config", configPath}
+		args = append(args, sacctArgs...)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, executable, args...)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "separate -o Slurm list", args: []string{"-F", "-o", "JobID,JobName,State"}},
+		{name: "equals -o= Slurm list", args: []string{"-F", "-o=JobID,JobName,State"}},
+		{name: "equals --format= Slurm list", args: []string{"-F", "--format=JobID,JobName,State"}},
+		{name: "percent format", args: []string{"-F", "-o", "%j %n %t"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runSacct(t, tc.args...)
+			if err != nil {
+				t.Fatalf("sacct %v failed: %v\n%s", tc.args, err, out)
+			}
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("got %d lines, want 2:\n%s", len(lines), out)
+			}
+			header := strings.Fields(lines[0])
+			wantHeader := []string{"JOBID", "JOBNAME", "STATE"}
+			if !slices.Equal(header, wantHeader) {
+				t.Fatalf("header = %v, want %v", header, wantHeader)
+			}
+			if !strings.Contains(lines[1], longJobName) {
+				t.Fatalf("expected untruncated job name in sacct -F -o output:\n%s", out)
+			}
+		})
+	}
+
+	t.Run("standalone -F uses Slurm NodeList header", func(t *testing.T) {
+		out, err := runSacct(t, "-F")
+		if err != nil {
+			t.Fatalf("sacct -F failed: %v\n%s", err, out)
+		}
+		header := strings.Fields(strings.Split(strings.TrimSpace(out), "\n")[0])
+		if !slices.Contains(header, "NODELIST") || slices.Contains(header, "CRANEDLIST") {
+			t.Fatalf("expected NODELIST in sacct -F header: %v", header)
+		}
+		if !strings.Contains(out, longJobName) {
+			t.Fatalf("expected untruncated job name in sacct -F output:\n%s", out)
+		}
+	})
+
+	t.Run("json preserves Slurm node_list output", func(t *testing.T) {
+		out, err := runSacct(t, "--json")
+		if err != nil {
+			t.Fatalf("sacct --json failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, `"node_list"`) || strings.Contains(out, `"craned_list"`) {
+			t.Fatalf("unexpected sacct --json output:\n%s", out)
+		}
+	})
+
+	t.Run("full with invalid format fails explicitly", func(t *testing.T) {
+		out, err := runSacct(t, "-F", "-o", "BadField")
+		if err == nil {
+			t.Fatalf("expected sacct -F -o BadField to fail, got:\n%s", out)
+		}
+		if !strings.Contains(out, "Invalid format specifier") {
+			t.Fatalf("expected invalid format error, got:\n%s", out)
+		}
+	})
+}
+
+type sacctQueryServer struct {
+	protos.UnimplementedCraneCtldServer
+	reply *protos.QueryJobsInfoReply
+}
+
+func (s *sacctQueryServer) QueryJobsInfo(_ context.Context, _ *protos.QueryJobsInfoRequest) (*protos.QueryJobsInfoReply, error) {
+	return s.reply, nil
 }
 
 type batchSubmissionRecorder struct {

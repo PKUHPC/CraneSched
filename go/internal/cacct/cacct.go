@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	"io"
 	"os"
 	"regexp"
 	"sort"
@@ -155,22 +156,25 @@ func QueryJob() error {
 		return util.NewCraneErrFromGrpc(util.ErrorNetwork, err, "Failed to show jobs")
 	}
 
+	return writeQueryReply(reply, os.Stdout, os.Stderr, flagFormatExplicit)
+}
+
+func writeQueryReply(reply *protos.QueryJobsInfoReply, stdout, stderr io.Writer, formatExplicit bool) error {
 	if FlagJson {
 		if util.IsSlurmOutputMode() {
 			output, err := util.FormatSlurmJobsJSON(reply)
 			if err != nil {
 				return util.WrapCraneErr(util.ErrorInvalidFormat, "%v", err)
 			}
-			fmt.Println(output)
+			fmt.Fprintln(stdout, output)
 		} else {
-			fmt.Println(util.FmtJson.FormatReply(reply))
+			fmt.Fprintln(stdout, util.FmtJson.FormatReply(reply))
 		}
 		if reply.GetOk() {
-			printIncompleteQueryWarning(reply.GetHasMore(), len(reply.GetJobInfoList()))
+			writeIncompleteQueryWarning(stderr, reply.GetHasMore(), len(reply.GetJobInfoList()))
 			return nil
-		} else {
-			return &util.CraneError{Code: util.ErrorBackend}
 		}
+		return &util.CraneError{Code: util.ErrorBackend}
 	}
 	items := make([]*JobOrStep, 0)
 	for _, job := range reply.JobInfoList {
@@ -195,11 +199,20 @@ func QueryJob() error {
 		return stepId1 < stepId2
 	})
 
-	table := tablewriter.NewWriter(os.Stdout)
+	table := tablewriter.NewWriter(stdout)
 	util.SetBorderlessTable(table)
 	var header []string
-	tableData := make([][]string, len(items))
-	if FlagFull {
+	var tableData [][]string
+	var err error
+	useCustomFormat := formatExplicit || FlagFormat != ""
+	if useCustomFormat {
+		header, tableData, err = FormatData(items)
+		if err != nil {
+			return err
+		}
+		table.SetTablePadding("")
+		table.SetAutoFormatHeaders(false)
+	} else if FlagFull {
 		nodeListHeader := "CranedList"
 		if util.IsSlurmOutputMode() {
 			nodeListHeader = "NodeList"
@@ -207,6 +220,7 @@ func QueryJob() error {
 		header = []string{"JobId", "ArrayJobId", "JobName", "UserName", "Partition",
 			"NodeNum", "Account", "ReqCPUs", "ReqMemPerNode", "AllocCPUs", "AllocMemPerNode", "State", "TimeLimit",
 			"StartTime", "EndTime", "SubmitTime", "Qos", "Exclusive", "Held", "Priority", nodeListHeader, "ExitCode", "wckey", "Deadline"}
+		tableData = make([][]string, len(items))
 		for i, jobOrStep := range items {
 			tableData[i] = []string{
 				ProcessJobID(jobOrStep),
@@ -237,9 +251,8 @@ func QueryJob() error {
 		}
 	} else {
 		header = []string{"JobId", "ArrayJobId", "JobName", "Partition", "Account", "AllocCPUs", "State", "ExitCode"}
-
+		tableData = make([][]string, len(items))
 		for i, jobOrStep := range items {
-
 			tableData[i] = []string{
 				ProcessJobID(jobOrStep),
 				ProcessArrayJobID(jobOrStep),
@@ -251,42 +264,31 @@ func QueryJob() error {
 				ProcessExitCode(jobOrStep)}
 		}
 
-		if FlagFormat != "" {
-			header, tableData, err = FormatData(items)
-			if err != nil {
-				return err
+		if FlagFilterStartTime != "" {
+			header = append(header, "StartTime")
+			for i := 0; i < len(tableData); i++ {
+				tableData[i] = append(tableData[i], ProcessStartTime(items[i]))
 			}
-			table.SetTablePadding("")
-			table.SetAutoFormatHeaders(false)
 		}
 
-		if FlagFormat == "" {
-			if FlagFilterStartTime != "" {
-				header = append(header, "StartTime")
-				for i := 0; i < len(tableData); i++ {
-					tableData[i] = append(tableData[i], ProcessStartTime(items[i]))
-				}
+		if FlagFilterEndTime != "" {
+			header = append(header, "EndTime")
+			for i := 0; i < len(tableData); i++ {
+				tableData[i] = append(tableData[i], ProcessEndTime(items[i]))
 			}
+		}
 
-			if FlagFilterEndTime != "" {
-				header = append(header, "EndTime")
-				for i := 0; i < len(tableData); i++ {
-					tableData[i] = append(tableData[i], ProcessEndTime(items[i]))
-				}
+		if FlagFilterSubmitTime != "" {
+			header = append(header, "SubmitTime")
+			for i := 0; i < len(tableData); i++ {
+				tableData[i] = append(tableData[i], ProcessSubmitTime(items[i]))
 			}
+		}
 
-			if FlagFilterSubmitTime != "" {
-				header = append(header, "SubmitTime")
-				for i := 0; i < len(tableData); i++ {
-					tableData[i] = append(tableData[i], ProcessSubmitTime(items[i]))
-				}
-			}
-
-			if FlagDeadlineTime {
-				header = append(header, "Deadline")
-				for i := 0; i < len(tableData); i++ {
-					tableData[i] = append(tableData[i], ProcessDeadline(items[i]))
-				}
+		if FlagDeadlineTime {
+			header = append(header, "Deadline")
+			for i := 0; i < len(tableData); i++ {
+				tableData[i] = append(tableData[i], ProcessDeadline(items[i]))
 			}
 		}
 	}
@@ -295,22 +297,22 @@ func QueryJob() error {
 		table.SetHeader(header)
 	}
 
-	if !FlagFull && FlagFormat == "" {
+	if !FlagFull && !useCustomFormat {
 		util.TrimTable(&tableData)
 	}
 
 	table.AppendBulk(tableData)
 	table.Render()
-	printIncompleteQueryWarning(reply.GetHasMore(), len(reply.GetJobInfoList()))
+	writeIncompleteQueryWarning(stderr, reply.GetHasMore(), len(reply.GetJobInfoList()))
 	return nil
 }
 
-func printIncompleteQueryWarning(hasMore bool, returnedJobs int) {
+func writeIncompleteQueryWarning(stderr io.Writer, hasMore bool, returnedJobs int) {
 	if !hasMore {
 		return
 	}
 
-	fmt.Fprintf(os.Stderr,
+	fmt.Fprintf(stderr,
 		"Query returned %d jobs, and more matching jobs exist. Use -m to adjust the number of jobs returned.\n",
 		returnedJobs)
 }

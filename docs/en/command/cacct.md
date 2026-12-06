@@ -103,7 +103,7 @@ Specify task types to view (comma-separated list). Valid values: 'Interactive', 
 **-F, --full**
 
 :   **Applies to:** `Job`, `Step`  
-Display full information without truncating fields. By default, each cell displays only 30 characters.
+Display full information without truncating fields. By default, each cell displays only 30 characters. When combined with `-o/--format`, output remains untruncated and uses the columns and format specified by `-o/--format`.
 
 **-N, --noheader**
 
