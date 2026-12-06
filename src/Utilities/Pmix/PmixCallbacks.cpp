@@ -240,12 +240,34 @@ static void EventHandlerRegistered(pmix_status_t status, size_t ref,
   EventHandlerOpComplete(status, data);
 }
 
-static void ErrHandlerWrapper(size_t id, pmix_status_t st,
-                              const pmix_proc_t* src, pmix_info_t inf[],
-                              size_t ni, pmix_info_t* res, size_t nr,
-                              pmix_event_notification_cbfunc_fn_t cb,
-                              void* cd) {
-  pmix::PmixServerCallbacks::ErrHandler(id, st, src, inf, ni, res, nr, cb, cd);
+static void ErrHandler(size_t /*evhdlr_registration_id*/, pmix_status_t status,
+                       const pmix_proc_t* source, pmix_info_t[] /*info*/,
+                       size_t /*ninfo*/, pmix_info_t* /*results*/,
+                       size_t /*nresults*/,
+                       pmix_event_notification_cbfunc_fn_t cbfunc,
+                       void* cbdata) {
+  // Per PMIx RFC0002, the resource manager passes a NULL source for
+  // system-wide events and internal PMIx server errors.  Guard before
+  // dereferencing to avoid a crash in those cases.
+  if (source != nullptr) {
+    CRANE_ERROR("PMIx error handler invoked: status={}, source=[{}:{}]", status,
+                source->nspace, source->rank);
+  } else {
+    CRANE_ERROR(
+        "PMIx error handler invoked: status={}, source=[system/internal]",
+        status);
+  }
+  // PMIx can deliver a cached event during registration, before Init completes.
+  if (auto* server = PmixServer::GetInstance();
+      server && server->GetCranedClient()) {
+    server->GetCranedClient()->TerminateSteps();
+  }
+  // Signal PMIx that this event handler has completed.  Per the PMIx event
+  // notification specification this call is mandatory: omitting it permanently
+  // blocks the PMIx progress thread and prevents any subsequent event handlers
+  // from executing.
+  if (cbfunc)
+    cbfunc(PMIX_EVENT_ACTION_COMPLETE, nullptr, 0, nullptr, nullptr, cbdata);
 }
 }  // extern "C"
 
@@ -255,8 +277,7 @@ std::optional<size_t> PmixServerCallbacks::RegisterErrHandler() {
   EventHandlerResult result;
   // A completion callback keeps registration on the PMIx progress thread.
   auto submit = [&result] {
-    return PMIx_Register_event_handler(nullptr, 0, nullptr, 0,
-                                       ErrHandlerWrapper,
+    return PMIx_Register_event_handler(nullptr, 0, nullptr, 0, ErrHandler,
                                        EventHandlerRegistered, &result);
   };
 #  if PMIX_VERSION_MAJOR < 4
@@ -293,35 +314,6 @@ void PmixServerCallbacks::DeregisterErrHandler(size_t ref) {
     CRANE_ERROR("Failed to deregister PMIx event handler: {}",
                 PMIx_Error_string(rc));
   }
-}
-
-void PmixServerCallbacks::ErrHandler(
-    size_t /*evhdlr_registration_id*/, pmix_status_t status,
-    const pmix_proc_t* source, pmix_info_t[] /*info*/, size_t /*ninfo*/,
-    pmix_info_t* /*results*/, size_t /*nresults*/,
-    pmix_event_notification_cbfunc_fn_t cbfunc, void* cbdata) {
-  // Per PMIx RFC0002, the resource manager passes a NULL source for
-  // system-wide events and internal PMIx server errors.  Guard before
-  // dereferencing to avoid a crash in those cases.
-  if (source != nullptr) {
-    CRANE_ERROR("PMIx error handler invoked: status={}, source=[{}:{}]", status,
-                source->nspace, source->rank);
-  } else {
-    CRANE_ERROR(
-        "PMIx error handler invoked: status={}, source=[system/internal]",
-        status);
-  }
-  // PMIx can deliver a cached event during registration, before Init completes.
-  if (auto* server = PmixServer::GetInstance();
-      server && server->GetCranedClient()) {
-    server->GetCranedClient()->TerminateSteps();
-  }
-  // Signal PMIx that this event handler has completed.  Per the PMIx event
-  // notification specification this call is mandatory: omitting it permanently
-  // blocks the PMIx progress thread and prevents any subsequent event handlers
-  // from executing.
-  if (cbfunc)
-    cbfunc(PMIX_EVENT_ACTION_COMPLETE, nullptr, 0, nullptr, nullptr, cbdata);
 }
 
 }  // namespace pmix

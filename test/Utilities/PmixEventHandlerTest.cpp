@@ -27,11 +27,13 @@ class PmixEventHandlerTest : public ::testing::Test {
 #endif
 };
 
-extern "C" void EventAcknowledged(pmix_status_t status, pmix_info_t*, size_t,
-                                  pmix_op_cbfunc_t, void*, void*) {
+extern "C" {
+static void EventAcknowledged(pmix_status_t status, pmix_info_t*, size_t,
+                              pmix_op_cbfunc_t, void*, void*) {
   EXPECT_EQ(status, PMIX_EVENT_ACTION_COMPLETE);
   ++PmixEventHandlerTest::acknowledgements;
 }
+}  // extern "C"
 
 using RegisterResult = decltype(PMIx_Register_event_handler(
     nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr));
