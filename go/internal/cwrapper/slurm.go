@@ -38,6 +38,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 /*
@@ -110,36 +111,7 @@ func sacct() *cobra.Command {
 			cacct.RootCmd.Use = "sacct [flags]"
 			// Slurm uses -V for version and -v for verbose.
 			cacct.RootCmd.Flags().BoolP("version", "V", false, "version for sacct")
-			convertedArgs := make([]string, 0, len(args))
-			for i := 0; i < len(args); i++ {
-				arg := args[i]
-				switch {
-				case isSlurmVerboseArg(arg) || arg == "--verbose":
-					log.Warning("The feature --verbose/-v is not yet supported by Crane, the use is ignored.")
-				case arg == "--jobs":
-					convertedArgs = append(convertedArgs, "--job")
-				case arg == "--starttime":
-					convertedArgs = append(convertedArgs, "--start-time")
-				case arg == "--endtime":
-					convertedArgs = append(convertedArgs, "--end-time")
-				case arg == "-n":
-					convertedArgs = append(convertedArgs, "-N")
-				case arg == "-o" || arg == "--format":
-					convertedArgs = append(convertedArgs, arg)
-					if i+1 < len(args) {
-						convertedArgs = append(convertedArgs, convertSacctFormat(args[i+1]))
-						i++
-					}
-				case strings.HasPrefix(arg, "-o="):
-					convertedArgs = append(convertedArgs,
-						"-o="+convertSacctFormat(strings.TrimPrefix(arg, "-o=")))
-				case strings.HasPrefix(arg, "--format="):
-					convertedArgs = append(convertedArgs,
-						"--format="+convertSacctFormat(strings.TrimPrefix(arg, "--format=")))
-				default:
-					convertedArgs = append(convertedArgs, arg)
-				}
-			}
+			convertedArgs := normalizeSacctArgs(args)
 			cacct.RootCmd.SetArgs(convertedArgs)
 			err := cacct.RootCmd.Execute()
 			if err != nil {
@@ -159,6 +131,136 @@ func sacct() *cobra.Command {
 		"Use this comma separated list of user names to select jobs to display.")
 
 	return cmd
+}
+
+func normalizeSacctArgs(args []string) []string {
+	convertedArgs := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			convertedArgs = append(convertedArgs, args[i:]...)
+			break
+		}
+
+		if strings.HasPrefix(arg, "--") {
+			if strings.Contains(arg, "=") {
+				if strings.HasPrefix(arg, "--format=") {
+					convertedArgs = append(convertedArgs,
+						"--format="+convertSacctFormat(strings.TrimPrefix(arg, "--format=")))
+				} else {
+					convertedArgs = append(convertedArgs, arg)
+				}
+				continue
+			}
+			switch arg {
+			case "--verbose":
+				log.Warning("The feature --verbose/-v is not yet supported by Crane, the use is ignored.")
+			case "--jobs":
+				convertedArgs = append(convertedArgs, "--job")
+				if i+1 < len(args) {
+					convertedArgs = append(convertedArgs, args[i+1])
+					i++
+				}
+			case "--starttime":
+				convertedArgs = append(convertedArgs, "--start-time")
+				if i+1 < len(args) {
+					convertedArgs = append(convertedArgs, args[i+1])
+					i++
+				}
+			case "--endtime":
+				convertedArgs = append(convertedArgs, "--end-time")
+				if i+1 < len(args) {
+					convertedArgs = append(convertedArgs, args[i+1])
+					i++
+				}
+			case "--format":
+				convertedArgs = append(convertedArgs, arg)
+				if i+1 < len(args) {
+					convertedArgs = append(convertedArgs, convertSacctFormat(args[i+1]))
+					i++
+				}
+			default:
+				convertedArgs = append(convertedArgs, arg)
+				if flag := lookupCacctFlag(arg[2:]); flag != nil && flag.NoOptDefVal == "" && i+1 < len(args) {
+					convertedArgs = append(convertedArgs, args[i+1])
+					i++
+				}
+			}
+			continue
+		}
+
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if isSlurmVerboseArg(arg) {
+				log.Warning("The feature --verbose/-v is not yet supported by Crane, the use is ignored.")
+				continue
+			}
+			if arg == "-n" {
+				convertedArgs = append(convertedArgs, "-N")
+				continue
+			}
+
+			shorthands := arg[1:]
+			handled := false
+			for j := 0; j < len(shorthands); j++ {
+				ch := shorthands[j]
+				if ch == 'o' {
+					if j+1 == len(shorthands) {
+						convertedArgs = append(convertedArgs, arg)
+						if i+1 < len(args) {
+							convertedArgs = append(convertedArgs, convertSacctFormat(args[i+1]))
+							i++
+						}
+					} else if shorthands[j+1] == '=' {
+						convertedArgs = append(convertedArgs,
+							"-"+shorthands[:j+2]+convertSacctFormat(shorthands[j+2:]))
+					} else {
+						convertedArgs = append(convertedArgs, arg)
+					}
+					handled = true
+					break
+				}
+
+				flag := lookupCacctShorthand(ch)
+				if (flag != nil && flag.NoOptDefVal != "") || ch == 'h' || ch == 'V' || ch == 'v' {
+					if j+1 < len(shorthands) && shorthands[j+1] == '=' {
+						convertedArgs = append(convertedArgs, arg)
+						handled = true
+						break
+					}
+					continue
+				}
+
+				convertedArgs = append(convertedArgs, arg)
+				if flag != nil && flag.NoOptDefVal == "" && j+1 == len(shorthands) && i+1 < len(args) {
+					convertedArgs = append(convertedArgs, args[i+1])
+					i++
+				}
+				handled = true
+				break
+			}
+			if !handled {
+				convertedArgs = append(convertedArgs, arg)
+			}
+			continue
+		}
+
+		convertedArgs = append(convertedArgs, arg)
+	}
+	return convertedArgs
+}
+
+func lookupCacctFlag(name string) *pflag.Flag {
+	if flag := cacct.RootCmd.Flags().Lookup(name); flag != nil {
+		return flag
+	}
+	return cacct.RootCmd.PersistentFlags().Lookup(name)
+}
+
+func lookupCacctShorthand(ch byte) *pflag.Flag {
+	if flag := cacct.RootCmd.Flags().ShorthandLookup(string(ch)); flag != nil {
+		return flag
+	}
+	return cacct.RootCmd.PersistentFlags().ShorthandLookup(string(ch))
 }
 
 var sacctFormatSpecRegex = regexp.MustCompile(`%\.?\d*[a-zA-Z]`)

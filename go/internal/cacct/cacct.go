@@ -204,7 +204,7 @@ func writeQueryReply(reply *protos.QueryJobsInfoReply, stdout, stderr io.Writer,
 	var header []string
 	var tableData [][]string
 	var err error
-	useCustomFormat := formatExplicit || FlagFormat != ""
+	useCustomFormat := FlagFormat != "" || (FlagFull && formatExplicit)
 	if useCustomFormat {
 		header, tableData, err = FormatData(items)
 		if err != nil {
@@ -978,6 +978,69 @@ func FormatData(items []*JobOrStep) (header []string, tableData [][]string, err 
 			tableOutputCell[j] = append(tableOutputCell[j], suffix)
 		}
 	}
-	header, tableData = util.FormatTable(tableOutputWidth, tableOutputHeader, tableOutputCell, tableOutputRightAlign)
+	if FlagFull {
+		header, tableData = formatTableMinWidth(tableOutputWidth, tableOutputHeader, tableOutputCell, !FlagNoHeader, tableOutputRightAlign)
+	} else {
+		header, tableData = util.FormatTable(tableOutputWidth, tableOutputHeader, tableOutputCell, tableOutputRightAlign)
+	}
 	return header, tableData, nil
+}
+
+// formatTableMinWidth pads columns with explicit widths without truncating
+// headers or cells. Each explicit width acts as a minimum column width,
+// expanding to fit the widest visible entry in that column while preserving
+// left or right alignment.
+func formatTableMinWidth(tableOutputWidth []int, tableHeader []string,
+	tableData [][]string, includeHeader bool, rightAlign []bool) ([]string, [][]string) {
+	colWidth := make([]int, len(tableOutputWidth))
+	copy(colWidth, tableOutputWidth)
+
+	for j, minWidth := range colWidth {
+		if minWidth == -1 {
+			continue
+		}
+		width := minWidth
+		if includeHeader && j < len(tableHeader) {
+			if w := tablewriter.DisplayWidth(tableHeader[j]); w > width {
+				width = w
+			}
+		}
+		for _, row := range tableData {
+			if j < len(row) {
+				if w := tablewriter.DisplayWidth(row[j]); w > width {
+					width = w
+				}
+			}
+		}
+		colWidth[j] = width
+	}
+
+	padCell := func(s string, width int, right bool) string {
+		padLength := width - tablewriter.DisplayWidth(s)
+		if padLength <= 0 {
+			return s
+		}
+		if right {
+			return strings.Repeat(" ", padLength) + s
+		}
+		return s + strings.Repeat(" ", padLength)
+	}
+
+	if includeHeader {
+		for j, h := range tableHeader {
+			if j < len(colWidth) && colWidth[j] != -1 {
+				right := j < len(rightAlign) && rightAlign[j]
+				tableHeader[j] = padCell(h, colWidth[j], right)
+			}
+		}
+	}
+	for i, row := range tableData {
+		for j, cell := range row {
+			if j < len(colWidth) && colWidth[j] != -1 {
+				right := j < len(rightAlign) && rightAlign[j]
+				tableData[i][j] = padCell(cell, colWidth[j], right)
+			}
+		}
+	}
+	return tableHeader, tableData
 }

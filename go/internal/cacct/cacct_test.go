@@ -388,24 +388,190 @@ func TestWriteQueryReplyDefaultFullAndFormatModes(t *testing.T) {
 		}
 	})
 
-	t.Run("full with invalid or explicit empty format returns ErrorInvalidFormat", func(t *testing.T) {
+	t.Run("standalone empty format restores default columns and truncation", func(t *testing.T) {
+		resetCacctOutputFlags(t)
+		var defaultOut, defaultErr bytes.Buffer
+		if err := writeQueryReply(reply, &defaultOut, &defaultErr, false); err != nil {
+			t.Fatalf("default writeQueryReply failed: %v", err)
+		}
+
+		resetCacctOutputFlags(t)
+		var emptyOut, emptyErr bytes.Buffer
+		if err := writeQueryReply(reply, &emptyOut, &emptyErr, true); err != nil {
+			t.Fatalf("standalone empty format failed: %v", err)
+		}
+		if emptyOut.String() != defaultOut.String() {
+			t.Fatalf("standalone -o '' differs from default:\n-o '':\n%s\ndefault:\n%s",
+				emptyOut.String(), defaultOut.String())
+		}
+
+		resetCacctOutputFlags(t)
+		FlagDeadlineTime = true
+		var deadlineDefaultOut, deadlineDefaultErr bytes.Buffer
+		if err := writeQueryReply(reply, &deadlineDefaultOut, &deadlineDefaultErr, false); err != nil {
+			t.Fatalf("default --deadline failed: %v", err)
+		}
+
+		resetCacctOutputFlags(t)
+		FlagDeadlineTime = true
+		var deadlineEmptyOut, deadlineEmptyErr bytes.Buffer
+		if err := writeQueryReply(reply, &deadlineEmptyOut, &deadlineEmptyErr, true); err != nil {
+			t.Fatalf("standalone -o '' --deadline failed: %v", err)
+		}
+		if deadlineEmptyOut.String() != deadlineDefaultOut.String() {
+			t.Fatalf("standalone -o '' --deadline differs from default --deadline:\n-o '':\n%s\ndefault:\n%s",
+				deadlineEmptyOut.String(), deadlineDefaultOut.String())
+		}
+	})
+
+	t.Run("full and explicit width treats width as minimum without truncating", func(t *testing.T) {
+		mixedReply := sampleAccountingReply()
+		mixedReply.JobInfoList = append(mixedReply.JobInfoList, &protos.JobInfo{
+			JobId:                     4929,
+			Name:                      "ok",
+			Username:                  "bob",
+			Partition:                 "cpu",
+			Account:                   "ml",
+			NodeNum:                   1,
+			Status:                    protos.JobStatus_Running,
+			ExitCode:                  0,
+			PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn002"},
+			QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+		})
+
+		t.Run("left-aligned width preserves header and cells and pads shorter columns", func(t *testing.T) {
+			resetCacctOutputFlags(t)
+			FlagFull = true
+			FlagFormat = "%10j %5n %t"
+			var stdout, stderr bytes.Buffer
+			if err := writeQueryReply(mixedReply, &stdout, &stderr, true); err != nil {
+				t.Fatalf("writeQueryReply failed: %v", err)
+			}
+			lines := strings.Split(strings.TrimSuffix(stdout.String(), "\n"), "\n")
+			if len(lines) != 4 {
+				t.Fatalf("got %d lines, want 4:\n%s", len(lines), stdout.String())
+			}
+			wantColWidth := len(testLongJobName)
+			wantHeaderPrefix := "JOBID      " + "JOBNAME" + strings.Repeat(" ", wantColWidth-len("JOBNAME")) + " STATE"
+			if !strings.HasPrefix(lines[0], wantHeaderPrefix) {
+				t.Fatalf("header = %q, want prefix %q", lines[0], wantHeaderPrefix)
+			}
+			wantLongRow := "4930       " + testLongJobName + " Failed"
+			if strings.TrimRight(lines[1], " ") != wantLongRow {
+				t.Fatalf("long row = %q, want %q", lines[1], wantLongRow)
+			}
+			wantShortRow := "4929       " + "ok" + strings.Repeat(" ", wantColWidth-len("ok")) + " Running"
+			if strings.TrimRight(lines[3], " ") != wantShortRow {
+				t.Fatalf("short row = %q, want %q", lines[3], wantShortRow)
+			}
+		})
+
+		t.Run("right-aligned width preserves header and right-aligns long and short values", func(t *testing.T) {
+			resetCacctOutputFlags(t)
+			FlagFull = true
+			FlagFormat = "%.10j %.5n"
+			var stdout, stderr bytes.Buffer
+			if err := writeQueryReply(mixedReply, &stdout, &stderr, true); err != nil {
+				t.Fatalf("writeQueryReply failed: %v", err)
+			}
+			lines := strings.Split(strings.TrimSuffix(stdout.String(), "\n"), "\n")
+			if len(lines) != 4 {
+				t.Fatalf("got %d lines, want 4:\n%s", len(lines), stdout.String())
+			}
+			wantColWidth := len(testLongJobName)
+			wantHeader := "     JOBID " + strings.Repeat(" ", wantColWidth-len("JOBNAME")) + "JOBNAME"
+			if strings.TrimRight(lines[0], " ") != wantHeader {
+				t.Fatalf("header = %q, want %q", lines[0], wantHeader)
+			}
+			wantLongRow := "      4930 " + testLongJobName
+			if lines[1] != wantLongRow {
+				t.Fatalf("long row = %q, want %q", lines[1], wantLongRow)
+			}
+			wantStepRow := "    4930.1 " + strings.Repeat(" ", wantColWidth-len("primary_step")) + "primary_step"
+			if lines[2] != wantStepRow {
+				t.Fatalf("step row = %q, want %q", lines[2], wantStepRow)
+			}
+			wantShortRow := "      4929 " + strings.Repeat(" ", wantColWidth-len("ok")) + "ok"
+			if lines[3] != wantShortRow {
+				t.Fatalf("short row = %q, want %q", lines[3], wantShortRow)
+			}
+		})
+
+		t.Run("noheader with short values honors minimum width without hidden header inflation", func(t *testing.T) {
+			resetCacctOutputFlags(t)
+			FlagFull = true
+			FlagNoHeader = true
+			FlagFormat = "%.5n"
+			shortOnly := &protos.QueryJobsInfoReply{
+				Ok: true,
+				JobInfoList: []*protos.JobInfo{
+					{JobId: 4929, Name: "ok", Status: protos.JobStatus_Running},
+				},
+			}
+			var stdout, stderr bytes.Buffer
+			if err := writeQueryReply(shortOnly, &stdout, &stderr, true); err != nil {
+				t.Fatalf("writeQueryReply failed: %v", err)
+			}
+			if got := strings.TrimSuffix(stdout.String(), "\n"); got != "   ok" {
+				t.Fatalf("noheader right-aligned short row = %q, want %q", got, "   ok")
+			}
+		})
+
+		t.Run("empty reply keeps full header with explicit width", func(t *testing.T) {
+			resetCacctOutputFlags(t)
+			FlagFull = true
+			FlagFormat = "%.5n"
+			var stdout, stderr bytes.Buffer
+			if err := writeQueryReply(&protos.QueryJobsInfoReply{Ok: true}, &stdout, &stderr, true); err != nil {
+				t.Fatalf("writeQueryReply failed: %v", err)
+			}
+			if got := strings.TrimSpace(stdout.String()); got != "JOBNAME" {
+				t.Fatalf("empty reply header = %q, want %q", got, "JOBNAME")
+			}
+		})
+	})
+
+	t.Run("standalone explicit width keeps baseline truncation behavior", func(t *testing.T) {
+		for _, format := range []string{"%5n", "%.5n"} {
+			t.Run(format, func(t *testing.T) {
+				resetCacctOutputFlags(t)
+				FlagFormat = format
+				var stdout, stderr bytes.Buffer
+				if err := writeQueryReply(reply, &stdout, &stderr, true); err != nil {
+					t.Fatalf("writeQueryReply failed: %v", err)
+				}
+				lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+				if len(lines) != 3 {
+					t.Fatalf("got %d lines, want 3:\n%s", len(lines), stdout.String())
+				}
+				if strings.TrimSpace(lines[0]) != "JOBNA" || strings.TrimSpace(lines[1]) != "very_" {
+					t.Fatalf("standalone -o %q = %q, want truncated JOBNA / very_", format, lines)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid non-empty formats and combined empty format return ErrorInvalidFormat", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
+			full     bool
 			format   string
 			explicit bool
 		}{
-			{name: "unknown specifier", format: "%INVALID", explicit: true},
-			{name: "no specifier", format: "plain", explicit: true},
-			{name: "explicit empty", format: "", explicit: true},
+			{name: "standalone unknown specifier", full: false, format: "%INVALID", explicit: true},
+			{name: "standalone no specifier", full: false, format: "plain", explicit: true},
+			{name: "combined unknown specifier", full: true, format: "%INVALID", explicit: true},
+			{name: "combined no specifier", full: true, format: "plain", explicit: true},
+			{name: "combined explicit empty", full: true, format: "", explicit: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				resetCacctOutputFlags(t)
-				FlagFull = true
+				FlagFull = tc.full
 				FlagFormat = tc.format
 				var stdout, stderr bytes.Buffer
 				err := writeQueryReply(reply, &stdout, &stderr, tc.explicit)
 				if err == nil {
-					t.Fatalf("expected error for -F -o %q, got output:\n%s", tc.format, stdout.String())
+					t.Fatalf("expected error for full=%v format=%q, got output:\n%s", tc.full, tc.format, stdout.String())
 				}
 				var craneErr *util.CraneError
 				if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorInvalidFormat {
@@ -454,8 +620,32 @@ func TestCacctCLIFullAndFormatCombinations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const start = int64(1_700_000_000)
+	reply := sampleAccountingReply()
+	reply.JobInfoList = append(reply.JobInfoList, &protos.JobInfo{
+		JobId:                     4929,
+		Name:                      "ok",
+		Username:                  "bob",
+		Partition:                 "cpu",
+		Account:                   "ml",
+		NodeNum:                   1,
+		Status:                    protos.JobStatus_Running,
+		ExitCode:                  0,
+		Qos:                       "normal",
+		Priority:                  100,
+		TimeLimit:                 durationpb.New(10 * time.Minute),
+		StartTime:                 testTimestamp(start),
+		EndTime:                   testTimestamp(start + 15),
+		SubmitTime:                testTimestamp(start - 5),
+		DeadlineTime:              testTimestamp(start + 3600),
+		ElapsedTime:               durationpb.New(15 * time.Second),
+		ReqTotalResView:           &protos.ResourceView{CpuCount: 2, MemoryBytes: 1024 * 1024 * 1024},
+		AllocatedResView:          &protos.ResourceView{CpuCount: 2, MemoryBytes: 1024 * 1024 * 1024},
+		PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn002"},
+		QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+	})
 	server := grpc.NewServer()
-	protos.RegisterCraneCtldServer(server, &mockAccountingServer{reply: sampleAccountingReply()})
+	protos.RegisterCraneCtldServer(server, &mockAccountingServer{reply: reply})
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve(listener) }()
 	t.Cleanup(func() {
@@ -479,25 +669,36 @@ func TestCacctCLIFullAndFormatCombinations(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runCLI := func(t *testing.T, cliArgs ...string) (string, error) {
+	runCLI := func(t *testing.T, cliArgs ...string) (string, string, int) {
 		t.Helper()
 		args := []string{"-test.run=^TestCacctCLICommandProcess$", "--", "cacct", "--config", configPath}
 		args = append(args, cliArgs...)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, executable, args...)
-		out, err := cmd.CombinedOutput()
-		return string(out), err
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if err == nil {
+			return stdout.String(), stderr.String(), 0
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return stdout.String(), stderr.String(), exitErr.ExitCode()
+		}
+		t.Fatalf("exec cacct %v failed unexpectedly: %v", cliArgs, err)
+		return "", "", -1
 	}
 
 	t.Run("full and format matches doc example and avoids truncation", func(t *testing.T) {
-		out, err := runCLI(t, "-j", "4930", "-F", "-o", "%j %t %e %P %a")
-		if err != nil {
-			t.Fatalf("cacct -F -o failed: %v\n%s", err, out)
+		out, stderr, code := runCLI(t, "-j", "4930", "-F", "-o", "%j %t %e %P %a")
+		if code != 0 {
+			t.Fatalf("cacct -F -o exit=%d stderr=%q\n%s", code, stderr, out)
 		}
 		lines := strings.Split(strings.TrimSpace(out), "\n")
-		if len(lines) != 3 {
-			t.Fatalf("got %d lines, want 3:\n%s", len(lines), out)
+		if len(lines) != 4 {
+			t.Fatalf("got %d lines, want 4:\n%s", len(lines), out)
 		}
 		header := strings.Fields(lines[0])
 		wantHeader := []string{"JOBID", "STATE", "EXITCODE", "PARTITION", "ACCOUNT"}
@@ -510,54 +711,156 @@ func TestCacctCLIFullAndFormatCombinations(t *testing.T) {
 			t.Fatalf("job row = %v, want %v", jobFields, wantJob)
 		}
 
-		longOut, err := runCLI(t, "-F", "-o", "%j %n")
-		if err != nil {
-			t.Fatalf("cacct -F -o %%j %%n failed: %v\n%s", err, longOut)
+		longOut, stderr, code := runCLI(t, "-F", "-o", "%j %n")
+		if code != 0 {
+			t.Fatalf("cacct -F -o %%j %%n exit=%d stderr=%q\n%s", code, stderr, longOut)
 		}
 		if !strings.Contains(longOut, testLongJobName) {
 			t.Fatalf("expected untruncated job name in -F -o output:\n%s", longOut)
 		}
+
+		revOut, stderr, code := runCLI(t, "--format=%j %n", "--full")
+		if code != 0 {
+			t.Fatalf("cacct --format=%%j %%n --full exit=%d stderr=%q\n%s", code, stderr, revOut)
+		}
+		if revOut != longOut {
+			t.Fatalf("reversed flag order output differs:\nreversed:\n%s\nforward:\n%s", revOut, longOut)
+		}
 	})
 
-	t.Run("full and invalid or empty format fails cleanly", func(t *testing.T) {
+	t.Run("full with explicit width preserves full headers and cells with left and right alignment", func(t *testing.T) {
+		wantColWidth := len(testLongJobName)
+
+		leftOut, stderr, code := runCLI(t, "-F", "-o", "%10j %5n")
+		if code != 0 {
+			t.Fatalf("cacct -F -o %%10j %%5n exit=%d stderr=%q\n%s", code, stderr, leftOut)
+		}
+		leftLines := strings.Split(strings.TrimSuffix(leftOut, "\n"), "\n")
+		if len(leftLines) != 4 {
+			t.Fatalf("got %d lines, want 4:\n%s", len(leftLines), leftOut)
+		}
+		if !strings.HasPrefix(leftLines[0], "JOBID      JOBNAME") {
+			t.Fatalf("left-aligned header = %q, want JOBID padded to 10 + full JOBNAME", leftLines[0])
+		}
+		if leftLines[1] != "4930       "+testLongJobName {
+			t.Fatalf("left-aligned long row = %q", leftLines[1])
+		}
+		if leftLines[3] != "4929       "+"ok"+strings.Repeat(" ", wantColWidth-len("ok")) {
+			t.Fatalf("left-aligned short row = %q", leftLines[3])
+		}
+
+		rightOut, stderr, code := runCLI(t, "-F", "-o", "%.10j %.5n")
+		if code != 0 {
+			t.Fatalf("cacct -F -o %%.10j %%.5n exit=%d stderr=%q\n%s", code, stderr, rightOut)
+		}
+		rightLines := strings.Split(strings.TrimSuffix(rightOut, "\n"), "\n")
+		if len(rightLines) != 4 {
+			t.Fatalf("got %d lines, want 4:\n%s", len(rightLines), rightOut)
+		}
+		wantRightHeader := "     JOBID " + strings.Repeat(" ", wantColWidth-len("JOBNAME")) + "JOBNAME"
+		if strings.TrimRight(rightLines[0], " ") != wantRightHeader {
+			t.Fatalf("right-aligned header = %q, want %q", rightLines[0], wantRightHeader)
+		}
+		if rightLines[1] != "      4930 "+testLongJobName {
+			t.Fatalf("right-aligned long row = %q", rightLines[1])
+		}
+		if rightLines[3] != "      4929 "+strings.Repeat(" ", wantColWidth-len("ok"))+"ok" {
+			t.Fatalf("right-aligned short row = %q", rightLines[3])
+		}
+
+		standaloneOut, stderr, code := runCLI(t, "-o", "%5n")
+		if code != 0 {
+			t.Fatalf("standalone cacct -o %%5n exit=%d stderr=%q\n%s", code, stderr, standaloneOut)
+		}
+		standaloneLines := strings.Split(strings.TrimSpace(standaloneOut), "\n")
+		if strings.TrimSpace(standaloneLines[0]) != "JOBNA" || strings.TrimSpace(standaloneLines[1]) != "very_" {
+			t.Fatalf("standalone -o %%5n should keep baseline truncation, got:\n%s", standaloneOut)
+		}
+	})
+
+	t.Run("standalone empty format matches default output and exits 0", func(t *testing.T) {
+		defOut, defErr, defCode := runCLI(t)
+		if defCode != 0 || defErr != "" {
+			t.Fatalf("default cacct exit=%d stderr=%q\n%s", defCode, defErr, defOut)
+		}
 		for _, flagArgs := range [][]string{
+			{"-o", ""},
+			{"--format="},
+		} {
+			out, stderr, code := runCLI(t, flagArgs...)
+			if code != 0 || stderr != "" {
+				t.Fatalf("cacct %v exit=%d stderr=%q\n%s", flagArgs, code, stderr, out)
+			}
+			if out != defOut {
+				t.Fatalf("cacct %v output differs from default:\ngot:\n%s\nwant:\n%s", flagArgs, out, defOut)
+			}
+		}
+	})
+
+	t.Run("combined empty format and invalid non-empty formats exit with ErrorInvalidFormat", func(t *testing.T) {
+		for _, flagArgs := range [][]string{
+			{"-o", "invalid"},
+			{"-o", "%INVALID"},
+			{"-F", "-o", "invalid"},
 			{"-F", "-o", "%INVALID"},
 			{"-F", "-o", ""},
-			{"-o", ""},
+			{"-F", "--format="},
+			{"--format=", "--full"},
 		} {
-			out, err := runCLI(t, flagArgs...)
-			if err == nil {
-				t.Fatalf("expected cacct %v to fail, got:\n%s", flagArgs, out)
+			out, stderr, code := runCLI(t, flagArgs...)
+			if code != util.ErrorInvalidFormat {
+				t.Fatalf("cacct %v exit=%d, want %d (stdout=%q stderr=%q)",
+					flagArgs, code, util.ErrorInvalidFormat, out, stderr)
 			}
-			if !strings.Contains(out, "Invalid format specifier") {
-				t.Fatalf("expected invalid format error for %v, got:\n%s", flagArgs, out)
+			if out != "" {
+				t.Fatalf("cacct %v unexpected stdout: %q", flagArgs, out)
+			}
+			if !strings.Contains(stderr, "Invalid format specifier") {
+				t.Fatalf("cacct %v stderr = %q, want Invalid format specifier", flagArgs, stderr)
 			}
 		}
 	})
 
 	t.Run("default, standalone -F, and --json keep existing behavior", func(t *testing.T) {
-		defOut, err := runCLI(t)
-		if err != nil {
-			t.Fatalf("default cacct failed: %v\n%s", err, defOut)
+		defOut, stderr, code := runCLI(t)
+		if code != 0 {
+			t.Fatalf("default cacct exit=%d stderr=%q\n%s", code, stderr, defOut)
 		}
 		if !strings.Contains(defOut, testLongJobName[:30]+"...") {
 			t.Fatalf("expected default output truncation:\n%s", defOut)
 		}
 
-		fullOut, err := runCLI(t, "-F")
-		if err != nil {
-			t.Fatalf("cacct -F failed: %v\n%s", err, fullOut)
+		fullOut, stderr, code := runCLI(t, "-F")
+		if code != 0 {
+			t.Fatalf("cacct -F exit=%d stderr=%q\n%s", code, stderr, fullOut)
 		}
 		if !strings.Contains(fullOut, "CRANEDLIST") || !strings.Contains(fullOut, testLongJobName) {
 			t.Fatalf("unexpected cacct -F output:\n%s", fullOut)
 		}
 
-		jsonOut, err := runCLI(t, "--json", "-F", "-o", "%j %t")
-		if err != nil {
-			t.Fatalf("cacct --json failed: %v\n%s", err, jsonOut)
+		jsonOnlyOut, stderr, code := runCLI(t, "--json")
+		if code != 0 {
+			t.Fatalf("cacct --json exit=%d stderr=%q\n%s", code, stderr, jsonOnlyOut)
 		}
-		if !strings.Contains(jsonOut, `"job_info_list"`) || !strings.Contains(jsonOut, `"craned_list"`) {
-			t.Fatalf("unexpected cacct --json output:\n%s", jsonOut)
+		jsonCombinedOut, stderr, code := runCLI(t, "--json", "-F", "-o", "invalid")
+		if code != 0 {
+			t.Fatalf("cacct --json -F -o invalid exit=%d stderr=%q\n%s", code, stderr, jsonCombinedOut)
+		}
+		if !strings.Contains(jsonCombinedOut, `"job_info_list"`) || !strings.Contains(jsonCombinedOut, `"craned_list"`) {
+			t.Fatalf("unexpected cacct --json output:\n%s", jsonCombinedOut)
+		}
+		var payloadOnly, payloadCombined map[string]any
+		if err := json.Unmarshal([]byte(jsonOnlyOut), &payloadOnly); err != nil {
+			t.Fatalf("invalid standalone json: %v", err)
+		}
+		if err := json.Unmarshal([]byte(jsonCombinedOut), &payloadCombined); err != nil {
+			t.Fatalf("invalid combined json: %v", err)
+		}
+		normOnly, _ := json.Marshal(payloadOnly)
+		normCombined, _ := json.Marshal(payloadCombined)
+		if !bytes.Equal(normOnly, normCombined) {
+			t.Fatalf("combined JSON differs from standalone JSON:\nstandalone:\n%s\ncombined:\n%s",
+				normOnly, normCombined)
 		}
 	})
 }

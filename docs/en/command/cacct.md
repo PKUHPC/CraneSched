@@ -283,7 +283,7 @@ Flags:
                              
                              Note: If the format is invalid or unrecognized, the program will terminate with an error message.
                              
-  -F, --full                 Display full information (If not set, only display 30 characters per cell)
+  -F, --full                 Display full information without 30-character cell truncation (with -o/--format, uses the specified format)
   -h, --help                 help for cacct
   -j, --job string           Select job ids to view (comma separated list), default is all
       --json                 Output in JSON format

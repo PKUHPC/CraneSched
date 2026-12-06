@@ -5,6 +5,7 @@
 package cwrapper
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,12 +15,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/cacctmgr"
 	"github.com/PKUHPC/CraneSched/go/internal/cbatch"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -124,7 +127,7 @@ func TestBatchWorkingDirectorySubmission(t *testing.T) {
 					t.Fatal(err)
 				}
 				// Each invocation needs fresh global Cobra flags, as in a real CLI process.
-				args := []string{"-test.run=^TestBatchWorkingDirectoryCommandProcess$", "--", commandName, "--config", configPath}
+				args := []string{"-test.run=^TestWrapperCLICommandProcess$", "--", commandName, "--config", configPath}
 				args = append(args, tt.flags...)
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				defer cancel()
@@ -147,14 +150,14 @@ func TestBatchWorkingDirectorySubmission(t *testing.T) {
 	}
 }
 
-func TestBatchWorkingDirectoryCommandProcess(t *testing.T) {
+func TestWrapperCLICommandProcess(t *testing.T) {
 	separator := slices.Index(os.Args, "--")
 	if separator < 0 {
 		return
 	}
 	args := os.Args[separator+1:]
 	if len(args) == 0 {
-		t.Fatal("missing batch command")
+		t.Fatal("missing CLI command")
 	}
 	switch args[0] {
 	case "cbatch":
@@ -171,8 +174,87 @@ func TestBatchWorkingDirectoryCommandProcess(t *testing.T) {
 	}
 }
 
+func TestNormalizeSacctArgsRespectsOptionBoundaries(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "converts -o= Slurm list",
+			args: []string{"-F", "-o=JobID,State"},
+			want: []string{"-F", "-o=%JobID %State"},
+		},
+		{
+			name: "preserves --name value starting with -o=",
+			args: []string{"--name", "-o=night", "-o", "JobName"},
+			want: []string{"--name", "-o=night", "-o", "%JobName"},
+		},
+		{
+			name: "preserves --name value starting with --format=",
+			args: []string{"--name", "--format=night", "-F", "-o=JobID,State"},
+			want: []string{"--name", "--format=night", "-F", "-o=%JobID %State"},
+		},
+		{
+			name: "preserves other option values matching sacct flags",
+			args: []string{"-A", "-o=acct", "-u", "--format=usr", "-q", "-n", "-p", "-v", "-w", "-o=cn01", "-o=JobID,JobName"},
+			want: []string{"-A", "-o=acct", "-u", "--format=usr", "-q", "-n", "-p", "-v", "-w", "-o=cn01", "-o=%JobID %JobName"},
+		},
+		{
+			name: "preserves short cluster value-taking option argument",
+			args: []string{"-FA", "-o=acct", "-o=JobID,State"},
+			want: []string{"-FA", "-o=acct", "-o=%JobID %State"},
+		},
+		{
+			name: "does not rewrite attached short option value containing o=",
+			args: []string{"-Ao=acct", "-o=JobID"},
+			want: []string{"-Ao=acct", "-o=%JobID"},
+		},
+		{
+			name: "preserves inline long option value containing -o=",
+			args: []string{"--name=-o=night", "-o=JobID,State"},
+			want: []string{"--name=-o=night", "-o=%JobID %State"},
+		},
+		{
+			name: "normalizes sacct long aliases while preserving their values",
+			args: []string{"--jobs", "-o=4930", "--starttime", "-o=start", "--endtime", "-o=end", "-o=JobID"},
+			want: []string{"--job", "-o=4930", "--start-time", "-o=start", "--end-time", "-o=end", "-o=%JobID"},
+		},
+		{
+			name: "preserves config option values",
+			args: []string{"-C", "-o=cfg.yaml", "--config", "-o=cfg2.yaml", "-o=JobID"},
+			want: []string{"-C", "-o=cfg.yaml", "--config", "-o=cfg2.yaml", "-o=%JobID"},
+		},
+		{
+			name: "converts clustered -Fo= and -Fo",
+			args: []string{"-Fo=JobName%5", "-Fo", "JobID,State"},
+			want: []string{"-Fo=%5JobName", "-Fo", "%JobID %State"},
+		},
+		{
+			name: "stops rewriting after double dash",
+			args: []string{"-n", "--", "-o=JobID,State"},
+			want: []string{"-N", "--", "-o=JobID,State"},
+		},
+		{
+			name: "keeps baseline attached -oJobID,JobName unchanged",
+			args: []string{"-F", "-oJobID,JobName"},
+			want: []string{"-F", "-oJobID,JobName"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := normalizeSacctArgs(tt.args)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("normalizeSacctArgs(%q) = %q, want %q", tt.args, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestSacctFullAndFormatCombinations(t *testing.T) {
 	const longJobName = "very_long_slurm_accounting_job_name_over_thirty_chars"
+	const shortJobName = "ok"
 	const start = int64(1_700_000_000)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -203,10 +285,32 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn001"},
 				QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
 			},
+			{
+				JobId:                     4929,
+				Name:                      shortJobName,
+				Username:                  "bob",
+				Partition:                 "cpu",
+				Account:                   "ml",
+				NodeNum:                   1,
+				Status:                    protos.JobStatus_Running,
+				ExitCode:                  0,
+				Qos:                       "normal",
+				Priority:                  100,
+				TimeLimit:                 durationpb.New(10 * time.Minute),
+				StartTime:                 timestamppb.New(time.Unix(start, 0)),
+				EndTime:                   timestamppb.New(time.Unix(start+15, 0)),
+				SubmitTime:                timestamppb.New(time.Unix(start-5, 0)),
+				ElapsedTime:               durationpb.New(15 * time.Second),
+				ReqTotalResView:           &protos.ResourceView{CpuCount: 2, MemoryBytes: 1024 * 1024 * 1024},
+				AllocatedResView:          &protos.ResourceView{CpuCount: 2, MemoryBytes: 1024 * 1024 * 1024},
+				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn002"},
+				QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+			},
 		},
 	}
+	queryServer := &sacctQueryServer{reply: reply}
 	server := grpc.NewServer()
-	protos.RegisterCraneCtldServer(server, &sacctQueryServer{reply: reply})
+	protos.RegisterCraneCtldServer(server, queryServer)
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve(listener) }()
 	t.Cleanup(func() {
@@ -230,15 +334,26 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runSacct := func(t *testing.T, sacctArgs ...string) (string, error) {
+	runSacct := func(t *testing.T, sacctArgs ...string) (string, string, int) {
 		t.Helper()
-		args := []string{"-test.run=^TestBatchWorkingDirectoryCommandProcess$", "--", "sacct", "--config", configPath}
+		args := []string{"-test.run=^TestWrapperCLICommandProcess$", "--", "sacct", "--config", configPath}
 		args = append(args, sacctArgs...)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, executable, args...)
-		out, err := cmd.CombinedOutput()
-		return string(out), err
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if err == nil {
+			return stdout.String(), stderr.String(), 0
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return stdout.String(), stderr.String(), exitErr.ExitCode()
+		}
+		t.Fatalf("exec sacct %v failed unexpectedly: %v", sacctArgs, err)
+		return "", "", -1
 	}
 
 	for _, tc := range []struct {
@@ -251,13 +366,13 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 		{name: "percent format", args: []string{"-F", "-o", "%j %n %t"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := runSacct(t, tc.args...)
-			if err != nil {
-				t.Fatalf("sacct %v failed: %v\n%s", tc.args, err, out)
+			out, stderr, code := runSacct(t, tc.args...)
+			if code != 0 {
+				t.Fatalf("sacct %v exit=%d stderr=%q\n%s", tc.args, code, stderr, out)
 			}
 			lines := strings.Split(strings.TrimSpace(out), "\n")
-			if len(lines) != 2 {
-				t.Fatalf("got %d lines, want 2:\n%s", len(lines), out)
+			if len(lines) != 3 {
+				t.Fatalf("got %d lines, want 3:\n%s", len(lines), out)
 			}
 			header := strings.Fields(lines[0])
 			wantHeader := []string{"JOBID", "JOBNAME", "STATE"}
@@ -270,10 +385,95 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 		})
 	}
 
+	t.Run("full with explicit width keeps full header and cells with left and right alignment", func(t *testing.T) {
+		wantColWidth := len(longJobName)
+
+		leftOut, stderr, code := runSacct(t, "-F", "-o=JobID%10,JobName%5")
+		if code != 0 {
+			t.Fatalf("sacct -F -o=JobID%%10,JobName%%5 exit=%d stderr=%q\n%s", code, stderr, leftOut)
+		}
+		leftLines := strings.Split(strings.TrimSuffix(leftOut, "\n"), "\n")
+		if len(leftLines) != 3 {
+			t.Fatalf("got %d lines, want 3:\n%s", len(leftLines), leftOut)
+		}
+		if !strings.HasPrefix(leftLines[0], "JOBID      JOBNAME") {
+			t.Fatalf("left header = %q, want JOBID padded to 10 + full JOBNAME", leftLines[0])
+		}
+		if leftLines[1] != "4930       "+longJobName {
+			t.Fatalf("left long row = %q", leftLines[1])
+		}
+		if leftLines[2] != "4929       "+shortJobName+strings.Repeat(" ", wantColWidth-len(shortJobName)) {
+			t.Fatalf("left short row = %q", leftLines[2])
+		}
+
+		rightOut, stderr, code := runSacct(t, "-F", "-o=JobID%.10,JobName%.5")
+		if code != 0 {
+			t.Fatalf("sacct -F -o=JobID%%.10,JobName%%.5 exit=%d stderr=%q\n%s", code, stderr, rightOut)
+		}
+		rightLines := strings.Split(strings.TrimSuffix(rightOut, "\n"), "\n")
+		if len(rightLines) != 3 {
+			t.Fatalf("got %d lines, want 3:\n%s", len(rightLines), rightOut)
+		}
+		wantRightHeader := "     JOBID " + strings.Repeat(" ", wantColWidth-len("JOBNAME")) + "JOBNAME"
+		if strings.TrimRight(rightLines[0], " ") != wantRightHeader {
+			t.Fatalf("right header = %q, want %q", rightLines[0], wantRightHeader)
+		}
+		if rightLines[1] != "      4930 "+longJobName {
+			t.Fatalf("right long row = %q", rightLines[1])
+		}
+		if rightLines[2] != "      4929 "+strings.Repeat(" ", wantColWidth-len(shortJobName))+shortJobName {
+			t.Fatalf("right short row = %q", rightLines[2])
+		}
+
+		standaloneOut, stderr, code := runSacct(t, "-o=JobName%5")
+		if code != 0 {
+			t.Fatalf("standalone sacct -o=JobName%%5 exit=%d stderr=%q\n%s", code, stderr, standaloneOut)
+		}
+		standaloneLines := strings.Split(strings.TrimSpace(standaloneOut), "\n")
+		if strings.TrimSpace(standaloneLines[0]) != "JOBNA" || strings.TrimSpace(standaloneLines[1]) != "very_" {
+			t.Fatalf("standalone sacct -o=JobName%%5 should keep baseline truncation:\n%s", standaloneOut)
+		}
+	})
+
+	t.Run("option values starting with -o= or --format= reach query server verbatim", func(t *testing.T) {
+		out, stderr, code := runSacct(t, "--name", "-o=night", "-o", "JobName")
+		if code != 0 {
+			t.Fatalf("sacct --name -o=night -o JobName exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		req := queryServer.lastRequest()
+		if !slices.Equal(req.GetFilterJobNames(), []string{"-o=night"}) {
+			t.Fatalf("FilterJobNames = %q, want [\"-o=night\"]", req.GetFilterJobNames())
+		}
+		if header := strings.Fields(strings.Split(strings.TrimSpace(out), "\n")[0]); !slices.Equal(header, []string{"JOBNAME"}) {
+			t.Fatalf("header = %v, want [JOBNAME]", header)
+		}
+
+		out, stderr, code = runSacct(t, "--name", "--format=night", "-F", "-o=JobID,JobName")
+		if code != 0 {
+			t.Fatalf("sacct --name --format=night -F -o=JobID,JobName exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		req = queryServer.lastRequest()
+		if !slices.Equal(req.GetFilterJobNames(), []string{"--format=night"}) {
+			t.Fatalf("FilterJobNames = %q, want [\"--format=night\"]", req.GetFilterJobNames())
+		}
+		if !strings.Contains(out, longJobName) {
+			t.Fatalf("expected untruncated job name:\n%s", out)
+		}
+
+		out, stderr, code = runSacct(t, "-FA", "-o=ml", "-o=JobID,Account")
+		if code != 0 {
+			t.Fatalf("sacct -FA -o=ml -o=JobID,Account exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		req = queryServer.lastRequest()
+		if !slices.Equal(req.GetFilterAccounts(), []string{"-o=ml"}) {
+			t.Fatalf("FilterAccounts = %q, want [\"-o=ml\"]", req.GetFilterAccounts())
+		}
+	})
+
 	t.Run("standalone -F uses Slurm NodeList header", func(t *testing.T) {
-		out, err := runSacct(t, "-F")
-		if err != nil {
-			t.Fatalf("sacct -F failed: %v\n%s", err, out)
+		out, stderr, code := runSacct(t, "-F")
+		if code != 0 {
+			t.Fatalf("sacct -F exit=%d stderr=%q\n%s", code, stderr, out)
 		}
 		header := strings.Fields(strings.Split(strings.TrimSpace(out), "\n")[0])
 		if !slices.Contains(header, "NODELIST") || slices.Contains(header, "CRANEDLIST") {
@@ -284,23 +484,46 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 		}
 	})
 
-	t.Run("json preserves Slurm node_list output", func(t *testing.T) {
-		out, err := runSacct(t, "--json")
-		if err != nil {
-			t.Fatalf("sacct --json failed: %v\n%s", err, out)
+	t.Run("json preserves Slurm node_list output standalone and combined", func(t *testing.T) {
+		standaloneJSON, stderr, code := runSacct(t, "--json")
+		if code != 0 {
+			t.Fatalf("sacct --json exit=%d stderr=%q\n%s", code, stderr, standaloneJSON)
 		}
-		if !strings.Contains(out, `"node_list"`) || strings.Contains(out, `"craned_list"`) {
-			t.Fatalf("unexpected sacct --json output:\n%s", out)
+		combinedJSON, stderr, code := runSacct(t, "--json", "-F", "-o", "BadField")
+		if code != 0 {
+			t.Fatalf("sacct --json -F -o BadField exit=%d stderr=%q\n%s", code, stderr, combinedJSON)
+		}
+		if standaloneJSON != combinedJSON {
+			t.Fatalf("combined sacct JSON differs from standalone:\nstandalone:\n%s\ncombined:\n%s",
+				standaloneJSON, combinedJSON)
+		}
+		if !strings.Contains(standaloneJSON, `"node_list"`) || strings.Contains(standaloneJSON, `"craned_list"`) {
+			t.Fatalf("unexpected sacct --json output:\n%s", standaloneJSON)
 		}
 	})
 
-	t.Run("full with invalid format fails explicitly", func(t *testing.T) {
-		out, err := runSacct(t, "-F", "-o", "BadField")
-		if err == nil {
-			t.Fatalf("expected sacct -F -o BadField to fail, got:\n%s", out)
-		}
-		if !strings.Contains(out, "Invalid format specifier") {
-			t.Fatalf("expected invalid format error, got:\n%s", out)
+	t.Run("empty and invalid formats exit with ErrorInvalidFormat", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"-o", ""},
+			{"--format="},
+			{"-o="},
+			{"-F", "-o", ""},
+			{"-F", "--format="},
+			{"-F", "-o="},
+			{"-o", "BadField"},
+			{"-F", "-o", "BadField"},
+		} {
+			out, stderr, code := runSacct(t, args...)
+			if code != util.ErrorInvalidFormat {
+				t.Fatalf("sacct %v exit=%d, want %d (stdout=%q stderr=%q)",
+					args, code, util.ErrorInvalidFormat, out, stderr)
+			}
+			if out != "" {
+				t.Fatalf("sacct %v unexpected stdout: %q", args, out)
+			}
+			if !strings.Contains(stderr, "Invalid format specifier") {
+				t.Fatalf("sacct %v stderr = %q, want Invalid format specifier", args, stderr)
+			}
 		}
 	})
 }
@@ -308,10 +531,21 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 type sacctQueryServer struct {
 	protos.UnimplementedCraneCtldServer
 	reply *protos.QueryJobsInfoReply
+	mu    sync.Mutex
+	req   *protos.QueryJobsInfoRequest
 }
 
-func (s *sacctQueryServer) QueryJobsInfo(_ context.Context, _ *protos.QueryJobsInfoRequest) (*protos.QueryJobsInfoReply, error) {
+func (s *sacctQueryServer) QueryJobsInfo(_ context.Context, req *protos.QueryJobsInfoRequest) (*protos.QueryJobsInfoReply, error) {
+	s.mu.Lock()
+	s.req = req
+	s.mu.Unlock()
 	return s.reply, nil
+}
+
+func (s *sacctQueryServer) lastRequest() *protos.QueryJobsInfoRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.req
 }
 
 type batchSubmissionRecorder struct {
