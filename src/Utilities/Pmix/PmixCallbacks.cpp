@@ -20,15 +20,14 @@
 
 #ifdef HAVE_PMIX
 
+#  include <pmix.h>
+
 #  include "Pmix.h"
 #  include "PmixColl/PmixColl.h"
 #  include "absl/synchronization/blocking_counter.h"
 #  include "crane/Logger.h"
 
 namespace pmix {
-
-// Static member definition.
-size_t PmixServerCallbacks::s_errhandler_ref = 0;
 
 // ── Lifecycle callbacks
 // ───────────────────────────────────────────────────────
@@ -220,12 +219,80 @@ void PmixServerCallbacks::OpCb(pmix_status_t status, void* cbdata) {
   CRANE_DEBUG("OpCb: status={}: {}", status, PMIx_Error_string(status));
 }
 
-void PmixServerCallbacks::ErrHandlerRegCb(pmix_status_t status,
-                                          size_t errhandler_ref,
-                                          void* /*cbdata*/) {
-  if (status == PMIX_SUCCESS) s_errhandler_ref = errhandler_ref;
-  CRANE_DEBUG("ErrHandlerRegCb: status={}, ref={}", status,
-              static_cast<int>(errhandler_ref));
+namespace {
+
+struct EventHandlerResult {
+  absl::BlockingCounter done{1};
+  pmix_status_t status{PMIX_SUCCESS};
+  size_t ref{0};
+};
+
+extern "C" {
+static void EventHandlerOpComplete(pmix_status_t status, void* data) {
+  auto* result = static_cast<EventHandlerResult*>(data);
+  result->status = status;
+  result->done.DecrementCount();
+}
+
+static void EventHandlerRegistered(pmix_status_t status, size_t ref,
+                                   void* data) {
+  static_cast<EventHandlerResult*>(data)->ref = ref;
+  EventHandlerOpComplete(status, data);
+}
+
+static void ErrHandlerWrapper(size_t id, pmix_status_t st,
+                              const pmix_proc_t* src, pmix_info_t inf[],
+                              size_t ni, pmix_info_t* res, size_t nr,
+                              pmix_event_notification_cbfunc_fn_t cb,
+                              void* cd) {
+  pmix::PmixServerCallbacks::ErrHandler(id, st, src, inf, ni, res, nr, cb, cd);
+}
+}  // extern "C"
+
+}  // namespace
+
+std::optional<size_t> PmixServerCallbacks::RegisterErrHandler() {
+  EventHandlerResult result;
+  // A completion callback keeps registration on the PMIx progress thread.
+  auto submit = [&result] {
+    return PMIx_Register_event_handler(nullptr, 0, nullptr, 0,
+                                       ErrHandlerWrapper,
+                                       EventHandlerRegistered, &result);
+  };
+#  if PMIX_VERSION_MAJOR < 4
+  submit();
+#  else
+  const auto rc = submit();
+  if (rc != PMIX_SUCCESS) {
+    CRANE_WARN(
+        "PMIx event registration returned without a handler reference: {}",
+        PMIx_Error_string(rc));
+    return std::nullopt;
+  }
+#  endif
+  result.done.Wait();
+  if (result.status != PMIX_SUCCESS) {
+    CRANE_ERROR("Failed to register PMIx event handler: {}",
+                PMIx_Error_string(result.status));
+    return std::nullopt;
+  }
+  return result.ref;
+}
+
+void PmixServerCallbacks::DeregisterErrHandler(size_t ref) {
+#  if PMIX_VERSION_MAJOR < 4
+  // PMIx 3 returns void and may return before deregistration completes.
+  EventHandlerResult result;
+  PMIx_Deregister_event_handler(ref, EventHandlerOpComplete, &result);
+  result.done.Wait();
+  const auto rc = result.status;
+#  else
+  const auto rc = PMIx_Deregister_event_handler(ref, nullptr, nullptr);
+#  endif
+  if (rc != PMIX_SUCCESS) {
+    CRANE_ERROR("Failed to deregister PMIx event handler: {}",
+                PMIx_Error_string(rc));
+  }
 }
 
 void PmixServerCallbacks::ErrHandler(
@@ -244,7 +311,11 @@ void PmixServerCallbacks::ErrHandler(
         "PMIx error handler invoked: status={}, source=[system/internal]",
         status);
   }
-  PmixServer::GetInstance()->GetCranedClient()->TerminateSteps();
+  // PMIx can deliver a cached event during registration, before Init completes.
+  if (auto* server = PmixServer::GetInstance();
+      server && server->GetCranedClient()) {
+    server->GetCranedClient()->TerminateSteps();
+  }
   // Signal PMIx that this event handler has completed.  Per the PMIx event
   // notification specification this call is mandatory: omitting it permanently
   // blocks the PMIx progress thread and prevents any subsequent event handlers

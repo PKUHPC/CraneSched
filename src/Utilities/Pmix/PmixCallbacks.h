@@ -20,6 +20,8 @@
 
 #ifdef HAVE_PMIX
 #  include <pmix_server.h>
+
+#  include <optional>
 #endif
 
 #include "PmixCommon.h"
@@ -31,11 +33,6 @@ namespace pmix {
 /**
  * PmixServerCallbacks holds the actual C++ logic for all PMIx server module
  * callbacks and internal async callbacks.
- *
- * The thin extern "C" wrapper functions in Pmix.cpp forward every PMIx C
- * callback to a corresponding static method here.  This keeps the ABI boundary
- * (extern "C") as a one-liner per callback while all real logic lives in a
- * proper C++ class that can be unit-tested and extended freely.
  *
  * All methods that need server state reach it via PmixServer::GetInstance().
  */
@@ -103,17 +100,14 @@ class PmixServerCallbacks {
 
   static void OpCb(pmix_status_t status, void* cbdata);
 
-  static void ErrHandlerRegCb(pmix_status_t status, size_t errhandler_ref,
-                              void* cbdata);
+  static std::optional<size_t> RegisterErrHandler();
+  static void DeregisterErrHandler(size_t ref);
 
   static void ErrHandler(size_t evhdlr_registration_id, pmix_status_t status,
                          const pmix_proc_t* source, pmix_info_t info[],
                          size_t ninfo, pmix_info_t* results, size_t nresults,
                          pmix_event_notification_cbfunc_fn_t cbfunc,
                          void* cbdata);
-
-  // Stored so we can deregister the error handler on shutdown.
-  static size_t s_errhandler_ref;
 };
 
 #endif  // HAVE_PMIX
