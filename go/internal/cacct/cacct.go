@@ -986,10 +986,23 @@ func FormatData(items []*JobOrStep) (header []string, tableData [][]string, err 
 	return header, tableData, nil
 }
 
+// maxLineDisplayWidth returns the widest line's terminal display width in s,
+// matching tablewriter's newline splitting when auto-wrap is disabled.
+func maxLineDisplayWidth(s string) int {
+	maxWidth := 0
+	for _, line := range strings.Split(s, "\n") {
+		if w := tablewriter.DisplayWidth(line); w > maxWidth {
+			maxWidth = w
+		}
+	}
+	return maxWidth
+}
+
 // formatTableMinWidth pads columns with explicit widths without truncating
 // headers or cells. Each explicit width acts as a minimum column width,
-// expanding to fit the widest visible entry in that column while preserving
-// left or right alignment.
+// expanding to fit the widest visible line in that column while preserving
+// left or right alignment on every line and keeping multi-line rows aligned
+// across columns.
 func formatTableMinWidth(tableOutputWidth []int, tableHeader []string,
 	tableData [][]string, includeHeader bool, rightAlign []bool) ([]string, [][]string) {
 	colWidth := make([]int, len(tableOutputWidth))
@@ -1001,13 +1014,13 @@ func formatTableMinWidth(tableOutputWidth []int, tableHeader []string,
 		}
 		width := minWidth
 		if includeHeader && j < len(tableHeader) {
-			if w := tablewriter.DisplayWidth(tableHeader[j]); w > width {
+			if w := maxLineDisplayWidth(tableHeader[j]); w > width {
 				width = w
 			}
 		}
 		for _, row := range tableData {
 			if j < len(row) {
-				if w := tablewriter.DisplayWidth(row[j]); w > width {
+				if w := maxLineDisplayWidth(row[j]); w > width {
 					width = w
 				}
 			}
@@ -1015,15 +1028,26 @@ func formatTableMinWidth(tableOutputWidth []int, tableHeader []string,
 		colWidth[j] = width
 	}
 
-	padCell := func(s string, width int, right bool) string {
-		padLength := width - tablewriter.DisplayWidth(s)
+	padLine := func(line string, width int, right bool) string {
+		padLength := width - tablewriter.DisplayWidth(line)
 		if padLength <= 0 {
-			return s
+			return line
 		}
 		if right {
-			return strings.Repeat(" ", padLength) + s
+			return strings.Repeat(" ", padLength) + line
 		}
-		return s + strings.Repeat(" ", padLength)
+		return line + strings.Repeat(" ", padLength)
+	}
+
+	padCell := func(s string, width int, right bool) string {
+		if !strings.Contains(s, "\n") {
+			return padLine(s, width, right)
+		}
+		lines := strings.Split(s, "\n")
+		for idx, line := range lines {
+			lines[idx] = padLine(line, width, right)
+		}
+		return strings.Join(lines, "\n")
 	}
 
 	if includeHeader {
@@ -1035,11 +1059,23 @@ func formatTableMinWidth(tableOutputWidth []int, tableHeader []string,
 		}
 	}
 	for i, row := range tableData {
+		maxLines := 1
+		for _, cell := range row {
+			if lineCount := strings.Count(cell, "\n") + 1; lineCount > maxLines {
+				maxLines = lineCount
+			}
+		}
 		for j, cell := range row {
+			if maxLines > 1 {
+				if missing := maxLines - (strings.Count(cell, "\n") + 1); missing > 0 {
+					cell += strings.Repeat("\n", missing)
+				}
+			}
 			if j < len(colWidth) && colWidth[j] != -1 {
 				right := j < len(rightAlign) && rightAlign[j]
-				tableData[i][j] = padCell(cell, colWidth[j], right)
+				cell = padCell(cell, colWidth[j], right)
 			}
+			tableData[i][j] = cell
 		}
 	}
 	return tableHeader, tableData

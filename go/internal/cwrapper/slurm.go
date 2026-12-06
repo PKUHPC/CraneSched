@@ -35,6 +35,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -133,6 +134,12 @@ func sacct() *cobra.Command {
 	return cmd
 }
 
+var sacctLongFlagAliases = map[string]string{
+	"jobs":      "job",
+	"starttime": "start-time",
+	"endtime":   "end-time",
+}
+
 func normalizeSacctArgs(args []string) []string {
 	convertedArgs := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
@@ -152,39 +159,27 @@ func normalizeSacctArgs(args []string) []string {
 				}
 				continue
 			}
-			switch arg {
-			case "--verbose":
+			if arg == "--verbose" {
 				log.Warning("The feature --verbose/-v is not yet supported by Crane, the use is ignored.")
-			case "--jobs":
-				convertedArgs = append(convertedArgs, "--job")
-				if i+1 < len(args) {
-					convertedArgs = append(convertedArgs, args[i+1])
-					i++
-				}
-			case "--starttime":
-				convertedArgs = append(convertedArgs, "--start-time")
-				if i+1 < len(args) {
-					convertedArgs = append(convertedArgs, args[i+1])
-					i++
-				}
-			case "--endtime":
-				convertedArgs = append(convertedArgs, "--end-time")
-				if i+1 < len(args) {
-					convertedArgs = append(convertedArgs, args[i+1])
-					i++
-				}
-			case "--format":
+				continue
+			}
+			if arg == "--format" {
 				convertedArgs = append(convertedArgs, arg)
 				if i+1 < len(args) {
 					convertedArgs = append(convertedArgs, convertSacctFormat(args[i+1]))
 					i++
 				}
-			default:
-				convertedArgs = append(convertedArgs, arg)
-				if flag := lookupCacctFlag(arg[2:]); flag != nil && flag.NoOptDefVal == "" && i+1 < len(args) {
-					convertedArgs = append(convertedArgs, args[i+1])
-					i++
-				}
+				continue
+			}
+			flagName := arg[2:]
+			if canonical, ok := sacctLongFlagAliases[flagName]; ok {
+				flagName = canonical
+				arg = "--" + canonical
+			}
+			convertedArgs = append(convertedArgs, arg)
+			if flag := lookupCacctFlag(flagName); flag != nil && flag.NoOptDefVal == "" && i+1 < len(args) {
+				convertedArgs = append(convertedArgs, args[i+1])
+				i++
 			}
 			continue
 		}
@@ -257,10 +252,14 @@ func lookupCacctFlag(name string) *pflag.Flag {
 }
 
 func lookupCacctShorthand(ch byte) *pflag.Flag {
-	if flag := cacct.RootCmd.Flags().ShorthandLookup(string(ch)); flag != nil {
+	if ch >= utf8.RuneSelf {
+		return nil
+	}
+	name := string(ch)
+	if flag := cacct.RootCmd.Flags().ShorthandLookup(name); flag != nil {
 		return flag
 	}
-	return cacct.RootCmd.PersistentFlags().ShorthandLookup(string(ch))
+	return cacct.RootCmd.PersistentFlags().ShorthandLookup(name)
 }
 
 var sacctFormatSpecRegex = regexp.MustCompile(`%\.?\d*[a-zA-Z]`)

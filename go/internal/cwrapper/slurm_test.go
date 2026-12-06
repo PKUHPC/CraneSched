@@ -240,6 +240,26 @@ func TestNormalizeSacctArgsRespectsOptionBoundaries(t *testing.T) {
 			args: []string{"-F", "-oJobID,JobName"},
 			want: []string{"-F", "-oJobID,JobName"},
 		},
+		{
+			name: "preserves double dash when passed as option value",
+			args: []string{"--name", "--", "-o=JobID,State"},
+			want: []string{"--name", "--", "-o=%JobID %State"},
+		},
+		{
+			name: "forwards non-ASCII short options without panicking",
+			args: []string{"-中", "-F中", "-é", "-Fé", string([]byte{'-', 0xff}), "-o=JobID"},
+			want: []string{"-中", "-F中", "-é", "-Fé", string([]byte{'-', 0xff}), "-o=%JobID"},
+		},
+		{
+			name: "preserves non-ASCII values for value-taking options",
+			args: []string{"-A中", "-A", "-中", "--name", "-é", "-o=JobID"},
+			want: []string{"-A中", "-A", "-中", "--name", "-é", "-o=%JobID"},
+		},
+		{
+			name: "handles long alias without trailing value",
+			args: []string{"--jobs"},
+			want: []string{"--job"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -308,7 +328,33 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 			},
 		},
 	}
-	queryServer := &sacctQueryServer{reply: reply}
+	multilineReply := &protos.QueryJobsInfoReply{
+		Ok: true,
+		JobInfoList: []*protos.JobInfo{
+			{
+				JobId:           5100,
+				Name:            "multiline",
+				Account:         "ml",
+				Status:          protos.JobStatus_Failed,
+				ExtraAttr:       fmt.Sprintf(`{"comment":%q}`, "训练甲\n\nb"),
+				QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+			},
+			{
+				JobId:           5099,
+				Name:            "multiline",
+				Account:         "ml",
+				Status:          protos.JobStatus_Running,
+				ExtraAttr:       fmt.Sprintf(`{"comment":%q}`, "ok"),
+				QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+			},
+		},
+	}
+	queryServer := &sacctQueryServer{
+		reply: reply,
+		repliesByName: map[string]*protos.QueryJobsInfoReply{
+			"multiline": multilineReply,
+		},
+	}
 	server := grpc.NewServer()
 	protos.RegisterCraneCtldServer(server, queryServer)
 	serveDone := make(chan error, 1)
@@ -468,6 +514,104 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 		if !slices.Equal(req.GetFilterAccounts(), []string{"-o=ml"}) {
 			t.Fatalf("FilterAccounts = %q, want [\"-o=ml\"]", req.GetFilterAccounts())
 		}
+
+		out, stderr, code = runSacct(t, "--name", "--", "-o=JobID")
+		if code != 0 {
+			t.Fatalf("sacct --name -- -o=JobID exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		req = queryServer.lastRequest()
+		if !slices.Equal(req.GetFilterJobNames(), []string{"--"}) {
+			t.Fatalf("FilterJobNames = %q, want [\"--\"]", req.GetFilterJobNames())
+		}
+
+		out, stderr, code = runSacct(t, "-A中", "--name", "-中", "-o=JobID")
+		if code != 0 {
+			t.Fatalf("sacct -A中 --name -中 -o=JobID exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		req = queryServer.lastRequest()
+		if !slices.Equal(req.GetFilterAccounts(), []string{"中"}) || !slices.Equal(req.GetFilterJobNames(), []string{"-中"}) {
+			t.Fatalf("FilterAccounts=%q FilterJobNames=%q, want [\"中\"] and [\"-中\"]",
+				req.GetFilterAccounts(), req.GetFilterJobNames())
+		}
+	})
+
+	t.Run("non-ASCII short options return normal flag errors without panicking", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"-中"},
+			{"-F中"},
+			{"-é"},
+			{"-F", "-中", "-o=JobID"},
+		} {
+			out, stderr, code := runSacct(t, args...)
+			if code != util.ErrorGeneric {
+				t.Fatalf("sacct %v exit=%d, want %d (stdout=%q stderr=%q)",
+					args, code, util.ErrorGeneric, out, stderr)
+			}
+			if out != "" {
+				t.Fatalf("sacct %v unexpected stdout: %q", args, out)
+			}
+			if !strings.Contains(stderr, "unknown shorthand flag") || strings.Contains(stderr, "panic") {
+				t.Fatalf("sacct %v unexpected stderr: %q", args, stderr)
+			}
+		}
+
+		for _, args := range [][]string{
+			{"--", "-o=JobID"},
+			{"--", "-中"},
+		} {
+			out, stderr, code := runSacct(t, args...)
+			if code != util.ErrorGeneric || out != "" || !strings.Contains(stderr, "accepts 0 arg(s)") {
+				t.Fatalf("sacct %v exit=%d stdout=%q stderr=%q", args, code, out, stderr)
+			}
+		}
+	})
+
+	t.Run("full with multiline comments aligns single and multi-column unicode output", func(t *testing.T) {
+		out, stderr, code := runSacct(t, "--name", "multiline", "-n", "-F", "-o=Comment%.8")
+		if code != 0 || stderr != "" {
+			t.Fatalf("sacct -n -F -o=Comment%%.8 exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		wantSingleRight := "  训练甲\n        \n       b\n      ok\n"
+		if out != wantSingleRight {
+			t.Fatalf("sacct single right multiline mismatch:\ngot:  %q\nwant: %q", out, wantSingleRight)
+		}
+
+		out, stderr, code = runSacct(t, "--name", "multiline", "-n", "-F", "-o=Comment%8")
+		if code != 0 || stderr != "" {
+			t.Fatalf("sacct -n -F -o=Comment%%8 exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		wantSingleLeft := "训练甲  \n        \nb       \nok      \n"
+		if out != wantSingleLeft {
+			t.Fatalf("sacct single left multiline mismatch:\ngot:  %q\nwant: %q", out, wantSingleLeft)
+		}
+
+		out, stderr, code = runSacct(t, "--name", "multiline", "-F", "-o=JobID,Comment%.8,State")
+		if code != 0 || stderr != "" {
+			t.Fatalf("sacct -F -o=JobID,Comment%%.8,State exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		wantMulti := "" +
+			"JOBID  COMMENT STATE   \n" +
+			"5100    训练甲 Failed \n" +
+			"                      \n" +
+			"             b        \n" +
+			"5099        ok Running\n"
+		if out != wantMulti {
+			t.Fatalf("sacct multi-column multiline mismatch:\ngot:  %q\nwant: %q", out, wantMulti)
+		}
+
+		out, stderr, code = runSacct(t, "--name", "multiline", "-n", "-F", "-o=JobID%6,Comment%8,State%.6")
+		if code != 0 || stderr != "" {
+			t.Fatalf("sacct -n -F -o=JobID%%6,Comment%%8,State%%.6 exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		// "Running" has width 7 (> 6), so %.6 expands to 7 (" Failed" and "Running").
+		wantMultiNoHeader := "" +
+			"5100   训练甲    Failed\n" +
+			"                       \n" +
+			"       b               \n" +
+			"5099   ok       Running\n"
+		if out != wantMultiNoHeader {
+			t.Fatalf("sacct multi-column noheader multiline mismatch:\ngot:  %q\nwant: %q", out, wantMultiNoHeader)
+		}
 	})
 
 	t.Run("standalone -F uses Slurm NodeList header", func(t *testing.T) {
@@ -530,15 +674,21 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 
 type sacctQueryServer struct {
 	protos.UnimplementedCraneCtldServer
-	reply *protos.QueryJobsInfoReply
-	mu    sync.Mutex
-	req   *protos.QueryJobsInfoRequest
+	reply         *protos.QueryJobsInfoReply
+	repliesByName map[string]*protos.QueryJobsInfoReply
+	mu            sync.Mutex
+	req           *protos.QueryJobsInfoRequest
 }
 
 func (s *sacctQueryServer) QueryJobsInfo(_ context.Context, req *protos.QueryJobsInfoRequest) (*protos.QueryJobsInfoReply, error) {
 	s.mu.Lock()
 	s.req = req
 	s.mu.Unlock()
+	if len(req.GetFilterJobNames()) == 1 {
+		if r, ok := s.repliesByName[req.GetFilterJobNames()[0]]; ok {
+			return r, nil
+		}
+	}
 	return s.reply, nil
 }
 

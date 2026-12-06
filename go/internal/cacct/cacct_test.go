@@ -529,6 +529,152 @@ func TestWriteQueryReplyDefaultFullAndFormatModes(t *testing.T) {
 				t.Fatalf("empty reply header = %q, want %q", got, "JOBNAME")
 			}
 		})
+
+		t.Run("multiline comments preserve content, min width, and alignment", func(t *testing.T) {
+			makeReply := func(jobs ...*protos.JobInfo) *protos.QueryJobsInfoReply {
+				return &protos.QueryJobsInfoReply{Ok: true, JobInfoList: jobs}
+			}
+			jobWithComment := func(id uint32, account, comment string, status protos.JobStatus) *protos.JobInfo {
+				return &protos.JobInfo{
+					JobId:           id,
+					Name:            "ml",
+					Account:         account,
+					Status:          status,
+					ExtraAttr:       fmt.Sprintf(`{"comment":%q}`, comment),
+					QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+				}
+			}
+
+			tests := []struct {
+				name     string
+				format   string
+				noHeader bool
+				reply    *protos.QueryJobsInfoReply
+				want     string
+			}{
+				{
+					name:     "single column noheader right-aligned",
+					format:   "%.8k",
+					noHeader: true,
+					reply:    makeReply(jobWithComment(4930, "ml", "alpha\nb", protos.JobStatus_Failed)),
+					want:     "   alpha\n       b\n",
+				},
+				{
+					name:     "single column noheader left-aligned",
+					format:   "%8k",
+					noHeader: true,
+					reply:    makeReply(jobWithComment(4930, "ml", "alpha\nb", protos.JobStatus_Failed)),
+					want:     "alpha   \nb       \n",
+				},
+				{
+					name:     "single column with header expands to header width when min smaller",
+					format:   "%.5k",
+					noHeader: false,
+					reply:    makeReply(jobWithComment(4930, "ml", "alpha\nb", protos.JobStatus_Failed)),
+					want:     "COMMENT \n  alpha\n      b\n",
+				},
+				{
+					name:     "single column noheader honors min width without header inflation",
+					format:   "%.5k",
+					noHeader: true,
+					reply:    makeReply(jobWithComment(4930, "ml", "alpha\nb", protos.JobStatus_Failed)),
+					want:     "alpha\n    b\n",
+				},
+				{
+					name:     "unicode wide chars and middle empty line right-aligned noheader",
+					format:   "%.8k",
+					noHeader: true,
+					reply:    makeReply(jobWithComment(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed)),
+					want:     "  训练甲\n        \n       b\n",
+				},
+				{
+					name:     "unicode wide chars and middle empty line left-aligned noheader",
+					format:   "%8k",
+					noHeader: true,
+					reply:    makeReply(jobWithComment(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed)),
+					want:     "训练甲  \n        \nb       \n",
+				},
+				{
+					name:     "unicode wide line wider than min width expands right-aligned column",
+					format:   "%.5k",
+					noHeader: true,
+					reply:    makeReply(jobWithComment(4930, "ml", "训练甲\nb", protos.JobStatus_Failed)),
+					want:     "训练甲\n     b\n",
+				},
+				{
+					name:     "leading and trailing empty lines preserved and padded",
+					format:   "%.6k",
+					noHeader: true,
+					reply:    makeReply(jobWithComment(4930, "ml", "\nab\n", protos.JobStatus_Failed)),
+					want:     "      \n    ab\n      \n",
+				},
+				{
+					name:     "multi-column right-aligned comment keeps alignment across columns with header",
+					format:   "%j %.8k %t",
+					noHeader: false,
+					reply: makeReply(
+						jobWithComment(4930, "ml", "alpha\n\nb", protos.JobStatus_Failed),
+						jobWithComment(4929, "ml", "ok", protos.JobStatus_Running),
+					),
+					want: "" +
+						"JOBID  COMMENT STATE   \n" +
+						"4930     alpha Failed \n" +
+						"                      \n" +
+						"             b        \n" +
+						"4929        ok Running\n",
+				},
+				{
+					name:     "multi-column left-aligned unicode comment with explicit widths and noheader",
+					format:   "%6j %8k %.6t",
+					noHeader: true,
+					reply:    makeReply(jobWithComment(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed)),
+					want: "" +
+						"4930   训练甲   Failed\n" +
+						"                      \n" +
+						"       b              \n",
+				},
+				{
+					name:     "multi-column natural width comment stays aligned without separator drift",
+					format:   "%j %k %t",
+					noHeader: false,
+					reply: makeReply(
+						jobWithComment(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed),
+						jobWithComment(4929, "ml", "ok", protos.JobStatus_Running),
+					),
+					want: "" +
+						"JOBID COMMENT STATE   \n" +
+						"4930  训练甲  Failed \n" +
+						"                     \n" +
+						"      b              \n" +
+						"4929  ok      Running\n",
+				},
+				{
+					name:     "multi-column empty leading column and single-char separator keep alignment without header",
+					format:   "%a|%.8k|%t",
+					noHeader: true,
+					reply:    makeReply(jobWithComment(4930, "", "alpha\nb", protos.JobStatus_Failed)),
+					want: "" +
+						"|   alpha|Failed\n" +
+						"        b       \n",
+				},
+			}
+
+			for _, tc := range tests {
+				t.Run(tc.name, func(t *testing.T) {
+					resetCacctOutputFlags(t)
+					FlagFull = true
+					FlagNoHeader = tc.noHeader
+					FlagFormat = tc.format
+					var stdout, stderr bytes.Buffer
+					if err := writeQueryReply(tc.reply, &stdout, &stderr, true); err != nil {
+						t.Fatalf("writeQueryReply failed: %v", err)
+					}
+					if stdout.String() != tc.want {
+						t.Fatalf("output mismatch:\ngot:\n%q\nwant:\n%q", stdout.String(), tc.want)
+					}
+				})
+			}
+		})
 	})
 
 	t.Run("standalone explicit width keeps baseline truncation behavior", func(t *testing.T) {
@@ -644,8 +790,34 @@ func TestCacctCLIFullAndFormatCombinations(t *testing.T) {
 		PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn002"},
 		QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
 	})
+	multilineReply := &protos.QueryJobsInfoReply{
+		Ok: true,
+		JobInfoList: []*protos.JobInfo{
+			{
+				JobId:           5100,
+				Name:            "multiline",
+				Account:         "ml",
+				Status:          protos.JobStatus_Failed,
+				ExtraAttr:       fmt.Sprintf(`{"comment":%q}`, "训练甲\n\nb"),
+				QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+			},
+			{
+				JobId:           5099,
+				Name:            "multiline",
+				Account:         "ml",
+				Status:          protos.JobStatus_Running,
+				ExtraAttr:       fmt.Sprintf(`{"comment":%q}`, "ok"),
+				QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+			},
+		},
+	}
 	server := grpc.NewServer()
-	protos.RegisterCraneCtldServer(server, &mockAccountingServer{reply: reply})
+	protos.RegisterCraneCtldServer(server, &mockAccountingServer{
+		reply: reply,
+		repliesByName: map[string]*protos.QueryJobsInfoReply{
+			"multiline": multilineReply,
+		},
+	})
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve(listener) }()
 	t.Cleanup(func() {
@@ -778,6 +950,40 @@ func TestCacctCLIFullAndFormatCombinations(t *testing.T) {
 		}
 	})
 
+	t.Run("full with multiline comments preserves unicode width, empty lines, and multi-column alignment", func(t *testing.T) {
+		out, stderr, code := runCLI(t, "--name", "multiline", "-NF", "-o", "%.8k")
+		if code != 0 || stderr != "" {
+			t.Fatalf("cacct -NF -o %%.8k exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		wantSingleRight := "  训练甲\n        \n       b\n      ok\n"
+		if out != wantSingleRight {
+			t.Fatalf("single right-aligned multiline mismatch:\ngot:  %q\nwant: %q", out, wantSingleRight)
+		}
+
+		out, stderr, code = runCLI(t, "--name", "multiline", "-NF", "-o", "%8k")
+		if code != 0 || stderr != "" {
+			t.Fatalf("cacct -NF -o %%8k exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		wantSingleLeft := "训练甲  \n        \nb       \nok      \n"
+		if out != wantSingleLeft {
+			t.Fatalf("single left-aligned multiline mismatch:\ngot:  %q\nwant: %q", out, wantSingleLeft)
+		}
+
+		out, stderr, code = runCLI(t, "--name", "multiline", "-F", "-o", "%j %.8k %t")
+		if code != 0 || stderr != "" {
+			t.Fatalf("cacct -F -o %%j %%.8k %%t exit=%d stderr=%q\n%s", code, stderr, out)
+		}
+		wantMulti := "" +
+			"JOBID  COMMENT STATE   \n" +
+			"5100    训练甲 Failed \n" +
+			"                      \n" +
+			"             b        \n" +
+			"5099        ok Running\n"
+		if out != wantMulti {
+			t.Fatalf("multi-column multiline mismatch:\ngot:  %q\nwant: %q", out, wantMulti)
+		}
+	})
+
 	t.Run("standalone empty format matches default output and exits 0", func(t *testing.T) {
 		defOut, defErr, defCode := runCLI(t)
 		if defCode != 0 || defErr != "" {
@@ -876,9 +1082,15 @@ func TestCacctCLICommandProcess(t *testing.T) {
 
 type mockAccountingServer struct {
 	protos.UnimplementedCraneCtldServer
-	reply *protos.QueryJobsInfoReply
+	reply         *protos.QueryJobsInfoReply
+	repliesByName map[string]*protos.QueryJobsInfoReply
 }
 
-func (s *mockAccountingServer) QueryJobsInfo(_ context.Context, _ *protos.QueryJobsInfoRequest) (*protos.QueryJobsInfoReply, error) {
+func (s *mockAccountingServer) QueryJobsInfo(_ context.Context, req *protos.QueryJobsInfoRequest) (*protos.QueryJobsInfoReply, error) {
+	if len(req.GetFilterJobNames()) == 1 {
+		if r, ok := s.repliesByName[req.GetFilterJobNames()[0]]; ok {
+			return r, nil
+		}
+	}
 	return s.reply, nil
 }
