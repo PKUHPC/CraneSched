@@ -36,6 +36,11 @@ void CranedMetaContainer::CranedUp(
     g_plugin_client->RegisterCranedHookAsync(craned_id, interfaces);
   }
 
+  std::vector<NumaNodeInfo> numa_nodes;
+  numa_nodes.reserve(remote_meta.node_topo_info().numa_nodes_size());
+  for (const auto& node : remote_meta.node_topo_info().numa_nodes())
+    numa_nodes.emplace_back(node);
+
   auto& part_ids = craned_id_part_ids_map_.at(craned_id);
 
   std::vector<util::Synchronized<PartitionMeta>::ExclusivePtr> part_meta_ptrs;
@@ -73,6 +78,7 @@ void CranedMetaContainer::CranedUp(
     }
     node_meta->static_meta.node_topo_info.sockets = reported;
   }
+  node_meta->static_meta.node_topo_info.numa_nodes = std::move(numa_nodes);
   for (auto& partition_meta : part_meta_ptrs) {
     PartitionGlobalMeta& part_global_meta =
         partition_meta->partition_global_meta;

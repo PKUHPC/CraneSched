@@ -781,6 +781,17 @@ void CpuSet::SetToZero() {
 
 bool CpuSet::IsInteger() const { return !core_ids.empty(); }
 
+NumaNodeInfo::NumaNodeInfo(const crane::grpc::NumaNodeInfo& rhs)
+    : numa_id(rhs.numa_id()),
+      cpu_ids(rhs.cpu_ids().begin(), rhs.cpu_ids().end()) {}
+
+NumaNodeInfo::operator crane::grpc::NumaNodeInfo() const {
+  crane::grpc::NumaNodeInfo result;
+  result.set_numa_id(numa_id);
+  result.mutable_cpu_ids()->Assign(cpu_ids.begin(), cpu_ids.end());
+  return result;
+}
+
 // ==================== ResourceInNodeV3 ====================
 
 ResourceInNodeV3& ResourceInNodeV3::operator+=(const ResourceInNodeV3& rhs) {

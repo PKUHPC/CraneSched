@@ -111,6 +111,9 @@ std::expected<std::vector<gid_t>, std::string> ReconcileGroups(
 
 bool GetNodeInfo(NodeSpecInfo* info);
 
+std::expected<std::vector<NumaNodeInfo>, std::string> GetNumaTopology(
+    const std::filesystem::path& node_sysfs_path = "/sys/devices/system/node");
+
 bool DeleteFile(std::string const& p);
 
 bool DeleteFolders(std::string const& p);

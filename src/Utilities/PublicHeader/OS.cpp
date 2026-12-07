@@ -19,6 +19,7 @@
 #include "crane/OS.h"
 
 #include <absl/cleanup/cleanup.h>
+#include <absl/strings/ascii.h>
 #include <absl/strings/numbers.h>
 #include <grp.h>
 #include <poll.h>
@@ -32,6 +33,7 @@
 #include <charconv>
 #include <cstring>
 #include <format>
+#include <fstream>
 #include <future>
 #include <string>
 #include <unordered_set>
@@ -190,6 +192,57 @@ bool GetNodeInfo(NodeSpecInfo* info) {
   info->memory_gb = mem_gb;
 
   return true;
+}
+
+std::expected<std::vector<NumaNodeInfo>, std::string> GetNumaTopology(
+    const std::filesystem::path& node_sysfs_path) {
+  auto read_ids = [](const std::filesystem::path& path)
+      -> std::expected<std::set<uint32_t>, std::string> {
+    std::ifstream file(path);
+    std::string line;
+    if (!std::getline(file, line) || file.bad())
+      return std::unexpected(std::format("Cannot read {}", path.string()));
+
+    std::set<uint32_t> ids;
+    std::string_view list = absl::StripAsciiWhitespace(line);
+    if (list.empty()) return ids;
+
+    for (std::string_view range : absl::StrSplit(list, ',')) {
+      const size_t dash = range.find('-');
+      uint32_t first, last;
+      if (!absl::SimpleAtoi(range.substr(0, dash), &first))
+        return std::unexpected(
+            std::format("Invalid ID list in {}: {}", path.string(), line));
+      last = first;
+      if (dash != std::string_view::npos &&
+          (!absl::SimpleAtoi(range.substr(dash + 1), &last) || first > last))
+        return std::unexpected(
+            std::format("Invalid ID list in {}: {}", path.string(), line));
+      for (uint32_t id = first;; ++id) {
+        ids.insert(id);
+        if (id == last) break;
+      }
+    }
+    return ids;
+  };
+
+  auto node_ids = read_ids(node_sysfs_path / "online");
+  if (!node_ids) return std::unexpected(node_ids.error());
+  if (node_ids->empty())
+    return std::unexpected(
+        std::format("No online NUMA nodes in {}", node_sysfs_path.string()));
+
+  std::vector<NumaNodeInfo> nodes;
+  nodes.reserve(node_ids->size());
+  for (uint32_t node_id : *node_ids) {
+    auto cpu_ids =
+        read_ids(node_sysfs_path / std::format("node{}", node_id) / "cpulist");
+    if (!cpu_ids) return std::unexpected(cpu_ids.error());
+    auto& node = nodes.emplace_back();
+    node.numa_id = node_id;
+    node.cpu_ids = std::move(*cpu_ids);
+  }
+  return nodes;
 }
 
 bool DeleteFile(std::string const& p) {

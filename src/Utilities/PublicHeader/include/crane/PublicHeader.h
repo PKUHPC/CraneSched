@@ -590,6 +590,15 @@ struct CpuSet {
   bool IsInteger() const;
 };
 
+struct NumaNodeInfo {
+  NumaNodeInfo() = default;
+  explicit NumaNodeInfo(const crane::grpc::NumaNodeInfo& rhs);
+  explicit operator crane::grpc::NumaNodeInfo() const;
+
+  uint32_t numa_id{0};
+  std::set<uint32_t> cpu_ids;
+};
+
 /// @brief Physical CPU topology of a node, shared between CraneCtld and Craned.
 struct NodeTopoInfo {
   uint32_t boards{1};
@@ -597,6 +606,7 @@ struct NodeTopoInfo {
   uint32_t cores_per_socket{1};
   uint32_t threads_per_core{1};
   uint32_t total_cpus{0};
+  std::vector<NumaNodeInfo> numa_nodes;
 };
 
 // ResourceInNodeV3: Execution phase resource tracking for a single node
