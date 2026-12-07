@@ -112,11 +112,13 @@ class CriClient {
   // Returns std::nullopt when RuntimeConfig is UNIMPLEMENTED (e.g. containerd
   // 1.7) or omits Linux runtime configuration.
   CraneExpectedRich<std::optional<api::CgroupDriver>> GetCgroupDriver() const;
+  CraneExpectedRich<void> CheckCgroupDriver() const;
   void RuntimeConfig() const;
 
   static std::optional<std::pair<uint32_t, uint32_t>>
   ParseRuntimeVersionMajorMinor(std::string_view version);
   static bool IsRuntimeVersionSupported(std::string_view version);
+  static bool IsCgroupDriverSupported(api::CgroupDriver driver);
 
   // Pod
   CraneExpectedRich<std::string> RunPodSandbox(

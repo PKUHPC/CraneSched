@@ -1325,6 +1325,10 @@ class ContainerCgroupConfigTest : public ::testing::Test {
     dir_ = pattern;
     g_config.JobName = "cg-job";
     g_config.CranedIdOfThisNode = "node01";
+    const PasswordEntry pwd(getuid());
+    ASSERT_TRUE(pwd.Valid());
+    pod_meta_.set_run_as_user(pwd.Uid());
+    pod_meta_.set_run_as_group(pwd.Gid());
   }
 
   void TearDown() override {

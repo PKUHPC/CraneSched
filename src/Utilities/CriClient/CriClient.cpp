@@ -215,6 +215,10 @@ bool CriClient::IsRuntimeVersionSupported(std::string_view version) {
          (major == kCriMinRuntimeMajor && minor >= kCriMinRuntimeMinor);
 }
 
+bool CriClient::IsCgroupDriverSupported(api::CgroupDriver driver) {
+  return driver == api::CgroupDriver::CGROUPFS;
+}
+
 CraneExpectedRich<std::optional<api::CgroupDriver>> CriClient::GetCgroupDriver()
     const {
   using api::RuntimeConfigRequest;
@@ -252,6 +256,31 @@ CraneExpectedRich<std::optional<api::CgroupDriver>> CriClient::GetCgroupDriver()
 #endif
 
   return std::optional<api::CgroupDriver>{cg};
+}
+
+CraneExpectedRich<void> CriClient::CheckCgroupDriver() const {
+  auto cgroup_driver = GetCgroupDriver();
+  if (!cgroup_driver.has_value()) {
+    return std::unexpected(cgroup_driver.error());
+  }
+  if (!cgroup_driver->has_value()) {
+    CRANE_WARN(
+        "CRI runtime did not report a Linux cgroup driver; ensure it uses "
+        "cgroupfs so container jobs run under CraneSched cgroups.");
+    return {};
+  }
+  if (!IsCgroupDriverSupported(**cgroup_driver)) {
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CRI_GENERIC,
+        std::format(
+            "Container runtime cgroup driver '{}' is unsupported; CraneSched "
+            "requires cgroupfs (SystemdCgroup = false for containerd or "
+            "cgroup_manager = \"cgroupfs\" for CRI-O).",
+            api::CgroupDriver_Name(**cgroup_driver))));
+  }
+  CRANE_INFO("CRI runtime cgroup driver: {}",
+             api::CgroupDriver_Name(**cgroup_driver));
+  return {};
 }
 
 void CriClient::RuntimeConfig() const {
