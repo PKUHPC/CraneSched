@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type slurmNodesOutput struct {
@@ -45,6 +46,10 @@ type slurmNodeInfo struct {
 	SystemBootTime  json.RawMessage `json:"system_boot_time,omitempty"`
 	LastBusyTime    json.RawMessage `json:"last_busy_time,omitempty"`
 	NodeTopoInfo    json.RawMessage `json:"node_topo_info,omitempty"`
+	StateReason     string          `json:"state_reason,omitempty"`
+	StateReasonUid  *uint32         `json:"state_reason_uid,omitempty"`
+	StateReasonTime json.RawMessage `json:"state_reason_time,omitempty"`
+	Outage          json.RawMessage `json:"outage,omitempty"`
 }
 
 type slurmReservationsOutput struct {
@@ -104,21 +109,19 @@ func newSlurmNodeInfo(node *protos.CranedInfo) (slurmNodeInfo, error) {
 	if err != nil {
 		return slurmNodeInfo{}, err
 	}
-	slurmdStartTime, err := util.MarshalSlurmProtoField("node.slurmd_start_time", node.CranedStartTime)
-	if err != nil {
-		return slurmNodeInfo{}, err
-	}
-	systemBootTime, err := util.MarshalSlurmProtoField("node.system_boot_time", node.SystemBootTime)
-	if err != nil {
-		return slurmNodeInfo{}, err
-	}
-	lastBusyTime, err := util.MarshalSlurmProtoField("node.last_busy_time", node.LastBusyTime)
-	if err != nil {
-		return slurmNodeInfo{}, err
-	}
+	slurmdStartTime := marshalSafeSlurmTimestamp("node.slurmd_start_time", node.CranedStartTime)
+	systemBootTime := marshalSafeSlurmTimestamp("node.system_boot_time", node.SystemBootTime)
+	lastBusyTime := marshalSafeSlurmTimestamp("node.last_busy_time", node.LastBusyTime)
 	nodeTopoInfo, err := util.MarshalSlurmProtoField("node.node_topo_info", node.NodeTopoInfo)
 	if err != nil {
 		return slurmNodeInfo{}, err
+	}
+	stateReasonTime := marshalOptionalSlurmCraneTimestamp("node.state_reason_time", node.StateReasonTime)
+	outage := marshalSlurmNodeOutage(node.Outage)
+	var stateReasonUid *uint32
+	if node.StateReasonUid != nil {
+		uid := *node.StateReasonUid
+		stateReasonUid = &uid
 	}
 
 	return slurmNodeInfo{
@@ -137,7 +140,48 @@ func newSlurmNodeInfo(node *protos.CranedInfo) (slurmNodeInfo, error) {
 		SystemBootTime:  systemBootTime,
 		LastBusyTime:    lastBusyTime,
 		NodeTopoInfo:    nodeTopoInfo,
+		StateReason:     node.StateReason,
+		StateReasonUid:  stateReasonUid,
+		StateReasonTime: stateReasonTime,
+		Outage:          outage,
 	}, nil
+}
+
+func marshalSafeSlurmTimestamp(name string, t *timestamppb.Timestamp) json.RawMessage {
+	if t == nil || !t.IsValid() || t.Seconds >= util.MaxJobTimeStamp {
+		return nil
+	}
+	data, err := util.MarshalSlurmProtoField(name, t)
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func marshalOptionalSlurmCraneTimestamp(name string, t *timestamppb.Timestamp) json.RawMessage {
+	if _, ok := util.ParseCraneTimestamp(t); !ok {
+		return nil
+	}
+	data, err := util.MarshalSlurmProtoField(name, t)
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func marshalSlurmNodeOutage(outage *protos.NodeOutage) json.RawMessage {
+	if outage == nil {
+		return nil
+	}
+	sanitized := &protos.NodeOutage{Uid: outage.Uid}
+	if _, ok := util.ParseCraneTimestamp(outage.Time); ok {
+		sanitized.Time = outage.Time
+	}
+	data, err := util.MarshalSlurmProtoField("node.outage", sanitized)
+	if err != nil {
+		return nil
+	}
+	return data
 }
 
 func formatSlurmReservationsJSON(reply *protos.QueryReservationInfoReply) (string, error) {

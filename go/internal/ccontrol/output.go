@@ -252,6 +252,7 @@ func printNodeDetails(node *protos.CranedInfo) {
 	cpuInfo := formatCpuInfo(node)
 	memInfo := formatMemInfo(node)
 	gresInfo := formatGresInfo(node)
+	reasonLines := formatNodeReasonLines(node)
 
 	fmt.Printf(
 		"NodeName=%v State=%v %s\n"+
@@ -272,6 +273,94 @@ func printNodeDetails(node *protos.CranedInfo) {
 		cranedOs,
 		timeInfo.bootTime, startTimeField, timeInfo.startTime, timeInfo.lastBusyTime,
 	)
+	for _, reasonLine := range reasonLines {
+		fmt.Printf("\t%s\n", reasonLine)
+	}
+}
+
+func formatNodeReasonUser(uid *uint32) string {
+	if uid == nil {
+		return ""
+	}
+	idStr := strconv.FormatUint(uint64(*uid), 10)
+	name := lookupUserDisplayName(*uid)
+	if name == "" || name == idStr {
+		return idStr
+	}
+	return fmt.Sprintf("%s(%d)", name, *uid)
+}
+
+func formatNodeReasonTime(t *timestamppb.Timestamp) string {
+	ts, ok := util.ParseCraneTimestamp(t)
+	if !ok {
+		return ""
+	}
+	return ts.In(time.Local).Format("2006-01-02 15:04:05")
+}
+
+func formatNodeReasonEntry(label, text string, uid *uint32, t *timestamppb.Timestamp) string {
+	userStr := formatNodeReasonUser(uid)
+	timeStr := formatNodeReasonTime(t)
+	meta := ""
+	switch {
+	case userStr != "" && timeStr != "":
+		meta = fmt.Sprintf("[%s@%s]", userStr, timeStr)
+	case userStr != "":
+		meta = fmt.Sprintf("[%s]", userStr)
+	case timeStr != "":
+		meta = fmt.Sprintf("[%s]", timeStr)
+	}
+	switch {
+	case text != "" && meta != "":
+		return fmt.Sprintf("%s=%s %s", label, text, meta)
+	case text != "":
+		return fmt.Sprintf("%s=%s", label, text)
+	case meta != "":
+		return fmt.Sprintf("%s=%s", label, meta)
+	default:
+		return ""
+	}
+}
+
+func formatNodeReasonLines(node *protos.CranedInfo) []string {
+	if node == nil {
+		return nil
+	}
+	reason := node.GetStateReason()
+	reasonUID := node.StateReasonUid
+	reasonTime := node.StateReasonTime
+	outage := node.GetOutage()
+
+	if util.IsSlurmOutputMode() {
+		if outage != nil {
+			if reason == "" {
+				reason = "Not responding"
+			} else if !strings.Contains(reason, " : Not responding") {
+				reason += " : Not responding"
+			}
+			uid := outage.Uid
+			reasonUID = &uid
+			reasonTime = outage.Time
+		}
+		if reason == "" {
+			return nil
+		}
+		return []string{formatNodeReasonEntry("Reason", reason, reasonUID, reasonTime)}
+	}
+
+	var lines []string
+	if reasonLine := formatNodeReasonEntry("Reason", reason, reasonUID, reasonTime); reasonLine != "" {
+		lines = append(lines, reasonLine)
+	}
+	if outage != nil {
+		uid := outage.Uid
+		label := "Reason"
+		if len(lines) > 0 {
+			label = "Outage"
+		}
+		lines = append(lines, formatNodeReasonEntry(label, "Not responding", &uid, outage.Time))
+	}
+	return lines
 }
 
 type nodeTimes struct {
