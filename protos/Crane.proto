@@ -844,6 +844,7 @@ message UpdateReservationRequest {
   AccessList accounts = 6;
   AccessList users = 7;
   optional bool flex = 8;
+  optional string craned_regex = 9;
 }
 
 message UpdateReservationReply {

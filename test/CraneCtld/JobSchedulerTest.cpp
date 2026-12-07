@@ -824,11 +824,12 @@ class ReservationUpdateTest : public ::testing::Test {
   }
 
   void Reserve(bool flex = false, int start = 3600, int end = 7200,
-               const std::string& name = "r", uint64_t order = 7) {
+               const std::string& name = "r", uint64_t order = 7,
+               const std::string& nodes = "n1") {
     crane::grpc::CreateReservationRequest request;
     request.set_reservation_name(name);
     request.set_creation_order(order);
-    request.set_craned_regex("n1");
+    request.set_craned_regex(nodes);
     request.set_partition("batch");
     request.set_start_time_unix_seconds(now_ + start);
     request.set_duration_seconds(end - start);
@@ -890,6 +891,29 @@ class ReservationUpdateTest : public ::testing::Test {
   }
 
   void InstallTimers() { scheduler_->CleanResvTimerQueueCb_(loop_); }
+
+  void RemoveRunningJob(job_id_t job_id) {
+    scheduler_->m_running_job_map_.erase(job_id);
+  }
+
+  void Allocate(JobInCtld& job) {
+    ResourceV3 allocation, reserved;
+    ResourceInNodeV3 resource;
+    resource.GetCpuSet().cpu_count = cpu_t{1};
+    resource.GetCpuSet().core_ids = {0};
+    resource.SetMemoryBytes(1024);
+    resource.SetMemorySwBytes(1024);
+    for (const auto& node : job.CranedIds()) {
+      g_meta_container->CranedUp(node, {});
+      allocation.AddResourceInNode(node, resource);
+      if (g_meta_container->GetResvMetaPtr("r")->craned_ids.contains(node))
+        reserved.AddResourceInNode(node, resource);
+    }
+    for (const auto& node : job.CranedIds())
+      g_meta_container->MallocResourceFromNode(node, job.JobId(), allocation);
+    job.SetAllocatedRes(std::move(allocation));
+    g_meta_container->MallocResourceFromResv("r", 7, job.JobId(), reserved);
+  }
 
   Config saved_config_;
   std::unique_ptr<CranedMetaContainer> saved_nodes_;
@@ -1003,6 +1027,20 @@ TEST_F(ReservationUpdateTest, ShorteningChecksPendingLimitAndBeginTime) {
   EXPECT_FALSE(scheduler_->UpdateResv(request));
   job.begin_time = absl::FromUnixSeconds(now_ + 3600);
   ASSERT_TRUE(scheduler_->UpdateResv(request));
+  request.set_craned_regex("n2");
+  job.time_limit = absl::Seconds(1700);
+  request.set_duration_seconds(1700);
+  request.clear_end_time_unix_seconds();
+  ASSERT_TRUE(scheduler_->UpdateResv(request));
+  EXPECT_EQ(Stored().craned_regex(), "n2");
+  request.clear_craned_regex();
+  request.set_duration_seconds(1699);
+  EXPECT_FALSE(scheduler_->UpdateResv(request));
+  job.time_limit = absl::Seconds(1699);
+  ASSERT_TRUE(scheduler_->UpdateResv(request));
+  EXPECT_EQ(Stored().duration_seconds(), 1699);
+  EXPECT_FALSE(job.Held());
+  EXPECT_EQ(job.included_nodes, (std::unordered_set<CranedId>{"n1"}));
 }
 
 TEST_F(ReservationUpdateTest, CombinedWindowAndFlexUseFinalConstraints) {
@@ -1059,8 +1097,11 @@ TEST_F(ReservationUpdateTest,
   job.req_task_res_view.SetCpuCount(cpu_t{5});
   EXPECT_FALSE(scheduler_->UpdateResv(request));
   job.req_task_res_view.SetCpuCount(cpu_t{1});
+  job.included_nodes = {"n2"};
+  request.set_craned_regex("n2");
   ASSERT_TRUE(scheduler_->UpdateResv(request));
   EXPECT_FALSE(Stored().flex());
+  EXPECT_EQ(Stored().craned_regex(), "n2");
 }
 
 TEST_F(ReservationUpdateTest, DisablingFlexChecksRunningWindowAndAllocation) {
@@ -1074,6 +1115,153 @@ TEST_F(ReservationUpdateTest, DisablingFlexChecksRunningWindowAndAllocation) {
   job.SetCranedIds({"n1"});
   ASSERT_TRUE(scheduler_->UpdateResv(request));
   EXPECT_FALSE(Stored().flex());
+}
+
+TEST_F(ReservationUpdateTest, NodeChangesValidateFinalSetAndPersist) {
+  Reserve();
+  const auto original = Stored();
+  auto request = Request();
+  request.set_duration_seconds(4000);
+  for (const auto& invalid : {"", "n[", "missing"}) {
+    request.set_craned_regex(invalid);
+    EXPECT_FALSE(scheduler_->UpdateResv(request));
+    EXPECT_EQ(Stored().SerializeAsString(), original.SerializeAsString());
+  }
+  request.set_craned_regex("n2");
+  g_config.Partitions.at("batch").nodes.erase("n2");
+  EXPECT_FALSE(scheduler_->UpdateResv(request));
+  g_config.Partitions.at("batch").nodes.insert("n2");
+  Reserve(false, 10000, 12000, "other", 8, "n2");
+  request.set_start_time_unix_seconds(now_ + 9000);
+  const auto conflict = scheduler_->UpdateResv(request);
+  ASSERT_FALSE(conflict);
+  EXPECT_NE(conflict.error().description().find("reservation other"),
+            std::string::npos);
+  EXPECT_EQ(Stored().SerializeAsString(), original.SerializeAsString());
+  request.clear_start_time_unix_seconds();
+  request.clear_duration_seconds();
+  g_config.CranedIdByAlias["alias2"] = "n2";
+  request.set_craned_regex("n1,alias2,n2");
+  g_meta_container->StartLogging();
+  ASSERT_TRUE(scheduler_->UpdateResv(request));
+  EXPECT_EQ(Stored().node_num(), 2);
+  request.set_craned_regex("alias2");
+  ASSERT_TRUE(scheduler_->UpdateResv(request));
+  const auto persisted = Stored();
+  EXPECT_EQ(persisted.craned_regex(), "n2");
+  EXPECT_EQ(persisted.node_num(), 1);
+  EXPECT_EQ(persisted.creation_order(), 7);
+  EXPECT_FALSE(
+      g_meta_container->GetCranedMetaPtr("n1")->resv_in_node_map.contains("r"));
+  {
+    const auto& events = g_meta_container->LockAndGetResReduceEvents();
+    absl::Cleanup stop = [] { g_meta_container->StopLoggingAndUnlock(); };
+    ASSERT_EQ(events.size(), 2);
+    EXPECT_FALSE(events[0].reservation.has_value());
+    EXPECT_EQ(events[0].affected_nodes, (std::vector<CranedId>{"n2"}));
+    EXPECT_EQ(events[0].reduce_time, absl::FromUnixSeconds(now_ + 3600));
+    EXPECT_EQ(events[1].reservation, "r");
+    EXPECT_EQ(events[1].affected_nodes, (std::vector<CranedId>{"n1"}));
+    EXPECT_EQ(events[1].reduce_time, absl::FromUnixSeconds(now_ + 3600));
+  }
+  g_meta_container = std::make_unique<CranedMetaContainer>();
+  g_meta_container->InitFromConfig(g_config);
+  ASSERT_TRUE(g_meta_container->RestoreReservation(persisted));
+  auto restored = g_meta_container->GetResvMetaPtr("r");
+  EXPECT_EQ(restored->craned_ids, (absl::flat_hash_set<CranedId>{"n2"}));
+  EXPECT_EQ(restored->res_total.View().CpuCountDouble(), 4);
+}
+
+TEST_F(ReservationUpdateTest,
+       OrdinaryNodeRemovalKeepsPendingButRejectsRunning) {
+  Reserve(false, -60, 7200);
+  auto& pending = Job(false);
+  auto& running = Job(true);
+  auto request = Request();
+  request.set_craned_regex("n2");
+  EXPECT_FALSE(scheduler_->UpdateResv(request));
+  EXPECT_EQ(Stored().craned_regex(), "n1");
+  RemoveRunningJob(running.JobId());
+  ASSERT_TRUE(scheduler_->UpdateResv(request));
+  EXPECT_EQ(pending.reservation, "r");
+  EXPECT_FALSE(pending.Held());
+  EXPECT_EQ(pending.included_nodes, (std::unordered_set<CranedId>{"n1"}));
+}
+
+TEST_F(ReservationUpdateTest,
+       FlexNodeChangesPreservePhysicalAndReleaseAccounting) {
+  Reserve(true);
+  auto& job = Job(true, 1800, "n2");
+  Allocate(job);
+  const auto physical = g_meta_container->GetCranedMetaPtr("n2")->res_avail;
+  auto request = Request();
+  request.set_craned_regex("n[1-2]");
+  request.set_start_time_unix_seconds(now_ + 60);
+  auto conflict = scheduler_->UpdateResv(request);
+  ASSERT_FALSE(conflict);
+  EXPECT_NE(conflict.error().description().find(
+                fmt::format("running job {} on node n2", job.JobId())),
+            std::string::npos);
+  EXPECT_EQ(Stored().craned_regex(), "n1");
+  EXPECT_EQ(Stored().start_time_unix_seconds(), now_ + 3600);
+  request.clear_start_time_unix_seconds();
+  ASSERT_TRUE(scheduler_->UpdateResv(request));
+  {
+    auto meta = g_meta_container->GetResvMetaPtr("r");
+    EXPECT_EQ(meta->res_avail.View().CpuCountDouble(), 7);
+    EXPECT_EQ(meta->rn_job_res_map.at(job.JobId()).View().CpuCountDouble(), 1);
+  }
+  request.set_start_time_unix_seconds(now_ + 60);
+  ASSERT_TRUE(scheduler_->UpdateResv(request));
+  request.clear_start_time_unix_seconds();
+  // Model the reservation becoming active before checking FLEX removal.
+  {
+    auto meta = g_meta_container->GetResvMetaPtr("r");
+    meta->start_time = absl::FromUnixSeconds(now_ - 60);
+  }
+  for (const auto& node : {"n1", "n2"})
+    g_meta_container->GetCranedMetaPtr(node)->resv_in_node_map.at("r").first =
+        absl::FromUnixSeconds(now_ - 60);
+  request.set_craned_regex("n1");
+  ASSERT_TRUE(scheduler_->UpdateResv(request));
+  const auto after_removal = Stored();
+  {
+    auto meta = g_meta_container->GetResvMetaPtr("r");
+    EXPECT_EQ(meta->res_avail.View().CpuCountDouble(), 4);
+    EXPECT_TRUE(meta->rn_job_res_map.at(job.JobId()).EachNodeResMap().empty());
+  }
+  request.clear_craned_regex();
+  request.set_flex(false);
+  conflict = scheduler_->UpdateResv(request);
+  ASSERT_FALSE(conflict);
+  EXPECT_NE(conflict.error().description().find(
+                fmt::format("Running job {} uses node n2", job.JobId())),
+            std::string::npos);
+  EXPECT_EQ(Stored().SerializeAsString(), after_removal.SerializeAsString());
+  request.set_craned_regex("n[1-2]");
+  for (bool flex : {false, true}) {
+    request.set_flex(flex);
+    conflict = scheduler_->UpdateResv(request);
+    ASSERT_FALSE(conflict);
+    EXPECT_NE(conflict.error().description().find(
+                  fmt::format("running job {} on node n2", job.JobId())),
+              std::string::npos);
+    EXPECT_EQ(Stored().SerializeAsString(), after_removal.SerializeAsString());
+  }
+  EXPECT_EQ(job.reservation, "r");
+  EXPECT_EQ(job.ReservationCreationOrder(), 7);
+  EXPECT_EQ(job.AllocatedRes().View().CpuCountDouble(), 1);
+  {
+    auto node = g_meta_container->GetCranedMetaPtr("n2");
+    EXPECT_TRUE(node->res_avail <= physical);
+    EXPECT_TRUE(physical <= node->res_avail);
+    EXPECT_TRUE(node->rn_job_res_map.contains(job.JobId()));
+  }
+  g_meta_container->FreeResourceFromResv("r", 7, job.JobId());
+  auto meta = g_meta_container->GetResvMetaPtr("r");
+  EXPECT_EQ(meta->res_avail.View().CpuCountDouble(), 4);
+  EXPECT_FALSE(meta->res_avail.EachNodeResMap().contains("n2"));
+  EXPECT_TRUE(meta->rn_job_res_map.empty());
 }
 
 TEST_F(ReservationUpdateTest, OtherInstancesCannotBypassPhysicalConflictCheck) {

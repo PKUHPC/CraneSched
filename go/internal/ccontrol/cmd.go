@@ -670,6 +670,11 @@ func executeUpdateReservationCommand(command *CControlCommand) error {
 		switch key {
 		case "reservationname":
 			req.ReservationName = value
+		case "nodes":
+			if value == "" {
+				return util.NewCraneErr(util.ErrorCmdArg, "Nodes must be a non-empty host list.")
+			}
+			req.CranedRegex = new(value)
 		case "starttime", "endtime":
 			parsed, err := util.ParseTime(value)
 			if err != nil {
@@ -718,7 +723,7 @@ func executeUpdateReservationCommand(command *CControlCommand) error {
 		return util.NewCraneErr(util.ErrorCmdArg, "Specify either EndTime or Duration.")
 	}
 	if req.StartTimeUnixSeconds == nil && req.EndTimeUnixSeconds == nil && req.DurationSeconds == nil &&
-		req.Accounts == nil && req.Users == nil && req.Flex == nil {
+		req.Accounts == nil && req.Users == nil && req.Flex == nil && req.CranedRegex == nil {
 		return util.NewCraneErr(util.ErrorCmdArg, "No reservation attributes specified.")
 	}
 	return UpdateReservation(req)

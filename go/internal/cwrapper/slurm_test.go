@@ -191,7 +191,8 @@ func TestNormalizeScontrolReservationUpdate(t *testing.T) {
 		{[]string{"update", "ReservationName=class", "Accounts=''", `Users=""`}, []string{"ccontrol", "update", "reservationname=class", "accounts=''", `users=""`}},
 		{[]string{"update", "ReservationName=class", "Flags+=FLEX"}, []string{"ccontrol", "update", "reservationname=class", "flex=true"}},
 		{[]string{"update", "ReservationName=class", "Flags=+FLEX"}, []string{"ccontrol", "update", "reservationname=class", "flex=true"}},
-		{[]string{"update", "ReservationName=class", "Duration+=10", "Users-=bob"}, []string{"ccontrol", "update", "reservationname=class", "duration+=0:10:0", "users-=bob"}},
+		{[]string{"update", "ReservationName=class", "Nodes=n[1-2]"}, []string{"ccontrol", "update", "reservationname=class", "nodes=n[1-2]"}},
+		{[]string{"update", "ReservationName=class", "Duration+=10", "Users-=bob", "Nodes+=n2"}, []string{"ccontrol", "update", "reservationname=class", "duration+=0:10:0", "users-=bob", "nodes+=n2"}},
 		{[]string{"update", "JobId=1", "TimeLimit=120"}, []string{"ccontrol", "update", "job=1", "timelimit=120"}},
 	} {
 		got, err := normalizeScontrolReservationUpdate(normalizeScontrolArgs(tc.args))

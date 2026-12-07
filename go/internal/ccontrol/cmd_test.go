@@ -96,6 +96,7 @@ func TestReservationUpdateOptions(t *testing.T) {
 		{[]string{"reservationName=class", "StartTime=2030-01-01T10:00:00Z", "EndTime=2030-01-01T12:00:00Z"}, &protos.UpdateReservationRequest{StartTimeUnixSeconds: proto.Int64(1893492000), EndTimeUnixSeconds: proto.Int64(1893499200)}},
 		{[]string{"reservationName=class", "Accounts=students", "Users=-bob"}, &protos.UpdateReservationRequest{Accounts: &protos.UpdateReservationRequest_AccessList{Allowed: []string{"students"}}, Users: &protos.UpdateReservationRequest_AccessList{Denied: []string{"bob"}}}},
 		{[]string{"reservationName=class", "user="}, &protos.UpdateReservationRequest{Users: &protos.UpdateReservationRequest_AccessList{}}},
+		{[]string{"reservationName=class", "Nodes=n[1-2]"}, &protos.UpdateReservationRequest{CranedRegex: new("n[1-2]")}},
 	} {
 		t.Run(fmt.Sprint(tc.args), func(t *testing.T) {
 			args := append([]string{"update"}, tc.args...)
@@ -114,8 +115,9 @@ func TestReservationUpdateOptions(t *testing.T) {
 			}
 		})
 	}
-	for _, option := range []string{"", "flex=invalid", "duration=00:00:00", "duration=01:00:00 endTime=2030-01-01T12:00:00", "duration+=0:10:0", "duration=-10", "users-=bob", "nodes=n1", "partition=batch", "users=alice,-bob"} {
-		command, err := CControlParser.ParseString("", "update reservationName=class "+option)
+	for _, option := range []string{"", "flex=invalid", "duration=00:00:00", "duration=01:00:00 endTime=2030-01-01T12:00:00", "duration+=0:10:0", "duration=-10", "users-=bob", "nodes=", "nodes+=n2", "nodes-=n2", "nodecnt=2", "partition=batch", "users=alice,-bob"} {
+		args := append([]string{"update", "reservationName=class"}, strings.Fields(option)...)
+		command, err := CControlParser.ParseString("", getCmdStringByArgs(preParseGlobalFlags(args)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,6 +134,7 @@ func TestReservationUpdateOptions(t *testing.T) {
 		"Duration=01:00:00 duration=02:00:00",
 		"flex=true flex=false",
 		"--flex flex=false",
+		"Nodes=n1 nodes=n2",
 	} {
 		args := append([]string{"update", "reservationName=class"}, strings.Fields(option)...)
 		command, err := CControlParser.ParseString("", getCmdStringByArgs(preParseGlobalFlags(args)))
