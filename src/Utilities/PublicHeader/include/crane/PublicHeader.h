@@ -718,6 +718,8 @@ class ResourceV3 {
 ResourceV3 operator+(const ResourceV3& lhs, const ResourceV3& rhs);
 ResourceV3 operator-(const ResourceV3& lhs, const ResourceV3& rhs);
 
+class AffinityManager;
+
 // ResourceView: Flat structure for scheduling phase resource tracking
 // Only tracks quantities, not specific slot IDs
 class ResourceView {
@@ -748,8 +750,10 @@ class ResourceView {
   bool IsZero() const;
   void SetToZero();
 
-  bool GetFeasibleResourceInNode(const ResourceInNodeV3& avail_res,
-                                 ResourceInNodeV3* feasible_res) const;
+  // CPU selection must not consume resources; the candidate may be discarded.
+  bool GetFeasibleResourceInNode(
+      const ResourceInNodeV3& avail_res, ResourceInNodeV3* feasible_res,
+      const AffinityManager* affinity_manager = nullptr) const;
 
   // Accessors
   cpu_t GetCpuCount() const;

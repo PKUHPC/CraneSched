@@ -23,7 +23,7 @@
 #include "protos/PublicDefs.pb.h"
 namespace Ctld {
 
-void CranedMetaContainer::CranedUp(
+std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
     const CranedId& craned_id,
     const crane::grpc::CranedRemoteMeta& remote_meta) {
   CRANE_ASSERT(craned_id_part_ids_map_.contains(craned_id));
@@ -40,6 +40,7 @@ void CranedMetaContainer::CranedUp(
   numa_nodes.reserve(remote_meta.node_topo_info().numa_nodes_size());
   for (const auto& node : remote_meta.node_topo_info().numa_nodes())
     numa_nodes.emplace_back(node);
+  auto cpu_numa_map = AffinityManager::BuildCpuNumaMap(numa_nodes);
 
   auto& part_ids = craned_id_part_ids_map_.at(craned_id);
 
@@ -59,7 +60,7 @@ void CranedMetaContainer::CranedUp(
   if (node_meta->alive) {
     CRANE_TRACE("Craned {} is trying to up, but it's already alive, skip it.",
                 craned_id);
-    return;
+    return node_meta->cpu_numa_map;
   }
 
   node_meta->alive = true;
@@ -79,6 +80,7 @@ void CranedMetaContainer::CranedUp(
     node_meta->static_meta.node_topo_info.sockets = reported;
   }
   node_meta->static_meta.node_topo_info.numa_nodes = std::move(numa_nodes);
+  node_meta->cpu_numa_map = cpu_numa_map;
   for (auto& partition_meta : part_meta_ptrs) {
     PartitionGlobalMeta& part_global_meta =
         partition_meta->partition_global_meta;
@@ -87,6 +89,7 @@ void CranedMetaContainer::CranedUp(
   }
 
   CRANE_INFO("Craned {} is up now.", craned_id);
+  return cpu_numa_map;
 }
 
 void CranedMetaContainer::CranedDown(const CranedId& craned_id) {
