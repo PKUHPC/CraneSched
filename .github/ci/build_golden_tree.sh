@@ -25,9 +25,9 @@ git -C "$workspace" fetch --update-shallow --depth=1 --no-tags "$product_checkou
 git -C "$workspace" checkout --force --detach "$source_sha"
 
 cd "$workspace"
-HTTPS_PROXY="$download_proxy" cmake --preset ci-debug
-cmake --build --preset ci-debug --target crane_unit_tests --parallel "${BUILD_JOBS:-16}"
-ctest --test-dir cmake-build-ci-debug --output-on-failure
+HTTPS_PROXY="$download_proxy" cmake --preset ci-debug -DCRANE_ENABLE_KERNEL_TESTS=ON
+cmake --build --preset ci-debug --target crane_unit_tests oom_cgroup_integration_test --parallel "${BUILD_JOBS:-16}"
+ctest --test-dir cmake-build-ci-debug --output-on-failure -LE kernel
 cmake --build --preset ci-debug --parallel "${BUILD_JOBS:-16}"
 
 [[ "$(git rev-parse HEAD)" == "$source_sha" ]]

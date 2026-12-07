@@ -64,13 +64,6 @@ export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
 export CPM_SOURCE_CACHE=/ci/cache/cpm
 mkdir -p "$CPM_SOURCE_CACHE" "$CCACHE_DIR" "$CCACHE_TEMPDIR"
 
-unformatted="$(gofmt -l go)"
-if [[ -n "$unformatted" ]]; then
-  printf '%s\n' "$unformatted"
-  echo '::error::Run gofmt on the listed files.'
-  exit 1
-fi
-
 make -C go protos
 (cd go && go vet -mod=readonly ./...)
 make -C go test

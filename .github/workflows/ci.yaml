@@ -7,7 +7,6 @@ on:
       - 'docs/**'
       - 'mkdocs.yaml'
       - '.readthedocs.yaml'
-      - 'README.md'
       - 'README_EN.md'
       - '**/README.md'
       - '.github/workflows/pages.yaml'
@@ -131,7 +130,7 @@ jobs:
           fi
           echo "source_branch=$source_branch" >> "$GITHUB_OUTPUT"
 
-      - name: Check C++ and proto formatting
+      - name: Check C++, proto and Go formatting
         run: |
           clang-format --version
           find src test -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \
@@ -139,6 +138,12 @@ jobs:
             -exec clang-format --dry-run --Werror --style=file {} +
           find protos -type f -name '*.proto' \
             -exec clang-format --dry-run --Werror --style=file:.clang-format-proto {} +
+          unformatted="$(gofmt -l go)"
+          if [[ -n "$unformatted" ]]; then
+            printf '%s\n' "$unformatted"
+            echo '::error::Run gofmt on the listed files.'
+            exit 1
+          fi
 
       - name: Select and freeze the integration suite
         id: suite
@@ -187,7 +192,7 @@ jobs:
   publish:
     name: Publish this build's RPMs
     needs: build
-    if: &publish_requested ${{ github.event_name == 'push' || inputs.publish_packages }}
+    if: ${{ github.event_name == 'push' || inputs.publish_packages == true }}
     concurrency:
       group: crane-ci-publish-master-rhel10-amd64
       cancel-in-progress: false
@@ -206,15 +211,16 @@ jobs:
       RPM_DISTRO: '10'
       VERSION: master
     steps:
-      - name: Checkout the uploader from the workflow revision
+      - name: Checkout CI scripts from the workflow revision
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           ref: ${{ github.sha }}
-          persist-credentials: false
+          path: .ci-tools
           sparse-checkout: .github/ci
+          persist-credentials: false
 
       - name: Verify and upload the build output
-        run: bash .github/ci/upload_packages.sh
+        run: bash .ci-tools/.github/ci/upload_packages.sh
 
   summary:
     name: CI Result
@@ -224,7 +230,7 @@ jobs:
     timeout-minutes: 5
     env:
       JOB_RESULTS: ${{ toJSON(needs) }}
-      PUBLISH_REQUESTED: *publish_requested
+      PUBLISH_REQUESTED: ${{ github.event_name == 'push' || inputs.publish_packages == true }}
     steps:
       - name: Checkout CI scripts from the workflow revision
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5

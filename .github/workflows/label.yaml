@@ -1,10 +1,6 @@
-name: Manage Test and Docs Labels
+name: PR Labels and Title
 
 on:
-  workflow_run:
-    workflows: [ "Build, Upload and Test" ]
-    types:
-      - completed
   pull_request:
     types:
       - opened
@@ -12,79 +8,25 @@ on:
       - reopened
       - edited
 
+permissions:
+  contents: read
+
 jobs:
   manage-labels:
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request')
+    if: github.event.action != 'edited'
     permissions:
       issues: write
       pull-requests: write
       contents: read
     steps:
-      - name: Get PR number
-        id: pr-context
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_TARGET_REPO: ${{ github.repository }}
-          PR_BRANCH: |-
-            ${{
-              github.event_name == 'pull_request'
-                && github.event.pull_request.head.ref
-                || (
-                  (github.event.workflow_run.head_repository.owner.login != github.event.workflow_run.repository.owner.login)
-                    && format('{0}:{1}', github.event.workflow_run.head_repository.owner.login, github.event.workflow_run.head_branch)
-                    || github.event.workflow_run.head_branch
-                )
-            }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "pr=${{ github.event.pull_request.number }}" >> "${GITHUB_OUTPUT}"
-          else
-            gh pr view --repo "${PR_TARGET_REPO}" "${PR_BRANCH}" --json 'number' --jq '"pr=\(.number)"' >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Manage test and docs labels
+      - name: Manage docs label
         uses: actions/github-script@v8
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const prNumber = ${{ steps['pr-context'].outputs.pr }};
-            console.log(`Managing labels for PR #${prNumber}`);
-            
-            // Manage test-passed label (only for workflow_run events)
-            if ('${{ github.event_name }}' === 'workflow_run') {
-              const conclusion = "${{ github.event.workflow_run.conclusion }}";
-              console.log(`Test conclusion: ${conclusion}`);
-              
-              try {
-                await github.rest.issues.removeLabel({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: prNumber,
-                  name: "test-passed",
-                });
-                console.log(`Removed test-passed label from PR #${prNumber}`);
-              } catch (error) {
-                if (error.status !== 404) {
-                  throw error;
-                }
-              }
-
-              if (conclusion === "success") {
-                await github.rest.issues.addLabels({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: prNumber,
-                  labels: ["test-passed"],
-                });
-                console.log(`Added test-passed label to PR #${prNumber}`);
-              }
-            }
-            
-            // Manage docs label (for both pull_request and workflow_run events)
-            // The docs label should mean "docs-only PR", not "PR touches docs".
-            console.log(`Checking docs-only changes for PR #${prNumber}`);
-
+            const pr = context.payload.pull_request;
+            const prNumber = pr.number;
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -92,40 +34,40 @@ jobs:
               per_page: 100,
             });
 
-            const isDocsFile = (file) =>
-              file.filename.startsWith('docs/') ||
-              file.filename === 'mkdocs.yaml' ||
-              file.filename === '.readthedocs.yaml';
+            const isDocsPath = (path) =>
+              path.startsWith('docs/') ||
+              path === 'mkdocs.yaml' ||
+              path === '.readthedocs.yaml' ||
+              path === 'README.md' ||
+              path === 'README_EN.md';
 
-            const hasDocsChanges = files.some(isDocsFile);
-            const isDocsOnly = files.length > 0 && files.every(isDocsFile);
+            const paths = files.flatMap((file) =>
+              file.previous_filename ? [file.filename, file.previous_filename] : [file.filename]
+            );
+            const complete = pr.changed_files <= files.length;
+            const isDocsOnly = complete && paths.length > 0 && paths.every(isDocsPath);
 
-            console.log(`Has docs changes: ${hasDocsChanges}`);
-            console.log(`Is docs-only PR: ${isDocsOnly}`);
+            console.log(`PR #${prNumber}: ${paths.length} path(s), isDocsOnly=${isDocsOnly}`);
 
             if (isDocsOnly) {
-              // Add docs label only for docs-only PRs.
               try {
                 await github.rest.issues.addLabels({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   issue_number: prNumber,
-                  labels: ["docs"],
+                  labels: ['docs'],
                 });
-                console.log(`Added docs label to PR #${prNumber}`);
               } catch (error) {
                 console.log(`Error adding docs label: ${error.message}`);
               }
             } else {
-              // Remove docs label from mixed or non-doc PRs.
               try {
                 await github.rest.issues.removeLabel({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   issue_number: prNumber,
-                  name: "docs",
+                  name: 'docs',
                 });
-                console.log(`Removed docs label from PR #${prNumber}`);
               } catch (error) {
                 if (error.status !== 404) {
                   console.log(`Error removing docs label: ${error.message}`);
@@ -136,7 +78,6 @@ jobs:
   validate-pr-title:
     name: Validate PR Title
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
     permissions:
       pull-requests: read
     steps:
