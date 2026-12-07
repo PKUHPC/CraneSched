@@ -3,6 +3,4 @@ self-hosted-runner:
     - crane-build
     - crane-ci
 config-variables:
-  - CRANE_CI_DEV_IMAGE
-  - CRANE_CI_TEST_IMAGE
   - CRANE_CI_GOPROXY
