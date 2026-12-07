@@ -7,6 +7,7 @@ package cwrapper
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -349,10 +350,295 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 			},
 		},
 	}
+	multiDay := 25*time.Hour + 2*time.Minute + 3*time.Second
+	res := func() *protos.ResourceView {
+		return &protos.ResourceView{CpuCount: 2, MemoryBytes: 1024 * 1024 * 1024}
+	}
+	timeLimitReply := &protos.QueryJobsInfoReply{
+		Ok: true,
+		JobInfoList: []*protos.JobInfo{
+			{
+				JobId:                     6003,
+				Name:                      "timelimit",
+				Username:                  "alice",
+				Partition:                 "cpu",
+				Account:                   "ml",
+				NodeNum:                   1,
+				Status:                    protos.JobStatus_Running,
+				Qos:                       "normal",
+				Priority:                  100,
+				TimeLimit:                 durationpb.New(10 * time.Minute),
+				StartTime:                 timestamppb.New(time.Unix(start, 0)),
+				SubmitTime:                timestamppb.New(time.Unix(start-5, 0)),
+				ElapsedTime:               durationpb.New(15 * time.Second),
+				ReqTotalResView:           res(),
+				AllocatedResView:          res(),
+				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn001"},
+				QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+				StepInfoList: []*protos.StepInfo{
+					{
+						JobId:            6003,
+						StepId:           1,
+						StepType:         protos.StepType_COMMON,
+						Name:             "running_sentinel_step",
+						NodeNum:          1,
+						Status:           protos.JobStatus_Running,
+						TimeLimit:        util.InvalidDuration(),
+						StartTime:        timestamppb.New(time.Unix(start+1, 0)),
+						SubmitTime:       timestamppb.New(time.Unix(start+1, 0)),
+						ElapsedTime:      durationpb.New(10 * time.Second),
+						ReqTotalResView:  res(),
+						AllocatedResView: res(),
+						CranedList:       "cn001",
+						QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					},
+					{
+						JobId:            6003,
+						StepId:           2,
+						StepType:         protos.StepType_COMMON,
+						Name:             "running_explicit_step",
+						NodeNum:          1,
+						Status:           protos.JobStatus_Running,
+						TimeLimit:        durationpb.New(3 * time.Minute),
+						StartTime:        timestamppb.New(time.Unix(start+2, 0)),
+						SubmitTime:       timestamppb.New(time.Unix(start+2, 0)),
+						ElapsedTime:      durationpb.New(5 * time.Second),
+						ReqTotalResView:  res(),
+						AllocatedResView: res(),
+						CranedList:       "cn001",
+						QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					},
+				},
+			},
+			{
+				JobId:                     6002,
+				Name:                      "timelimit",
+				Username:                  "bob",
+				Partition:                 "cpu",
+				Account:                   "ml",
+				NodeNum:                   1,
+				Status:                    protos.JobStatus_Completed,
+				Qos:                       "normal",
+				Priority:                  100,
+				TimeLimit:                 durationpb.New(multiDay),
+				StartTime:                 timestamppb.New(time.Unix(start, 0)),
+				EndTime:                   timestamppb.New(time.Unix(start+30, 0)),
+				SubmitTime:                timestamppb.New(time.Unix(start-5, 0)),
+				ElapsedTime:               durationpb.New(30 * time.Second),
+				ReqTotalResView:           res(),
+				AllocatedResView:          res(),
+				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn002"},
+				QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+				StepInfoList: []*protos.StepInfo{
+					{
+						JobId:            6002,
+						StepId:           1,
+						StepType:         protos.StepType_COMMON,
+						Name:             "archived_sentinel_step",
+						NodeNum:          1,
+						Status:           protos.JobStatus_Completed,
+						TimeLimit:        util.InvalidDuration(),
+						StartTime:        timestamppb.New(time.Unix(start, 0)),
+						EndTime:          timestamppb.New(time.Unix(start+20, 0)),
+						SubmitTime:       timestamppb.New(time.Unix(start, 0)),
+						ElapsedTime:      durationpb.New(20 * time.Second),
+						ReqTotalResView:  res(),
+						AllocatedResView: res(),
+						CranedList:       "cn002",
+						QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					},
+					{
+						JobId:            6002,
+						StepId:           2,
+						StepType:         protos.StepType_COMMON,
+						Name:             "old_record_nil_step",
+						NodeNum:          1,
+						Status:           protos.JobStatus_Completed,
+						TimeLimit:        nil,
+						StartTime:        timestamppb.New(time.Unix(start, 0)),
+						EndTime:          timestamppb.New(time.Unix(start+15, 0)),
+						SubmitTime:       timestamppb.New(time.Unix(start, 0)),
+						ElapsedTime:      durationpb.New(15 * time.Second),
+						ReqTotalResView:  res(),
+						AllocatedResView: res(),
+						CranedList:       "cn002",
+						QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					},
+					{
+						JobId:            6002,
+						StepId:           3,
+						StepType:         protos.StepType_COMMON,
+						Name:             "explicit_zero_step",
+						NodeNum:          1,
+						Status:           protos.JobStatus_Completed,
+						TimeLimit:        durationpb.New(0),
+						StartTime:        timestamppb.New(time.Unix(start, 0)),
+						EndTime:          timestamppb.New(time.Unix(start+10, 0)),
+						SubmitTime:       timestamppb.New(time.Unix(start, 0)),
+						ElapsedTime:      durationpb.New(10 * time.Second),
+						ReqTotalResView:  res(),
+						AllocatedResView: res(),
+						CranedList:       "cn002",
+						QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					},
+				},
+			},
+			{
+				JobId:                     6001,
+				Name:                      "timelimit",
+				Username:                  "carol",
+				Partition:                 "gpu",
+				Account:                   "ml",
+				NodeNum:                   1,
+				Status:                    protos.JobStatus_Failed,
+				ExitCode:                  1,
+				Qos:                       "normal",
+				Priority:                  100,
+				TimeLimit:                 util.InvalidDuration(),
+				StartTime:                 timestamppb.New(time.Unix(start, 0)),
+				EndTime:                   timestamppb.New(time.Unix(start+25, 0)),
+				SubmitTime:                timestamppb.New(time.Unix(start-5, 0)),
+				ElapsedTime:               durationpb.New(25 * time.Second),
+				ReqTotalResView:           res(),
+				AllocatedResView:          res(),
+				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn003"},
+				QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+				StepInfoList: []*protos.StepInfo{
+					{
+						JobId:            6001,
+						StepId:           1,
+						StepType:         protos.StepType_COMMON,
+						Name:             "unlimited_sentinel_step",
+						NodeNum:          1,
+						Status:           protos.JobStatus_Failed,
+						ExitCode:         1,
+						TimeLimit:        util.InvalidDuration(),
+						StartTime:        timestamppb.New(time.Unix(start, 0)),
+						EndTime:          timestamppb.New(time.Unix(start+25, 0)),
+						SubmitTime:       timestamppb.New(time.Unix(start, 0)),
+						ElapsedTime:      durationpb.New(25 * time.Second),
+						ReqTotalResView:  res(),
+						AllocatedResView: res(),
+						CranedList:       "cn003",
+						QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					},
+					{
+						JobId:            6001,
+						StepId:           2,
+						StepType:         protos.StepType_COMMON,
+						Name:             "unlimited_nil_step",
+						NodeNum:          1,
+						Status:           protos.JobStatus_Failed,
+						ExitCode:         1,
+						TimeLimit:        nil,
+						StartTime:        timestamppb.New(time.Unix(start, 0)),
+						EndTime:          timestamppb.New(time.Unix(start+25, 0)),
+						SubmitTime:       timestamppb.New(time.Unix(start, 0)),
+						ElapsedTime:      durationpb.New(25 * time.Second),
+						ReqTotalResView:  res(),
+						AllocatedResView: res(),
+						CranedList:       "cn003",
+						QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					},
+					{
+						JobId:            6001,
+						StepId:           3,
+						StepType:         protos.StepType_COMMON,
+						Name:             "unlimited_parent_finite_step",
+						NodeNum:          1,
+						Status:           protos.JobStatus_Completed,
+						TimeLimit:        durationpb.New(5 * time.Minute),
+						StartTime:        timestamppb.New(time.Unix(start, 0)),
+						EndTime:          timestamppb.New(time.Unix(start+12, 0)),
+						SubmitTime:       timestamppb.New(time.Unix(start, 0)),
+						ElapsedTime:      durationpb.New(12 * time.Second),
+						ReqTotalResView:  res(),
+						AllocatedResView: res(),
+						CranedList:       "cn003",
+						QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					},
+				},
+			},
+			{
+				JobId:                     6000,
+				Name:                      "timelimit",
+				Username:                  "dave",
+				Partition:                 "cpu",
+				Account:                   "ml",
+				NodeNum:                   1,
+				Status:                    protos.JobStatus_Completed,
+				Qos:                       "normal",
+				Priority:                  100,
+				TimeLimit:                 nil,
+				StartTime:                 timestamppb.New(time.Unix(start, 0)),
+				EndTime:                   timestamppb.New(time.Unix(start+18, 0)),
+				SubmitTime:                timestamppb.New(time.Unix(start-5, 0)),
+				ElapsedTime:               durationpb.New(18 * time.Second),
+				ReqTotalResView:           res(),
+				AllocatedResView:          res(),
+				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn004"},
+				QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+				StepInfoList: []*protos.StepInfo{
+					{
+						JobId:            6000,
+						StepId:           1,
+						StepType:         protos.StepType_COMMON,
+						Name:             "nil_parent_nil_step",
+						NodeNum:          1,
+						Status:           protos.JobStatus_Completed,
+						TimeLimit:        nil,
+						StartTime:        timestamppb.New(time.Unix(start, 0)),
+						EndTime:          timestamppb.New(time.Unix(start+18, 0)),
+						SubmitTime:       timestamppb.New(time.Unix(start, 0)),
+						ElapsedTime:      durationpb.New(18 * time.Second),
+						ReqTotalResView:  res(),
+						AllocatedResView: res(),
+						CranedList:       "cn004",
+						QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					},
+					{
+						JobId:            6000,
+						StepId:           2,
+						StepType:         protos.StepType_COMMON,
+						Name:             "nil_parent_sentinel_step",
+						NodeNum:          1,
+						Status:           protos.JobStatus_Completed,
+						TimeLimit:        util.InvalidDuration(),
+						StartTime:        timestamppb.New(time.Unix(start, 0)),
+						EndTime:          timestamppb.New(time.Unix(start+18, 0)),
+						SubmitTime:       timestamppb.New(time.Unix(start, 0)),
+						ElapsedTime:      durationpb.New(18 * time.Second),
+						ReqTotalResView:  res(),
+						AllocatedResView: res(),
+						CranedList:       "cn004",
+						QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					},
+					{
+						JobId:            6000,
+						StepId:           3,
+						StepType:         protos.StepType_COMMON,
+						Name:             "nil_parent_finite_step",
+						NodeNum:          1,
+						Status:           protos.JobStatus_Completed,
+						TimeLimit:        durationpb.New(2 * time.Minute),
+						StartTime:        timestamppb.New(time.Unix(start, 0)),
+						EndTime:          timestamppb.New(time.Unix(start+9, 0)),
+						SubmitTime:       timestamppb.New(time.Unix(start, 0)),
+						ElapsedTime:      durationpb.New(9 * time.Second),
+						ReqTotalResView:  res(),
+						AllocatedResView: res(),
+						CranedList:       "cn004",
+						QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					},
+				},
+			},
+		},
+	}
 	queryServer := &sacctQueryServer{
 		reply: reply,
 		repliesByName: map[string]*protos.QueryJobsInfoReply{
 			"multiline": multilineReply,
+			"timelimit": timeLimitReply,
 		},
 	}
 	server := grpc.NewServer()
@@ -643,6 +929,207 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 		}
 		if !strings.Contains(standaloneJSON, `"node_list"`) || strings.Contains(standaloneJSON, `"craned_list"`) {
 			t.Fatalf("unexpected sacct --json output:\n%s", standaloneJSON)
+		}
+	})
+
+	t.Run("step time limit inherits parent configured limit through sacct wrapper while preserving raw Slurm JSON", func(t *testing.T) {
+		wantLimits := map[string]string{
+			"6003":   "00:10:00",
+			"6003.1": "00:10:00",
+			"6003.2": "00:03:00",
+			"6002":   "1-01:02:03",
+			"6002.1": "1-01:02:03",
+			"6002.2": "1-01:02:03",
+			"6002.3": "00:00:00",
+			"6001":   "unlimited",
+			"6001.1": "unlimited",
+			"6001.2": "unlimited",
+			"6001.3": "00:05:00",
+			"6000":   "unlimited",
+			"6000.1": "unlimited",
+			"6000.2": "unlimited",
+			"6000.3": "00:02:00",
+		}
+
+		// Standalone sacct -F shows NODELIST header and inherited TIMELIMIT values.
+		fullOut, stderr, code := runSacct(t, "--name", "timelimit", "-F")
+		if code != 0 || stderr != "" {
+			t.Fatalf("sacct -F exit=%d stderr=%q\n%s", code, stderr, fullOut)
+		}
+		fullLines := strings.Split(strings.TrimSuffix(fullOut, "\n"), "\n")
+		if len(fullLines) != len(wantLimits)+1 {
+			t.Fatalf("sacct -F got %d lines, want %d:\n%s", len(fullLines), len(wantLimits)+1, fullOut)
+		}
+		header := fullLines[0]
+		if !strings.Contains(header, "NODELIST") || strings.Contains(header, "CRANEDLIST") {
+			t.Fatalf("expected NODELIST in sacct -F header: %q", header)
+		}
+		tlStart := strings.Index(header, "TIMELIMIT")
+		nextStart := strings.Index(header, "STARTTIME")
+		if tlStart < 0 || nextStart <= tlStart {
+			t.Fatalf("could not locate TIMELIMIT column in header: %q", header)
+		}
+		for _, line := range fullLines[1:] {
+			id := strings.Fields(line)[0]
+			got := strings.TrimSpace(line[tlStart:nextStart])
+			if got != wantLimits[id] {
+				t.Errorf("sacct -F row %s TIMELIMIT = %q, want %q", id, got, wantLimits[id])
+			}
+		}
+
+		// Slurm comma-separated field lists and percent specifiers, standalone and combined with -F.
+		for _, args := range [][]string{
+			{"--name", "timelimit", "-o", "JobID,TimeLimit"},
+			{"--name", "timelimit", "-o=JobID,Timelimit"},
+			{"--name", "timelimit", "--format=JobID,TimeLimit"},
+			{"--name", "timelimit", "-F", "-o", "JobID,TimeLimit"},
+			{"--name", "timelimit", "-F", "-o=JobID,TimeLimit%.5"},
+			{"--name", "timelimit", "-o", "%j %l"},
+			{"--name", "timelimit", "-F", "-o", "%j %l"},
+		} {
+			out, stderr, code := runSacct(t, args...)
+			if code != 0 || stderr != "" {
+				t.Fatalf("sacct %v exit=%d stderr=%q\n%s", args, code, stderr, out)
+			}
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			if headerFields := strings.Fields(lines[0]); !slices.Equal(headerFields, []string{"JOBID", "TIMELIMIT"}) {
+				t.Fatalf("sacct %v header = %v, want [JOBID TIMELIMIT]", args, headerFields)
+			}
+			if len(lines) != len(wantLimits)+1 {
+				t.Fatalf("sacct %v got %d lines, want %d:\n%s", args, len(lines), len(wantLimits)+1, out)
+			}
+			for _, line := range lines[1:] {
+				fields := strings.Fields(line)
+				if len(fields) != 2 {
+					t.Fatalf("sacct %v row %q has %d fields, want 2", args, line, len(fields))
+				}
+				if fields[1] != wantLimits[fields[0]] {
+					t.Errorf("sacct %v row %s TIMELIMIT = %q, want %q", args, fields[0], fields[1], wantLimits[fields[0]])
+				}
+			}
+		}
+
+		// Standalone sacct -o with explicit narrow width preserves baseline truncation.
+		truncOut, stderr, code := runSacct(t, "--name", "timelimit", "-o=JobID,TimeLimit%5")
+		if code != 0 || stderr != "" {
+			t.Fatalf("sacct -o=JobID,TimeLimit%%5 exit=%d stderr=%q\n%s", code, stderr, truncOut)
+		}
+		truncByID := make(map[string]string)
+		for _, line := range strings.Split(strings.TrimSpace(truncOut), "\n")[1:] {
+			fields := strings.Fields(line)
+			truncByID[fields[0]] = fields[1]
+		}
+		if truncByID["6003.1"] != "00:10" || truncByID["6002.2"] != "1-01:" || truncByID["6001.1"] != "unlim" {
+			t.Fatalf("standalone sacct -o=JobID,TimeLimit%%5 = %v", truncByID)
+		}
+
+		// No-header Slurm wrapper retains inherited values without header.
+		noHeaderOut, stderr, code := runSacct(t, "--name", "timelimit", "-n", "-F", "-o=JobID,TimeLimit")
+		if code != 0 || stderr != "" {
+			t.Fatalf("sacct -n -F -o=JobID,TimeLimit exit=%d stderr=%q\n%s", code, stderr, noHeaderOut)
+		}
+		if strings.Contains(noHeaderOut, "JOBID") || strings.Contains(noHeaderOut, "TIMELIMIT") {
+			t.Fatalf("sacct -n unexpectedly printed header:\n%s", noHeaderOut)
+		}
+		noHeaderLines := strings.Split(strings.TrimSpace(noHeaderOut), "\n")
+		if len(noHeaderLines) != len(wantLimits) {
+			t.Fatalf("sacct -n got %d rows, want %d:\n%s", len(noHeaderLines), len(wantLimits), noHeaderOut)
+		}
+		for _, line := range noHeaderLines {
+			fields := strings.Fields(line)
+			if len(fields) != 2 || fields[1] != wantLimits[fields[0]] {
+				t.Errorf("sacct -n row %q, want TIMELIMIT %q", line, wantLimits[fields[0]])
+			}
+		}
+
+		// Slurm JSON preserves node_list and raw step time_limit values without inheritance substitution.
+		jsonOut, stderr, code := runSacct(t, "--name", "timelimit", "--json")
+		if code != 0 || stderr != "" {
+			t.Fatalf("sacct --json exit=%d stderr=%q\n%s", code, stderr, jsonOut)
+		}
+		jsonCombinedOut, stderr, code := runSacct(t, "--name", "timelimit", "--json", "-F", "-o", "JobID,TimeLimit")
+		if code != 0 || stderr != "" {
+			t.Fatalf("sacct --json -F -o exit=%d stderr=%q\n%s", code, stderr, jsonCombinedOut)
+		}
+		if jsonOut != jsonCombinedOut {
+			t.Fatalf("sacct --json -F -o differs from standalone --json:\nstandalone:\n%s\ncombined:\n%s", jsonOut, jsonCombinedOut)
+		}
+		if !strings.Contains(jsonOut, `"node_list"`) || strings.Contains(jsonOut, `"craned_list"`) {
+			t.Fatalf("unexpected sacct --json node_list output:\n%s", jsonOut)
+		}
+		var payload struct {
+			JobInfoList []struct {
+				JobID        uint32  `json:"job_id"`
+				TimeLimit    *string `json:"time_limit"`
+				StepInfoList []struct {
+					StepID    uint32  `json:"step_id"`
+					TimeLimit *string `json:"time_limit"`
+				} `json:"step_info_list"`
+			} `json:"job_info_list"`
+		}
+		if err := json.Unmarshal([]byte(jsonOut), &payload); err != nil {
+			t.Fatalf("invalid sacct JSON: %v\n%s", err, jsonOut)
+		}
+		checkDuration := func(got *string, want string, present bool, label string) {
+			t.Helper()
+			if !present {
+				if got != nil {
+					t.Fatalf("%s time_limit = %q, want omitted", label, *got)
+				}
+				return
+			}
+			if got == nil || *got != want {
+				t.Fatalf("%s time_limit = %v, want %q", label, got, want)
+			}
+		}
+		for _, job := range payload.JobInfoList {
+			switch job.JobID {
+			case 6003:
+				checkDuration(job.TimeLimit, "600s", true, "job 6003")
+				for _, step := range job.StepInfoList {
+					if step.StepID == 1 {
+						checkDuration(step.TimeLimit, "315576000000s", true, "step 6003.1")
+					} else if step.StepID == 2 {
+						checkDuration(step.TimeLimit, "180s", true, "step 6003.2")
+					}
+				}
+			case 6002:
+				checkDuration(job.TimeLimit, "90123s", true, "job 6002")
+				for _, step := range job.StepInfoList {
+					switch step.StepID {
+					case 1:
+						checkDuration(step.TimeLimit, "315576000000s", true, "step 6002.1")
+					case 2:
+						checkDuration(step.TimeLimit, "", false, "step 6002.2")
+					case 3:
+						checkDuration(step.TimeLimit, "0s", true, "step 6002.3")
+					}
+				}
+			case 6001:
+				checkDuration(job.TimeLimit, "315576000000s", true, "job 6001")
+				for _, step := range job.StepInfoList {
+					switch step.StepID {
+					case 1:
+						checkDuration(step.TimeLimit, "315576000000s", true, "step 6001.1")
+					case 2:
+						checkDuration(step.TimeLimit, "", false, "step 6001.2")
+					case 3:
+						checkDuration(step.TimeLimit, "300s", true, "step 6001.3")
+					}
+				}
+			case 6000:
+				checkDuration(job.TimeLimit, "", false, "job 6000")
+				for _, step := range job.StepInfoList {
+					switch step.StepID {
+					case 1:
+						checkDuration(step.TimeLimit, "", false, "step 6000.1")
+					case 2:
+						checkDuration(step.TimeLimit, "315576000000s", true, "step 6000.2")
+					case 3:
+						checkDuration(step.TimeLimit, "120s", true, "step 6000.3")
+					}
+				}
+			}
 		}
 	})
 

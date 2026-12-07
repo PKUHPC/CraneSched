@@ -171,7 +171,7 @@ The following format identifiers are supported (case-insensitive):
 | %K / %Wckey           | Workload characterization key                       |
 | %k / %Comment         | Comment for job                                     |
 | %L / %NodeList        | List of nodes where job/job step runs               |
-| %l / %TimeLimit       | Time limit for job/job step                         |
+| %l / %TimeLimit       | Time limit for job/job step; steps without an independent finite limit display the parent job's configured time limit in text output |
 | %M / %ReqMemPerNode   | Memory requested per node                           |
 | %m / %AllocMemPerNode | Memory allocated per node                           |
 | %N / %NodeNum         | Number of nodes                                     |

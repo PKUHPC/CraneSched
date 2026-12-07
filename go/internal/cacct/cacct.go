@@ -566,19 +566,30 @@ func ProcessNodeList(item *JobOrStep) string {
 	return item.job.GetCranedList()
 }
 
+func finiteTimeLimitSeconds(limit *durationpb.Duration) (int64, bool) {
+	seconds, ok := util.ValidDurationSeconds(limit)
+	if !ok || seconds >= util.InvalidDuration().Seconds {
+		return 0, false
+	}
+	return seconds, true
+}
+
 // TimeLimit (l)
 func ProcessTimeLimit(item *JobOrStep) string {
-	var seconds int64
-	if item.isStep {
-		seconds = item.stepInfo.TimeLimit.Seconds
-	} else {
-		seconds = item.job.TimeLimit.Seconds
-	}
-
-	if seconds >= util.InvalidDuration().Seconds {
+	if item == nil {
 		return "unlimited"
 	}
-	return util.SecondTimeFormat(seconds)
+	if item.isStep && item.stepInfo != nil {
+		if seconds, ok := finiteTimeLimitSeconds(item.stepInfo.TimeLimit); ok {
+			return util.SecondTimeFormat(seconds)
+		}
+	}
+	if item.job != nil {
+		if seconds, ok := finiteTimeLimitSeconds(item.job.TimeLimit); ok {
+			return util.SecondTimeFormat(seconds)
+		}
+	}
+	return "unlimited"
 }
 
 // ReqMemPerNode (M)
