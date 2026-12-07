@@ -977,3 +977,49 @@ func TestCtldReconnectCoalescesCancellationForSlowFrontend(t *testing.T) {
 		})
 	}
 }
+
+func TestCrunCompletionAckForwardsStepStatusAndExitCode(t *testing.T) {
+	f := startCforedTest(t)
+	c := registerTest(t, f.ctld)
+	crun, _ := startCrunTest(t, f, c, 9101)
+	c.replies <- &protos.StreamCtldReply{
+		Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
+		Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
+			PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{JobId: 9101, StepId: 1},
+		},
+	}
+	if r, err := crun.Recv(); err != nil || r.Type != protos.StreamCrunReply_STEP_CANCEL_REQUEST {
+		t.Fatalf("crun cancellation: %v, %v", r, err)
+	}
+	if err := crun.Send(&protos.StreamCrunRequest{Type: protos.StreamCrunRequest_STEP_COMPLETION_REQUEST}); err != nil {
+		t.Fatal(err)
+	}
+	if r := receiveTest(t, c.requests); r.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST {
+		t.Fatalf("expected completion request, got %v", r)
+	}
+	failed := protos.JobStatus_Failed
+	exitCode := uint32(331)
+	c.replies <- &protos.StreamCtldReply{
+		Type: protos.StreamCtldReply_JOB_COMPLETION_ACK_REPLY,
+		Payload: &protos.StreamCtldReply_PayloadJobCompletionAck{
+			PayloadJobCompletionAck: &protos.StreamCtldReply_JobCompletionAckReply{
+				JobId:    9101,
+				StepId:   1,
+				Status:   &failed,
+				ExitCode: &exitCode,
+			},
+		},
+	}
+	r, err := crun.Recv()
+	if err != nil {
+		t.Fatalf("crun completion ack: %v", err)
+	}
+	ack := r.GetPayloadStepCompletionAckReply()
+	if !ack.GetOk() || ack.Status == nil || ack.GetStatus() != protos.JobStatus_Failed || ack.GetExitCode() != 331 {
+		t.Fatalf("unexpected completion ack: %+v", ack)
+	}
+	if _, err := crun.Recv(); err != io.EOF {
+		t.Fatalf("crun did not exit: %v", err)
+	}
+	assertNoSessionsTest(t)
+}

@@ -25,6 +25,8 @@
 
 #include <sys/types.h>
 
+#include <atomic>
+#include <optional>
 #include <uvw.hpp>
 #include <vector>
 
@@ -71,10 +73,14 @@ class PmixServer {
   // destruction).  All PMIx C callbacks reach server state through this
   // accessor instead of a raw global variable.
 #ifdef HAVE_PMIX
-  static PmixServer* GetInstance() { return s_instance_; }
+  static PmixServer* GetInstance() { return s_instance_.load(); }
 #else
   static PmixServer* GetInstance() { return nullptr; }
 #endif
+
+  bool Failed() const {
+    return m_step_client_ && m_step_client_->TerminationRequested();
+  }
 
   std::chrono::seconds GetTimeout() const { return m_timeout_; }
 
@@ -99,12 +105,14 @@ class PmixServer {
   bool ConnInit_(const Config& config);
 
   bool PmixInit_();
+  void DeregisterErrHandler_();
 
   bool JobSet_();
 
   // Singleton instance pointer — set by Init(), cleared by ~PmixServer().
   // Private so external code must use GetInstance().
-  static PmixServer* s_instance_;
+  static std::atomic<PmixServer*> s_instance_;
+  std::optional<size_t> m_errhandler_ref_;
 #endif
 
   StepInfo m_step_info_;
@@ -123,6 +131,7 @@ class PmixServer {
   // Set to true only after PMIx_server_init() succeeds; guards against
   // double-finalize when Init() fails mid-way and the destructor also runs.
   bool m_pmix_inited_{false};
+  bool m_nspace_registered_{false};
 
   std::thread m_uvw_thread_;
   std::shared_ptr<uvw::async_handle> m_shutdown_handle_;

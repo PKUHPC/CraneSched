@@ -1021,6 +1021,8 @@ message StreamCtldReply {
   message JobCompletionAckReply {
     uint32 job_id = 1;
     uint32 step_id = 2;
+    optional JobStatus status = 3;
+    optional uint32 exit_code = 4;
   }
 
   message CforedRegistrationAck {
@@ -1143,6 +1145,8 @@ message StreamCrunReply {
 
   message StepCompletionAckReply {
     bool ok = 1;
+    optional JobStatus status = 2;
+    optional uint32 exit_code = 3;
   }
 
   message TaskIOForwardReadyReply {

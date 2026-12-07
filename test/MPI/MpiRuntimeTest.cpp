@@ -30,6 +30,7 @@ TEST(MpiEnvironmentTest, ReplacesRuntimeIdentityAndPreservesModuleSettings) {
       {"PMI_FD", "old-fd"},
       {"PMI_RANK", "old-rank"},
       {"PMI_ID", "old-id"},
+      {"CRANE_PMI_LOCAL_RANKS", "0,1"},
       {"PMI_FANOUT", "64"},
       {"PMIX_NAMESPACE", "old-namespace"},
       {"PMIX_SERVER_URI21", "old-uri"},
@@ -55,6 +56,7 @@ TEST(MpiEnvironmentTest, ReplacesRuntimeIdentityAndPreservesModuleSettings) {
   EXPECT_FALSE(environment.contains("PMIX_NAMESPACE"));
   EXPECT_FALSE(environment.contains("PMIX_SERVER_URI21"));
   EXPECT_FALSE(environment.contains("PMI_ID"));
+  EXPECT_FALSE(environment.contains("CRANE_PMI_LOCAL_RANKS"));
 }
 
 TEST(MpiEnvironmentTest, DoesNotInventVendorSelectors) {

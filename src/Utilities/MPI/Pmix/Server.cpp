@@ -18,6 +18,10 @@
 
 #include "Server.h"
 
+#ifdef HAVE_PMIX
+#  include <pmix.h>
+#endif
+
 #include <algorithm>
 
 #include "Collective/Collective.h"
@@ -40,7 +44,7 @@ namespace pmix {
 // Singleton definition — one per process, set by Init(), cleared by
 // ~PmixServer().
 #ifdef HAVE_PMIX
-PmixServer* PmixServer::s_instance_ = nullptr;
+std::atomic<PmixServer*> PmixServer::s_instance_{nullptr};
 #endif
 
 PmixServer::~PmixServer() { Shutdown_(); }
@@ -52,7 +56,7 @@ void PmixServer::Shutdown_() {
     m_uvw_thread_.join();
   }
 
-  PmixServerCallbacks::DeregisterEvents();
+  DeregisterErrHandler_();
 
   // Drain all active collectives and pending dmodex requests before destroying
   // PmixClient.  Any in-flight gRPC callbacks that still hold a
@@ -71,7 +75,7 @@ void PmixServer::Shutdown_() {
     // block indefinitely when a peer's kRing message arrived just before
     // PMIx_Abort was called, leaving a collective stuck in PROGRESS state with
     // no local contribution ever coming.
-    if (!m_step_info_.nspace.empty()) {
+    if (m_nspace_registered_ && !m_step_info_.nspace.empty()) {
       // PMIx_server_deregister_nspace() returns void; completion is signalled
       // exclusively through the callback (PmixOperationCallback →
       // BlockingCounter).
@@ -79,12 +83,18 @@ void PmixServer::Shutdown_() {
       PMIx_server_deregister_nspace(m_step_info_.nspace.c_str(),
                                     PmixOperationCallback, &bc);
       bc.Wait();
+      m_nspace_registered_ = false;
     }
     int rc = PMIx_server_finalize();
     if (rc != PMIX_SUCCESS)
       CRANE_ERROR("Failed to finalize PMIx server: {}", PMIx_Error_string(rc));
     m_pmix_inited_ = false;
   }
+
+  // Clear the singleton before tearing down members so callbacks cannot observe
+  // partially destroyed state.
+  PmixServer* expected = this;
+  s_instance_.compare_exchange_strong(expected, nullptr);
 
   m_pmix_async_server_.reset();
   m_modex_manager_.reset();
@@ -95,8 +105,6 @@ void PmixServer::Shutdown_() {
   CRANE_TRACE("[Step#{}.{}] Finalize PmixServer.", m_step_info_.job_id,
               m_step_info_.step_id);
 
-  // Clear the singleton so callbacks can detect that the server is gone.
-  if (s_instance_ == this) s_instance_ = nullptr;
   if (!m_step_info_.server_tmpdir.empty())
     util::os::DeleteFolders(m_step_info_.server_tmpdir);
 #endif
@@ -156,7 +164,7 @@ bool PmixServer::Init(const Config& config, const crane::grpc::StepToD& step) {
              PMIX_VERSION_RELEASE);
 
   // Only register the singleton after full initialization succeeds.
-  s_instance_ = this;
+  s_instance_.store(this);
   return true;
 
 err_thread:
@@ -275,9 +283,15 @@ bool PmixServer::PmixInit_() {
   // Mark PMIx as initialized so the destructor knows it must finalize.
   m_pmix_inited_ = true;
 
-  PmixServerCallbacks::RegisterEvents();
+  m_errhandler_ref_ = PmixServerCallbacks::RegisterErrHandler();
 
   return true;
+}
+
+void PmixServer::DeregisterErrHandler_() {
+  if (!m_pmix_inited_ || !m_errhandler_ref_) return;
+  PmixServerCallbacks::DeregisterErrHandler(*m_errhandler_ref_);
+  m_errhandler_ref_.reset();
 }
 
 #endif
@@ -401,6 +415,7 @@ class PmixRuntime final : public mpi::Runtime {
     return true;
   }
   void TaskExited(uint32_t) override {}
+  bool Failed() const override { return m_server_.Failed(); }
 
  private:
   mpi::Config m_config_;

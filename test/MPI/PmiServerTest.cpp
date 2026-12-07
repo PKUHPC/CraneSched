@@ -235,11 +235,27 @@ TEST(Pmi1Client, NativeApiExchangesKvsAcrossNodesWithNoncontiguousCliques) {
   for (uint32_t rank = 0; rank < 4; ++rank) {
     auto launch = servers[rank % 2]->PrepareTask(rank);
     ASSERT_TRUE(launch);
-    launch->env["SLURM_GTIDS"] = rank % 2 == 0 ? "0,2" : "1,3";
+    EXPECT_EQ(launch->env.at("CRANE_PMI_LOCAL_RANKS"),
+              rank % 2 == 0 ? "0,2" : "1,3");
     ASSERT_TRUE(clients.Start(std::move(*launch), "unused", "normal",
                               PMI1_API_TEST_CLIENT));
   }
   clients.ExpectExit();
+  EXPECT_FALSE(servers[0]->Failed());
+  EXPECT_FALSE(servers[1]->Failed());
+}
+
+TEST(Pmi2Server, MarksFailedWhenTaskExitsBeforeFinalize) {
+  auto step = Step(19);
+  std::atomic<unsigned> failures{};
+  pmi::Server server;
+  ASSERT_TRUE(server.Init(Config(), step, [&] { ++failures; }, 3s));
+  auto launch = server.PrepareTask(0);
+  ASSERT_TRUE(launch);
+  EXPECT_FALSE(server.Failed());
+  server.TaskExited(0);
+  EXPECT_TRUE(server.Failed());
+  EXPECT_TRUE(WaitFor(failures, 1));
 }
 
 TEST(Pmi2Server, RejectsMixedProtocolsOnOneNode) {

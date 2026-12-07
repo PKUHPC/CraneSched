@@ -61,6 +61,7 @@ bool StepControlClient::ReportEndpoint(std::string_view address) {
 }
 
 void StepControlClient::TerminateSteps() {
+  m_termination_requested_.store(true, std::memory_order_release);
   if (!m_stub_) return;
   crane::grpc::TerminateStepsRequest request;
   request.set_terminate_source(crane::grpc::TERMINATE_SOURCE_MPI_FAILURE);

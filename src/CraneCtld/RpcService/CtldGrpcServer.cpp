@@ -48,10 +48,12 @@ grpc::Status CtldForInternalServiceImpl::StepStatusChange(
     return grpc::Status{grpc::StatusCode::UNAVAILABLE,
                         "CraneCtld Server is not ready"};
 
+  std::optional<crane::grpc::JobStatus> final_status;
+  if (request->has_final_status()) final_status = request->final_status();
   g_job_scheduler->StepStatusChangeAsync(
       request->job_id(), request->step_id(), request->craned_id(),
       request->new_status(), request->exit_code(), request->reason(),
-      request->timestamp());
+      request->timestamp(), final_status);
   response->set_ok(true);
   return grpc::Status::OK;
 }
@@ -3375,22 +3377,28 @@ InteractiveMeta CtldServer::MakeInteractiveMeta(
           });
         }
       };
-  meta.cb_step_cancel =
-      [proxy_weak_ptr](StepInteractiveMeta::StepCancelArgs const& args) {
-        auto& [job_id, step_id] = args;
-        CRANE_TRACE("[Step #{}.{}] Sending JobCancelRequest in job_cancel",
-                    job_id, step_id);
-        if (auto proxy = proxy_weak_ptr.lock(); proxy) {
-          proxy->RequestCancel(job_id, step_id);
-        }
-      };
+  meta.cb_step_cancel = [proxy_weak_ptr](
+                            StepInteractiveMeta::StepCancelArgs const& args) {
+    auto& [job_id, step_id, final_status, final_exit_code] = args;
+    CRANE_TRACE("[Step #{}.{}] Sending JobCancelRequest in job_cancel", job_id,
+                step_id);
+    if (auto proxy = proxy_weak_ptr.lock(); proxy) {
+      proxy->RequestCancel(job_id, step_id, {final_status, final_exit_code});
+    }
+  };
   meta.cb_step_completed =
       [this, proxy_weak_ptr](StepInteractiveMeta::StepCompeteArgs const& args) {
-        auto& [job_id, step_id, send_completion_ack, cfored_name] = args;
+        auto& [job_id, step_id, send_completion_ack, cfored_name, final_status,
+               final_exit_code] = args;
         CRANE_TRACE("[Step #{}.{}] The completion callback of has been called.",
                     job_id, step_id);
         if (auto proxy = proxy_weak_ptr.lock(); proxy) {
-          if (send_completion_ack) proxy->Complete(job_id, step_id);
+          if (send_completion_ack) {
+            proxy->Complete(job_id, step_id, {final_status, final_exit_code});
+          } else {
+            proxy->RecordCompletionResult(job_id, step_id,
+                                          {final_status, final_exit_code});
+          }
         } else {
           CRANE_ERROR(
               "[Step #{}.{}] Stream writer of has been destroyed. "
@@ -3448,9 +3456,16 @@ void CtldServer::RestoreInteractiveStep(CommonStepInCtld* step) {
   // Re-issue the idempotent cancellation even if cfored has not registered yet.
   if (step->Status() == crane::grpc::Completing) {
     step->ia_meta->has_been_cancelled_on_front_end = true;
-    step->ia_meta->cb_step_cancel({step->job_id, step->StepId()});
-    step->ia_meta->cb_step_completed(
-        {step->job_id, step->StepId(), false, stored.cfored_name()});
+    const auto final_status =
+        step->PendingFinalStatus().value_or(crane::grpc::JobStatus::Completed);
+    const uint32_t final_exit_code = step->PendingFinalStatus().has_value()
+                                         ? step->PendingFinalExitCode()
+                                         : 0U;
+    step->ia_meta->cb_step_cancel(
+        {step->job_id, step->StepId(), final_status, final_exit_code});
+    step->ia_meta->cb_step_completed({step->job_id, step->StepId(), false,
+                                      stored.cfored_name(), final_status,
+                                      final_exit_code});
   }
 }
 

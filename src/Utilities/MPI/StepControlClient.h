@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "Runtime.h"
 #include "protos/Crane.grpc.pb.h"
 #include "protos/mpi/Mpi.pb.h"
@@ -33,6 +35,9 @@ class StepControlClient {
   void InitChannelAndStub(const std::string& endpoint);
   bool ReportEndpoint(std::string_view address);
   void TerminateSteps();
+  bool TerminationRequested() const {
+    return m_termination_requested_.load(std::memory_order_acquire);
+  }
 
  private:
   job_id_t m_job_id_;
@@ -41,5 +46,6 @@ class StepControlClient {
   std::vector<CranedId> m_nodes_;
   crane::grpc::mpi::Protocol m_protocol_;
   std::unique_ptr<crane::grpc::Craned::Stub> m_stub_;
+  std::atomic<bool> m_termination_requested_{false};
 };
 }  // namespace mpi

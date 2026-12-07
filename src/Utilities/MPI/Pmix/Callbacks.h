@@ -22,6 +22,8 @@
 #  include <pmix_server.h>
 #endif
 
+#include <optional>
+
 #include "Types.h"
 
 namespace pmix {
@@ -37,8 +39,8 @@ extern "C" void PmixApplicationCallback(pmix_status_t status,
 class PmixServerCallbacks {
  public:
   static pmix_server_module_t* Module();
-  static void RegisterEvents();
-  static void DeregisterEvents();
+  static std::optional<size_t> RegisterErrHandler();
+  static void DeregisterErrHandler(size_t ref);
 
   static int ClientConnected(const pmix_proc_t* proc, void* server_object,
                              pmix_op_cbfunc_t cbfunc, void* cbdata);
@@ -82,18 +84,6 @@ class PmixServerCallbacks {
                     void* cbdata);
 
   static void OpCb(pmix_status_t status, void* cbdata);
-
-  static void ErrHandlerRegCb(pmix_status_t status, size_t errhandler_ref,
-                              void* cbdata);
-
-  static void ErrHandler(size_t evhdlr_registration_id, pmix_status_t status,
-                         const pmix_proc_t* source, pmix_info_t info[],
-                         size_t ninfo, pmix_info_t* results, size_t nresults,
-                         pmix_event_notification_cbfunc_fn_t cbfunc,
-                         void* cbdata);
-
-  // Stored so we can deregister the error handler on shutdown.
-  static size_t s_errhandler_ref;
 };
 
 #endif  // HAVE_PMIX

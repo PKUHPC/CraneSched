@@ -1975,7 +1975,8 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
                 status_change.new_status);
 
     if (should_forward) {
-      status_change.final_status = std::nullopt;
+      if (status_change.new_status != StepStatus::Completing)
+        status_change.final_status = std::nullopt;
       g_ctld_client->StepStatusChangeAsync(std::move(status_change));
     } else {
       CRANE_DEBUG(

@@ -80,6 +80,7 @@ class Runtime {
   virtual bool ReceivePeers(
       const std::vector<std::pair<CranedId, std::string>>& peers) = 0;
   virtual void TaskExited(uint32_t rank) = 0;
+  virtual bool Failed() const = 0;
 };
 
 std::unique_ptr<Runtime> CreateRuntime(std::string_view protocol);

@@ -25,4 +25,11 @@ if (CRANE_ENABLE_PMIX)
     add_executable(pmix_test PmixStateTest.cpp)
     target_link_libraries(pmix_test PRIVATE Utility_Pmix GTest::gtest_main)
     gtest_discover_tests(pmix_test PROPERTIES TIMEOUT 20)
+
+    add_executable(pmix_event_handler_test PmixEventHandlerTest.cpp)
+    target_link_libraries(pmix_event_handler_test PRIVATE Utility_Pmix GTest::gtest_main)
+    target_link_options(pmix_event_handler_test PRIVATE
+            "LINKER:--wrap=PMIx_Register_event_handler"
+            "LINKER:--wrap=PMIx_Deregister_event_handler")
+    gtest_discover_tests(pmix_event_handler_test PROPERTIES TIMEOUT 15)
 endif ()

@@ -2401,9 +2401,12 @@ void JobScheduler::ScheduleThread_() {
           g_thread_pool->detach_task(
               [cancel = meta.cb_step_cancel, complete = meta.cb_step_completed,
                cfored = meta.cfored_name, job_id = job->JobId(),
-               send_completion_ack] {
-                if (!send_completion_ack) cancel({job_id, kPrimaryStepId});
-                complete({job_id, kPrimaryStepId, send_completion_ack, cfored});
+               send_completion_ack, status = job->Status(),
+               exit_code = job->ExitCode()] {
+                if (!send_completion_ack)
+                  cancel({job_id, kPrimaryStepId, status, exit_code});
+                complete({job_id, kPrimaryStepId, send_completion_ack, cfored,
+                          status, exit_code});
               });
         }
 
@@ -5681,13 +5684,17 @@ void JobScheduler::CleanCancelJobQueueCb_() {
           meta.has_been_cancelled_on_front_end = true;
           g_thread_pool->detach_task(
               [cb = meta.cb_step_cancel, job_id = job->JobId(),
-               step_id = kPrimaryStepId] { cb({job_id, step_id}); });
+               step_id = kPrimaryStepId, status = job->Status(),
+               exit_code = job->ExitCode()] {
+                cb({job_id, step_id, status, exit_code});
+              });
         } else {
           // Cancel request from crun/calloc, reply CompletionAck
           g_thread_pool->detach_task(
               [cb = meta.cb_step_completed, cfored = meta.cfored_name,
-               job_id = job->JobId(), step_id = kPrimaryStepId] {
-                cb({job_id, step_id, true, cfored});
+               job_id = job->JobId(), step_id = kPrimaryStepId,
+               status = job->Status(), exit_code = job->ExitCode()] {
+                cb({job_id, step_id, true, cfored, status, exit_code});
               });
         }
       }
@@ -5735,15 +5742,19 @@ void JobScheduler::CleanCancelJobQueueCb_() {
       // ask them to exit
       if (!meta.has_been_cancelled_on_front_end) {
         meta.has_been_cancelled_on_front_end = true;
-        g_thread_pool->detach_task(
-            [cb = meta.cb_step_cancel, job_id = step->job_id,
-             step_id = step->StepId()] { cb({job_id, step_id}); });
+        g_thread_pool->detach_task([cb = meta.cb_step_cancel,
+                                    job_id = step->job_id,
+                                    step_id = step->StepId()] {
+          cb({job_id, step_id, crane::grpc::Cancelled,
+              ExitCode::EC_TERMINATED});
+        });
       } else {
         // Cancel request from crun/calloc, reply CompletionAck
         g_thread_pool->detach_task(
             [cb = meta.cb_step_completed, cfored = meta.cfored_name,
              job_id = step->job_id, step_id = step->StepId()] {
-              cb({job_id, step_id, true, cfored});
+              cb({job_id, step_id, true, cfored, crane::grpc::Cancelled,
+                  ExitCode::EC_TERMINATED});
             });
       }
     } else {
@@ -6086,17 +6097,18 @@ void JobScheduler::StartCraneCtldPrologThread(JobInCtld* job) {
 void JobScheduler::StepStatusChangeAsync(
     job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
     crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
-    google::protobuf::Timestamp timestamp) {
+    google::protobuf::Timestamp timestamp,
+    std::optional<crane::grpc::JobStatus> final_status) {
   {
     absl::MutexLock lock(&m_job_status_change_queue_mtx_);
-    m_job_status_change_incoming_.push_back(
-        {.job_id = job_id,
-         .step_id = step_id,
-         .exit_code = exit_code,
-         .new_status = new_status,
-         .craned_index = craned_index,
-         .reason = std::move(reason),
-         .timestamp = std::move(timestamp)});
+    m_job_status_change_incoming_.push_back({.job_id = job_id,
+                                             .step_id = step_id,
+                                             .exit_code = exit_code,
+                                             .new_status = new_status,
+                                             .craned_index = craned_index,
+                                             .reason = std::move(reason),
+                                             .timestamp = std::move(timestamp),
+                                             .final_status = final_status});
     m_job_status_change_queue_size_.fetch_add(1, std::memory_order_relaxed);
   }
   m_job_status_change_async_handle_->send();
@@ -6116,7 +6128,8 @@ void JobScheduler::StepCompletingAndStatusChangeAsync(
          .new_status = crane::grpc::JobStatus::Completing,
          .craned_index = craned_index,
          .reason = std::move(reason),
-         .timestamp = timestamp});
+         .timestamp = timestamp,
+         .final_status = terminal_status});
     m_job_status_change_incoming_.push_back(
         {.job_id = job_id,
          .step_id = step_id,
@@ -6462,8 +6475,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
           continue;
         }
 
-        job_finished_status = step->StepStatusChange(
-            new_status, exit_code, reason, craned_index, timestamp, &context);
+        job_finished_status =
+            step->StepStatusChange(new_status, exit_code, reason, craned_index,
+                                   timestamp, &context, arg.final_status);
       }
 
       if (job_finished_status.has_value()) {

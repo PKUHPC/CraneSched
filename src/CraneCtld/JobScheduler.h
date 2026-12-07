@@ -1353,11 +1353,11 @@ class JobScheduler {
 
   void StartCraneCtldPrologThread(JobInCtld* job);
 
-  void StepStatusChangeAsync(job_id_t job_id, step_id_t step_id,
-                             const CranedId& craned_index,
-                             crane::grpc::JobStatus new_status,
-                             uint32_t exit_code, std::string reason,
-                             google::protobuf::Timestamp timestamp);
+  void StepStatusChangeAsync(
+      job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
+      crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
+      google::protobuf::Timestamp timestamp,
+      std::optional<crane::grpc::JobStatus> final_status = std::nullopt);
 
   void StepCompletingAndStatusChangeAsync(
       job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
@@ -1860,6 +1860,7 @@ class JobScheduler {
     CranedId craned_index;
     std::string reason;
     google::protobuf::Timestamp timestamp;
+    std::optional<crane::grpc::JobStatus> final_status{std::nullopt};
   };
 
   absl::Mutex m_job_status_change_queue_mtx_;
