@@ -366,6 +366,51 @@ TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
   CleanupDbPath(path);
 }
 
+TEST(EmbeddedDbClientTest, RecoverTerminalStepOutcomesPreservesActualExitTime) {
+  using namespace crane::grpc;
+  const auto path = DbBasePath("RocksDB-terminal-actual-endtime");
+  CleanupDbPath(path);
+  auto db = Ctld::MakeEmbeddedDbClient("RocksDB");
+  ASSERT_NE(db, nullptr);
+  ASSERT_TRUE(db->Init(path));
+
+  auto job = MakeJob("batch", Running);
+  job->SetFieldsByJobToCtld(job->JobToCtld());
+  job->SetCranedIds({"n1"});
+  job->SetStartTime(absl::FromUnixSeconds(1000));
+  job->SetEndTimeByUnixSecond(1060);
+  job->SetPrimaryStepStatus(ExceedTimeLimit);
+  job->SetPrimaryStepExitCode(325);
+  ASSERT_TRUE(db->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+
+  auto daemon = MakeStep(job.get(), "daemon");
+  daemon->SetStepType(DAEMON);
+  daemon->SetStatus(Completed);
+  daemon->SetEndTime(absl::FromUnixSeconds(1090));
+  ASSERT_TRUE(db->AppendSteps({daemon.get()}));
+
+  db.reset();
+  db = Ctld::MakeEmbeddedDbClient("RocksDB");
+  ASSERT_TRUE(db->Init(path));
+
+  JobInEmbeddedDb saved;
+  ASSERT_TRUE(db->FetchJobDataInDb(0, job->JobDbId(), &saved));
+  Ctld::JobInCtld recovered;
+  recovered.SetFieldsByJobToCtld(saved.job_to_ctld());
+  recovered.SetFieldsByRuntimeAttrOfJob(saved.runtime_attr());
+  Ctld::EmbeddedDbClient::StepDbSnapshot steps;
+  ASSERT_TRUE(db->RetrieveStepInfo(&steps));
+  ASSERT_TRUE(
+      recovered.RecoverTerminalStepOutcomes(steps.steps.at(job->JobId())));
+
+  EXPECT_EQ(recovered.Status(), ExceedTimeLimit);
+  EXPECT_EQ(recovered.ExitCode(), 325U);
+  EXPECT_EQ(recovered.EndTimeInUnixSecond(), 1090);
+
+  db.reset();
+  CleanupDbPath(path);
+}
+
 TEST(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
   RunEmbeddedDbSmoke("RocksDB");
 }

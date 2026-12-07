@@ -2060,8 +2060,6 @@ bool JobInCtld::RecoverTerminalStepOutcomes(
   // The daemon reports the allocation result if the primary never finished.
   SetStatus(primary_finished ? PrimaryStepStatus() : daemon->status());
   SetExitCode(primary_finished ? PrimaryStepExitCode() : daemon->exit_code());
-  if (last_finish > EndTime() + absl::Seconds(kEndTimeToleranceSec))
-    last_finish = EndTime();
   SetEndTime(last_finish);
   if (ShouldRequeue()) SetRequeueRequested(true);
   return true;

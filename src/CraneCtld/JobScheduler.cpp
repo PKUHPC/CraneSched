@@ -6464,19 +6464,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         job->SetStatus(job_finished_status.value().first);
         job->SetExitCode(job_finished_status.value().second);
 
-        absl::Time end_time = absl::FromUnixSeconds(timestamp.seconds()) +
-                              absl::Nanoseconds(timestamp.nanos());
-        absl::Time expected_end_time = job->EndTime();
-
-        if (end_time >
-            expected_end_time + absl::Seconds(kEndTimeToleranceSec)) {
-          CRANE_WARN(
-              "[Job #{}] Reported end_time {} exceeds expected end_time {} by "
-              "more than {}s. Adjusting to expected end_time.",
-              job->JobId(), absl::FormatTime(end_time),
-              absl::FormatTime(expected_end_time), kEndTimeToleranceSec);
-          end_time = expected_end_time;
-        }
+        const absl::Time end_time = absl::FromUnixSeconds(timestamp.seconds()) +
+                                    absl::Nanoseconds(timestamp.nanos());
         job->SetEndTime(end_time);
 
         for (const auto& craned_id : job->CranedIds()) {
@@ -6538,7 +6527,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         } else {
           // Normal completion path
           if (!job->IsArrayChild()) {
-            job->TriggerTerminalDependencyEvents(end_time);
+            job->TriggerTerminalDependencyEvents(job->EndTime());
           }
 
           g_account_meta_container->FreeMetaResource(*job);
@@ -6845,8 +6834,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   db_commit_span.SetAttribute("state_machine_ms", state_machine_ms);
   db_commit_span.SetAttribute("rpc_fanout_enqueue_ms", rpc_fanout_enqueue_ms);
   db_commit_span.SetAttribute("aggregation_mode", g_config.JobAggregationMode);
-  db_commit_span.SetAttribute("aggregation_pending_jobs",
-                              g_db_client->PendingJobAggregationCount());
+  db_commit_span.SetAttribute(
+      "aggregation_pending_jobs",
+      g_db_client ? g_db_client->PendingJobAggregationCount() : 0);
   db_commit_span.SetAttribute(
       "step_update_count",
       static_cast<int64_t>(context.rn_step_raw_ptrs.size()));
@@ -7045,8 +7035,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
                                    final_job_result.plugin_hook_enqueue_ms);
     mongo_insert_span.SetAttribute("aggregation_mode",
                                    g_config.JobAggregationMode);
-    mongo_insert_span.SetAttribute("aggregation_pending_jobs",
-                                   g_db_client->PendingJobAggregationCount());
+    mongo_insert_span.SetAttribute(
+        "aggregation_pending_jobs",
+        g_db_client ? g_db_client->PendingJobAggregationCount() : 0);
     if (!final_job_result.ok)
       mongo_insert_span.SetStatus(crane::StatusCode::kError,
                                   final_job_result.failed_stage);
@@ -7068,8 +7059,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   // Requeue jobs: archive to MongoDB then reset to Pending in EmbeddedDB.
   // Must run after the batch EmbeddedDB write (first write with terminal
   // status) and outside of running_guard scope.
-  for (const auto& job : context.requeue_jobs)
-    g_db_client->InsertJob(job.get());
+  for (const auto& job : context.requeue_jobs) {
+    if (g_db_client) g_db_client->InsertJob(job.get());
+  }
   auto requeue_final_parents = ResetAndRequeueJobs_(context.requeue_jobs);
   final_array_parents.insert(
       final_array_parents.end(),
@@ -7105,8 +7097,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   db_commit_span.SetAttribute("mongo_bulk_upsert_ms",
                               final_job_result.mongo_insert_ms);
   db_commit_span.SetAttribute("aggregation_mode", g_config.JobAggregationMode);
-  db_commit_span.SetAttribute("aggregation_pending_jobs",
-                              g_db_client->PendingJobAggregationCount());
+  db_commit_span.SetAttribute(
+      "aggregation_pending_jobs",
+      g_db_client ? g_db_client->PendingJobAggregationCount() : 0);
   db_commit_span.SetAttribute("total_elapsed_ms", total_elapsed_ms);
   if (!final_step_result.ok || !final_job_result.ok) {
     db_commit_span.SetStatus(crane::StatusCode::kError,
@@ -8659,7 +8652,7 @@ JobScheduler::FinalTransferResult JobScheduler::ArchiveFinalSteps_(
   if (!result.ok) return result;
 
   auto mongo_begin = std::chrono::steady_clock::now();
-  if (!g_db_client->InsertSteps(steps)) {
+  if (!g_db_client || !g_db_client->InsertSteps(steps)) {
     result.ok = false;
     result.failed_stage = "step_final_mongo_insert_failed";
     CRANE_ERROR("Failed to call g_db_client->InsertSteps() ");
@@ -8790,7 +8783,7 @@ JobScheduler::PersistAndTransferJobsToMongodb_(
   if (!result.ok) return result;
 
   auto mongo_insert_begin = std::chrono::steady_clock::now();
-  if (!g_db_client->InsertJobs(jobs)) {
+  if (!g_db_client || !g_db_client->InsertJobs(jobs)) {
     result.ok = false;
     result.failed_stage = "job_final_mongo_insert_failed";
     CRANE_ERROR("Failed to call g_db_client->InsertJobs() ");

@@ -757,6 +757,67 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
   }
 
+  void ExerciseCleanJobStatusChangePreservesActualExitTime() {
+    auto& scheduler = *g_job_scheduler;
+    auto job = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld submission;
+    submission.set_uid(::getuid());
+    submission.set_type(crane::grpc::Batch);
+    submission.mutable_time_limit()->set_seconds(60);
+    job->SetFieldsByJobToCtld(submission);
+    job->account_chain.emplace_back("test-account");
+    job->SetStatus(crane::grpc::Running);
+    job->SetStartTime(absl::FromUnixSeconds(1000));
+    job->SetEndTime(absl::FromUnixSeconds(1060));
+    job->SetPrimaryStepStatus(crane::grpc::ExceedTimeLimit);
+    job->SetPrimaryStepExitCode(325);
+    job->AddDependent(crane::grpc::AFTER_ANY, 901);
+    ASSERT_TRUE(
+        g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+
+    const job_id_t job_id = job->JobId();
+    const job_db_id_t job_db_id = job->JobDbId();
+    g_account_meta_container->MallocMetaSubmitResource(*job, 1);
+
+    auto daemon = std::make_unique<DaemonStepInCtld>();
+    daemon->job = job.get();
+    daemon->job_id = job_id;
+    daemon->type = crane::grpc::Batch;
+    daemon->SetStepType(crane::grpc::DAEMON);
+    daemon->SetStepId(kDaemonStepId);
+    daemon->SetExecutionNodes({"n1"});
+    daemon->SetRunningNodes({"n1"});
+    daemon->SetStatus(crane::grpc::Completing);
+    ASSERT_TRUE(g_embedded_db_client->AppendSteps({daemon.get()}));
+    job->SetDaemonStep(std::move(daemon));
+
+    scheduler.m_running_job_map_.emplace(job_id, std::move(job));
+
+    JobScheduler::JobStatusChangeArg arg;
+    arg.job_id = job_id;
+    arg.step_id = kDaemonStepId;
+    arg.exit_code = 0;
+    arg.new_status = crane::grpc::Completed;
+    arg.craned_index = "n1";
+    arg.timestamp.set_seconds(1090);
+    scheduler.m_job_status_change_pending_.push_back(std::move(arg));
+    scheduler.m_job_status_change_queue_size_ = 1;
+
+    scheduler.CleanJobStatusChangeQueueCb_();
+
+    JobScheduler::DependencyEvent event;
+    ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+    EXPECT_EQ(event.dependent_job_id, 901U);
+    EXPECT_EQ(event.dependee_job_id, job_id);
+    EXPECT_EQ(event.event_time, absl::FromUnixSeconds(1090));
+
+    crane::grpc::JobInEmbeddedDb saved;
+    ASSERT_TRUE(g_embedded_db_client->FetchJobDataInDb(0, job_db_id, &saved));
+    EXPECT_EQ(saved.runtime_attr().status(), crane::grpc::ExceedTimeLimit);
+    EXPECT_EQ(saved.runtime_attr().exit_code(), 325U);
+    EXPECT_EQ(saved.runtime_attr().end_time().seconds(), 1090);
+  }
+
   void SetUp() override {
     char path[] = "/tmp/crane-array-requeue-XXXXXX";
     ASSERT_NE(::mkdtemp(path), nullptr);
@@ -806,6 +867,11 @@ TEST_F(ArrayRequeueCancellationTest, ParentWithoutChildrenUsesOneFinishTime) {
 TEST_F(ArrayRequeueCancellationTest,
        ParentDeadlineKeepsResultAfterLaterCancel) {
   ExerciseDeadlineBeforeCancel();
+}
+
+TEST_F(ArrayRequeueCancellationTest,
+       CleanJobStatusChangePreservesActualExitTime) {
+  ExerciseCleanJobStatusChangePreservesActualExitTime();
 }
 #endif
 }  // namespace Ctld

@@ -68,10 +68,6 @@ constexpr uint32_t kJobAggregationPollIntervalMs = 200;
 constexpr uint32_t kJobAggregationRetryBackoffMs = 500;
 constexpr uint32_t kJobAggregationMaxRetryBackoffMs = 10000;
 
-// Validate and adjust end_time to prevent it from exceeding time_limit
-// by too much. Allow 5 seconds of floating tolerance.
-constexpr int64_t kEndTimeToleranceSec = 5;
-
 //*********************************************************
 
 // CranedKeeper Constants
