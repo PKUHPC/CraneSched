@@ -143,6 +143,19 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
   }
   CRANE_INFO("Craned {} lost executing step: [{}]", request->craned_id(),
              util::JobStepsToString(orphaned_steps));
+
+  std::shared_ptr<const CpuNumaMap> cpu_numa_map;
+  auto commit_result = g_job_scheduler->ReconcileAndCommitCranedRegister(
+      request->craned_id(), *request, orphaned_steps, [&] {
+        stub->SetReady();
+        cpu_numa_map = g_meta_container->CranedUp(request->craned_id(),
+                                                  request->remote_meta());
+      });
+  if (!commit_result.accepted) {
+    response->set_ok(false);
+    return grpc::Status::OK;
+  }
+
   if (!orphaned_steps.empty()) {
     auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
     // Terminate steps on other alive nodes (normal cancel flow)
@@ -160,11 +173,11 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
     }
   }
 
-  stub->SetReady();
-  auto cpu_numa_map =
-      g_meta_container->CranedUp(request->craned_id(), request->remote_meta());
   g_job_scheduler->InitMissingJobAffinitiesAsync(request->craned_id(),
                                                  std::move(cpu_numa_map));
+  g_job_scheduler->DispatchPostRegisterCleanup(
+      request->craned_id(), std::move(commit_result.steps_to_free),
+      std::move(commit_result.steps_to_terminate));
   response->set_ok(true);
   return grpc::Status::OK;
 }

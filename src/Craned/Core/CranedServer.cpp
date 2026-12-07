@@ -370,7 +370,7 @@ grpc::Status CranedServiceImpl::FreeJobs(
               absl::StrJoin(request->job_id_list(), ","));
 
   auto enqueue_begin = std::chrono::steady_clock::now();
-  g_job_mgr->FreeJobs(
+  const bool accepted = g_job_mgr->FreeJobs(
       std::set(request->job_id_list().begin(), request->job_id_list().end()));
   auto enqueue_elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -393,6 +393,12 @@ grpc::Status CranedServiceImpl::FreeJobs(
         "handler_elapsed_ms={} enqueue_elapsed_ms={}",
         request->job_id_list_size(), deadline_remaining_ms, handler_elapsed_ms,
         enqueue_elapsed_ms);
+  }
+
+  if (!accepted) {
+    CRANE_WARN("FreeJobs rejected because JobManager is shutting down.");
+    return Status{grpc::StatusCode::UNAVAILABLE,
+                  "Craned JobManager is shutting down"};
   }
 
   return Status::OK;

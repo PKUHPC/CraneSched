@@ -68,6 +68,7 @@ void CranedStub::ConfigureCraned(const CranedId &craned_id,
         craned_id, status.error_message());
     absl::MutexLock lock(&m_lock_);
     m_token_.reset();
+    m_handshake_start_time_.reset();
   }
 }
 
@@ -920,6 +921,17 @@ uint32_t CranedKeeper::AvailableCranedCount() {
 bool CranedKeeper::IsCranedConnected(const CranedId &craned_id) {
   ReaderLock lock(&m_connect_craned_mtx_);
   return m_connected_craned_id_stub_map_.contains(craned_id);
+}
+
+bool CranedKeeper::IsCranedReconfiguring(const CranedId &craned_id) {
+  ReaderLock lock(&m_connect_craned_mtx_);
+  if (m_connecting_craned_set_.contains(craned_id)) return true;
+  if (auto iter = m_connected_craned_id_stub_map_.find(craned_id);
+      iter != m_connected_craned_id_stub_map_.end()) {
+    return iter->second && iter->second->IsReconfiguring();
+  }
+  util::lock_guard unavail_guard(m_unavail_craned_set_mtx_);
+  return m_unavail_craned_set_.contains(craned_id);
 }
 
 std::shared_ptr<CranedStub> CranedKeeper::GetCranedStub(

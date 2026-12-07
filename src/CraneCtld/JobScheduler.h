@@ -1407,12 +1407,29 @@ class JobScheduler {
                              std::unordered_map<CranedId, std::set<task_id_t>>*
                                  craned_task_map = nullptr);
 
+  struct CranedRegisterCommitResult {
+    bool accepted{false};
+    std::unordered_map<job_id_t, std::set<step_id_t>> steps_to_free;
+    std::unordered_map<job_id_t, std::set<step_id_t>> steps_to_terminate;
+  };
+
   void QueryRnJobOnCtldForNodeConfig(const CranedId& craned_id,
                                      crane::grpc::ConfigureCranedRequest* req);
 
   void InitMissingJobAffinitiesAsync(
       const CranedId& craned_id,
       std::shared_ptr<const CpuNumaMap> cpu_numa_map);
+
+  CranedRegisterCommitResult ReconcileAndCommitCranedRegister(
+      const CranedId& craned_id,
+      const crane::grpc::CranedRegisterRequest& request,
+      const std::unordered_map<job_id_t, std::set<step_id_t>>& orphaned_steps,
+      std::function<void()> on_commit);
+
+  void DispatchPostRegisterCleanup(
+      const CranedId& craned_id,
+      std::unordered_map<job_id_t, std::set<step_id_t>> steps_to_free,
+      std::unordered_map<job_id_t, std::set<step_id_t>> steps_to_terminate);
 
   void TerminateStepsOnOtherNodes(
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
@@ -1610,6 +1627,7 @@ class JobScheduler {
   friend class InteractiveStepCompletionTest;
   friend class CforedStreamTest;
   friend class ArrayRequeueCancellationTest;
+  friend class NodeReconnectReconcileTest;
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
   void HandleFailToRecoverRngJob_(job_id_t job_id);
@@ -1665,6 +1683,10 @@ class JobScheduler {
                                crane::grpc::TerminateSource terminate_source =
                                    crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
 
+  void EnqueueSyntheticDownStepStatusChangeAsync_(
+      job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
+      crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
+      google::protobuf::Timestamp timestamp, uint64_t down_epoch);
   bool SynthesizeStepStatusIfCranedDown_(
       const CranedId& craned_id,
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
@@ -1878,6 +1900,9 @@ class JobScheduler {
     CranedId craned_index;
     std::string reason;
     google::protobuf::Timestamp timestamp;
+    // Set only for events synthesized while a node is down; real Craned
+    // status reports leave this unset and are never filtered by online_epoch.
+    std::optional<uint64_t> synthetic_down_epoch{std::nullopt};
   };
 
   absl::Mutex m_job_status_change_queue_mtx_;

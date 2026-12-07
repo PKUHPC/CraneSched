@@ -1106,6 +1106,26 @@ bool CtldClient::CranedRegister_(
     *grpc_meta->add_network_interfaces() = interface;
   }
 
+  auto* reported_jobs = ready_request.mutable_reported_jobs();
+  if (g_job_mgr) {
+    for (const auto& [job_id, state] : g_job_mgr->GetReportedJobStates()) {
+      auto* entry = reported_jobs->add_jobs();
+      entry->set_job_id(job_id);
+      entry->set_has_job_cgroup(state.has_job_cgroup);
+      auto* step_status_map = entry->mutable_step_status();
+      for (const auto& [step_id, status] : state.step_status) {
+        (*step_status_map)[step_id] = status;
+      }
+    }
+  }
+  auto& pending_steps = *reported_jobs->mutable_pending_status_change_steps();
+  for (const auto& [job_id, step_status_map] : GetAllStepStatusChange()) {
+    auto* step_ids = pending_steps[job_id].mutable_steps();
+    for (const auto& [step_id, _] : step_status_map) {
+      step_ids->Add(step_id);
+    }
+  }
+
   grpc::ClientContext context;
   context.set_deadline(std::chrono::system_clock::now() +
                        std::chrono::seconds(1));

@@ -105,6 +105,11 @@ class CranedMetaContainer final {
   CraneExpected<void> CheckIfAccountIsAllowedInPartition(
       const std::string& partition_name, const std::string& account_name);
 
+  struct CranedOnlineState {
+    bool alive{false};
+    uint64_t epoch{0};
+  };
+
   std::shared_ptr<const CpuNumaMap> CranedUp(
       const CranedId& craned_id,
       const crane::grpc::CranedRemoteMeta& remote_meta);
@@ -112,6 +117,8 @@ class CranedMetaContainer final {
   void CranedDown(const CranedId& craned_id);
 
   bool CheckCranedOnline(const CranedId& craned_id);
+
+  CranedOnlineState GetCranedOnlineState(const CranedId& craned_id);
 
   int GetOnlineCranedCount();
 

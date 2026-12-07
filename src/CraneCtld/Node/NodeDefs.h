@@ -72,6 +72,7 @@ struct CranedMeta {
   std::shared_ptr<const CpuNumaMap> cpu_numa_map;
 
   bool alive{false};
+  uint64_t online_epoch{0};
   bool has_registered{false};
   crane::grpc::CranedPowerState power_state{
       crane::grpc::CranedPowerState::CRANE_POWER_IDLE};

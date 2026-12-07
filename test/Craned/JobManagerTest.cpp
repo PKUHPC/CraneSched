@@ -682,4 +682,72 @@ TEST_F(EpilogCleanupIntegrationTest, ShutdownInFlightAndPostStopNoDeadlock) {
   ExpectSingleDrain("Epilog failed (exit 3)");
 }
 
+class JobManagerReportedStateTest : public ::testing::Test {
+ protected:
+  void InsertJob(JobManager& manager, job_id_t job_id, JobInD&& job) {
+    auto job_map_ptr = manager.m_job_map_.GetMapExclusivePtr();
+    job_map_ptr->emplace(job_id, std::move(job));
+  }
+
+  void InsertCompletingRetryStep(JobManager& manager, StepKey key,
+                                 StepInstance* step) {
+    absl::MutexLock lk(&manager.m_free_job_step_mtx_);
+    manager.m_completing_step_retry_map_[key] =
+        CompletingStepState{.step = step};
+  }
+
+  void EraseCompletingRetryStep(JobManager& manager, StepKey key) {
+    absl::MutexLock lk(&manager.m_free_job_step_mtx_);
+    manager.m_completing_step_retry_map_.erase(key);
+  }
+
+  void SetEnding(JobManager& manager, bool ending) {
+    manager.m_is_ending_now_.store(ending, std::memory_order_release);
+  }
+};
+
+TEST_F(JobManagerReportedStateTest,
+       IncludesActiveStepsAndCompletingRetryStepsAndRejectsFreeJobsWhenEnding) {
+  JobManager manager;
+
+  crane::grpc::JobToD job_to_d;
+  job_to_d.set_job_id(401);
+  job_to_d.set_uid(1001);
+  JobInD job(job_to_d);
+
+  crane::grpc::StepToD daemon_spec;
+  daemon_spec.set_job_id(401);
+  daemon_spec.set_step_id(kDaemonStepId);
+  daemon_spec.set_step_type(crane::grpc::DAEMON);
+  daemon_spec.set_type(crane::grpc::Batch);
+  auto daemon_step = std::make_unique<StepInstance>(daemon_spec);
+  daemon_step->status = StepStatus::Running;
+  job.step_map.emplace(kDaemonStepId, std::move(daemon_step));
+
+  InsertJob(manager, 401, std::move(job));
+
+  crane::grpc::StepToD completing_spec;
+  completing_spec.set_job_id(401);
+  completing_spec.set_step_id(1);
+  completing_spec.set_step_type(crane::grpc::COMMON);
+  completing_spec.set_type(crane::grpc::Interactive);
+  auto completing_step = std::make_unique<StepInstance>(completing_spec);
+  completing_step->status = StepStatus::Completing;
+  InsertCompletingRetryStep(manager, StepKey{401, 1}, completing_step.get());
+
+  const auto reported = manager.GetReportedJobStates();
+  ASSERT_TRUE(reported.contains(401));
+  const auto& state = reported.at(401);
+  EXPECT_FALSE(state.has_job_cgroup);
+  ASSERT_TRUE(state.step_status.contains(kDaemonStepId));
+  EXPECT_EQ(state.step_status.at(kDaemonStepId), StepStatus::Running);
+  ASSERT_TRUE(state.step_status.contains(1));
+  EXPECT_EQ(state.step_status.at(1), StepStatus::Completing);
+
+  EraseCompletingRetryStep(manager, StepKey{401, 1});
+
+  SetEnding(manager, true);
+  EXPECT_FALSE(manager.FreeJobs({401}));
+}
+
 }  // namespace Craned

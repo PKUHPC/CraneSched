@@ -2150,6 +2150,36 @@ std::vector<step_id_t> JobManager::GetAllocatedJobSteps(job_id_t job_id) {
   return result;
 }
 
+std::map<job_id_t, JobManager::ReportedJobState>
+JobManager::GetReportedJobStates() {
+  std::map<job_id_t, ReportedJobState> reported;
+  {
+    auto job_map_ptr = m_job_map_.GetMapExclusivePtr();
+    for (auto& [job_id, job] : *job_map_ptr) {
+      auto job_ptr = job.GetExclusivePtr();
+      ReportedJobState state;
+      state.has_job_cgroup = job_ptr->cgroup != nullptr;
+      {
+        absl::MutexLock lk(job_ptr->step_map_mtx.get());
+        for (const auto& [step_id, step] : job_ptr->step_map) {
+          if (!step) continue;
+          state.step_status[step_id] = step->status;
+        }
+      }
+      reported.emplace(job_id, std::move(state));
+    }
+  }
+  {
+    absl::MutexLock lk(&m_free_job_step_mtx_);
+    for (const auto& [step_key, state] : m_completing_step_retry_map_) {
+      if (state.step == nullptr) continue;
+      reported[step_key.first].step_status[step_key.second] =
+          StepStatus::Completing;
+    }
+  }
+  return reported;
+}
+
 CraneErrCode JobManager::PrepareStepTermination(job_id_t job_id,
                                                 step_id_t step_id) {
   auto job = m_job_map_.GetValueExclusivePtr(job_id);
