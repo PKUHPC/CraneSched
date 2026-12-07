@@ -22,8 +22,8 @@
 #include <absl/strings/ascii.h>
 #include <absl/strings/numbers.h>
 #include <grp.h>
-#include <poll.h>
 #include <pwd.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 
@@ -31,11 +31,14 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <climits>
+#include <csignal>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <future>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <uvw.hpp>
 #include <vector>
@@ -53,6 +56,34 @@
 #else
 #  error "Unsupported OS"
 #endif
+
+bool ChildExitWatcher::IsOwnedUnreaped_(const WatchHandle& handle,
+                                        bool reaper_active) const noexcept {
+  if (!handle || handle->pid <= 0) return false;
+  if (reaper_active) {
+    auto it = waiters_.find(handle->pid);
+    return it != waiters_.end() && it->second == handle;
+  }
+  std::lock_guard<std::mutex> lock(handle->mu);
+  return handle->state == State::kDetached;
+}
+
+bool ChildExitWatcher::SignalWatched(const WatchHandle& handle,
+                                     bool reaper_active, int sig,
+                                     bool process_group) const noexcept {
+  if (!IsOwnedUnreaped_(handle, reaper_active)) return false;
+  if (sig == 0) return true;
+  const pid_t pid = handle->pid;
+  if (process_group) {
+    if (killpg(pid, sig) == 0) return true;
+    if (errno == ESRCH) {
+      (void)kill(pid, sig);
+      return true;
+    }
+    return false;
+  }
+  return kill(pid, sig) == 0 || errno == ESRCH;
+}
 
 namespace util::os {
 
@@ -393,8 +424,7 @@ bool SetFdNonBlocking(int fd) {
   if (flags == -1) {
     return false;
   }
-  fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-  return true;
+  return fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1;
 }
 
 void CloseFdRange(int fd_begin, int fd_end) {
@@ -709,41 +739,40 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
   // across all scripts in the sequence.
   const auto start_time = steady_clock::now();
   const auto timeout = duration_cast<milliseconds>(seconds(args.timeout_sec));
+  const auto script_deadline = start_time + timeout;
+  const int fallback_fd_max = std::clamp<int>(GetFdOpenMax(), 1024, 65536);
 
   // Accumulated stdout/stderr from every successfully completed script.
   std::string output;
 
   // Overall function result; initialised to a generic failure so that any
   // early-return path without an explicit assignment still signals an error.
-  std::expected<std::string, RunPrologEpilogStatus> result =
-      std::unexpected(RunPrologEpilogStatus{.exit_code = 1, .signal_num = 0});
+  std::expected<std::string, RunPrologEpilogStatus> result = std::unexpected(
+      RunPrologEpilogStatus{.exit_code = 1,
+                            .signal_num = 0,
+                            .kind = PrologEpilogFailureKind::kLauncherError});
 
-  // Index into args.scripts – advanced by one each time a script succeeds.
-  size_t script_idx = 0;
-
-  // run_next_script is a recursive lambda: it runs scripts[script_idx], and
-  // on success increments script_idx and calls itself again.  Using
-  // std::function allows the lambda to capture a reference to itself.
-  std::function<void()> run_next_script;
-
-  run_next_script = [&]() {
-    // -------------------------------------------------------------------------
-    // Base case: all scripts have finished successfully.
-    // -------------------------------------------------------------------------
-    if (script_idx >= args.scripts.size()) {
-      result = output;
-      return;
-    }
-
-    const auto& script = args.scripts[script_idx];
+  for (const auto& script : args.scripts) {
+    auto launcher_error = [&script]() {
+      return std::unexpected(
+          RunPrologEpilogStatus{.exit_code = 1,
+                                .signal_num = 0,
+                                .kind = PrologEpilogFailureKind::kLauncherError,
+                                .failed_script = script});
+    };
 
     // Reject relative paths to prevent accidental execution of unintended
     // binaries when the working directory changes.
     if (!IsAbsolutePath(script)) {
       CRANE_ERROR("Script path '{}' is not absolute.", script);
-      result = std::unexpected(
-          RunPrologEpilogStatus{.exit_code = 1, .signal_num = 0});
-      return;
+      return launcher_error();
+    }
+
+    if (steady_clock::now() >= script_deadline) {
+      CRANE_TRACE("Script '{}' timed out before launch.", script);
+      return std::unexpected(
+          RunPrologEpilogStatus{.kind = PrologEpilogFailureKind::kTimedOut,
+                                .failed_script = script});
     }
 
     // -------------------------------------------------------------------------
@@ -752,13 +781,25 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
     //   stdout_pipe[1] – write end (child writes its output here)
     // -------------------------------------------------------------------------
     int stdout_pipe[2];
-    if (pipe(stdout_pipe) != 0) {
+    if (pipe2(stdout_pipe, O_CLOEXEC) != 0) {
       CRANE_ERROR("Failed to create pipe for script '{}': {}", script,
                   strerror(errno));
-      result = std::unexpected(
-          RunPrologEpilogStatus{.exit_code = 1, .signal_num = 0});
-      return;
+      return launcher_error();
     }
+    int exec_err_pipe[2]{-1, -1};
+    if (pipe2(exec_err_pipe, O_CLOEXEC) != 0 ||
+        !SetFdNonBlocking(exec_err_pipe[0])) {
+      CRANE_ERROR("Failed to create exec error pipe for script '{}': {}",
+                  script, strerror(errno));
+      close(stdout_pipe[0]);
+      close(stdout_pipe[1]);
+      if (exec_err_pipe[0] >= 0) close(exec_err_pipe[0]);
+      if (exec_err_pipe[1] >= 0) close(exec_err_pipe[1]);
+      return launcher_error();
+    }
+    absl::Cleanup close_exec_err_read = [&exec_err_pipe] {
+      if (exec_err_pipe[0] >= 0) close(exec_err_pipe[0]);
+    };
 
     // -------------------------------------------------------------------------
     // Fork the child process.
@@ -771,17 +812,15 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
     //     TOCTOU race where SIGCHLD could arrive between fork() and Watch().
     //     The hook returns:
     //       nullopt          – fork() failed (pid < 0)
-    //       {0,  empty fut}  – we are the child process
-    //       {pid, future}    – we are the parent; future delivers waitpid
-    //       status
+    //       {0, handle}      – child process (immediately execs or _exits)
+    //       {pid, handle}    – parent process; handle receives waitpid status
     //
     //  2. Without hook:
     //     Plain fork(); the caller is responsible for reaping via waitpid().
     // -------------------------------------------------------------------------
     pid_t pid = -1;
-    std::future<int>
-        exit_future;  // valid only in parent when use_watcher==true
-    bool use_watcher = false;
+    ChildExitWatcher::WatchHandle watch_handle;
+    bool exclusive_reap_owner = true;
 
     std::vector<char*> envp;
     std::vector<std::string> env_storage;
@@ -795,63 +834,91 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
 
     const char* exec_argv[] = {script.c_str(), nullptr};
 
-    if (args.fork_and_watch_fn) {
-      auto fork_result = args.fork_and_watch_fn([]() { return fork(); });
+    auto do_fork = [&]() -> pid_t {
+      pid_t child_pid = fork();
+      if (child_pid > 0) (void)setpgid(child_pid, child_pid);
+      return child_pid;
+    };
 
-      if (!fork_result) {
-        // fork() itself failed (errno is already logged inside the hook).
+    // Keep fork_result alive across the pid == 0 branch so the child never runs
+    // WatchHandle destructors before execvpe/_exit.
+    std::optional<RunPrologEpilogArgs::ForkAndWatchResult> fork_result;
+    if (args.fork_and_watch_fn) {
+      fork_result = args.fork_and_watch_fn(do_fork);
+      if (!fork_result || fork_result->pid < 0) {
         close(stdout_pipe[0]);
         close(stdout_pipe[1]);
-        result = std::unexpected(
-            RunPrologEpilogStatus{.exit_code = 1, .signal_num = 0});
-        return;
+        close(exec_err_pipe[1]);
+        return launcher_error();
       }
-
-      pid = fork_result->first;
-
-      // Only the parent process registers the watcher future.
-      // The child (pid == 0) receives an empty future but will exec shortly
-      // and never use it.
+      pid = fork_result->pid;
       if (pid > 0) {
-        exit_future = std::move(fork_result->second);
-        use_watcher = true;
+        watch_handle = std::move(fork_result->watch_handle);
+        bool detached = false;
+        if (watch_handle) (void)watch_handle->TryTakeStatus(nullptr, &detached);
+        exclusive_reap_owner = (!watch_handle || detached);
       }
     } else {
-      pid = fork();
+      pid = do_fork();
       if (pid == -1) {
         CRANE_ERROR("Failed to fork for script '{}': {}", script,
                     strerror(errno));
-        result = std::unexpected(
-            RunPrologEpilogStatus{.exit_code = 1, .signal_num = 0});
         close(stdout_pipe[0]);
         close(stdout_pipe[1]);
-        return;
+        close(exec_err_pipe[1]);
+        return launcher_error();
       }
     }
 
     // =========================================================================
     // Child process
     // =========================================================================
+    bool script_succeeded = false;
     if (pid == 0) {
+      auto fail_exec = [](int fd, int err) {
+        if (fd >= 0) {
+          ssize_t wr = 0;
+          do {
+            wr = write(fd, &err, sizeof(err));
+          } while (wr == -1 && errno == EINTR);
+        }
+        _exit(EXIT_FAILURE);
+      };
       // The child only writes to the pipe; close the read end immediately.
       close(stdout_pipe[0]);
+      close(exec_err_pipe[0]);
+      int err_fd = exec_err_pipe[1];
 
       // Redirect both stdout and stderr to the write end of the pipe so the
       // parent can capture all script output through a single fd.
       if (dup2(stdout_pipe[1], STDOUT_FILENO) == -1 ||
           dup2(stdout_pipe[1], STDERR_FILENO) == -1) {
-        close(stdout_pipe[1]);
-        const char msg[] = "[Subprocess] dup2 failed\n";
-        write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        fail_exec(err_fd, errno != 0 ? errno : EIO);
       }
-      close(stdout_pipe[1]);  // original fd no longer needed after dup2
+      if (stdout_pipe[1] == STDOUT_FILENO)
+        (void)fcntl(STDOUT_FILENO, F_SETFD, 0);
+      if (stdout_pipe[1] == STDERR_FILENO)
+        (void)fcntl(STDERR_FILENO, F_SETFD, 0);
+      if (stdout_pipe[1] != STDOUT_FILENO && stdout_pipe[1] != STDERR_FILENO) {
+        close(stdout_pipe[1]);  // original fd no longer needed after dup2
+      }
 
-      // Close every fd >= 3 to avoid leaking parent file descriptors into
+      if (err_fd != 3) {
+        if (dup2(err_fd, 3) == -1 || fcntl(3, F_SETFD, FD_CLOEXEC) == -1) {
+          fail_exec(err_fd, errno != 0 ? errno : EIO);
+        }
+        close(err_fd);
+        err_fd = 3;
+      }
+
+      // Close every fd >= 4 to avoid leaking parent file descriptors into
       // the script (e.g. sockets, log files, gRPC channels).
 #if defined(__linux__) && defined(SYS_close_range)
-      syscall(SYS_close_range, 3, UINT_MAX, 0);  // 单次系统调用
+      if (syscall(SYS_close_range, 4, UINT_MAX, 0) != 0) {
+        for (int fd = 4; fd < fallback_fd_max; ++fd) close(fd);
+      }
 #else
-      CloseFdFrom(3);
+      for (int fd = 4; fd < fallback_fd_max; ++fd) close(fd);
 #endif
 
       // Place the child in its own process group so KillPg() can send
@@ -862,26 +929,18 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
       // the script.  Group must be dropped first (setgid fails after setuid
       // on most Linux configurations).
       if (setgid(args.run_gid) != 0) {
-        const char msg[] = "[Subprocess] setgid failed\n";
-        write(STDERR_FILENO, msg, sizeof(msg) - 1);
-        _exit(EXIT_FAILURE);
+        fail_exec(err_fd, errno != 0 ? errno : EPERM);
       }
       if (setuid(args.run_uid) != 0) {
-        const char msg[] = "[Subprocess] setuid failed\n";
-        write(STDERR_FILENO, msg, sizeof(msg) - 1);
-        _exit(EXIT_FAILURE);
+        fail_exec(err_fd, errno != 0 ? errno : EPERM);
       }
 
       // Replace the child image with the script.  execvp searches PATH, but
       // since the script path is absolute, PATH is irrelevant here.
       execvpe(exec_argv[0], const_cast<char* const*>(exec_argv), envp.data());
-
-      // If execvp() returns, it has failed.
-      const char msg[] = "[Subprocess] execvp failed\n";
-      write(STDERR_FILENO, msg, sizeof(msg) - 1);
-      _exit(EXIT_FAILURE);
-
+      fail_exec(err_fd, errno != 0 ? errno : ENOENT);
     } else {
+      close(exec_err_pipe[1]);
       // =======================================================================
       // Parent process
       // =======================================================================
@@ -924,9 +983,18 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
       // -----------------------------------------------------------------------
       bool child_exited = false;
       bool pipe_ended = false;
+      bool child_timed_out = false;
+      bool pipe_timed_out = false;
+      bool pipe_grace_started = false;
+      bool kill_initiated = false;
+      bool sigkill_sent = false;
+      bool reap_deadline_started = false;
       bool has_error = false;      // fatal error; suppress normal completion
       int exit_status = 0;         // raw waitpid() status (not just exit code)
       bool loop_stopping = false;  // guard against double-closing handles
+      steady_clock::time_point pipe_grace_deadline{};
+      steady_clock::time_point sigkill_deadline{};
+      steady_clock::time_point reap_deadline{};
 
       // --- stop_loop
       // ----------------------------------------------------------- Close all
@@ -936,32 +1004,72 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
       auto stop_loop = [&]() {
         if (loop_stopping) return;
         loop_stopping = true;
-        pipe_handle->close();
-        timeout_timer->close();
-        poll_timer->close();
+        if (!pipe_handle->closing()) pipe_handle->close();
+        if (!timeout_timer->closing()) timeout_timer->close();
+        if (!poll_timer->closing()) poll_timer->close();
       };
 
-      // --- try_finish
-      // ---------------------------------------------------------- Called from
-      // both poll_timer and end_event callbacks.  Proceeds only when both
-      // events have fired so that script_output is complete and exit_status is
-      // valid.
-      //
-      // On success, appends output and tail-calls run_next_script(), which
-      // creates a NEW event loop internally.  This is safe because stop_loop()
-      // has already closed all handles on the current loop before we call
-      // run_next_script(); the outer loop->run() therefore returns as soon as
-      // the current callback completes.  Stack depth grows by one frame per
-      // script, which is acceptable for the small number of prolog/epilog
-      // scripts typically configured (< 10).
-      // -------------------------------------------------------------------------
+      auto send_group_signal = [&](int sig) -> bool {
+        if (!exclusive_reap_owner && args.signal_watched_child_fn) {
+          return args.signal_watched_child_fn(watch_handle, sig, true);
+        }
+        if (child_exited) return false;
+        if (sig == 0) return true;
+        if (killpg(pid, sig) == 0) return true;
+        if (errno == ESRCH) {
+          (void)kill(pid, sig);
+          return true;
+        }
+        return false;
+      };
+
+      auto reap_direct_bounded = [&]() {
+        const auto wait_end = steady_clock::now() + milliseconds(500);
+        while (exclusive_reap_owner && !child_exited &&
+               steady_clock::now() < wait_end) {
+          int rc = waitpid(pid, &exit_status, WNOHANG);
+          if (rc == pid) {
+            child_exited = true;
+            if (watch_handle) watch_handle->MarkReapedDirectly();
+          } else if (rc == -1 && errno != EINTR) {
+            return;
+          } else if (rc == 0) {
+            std::this_thread::sleep_for(milliseconds(10));
+          }
+        }
+      };
+
+      // Proceed once both child_exited and pipe_ended are observed.
       auto try_finish = [&]() {
         if (!child_exited || !pipe_ended) return;
-
-        // Shut down the current event loop before (possibly) entering a new
-        // one.
         stop_loop();
         if (has_error) return;
+
+        int child_exec_errno = 0;
+        if (exec_err_pipe[0] >= 0) {
+          ssize_t n = 0;
+          do {
+            n = read(exec_err_pipe[0], &child_exec_errno,
+                     sizeof(child_exec_errno));
+          } while (n == -1 && errno == EINTR);
+          const int rd_err = errno;
+          close(exec_err_pipe[0]);
+          exec_err_pipe[0] = -1;
+          if (n == static_cast<ssize_t>(sizeof(child_exec_errno)) &&
+              child_exec_errno != 0) {
+            CRANE_ERROR("Failed to execute script '{}': {}", script,
+                        strerror(child_exec_errno));
+            result = launcher_error();
+            return;
+          }
+          if ((n > 0 && n < static_cast<ssize_t>(sizeof(child_exec_errno))) ||
+              (n == -1 && rd_err != EAGAIN && rd_err != EWOULDBLOCK)) {
+            CRANE_ERROR("Failed to read exec status for script '{}': {}",
+                        script, n == -1 ? strerror(rd_err) : "short read");
+            result = launcher_error();
+            return;
+          }
+        }
 
         // Decode the raw waitpid() status using standard POSIX macros.
         int exit_code = 0;
@@ -971,22 +1079,143 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
         } else if (WIFSIGNALED(exit_status)) {
           signal_num = WTERMSIG(exit_status);
         } else {
-          // Unexpected status (e.g., stopped process); treat as error.
           exit_code = exit_status;
         }
 
-        if (exit_code != 0 || signal_num != 0) {
-          CRANE_TRACE(
-              "Script '{}' failed (exit_code={}, signal={}), output: {}.",
-              script, exit_code, signal_num, script_output);
-          result =
-              std::unexpected(RunPrologEpilogStatus{.exit_code = exit_code,
-                                                    .signal_num = signal_num});
+        if (child_timed_out) {
+          CRANE_TRACE("Script '{}' timed out (exit_code={}, signal={}).",
+                      script, exit_code, signal_num);
+          result = std::unexpected(
+              RunPrologEpilogStatus{.exit_code = exit_code,
+                                    .signal_num = signal_num,
+                                    .kind = PrologEpilogFailureKind::kTimedOut,
+                                    .failed_script = script});
+        } else if (signal_num != 0) {
+          CRANE_TRACE("Script '{}' terminated by signal {}, output: {}.",
+                      script, signal_num, script_output);
+          result = std::unexpected(
+              RunPrologEpilogStatus{.signal_num = signal_num,
+                                    .kind = PrologEpilogFailureKind::kSignaled,
+                                    .failed_script = script});
+        } else if (exit_code != 0) {
+          CRANE_TRACE("Script '{}' failed (exit_code={}), output: {}.", script,
+                      exit_code, script_output);
+          result = std::unexpected(RunPrologEpilogStatus{
+              .exit_code = exit_code,
+              .kind = PrologEpilogFailureKind::kNonZeroExit,
+              .failed_script = script});
+        } else if (pipe_timed_out &&
+                   !args.decide_from_reaped_status_on_pipe_timeout) {
+          CRANE_TRACE("Script '{}' output pipe timed out after exit 0.",
+                      script);
+          result = std::unexpected(
+              RunPrologEpilogStatus{.kind = PrologEpilogFailureKind::kTimedOut,
+                                    .failed_script = script});
         } else {
-          // Script succeeded; queue the next one.
           output += script_output;
-          script_idx++;
-          run_next_script();
+          script_succeeded = true;
+        }
+      };
+
+      auto poll_child_exit = [&]() {
+        if (child_exited) return;
+        if (!exclusive_reap_owner && watch_handle) {
+          bool detached = false;
+          if (watch_handle->TryTakeStatus(&exit_status, &detached)) {
+            child_exited = true;
+            return;
+          }
+          if (!detached) return;
+          exclusive_reap_owner = true;
+        }
+        int rc = 0;
+        do {
+          rc = waitpid(pid, &exit_status, WNOHANG);
+        } while (rc == -1 && errno == EINTR);
+        if (rc == pid) {
+          child_exited = true;
+          if (watch_handle) watch_handle->MarkReapedDirectly();
+        } else if (rc == -1) {
+          const int err = errno;
+          if (err == ECHILD) {
+            child_exited = true;
+            exclusive_reap_owner = false;
+            if (watch_handle) watch_handle->MarkReapedDirectly();
+          }
+          CRANE_ERROR("waitpid failed for script '{}' pid={}: {}", script, pid,
+                      strerror(err));
+          has_error = true;
+          result = launcher_error();
+        }
+      };
+
+      auto advance_state = [&]() {
+        if (loop_stopping) return;
+        const auto now = steady_clock::now();
+        if (!child_exited) {
+          poll_child_exit();
+          if (has_error) {
+            (void)send_group_signal(SIGKILL);
+            stop_loop();
+            return;
+          }
+        }
+        if (!child_exited && !kill_initiated && now >= script_deadline) {
+          CRANE_TRACE("Script '{}' timed out; killing process group {}.",
+                      script, pid);
+          child_timed_out = true;
+          kill_initiated = true;
+          (void)send_group_signal(SIGTERM);
+          sigkill_deadline = now + milliseconds(50);
+          reap_deadline_started = true;
+          reap_deadline = now + milliseconds(2000);
+        }
+        if (kill_initiated && !sigkill_sent && !child_exited &&
+            now >= sigkill_deadline) {
+          (void)send_group_signal(SIGKILL);
+          sigkill_sent = true;
+        }
+        if (child_exited && !pipe_ended && !pipe_grace_started) {
+          pipe_grace_started = true;
+          pipe_grace_deadline =
+              std::max(script_deadline, now + milliseconds(100));
+        }
+        if (pipe_grace_started && !pipe_ended && now >= pipe_grace_deadline) {
+          CRANE_WARN(
+              "Script '{}' exited while output pipe remained open past flush "
+              "grace; closing pipe.",
+              script);
+          if (!pipe_handle->closing()) pipe_handle->close();
+          pipe_ended = true;
+          pipe_timed_out = true;
+        }
+        if (child_exited && pipe_ended) {
+          try_finish();
+          return;
+        }
+        if (reap_deadline_started && now >= reap_deadline) {
+          if (kill_initiated && !sigkill_sent) {
+            (void)send_group_signal(SIGKILL);
+            sigkill_sent = true;
+          }
+          if (!pipe_ended) {
+            if (!pipe_handle->closing()) pipe_handle->close();
+            pipe_ended = true;
+          }
+          poll_child_exit();
+          if (child_exited) {
+            try_finish();
+            return;
+          }
+          CRANE_ERROR(
+              "Script '{}' pid={} did not finish within bounded reap wait.",
+              script, pid);
+          result = std::unexpected(RunPrologEpilogStatus{
+              .exit_code = child_timed_out ? 0 : 1,
+              .kind = child_timed_out ? PrologEpilogFailureKind::kTimedOut
+                                      : PrologEpilogFailureKind::kLauncherError,
+              .failed_script = script});
+          stop_loop();
         }
       };
 
@@ -997,20 +1226,20 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
       if (err) {
         CRANE_ERROR("Failed to init pipe_handle for '{}': {}", script,
                     uv_strerror(err));
-        result = std::unexpected(
-            RunPrologEpilogStatus{.exit_code = 1, .signal_num = 0});
+        (void)send_group_signal(SIGKILL);
+        reap_direct_bounded();
         close(stdout_pipe[0]);
-        return;
+        return launcher_error();
       }
 
       err = pipe_handle->open(stdout_pipe[0]);
       if (err) {
         CRANE_ERROR("Failed to open pipe_handle for '{}': {}", script,
                     uv_strerror(err));
-        result = std::unexpected(
-            RunPrologEpilogStatus{.exit_code = 1, .signal_num = 0});
+        (void)send_group_signal(SIGKILL);
+        reap_direct_bounded();
         close(stdout_pipe[0]);
-        return;
+        return launcher_error();
       }
 
       // -----------------------------------------------------------------------
@@ -1039,9 +1268,9 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
       // -----------------------------------------------------------------------
       pipe_handle->on<uvw::end_event>(
           [&](const uvw::end_event&, uvw::pipe_handle& h) {
-            h.close();  // release the handle
+            if (!h.closing()) h.close();
             pipe_ended = true;
-            try_finish();  // proceed if child has also exited
+            advance_state();
           });
 
       // -----------------------------------------------------------------------
@@ -1054,149 +1283,43 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
             CRANE_WARN("Pipe error for script '{}'({}): {}.", script, pid,
                        e.what());
             has_error = true;
-            result = std::unexpected(
-                RunPrologEpilogStatus{.exit_code = 1, .signal_num = 0});
+            (void)send_group_signal(SIGKILL);
+            reap_direct_bounded();
+            result = launcher_error();
             stop_loop();  // also closes timeout_timer and poll_timer
           });
 
       pipe_handle->read();
 
-      // -----------------------------------------------------------------------
-      // Timeout timer (one-shot)
-      // Fires once after the remaining time budget has elapsed.
-      // Sends SIGKILL to the child's entire process group, then closes
-      // itself.  The poll_timer is intentionally left running so we can
-      // still detect the child's eventual exit and drain the pipe cleanly.
-      // -----------------------------------------------------------------------
-      timeout_timer->on<uvw::timer_event>([&](const uvw::timer_event&,
-                                              uvw::timer_handle& h) {
-        CRANE_TRACE("Script '{}' timed out; killing process group {}.", script,
-                    pid);
-        KillPg(pid);
-        h.close();  // close only the timeout timer; poll_timer keeps running
-      });
-
-      // -----------------------------------------------------------------------
-      // Poll timer (repeating, 50 ms interval)
-      // Periodically checks whether the child process has exited.
-      //
-      // Why a timer instead of idle + sleep?
-      //   idle + sleep_for(50ms) blocks the entire event loop thread, which
-      //   prevents libuv from processing pipe data or firing the timeout timer
-      //   during the sleep window.  A repeating timer is non-blocking: libuv
-      //   sleeps efficiently in epoll_wait() between timer ticks, and other
-      //   I/O events (pipe reads, timeout) are handled in between.
-      //
-      // CPU overhead estimation:
-      //   20 ticks/s × 1 waitpid (or wait_for) syscall × ~1 µs each ≈ 0.002%
-      //   of a single CPU core.  Negligible even under heavy load.
-      // -----------------------------------------------------------------------
-      poll_timer->on<uvw::timer_event>(
+      timeout_timer->on<uvw::timer_event>(
           [&](const uvw::timer_event&, uvw::timer_handle& h) {
-            bool exited = false;
-
-            if (use_watcher) {
-              // Non-blocking check of the shared future.
-              // TryDeliver() MUST call promise::set_value() with the raw
-              // waitpid() status (not a processed exit code), so that the
-              // WIFEXITED / WEXITSTATUS macros in try_finish() work correctly.
-              if (exit_future.wait_for(milliseconds(0)) ==
-                  std::future_status::ready) {
-                exit_status = exit_future.get();
-                exited = true;
-              }
-            } else {
-              // WNOHANG: return immediately if no child has changed state.
-              //   rc == pid  → child exited; exit_status is valid
-              //   rc == 0    → child still running; try again next tick
-              //   rc == -1   → error (e.g., child already reaped elsewhere)
-              int rc = waitpid(pid, &exit_status, WNOHANG);
-              if (rc == pid) {
-                exited = true;
-              } else if (rc == -1) {
-                CRANE_ERROR("waitpid failed for script '{}' pid={}: {}", script,
-                            pid, strerror(errno));
-                has_error = true;
-                result = std::unexpected(
-                    RunPrologEpilogStatus{.exit_code = 1, .signal_num = 0});
-                stop_loop();
-                return;
-              }
-              // rc == 0: child still running; do nothing and wait for next tick
-            }
-
-            if (exited) {
-              // Stop polling; child will not exit again.
-              h.close();
-              child_exited = true;
-              // Attempt completion; deferred if the pipe has not yet signalled
-              // EOF.
-              try_finish();
-            }
+            if (!h.closing()) h.close();
+            advance_state();
           });
 
-      // -----------------------------------------------------------------------
-      // Pre-flight timeout check
-      // If previous scripts consumed all of the time budget, skip even
-      // starting the event loop and kill the child we just forked.
-      // -----------------------------------------------------------------------
-      const auto elapsed =
-          duration_cast<milliseconds>(steady_clock::now() - start_time);
-      if (elapsed >= timeout) {
-        CRANE_TRACE("Script '{}' timed out before its event loop started.",
-                    script);
-        KillPg(pid);
+      poll_timer->on<uvw::timer_event>(
+          [&](const uvw::timer_event&, uvw::timer_handle&) {
+            advance_state();
+          });
 
-        // Reap the child and capture its true exit status to avoid leaving
-        // a zombie process.
-        int raw_status = 0;
-        if (use_watcher) {
-          // The fork_and_watch_fn hook is responsible for calling waitpid();
-          // block on the future to ensure the child is fully reaped before
-          // we return.
-          raw_status = exit_future.get();
-        } else {
-          // Plain fork() path: we must reap the child ourselves.
-          waitpid(pid, &raw_status, 0);
-        }
-
-        // Decode the raw waitpid() status (same logic as try_finish()).
-        int exit_code = 0;
-        int signal_num = 0;
-        if (WIFEXITED(raw_status)) {
-          exit_code = WEXITSTATUS(raw_status);
-        } else if (WIFSIGNALED(raw_status)) {
-          signal_num = WTERMSIG(raw_status);
-        } else {
-          exit_code = raw_status;  // unexpected status, treat as error
-        }
-
-        CRANE_TRACE("Script '{}' timed out (exit_code={}, signal={}).", script,
-                    exit_code, signal_num);
-        pipe_handle->close();
-        result =
-            std::unexpected(RunPrologEpilogStatus{.exit_code = exit_code,
-                                                  .signal_num = signal_num});
-        return;
-      }
-
-      // Start the one-shot timeout timer for the remaining time budget.
-      timeout_timer->start(timeout - elapsed, milliseconds(0));
-
-      // Start the repeating poll timer.  First tick after 50 ms; repeats
-      // every 50 ms thereafter.
-      poll_timer->start(milliseconds(50), milliseconds(50));
+      const auto now = steady_clock::now();
+      const auto remaining =
+          now < script_deadline
+              ? duration_cast<milliseconds>(script_deadline - now) +
+                    milliseconds(1)
+              : milliseconds(0);
+      timeout_timer->start(remaining, milliseconds(0));
+      poll_timer->start(milliseconds(20), milliseconds(20));
 
       // Block until all handles have been closed (i.e., stop_loop() was called
       // or every handle reached its natural end state).
       loop->run();
     }
-  };
 
-  // Kick off the recursive script execution chain.
-  run_next_script();
+    if (!script_succeeded) return result;
+  }
 
-  return result;
+  return output;
 }
 
 void ApplyPrologOutputToEnvAndStdout(

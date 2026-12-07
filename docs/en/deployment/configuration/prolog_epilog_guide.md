@@ -53,8 +53,8 @@ For additional compute-node and task hook variables and their scopes, see [Compu
 
 # Failure Handling
 
-- **If a Prolog fails (non-zero exit)** → the node is set to **DRAIN** and the job is **failed**.
-- **If an Epilog fails** → the node is set to **DRAIN**.
+- **If a Prolog fails** (when executed by `craned`, i.e., `PrologFlags` does not include `RunInJob`) → the node is set to **DRAIN** and the job is **failed**. Under `RunInJob`, the daemon step's `csupervisor` executes `Prolog` and fails the step without draining the node.
+- **If an Epilog fails** (when executed by `craned`, i.e., `PrologFlags` does not include `RunInJob`: explicit non-zero exit, timeout, signal termination, or launch/monitoring error) → `craned` logs an error and requests `cranectld` to set the node to **DRAIN** with the classified failure reason without retrying the script; whether `DRAIN` takes effect or updates the recorded reason depends on controller reachability and current node state (for example, the request can fail if the controller is disconnected or the node is `DOWN`, and an already-`DRAIN` node keeps its existing reason). If the main `Epilog` script itself exits `0` while a descendant keeps its output pipe open past the timeout flush grace, `craned` closes the pipe, logs a warning, and accepts the script's clean `0` exit without draining the node. Under `RunInJob`, the daemon step's `csupervisor` executes `Epilog` and only logs/traces failures without requesting node drain.
 - **If CranectldProlog fails** → the job is **failed**.
 - **If CranectldEpilog fails** → a **log is written**.
 - **If task prolog fails** → the **task is failed**.

@@ -33,7 +33,7 @@ namespace {
 
 using namespace std::chrono_literals;
 
-class PrologEpilogRunnerTest : public testing::TestWithParam<bool> {
+class PrologEpilogSyncTest : public testing::Test {
  protected:
   void SetUp() override {
     std::string pattern =
@@ -55,14 +55,21 @@ class PrologEpilogRunnerTest : public testing::TestWithParam<bool> {
     return path.string();
   }
 
-  RunPrologEpilogArgs Args(std::vector<std::string> scripts) {
+  RunPrologEpilogArgs Args(std::vector<std::string> scripts,
+                           uint32_t timeout_sec = 3) {
     return {.scripts = std::move(scripts),
-            .timeout_sec = 3,
+            .timeout_sec = timeout_sec,
             .run_uid = getuid(),
             .run_gid = getgid(),
             .output_size = 4096};
   }
 
+  std::filesystem::path m_dir_;
+};
+
+class PrologEpilogRunnerTest : public PrologEpilogSyncTest,
+                               public testing::WithParamInterface<bool> {
+ protected:
   util::os::PrologEpilogResult Run(RunPrologEpilogArgs args) {
     if (!GetParam()) {
       auto result = util::os::RunPrologOrEpiLog(args);
@@ -78,8 +85,6 @@ class PrologEpilogRunnerTest : public testing::TestWithParam<bool> {
                     [&](auto result) { promise.set_value(std::move(result)); });
     return future.get();
   }
-
-  std::filesystem::path m_dir_;
 };
 
 TEST_P(PrologEpilogRunnerTest, InheritsCallerCgroup) {
@@ -99,5 +104,71 @@ INSTANTIATE_TEST_SUITE_P(Runners, PrologEpilogRunnerTest, testing::Bool(),
                          [](const testing::TestParamInfo<bool>& info) {
                            return info.param ? "Async" : "Sync";
                          });
+
+TEST_F(PrologEpilogSyncTest, OutputPipeTimeoutAndAggregateBudgetContracts) {
+  // Default shared caller (e.g. TaskProlog) preserves valid output written by a
+  // background writer within the configured timeout after the main script exits
+  // 0.
+  {
+    auto args =
+        Args({Script("delayed_out.sh",
+                     "(/bin/sleep 0.4; echo 'export FINISHED=yes') &\nexit 0")},
+             2);
+    auto res = util::os::RunPrologOrEpiLog(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res, "export FINISHED=yes\n");
+  }
+
+  // Default caller fails as timeout when a descendant holds stdout past budget.
+  {
+    auto args = Args(
+        {Script("pipe_to.sh", "/usr/bin/setsid /bin/sleep 2 &\nexit 0")}, 1);
+    auto res = util::os::RunPrologOrEpiLog(args);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().kind, PrologEpilogFailureKind::kTimedOut);
+  }
+
+  // Multi-script aggregate budget skips launching the second script once the
+  // deadline is exhausted.
+  {
+    const auto second_marker = m_dir_ / "second.ran";
+    const auto second = Script(
+        "second.sh", "echo ran > '" + second_marker.string() + "'\nexit 0");
+    auto args = Args(
+        {Script("first.sh", "/usr/bin/setsid /bin/sleep 2 &\nexit 0"), second},
+        1);
+    args.decide_from_reaped_status_on_pipe_timeout = true;
+    auto res = util::os::RunPrologOrEpiLog(args);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().kind, PrologEpilogFailureKind::kTimedOut);
+    EXPECT_EQ(res.error().failed_script, second);
+    EXPECT_FALSE(std::filesystem::exists(second_marker));
+  }
+
+  // Continuous stdout writer past output_size still respects deadline.
+  const auto t0 = std::chrono::steady_clock::now();
+  auto flood_res = util::os::RunPrologOrEpiLog(Args(
+      {Script("flood.sh", "while true; do echo xxxxxxxxxxxxxxxx; done")}, 1));
+  ASSERT_FALSE(flood_res.has_value());
+  EXPECT_EQ(flood_res.error().kind, PrologEpilogFailureKind::kTimedOut);
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 3000ms);
+}
+
+TEST(ChildExitWatcherTest, IdentityBindingNoexceptDetachAndLostOwnership) {
+  static_assert(noexcept(std::declval<ChildExitWatcher&>().DetachAll()));
+  ChildExitWatcher watcher;
+  auto h1 = watcher.Watch(12345);
+  EXPECT_TRUE(watcher.TryDeliver(12345, 0));
+  auto h2 = watcher.Watch(12345);
+  EXPECT_FALSE(watcher.SignalWatched(h1, /*reaper_active=*/true, 0, false));
+  EXPECT_TRUE(watcher.SignalWatched(h2, /*reaper_active=*/true, 0, false));
+  watcher.DetachAll();
+  bool detached = false;
+  EXPECT_FALSE(h2->TryTakeStatus(nullptr, &detached));
+  EXPECT_TRUE(detached);
+  EXPECT_TRUE(watcher.SignalWatched(h2, /*reaper_active=*/false, 0, false));
+  h2->MarkReapedDirectly();
+  EXPECT_FALSE(watcher.SignalWatched(h2, /*reaper_active=*/false, 0, false));
+}
 
 }  // namespace
