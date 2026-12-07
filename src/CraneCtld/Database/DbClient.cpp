@@ -25,6 +25,7 @@
 #include <mongocxx/exception/exception.hpp>
 
 #include "crane/AccountingTime.h"
+#include "crane/StateReason.h"
 
 namespace Ctld {
 
@@ -1050,150 +1051,7 @@ bool MongodbClient::FetchJobRecords(
         // incomplete record, skip.
         if (!has_db_job_info) continue;
         crane::grpc::JobInfo job_info;
-        job_info.set_type(
-            static_cast<crane::grpc::JobType>(view["type"].get_int32().value));
-        job_info.set_job_id(job_id);
-        RestoreRequestFields_(view, &job_info);
-
-        job_info.set_node_num(view["nodes_alloc"].get_int32().value);
-
-        job_info.set_account(view["account"].get_string().value.data());
-        job_info.set_username(view["username"].get_string().value.data());
-
-        auto* mutable_req_total_res_view =
-            job_info.mutable_req_total_res_view();
-        mutable_req_total_res_view->set_cpu_count(ConvertCpuCountForClient(
-            cpu_t::from_raw_value(view["cpus_req"].get_int64().value)));
-        auto mem_req = ViewGetArithmeticValue_<uint64_t>(view["mem_req"]);
-        mutable_req_total_res_view->set_memory_bytes(mem_req);
-        mutable_req_total_res_view->set_memory_sw_bytes(mem_req);
-
-        auto* mutable_allocated_res_view =
-            job_info.mutable_allocated_res_view();
-        mutable_allocated_res_view->set_cpu_count(ConvertCpuCountForClient(
-            cpu_t::from_raw_value(view["cpus_alloc"].get_int64().value)));
-        auto mem_alloc = ViewGetArithmeticValue_<uint64_t>(view["mem_alloc"]);
-        mutable_allocated_res_view->set_memory_bytes(mem_alloc);
-        mutable_allocated_res_view->set_memory_sw_bytes(mem_alloc);
-        auto* gres_map_ptr = mutable_allocated_res_view->mutable_gres_map();
-        *gres_map_ptr = ToGrpcGresMap(
-            BsonToGresMap(view["device_map"].get_document().value));
-        if (auto env_elem = view["env"]; env_elem) {
-          auto env_doc =
-              bsoncxx::from_json(std::string(env_elem.get_string().value));
-          auto* mutable_env = job_info.mutable_env();
-          for (const auto& elem : env_doc.view()) {
-            if (elem.type() != bsoncxx::type::k_string) continue;
-            (*mutable_env)[std::string(elem.key())] =
-                std::string(elem.get_string().value);
-          }
-        }
-        job_info.set_name(std::string(view["job_name"].get_string().value));
-        job_info.set_qos(std::string(view["qos"].get_string().value));
-        job_info.set_uid(view["id_user"].get_int32().value);
-        job_info.set_gid(view["id_group"].get_int32().value);
-        job_info.set_craned_list(view["nodelist"].get_string().value.data());
-        job_info.set_partition(
-            std::string(view["partition_name"].get_string().value));
-
-        const int64_t time_start = view["time_start"].get_int64().value;
-        const int64_t time_end = view["time_end"].get_int64().value;
-        job_info.mutable_start_time()->set_seconds(time_start);
-        job_info.mutable_end_time()->set_seconds(time_end);
-
-        job_info.set_status(static_cast<crane::grpc::JobStatus>(
-            view["state"].get_int32().value));
-        if (IsFinishedStepStatus(job_info.status())) {
-          if (auto elapsed = util::accounting::ElapsedSeconds(
-                  absl::FromUnixSeconds(time_start),
-                  absl::FromUnixSeconds(time_end))) {
-            job_info.mutable_elapsed_time()->set_seconds(*elapsed);
-          }
-        }
-        job_info.mutable_time_limit()->set_seconds(
-            view["timelimit"].get_int64().value);
-        job_info.mutable_submit_time()->set_seconds(
-            view["time_submit"].get_int64().value);
-        job_info.set_cwd(std::string(view["work_dir"].get_string().value));
-        if (view["submit_line"])
-          job_info.set_cmd_line(
-              std::string(view["submit_line"].get_string().value));
-        job_info.set_exit_code(view["exit_code"].get_int32().value);
-
-        job_info.set_extra_attr(view["extra_attr"].get_string().value.data());
-
-        job_info.set_priority(view["priority"].get_int64().value);
-
-        if (view.find("reservation") != view.end()) {
-          job_info.set_reservation(
-              view["reservation"].get_string().value.data());
-        }
-        job_info.set_exclusive(view["exclusive"].get_bool().value);
-
-        job_info.set_submit_hostname(
-            view["submit_hostname"].get_string().value);
-
-        if (auto array_spec = ViewToArraySpec_(view); array_spec.has_value()) {
-          *job_info.mutable_array_spec() = *array_spec;
-        }
-
-        if (auto value = array_job_id; value >= 0) {
-          job_info.mutable_array_task()->set_array_job_id(
-              static_cast<uint32_t>(value));
-        }
-        if (auto value = array_task_id; value >= 0) {
-          job_info.mutable_array_task()->set_task_id(
-              static_cast<uint32_t>(value));
-        }
-
-        if (view["req_nodes"])
-          for (auto& craned_id : view["req_nodes"].get_array().value) {
-            job_info.add_req_nodes(craned_id.get_string().value.data());
-          }
-        if (view["exclude_nodes"])
-          for (auto& craned_id : view["exclude_nodes"].get_array().value) {
-            job_info.add_exclude_nodes(craned_id.get_string().value.data());
-          }
-        if (view["execution_nodes"])
-          for (auto& craned_id : view["execution_nodes"].get_array().value) {
-            job_info.add_execution_node(craned_id.get_string().value.data());
-          }
-
-        if (job_info.type() == crane::grpc::Container) {
-          if (auto pod_elem = view["meta_pod"];
-              pod_elem && pod_elem.type() == bsoncxx::type::k_document) {
-            job_info.mutable_pod_meta()->CopyFrom(
-                static_cast<crane::grpc::PodJobAdditionalMeta>(
-                    BsonToPodMeta(view)));
-          } else {
-            CRANE_ERROR("Container job {} missing pod meta in db record!",
-                        job_id);
-          }
-        }
-
-        if (auto deadline = view["deadline"]; deadline) {
-          job_info.mutable_deadline_time()->set_seconds(
-              deadline.get_int64().value);
-        }
-
-        std::string wckey_info;
-        bool using_default_wckey =
-            ViewValueOr_(view["using_default_wckey"], false);
-        if (using_default_wckey) wckey_info += "*";
-        wckey_info += ViewValueOr_(view["wckey"], std::string(""));
-        job_info.set_wckey(wckey_info);
-
-        auto* mutable_licenses = job_info.mutable_licenses_count();
-        for (auto&& elem :
-             ViewValueOr_(view["licenses_alloc"],
-                          bsoncxx::builder::basic::make_document().view())) {
-          auto license_count = ViewValueOr_(elem, int64_t{0});
-          if (license_count < 0) continue;
-          mutable_licenses->emplace(std::string(elem.key()),
-                                    static_cast<uint32_t>(license_count));
-        }
-        job_info.set_requeue_count(
-            ViewGetArithmeticValue_<int32_t>(view["requeue_count"]));
+        ViewToJobInfo_(view, &job_info);
 
         auto [it, present] = job_info_map->emplace(job_id, std::move(job_info));
         job_info_ptr = &it->second;
@@ -5476,7 +5334,157 @@ MongodbClient::document MongodbClient::JobInEmbeddedDbToDocument_(
                                         : nullptr);
   AppendRequestFields_(doc, job_to_ctld.ntasks(), gres ? &*gres : nullptr,
                        FromGrpcGresMap(job_to_ctld.gres_per_node()));
+  doc.append(kvp("state_reason",
+                 util::FormatVisibleStateReason(runtime_attr.status(),
+                                                runtime_attr.state_reason())));
   return doc;
+}
+
+void MongodbClient::ViewToJobInfo_(const bsoncxx::document::view& view,
+                                   crane::grpc::JobInfo* job_info) {
+  job_id_t job_id = view["job_id"].get_int32().value;
+  int64_t array_job_id = ViewValueOr_(view["array_job_id"], int64_t{-1});
+  int64_t array_task_id = ViewValueOr_(view["array_task_id"], int64_t{-1});
+
+  job_info->set_type(
+      static_cast<crane::grpc::JobType>(view["type"].get_int32().value));
+  job_info->set_job_id(job_id);
+  RestoreRequestFields_(view, job_info);
+
+  job_info->set_node_num(view["nodes_alloc"].get_int32().value);
+
+  job_info->set_account(view["account"].get_string().value.data());
+  job_info->set_username(view["username"].get_string().value.data());
+
+  auto* mutable_req_total_res_view = job_info->mutable_req_total_res_view();
+  mutable_req_total_res_view->set_cpu_count(ConvertCpuCountForClient(
+      cpu_t::from_raw_value(view["cpus_req"].get_int64().value)));
+  auto mem_req = ViewGetArithmeticValue_<uint64_t>(view["mem_req"]);
+  mutable_req_total_res_view->set_memory_bytes(mem_req);
+  mutable_req_total_res_view->set_memory_sw_bytes(mem_req);
+
+  auto* mutable_allocated_res_view = job_info->mutable_allocated_res_view();
+  mutable_allocated_res_view->set_cpu_count(ConvertCpuCountForClient(
+      cpu_t::from_raw_value(view["cpus_alloc"].get_int64().value)));
+  auto mem_alloc = ViewGetArithmeticValue_<uint64_t>(view["mem_alloc"]);
+  mutable_allocated_res_view->set_memory_bytes(mem_alloc);
+  mutable_allocated_res_view->set_memory_sw_bytes(mem_alloc);
+  auto* gres_map_ptr = mutable_allocated_res_view->mutable_gres_map();
+  *gres_map_ptr =
+      ToGrpcGresMap(BsonToGresMap(view["device_map"].get_document().value));
+  if (auto env_elem = view["env"]; env_elem) {
+    auto env_doc = bsoncxx::from_json(std::string(env_elem.get_string().value));
+    auto* mutable_env = job_info->mutable_env();
+    for (const auto& elem : env_doc.view()) {
+      if (elem.type() != bsoncxx::type::k_string) continue;
+      (*mutable_env)[std::string(elem.key())] =
+          std::string(elem.get_string().value);
+    }
+  }
+  job_info->set_name(std::string(view["job_name"].get_string().value));
+  job_info->set_qos(std::string(view["qos"].get_string().value));
+  job_info->set_uid(view["id_user"].get_int32().value);
+  job_info->set_gid(view["id_group"].get_int32().value);
+  job_info->set_craned_list(view["nodelist"].get_string().value.data());
+  job_info->set_partition(
+      std::string(view["partition_name"].get_string().value));
+
+  const int64_t time_start = view["time_start"].get_int64().value;
+  const int64_t time_end = view["time_end"].get_int64().value;
+  job_info->mutable_start_time()->set_seconds(time_start);
+  job_info->mutable_end_time()->set_seconds(time_end);
+
+  job_info->set_status(
+      static_cast<crane::grpc::JobStatus>(view["state"].get_int32().value));
+  if (IsFinishedStepStatus(job_info->status())) {
+    if (auto elapsed =
+            util::accounting::ElapsedSeconds(absl::FromUnixSeconds(time_start),
+                                             absl::FromUnixSeconds(time_end))) {
+      job_info->mutable_elapsed_time()->set_seconds(*elapsed);
+    }
+  }
+  job_info->mutable_time_limit()->set_seconds(
+      view["timelimit"].get_int64().value);
+  job_info->mutable_submit_time()->set_seconds(
+      view["time_submit"].get_int64().value);
+  job_info->set_cwd(std::string(view["work_dir"].get_string().value));
+  if (view["submit_line"])
+    job_info->set_cmd_line(std::string(view["submit_line"].get_string().value));
+  job_info->set_exit_code(view["exit_code"].get_int32().value);
+  if (auto state_reason = util::FormatVisibleStateReason(
+          job_info->status(),
+          ViewValueOr_(view["state_reason"], std::string{}));
+      !state_reason.empty()) {
+    job_info->set_state_reason(std::move(state_reason));
+  }
+
+  job_info->set_extra_attr(view["extra_attr"].get_string().value.data());
+
+  job_info->set_priority(view["priority"].get_int64().value);
+
+  if (view.find("reservation") != view.end()) {
+    job_info->set_reservation(view["reservation"].get_string().value.data());
+  }
+  job_info->set_exclusive(view["exclusive"].get_bool().value);
+
+  job_info->set_submit_hostname(view["submit_hostname"].get_string().value);
+
+  if (auto array_spec = ViewToArraySpec_(view); array_spec.has_value()) {
+    *job_info->mutable_array_spec() = *array_spec;
+  }
+
+  if (auto value = array_job_id; value >= 0) {
+    job_info->mutable_array_task()->set_array_job_id(
+        static_cast<uint32_t>(value));
+  }
+  if (auto value = array_task_id; value >= 0) {
+    job_info->mutable_array_task()->set_task_id(static_cast<uint32_t>(value));
+  }
+
+  if (view["req_nodes"])
+    for (auto& craned_id : view["req_nodes"].get_array().value) {
+      job_info->add_req_nodes(craned_id.get_string().value.data());
+    }
+  if (view["exclude_nodes"])
+    for (auto& craned_id : view["exclude_nodes"].get_array().value) {
+      job_info->add_exclude_nodes(craned_id.get_string().value.data());
+    }
+  if (view["execution_nodes"])
+    for (auto& craned_id : view["execution_nodes"].get_array().value) {
+      job_info->add_execution_node(craned_id.get_string().value.data());
+    }
+
+  if (job_info->type() == crane::grpc::Container) {
+    if (auto pod_elem = view["meta_pod"];
+        pod_elem && pod_elem.type() == bsoncxx::type::k_document) {
+      job_info->mutable_pod_meta()->CopyFrom(
+          static_cast<crane::grpc::PodJobAdditionalMeta>(BsonToPodMeta(view)));
+    } else {
+      CRANE_ERROR("Container job {} missing pod meta in db record!", job_id);
+    }
+  }
+
+  if (auto deadline = view["deadline"]; deadline) {
+    job_info->mutable_deadline_time()->set_seconds(deadline.get_int64().value);
+  }
+
+  std::string wckey_info;
+  bool using_default_wckey = ViewValueOr_(view["using_default_wckey"], false);
+  if (using_default_wckey) wckey_info += "*";
+  wckey_info += ViewValueOr_(view["wckey"], std::string(""));
+  job_info->set_wckey(wckey_info);
+
+  auto* mutable_licenses = job_info->mutable_licenses_count();
+  for (auto&& elem :
+       ViewValueOr_(view["licenses_alloc"],
+                    bsoncxx::builder::basic::make_document().view())) {
+    auto license_count = ViewValueOr_(elem, int64_t{0});
+    if (license_count < 0) continue;
+    mutable_licenses->emplace(std::string(elem.key()),
+                              static_cast<uint32_t>(license_count));
+  }
+  job_info->set_requeue_count(
+      ViewGetArithmeticValue_<int32_t>(view["requeue_count"]));
 }
 
 void MongodbClient::BsonToResourceView(const bsoncxx::document::view& view,
@@ -5665,6 +5673,8 @@ MongodbClient::document MongodbClient::JobInCtldToDocument_(JobInCtld* job) {
       runtime.has_requested_gres() ? &runtime.requested_gres() : nullptr);
   AppendRequestFields_(doc, job->ntasks, gres ? &*gres : nullptr,
                        FromGrpcGresMap(request.gres_per_node()));
+  doc.append(kvp("state_reason", util::FormatVisibleStateReason(
+                                     job->Status(), job->StateReason())));
   return doc;
 }
 
@@ -5750,6 +5760,8 @@ MongodbClient::document MongodbClient::StepInCtldToDocument_(StepInCtld* step) {
   AppendRequestFields_(doc, step->ntasks,
                        &step->req_total_res_view.GetGresMap(),
                        step->req_node_res_view.GetGresMap());
+  doc.append(kvp("state_reason", util::FormatVisibleStateReason(
+                                     step->Status(), step->StateReason())));
   return doc;
 }
 
@@ -5886,6 +5898,9 @@ MongodbClient::document MongodbClient::StepInEmbeddedDbToDocument_(
                                         : nullptr);
   AppendRequestFields_(doc, step_to_ctld.ntasks(), gres ? &*gres : nullptr,
                        FromGrpcGresMap(step_to_ctld.gres_per_node()));
+  doc.append(kvp("state_reason",
+                 util::FormatVisibleStateReason(runtime_attr.status(),
+                                                runtime_attr.state_reason())));
   return doc;
 }
 
@@ -5949,6 +5964,12 @@ void MongodbClient::ViewToStepInfo_(const bsoncxx::document::view& view,
     step_info->set_cmd_line(
         std::string(view["submit_line"].get_string().value));
   step_info->set_exit_code(view["exit_code"].get_int32().value);
+  if (auto state_reason = util::FormatVisibleStateReason(
+          step_info->status(),
+          ViewValueOr_(view["state_reason"], std::string{}));
+      !state_reason.empty()) {
+    step_info->set_state_reason(std::move(state_reason));
+  }
 
   step_info->set_type(
       static_cast<crane::grpc::JobType>(view["type"].get_int32().value));

@@ -7,8 +7,8 @@ ccontrol provides SQL-style syntax for managing nodes, partitions, jobs, and res
 ## Job Query Visibility
 
 Job and step summaries (state, resources, times, and nodes) remain public.
-Command lines, environments, working directories, extra attributes, and container
-metadata are returned only to authenticated owners or global `Operator/Admin/Root`
+Command lines, environments, working directories, extra attributes, failure reasons,
+and container metadata are returned only to authenticated owners or global `Operator/Admin/Root`
 roles. Sharing an account or being a coordinator does not grant private-detail
 access. Step details require access to both the parent job and the step. Container
 image passwords are never returned, including to owners and administrators; the
@@ -126,7 +126,9 @@ PartitionName=CPU State=UP
 
 #### Show Jobs
 
-Display information about jobs.
+Display information about jobs. Without job IDs, only active jobs are listed; specifying explicit `<job_id>` values also queries completed historical jobs.
+
+When a pending reason or a failure reason visible to the caller is present, output includes `Reason=<reason>`. When common steps carry visible failure reasons (including when the parent job itself succeeded), each is listed separately as `StepReason=<job_id>.<step_id>(<status>): <reason>` (subject to the job query visibility rules above).
 
 `Deadline` shows the job's absolute deadline in the local time zone, or `unknown` when unset. It differs from the duration limit in `TimeLimit`. Array tasks inherit their parent array's deadline.
 

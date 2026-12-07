@@ -10,7 +10,7 @@ cacct
 
 ## 查询可见性与历史资源
 
-作业状态、资源、时间和节点摘要可公开查询；备注等私有详情仅向已认证的属主或全局 `Operator/Admin/Root` 返回。受限文本显示 `<restricted>`，JSON 保留字段类型，并包含 `query_visibility`。非 TLS 查询也只返回公开摘要；筛选用户或 Job ID 不会提升权限。完整规则见 [ccontrol](ccontrol.md)。
+作业状态、资源、时间和节点摘要可公开查询；备注、失败原因等私有详情仅向已认证的属主或全局 `Operator/Admin/Root` 返回。在公开视图中，受限的备注等文本字段显示 `<restricted>`；受限的失败原因在默认表格中会省略条件 `Reason` 列，在 `-F/--full` 或显式 `-o %R` 中对应的失败原因单元格为空白（排队作业的 `PendingReason` 仍公开显示）。JSON 保留字段类型，以空值或省略表示受限字段，并包含 `query_visibility` 区分权限限制与字段本身为空。非 TLS 查询也只返回公开摘要；筛选用户或 Job ID 不会提升权限。完整规则见 [ccontrol](ccontrol.md)。
 
 新归档的作业和作业步保留请求任务数及请求 GRES。旧历史记录若未保存这些字段，则仍为未知；不会用实际分配值补成请求值。JSON 中缺失的 `ntasks` 和 `req_total_res_view.gres_map` 会被省略，已知未请求 GRES 时则保留空的 GRES 映射。读取 JSON 的程序应区分“字段缺失”和“已知为零或空”；`<restricted>` 则表示权限限制。
 
@@ -102,7 +102,7 @@ cacct
 **-F, --full**
 
 :   **适用于：** `作业`, `作业步`  
-显示完整信息，不截断字段。默认情况下，每个单元格仅显示30个字符。
+显示完整表格信息且不截断单元格。未使用此选项时，默认表格中的普通单元格截断为 30 个字符（条件显示的 `Reason` 列保留完整内容）；`-o/--format` 不做 30 字符默认截断，但显式指定列宽（如 `%5R`）时按指定宽度截断。
 
 **-N, --noheader**
 
@@ -139,6 +139,7 @@ cacct
 - **AllocCPUs**：分配的CPU数量
 - **State**：作业/作业步状态（如COMPLETED、FAILED、CANCELLED）
 - **ExitCode**：退出码（格式：exitcode:signal，见[退出码参考](../reference/exit_code.md)）
+- **Reason**（条件显示，不截断）：当返回结果中包含对当前调用者可见的作业或作业步失败原因时，默认表格会自动追加该列并保留完整内容；公开视图中不可见的失败原因不会触发该列。使用 `-F/--full` 或 `-o %R` 时也会包含该列（公开视图下受限失败原因单元格为空白）。
 
 对于父任务 ID 为 `P` 的数组，cacct 不筛掉已物化子任务。子任务保留真实 raw JobId，使用 `ArrayJobId=P` 和 `ArrayTaskId=i` 标识归属。仍有未物化任务时，现有父记录作为 pending 容器显示为 `P_[start-end:stride%maxConcurrent]`（没有可选项时省略相应部分），其 JSON 的 `array_spec` 携带当前剩余范围。父容器为空后暂不展示，直到数组聚合结束；终态父记录使用真实 JobId `P` 和完整提交规格。cqueue 不展示终态父聚合，并在文本中将子任务格式化为 `P_i`。
 
@@ -171,7 +172,7 @@ cacct
 | %P / %Partition       | 与作业/作业步关联的分区                 |
 | %p / %Priority        | 作业的优先级                       |
 | %q / %Qos             | 服务质量级别                       |
-| %R / %Reason          | pending状态的原因                 |
+| %R / %Reason          | 作业的排队原因，或作业/作业步的失败原因（失败详情仅对有详情权限的调用者可见；公开视图下默认表省略该列，显式选列或 `-F` 为空白） |
 | %r / %ReqNodes        | 请求的节点                        |
 | %S / %StartTime       | 作业/作业步的开始时间                  |
 | %s / %SubmitTime      | 作业的提交时间                      |
@@ -257,7 +258,7 @@ Flags:
                                 %P/%Partition         - Display the partition associated with the job.
                                 %p/%Priority          - Display the priority of the job.
                                 %q/%Qos               - Display the QoS of the job.
-                                %R/%Reason            - Display the reason of pending.
+                                %R/%Reason            - Display the pending reason of a job, or the failure reason of a job/step (failure details require detail visibility; omitted/blank in public view).
                                 %r/%ReqNodes          - Display the reqnodes of the job.
                                 %S/%StartTime         - Display the start time of the job.
                                 %s/%SubmitTime        - Display the submit time num of the job.
@@ -276,7 +277,7 @@ Flags:
                              
                              Note: If the format is invalid or unrecognized, the program will terminate with an error message.
                              
-  -F, --full                 Display full information (If not set, only display 30 characters per cell)
+  -F, --full                 Display full information without 30-character cell truncation (default table keeps the conditional Reason column untruncated)
   -h, --help                 help for cacct
   -j, --job string           Select job ids to view (comma separated list), default is all
       --json                 Output in JSON format

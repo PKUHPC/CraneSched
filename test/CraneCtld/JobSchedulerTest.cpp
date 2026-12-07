@@ -808,4 +808,65 @@ TEST_F(ArrayRequeueCancellationTest,
   ExerciseDeadlineBeforeCancel();
 }
 #endif
+
+class JobSchedulerStatusDrainTest : public ::testing::Test {
+ protected:
+  static std::vector<JobScheduler::JobStatusChangeArg> DrainBatch(
+      JobScheduler* scheduler, size_t max_drain_per_tick) {
+    return scheduler->DrainJobStatusChangeBatch_(max_drain_per_tick);
+  }
+  static size_t QueueSize(const JobScheduler& scheduler) {
+    return scheduler.m_job_status_change_queue_size_.load(
+        std::memory_order_relaxed);
+  }
+};
+
+TEST_F(JobSchedulerStatusDrainTest,
+       PairedCompletingAndTerminalEventsNeverSplitAcrossBatches) {
+  JobScheduler scheduler;
+  google::protobuf::Timestamp ts;
+  ts.set_seconds(1700000000);
+
+  // Leading single event + paired (Completing, Cancelled) + trailing single
+  // event. With max_drain_per_tick=2 the boundary falls right between
+  // Completing and Cancelled; the drain must extend to 3 so the pair stays
+  // atomic in one batch.
+  scheduler.StepStatusChangeAsync(101, kDaemonStepId, "node-a",
+                                  crane::grpc::JobStatus::Running, 0U, "", ts);
+  scheduler.StepCompletingAndStatusChangeAsync(
+      102, kDaemonStepId, kCtldPrologInternalNodeIndex,
+      crane::grpc::JobStatus::Cancelled, ExitCode::EC_PROLOG_ERR,
+      "CraneCtldPrologError", ts);
+  scheduler.StepStatusChangeAsync(103, kDaemonStepId, "node-b",
+                                  crane::grpc::JobStatus::Running, 0U, "", ts);
+  ASSERT_EQ(QueueSize(scheduler), 4U);
+
+  auto batch1 = DrainBatch(&scheduler, /*max_drain_per_tick=*/2);
+  ASSERT_EQ(batch1.size(), 3U);
+  EXPECT_EQ(batch1[0].job_id, 101U);
+  EXPECT_EQ(batch1[0].new_status, crane::grpc::JobStatus::Running);
+  EXPECT_EQ(batch1[1].job_id, 102U);
+  EXPECT_EQ(batch1[1].new_status, crane::grpc::JobStatus::Completing);
+  EXPECT_EQ(batch1[1].craned_index, kCtldPrologInternalNodeIndex);
+  EXPECT_EQ(batch1[2].job_id, 102U);
+  EXPECT_EQ(batch1[2].new_status, crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(batch1[2].craned_index, kCtldPrologInternalNodeIndex);
+  EXPECT_EQ(QueueSize(scheduler), 1U);
+
+  auto batch2 = DrainBatch(&scheduler, /*max_drain_per_tick=*/2);
+  ASSERT_EQ(batch2.size(), 1U);
+  EXPECT_EQ(batch2[0].job_id, 103U);
+  EXPECT_EQ(QueueSize(scheduler), 0U);
+
+  // Also verify max_drain_per_tick=1 drains a paired event atomically.
+  scheduler.StepCompletingAndStatusChangeAsync(
+      104, kDaemonStepId, kCtldPrologInternalNodeIndex,
+      crane::grpc::JobStatus::Cancelled, ExitCode::EC_PROLOG_ERR,
+      "CraneCtldPrologError", ts);
+  auto batch3 = DrainBatch(&scheduler, /*max_drain_per_tick=*/1);
+  ASSERT_EQ(batch3.size(), 2U);
+  EXPECT_EQ(batch3[0].new_status, crane::grpc::JobStatus::Completing);
+  EXPECT_EQ(batch3[1].new_status, crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(QueueSize(scheduler), 0U);
+}
 }  // namespace Ctld

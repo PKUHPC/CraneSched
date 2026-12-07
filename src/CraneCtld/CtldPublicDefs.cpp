@@ -22,6 +22,7 @@
 #include "Database/EmbeddedDbClient.h"
 #include "JobScheduler.h"
 #include "crane/AccountingTime.h"
+#include "crane/StateReason.h"
 
 namespace Ctld {
 
@@ -303,6 +304,55 @@ void StepInCtld::SetPendingFinalExitCode(uint32_t exit_code) {
   this->m_runtime_attr_.set_pending_final_exit_code(exit_code);
 }
 
+void StepInCtld::SetPendingFinalReason(std::string reason) {
+  m_pending_final_reason_ = util::SanitizeStateReason(reason);
+  m_pending_final_reason_dirty_ = false;
+  this->m_runtime_attr_.set_pending_final_reason(m_pending_final_reason_);
+}
+
+std::string StepInCtld::PendingFinalReason() const {
+  if (!m_pending_final_reason_dirty_) return m_pending_final_reason_;
+  return util::AggregateNodeStateReasons(
+      m_pending_node_failure_reasons_, m_execute_nodes_.size() > 1,
+      util::kMaxStateReasonLength, /*inputs_already_sanitized=*/true);
+}
+
+void StepInCtld::RefreshPendingFinalReason() {
+  if (!m_pending_final_reason_dirty_) return;
+  SetPendingFinalReason(util::AggregateNodeStateReasons(
+      m_pending_node_failure_reasons_, m_execute_nodes_.size() > 1,
+      util::kMaxStateReasonLength, /*inputs_already_sanitized=*/true));
+}
+
+void StepInCtld::RecordNodeFailureReason(const CranedId& craned_id,
+                                         std::string_view reason) {
+  std::string sanitized = util::SanitizeStateReason(reason);
+  if (sanitized.empty()) return;
+  const std::string key =
+      craned_id == kCtldPrologInternalNodeIndex ? std::string{} : craned_id;
+  if (auto it = m_pending_node_failure_reasons_.find(key);
+      it != m_pending_node_failure_reasons_.end() && it->second == sanitized) {
+    return;
+  }
+  m_pending_node_failure_reasons_[key] = sanitized;
+  (*this->m_runtime_attr_.mutable_pending_final_node_reasons())[key] =
+      std::move(sanitized);
+  // Invalidate any cached or persisted summary so repeated disconnects and
+  // multiple controller recoveries always rebuild from the saved per-node
+  // table rather than reusing a stale summary.
+  m_pending_final_reason_.clear();
+  this->m_runtime_attr_.clear_pending_final_reason();
+  // Defer full multi-node aggregation until finalization or query to avoid
+  // O(N^2) re-aggregation across large failed steps while holding locks.
+  m_pending_final_reason_dirty_ = true;
+}
+
+void StepInCtld::ClearPendingFinalReasons() {
+  m_pending_node_failure_reasons_.clear();
+  this->m_runtime_attr_.mutable_pending_final_node_reasons()->clear();
+  SetPendingFinalReason("");
+}
+
 bool StepInCtld::SetPendingFinalResultIfUnset(crane::grpc::JobStatus status,
                                               uint32_t exit_code) {
   if (PendingFinalStatus().has_value()) return false;
@@ -320,6 +370,11 @@ void StepInCtld::SetStatus(crane::grpc::JobStatus new_status) {
 void StepInCtld::SetExitCode(uint32_t exit_code) {
   this->m_exit_code_ = exit_code;
   this->m_runtime_attr_.set_exit_code(exit_code);
+}
+
+void StepInCtld::SetStateReason(std::string reason) {
+  m_state_reason_ = util::SanitizeStateReason(reason);
+  this->m_runtime_attr_.set_state_reason(m_state_reason_);
 }
 
 void StepInCtld::SetHeld(bool held) {
@@ -421,12 +476,36 @@ void StepInCtld::RecoverFromDb(
 
   SetPendingFinalStatus(runtime_attr.pending_final_status());
   SetPendingFinalExitCode(runtime_attr.pending_final_exit_code());
+  m_pending_node_failure_reasons_.clear();
+  for (const auto& [node, node_reason] :
+       runtime_attr.pending_final_node_reasons()) {
+    if (auto sanitized = util::SanitizeStateReason(node_reason);
+        !sanitized.empty()) {
+      m_pending_node_failure_reasons_.emplace(node, std::move(sanitized));
+    }
+  }
+  // Rebuild pending summary deterministically from the persisted per-node map
+  // whenever present so repeated recoveries never reuse a stale summary.
+  if (!m_pending_node_failure_reasons_.empty()) {
+    m_pending_final_reason_.clear();
+    m_pending_final_reason_dirty_ = true;
+    RefreshPendingFinalReason();
+  } else {
+    SetPendingFinalReason(runtime_attr.pending_final_reason());
+  }
   SetStatus(runtime_attr.status());
   SetExitCode(runtime_attr.exit_code());
+  SetStateReason(runtime_attr.state_reason());
   SetHeld(runtime_attr.held());
 
   m_step_to_ctld_ = step_to_ctld;
   m_runtime_attr_ = runtime_attr;
+  m_runtime_attr_.set_pending_final_reason(m_pending_final_reason_);
+  m_runtime_attr_.set_state_reason(m_state_reason_);
+  m_runtime_attr_.mutable_pending_final_node_reasons()->clear();
+  for (const auto& [node, node_reason] : m_pending_node_failure_reasons_) {
+    (*m_runtime_attr_.mutable_pending_final_node_reasons())[node] = node_reason;
+  }
 }
 
 void StepInCtld::SetFieldsOfStepInfo(
@@ -477,6 +556,14 @@ void StepInCtld::SetFieldsOfStepInfo(
   step_info->set_held(m_held_);
   step_info->set_status(m_status_);
   step_info->set_exit_code(m_exit_code_);
+  if (m_status_ != crane::grpc::Pending &&
+      m_status_ != crane::grpc::Completed) {
+    if (!m_state_reason_.empty()) {
+      step_info->set_state_reason(m_state_reason_);
+    } else if (auto pending = PendingFinalReason(); !pending.empty()) {
+      step_info->set_state_reason(std::move(pending));
+    }
+  }
   // oneof pending_reason_or_craned_list {
   // string pending_reason = 35;
 
@@ -535,7 +622,9 @@ void DaemonStepInCtld::InitFromJob(const JobInCtld& job) {
 
   SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
   SetPendingFinalExitCode(0U);
+  ClearPendingFinalReasons();
   SetStatus(crane::grpc::JobStatus::Configuring);
+  SetStateReason("");
   SetHeld(false);
 
   /* Fields in DaemonStepInCtld */
@@ -723,15 +812,27 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       break;
 
     case crane::grpc::JobStatus::Completing:
-      if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
-        this->NodeConfiguredWithCleanupIntent(craned_id);
-        context->rn_step_raw_ptrs.insert(this);
+      if (exit_code != 0 && !reason.empty()) {
+        this->RecordNodeFailureReason(craned_id, reason);
       }
+      if (craned_id == kCtldPrologInternalNodeIndex) [[unlikely]] {
+        // Persist the complete controller prolog failure decision on the first
+        // snapshotable event so a restart before the companion terminal event
+        // never loses Cancelled/EC_PROLOG_ERR and cannot start primary.
+        this->SetPendingFinalResultIfUnset(
+            crane::grpc::JobStatus::Cancelled,
+            exit_code != 0 ? exit_code : ExitCode::EC_PROLOG_ERR);
+      } else {
+        this->NodeConfiguredWithCleanupIntent(craned_id);
+      }
+      context->rn_step_raw_ptrs.insert(this);
       break;
 
     case crane::grpc::JobStatus::Failed:
     case crane::grpc::JobStatus::Cancelled:
       this->SetPendingFinalResultIfUnset(new_status, exit_code);
+      this->RecordNodeFailureReason(craned_id, reason);
+      context->rn_step_raw_ptrs.insert(this);
       [[fallthrough]];
     case crane::grpc::JobStatus::Completed:
       if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
@@ -774,6 +875,7 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
         this->SetStatus(crane::grpc::JobStatus::Running);
         this->SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
         this->SetPendingFinalExitCode(0U);
+        this->ClearPendingFinalReasons();
 
         // After all daemon steps running, create the primary step from the
         // submitted job.
@@ -816,7 +918,12 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       // First report: processes dead, supervisor exiting.
       // Track completing nodes and trigger daemon cleanup only after every
       // daemon node has reached Completing.
-      this->StepOnNodeCompleting(craned_id);
+      if (exit_code != 0 && !reason.empty()) {
+        this->RecordNodeFailureReason(craned_id, reason);
+      }
+      if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
+        this->StepOnNodeCompleting(craned_id);
+      }
       context->rn_step_raw_ptrs.insert(this);
       const bool cleanup_already_requested =
           this->Status() == crane::grpc::JobStatus::Completing;
@@ -835,11 +942,14 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     // Terminal report: cleanup done on this node.
     if (new_status != crane::grpc::JobStatus::Completed) {
       this->SetPendingFinalResultIfUnset(new_status, exit_code);
+      this->RecordNodeFailureReason(craned_id, reason);
     }
 
     if (this->Status() == crane::grpc::JobStatus::Running) {
-      this->StepOnNodeCompleting(craned_id);
-      this->StepOnNodeFinish(craned_id);
+      if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
+        this->StepOnNodeCompleting(craned_id);
+        this->StepOnNodeFinish(craned_id);
+      }
       context->rn_step_raw_ptrs.insert(this);
       if (this->AllNodesCompleting()) {
         action = DaemonStepAction::StartCleanup;
@@ -853,11 +963,14 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       }
     } else {
       // Terminal report while Completing: cleanup done on this node.
-      this->StepOnNodeFinish(craned_id);
+      if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
+        this->StepOnNodeFinish(craned_id);
+      }
       allow_release_on_terminal = true;
       if (this->AllNodesFinished()) {
         action = DaemonStepAction::ReleaseAndReturnFinalStatus;
       } else {
+        context->rn_step_raw_ptrs.insert(this);
         CRANE_DEBUG(
             "[Step #{}.{}] got a finish status, waiting for {} status change.",
             job_id, this->StepId(), this->RunningNodes().size());
@@ -939,11 +1052,17 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
     if (std::optional pending_final_status = this->PendingFinalStatus();
         pending_final_status) {
+      this->RefreshPendingFinalReason();
       this->SetStatus(pending_final_status.value());
       this->SetExitCode(this->PendingFinalExitCode());
+      this->SetStateReason(pending_final_status.value() ==
+                                   crane::grpc::JobStatus::Completed
+                               ? std::string{}
+                               : this->PendingFinalReason());
     } else {
       this->SetStatus(crane::grpc::JobStatus::Completed);
       this->SetExitCode(0U);
+      this->SetStateReason("");
     }
 
     CRANE_INFO("[Step #{}.{}] finished with status {}.", job_id, this->StepId(),
@@ -953,9 +1072,18 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     if (IsFinishedStepStatus(job->PrimaryStepStatus()) &&
         !job->AllStepsFinished())
       return std::nullopt;
-    context->step_ptrs.emplace(job->ReleaseDaemonStep());
-    if (!IsFinishedStepStatus(job->PrimaryStepStatus()))
+    if (!IsFinishedStepStatus(job->PrimaryStepStatus())) {
+      job->SetStateReason(this->Status() == crane::grpc::JobStatus::Completed
+                              ? std::string{}
+                              : this->StateReason());
+      context->step_ptrs.emplace(job->ReleaseDaemonStep());
       return std::pair{Status(), ExitCode()};
+    }
+    job->SetStateReason(job->PrimaryStepStatus() ==
+                                crane::grpc::JobStatus::Completed
+                            ? std::string{}
+                            : job->PrimaryStepStateReason());
+    context->step_ptrs.emplace(job->ReleaseDaemonStep());
     return std::pair{job->PrimaryStepStatus(), job->PrimaryStepExitCode()};
   }
 
@@ -1062,7 +1190,9 @@ void CommonStepInCtld::InitPrimaryStepFromJob(JobInCtld& job) {
 
   SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
   SetPendingFinalExitCode(0U);
+  ClearPendingFinalReasons();
   SetStatus(crane::grpc::JobStatus::Configuring);
+  SetStateReason("");
   SetHeld(false);
 
   /*Fields in CommonStepInCtld*/
@@ -1294,7 +1424,9 @@ void CommonStepInCtld::SetFieldsByStepToCtld(
   SetRequeueCount(0);
   SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
   SetPendingFinalExitCode(0U);
+  ClearPendingFinalReasons();
   SetStatus(crane::grpc::JobStatus::Pending);
+  SetStateReason("");
   SetHeld(false);
   SetStartTime(absl::Now());
 
@@ -1462,11 +1594,15 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     if (new_status == crane::grpc::JobStatus::Starting) {
       this->NodeConfigured(craned_id);
     } else if (new_status == crane::grpc::JobStatus::Completing) {
+      if (exit_code != 0 && !reason.empty()) {
+        this->RecordNodeFailureReason(craned_id, reason);
+      }
       this->NodeConfiguredWithCleanupIntent(craned_id);
       context->rn_step_raw_ptrs.insert(this);
     } else if (IsFinishedStepStatus(new_status)) {
       if (new_status != crane::grpc::JobStatus::Completed) {
         this->SetPendingFinalResultIfUnset(new_status, exit_code);
+        this->RecordNodeFailureReason(craned_id, reason);
       }
       this->NodeConfiguredWithTerminal(craned_id);
       context->rn_step_raw_ptrs.insert(this);
@@ -1513,6 +1649,7 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
         this->SetStatus(crane::grpc::JobStatus::Running);
         this->SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
         this->SetPendingFinalExitCode(0U);
+        this->ClearPendingFinalReasons();
         this->SetRunningNodes(this->ExecutionNodes());
 
         // Primary: Update job status when primary step is Running.
@@ -1543,7 +1680,12 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
   case crane::grpc::JobStatus::Running:
   case crane::grpc::JobStatus::Completing:
     if (new_status == crane::grpc::JobStatus::Completing) {
-      this->StepOnNodeCompleting(craned_id);
+      if (exit_code != 0 && !reason.empty()) {
+        this->RecordNodeFailureReason(craned_id, reason);
+      }
+      if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
+        this->StepOnNodeCompleting(craned_id);
+      }
       context->rn_step_raw_ptrs.insert(this);
       step_all_completing = this->AllNodesCompleting();
       if (!step_all_completing) {
@@ -1560,6 +1702,7 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       }
       if (new_status != crane::grpc::JobStatus::Completed) {
         this->SetPendingFinalResultIfUnset(new_status, exit_code);
+        this->RecordNodeFailureReason(craned_id, reason);
       }
       if (this->Status() == crane::grpc::JobStatus::Running) {
         // Terminal before CTLD observes Completing means the final result is
@@ -1582,6 +1725,7 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
         step_finished = this->AllNodesFinished();
         allow_release_on_terminal = true;
         if (!step_finished) {
+          context->rn_step_raw_ptrs.insert(this);
           CRANE_DEBUG("[Step #{}.{}] got terminal, waiting for {} more nodes.",
                       job_id, step_id, this->RunningNodes().size());
         }
@@ -1683,11 +1827,17 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     this->SetEndTime(absl::FromUnixSeconds(timestamp.seconds()) +
                      absl::Nanoseconds(timestamp.nanos()));
     if (this->PendingFinalStatus().has_value()) {
+      this->RefreshPendingFinalReason();
       this->SetStatus(this->PendingFinalStatus().value());
       this->SetExitCode(this->PendingFinalExitCode());
+      this->SetStateReason(this->PendingFinalStatus().value() ==
+                                   crane::grpc::JobStatus::Completed
+                               ? std::string{}
+                               : this->PendingFinalReason());
     } else {
       this->SetStatus(crane::grpc::JobStatus::Completed);
       this->SetExitCode(exit_code);
+      this->SetStateReason("");
     }
     CRANE_INFO("[Step #{}.{}] FINISHED with status {}.", job_id, step_id,
                this->Status());
@@ -1711,6 +1861,7 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     if (this->IsPrimaryStep()) {
       job->SetPrimaryStepStatus(this->Status());
       job->SetPrimaryStepExitCode(this->ExitCode());
+      job->SetPrimaryStepStateReason(this->StateReason());
       context->rn_job_raw_ptrs.insert(job);
       context->step_ptrs.emplace(job->ReleasePrimaryStep());
     } else {
@@ -1724,9 +1875,13 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     }
   }
 
-  if (job->AllStepsFinished())
+  if (job->AllStepsFinished()) {
+    job->SetStateReason(job->PrimaryStepStatus() ==
+                                crane::grpc::JobStatus::Completed
+                            ? std::string{}
+                            : job->PrimaryStepStateReason());
     return std::make_pair(job->PrimaryStepStatus(), job->PrimaryStepExitCode());
-  else
+  } else
     return std::nullopt;
 }
 
@@ -1879,6 +2034,16 @@ void JobInCtld::SetPrimaryStepExitCode(uint32_t val) {
 void JobInCtld::SetExitCode(uint32_t val) {
   exit_code = val;
   runtime_attr.set_exit_code(val);
+}
+
+void JobInCtld::SetPrimaryStepStateReason(std::string val) {
+  primary_state_reason = util::SanitizeStateReason(val);
+  runtime_attr.set_primary_step_state_reason(primary_state_reason);
+}
+
+void JobInCtld::SetStateReason(std::string val) {
+  state_reason = util::SanitizeStateReason(val);
+  runtime_attr.set_state_reason(state_reason);
 }
 
 void JobInCtld::SetSubmitTime(absl::Time const& val) {
@@ -2044,9 +2209,11 @@ bool JobInCtld::RecoverTerminalStepOutcomes(
     }
     if (attr.step_type() == crane::grpc::PRIMARY &&
         (PrimaryStepStatus() != attr.status() ||
-         PrimaryStepExitCode() != attr.exit_code())) {
+         PrimaryStepExitCode() != attr.exit_code() ||
+         PrimaryStepStateReason() != attr.state_reason())) {
       SetPrimaryStepStatus(attr.status());
       SetPrimaryStepExitCode(attr.exit_code());
+      SetPrimaryStepStateReason(attr.state_reason());
       changed = true;
     }
     if (attr.step_type() == crane::grpc::COMMON ||
@@ -2058,8 +2225,14 @@ bool JobInCtld::RecoverTerminalStepOutcomes(
   if (active_peer && primary_finished) return changed;
 
   // The daemon reports the allocation result if the primary never finished.
-  SetStatus(primary_finished ? PrimaryStepStatus() : daemon->status());
+  const auto final_status =
+      primary_finished ? PrimaryStepStatus() : daemon->status();
+  SetStatus(final_status);
   SetExitCode(primary_finished ? PrimaryStepExitCode() : daemon->exit_code());
+  SetStateReason(final_status == crane::grpc::JobStatus::Completed
+                     ? std::string{}
+                     : (primary_finished ? PrimaryStepStateReason()
+                                         : daemon->state_reason()));
   if (last_finish > EndTime() + absl::Seconds(kEndTimeToleranceSec))
     last_finish = EndTime();
   SetEndTime(last_finish);
@@ -2114,8 +2287,10 @@ void JobInCtld::ResetForRequeue() {
 
   SetStatus(crane::grpc::Pending);
   SetExitCode(0);
+  SetStateReason("");
   SetPrimaryStepStatus(crane::grpc::JobStatus{});
   SetPrimaryStepExitCode(0);
+  SetPrimaryStepStateReason("");
   SetSubmitTime(absl::Now());
   SetStartTimeByUnixSecond(0);
   SetEndTimeByUnixSecond(0);
@@ -2384,6 +2559,11 @@ void JobInCtld::SetFieldsByRuntimeAttrOfJob(
   status = runtime_attr.status();
   primary_exit_code = runtime_attr.primary_step_exit_code();
   exit_code = runtime_attr.exit_code();
+  primary_state_reason =
+      util::SanitizeStateReason(runtime_attr.primary_step_state_reason());
+  state_reason = util::SanitizeStateReason(runtime_attr.state_reason());
+  runtime_attr.set_primary_step_state_reason(primary_state_reason);
+  runtime_attr.set_state_reason(state_reason);
 
   held = runtime_attr.held();
   pending_reason = HoldReason();
@@ -2546,6 +2726,28 @@ void JobInCtld::SetFieldsOfJobInfo(crane::grpc::JobInfo* job_info) const {
     *job_info->mutable_pending_reason() = held ? HoldReason() : pending_reason;
   } else {
     job_info->set_craned_list(allocated_craneds_regex);
+    if (job_status != crane::grpc::Completed) {
+      if (!state_reason.empty()) {
+        job_info->set_state_reason(state_reason);
+      } else if (!primary_state_reason.empty()) {
+        job_info->set_state_reason(primary_state_reason);
+      } else if (m_primary_step_ != nullptr) {
+        if (auto pending = m_primary_step_->PendingFinalReason();
+            !pending.empty()) {
+          job_info->set_state_reason(std::move(pending));
+        } else if (m_daemon_step_ != nullptr) {
+          if (auto daemon_pending = m_daemon_step_->PendingFinalReason();
+              !daemon_pending.empty()) {
+            job_info->set_state_reason(std::move(daemon_pending));
+          }
+        }
+      } else if (m_daemon_step_ != nullptr) {
+        if (auto daemon_pending = m_daemon_step_->PendingFinalReason();
+            !daemon_pending.empty()) {
+          job_info->set_state_reason(std::move(daemon_pending));
+        }
+      }
+    }
   }
   job_info->set_exclusive(job_to_ctld.exclusive());
 

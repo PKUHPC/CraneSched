@@ -732,8 +732,12 @@ struct StepInCtld {
   crane::grpc::JobStatus m_pending_final_status_{
       crane::grpc::JobStatus::Invalid};
   uint32_t m_pending_final_exit_code_{0u};
+  std::string m_pending_final_reason_;
+  bool m_pending_final_reason_dirty_{false};
+  std::map<std::string, std::string> m_pending_node_failure_reasons_;
   crane::grpc::JobStatus m_status_{crane::grpc::JobStatus::Invalid};
   uint32_t m_exit_code_{};
+  std::string m_state_reason_;
 
   bool m_held_{false};
 
@@ -827,6 +831,12 @@ struct StepInCtld {
   }
   void SetPendingFinalExitCode(uint32_t exit_code);
   uint32_t PendingFinalExitCode() const { return m_pending_final_exit_code_; }
+  void SetPendingFinalReason(std::string reason);
+  std::string PendingFinalReason() const;
+  void RefreshPendingFinalReason();
+  void RecordNodeFailureReason(const CranedId& craned_id,
+                               std::string_view reason);
+  void ClearPendingFinalReasons();
   bool SetPendingFinalResultIfUnset(crane::grpc::JobStatus status,
                                     uint32_t exit_code);
   void SetStatus(crane::grpc::JobStatus new_status);
@@ -834,6 +844,9 @@ struct StepInCtld {
 
   void SetExitCode(uint32_t exit_code);
   uint32_t ExitCode() const { return m_exit_code_; }
+
+  void SetStateReason(std::string reason);
+  const std::string& StateReason() const { return m_state_reason_; }
 
   void SetHeld(bool held);
   bool Held() const { return m_held_; }
@@ -1054,6 +1067,8 @@ struct JobInCtld {
   crane::grpc::JobStatus status{};
   uint32_t primary_exit_code{};
   uint32_t exit_code{};
+  std::string primary_state_reason;
+  std::string state_reason;
   bool held{false};
   bool cancel_requested{false};
   bool requeue_requested{false};
@@ -1231,6 +1246,14 @@ struct JobInCtld {
 
   void SetExitCode(uint32_t val);
   uint32_t ExitCode() const { return exit_code; }
+
+  void SetPrimaryStepStateReason(std::string val);
+  const std::string& PrimaryStepStateReason() const {
+    return primary_state_reason;
+  }
+
+  void SetStateReason(std::string val);
+  const std::string& StateReason() const { return state_reason; }
 
   void SetSubmitTime(absl::Time const& val);
   void SetSubmitTimeByUnixSecond(uint64_t val);

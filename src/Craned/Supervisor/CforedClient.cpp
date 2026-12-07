@@ -100,16 +100,17 @@ CforedClient::~CforedClient() {
   CRANE_TRACE("CforedClient to {} was destructed.", m_cfored_name_);
 }
 
-bool CforedClient::InitFwdMetaAndUvStdoutFwdHandler(task_id_t task_id,
-                                                    int stdin_write,
-                                                    int stdout_read,
-                                                    int stderr_read, bool pty) {
+bool CforedClient::InitFwdMetaAndUvStdoutFwdHandler(
+    task_id_t task_id, int stdin_write, int stdout_read, int stderr_read,
+    bool pty, std::string initial_stdout, std::string initial_stderr) {
   CRANE_DEBUG(
       "[Task #{}] Setting up task fwd for input_fd:{} output_fd:{} err_fd:{} "
       "pty:{}",
       task_id, stdin_write, stdout_read, stderr_read, pty);
 
-  util::os::SetFdNonBlocking(stdout_read);
+  if (stdout_read != -1) {
+    util::os::SetFdNonBlocking(stdout_read);
+  }
 
   TaskFwdMeta meta = {.task_id = task_id,
                       .pty = pty,
@@ -121,6 +122,8 @@ bool CforedClient::InitFwdMetaAndUvStdoutFwdHandler(task_id_t task_id,
   }
   CreateStdoutFwdQueueElem elem;
   elem.meta = std::move(meta);
+  elem.initial_stdout = std::move(initial_stdout);
+  elem.initial_stderr = std::move(initial_stderr);
   auto ok_future = elem.promise.get_future();
   m_create_stdout_fwd_queue_.enqueue(std::move(elem));
   m_clean_stdout_fwd_handler_queue_async_handle_->send();
@@ -452,6 +455,31 @@ void CforedClient::CleanStdoutFwdHandlerQueueCb_() {
       absl::MutexLock lock(&m_mtx_);
       m_fwd_meta_map[task_id] = meta;
     }
+    // Enqueue any pre-exec buffered output on the libuv producer thread before
+    // starting pipe reads so moodycamel::ConcurrentQueue preserves strict FIFO
+    // ordering ahead of subsequent pipe data_event chunks and TASK_EXIT_STATUS.
+    // Chunk buffered output to stay well below gRPC's default 4 MiB message
+    // receive limit on cfored/crun, and exempt pre-exec startup chunks from the
+    // shared 10 MiB runtime congestion drop cap because StartCforedClient()
+    // starts the consumer thread only after all local tasks finish Spawn().
+    constexpr size_t kMaxInitialFwdChunkBytes = 64 * 1024;
+    for (size_t offset = 0; offset < elem.initial_stdout.size();
+         offset += kMaxInitialFwdChunkBytes) {
+      const size_t chunk_len = std::min(kMaxInitialFwdChunkBytes,
+                                        elem.initial_stdout.size() - offset);
+      auto buf = std::make_unique<char[]>(chunk_len);
+      std::memcpy(buf.get(), elem.initial_stdout.data() + offset, chunk_len);
+      this->TaskOutPutForward(task_id, std::move(buf), chunk_len,
+                              /*enforce_queue_limit=*/false);
+    }
+    for (size_t offset = 0; offset < elem.initial_stderr.size();
+         offset += kMaxInitialFwdChunkBytes) {
+      const size_t chunk_len = std::min(kMaxInitialFwdChunkBytes,
+                                        elem.initial_stderr.size() - offset);
+      auto buf = std::make_unique<char[]>(chunk_len);
+      std::memcpy(buf.get(), elem.initial_stderr.data() + offset, chunk_len);
+      this->TaskErrOutPutForward(std::move(buf), chunk_len);
+    }
     if (ph)
       ph->read();
     else if (th)
@@ -587,15 +615,20 @@ void CforedClient::CleanOutputQueueAndWriteToStreamThread_(
           VariantVisitor{
               [&request, this](IOFwdRequest& req) {
                 if (req.is_stdout) {
-                  // Track bytes for TASK_OUTPUT (stdout only).
-                  m_output_queue_bytes_.fetch_sub(req.len,
-                                                  std::memory_order::relaxed);
+                  // Track bytes for counted TASK_OUTPUT (steady-state stdout).
+                  if (req.counts_toward_queue_limit) {
+                    m_output_queue_bytes_.fetch_sub(req.len,
+                                                    std::memory_order::relaxed);
+                  }
                   auto* payload = request.mutable_payload_task_output_req();
                   payload->set_msg(req.data.get(), req.len);
                   payload->set_task_id(req.task_id);
                 } else {
                   auto* payload = request.mutable_payload_task_err_output_req();
                   payload->set_msg(req.data.get(), req.len);
+                  if (req.is_startup_diagnostic) {
+                    payload->set_is_startup_diagnostic(true);
+                  }
                 }
               },
               [&request](X11FwdConnectReq& req) {
@@ -830,6 +863,8 @@ void CforedClient::AsyncSendRecvThread_() {
         request.mutable_payload_register_req()->set_step_id(g_config.StepId);
         request.mutable_payload_register_req()->set_supports_terminal_resize(
             true);
+        request.mutable_payload_register_req()->set_has_started_tasks(
+            m_has_started_tasks_.load(std::memory_order::acquire));
 
         write_pending.store(true, std::memory_order::release);
         stream->Write(request, (void*)Tag::Write);
@@ -1060,30 +1095,31 @@ void CforedClient::TaskProcessStop(task_id_t task_id, uint32_t exit_code,
 }
 
 void CforedClient::TaskOutPutForward(task_id_t task_id,
-                                     std::unique_ptr<char[]>&& data,
-                                     size_t len) {
+                                     std::unique_ptr<char[]>&& data, size_t len,
+                                     bool enforce_queue_limit) {
   CRANE_TRACE("Receive TaskOutputForward task_id:{} len: {}.", task_id, len);
 
-  // Enforce output queue size limit to prevent unbounded memory growth
-  size_t prev =
-      m_output_queue_bytes_.fetch_add(len, std::memory_order::relaxed);
-  if (prev + len > kMaxOutputQueueBytes) {
-    m_output_queue_bytes_.fetch_sub(len, std::memory_order::relaxed);
-    CRANE_WARN(
-        "Output queue overflow ({}/{} bytes), dropping {} bytes of task "
-        "output.",
-        prev, kMaxOutputQueueBytes, len);
-    return;
+  if (enforce_queue_limit) {
+    // Enforce output queue size limit to prevent unbounded memory growth
+    size_t prev =
+        m_output_queue_bytes_.fetch_add(len, std::memory_order::relaxed);
+    if (prev + len > kMaxOutputQueueBytes) {
+      m_output_queue_bytes_.fetch_sub(len, std::memory_order::relaxed);
+      CRANE_WARN(
+          "Output queue overflow ({}/{} bytes), dropping {} bytes of task "
+          "output.",
+          prev, kMaxOutputQueueBytes, len);
+      return;
+    }
   }
 
   m_task_fwd_req_queue_.enqueue(FwdRequest{
       .type = StreamStepIORequest::TASK_OUTPUT,
-      .data =
-
-          IOFwdRequest{.is_stdout = true,
-                       .task_id = task_id,
-                       .data = std::move(data),
-                       .len = len},
+      .data = IOFwdRequest{.is_stdout = true,
+                           .counts_toward_queue_limit = enforce_queue_limit,
+                           .task_id = task_id,
+                           .data = std::move(data),
+                           .len = len},
   });
 }
 void CforedClient::TaskErrOutPutForward(std::unique_ptr<char[]>&& data,
@@ -1093,6 +1129,22 @@ void CforedClient::TaskErrOutPutForward(std::unique_ptr<char[]>&& data,
       .type = StreamStepIORequest::TASK_ERR_OUTPUT,
       .data =
           IOFwdRequest{.is_stdout = false, .data = std::move(data), .len = len},
+  });
+}
+
+void CforedClient::TaskStartupDiagnosticForward(
+    std::string_view diagnostic_line) {
+  if (diagnostic_line.empty()) return;
+  auto buf = std::make_unique<char[]>(diagnostic_line.size());
+  std::memcpy(buf.get(), diagnostic_line.data(), diagnostic_line.size());
+  CRANE_TRACE("Receive TaskStartupDiagnosticForward len: {}.",
+              diagnostic_line.size());
+  m_task_fwd_req_queue_.enqueue(FwdRequest{
+      .type = StreamStepIORequest::TASK_ERR_OUTPUT,
+      .data = IOFwdRequest{.is_stdout = false,
+                           .is_startup_diagnostic = true,
+                           .data = std::move(buf),
+                           .len = diagnostic_line.size()},
   });
 }
 

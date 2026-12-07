@@ -172,6 +172,11 @@ void KillPg(pid_t pid);
 std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
     const RunPrologEpilogArgs& args);
 
+void ApplyPrologOutputToEnvAndBuffer(
+    const std::string& output,
+    std::unordered_map<std::string, std::string>* env_map,
+    std::string* stdout_buffer);
+
 void ApplyPrologOutputToEnvAndStdout(
     const std::string& output,
     std::unordered_map<std::string, std::string>* env_map, int job_stdout_fd);

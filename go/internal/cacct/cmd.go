@@ -147,7 +147,7 @@ Supported format identifiers or string, string case insensitive:
 	%P/%Partition         - Display the partition associated with the job.
 	%p/%Priority          - Display the priority of the job.
 	%q/%Qos               - Display the QoS of the job.
-	%R/%Reason            - Display the reason of pending.
+	%R/%Reason            - Display the pending reason of a job, or the failure reason of a job/step (failure details require detail visibility; omitted/blank in public view).
 	%r/%ReqNodes          - Display the reqnodes of the job.
 	%S/%StartTime         - Display the start time of the job.
 	%s/%SubmitTime        - Display the submit time num of the job.
@@ -166,7 +166,7 @@ Examples:
 
 Note: If the format is invalid or unrecognized, the program will terminate with an error message.
 `)
-	RootCmd.Flags().BoolVarP(&FlagFull, "full", "F", false, "Display full information (If not set, only display 30 characters per cell)")
+	RootCmd.Flags().BoolVarP(&FlagFull, "full", "F", false, "Display full information without 30-character cell truncation (default table keeps the conditional Reason column untruncated)")
 	RootCmd.Flags().Uint32VarP(&FlagNumLimit, "max-lines", "m", util.DefaultCacctMaxLines,
 		"Limit the number of jobs returned")
 	RootCmd.Flags().BoolVar(&FlagJson, "json", false, "Output in JSON format")

@@ -182,10 +182,9 @@ class CriClient {
   std::optional<std::string> GetImageId(const std::string& image_name) const;
   // NOTE: No `server_addr` here as it is used to identify registry in auth
   // config, which we already done from submiting side.
-  std::optional<std::string> PullImage(const std::string& image_name,
-                                       const std::string& username,
-                                       const std::string& password,
-                                       const std::string& pull_policy) const;
+  CraneExpectedRich<std::string> PullImage(
+      const std::string& image_name, const std::string& username,
+      const std::string& password, const std::string& pull_policy) const;
 
   // ==== Helpers ====
 
@@ -217,7 +216,7 @@ class CriClient {
 
     // Check both parsing success and complete consumption
     if (ec != std::errc{} || ptr != it->second.data() + it->second.size()) {
-      CRANE_ERROR("Failed to parse {} label '{}': {}", key, it->second,
+      CRANE_ERROR("Failed to parse numeric CRI label '{}': {}", key,
                   ec == std::errc{} ? "incomplete parse" : "invalid format");
       return false;
     }
@@ -250,6 +249,9 @@ class CriClient {
     config->mutable_labels()->emplace(kCriDefaultLabel,
                                       "true");  // Default label for CRI
   }
+
+  CraneExpectedRich<std::optional<std::string>> LookupImageId_(
+      const std::string& image_name) const;
 
   // Container Event Stream Management
   void ContainerEventStreamLoop_();

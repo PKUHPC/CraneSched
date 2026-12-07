@@ -27,6 +27,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -603,8 +604,13 @@ func parseStepIdSelectors(jobIds string, queryAll bool) ([]*protos.JobIdSelector
 }
 
 func getJobInfoReply(selectors []*protos.JobIdSelector) (*protos.QueryJobsInfoReply, error) {
+	return getJobInfoReplyWithOptions(selectors, false)
+}
+
+func getJobInfoReplyWithOptions(selectors []*protos.JobIdSelector, includeCompleted bool) (*protos.QueryJobsInfoReply, error) {
 	req := &protos.QueryJobsInfoRequest{
-		FilterJobIds: selectors,
+		FilterJobIds:               selectors,
+		OptionIncludeCompletedJobs: includeCompleted,
 	}
 	reply, err := util.QueryJobsInfo(context.Background(), stub, req)
 	if err != nil {
@@ -675,6 +681,15 @@ func printJobDetails(job *protos.JobInfo) error {
 		timeInfo.startTime, timeInfo.endTime, timeInfo.deadline, job.Partition,
 		formatHostNameStr(job.GetCranedList()),
 		formatHostNameStr(util.HostNameListToStr(job.GetExecutionNode())))
+	if reason := jobDisplayReason(job); reason != "" {
+		fmt.Printf("\tReason=%s\n", reason)
+	}
+	if stepReasons := visibleCommonStepReasons(job); len(stepReasons) > 0 {
+		jobIDStr := util.FormatJobId(job.JobId, job.ArrayTask)
+		for _, sr := range stepReasons {
+			fmt.Printf("\tStepReason=%s.%d(%s): %s\n", jobIDStr, sr.stepID, sr.status.String(), sr.reason)
+		}
+	}
 
 	// cmd / work
 	fmt.Printf("\tCmdLine=\"%v\" Workdir=%v\n",
@@ -732,8 +747,49 @@ type jobTimeInfo struct {
 	timeLimit  string
 }
 
+func jobDisplayReason(job *protos.JobInfo) string {
+	if job == nil {
+		return ""
+	}
+	if job.Status == protos.JobStatus_Pending {
+		return strings.TrimSpace(job.GetPendingReason())
+	}
+	return util.VisibleStateReason(job.Status, job.GetStateReason(), job.QueryVisibility)
+}
+
+type commonStepReason struct {
+	stepID uint32
+	status protos.JobStatus
+	reason string
+}
+
+func visibleCommonStepReasons(job *protos.JobInfo) []commonStepReason {
+	if job == nil || len(job.StepInfoList) == 0 {
+		return nil
+	}
+	var reasons []commonStepReason
+	for _, step := range job.StepInfoList {
+		if step == nil || step.StepType != protos.StepType_COMMON {
+			continue
+		}
+		reason := util.VisibleStateReason(step.Status, step.GetStateReason(), step.QueryVisibility)
+		if reason == "" {
+			continue
+		}
+		reasons = append(reasons, commonStepReason{
+			stepID: step.StepId,
+			status: step.Status,
+			reason: reason,
+		})
+	}
+	sort.Slice(reasons, func(i, j int) bool {
+		return reasons[i].stepID < reasons[j].stepID
+	})
+	return reasons
+}
+
 func GetElapsedTime(job *protos.JobInfo) string {
-	if job.Status == protos.JobStatus_Running && job.ElapsedTime != nil {
+	if job.Status != protos.JobStatus_Pending && job.ElapsedTime != nil && job.ElapsedTime.Seconds >= 0 {
 		return util.SecondTimeFormat(job.ElapsedTime.Seconds)
 	}
 	return "unknown"
@@ -922,7 +978,10 @@ func ShowJobs(jobIds string, queryAll bool) error {
 	if err != nil {
 		return err
 	}
-	reply, err := getJobInfoReply(selectors)
+	// Explicit job IDs may refer to recently failed or completed jobs that
+	// have already moved out of the active queue; keep "show job" (all)
+	// scoped to active jobs.
+	reply, err := getJobInfoReplyWithOptions(selectors, !queryAll && len(selectors) > 0)
 	if err != nil {
 		return err
 	}

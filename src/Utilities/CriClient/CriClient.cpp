@@ -24,10 +24,12 @@
 #include <stdexcept>
 
 #include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "crane/GrpcHelper.h"
 #include "crane/Lock.h"
 #include "crane/Logger.h"
 #include "crane/PublicHeader.h"
+#include "crane/StateReason.h"
 #include "cri/api.pb.h"
 #include "protos/PublicDefs.pb.h"
 
@@ -49,6 +51,118 @@ std::optional<std::string> CanonicalizePullPolicy_(
   }
 
   return std::nullopt;
+}
+
+std::string FormatImageStatusFailure_(std::string_view image_name,
+                                      const grpc::Status& status) {
+  const std::string safe_image = util::SanitizeStateReason(image_name, 128);
+  const std::string lower = absl::AsciiStrToLower(status.error_message());
+  if (status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED ||
+      absl::StrContains(lower, "deadline exceeded") ||
+      absl::StrContains(lower, "timed out")) {
+    return util::SanitizeStateReason(
+        std::format("Timed out checking container image '{}'", safe_image));
+  }
+  if (status.error_code() == grpc::StatusCode::UNAVAILABLE ||
+      absl::StrContains(lower, "unix://") ||
+      absl::StrContains(lower, "containerd.sock") ||
+      absl::StrContains(lower, "crio.sock") ||
+      absl::StrContains(lower, "failed to connect to all addresses")) {
+    return util::SanitizeStateReason(std::format(
+        "Container runtime unavailable while checking image '{}'", safe_image));
+  }
+  if (status.error_code() == grpc::StatusCode::UNAUTHENTICATED ||
+      status.error_code() == grpc::StatusCode::PERMISSION_DENIED) {
+    return util::SanitizeStateReason(std::format(
+        "Permission denied while checking container image '{}'", safe_image));
+  }
+  if (status.error_code() == grpc::StatusCode::INVALID_ARGUMENT ||
+      absl::StrContains(lower, "invalid reference format") ||
+      absl::StrContains(lower, "invalid image")) {
+    return util::SanitizeStateReason(
+        std::format("Invalid container image reference '{}'", safe_image));
+  }
+  // Never echo raw CRI error messages into user-facing state_reason.
+  return util::SanitizeStateReason(
+      std::format("Failed to check container image '{}'", safe_image));
+}
+
+std::string FormatPullImageFailure_(std::string_view image_name,
+                                    const grpc::Status& status,
+                                    std::string_view password) {
+  const std::string safe_image = util::SanitizeStateReason(image_name, 128);
+  const std::string redacted =
+      util::RedactSecretInText(status.error_message(), password);
+  const std::string lower = absl::AsciiStrToLower(redacted);
+
+  auto format_reason = [&](std::string_view detail) {
+    return util::SanitizeStateReason(std::format(
+        "Failed to pull container image '{}': {}", safe_image, detail));
+  };
+
+  if (status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED ||
+      absl::StrContains(lower, "deadline exceeded") ||
+      absl::StrContains(lower, "i/o timeout") ||
+      absl::StrContains(lower, "timed out")) {
+    return format_reason("request timed out");
+  }
+  if (absl::StrContains(lower, "unix://") ||
+      absl::StrContains(lower, "containerd.sock") ||
+      absl::StrContains(lower, "crio.sock") ||
+      absl::StrContains(lower, "failed to connect to all addresses")) {
+    return format_reason("container runtime unavailable");
+  }
+  if (status.error_code() == grpc::StatusCode::NOT_FOUND ||
+      absl::StrContains(lower, "not found") ||
+      absl::StrContains(lower, "manifest unknown") ||
+      absl::StrContains(lower, "name unknown") ||
+      absl::StrContains(lower, "no such image") ||
+      absl::StrContains(lower, "does not exist")) {
+    return format_reason("image or tag not found");
+  }
+  if (status.error_code() == grpc::StatusCode::UNAUTHENTICATED ||
+      status.error_code() == grpc::StatusCode::PERMISSION_DENIED ||
+      absl::StrContains(lower, "unauthorized") ||
+      absl::StrContains(lower, "authentication required") ||
+      absl::StrContains(lower, "pull access denied") ||
+      absl::StrContains(lower, "access denied") ||
+      absl::StrContains(lower, "forbidden") ||
+      absl::StrContains(lower, "invalid username or password") ||
+      absl::StrContains(lower, "status: 401") ||
+      absl::StrContains(lower, "status: 403") ||
+      absl::StrContains(lower, "401 unauthorized") ||
+      absl::StrContains(lower, "403 forbidden")) {
+    return format_reason("authentication failed or access denied");
+  }
+  if (status.error_code() == grpc::StatusCode::INVALID_ARGUMENT ||
+      absl::StrContains(lower, "invalid reference format") ||
+      absl::StrContains(lower, "invalid image")) {
+    return format_reason("invalid image reference");
+  }
+  if (absl::StrContains(lower, "no space left")) {
+    return format_reason("insufficient disk space on execution node");
+  }
+  if (status.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED ||
+      absl::StrContains(lower, "toomanyrequests") ||
+      absl::StrContains(lower, "rate limit")) {
+    return format_reason("registry rate limit exceeded");
+  }
+  if (absl::StrContains(lower, "no such host")) {
+    return format_reason("registry host not found");
+  }
+  if (absl::StrContains(lower, "x509:") || absl::StrContains(lower, "tls:")) {
+    return format_reason("registry TLS verification failed");
+  }
+  if (status.error_code() == grpc::StatusCode::UNAVAILABLE ||
+      absl::StrContains(lower, "connection refused") ||
+      absl::StrContains(lower, "dial tcp") ||
+      absl::StrContains(lower, "network is unreachable")) {
+    return format_reason("unable to reach image registry");
+  }
+
+  // Strict allowlist fallback: never echo raw CRI/registry error text.
+  return util::SanitizeStateReason(
+      std::format("Failed to pull container image '{}'", safe_image));
 }
 
 }  // namespace
@@ -96,11 +210,11 @@ CraneExpectedRich<api::VersionResponse> CriClient::GetVersion() const {
 
   auto status = m_rs_stub_->Version(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to get CRI version: [gRPC:{}] {}",
+    std::string reason = util::FormatCriLifecycleFailure(
+        "query container runtime version",
         static_cast<int>(status.error_code()), status.error_message());
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return response;
@@ -228,7 +342,11 @@ void CriClient::RuntimeConfig() const {
 
   auto status = m_rs_stub_->RuntimeConfig(&context, request, &response);
   if (!status.ok()) {
-    CRANE_ERROR("Failed to get CRI runtime config: {}", status.error_message());
+    std::string reason = util::FormatCriLifecycleFailure(
+        "query container runtime config", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI RuntimeConfig failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return;
   }
 
@@ -244,7 +362,7 @@ void CriClient::RuntimeConfig() const {
   CRANE_TRACE("CRI replied: cgroup_driver={}", api::CgroupDriver_Name(cg));
 }
 
-std::optional<std::string> CriClient::GetImageId(
+CraneExpectedRich<std::optional<std::string>> CriClient::LookupImageId_(
     const std::string& image_name) const {
   using api::ImageStatusRequest;
   using api::ImageStatusResponse;
@@ -261,16 +379,26 @@ std::optional<std::string> CriClient::GetImageId(
 
   auto status = m_is_stub_->ImageStatus(&context, request, &response);
   if (!status.ok()) {
-    CRANE_ERROR("Failed to get image status: {}", status.error_message());
-    return std::nullopt;
+    std::string reason = FormatImageStatusFailure_(image_name, status);
+    CRANE_ERROR("Failed to get image status: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
-  if (!response.has_image()) return std::nullopt;
+  if (!response.has_image()) return std::optional<std::string>{std::nullopt};
 
-  return response.image().id();
+  return std::optional<std::string>{response.image().id()};
 }
 
-std::optional<std::string> CriClient::PullImage(
+std::optional<std::string> CriClient::GetImageId(
+    const std::string& image_name) const {
+  auto result = LookupImageId_(image_name);
+  if (!result.has_value()) return std::nullopt;
+  return *result;
+}
+
+CraneExpectedRich<std::string> CriClient::PullImage(
     const std::string& image_name, const std::string& username,
     const std::string& password, const std::string& pull_policy) const {
   using api::PullImageRequest;
@@ -279,11 +407,13 @@ std::optional<std::string> CriClient::PullImage(
   // Determine and validate the effective pull policy
   auto canonical_policy_opt = CanonicalizePullPolicy_(pull_policy);
   if (!canonical_policy_opt.has_value()) {
-    CRANE_ERROR(
-        "Invalid pull policy '{}'. Supported values are Always, "
-        "IfNotPresent, and Never",
-        pull_policy);
-    return std::nullopt;
+    std::string reason = util::SanitizeStateReason(std::format(
+        "Invalid image pull policy '{}' (supported: Always, IfNotPresent, "
+        "Never)",
+        pull_policy));
+    CRANE_ERROR("{}", reason);
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_INVALID_PARAM, std::move(reason)));
   }
 
   std::string effective_policy = std::move(*canonical_policy_opt);
@@ -313,24 +443,30 @@ std::optional<std::string> CriClient::PullImage(
 
   // Handle "Never" policy
   if (effective_policy == "Never") {
-    auto image_id = GetImageId(image_name);
-    if (image_id.has_value()) {
+    auto image_id = LookupImageId_(image_name);
+    if (!image_id.has_value()) {
+      return std::unexpected(image_id.error());
+    }
+    if (image_id->has_value()) {
       CRANE_TRACE("Using local image {} (pull policy: Never)", image_name);
-      return image_id;
+      return std::move(image_id->value());
     }
 
-    CRANE_ERROR("Image {} not found locally and pull policy is Never",
-                image_name);
-    return std::nullopt;
+    std::string reason = util::SanitizeStateReason(std::format(
+        "Container image '{}' not found locally (pull policy: Never)",
+        image_name));
+    CRANE_ERROR("{}", reason);
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   // Handle "IfNotPresent" policy
   if (effective_policy == "IfNotPresent") {
-    auto image_id = GetImageId(image_name);
-    if (image_id.has_value()) {
+    auto image_id = LookupImageId_(image_name);
+    if (image_id.has_value() && image_id->has_value()) {
       CRANE_TRACE("Using existing local image {} (pull policy: IfNotPresent)",
                   image_name);
-      return image_id;
+      return std::move(image_id->value());
     }
     CRANE_TRACE(
         "Image {} not found locally, pulling from registry (pull policy: "
@@ -358,13 +494,21 @@ std::optional<std::string> CriClient::PullImage(
 
   auto status = m_is_stub_->PullImage(&context, request, &response);
   if (!status.ok()) {
-    CRANE_ERROR("Failed to pull image: {}", status.error_message());
-    return std::nullopt;
+    std::string reason = FormatPullImageFailure_(image_name, status, password);
+    CRANE_ERROR("CRI PullImage failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   if (response.image_ref().empty()) {
-    CRANE_ERROR("Empty image ID returned after pulling image {}", image_name);
-    return std::nullopt;
+    std::string reason = util::SanitizeStateReason(std::format(
+        "Failed to pull container image '{}': runtime returned empty image "
+        "reference",
+        image_name));
+    CRANE_ERROR("{}", reason);
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return response.image_ref();
@@ -388,12 +532,13 @@ CraneExpectedRich<std::string> CriClient::RunPodSandbox(
   request.mutable_config()->CopyFrom(*config);
   auto status = m_rs_stub_->RunPodSandbox(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to run pod sandbox: [gRPC:{}] {}",
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "create pod sandbox", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI RunPodSandbox failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return response.pod_sandbox_id();
@@ -414,12 +559,13 @@ CraneExpectedRich<void> CriClient::StopPodSandbox(
   request.set_pod_sandbox_id(pod_sandbox_id);
   auto status = m_rs_stub_->StopPodSandbox(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to stop pod sandbox '{}': [gRPC:{}] {}", pod_sandbox_id,
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "stop pod sandbox", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI StopPodSandbox failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return {};
@@ -440,12 +586,13 @@ CraneExpectedRich<void> CriClient::RemovePodSandbox(
   request.set_pod_sandbox_id(pod_sandbox_id);
   auto status = m_rs_stub_->RemovePodSandbox(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to remove pod sandbox '{}': [gRPC:{}] {}", pod_sandbox_id,
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "remove pod sandbox", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI RemovePodSandbox failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return {};
@@ -468,20 +615,21 @@ CraneExpectedRich<api::PodSandboxStatus> CriClient::GetPodSandboxStatus(
 
   auto status = m_rs_stub_->PodSandboxStatus(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to get pod sandbox status '{}': [gRPC:{}] {}", pod_sandbox_id,
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "query pod sandbox status", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI PodSandboxStatus failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   if (!response.has_status()) {
-    std::string error_msg = std::format(
-        "Empty status returned for pod sandbox '{}'", pod_sandbox_id);
-    CRANE_ERROR("{}", error_msg);
+    std::string reason =
+        "Failed to query pod sandbox status: pod sandbox unavailable";
+    CRANE_ERROR("CRI PodSandboxStatus returned empty status");
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return response.status();
@@ -501,12 +649,13 @@ CraneExpectedRich<std::vector<api::PodSandbox>> CriClient::ListPodSandbox()
 
   auto status = m_rs_stub_->ListPodSandbox(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to list pod sandboxes: [gRPC:{}] {}",
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "locate pod sandbox", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI ListPodSandbox failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   std::vector<api::PodSandbox> sandboxes;
@@ -540,12 +689,13 @@ CraneExpectedRich<std::vector<api::PodSandbox>> CriClient::ListPodSandbox(
 
   auto status = m_rs_stub_->ListPodSandbox(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to list pod sandboxes by labels: [gRPC:{}] {}",
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "locate pod sandbox", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI ListPodSandbox by labels failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   std::vector<api::PodSandbox> sandboxes;
@@ -567,18 +717,21 @@ CraneExpectedRich<std::string> CriClient::GetPodSandboxId(
 
   const auto& sandboxes = sandboxes_expt.value();
   if (sandboxes.empty()) {
-    std::string error_msg = "No pod sandbox found matching labels";
-    CRANE_ERROR("{}", error_msg);
+    std::string reason =
+        "Failed to locate pod sandbox: pod sandbox unavailable";
+    CRANE_ERROR("CRI GetPodSandboxId found no matching pod sandbox");
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   if (sandboxes.size() > 1) {
-    std::string error_msg = std::format(
-        "Multiple pod sandboxes ({}) found matching labels", sandboxes.size());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason =
+        "Failed to locate pod sandbox: pod sandbox unavailable";
+    CRANE_ERROR(
+        "CRI GetPodSandboxId found multiple ({}) matching pod sandboxes",
+        sandboxes.size());
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return sandboxes.front().id();
@@ -605,12 +758,13 @@ CraneExpectedRich<std::string> CriClient::CreateContainer(
   request.mutable_config()->CopyFrom(*config);
   auto status = m_rs_stub_->CreateContainer(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to create container in pod '{}': [gRPC:{}] {}", pod_id,
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "create container", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI CreateContainer failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return response.container_id();
@@ -631,12 +785,13 @@ CraneExpectedRich<void> CriClient::StartContainer(
   request.set_container_id(container_id);
   auto status = m_rs_stub_->StartContainer(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to start container '{}': [gRPC:{}] {}", container_id,
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "start container", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI StartContainer failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return {};
@@ -661,12 +816,13 @@ CraneExpectedRich<void> CriClient::StopContainer(
   request.set_timeout(timeout);
   auto status = m_rs_stub_->StopContainer(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to stop container '{}': [gRPC:{}] {}", container_id,
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "stop container", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI StopContainer failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return {};
@@ -687,12 +843,13 @@ CraneExpectedRich<void> CriClient::RemoveContainer(
   request.set_container_id(container_id);
   auto status = m_rs_stub_->RemoveContainer(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to remove container '{}': [gRPC:{}] {}", container_id,
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "remove container", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI RemoveContainer failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return {};
@@ -719,12 +876,13 @@ CraneExpectedRich<std::string> CriClient::Attach(
 
   auto status = m_rs_stub_->Attach(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to attach to container '{}': [gRPC:{}] {}", container_id,
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "attach to container", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI Attach failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return response.url();
@@ -754,12 +912,13 @@ CraneExpectedRich<std::string> CriClient::Exec(
 
   auto status = m_rs_stub_->Exec(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to exec in container '{}': [gRPC:{}] {}", container_id,
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "exec in container", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI Exec failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return response.url();
@@ -856,9 +1015,11 @@ void CriClient::ContainerEventStreamLoop_() {
           m_event_stream_supported_ = false;
         }
         if (!m_event_stream_stop_) {
-          CRANE_ERROR("Container event stream failed: {} (code: {})",
-                      status.error_message(),
-                      static_cast<int>(status.error_code()));
+          std::string reason = util::FormatCriLifecycleFailure(
+              "read container event stream",
+              static_cast<int>(status.error_code()), status.error_message());
+          CRANE_ERROR("CRI GetContainerEvents failed: [gRPC:{}] {}",
+                      static_cast<int>(status.error_code()), reason);
         }
         if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
           m_event_stream_stop_ = true;
@@ -867,7 +1028,9 @@ void CriClient::ContainerEventStreamLoop_() {
 
     } catch (const std::exception& e) {
       if (!m_event_stream_stop_) {
-        CRANE_ERROR("Exception in container event stream: {}", e.what());
+        CRANE_ERROR("Exception in container event stream: {}",
+                    util::FormatCriLifecycleFailure(
+                        "read container event stream", e.what()));
       }
     }
 
@@ -917,12 +1080,13 @@ CraneExpectedRich<std::vector<api::Container>> CriClient::ListContainers()
 
   auto status = m_rs_stub_->ListContainers(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to list containers: [gRPC:{}] {}",
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "list containers", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI ListContainers failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   std::vector<api::Container> containers;
@@ -957,12 +1121,13 @@ CraneExpectedRich<std::vector<api::Container>> CriClient::ListContainers(
 
   auto status = m_rs_stub_->ListContainers(&context, request, &response);
   if (!status.ok()) {
-    std::string error_msg = std::format(
-        "Failed to list containers by labels: [gRPC:{}] {}",
-        static_cast<int>(status.error_code()), status.error_message());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = util::FormatCriLifecycleFailure(
+        "list containers", static_cast<int>(status.error_code()),
+        status.error_message());
+    CRANE_ERROR("CRI ListContainers by labels failed: [gRPC:{}] {}",
+                static_cast<int>(status.error_code()), reason);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   std::vector<api::Container> containers;
@@ -984,18 +1149,18 @@ CraneExpectedRich<std::string> CriClient::GetContainerId(
 
   const auto& containers = containers_expt.value();
   if (containers.size() == 0) {
-    std::string error_msg = "No container found matching labels";
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = "Failed to locate container: container unavailable";
+    CRANE_ERROR("CRI GetContainerId found no matching container");
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   if (containers.size() > 1) {
-    std::string error_msg = std::format(
-        "Multiple containers ({}) found matching labels", containers.size());
-    CRANE_ERROR("{}", error_msg);
+    std::string reason = "Failed to locate container: container unavailable";
+    CRANE_ERROR("CRI GetContainerId found multiple ({}) matching containers",
+                containers.size());
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, std::move(reason)));
   }
 
   return containers.front().id();

@@ -1594,6 +1594,7 @@ class JobScheduler {
   friend class InteractiveStepCompletionTest;
   friend class CforedStreamTest;
   friend class ArrayRequeueCancellationTest;
+  friend class JobSchedulerStatusDrainTest;
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
   void HandleFailToRecoverRngJob_(job_id_t job_id);
@@ -1859,6 +1860,7 @@ class JobScheduler {
     CranedId craned_index;
     std::string reason;
     google::protobuf::Timestamp timestamp;
+    bool paired_with_next{false};
   };
 
   absl::Mutex m_job_status_change_queue_mtx_;
@@ -1868,6 +1870,8 @@ class JobScheduler {
   // Accessed only by the job-status-change event loop. Older pending events
   // are drained before the next incoming batch to preserve strict FIFO order.
   std::deque<JobStatusChangeArg> m_job_status_change_pending_;
+  std::vector<JobStatusChangeArg> DrainJobStatusChangeBatch_(
+      size_t max_drain_per_tick);
   void JobStatusChangeAsyncCb_();
 
   std::shared_ptr<uvw::async_handle> m_clean_job_status_change_handle_;

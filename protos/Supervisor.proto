@@ -30,6 +30,7 @@ message CanStartMessage {
 
 message ChildProcessReady {
   bool ok = 1;
+  string reason = 2;
 }
 
 message InitSupervisorRequest {

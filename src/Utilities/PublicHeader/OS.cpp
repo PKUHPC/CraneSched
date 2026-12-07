@@ -38,9 +38,7 @@
 #include <uvw.hpp>
 #include <vector>
 
-#include "absl/strings/str_split.h"
 #include "crane/Logger.h"
-#include "re2/re2.h"
 
 #if defined(__linux__) || defined(__unix__)
 #  include <sys/stat.h>
@@ -1146,23 +1144,96 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
   return result;
 }
 
+void ApplyPrologOutputToEnvAndBuffer(
+    const std::string& output,
+    std::unordered_map<std::string, std::string>* env_map,
+    std::string* stdout_buffer) {
+  // Parse export/unset/print lines without RE2/absl::Mutex because this helper
+  // runs in a forked child of a multi-threaded supervisor process.
+  auto is_space = [](char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\f' || c == '\r';
+  };
+  auto is_ident_start = [](char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+  };
+  auto is_ident_char = [&](char c) noexcept {
+    return is_ident_start(c) || (c >= '0' && c <= '9');
+  };
+  auto skip_spaces = [&](std::string_view sv, size_t pos) noexcept {
+    while (pos < sv.size() && is_space(sv[pos])) ++pos;
+    return pos;
+  };
+  auto scan_ident = [&](std::string_view sv, size_t pos,
+                        std::string_view* ident) noexcept -> size_t {
+    if (pos >= sv.size() || !is_ident_start(sv[pos])) {
+      return std::string_view::npos;
+    }
+    const size_t start = pos++;
+    while (pos < sv.size() && is_ident_char(sv[pos])) ++pos;
+    *ident = sv.substr(start, pos - start);
+    return pos;
+  };
+
+  size_t line_start = 0;
+  while (line_start <= output.size()) {
+    const size_t nl = output.find('\n', line_start);
+    const std::string_view line =
+        nl == std::string_view::npos
+            ? std::string_view(output).substr(line_start)
+            : std::string_view(output).substr(line_start, nl - line_start);
+
+    if (line.starts_with("export") && line.size() > 6 && is_space(line[6])) {
+      size_t pos = skip_spaces(line, 6);
+      std::string_view name;
+      pos = scan_ident(line, pos, &name);
+      if (pos != std::string_view::npos) {
+        pos = skip_spaces(line, pos);
+        if (pos < line.size() && line[pos] == '=') {
+          pos = skip_spaces(line, pos + 1);
+          if (env_map != nullptr) {
+            (*env_map)[std::string(name)] = std::string(line.substr(pos));
+          }
+        }
+      }
+    } else if (line.starts_with("unset") && line.size() > 5 &&
+               is_space(line[5])) {
+      size_t pos = skip_spaces(line, 5);
+      std::string_view name;
+      pos = scan_ident(line, pos, &name);
+      if (pos != std::string_view::npos &&
+          skip_spaces(line, pos) == line.size()) {
+        if (env_map != nullptr) env_map->erase(std::string(name));
+      }
+    } else if (line.starts_with("print") && line.size() > 5 &&
+               is_space(line[5])) {
+      const size_t pos = skip_spaces(line, 5);
+      if (stdout_buffer != nullptr) {
+        stdout_buffer->append(line.substr(pos));
+        stdout_buffer->push_back('\n');
+      }
+    }
+
+    if (nl == std::string_view::npos) break;
+    line_start = nl + 1;
+  }
+}
+
 void ApplyPrologOutputToEnvAndStdout(
     const std::string& output,
     std::unordered_map<std::string, std::string>* env_map, int job_stdout_fd) {
-  static const LazyRE2 export_re = {
-      R"(^export\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$)"};
-  static const LazyRE2 unset_re = {R"(^unset\s+([A-Za-z_][A-Za-z0-9_]*)\s*$)"};
-  static const LazyRE2 print_re = {R"(^print\s+(.*)$)"};
-
-  for (std::string_view line : absl::StrSplit(output, '\n')) {
-    std::string name, value, to_print;
-    if (RE2::FullMatch(line, *export_re, &name, &value)) {
-      (*env_map)[name] = value;
-    } else if (RE2::FullMatch(line, *unset_re, &name)) {
-      env_map->erase(name);
-    } else if (RE2::FullMatch(line, *print_re, &to_print)) {
-      write(job_stdout_fd, to_print.data(), to_print.size());
-      write(job_stdout_fd, "\n", 1);
+  std::string pending_stdout;
+  ApplyPrologOutputToEnvAndBuffer(output, env_map, &pending_stdout);
+  if (!pending_stdout.empty() && job_stdout_fd >= 0) {
+    size_t written = 0;
+    while (written < pending_stdout.size()) {
+      const ssize_t n = write(job_stdout_fd, pending_stdout.data() + written,
+                              pending_stdout.size() - written);
+      if (n > 0) {
+        written += static_cast<size_t>(n);
+        continue;
+      }
+      if (n < 0 && errno == EINTR) continue;
+      break;
     }
   }
 }

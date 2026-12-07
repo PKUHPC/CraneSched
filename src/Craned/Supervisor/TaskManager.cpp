@@ -19,16 +19,29 @@
 #include "TaskManager.h"
 
 #include <absl/cleanup/cleanup.h>
+#include <fcntl.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <google/protobuf/util/delimited_message_util.h>
 #include <grp.h>
+#include <linux/fs.h>
+#include <linux/magic.h>
+#include <poll.h>
 #include <pty.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 
 #include <atomic>
+#include <cstring>
 #include <iterator>
 #include <limits>
+#include <span>
 #include <variant>
 
 #include "CforedClient.h"
@@ -43,11 +56,1728 @@
 #include "crane/OS.h"
 #include "crane/PasswordEntry.h"
 #include "crane/PublicHeader.h"
+#include "crane/StateReason.h"
 #include "crane/String.h"
 #include "crane/Tracing.h"
 
 namespace Craned::Supervisor {
 namespace {
+
+bool WriteAllFd_(int fd, const char* data, size_t len) noexcept {
+  size_t written_total = 0;
+  while (written_total < len) {
+    const ssize_t written =
+        write(fd, data + written_total, len - written_total);
+    if (written > 0) {
+      written_total += static_cast<size_t>(written);
+      continue;
+    }
+    if (written < 0 && errno == EINTR) continue;
+    return false;
+  }
+  return true;
+}
+
+bool ReadAllFd_(int fd, std::string* out, size_t max_bytes) {
+  out->clear();
+  char buf[4096];
+  while (true) {
+    const ssize_t n = read(fd, buf, sizeof(buf));
+    if (n > 0) {
+      if (out->size() + static_cast<size_t>(n) > max_bytes) {
+        errno = EFBIG;
+        return false;
+      }
+      out->append(buf, static_cast<size_t>(n));
+      continue;
+    }
+    if (n == 0) return true;
+    if (errno == EINTR) continue;
+    return false;
+  }
+}
+
+int FlockRetry_(int fd, int operation) noexcept {
+  int rc = -1;
+  do {
+    rc = flock(fd, operation);
+  } while (rc == -1 && errno == EINTR);
+  return rc;
+}
+
+// Lock-free diagnostic cleaner safe inside a forked child of a multi-threaded
+// supervisor (never touches RE2 or absl::Mutex).
+std::string SanitizeChildDiagnosticText_(
+    std::string_view raw, size_t max_len = util::kMaxStateReasonLength) {
+  if (raw.empty() || max_len == 0) return {};
+  std::string out;
+  out.reserve(std::min(raw.size(), max_len));
+  bool pending_space = false;
+  for (size_t i = 0; i < raw.size();) {
+    const unsigned char ch = static_cast<unsigned char>(raw[i]);
+    if (ch == 0x1B && i + 1 < raw.size() && raw[i + 1] == '[') {
+      i += 2;
+      while (i < raw.size()) {
+        const unsigned char c = static_cast<unsigned char>(raw[i++]);
+        if (c >= 0x40 && c <= 0x7E) break;
+      }
+      pending_space = !out.empty();
+      continue;
+    }
+    if (ch < 0x20 || ch == 0x7F || ch == ' ') {
+      pending_space = !out.empty();
+      ++i;
+      continue;
+    }
+    if (pending_space) {
+      out.push_back(' ');
+      pending_space = false;
+    }
+    out.push_back(static_cast<char>(ch));
+    ++i;
+  }
+  if (out.size() > max_len) {
+    size_t cut = max_len;
+    while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0U) == 0x80U) {
+      --cut;
+    }
+    out.resize(cut);
+  }
+  return out;
+}
+
+std::string FormatDiagnosticLine_(std::string_view reason) {
+  const std::string sanitized = util::SanitizeStateReason(reason);
+  if (sanitized.empty()) return {};
+  return fmt::format("[Subprocess] Error: {}\n", sanitized);
+}
+
+void WriteDiagnosticLineToFd_(int fd, std::string_view reason) {
+  if (fd < 0) return;
+  const std::string sanitized = SanitizeChildDiagnosticText_(reason);
+  if (sanitized.empty()) return;
+  const std::string line = fmt::format("[Subprocess] Error: {}\n", sanitized);
+  // Preserve any pre-existing content on regular files opened without O_APPEND.
+  (void)lseek(fd, 0, SEEK_END);
+  (void)WriteAllFd_(fd, line.data(), line.size());
+}
+
+bool SplitRawParentAndBase_(std::string_view path, std::string* parent,
+                            std::string* base) {
+  while (path.size() > 1 && path.back() == '/') path.remove_suffix(1);
+  if (path.empty()) return false;
+  const size_t slash = path.find_last_of('/');
+  if (slash == std::string_view::npos) {
+    *parent = ".";
+    *base = std::string(path);
+    return true;
+  }
+  if (slash == 0) {
+    *parent = "/";
+    *base = std::string(path.substr(1));
+    return !base->empty();
+  }
+  *parent = std::string(path.substr(0, slash));
+  *base = std::string(path.substr(slash + 1));
+  return !base->empty();
+}
+
+bool SameOpenFd_(int fd_a, int fd_b) {
+  if (fd_a < 0 || fd_b < 0) return false;
+  struct stat st_a{};
+  struct stat st_b{};
+  if (fstat(fd_a, &st_a) != 0 || fstat(fd_b, &st_b) != 0) return false;
+  return st_a.st_dev == st_b.st_dev && st_a.st_ino == st_b.st_ino;
+}
+
+bool ResolveNonExistentLocalTarget_(const std::string& path,
+                                    struct stat* parent_st,
+                                    std::string* base_name) {
+  std::string cur = path;
+  for (int hop = 0; hop < 16; ++hop) {
+    std::string parent;
+    std::string base;
+    if (!SplitRawParentAndBase_(cur, &parent, &base)) return false;
+    struct stat lst{};
+    if (lstat(cur.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+      size_t buf_len =
+          lst.st_size > 0 ? static_cast<size_t>(lst.st_size) + 1 : size_t{256};
+      if (buf_len > 65536) buf_len = 65536;
+      std::string target(buf_len, '\0');
+      ssize_t n = readlink(cur.c_str(), target.data(), target.size());
+      while (n >= 0 && static_cast<size_t>(n) == target.size() &&
+             target.size() < 65536) {
+        target.resize(std::min<size_t>(target.size() * 2, 65536));
+        n = readlink(cur.c_str(), target.data(), target.size());
+      }
+      if (n <= 0 || static_cast<size_t>(n) == target.size()) return false;
+      target.resize(static_cast<size_t>(n));
+      if (target.front() == '/') {
+        cur = std::move(target);
+      } else if (parent == "/") {
+        cur = "/" + target;
+      } else {
+        cur = parent + "/" + target;
+      }
+      continue;
+    }
+    if (stat(parent.c_str(), parent_st) != 0) return false;
+    *base_name = std::move(base);
+    return true;
+  }
+  return false;
+}
+
+bool SameLocalTargetPath_(const std::string& path_a,
+                          const std::string& path_b) {
+  if (path_a.empty() || path_b.empty()) return false;
+  struct stat st_a{};
+  struct stat st_b{};
+  const bool has_a = (stat(path_a.c_str(), &st_a) == 0);
+  const int err_a = has_a ? 0 : errno;
+  const bool has_b = (stat(path_b.c_str(), &st_b) == 0);
+  const int err_b = has_b ? 0 : errno;
+  if (has_a && has_b) {
+    return st_a.st_dev == st_b.st_dev && st_a.st_ino == st_b.st_ino;
+  }
+  if ((has_a && err_b == ENOENT) || (has_b && err_a == ENOENT)) {
+    return false;
+  }
+  struct stat p_st_a{};
+  struct stat p_st_b{};
+  std::string base_a;
+  std::string base_b;
+  if (ResolveNonExistentLocalTarget_(path_a, &p_st_a, &base_a) &&
+      ResolveNonExistentLocalTarget_(path_b, &p_st_b, &base_b) &&
+      base_a == base_b) {
+    return p_st_a.st_dev == p_st_b.st_dev && p_st_a.st_ino == p_st_b.st_ino;
+  }
+  return path_a == path_b;
+}
+
+bool PrecheckReadableLocalTarget_(const std::string& path, int* out_errno) {
+  if (path.empty()) {
+    if (out_errno != nullptr) *out_errno = ENOENT;
+    return false;
+  }
+  struct stat st{};
+  if (stat(path.c_str(), &st) != 0) {
+    if (out_errno != nullptr) *out_errno = errno;
+    return false;
+  }
+  if (S_ISSOCK(st.st_mode)) {
+    if (out_errno != nullptr) *out_errno = ENXIO;
+    return false;
+  }
+  if (access(path.c_str(), R_OK) != 0) {
+    if (out_errno != nullptr) *out_errno = errno;
+    return false;
+  }
+  return true;
+}
+
+bool PrecheckWritableLocalTarget_(const std::string& path, int* out_errno) {
+  auto fail = [out_errno](int err_no) {
+    if (out_errno != nullptr) *out_errno = err_no;
+    return false;
+  };
+  if (path.empty()) return fail(ENOENT);
+
+  struct stat st{};
+  if (stat(path.c_str(), &st) == 0) {
+    if (S_ISDIR(st.st_mode)) return fail(EISDIR);
+    if (S_ISSOCK(st.st_mode)) return fail(ENXIO);
+    if (access(path.c_str(), W_OK) != 0) return fail(errno);
+    return true;
+  }
+  const int stat_err = errno;
+  if (stat_err != ENOENT) return fail(stat_err);
+
+  // Target does not exist yet (or is a dangling symlink). Walk any symlink
+  // chain read-only and verify the final parent directory exists and allows
+  // creating the target without creating or modifying any files.
+  std::string cur = path;
+  for (int hop = 0; hop < 40; ++hop) {
+    const bool trailing_slash = cur.size() > 1 && cur.back() == '/';
+    std::string parent;
+    std::string base;
+    if (!SplitRawParentAndBase_(cur, &parent, &base)) {
+      return fail(trailing_slash ? EISDIR : ENOENT);
+    }
+    if (trailing_slash) {
+      struct stat parent_st{};
+      if (stat(parent.c_str(), &parent_st) != 0) return fail(errno);
+      if (!S_ISDIR(parent_st.st_mode)) return fail(ENOTDIR);
+      return fail(EISDIR);
+    }
+
+    struct stat lst{};
+    if (lstat(cur.c_str(), &lst) == 0) {
+      if (S_ISLNK(lst.st_mode)) {
+        size_t buf_len = lst.st_size > 0 ? static_cast<size_t>(lst.st_size) + 1
+                                         : size_t{256};
+        if (buf_len > 65536) buf_len = 65536;
+        std::string target(buf_len, '\0');
+        ssize_t n = readlink(cur.c_str(), target.data(), target.size());
+        while (n >= 0 && static_cast<size_t>(n) == target.size() &&
+               target.size() < 65536) {
+          target.resize(std::min<size_t>(target.size() * 2, 65536));
+          n = readlink(cur.c_str(), target.data(), target.size());
+        }
+        if (n < 0) return fail(errno);
+        if (n == 0) return fail(ENOENT);
+        if (static_cast<size_t>(n) == target.size()) return fail(ENAMETOOLONG);
+        target.resize(static_cast<size_t>(n));
+        if (target.front() == '/') {
+          cur = std::move(target);
+        } else if (parent == "/") {
+          cur = "/" + target;
+        } else {
+          cur = parent + "/" + target;
+        }
+        continue;
+      }
+      if (S_ISDIR(lst.st_mode)) return fail(EISDIR);
+      if (S_ISSOCK(lst.st_mode)) return fail(ENXIO);
+      if (access(cur.c_str(), W_OK) != 0) return fail(errno);
+      return true;
+    }
+    const int lstat_err = errno;
+    if (lstat_err != ENOENT) return fail(lstat_err);
+
+    struct stat parent_st{};
+    if (stat(parent.c_str(), &parent_st) != 0) return fail(errno);
+    if (!S_ISDIR(parent_st.st_mode)) return fail(ENOTDIR);
+    if (access(parent.c_str(), W_OK | X_OK) != 0) return fail(errno);
+    errno = 0;
+    const long name_max = pathconf(parent.c_str(), _PC_NAME_MAX);
+    if (name_max > 0 && base.size() > static_cast<size_t>(name_max)) {
+      return fail(ENAMETOOLONG);
+    }
+    return true;
+  }
+  return fail(ELOOP);
+}
+
+void AppendDiagnosticToSeparateLocalFile_(const std::string& error_path,
+                                          const std::string& output_path,
+                                          std::string_view reason) {
+  // Only write startup diagnostics to an explicitly configured separate local
+  // stderr file as the already-dropped job user; never fall back to stdout,
+  // create parent directories, or truncate pre-existing content.
+  if (error_path.empty() || SameLocalTargetPath_(error_path, output_path)) {
+    return;
+  }
+  const int fd =
+      open(error_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  if (fd == -1) return;
+  WriteDiagnosticLineToFd_(fd, reason);
+  close(fd);
+}
+
+bool IsRegularFd_(int fd, bool* is_regular) {
+  if (fd < 0) {
+    *is_regular = false;
+    return true;
+  }
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  *is_regular = S_ISREG(st.st_mode);
+  return true;
+}
+
+bool TruncateRegularFd_(int fd) {
+  if (fd < 0) return true;
+  struct stat st{};
+  if (fstat(fd, &st) != 0) return false;
+  if (!S_ISREG(st.st_mode)) return true;
+  if (ftruncate(fd, 0) != 0) return false;
+  return lseek(fd, 0, SEEK_SET) != -1;
+}
+
+bool TruncateConfiguredLocalFiles_(
+    int stdout_fd, const std::string& stdout_path, bool truncate_stdout,
+    int stderr_fd, const std::string& stderr_path, bool truncate_stderr,
+    int stdout_diag_fd, std::string* error_reason, int* fail_diag_fd) {
+  if (!truncate_stdout && !truncate_stderr) return true;
+  bool is_reg_out = false;
+  bool is_reg_err = false;
+  if (truncate_stdout && !IsRegularFd_(stdout_fd, &is_reg_out)) {
+    const int err_no = errno;
+    if (error_reason != nullptr) {
+      *error_reason = fmt::format("Failed to truncate output file '{}': {}",
+                                  stdout_path, strerror(err_no));
+    }
+    if (fail_diag_fd != nullptr) *fail_diag_fd = stdout_diag_fd;
+    return false;
+  }
+  if (truncate_stderr && !IsRegularFd_(stderr_fd, &is_reg_err)) {
+    const int err_no = errno;
+    if (error_reason != nullptr) {
+      *error_reason = fmt::format("Failed to truncate error file '{}': {}",
+                                  stderr_path, strerror(err_no));
+    }
+    if (fail_diag_fd != nullptr) *fail_diag_fd = -1;
+    return false;
+  }
+  if (is_reg_out && !TruncateRegularFd_(stdout_fd)) {
+    const int err_no = errno;
+    if (error_reason != nullptr) {
+      *error_reason = fmt::format("Failed to truncate output file '{}': {}",
+                                  stdout_path, strerror(err_no));
+    }
+    if (fail_diag_fd != nullptr) *fail_diag_fd = stdout_diag_fd;
+    return false;
+  }
+  if (is_reg_err && !TruncateRegularFd_(stderr_fd)) {
+    const int err_no = errno;
+    if (error_reason != nullptr) {
+      *error_reason = fmt::format("Failed to truncate error file '{}': {}",
+                                  stderr_path, strerror(err_no));
+    }
+    if (fail_diag_fd != nullptr) *fail_diag_fd = -1;
+    return false;
+  }
+  return true;
+}
+
+enum class JobFsStage : uint8_t {
+  kOk = 0,
+  kDropPriv,
+  kCwdOpen,
+  kLogDirCreate,
+  kLogDirOpen,
+  kLogDirOwner,
+  kLogDirAccess,
+  kConfigExists,
+  kConfigOpen,
+  kConfigOwner,
+  kLockExists,
+  kLockOpen,
+  kLockOwner,
+  kLogFileOpen,
+  kLogFileType,
+  kLogFileOwner,
+  kLogFilePerms,
+  kPublishFile,
+  kUnlinkFailed,
+};
+
+struct JobFsResult {
+  JobFsStage stage{JobFsStage::kOk};
+  int err_no{0};
+  bool created{false};
+  bool flock_ok{false};
+  dev_t dev{0};
+  ino_t ino{0};
+  dev_t dev2{0};
+  ino_t ino2{0};
+  int fd_count{0};
+};
+
+std::string GeneratePodAttemptId_() {
+  static std::atomic<uint64_t> fallback_seq{0};
+  std::array<uint8_t, 16> raw{};
+  size_t filled = 0;
+  while (filled < raw.size()) {
+    const ssize_t n = getrandom(raw.data() + filled, raw.size() - filled, 0);
+    if (n > 0) {
+      filled += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    break;
+  }
+  if (filled < raw.size()) {
+    const uint64_t a =
+        static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count()) ^
+        (static_cast<uint64_t>(getpid()) << 32);
+    const uint64_t b = fallback_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::memcpy(raw.data(), &a, sizeof(a));
+    std::memcpy(raw.data() + sizeof(a), &b, sizeof(b));
+  }
+  std::string hex;
+  hex.reserve(raw.size() * 2);
+  for (uint8_t byte : raw) {
+    fmt::format_to(std::back_inserter(hex), "{:02x}", byte);
+  }
+  return hex;
+}
+
+bool IsLocalFlockFilesystem_(int dir_fd) noexcept {
+  struct statfs sfs{};
+  if (fstatfs(dir_fd, &sfs) != 0) return false;
+  switch (static_cast<uint64_t>(sfs.f_type)) {
+  case EXT4_SUPER_MAGIC:
+  case TMPFS_MAGIC:
+  case BTRFS_SUPER_MAGIC:
+  case OVERLAYFS_SUPER_MAGIC:
+  case RAMFS_MAGIC:
+  case ECRYPTFS_SUPER_MAGIC:
+  case 0x58465342ULL:  // XFS_SUPER_MAGIC
+  case 0xF2F52010ULL:  // F2FS_SUPER_MAGIC
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool SendJobFsResult_(int sock, const JobFsResult& res,
+                      const int fds[2]) noexcept {
+  struct iovec iov{
+      .iov_base = const_cast<JobFsResult*>(&res),
+      .iov_len = sizeof(res),
+  };
+  union {
+    char buf[CMSG_SPACE(sizeof(int) * 2)];
+    struct cmsghdr align;
+  } ctrl{};
+  struct msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  if (res.fd_count > 0 && res.fd_count <= 2) {
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = CMSG_SPACE(sizeof(int) * res.fd_count);
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int) * res.fd_count);
+    std::memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * res.fd_count);
+  }
+  ssize_t sent = -1;
+  do {
+    sent = sendmsg(sock, &msg, MSG_NOSIGNAL);
+  } while (sent == -1 && errno == EINTR);
+  return sent == static_cast<ssize_t>(sizeof(res));
+}
+
+bool RecvJobFsResult_(int sock, JobFsResult* res, int out_fds[2]) noexcept {
+  out_fds[0] = -1;
+  out_fds[1] = -1;
+  struct iovec iov{
+      .iov_base = res,
+      .iov_len = sizeof(*res),
+  };
+  union {
+    char buf[CMSG_SPACE(sizeof(int) * 2)];
+    struct cmsghdr align;
+  } ctrl{};
+  struct msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = ctrl.buf;
+  msg.msg_controllen = sizeof(ctrl.buf);
+
+  ssize_t recvd = -1;
+  do {
+    recvd = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+  } while (recvd == -1 && errno == EINTR);
+  if (recvd != static_cast<ssize_t>(sizeof(*res))) return false;
+
+  int received_fds = 0;
+  for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+       cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+    if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+        cmsg->cmsg_len >= CMSG_LEN(0)) {
+      const size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
+      const int count = static_cast<int>(data_len / sizeof(int));
+      for (int i = 0; i < count; ++i) {
+        int fd = -1;
+        std::memcpy(&fd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
+        if (received_fds < 2) {
+          out_fds[received_fds++] = fd;
+        } else if (fd >= 0) {
+          close(fd);
+        }
+      }
+    }
+  }
+  if ((msg.msg_flags & MSG_CTRUNC) != 0 || received_fds < res->fd_count) {
+    for (int i = 0; i < 2; ++i) {
+      if (out_fds[i] >= 0) {
+        close(out_fds[i]);
+        out_fds[i] = -1;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+// Runs a strictly async-signal-safe filesystem operation under the job's
+// effective UID and authorized execution groups (gids[0] = effective GID,
+// gids[1:] = supplementary GIDs). In privileged processes this forks a
+// single-threaded helper child and transfers resulting descriptors via
+// SCM_RIGHTS so multi-threaded supervisor credentials are never mutated.
+template <typename Fn>
+bool RunAsJobIdentity_(uid_t uid, std::span<const gid_t> gids, Fn&& fn,
+                       JobFsResult* out_res, int out_fds[2]) {
+  *out_res = JobFsResult{};
+  out_fds[0] = -1;
+  out_fds[1] = -1;
+  if (gids.empty()) {
+    out_res->stage = JobFsStage::kDropPriv;
+    out_res->err_no = EINVAL;
+    return true;
+  }
+
+  if (geteuid() != 0) {
+    if (uid != geteuid() || gids.front() != getegid()) {
+      out_res->stage = JobFsStage::kDropPriv;
+      out_res->err_no = EPERM;
+      return true;
+    }
+    fn(*out_res, out_fds);
+    return true;
+  }
+
+  int sv[2]{-1, -1};
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+    out_res->stage = JobFsStage::kDropPriv;
+    out_res->err_no = errno;
+    return false;
+  }
+
+  const pid_t pid = fork();
+  if (pid < 0) {
+    const int err_no = errno;
+    close(sv[0]);
+    close(sv[1]);
+    out_res->stage = JobFsStage::kDropPriv;
+    out_res->err_no = err_no;
+    return false;
+  }
+
+  if (pid == 0) {
+    close(sv[0]);
+    JobFsResult res{};
+    int fds[2]{-1, -1};
+    umask(0077);
+    if (setgroups(gids.size(), gids.data()) != 0 ||
+        setresgid(gids.front(), gids.front(), gids.front()) != 0 ||
+        setresuid(uid, uid, uid) != 0) {
+      res.stage = JobFsStage::kDropPriv;
+      res.err_no = errno;
+    } else {
+      fn(res, fds);
+    }
+    (void)SendJobFsResult_(sv[1], res, fds);
+    if (fds[0] >= 0) close(fds[0]);
+    if (fds[1] >= 0) close(fds[1]);
+    close(sv[1]);
+    _exit(0);
+  }
+
+  close(sv[1]);
+  const bool recvd = RecvJobFsResult_(sv[0], out_res, out_fds);
+  close(sv[0]);
+  int status = 0;
+  while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
+  return recvd;
+}
+
+int OpenOrCreateJobLogDirFdAsCurrentUser_(const char* cwd,
+                                          const char* log_dir_name, uid_t uid,
+                                          gid_t egid, bool create_if_missing,
+                                          JobFsResult& res) noexcept {
+  const int cwd_fd = open(cwd, O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (cwd_fd == -1) {
+    res.stage = JobFsStage::kCwdOpen;
+    res.err_no = errno;
+    return -1;
+  }
+
+  if (create_if_missing) {
+    if (mkdirat(cwd_fd, log_dir_name, 0700) == 0) {
+      const int dir_fd =
+          openat(cwd_fd, log_dir_name,
+                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      const int open_errno = errno;
+      close(cwd_fd);
+      if (dir_fd == -1) {
+        res.stage = JobFsStage::kLogDirOpen;
+        res.err_no = open_errno;
+        return -1;
+      }
+      struct stat st{};
+      if (fstat(dir_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        res.stage = JobFsStage::kLogDirOpen;
+        res.err_no = errno != 0 ? errno : ENOTDIR;
+        close(dir_fd);
+        return -1;
+      }
+      if (st.st_uid != uid) {
+        res.stage = JobFsStage::kLogDirOwner;
+        res.err_no = EACCES;
+        close(dir_fd);
+        return -1;
+      }
+      if (fchmod(dir_fd, 0700) != 0 ||
+          fchown(dir_fd, static_cast<uid_t>(-1), egid) != 0) {
+        res.stage = JobFsStage::kLogDirCreate;
+        res.err_no = errno;
+        close(dir_fd);
+        return -1;
+      }
+      return dir_fd;
+    }
+    if (errno != EEXIST) {
+      res.stage = JobFsStage::kLogDirCreate;
+      res.err_no = errno;
+      close(cwd_fd);
+      return -1;
+    }
+  }
+
+  const int dir_fd = openat(cwd_fd, log_dir_name,
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  const int open_errno = errno;
+  close(cwd_fd);
+  if (dir_fd == -1) {
+    res.stage = JobFsStage::kLogDirOpen;
+    res.err_no = open_errno;
+    return -1;
+  }
+  struct stat st{};
+  if (fstat(dir_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    res.stage = JobFsStage::kLogDirOpen;
+    res.err_no = errno != 0 ? errno : ENOTDIR;
+    close(dir_fd);
+    return -1;
+  }
+  if (st.st_uid != uid) {
+    res.stage = JobFsStage::kLogDirOwner;
+    res.err_no = EACCES;
+    close(dir_fd);
+    return -1;
+  }
+  return dir_fd;
+}
+
+std::string FormatCwdOpenError_(const std::string& cwd, int err_no) {
+  if (err_no == ENOENT) {
+    return fmt::format("Working directory '{}' does not exist", cwd);
+  }
+  if (err_no == ENOTDIR) {
+    return fmt::format("Working directory '{}' is not a directory", cwd);
+  }
+  return fmt::format("Failed to access working directory '{}': {}", cwd,
+                     strerror(err_no));
+}
+
+bool ValidateHostWorkingDirAndPodMetadataAbsence_(
+    const std::string& cwd, const std::string& log_dir_name,
+    const std::string& config_name, const std::string& lock_name, uid_t uid,
+    std::span<const gid_t> gids, std::string* error_reason) {
+  if (cwd.empty()) {
+    if (error_reason != nullptr) *error_reason = "Working directory is empty";
+    return false;
+  }
+  const char* cwd_cstr = cwd.c_str();
+  const char* log_dir_cstr = log_dir_name.c_str();
+  const char* config_cstr = config_name.c_str();
+  const char* lock_cstr = lock_name.c_str();
+  JobFsResult res{};
+  int fds[2]{-1, -1};
+  const bool ok = RunAsJobIdentity_(
+      uid, gids,
+      [cwd_cstr, log_dir_cstr, config_cstr, lock_cstr, uid](
+          JobFsResult& r, int /*out_fds*/[2]) noexcept {
+        const int cwd_fd = open(cwd_cstr, O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (cwd_fd == -1) {
+          r.stage = JobFsStage::kCwdOpen;
+          r.err_no = errno;
+          return;
+        }
+        const int dir_fd =
+            openat(cwd_fd, log_dir_cstr,
+                   O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const int dir_errno = errno;
+        close(cwd_fd);
+        if (dir_fd == -1) {
+          if (dir_errno == ENOENT) {
+            r.stage = JobFsStage::kOk;
+            return;
+          }
+          r.stage = JobFsStage::kLogDirOpen;
+          r.err_no = dir_errno;
+          return;
+        }
+        struct stat dir_st{};
+        if (fstat(dir_fd, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+          r.stage = JobFsStage::kLogDirOpen;
+          r.err_no = errno != 0 ? errno : ENOTDIR;
+          close(dir_fd);
+          return;
+        }
+        if (dir_st.st_uid != uid) {
+          r.stage = JobFsStage::kLogDirOwner;
+          r.err_no = EACCES;
+          close(dir_fd);
+          return;
+        }
+        struct stat entry_st{};
+        if (fstatat(dir_fd, config_cstr, &entry_st, AT_SYMLINK_NOFOLLOW) == 0) {
+          r.stage = JobFsStage::kConfigExists;
+          r.err_no = EEXIST;
+        } else if (errno != ENOENT) {
+          r.stage = JobFsStage::kConfigOpen;
+          r.err_no = errno;
+        } else if (fstatat(dir_fd, lock_cstr, &entry_st, AT_SYMLINK_NOFOLLOW) ==
+                   0) {
+          r.stage = JobFsStage::kLockExists;
+          r.err_no = EEXIST;
+        } else if (errno != ENOENT) {
+          r.stage = JobFsStage::kLockOpen;
+          r.err_no = errno;
+        }
+        close(dir_fd);
+      },
+      &res, fds);
+  for (int fd : fds) {
+    if (fd >= 0) close(fd);
+  }
+  if (!ok) {
+    if (error_reason != nullptr) {
+      *error_reason = "Failed to validate host working directory";
+    }
+    return false;
+  }
+  switch (res.stage) {
+  case JobFsStage::kOk:
+    return true;
+  case JobFsStage::kCwdOpen:
+    if (error_reason != nullptr) {
+      *error_reason = FormatCwdOpenError_(cwd, res.err_no);
+    }
+    return false;
+  case JobFsStage::kConfigExists:
+    if (error_reason != nullptr) {
+      *error_reason = "Pod configuration file already exists";
+    }
+    return false;
+  case JobFsStage::kLockExists:
+    if (error_reason != nullptr) {
+      *error_reason = "Pod metadata lock file already exists";
+    }
+    return false;
+  case JobFsStage::kLogDirOwner:
+    if (error_reason != nullptr) {
+      *error_reason =
+          "Failed to prepare container log directory: unexpected directory "
+          "owner";
+    }
+    return false;
+  default:
+    if (error_reason != nullptr) {
+      *error_reason =
+          fmt::format("Failed to prepare container log directory: {}",
+                      strerror(res.err_no));
+    }
+    return false;
+  }
+}
+
+bool PreparePodLogDirAsJobUser_(const std::string& cwd,
+                                const std::string& log_dir_name,
+                                const std::string& config_name,
+                                const std::string& lock_name, uid_t uid,
+                                std::span<const gid_t> gids, int* out_dir_fd,
+                                std::string* error_reason) {
+  *out_dir_fd = -1;
+  const char* cwd_cstr = cwd.c_str();
+  const char* log_dir_cstr = log_dir_name.c_str();
+  const char* config_cstr = config_name.c_str();
+  const char* lock_cstr = lock_name.c_str();
+  const gid_t egid = gids.empty() ? 0 : gids.front();
+  JobFsResult res{};
+  int fds[2]{-1, -1};
+  const bool ok = RunAsJobIdentity_(
+      uid, gids,
+      [cwd_cstr, log_dir_cstr, config_cstr, lock_cstr, uid, egid](
+          JobFsResult& r, int out_fds[2]) noexcept {
+        const int dir_fd = OpenOrCreateJobLogDirFdAsCurrentUser_(
+            cwd_cstr, log_dir_cstr, uid, egid, /*create_if_missing=*/true, r);
+        if (dir_fd == -1) return;
+        if (faccessat(dir_fd, ".", W_OK | X_OK, 0) != 0) {
+          r.stage = JobFsStage::kLogDirAccess;
+          r.err_no = errno;
+          close(dir_fd);
+          return;
+        }
+        const bool dir_locked = (FlockRetry_(dir_fd, LOCK_EX) == 0);
+        auto unlock_dir = [dir_fd, dir_locked]() noexcept {
+          if (dir_locked) (void)FlockRetry_(dir_fd, LOCK_UN);
+        };
+        struct stat entry_st{};
+        if (fstatat(dir_fd, config_cstr, &entry_st, AT_SYMLINK_NOFOLLOW) == 0) {
+          r.stage = JobFsStage::kConfigExists;
+          r.err_no = EEXIST;
+          unlock_dir();
+          close(dir_fd);
+          return;
+        }
+        if (errno != ENOENT) {
+          r.stage = JobFsStage::kConfigOpen;
+          r.err_no = errno;
+          unlock_dir();
+          close(dir_fd);
+          return;
+        }
+        if (fstatat(dir_fd, lock_cstr, &entry_st, AT_SYMLINK_NOFOLLOW) == 0) {
+          r.stage = JobFsStage::kLockExists;
+          r.err_no = EEXIST;
+          unlock_dir();
+          close(dir_fd);
+          return;
+        }
+        if (errno != ENOENT) {
+          r.stage = JobFsStage::kLockOpen;
+          r.err_no = errno;
+          unlock_dir();
+          close(dir_fd);
+          return;
+        }
+        unlock_dir();
+        out_fds[0] = dir_fd;
+        r.fd_count = 1;
+        r.stage = JobFsStage::kOk;
+      },
+      &res, fds);
+  if (!ok) {
+    for (int fd : fds) {
+      if (fd >= 0) close(fd);
+    }
+    if (error_reason != nullptr) {
+      *error_reason = "Failed to prepare container log directory";
+    }
+    return false;
+  }
+  if (res.stage != JobFsStage::kOk || fds[0] < 0) {
+    for (int fd : fds) {
+      if (fd >= 0) close(fd);
+    }
+    if (error_reason != nullptr) {
+      if (res.stage == JobFsStage::kCwdOpen) {
+        *error_reason = FormatCwdOpenError_(cwd, res.err_no);
+      } else if (res.stage == JobFsStage::kConfigExists) {
+        *error_reason = "Pod configuration file already exists";
+      } else if (res.stage == JobFsStage::kLockExists) {
+        *error_reason = "Pod metadata lock file already exists";
+      } else if (res.stage == JobFsStage::kLogDirOwner) {
+        *error_reason =
+            "Failed to create container log directory: unexpected directory "
+            "owner";
+      } else {
+        *error_reason =
+            fmt::format("Failed to create container log directory: {}",
+                        strerror(res.err_no));
+      }
+    }
+    return false;
+  }
+  if (fds[1] >= 0) close(fds[1]);
+  *out_dir_fd = fds[0];
+  return true;
+}
+
+bool PublishOneAtomicNoReplace_(int dir_fd, const char* file_cstr,
+                                const char* tmp_cstr, const char* data,
+                                size_t len, gid_t egid, bool force_no_linkat,
+                                dev_t* out_dev, ino_t* out_ino,
+                                int* out_errno) noexcept {
+  const int tmp_fd =
+      openat(dir_fd, tmp_cstr,
+             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (tmp_fd == -1) {
+    *out_errno = errno;
+    return false;
+  }
+  if (fchmod(tmp_fd, 0600) != 0 ||
+      fchown(tmp_fd, static_cast<uid_t>(-1), egid) != 0 ||
+      !WriteAllFd_(tmp_fd, data, len)) {
+    const int err_no = errno != 0 ? errno : EIO;
+    close(tmp_fd);
+    (void)unlinkat(dir_fd, tmp_cstr, 0);
+    *out_errno = err_no;
+    return false;
+  }
+  struct stat st{};
+  if (fstat(tmp_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    const int err_no = errno != 0 ? errno : EINVAL;
+    close(tmp_fd);
+    (void)unlinkat(dir_fd, tmp_cstr, 0);
+    *out_errno = err_no;
+    return false;
+  }
+  close(tmp_fd);
+
+  int link_errno = EOPNOTSUPP;
+  if (!force_no_linkat) {
+    if (linkat(dir_fd, tmp_cstr, dir_fd, file_cstr, 0) == 0) {
+      (void)unlinkat(dir_fd, tmp_cstr, 0);
+      *out_dev = st.st_dev;
+      *out_ino = st.st_ino;
+      return true;
+    }
+    link_errno = errno;
+  }
+  if (link_errno == EPERM || link_errno == EOPNOTSUPP || link_errno == ENOSYS) {
+    // Keep atomic visibility without overwriting when hard links are
+    // unavailable; never fall back to creating and writing at the final path.
+    if (syscall(SYS_renameat2, dir_fd, tmp_cstr, dir_fd, file_cstr,
+                RENAME_NOREPLACE) == 0) {
+      *out_dev = st.st_dev;
+      *out_ino = st.st_ino;
+      return true;
+    }
+    const int rename_errno = errno;
+    (void)unlinkat(dir_fd, tmp_cstr, 0);
+    *out_errno = rename_errno;
+    return false;
+  }
+  (void)unlinkat(dir_fd, tmp_cstr, 0);
+  *out_errno = link_errno;
+  return false;
+}
+
+bool PublishPodMetadataPairAsJobUser_(
+    int dir_fd, const std::string& config_name, std::string_view config_content,
+    const std::string& lock_name, std::string_view lock_content, uid_t uid,
+    std::span<const gid_t> gids, bool force_no_linkat, dev_t* out_cfg_dev,
+    ino_t* out_cfg_ino, dev_t* out_lock_dev, ino_t* out_lock_ino,
+    int* out_errno) {
+  static std::atomic<uint64_t> tmp_seq{0};
+  const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+  const std::string cfg_tmp =
+      fmt::format("{}.tmp.{}.{}", config_name, getpid(), seq);
+  const std::string lock_tmp =
+      fmt::format("{}.tmp.{}.{}", lock_name, getpid(), seq);
+  const char* cfg_cstr = config_name.c_str();
+  const char* cfg_tmp_cstr = cfg_tmp.c_str();
+  const char* cfg_data = config_content.data();
+  const size_t cfg_len = config_content.size();
+  const char* lock_cstr = lock_name.c_str();
+  const char* lock_tmp_cstr = lock_tmp.c_str();
+  const char* lock_data = lock_content.data();
+  const size_t lock_len = lock_content.size();
+  const gid_t egid = gids.empty() ? 0 : gids.front();
+
+  JobFsResult res{};
+  int fds[2]{-1, -1};
+  const bool ok = RunAsJobIdentity_(
+      uid, gids,
+      [dir_fd, cfg_cstr, cfg_tmp_cstr, cfg_data, cfg_len, lock_cstr,
+       lock_tmp_cstr, lock_data, lock_len, uid, egid,
+       force_no_linkat](JobFsResult& r, int /*out_fds*/[2]) noexcept {
+        struct stat dir_st{};
+        if (fstat(dir_fd, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+          r.stage = JobFsStage::kLogDirOpen;
+          r.err_no = errno != 0 ? errno : ENOTDIR;
+          return;
+        }
+        if (dir_st.st_uid != uid) {
+          r.stage = JobFsStage::kLogDirOwner;
+          r.err_no = EACCES;
+          return;
+        }
+
+        const bool dir_locked = (FlockRetry_(dir_fd, LOCK_EX) == 0);
+        auto unlock_dir = [dir_fd, dir_locked]() noexcept {
+          if (dir_locked) (void)FlockRetry_(dir_fd, LOCK_UN);
+        };
+
+        struct stat existing_st{};
+        if (fstatat(dir_fd, cfg_cstr, &existing_st, AT_SYMLINK_NOFOLLOW) == 0) {
+          r.stage = JobFsStage::kConfigExists;
+          r.err_no = EEXIST;
+          unlock_dir();
+          return;
+        } else if (errno != ENOENT) {
+          r.stage = JobFsStage::kConfigOpen;
+          r.err_no = errno;
+          unlock_dir();
+          return;
+        }
+        if (fstatat(dir_fd, lock_cstr, &existing_st, AT_SYMLINK_NOFOLLOW) ==
+            0) {
+          r.stage = JobFsStage::kLockExists;
+          r.err_no = EEXIST;
+          unlock_dir();
+          return;
+        } else if (errno != ENOENT) {
+          r.stage = JobFsStage::kLockOpen;
+          r.err_no = errno;
+          unlock_dir();
+          return;
+        }
+
+        dev_t lock_dev = 0;
+        ino_t lock_ino = 0;
+        int pub_errno = 0;
+        if (!PublishOneAtomicNoReplace_(
+                dir_fd, lock_cstr, lock_tmp_cstr, lock_data, lock_len, egid,
+                force_no_linkat, &lock_dev, &lock_ino, &pub_errno)) {
+          r.stage = JobFsStage::kPublishFile;
+          r.err_no = pub_errno;
+          unlock_dir();
+          return;
+        }
+
+        dev_t cfg_dev = 0;
+        ino_t cfg_ino = 0;
+        if (!PublishOneAtomicNoReplace_(
+                dir_fd, cfg_cstr, cfg_tmp_cstr, cfg_data, cfg_len, egid,
+                force_no_linkat, &cfg_dev, &cfg_ino, &pub_errno)) {
+          // Roll back the lock file published for this attempt before
+          // unlocking.
+          struct stat check_st{};
+          if (fstatat(dir_fd, lock_cstr, &check_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+              S_ISREG(check_st.st_mode) && check_st.st_uid == uid &&
+              check_st.st_dev == lock_dev && check_st.st_ino == lock_ino) {
+            (void)unlinkat(dir_fd, lock_cstr, 0);
+          }
+          r.stage = JobFsStage::kPublishFile;
+          r.err_no = pub_errno;
+          unlock_dir();
+          return;
+        }
+
+        unlock_dir();
+        r.stage = JobFsStage::kOk;
+        r.dev = cfg_dev;
+        r.ino = cfg_ino;
+        r.dev2 = lock_dev;
+        r.ino2 = lock_ino;
+      },
+      &res, fds);
+  for (int fd : fds) {
+    if (fd >= 0) close(fd);
+  }
+  if (!ok || res.stage != JobFsStage::kOk) {
+    if (out_errno != nullptr) *out_errno = res.err_no != 0 ? res.err_no : EIO;
+    return false;
+  }
+  if (out_cfg_dev != nullptr) *out_cfg_dev = res.dev;
+  if (out_cfg_ino != nullptr) *out_cfg_ino = res.ino;
+  if (out_lock_dev != nullptr) *out_lock_dev = res.dev2;
+  if (out_lock_ino != nullptr) *out_lock_ino = res.ino2;
+  return true;
+}
+
+bool UnlinkPodMetadataAsJobUser_(int dir_fd, bool owns_cfg,
+                                 const std::string& cfg_name, dev_t cfg_dev,
+                                 ino_t cfg_ino, bool owns_lock,
+                                 const std::string& lock_name, dev_t lock_dev,
+                                 ino_t lock_ino, uid_t uid,
+                                 std::span<const gid_t> gids, int* out_errno) {
+  const char* cfg_cstr = owns_cfg ? cfg_name.c_str() : "";
+  const char* lock_cstr = owns_lock ? lock_name.c_str() : "";
+  JobFsResult res{};
+  int fds[2]{-1, -1};
+  const bool ok = RunAsJobIdentity_(
+      uid, gids,
+      [dir_fd, owns_cfg, cfg_cstr, cfg_dev, cfg_ino, owns_lock, lock_cstr,
+       lock_dev, lock_ino, uid](JobFsResult& r, int /*out_fds*/[2]) noexcept {
+        struct stat dir_st{};
+        if (fstat(dir_fd, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+          r.stage = JobFsStage::kLogDirOpen;
+          r.err_no = errno != 0 ? errno : ENOTDIR;
+          return;
+        }
+        if (dir_st.st_uid != uid) {
+          r.stage = JobFsStage::kLogDirOwner;
+          r.err_no = EACCES;
+          return;
+        }
+
+        const bool dir_locked = (FlockRetry_(dir_fd, LOCK_EX) == 0);
+        auto unlock_dir = [dir_fd, dir_locked]() noexcept {
+          if (dir_locked) (void)FlockRetry_(dir_fd, LOCK_UN);
+        };
+
+        auto unlink_one = [dir_fd, uid](bool owned, const char* name, dev_t dev,
+                                        ino_t ino, int* first_err) noexcept {
+          if (!owned || name[0] == '\0') return;
+          struct stat st{};
+          if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno != ENOENT && *first_err == 0) *first_err = errno;
+            return;
+          }
+          if (!S_ISREG(st.st_mode) || st.st_uid != uid || st.st_dev != dev ||
+              st.st_ino != ino) {
+            return;
+          }
+          if (unlinkat(dir_fd, name, 0) != 0 && errno != ENOENT &&
+              *first_err == 0) {
+            *first_err = errno;
+          }
+        };
+
+        int first_err = 0;
+        unlink_one(owns_cfg, cfg_cstr, cfg_dev, cfg_ino, &first_err);
+        unlink_one(owns_lock, lock_cstr, lock_dev, lock_ino, &first_err);
+        unlock_dir();
+        if (first_err != 0) {
+          r.stage = JobFsStage::kUnlinkFailed;
+          r.err_no = first_err;
+        } else {
+          r.stage = JobFsStage::kOk;
+        }
+      },
+      &res, fds);
+  for (int fd : fds) {
+    if (fd >= 0) close(fd);
+  }
+  if (!ok || res.stage != JobFsStage::kOk) {
+    if (out_errno != nullptr) *out_errno = res.err_no != 0 ? res.err_no : EIO;
+    return false;
+  }
+  return true;
+}
+
+bool UnlinkCreatedEmptyLogFileAsJobUser_(int dir_fd, int held_log_fd,
+                                         const std::string& log_name,
+                                         dev_t expected_dev, ino_t expected_ino,
+                                         uid_t uid,
+                                         std::span<const gid_t> gids) {
+  const char* log_cstr = log_name.c_str();
+  JobFsResult res{};
+  int fds[2]{-1, -1};
+  const bool ok = RunAsJobIdentity_(
+      uid, gids,
+      [dir_fd, held_log_fd, log_cstr, expected_dev, expected_ino, uid](
+          JobFsResult& r, int /*out_fds*/[2]) noexcept {
+        struct stat dir_st{};
+        if (fstat(dir_fd, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode) ||
+            dir_st.st_uid != uid) {
+          r.stage = JobFsStage::kLogDirOwner;
+          r.err_no = errno != 0 ? errno : EACCES;
+          return;
+        }
+        // Acquire exclusive locks on both the log directory and the created
+        // log inode under the job's authorized identity. If another attempt
+        // concurrently holds a shared lock on the same inode (even while empty)
+        // or the directory is no longer writable by the job user, preserve it.
+        if (FlockRetry_(dir_fd, LOCK_EX) != 0) {
+          r.stage = JobFsStage::kUnlinkFailed;
+          r.err_no = errno;
+          return;
+        }
+        if (FlockRetry_(held_log_fd, LOCK_EX | LOCK_NB) == 0) {
+          struct stat held_st{};
+          struct stat path_st{};
+          const bool same_empty_file =
+              fstat(held_log_fd, &held_st) == 0 && S_ISREG(held_st.st_mode) &&
+              held_st.st_uid == uid && held_st.st_size == 0 &&
+              held_st.st_nlink == 1 &&
+              fstatat(dir_fd, log_cstr, &path_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+              S_ISREG(path_st.st_mode) && path_st.st_uid == uid &&
+              path_st.st_dev == expected_dev &&
+              path_st.st_ino == expected_ino &&
+              path_st.st_dev == held_st.st_dev &&
+              path_st.st_ino == held_st.st_ino && path_st.st_size == 0 &&
+              path_st.st_nlink == 1;
+          if (same_empty_file) {
+            if (unlinkat(dir_fd, log_cstr, 0) != 0 && errno != ENOENT) {
+              r.stage = JobFsStage::kUnlinkFailed;
+              r.err_no = errno;
+            }
+          }
+        }
+        (void)FlockRetry_(dir_fd, LOCK_UN);
+      },
+      &res, fds);
+  for (int fd : fds) {
+    if (fd >= 0) close(fd);
+  }
+  return ok && res.stage == JobFsStage::kOk;
+}
+
+bool ReadPodMetadataFilesAsJobUser_(const std::string& cwd,
+                                    const std::string& log_dir_name,
+                                    const std::string& config_name,
+                                    const std::string& lock_name, uid_t uid,
+                                    std::span<const gid_t> gids,
+                                    int* out_config_fd, int* out_lock_fd,
+                                    JobFsResult* out_res) {
+  *out_config_fd = -1;
+  *out_lock_fd = -1;
+  const char* cwd_cstr = cwd.c_str();
+  const char* log_dir_cstr = log_dir_name.c_str();
+  const char* config_cstr = config_name.c_str();
+  const char* lock_cstr = lock_name.c_str();
+  const gid_t egid = gids.empty() ? 0 : gids.front();
+
+  int fds[2]{-1, -1};
+  const bool ok = RunAsJobIdentity_(
+      uid, gids,
+      [cwd_cstr, log_dir_cstr, config_cstr, lock_cstr, uid, egid](
+          JobFsResult& r, int out_fds[2]) noexcept {
+        const int dir_fd = OpenOrCreateJobLogDirFdAsCurrentUser_(
+            cwd_cstr, log_dir_cstr, uid, egid, /*create_if_missing=*/false, r);
+        if (dir_fd == -1) return;
+
+        const bool dir_locked = (FlockRetry_(dir_fd, LOCK_SH) == 0);
+        auto unlock_dir = [dir_fd, dir_locked]() noexcept {
+          if (dir_locked) (void)FlockRetry_(dir_fd, LOCK_UN);
+        };
+
+        const int cfg_fd =
+            openat(dir_fd, config_cstr, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (cfg_fd == -1) {
+          r.stage = JobFsStage::kConfigOpen;
+          r.err_no = errno;
+          unlock_dir();
+          close(dir_fd);
+          return;
+        }
+        struct stat cfg_st{};
+        if (fstat(cfg_fd, &cfg_st) != 0 || !S_ISREG(cfg_st.st_mode)) {
+          r.stage = JobFsStage::kConfigOpen;
+          r.err_no = errno != 0 ? errno : EINVAL;
+          close(cfg_fd);
+          unlock_dir();
+          close(dir_fd);
+          return;
+        }
+        // Accept job-owned metadata and legacy root-owned (0644) metadata
+        // written inside the job-owned <job_id>.out directory by older
+        // csupervisor releases during rolling upgrades; all CRI config and
+        // sandbox bindings are still verified from trusted supervisor/CRI
+        // state before use.
+        if (cfg_st.st_uid != uid && cfg_st.st_uid != 0) {
+          r.stage = JobFsStage::kConfigOwner;
+          r.err_no = EACCES;
+          close(cfg_fd);
+          unlock_dir();
+          close(dir_fd);
+          return;
+        }
+
+        int lock_fd =
+            openat(dir_fd, lock_cstr, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (lock_fd == -1) {
+          if (errno != ENOENT) {
+            r.stage = JobFsStage::kLockOpen;
+            r.err_no = errno;
+            close(cfg_fd);
+            unlock_dir();
+            close(dir_fd);
+            return;
+          }
+        } else {
+          struct stat lock_st{};
+          if (fstat(lock_fd, &lock_st) != 0 || !S_ISREG(lock_st.st_mode)) {
+            r.stage = JobFsStage::kLockOpen;
+            r.err_no = errno != 0 ? errno : EINVAL;
+            close(lock_fd);
+            close(cfg_fd);
+            unlock_dir();
+            close(dir_fd);
+            return;
+          }
+          if (lock_st.st_uid != uid && lock_st.st_uid != 0) {
+            r.stage = JobFsStage::kLockOwner;
+            r.err_no = EACCES;
+            close(lock_fd);
+            close(cfg_fd);
+            unlock_dir();
+            close(dir_fd);
+            return;
+          }
+        }
+        unlock_dir();
+        close(dir_fd);
+
+        out_fds[0] = cfg_fd;
+        if (lock_fd >= 0) {
+          out_fds[1] = lock_fd;
+          r.fd_count = 2;
+        } else {
+          r.fd_count = 1;
+        }
+        r.stage = JobFsStage::kOk;
+      },
+      out_res, fds);
+  if (!ok || out_res->stage != JobFsStage::kOk || fds[0] < 0) {
+    for (int fd : fds) {
+      if (fd >= 0) close(fd);
+    }
+    return false;
+  }
+  *out_config_fd = fds[0];
+  *out_lock_fd = fds[1];
+  return true;
+}
+
+bool PrepareContainerLogFileAsJobUser_(const std::string& cwd,
+                                       const std::string& log_dir_name,
+                                       const std::string& log_name, uid_t uid,
+                                       std::span<const gid_t> gids,
+                                       int* out_dir_fd, int* out_log_fd,
+                                       JobFsResult* out_res) {
+  *out_dir_fd = -1;
+  *out_log_fd = -1;
+  const char* cwd_cstr = cwd.c_str();
+  const char* log_dir_cstr = log_dir_name.c_str();
+  const char* log_cstr = log_name.c_str();
+  const gid_t egid = gids.empty() ? 0 : gids.front();
+
+  int fds[2]{-1, -1};
+  const bool ok = RunAsJobIdentity_(
+      uid, gids,
+      [cwd_cstr, log_dir_cstr, log_cstr, uid, egid](JobFsResult& r,
+                                                    int out_fds[2]) noexcept {
+        const int dir_fd = OpenOrCreateJobLogDirFdAsCurrentUser_(
+            cwd_cstr, log_dir_cstr, uid, egid, /*create_if_missing=*/true, r);
+        if (dir_fd == -1) return;
+
+        // Serialize create/reuse/rollback mutations inside the job log
+        // directory across attempts. On remote/network filesystems or when
+        // flock is unsupported, still prepare the file but disable automatic
+        // rollback so ownership is never guessed across non-local locks.
+        const bool local_flock_fs = IsLocalFlockFilesystem_(dir_fd);
+        const bool dir_locked = (FlockRetry_(dir_fd, LOCK_EX) == 0);
+        auto unlock_dir = [dir_fd, dir_locked]() noexcept {
+          if (dir_locked) (void)FlockRetry_(dir_fd, LOCK_UN);
+        };
+
+        int log_fd =
+            openat(dir_fd, log_cstr,
+                   O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (log_fd != -1) {
+          struct stat created_st{};
+          if (fstat(log_fd, &created_st) != 0 || !S_ISREG(created_st.st_mode)) {
+            r.stage = JobFsStage::kLogFileType;
+            r.err_no = errno != 0 ? errno : EINVAL;
+            close(log_fd);
+            unlock_dir();
+            close(dir_fd);
+            return;
+          }
+          if (fchmod(log_fd, 0600) != 0 ||
+              fchown(log_fd, static_cast<uid_t>(-1), egid) != 0) {
+            const int perm_errno = errno;
+            close(log_fd);
+            (void)unlinkat(dir_fd, log_cstr, 0);
+            unlock_dir();
+            close(dir_fd);
+            r.stage = JobFsStage::kLogFilePerms;
+            r.err_no = perm_errno;
+            return;
+          }
+          const bool log_locked = (FlockRetry_(log_fd, LOCK_SH | LOCK_NB) == 0);
+          unlock_dir();
+          r.stage = JobFsStage::kOk;
+          r.created = true;
+          r.flock_ok = local_flock_fs && dir_locked && log_locked;
+          r.dev = created_st.st_dev;
+          r.ino = created_st.st_ino;
+          r.fd_count = 2;
+          out_fds[0] = dir_fd;
+          out_fds[1] = log_fd;
+          return;
+        }
+
+        if (errno == EEXIST) {
+          // Reuse existing log file under the job's identity without
+          // truncating or altering its original permissions or group.
+          log_fd = openat(dir_fd, log_cstr,
+                          O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
+          if (log_fd == -1) {
+            r.stage = JobFsStage::kLogFileOpen;
+            r.err_no = errno;
+            unlock_dir();
+            close(dir_fd);
+            return;
+          }
+          struct stat existing_st{};
+          if (fstat(log_fd, &existing_st) != 0 ||
+              !S_ISREG(existing_st.st_mode)) {
+            r.stage = JobFsStage::kLogFileType;
+            r.err_no = errno != 0 ? errno : EINVAL;
+            close(log_fd);
+            unlock_dir();
+            close(dir_fd);
+            return;
+          }
+          if (existing_st.st_uid != uid) {
+            r.stage = JobFsStage::kLogFileOwner;
+            r.err_no = EACCES;
+            close(log_fd);
+            unlock_dir();
+            close(dir_fd);
+            return;
+          }
+          const bool log_locked = (FlockRetry_(log_fd, LOCK_SH | LOCK_NB) == 0);
+          unlock_dir();
+          close(dir_fd);
+          r.stage = JobFsStage::kOk;
+          r.created = false;
+          r.flock_ok = local_flock_fs && log_locked;
+          r.dev = existing_st.st_dev;
+          r.ino = existing_st.st_ino;
+          r.fd_count = 1;
+          out_fds[0] = log_fd;
+          return;
+        }
+
+        r.stage = JobFsStage::kLogFileOpen;
+        r.err_no = errno;
+        unlock_dir();
+        close(dir_fd);
+      },
+      out_res, fds);
+  if (!ok || out_res->stage != JobFsStage::kOk) {
+    for (int fd : fds) {
+      if (fd >= 0) close(fd);
+    }
+    return false;
+  }
+  if (out_res->created) {
+    if (fds[0] < 0 || fds[1] < 0) {
+      for (int fd : fds) {
+        if (fd >= 0) close(fd);
+      }
+      return false;
+    }
+    *out_dir_fd = fds[0];
+    *out_log_fd = fds[1];
+  } else {
+    if (fds[0] < 0) {
+      for (int fd : fds) {
+        if (fd >= 0) close(fd);
+      }
+      return false;
+    }
+    if (fds[1] >= 0) close(fds[1]);
+    *out_log_fd = fds[0];
+  }
+  return true;
+}
+
+bool IdMappingsEqual_(
+    const google::protobuf::RepeatedPtrField<cri::api::IDMapping>& a,
+    const google::protobuf::RepeatedPtrField<cri::api::IDMapping>& b) {
+  if (a.size() != b.size()) return false;
+  for (int i = 0; i < a.size(); ++i) {
+    if (a.Get(i).host_id() != b.Get(i).host_id() ||
+        a.Get(i).container_id() != b.Get(i).container_id() ||
+        a.Get(i).length() != b.Get(i).length()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool NamespaceOptionsMatch_(const cri::api::NamespaceOption& actual,
+                            const cri::api::NamespaceOption& expected,
+                            bool check_target_id) {
+  if (actual.network() != expected.network() ||
+      actual.pid() != expected.pid() || actual.ipc() != expected.ipc()) {
+    return false;
+  }
+  if (check_target_id && actual.target_id() != expected.target_id()) {
+    return false;
+  }
+  const bool exp_pod_userns =
+      expected.has_userns_options() &&
+      expected.userns_options().mode() == cri::api::NamespaceMode::POD;
+  const bool act_pod_userns =
+      actual.has_userns_options() &&
+      actual.userns_options().mode() == cri::api::NamespaceMode::POD;
+  if (exp_pod_userns != act_pod_userns) return false;
+  if (exp_pod_userns) {
+    if (!IdMappingsEqual_(actual.userns_options().uids(),
+                          expected.userns_options().uids()) ||
+        !IdMappingsEqual_(actual.userns_options().gids(),
+                          expected.userns_options().gids())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ProtoMapContainsAll_(
+    const google::protobuf::Map<std::string, std::string>& actual,
+    const google::protobuf::Map<std::string, std::string>& expected) {
+  for (const auto& [k, v] : expected) {
+    auto it = actual.find(k);
+    if (it == actual.end() || it->second != v) return false;
+  }
+  return true;
+}
+
+std::optional<std::string> ExtractPodAttemptAnnotation_(
+    const google::protobuf::Map<std::string, std::string>& annotations) {
+  auto it =
+      annotations.find(std::string(PodInstance::kPodAttemptAnnotationKey));
+  if (it == annotations.end() || it->second.empty()) return std::nullopt;
+  return it->second;
+}
+
+bool VerifyDiskPodConfigMatchesTrusted_(
+    const cri::api::PodSandboxConfig& disk_cfg,
+    const cri::api::PodSandboxConfig& expected_cfg,
+    std::optional<std::string>* out_disk_attempt) {
+  out_disk_attempt->reset();
+  if (!disk_cfg.has_metadata() ||
+      disk_cfg.metadata().name() != expected_cfg.metadata().name() ||
+      disk_cfg.metadata().uid() != expected_cfg.metadata().uid()) {
+    return false;
+  }
+  if (!disk_cfg.metadata().namespace_().empty() &&
+      disk_cfg.metadata().namespace_() !=
+          expected_cfg.metadata().namespace_()) {
+    return false;
+  }
+  if (disk_cfg.log_directory() != expected_cfg.log_directory() ||
+      disk_cfg.hostname() != expected_cfg.hostname()) {
+    return false;
+  }
+  if (!ProtoMapContainsAll_(disk_cfg.labels(), expected_cfg.labels()) ||
+      !ProtoMapContainsAll_(disk_cfg.annotations(),
+                            expected_cfg.annotations())) {
+    return false;
+  }
+#pragma push_macro("linux")
+#undef linux
+  if (disk_cfg.linux().cgroup_parent() !=
+      expected_cfg.linux().cgroup_parent()) {
+    return false;
+  }
+  const auto& disk_sec = disk_cfg.linux().security_context();
+  const auto& exp_sec = expected_cfg.linux().security_context();
+#pragma pop_macro("linux")
+  if (!NamespaceOptionsMatch_(disk_sec.namespace_options(),
+                              exp_sec.namespace_options(),
+                              /*check_target_id=*/true)) {
+    return false;
+  }
+  if (disk_sec.has_run_as_user() != exp_sec.has_run_as_user() ||
+      (exp_sec.has_run_as_user() &&
+       disk_sec.run_as_user().value() != exp_sec.run_as_user().value()) ||
+      disk_sec.has_run_as_group() != exp_sec.has_run_as_group() ||
+      (exp_sec.has_run_as_group() &&
+       disk_sec.run_as_group().value() != exp_sec.run_as_group().value())) {
+    return false;
+  }
+  if (disk_sec.supplemental_groups_size() !=
+      exp_sec.supplemental_groups_size()) {
+    return false;
+  }
+  for (int i = 0; i < exp_sec.supplemental_groups_size(); ++i) {
+    if (disk_sec.supplemental_groups(i) != exp_sec.supplemental_groups(i)) {
+      return false;
+    }
+  }
+  if (disk_cfg.port_mappings_size() != expected_cfg.port_mappings_size()) {
+    return false;
+  }
+  for (int i = 0; i < expected_cfg.port_mappings_size(); ++i) {
+    const auto& dp = disk_cfg.port_mappings(i);
+    const auto& ep = expected_cfg.port_mappings(i);
+    if (dp.protocol() != ep.protocol() ||
+        dp.container_port() != ep.container_port() ||
+        dp.host_port() != ep.host_port() || dp.host_ip() != ep.host_ip()) {
+      return false;
+    }
+  }
+  *out_disk_attempt = ExtractPodAttemptAnnotation_(disk_cfg.annotations());
+  return true;
+}
+
+bool PodSandboxMatchesTrustedJob_(
+    const cri::api::PodSandbox& sandbox,
+    const cri::api::PodSandboxConfig& expected_cfg) {
+  if (sandbox.state() != cri::api::PodSandboxState::SANDBOX_READY) {
+    return false;
+  }
+  if (!sandbox.has_metadata() ||
+      sandbox.metadata().namespace_() != expected_cfg.metadata().namespace_() ||
+      sandbox.metadata().name() != expected_cfg.metadata().name() ||
+      sandbox.metadata().uid() != expected_cfg.metadata().uid()) {
+    return false;
+  }
+  if (!ProtoMapContainsAll_(sandbox.labels(), expected_cfg.labels()) ||
+      !ProtoMapContainsAll_(sandbox.annotations(),
+                            expected_cfg.annotations())) {
+    return false;
+  }
+  return true;
+}
+
+bool PodSandboxMatchesTrusted_(
+    const cri::api::PodSandbox& sandbox,
+    const cri::api::PodSandboxConfig& expected_cfg,
+    const std::optional<std::string>& expected_attempt) {
+  if (!PodSandboxMatchesTrustedJob_(sandbox, expected_cfg)) {
+    return false;
+  }
+  const auto sb_attempt = ExtractPodAttemptAnnotation_(sandbox.annotations());
+  if (expected_attempt.has_value() != sb_attempt.has_value()) return false;
+  if (expected_attempt.has_value() && *expected_attempt != *sb_attempt) {
+    return false;
+  }
+  return true;
+}
+
+bool VerifyPodSandboxStatusMatchesTrusted_(
+    const cri::api::PodSandboxStatus& status,
+    const std::string& expected_pod_id,
+    const cri::api::PodSandboxConfig& expected_cfg,
+    const std::optional<std::string>& expected_attempt,
+    std::optional<std::string>* out_status_attempt, std::string* fail_reason) {
+  out_status_attempt->reset();
+  if (status.state() != cri::api::PodSandboxState::SANDBOX_READY) {
+    if (fail_reason != nullptr) *fail_reason = "Pod sandbox is not ready";
+    return false;
+  }
+  if (!status.id().empty() && status.id() != expected_pod_id) {
+    if (fail_reason != nullptr) {
+      *fail_reason = "Pod sandbox metadata does not match active pod sandbox";
+    }
+    return false;
+  }
+  if (!status.has_metadata() ||
+      status.metadata().namespace_() != expected_cfg.metadata().namespace_() ||
+      status.metadata().name() != expected_cfg.metadata().name() ||
+      status.metadata().uid() != expected_cfg.metadata().uid() ||
+      !ProtoMapContainsAll_(status.labels(), expected_cfg.labels()) ||
+      !ProtoMapContainsAll_(status.annotations(), expected_cfg.annotations())) {
+    if (fail_reason != nullptr) {
+      *fail_reason = "Pod sandbox metadata does not match active pod sandbox";
+    }
+    return false;
+  }
+  const auto status_attempt =
+      ExtractPodAttemptAnnotation_(status.annotations());
+  if (expected_attempt.has_value() != status_attempt.has_value() ||
+      (expected_attempt.has_value() && *expected_attempt != *status_attempt)) {
+    if (fail_reason != nullptr) {
+      *fail_reason = "Pod sandbox metadata does not match active pod attempt";
+    }
+    return false;
+  }
+#pragma push_macro("linux")
+#undef linux
+  if (status.has_linux() && status.linux().has_namespaces() &&
+      status.linux().namespaces().has_options() &&
+      !NamespaceOptionsMatch_(
+          status.linux().namespaces().options(),
+          expected_cfg.linux().security_context().namespace_options(),
+          /*check_target_id=*/false)) {
+#pragma pop_macro("linux")
+    if (fail_reason != nullptr) {
+      *fail_reason = "Pod sandbox metadata does not match active pod sandbox";
+    }
+    return false;
+  }
+  *out_status_attempt = status_attempt;
+  return true;
+}
 
 bool UsesKillWait_(TaskFinalizeCause cause) {
   return cause == TaskFinalizeCause::CANCELLED_BY_USER ||
@@ -143,6 +1873,7 @@ using Common::CgroupManager;
 using Common::kStepRequestCheckIntervalMs;
 
 CraneErrCode StepInstance::Prepare() {
+  prepare_error_reason.clear();
   if (!(IsCalloc() || IsContainer() || IsPod())) {
     auto sh_path =
         g_config.CraneScriptDir /
@@ -154,6 +1885,7 @@ CraneErrCode StepInstance::Prepare() {
     int fd = mkostemp(tmp_path.data(), O_CLOEXEC);
     if (fd == -1) {
       CRANE_ERROR("Failed to create script {}: {}", sh_path, strerror(errno));
+      prepare_error_reason = "Failed to prepare job script on execution node";
       return CraneErrCode::ERR_SYSTEM_ERR;
     }
     absl::Cleanup cleanup = [&] {
@@ -167,6 +1899,7 @@ CraneErrCode StepInstance::Prepare() {
       if (written < 0 && errno == EINTR) continue;
       if (written <= 0) {
         CRANE_ERROR("Failed to write script {}: {}", sh_path, strerror(errno));
+        prepare_error_reason = "Failed to prepare job script on execution node";
         return CraneErrCode::ERR_SYSTEM_ERR;
       }
       remaining.remove_prefix(written);
@@ -174,12 +1907,14 @@ CraneErrCode StepInstance::Prepare() {
     if (gids.empty() || fchown(fd, m_step_to_supv_.uid(), gids[0]) != 0 ||
         fchmod(fd, 0700) != 0) {
       CRANE_ERROR("Failed to set script ownership/permissions for {}", sh_path);
+      prepare_error_reason = "Failed to prepare job script on execution node";
       return CraneErrCode::ERR_SYSTEM_ERR;
     }
     int close_result = close(fd);
     fd = -1;
     if (close_result != 0 || rename(tmp_path.c_str(), sh_path.c_str()) != 0) {
       CRANE_ERROR("Failed to publish script {}: {}", sh_path, strerror(errno));
+      prepare_error_reason = "Failed to prepare job script on execution node";
       return CraneErrCode::ERR_SYSTEM_ERR;
     }
     script_path = sh_path;
@@ -187,6 +1922,7 @@ CraneErrCode StepInstance::Prepare() {
 
   // Init CriClient before preparation
   if ((IsPod() || IsContainer()) && InitCriClient() != CraneErrCode::SUCCESS) {
+    prepare_error_reason = "Container runtime is unavailable on execution node";
     return CraneErrCode::ERR_INVALID_PARAM;
   }
 
@@ -212,6 +1948,7 @@ CraneErrCode StepInstance::Prepare() {
                                                  pwd.Gid(), 0700);
       if (!ok) {
         CRANE_ERROR("Failed to create xauth source file for");
+        prepare_error_reason = "Failed to prepare X11 forwarding";
         return CraneErrCode::ERR_SYSTEM_ERR;
       }
 
@@ -219,12 +1956,15 @@ CraneErrCode StepInstance::Prepare() {
       int xauth_fd = mkstemp(x11_auth_path.data());
       if (xauth_fd == -1) {
         CRANE_ERROR("mkstemp() for xauth file failed: {}\n", strerror(errno));
+        prepare_error_reason = "Failed to prepare X11 forwarding";
         return CraneErrCode::ERR_SYSTEM_ERR;
       }
 
       int ret = fchown(xauth_fd, pwd.Uid(), pwd.Gid());
       if (ret == -1) {
         CRANE_ERROR("fchown() for xauth file failed: {}\n", strerror(errno));
+        close(xauth_fd);
+        prepare_error_reason = "Failed to prepare X11 forwarding";
         return CraneErrCode::ERR_SYSTEM_ERR;
       }
       x11_meta.x11_auth_path = x11_auth_path;
@@ -249,6 +1989,7 @@ CraneErrCode StepInstance::Prepare() {
         // Init() already cleaned up PMIx internals on failure.
         // Reset here so ~PmixServer() does not attempt a second finalize.
         pmix_server.reset();
+        prepare_error_reason = "Failed to initialize PMIx server";
         return CraneErrCode::ERR_PMIX_ERR;
       }
     }
@@ -742,7 +2483,14 @@ void StepInstance::RecordTaskResult(StepStatus new_status, uint32_t exit_code,
   if (result.max_exit_code < exit_code) {
     result.max_exit_code = exit_code;
     result.final_status_on_termination = new_status;
-    result.final_reason_on_termination = reason.value_or("");
+    result.final_reason_on_termination = new_status == StepStatus::Completed
+                                             ? std::string{}
+                                             : reason.value_or("");
+  } else if (result.max_exit_code == exit_code &&
+             new_status != StepStatus::Completed &&
+             result.final_reason_on_termination.empty() && reason.has_value() &&
+             !reason->empty()) {
+    result.final_reason_on_termination = *reason;
   }
   if (new_status != StepStatus::Completed)
     result.final_status_on_termination = new_status;
@@ -826,7 +2574,10 @@ ProcInstance::~ProcInstance() {
 
     // For crun non pty job, close out fd in CforedClient
     // For crun pty job, close tty fd in CforedClient
-    if (crun_meta && !m_parent_step_inst_->pty) close(crun_meta->stdin_write);
+    if (crun_meta && !m_parent_step_inst_->pty && crun_meta->stdin_write >= 0) {
+      close(crun_meta->stdin_write);
+      crun_meta->stdin_write = -1;
+    }
   }
 }
 
@@ -853,16 +2604,14 @@ void ProcInstance::InitEnvMap() {
 
   if (m_parent_step_inst_->IsCrun() &&
       m_parent_step_inst_->GetStep().interactive_meta().mpi() == kMpiTypePmix) {
-    // SetupFork() is called in the forked child process.  On failure use
-    // _exit() rather than abort() to avoid flushing stdio buffers or running
-    // parent-process destructors, and to prevent generating a core dump.
     auto result = m_parent_step_inst_->pmix_server->SetupFork(task_id);
     if (!result) {
       fmt::print(stderr,
                  "[Craned Subprocess] Pmix Server SetupFork() failed for "
                  "task_id={}. Terminating child process.\n",
                  task_id);
-      _exit(EXIT_FAILURE);
+      m_init_env_error_ = "Failed to initialize PMIx task environment";
+      return;
     }
     for (const auto& [k, v] : result.value()) {
       m_env_.insert_or_assign(k, v);
@@ -878,13 +2627,13 @@ std::string ProcInstance::ParseFilePathPattern_(const std::string& pattern,
   if (pattern.empty()) {
     if (is_batch_stdout) {
       std::filesystem::path default_path = cwd;
-
-      // Path ends with a directory, append default stdout/err file name
-      // `Crane-<Job ID>.out` to the path.
-      if (std::filesystem::is_directory(default_path))
+      // Always place the default batch output inside cwd so a missing cwd
+      // never resolves to the missing directory path itself.
+      if (!default_path.empty()) {
         default_path =
             default_path / fmt::format("Crane-{}.out", g_config.JobId);
-      return default_path;
+      }
+      return default_path.string();
     } else
       return "";
   }
@@ -1043,126 +2792,70 @@ CraneExpected<pid_t> ProcInstance::ForkCrunAndInitIOfd_() {
   CRANE_DEBUG("Launch crun task #{} pty: {}", task_id,
               m_parent_step_inst_->pty);
 
-  std::set<int> opened_fd{};
-  const auto open_dev_null = [this]() -> int {
-    int dev_null_fd = open("/dev/null", O_RDWR);
-    if (dev_null_fd == -1) {
-      CRANE_ERROR("[Task #{}] Failed to open /dev/null: {}", task_id,
-                  std::strerror(errno));
-      return -1;
-    }
-    return dev_null_fd;
-  };
-  int stdin_local_fd = -1;
-  int stdout_local_fd = -1;
-  int stderr_local_fd = -1;
+  if (m_parent_step_inst_->pty && m_parent_step_inst_->task_ids.size() > 1) {
+    CRANE_ERROR("Crun pty task with task-per-node >1 not supported.");
+    m_final_info_.reason =
+        "Interactive PTY does not support multiple tasks per node";
+    return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
+  }
 
-  int to_crun_pipe[2];
-  int from_crun_stdout_pipe[2];
-  int from_crun_stderr_pipe[2];
+  std::set<int> opened_fd{};
+  const auto close_opened_fds = [&opened_fd]() {
+    for (int fd : opened_fd) {
+      if (fd >= 0) close(fd);
+    }
+    opened_fd.clear();
+  };
+
+  int to_crun_pipe[2]{-1, -1};
+  int from_crun_stdout_pipe[2]{-1, -1};
+  int from_crun_stderr_pipe[2]{-1, -1};
   int crun_pty_fd = -1;
 
-  int open_mode =
-      GetParentStep().io_meta().open_mode_append() ? O_APPEND : O_TRUNC;
   if (!m_parent_step_inst_->pty) {
+    // Only create IPC pipes for forwarded streams in the privileged parent.
+    // Local user input/output/error files and startup diagnostics are handled
+    // in the forked child strictly after dropping privileges, changing to cwd,
+    // and applying CPU affinity.
     if (meta->fwd_stdin) {
       if (pipe(to_crun_pipe) == -1) {
+        const int err_no = errno;
         CRANE_ERROR("[Task #{}] Failed to create pipe for task io forward: {}",
-                    task_id, std::strerror(errno));
+                    task_id, std::strerror(err_no));
+        m_final_info_.reason = "Failed to initialize task standard input pipe";
+        close_opened_fds();
         return std::unexpected(CraneErrCode::ERR_SYSTEM_ERR);
       }
       opened_fd.insert(to_crun_pipe[0]);
       opened_fd.insert(to_crun_pipe[1]);
-    } else {
-      if (meta->parsed_input_file_pattern.empty()) {
-        int null_fd = open_dev_null();
-        if (null_fd == -1) {
-          return std::unexpected(CraneErrCode::ERR_SYSTEM_ERR);
-        }
-        stdin_local_fd = null_fd;
-      } else {
-        int fd = open(meta->parsed_input_file_pattern.c_str(), O_RDONLY);
-        if (fd == -1) {
-          CRANE_ERROR("[Task #{}] Failed to open input file {}: {}", task_id,
-                      meta->parsed_input_file_pattern, std::strerror(errno));
-          return std::unexpected(CraneErrCode::ERR_SYSTEM_ERR);
-        }
-        stdin_local_fd = fd;
-      }
-      opened_fd.insert(stdin_local_fd);
     }
-
-    if (meta->fwd_stdout) {
-      if (pipe(from_crun_stdout_pipe) == -1) {
-        CRANE_ERROR("[Task #{}] Failed to create pipe for task io forward: {}",
-                    task_id, strerror(errno));
-        for (int fd : opened_fd) {
-          close(fd);
-        }
-        return std::unexpected(CraneErrCode::ERR_SYSTEM_ERR);
-      }
-      opened_fd.insert(from_crun_stdout_pipe[0]);
-      opened_fd.insert(from_crun_stdout_pipe[1]);
-    } else {
-      if (meta->parsed_output_file_pattern.empty()) {
-        int null_fd = open_dev_null();
-        if (null_fd == -1) {
-          return std::unexpected(CraneErrCode::ERR_SYSTEM_ERR);
-        }
-        stdout_local_fd = null_fd;
-      } else {
-        int fd = open(meta->parsed_output_file_pattern.c_str(),
-                      O_RDWR | O_CREAT | open_mode, 0644);
-        if (fd == -1) {
-          CRANE_ERROR("[Task #{}] Failed to open output file {}: {}", task_id,
-                      meta->parsed_output_file_pattern, std::strerror(errno));
-          return std::unexpected(CraneErrCode::ERR_SYSTEM_ERR);
-        }
-        stdout_local_fd = fd;
-      }
-      opened_fd.insert(stdout_local_fd);
-    }
-
     if (meta->fwd_stderr) {
       if (pipe(from_crun_stderr_pipe) == -1) {
+        const int err_no = errno;
         CRANE_ERROR("[Task #{}] Failed to create pipe for task io forward: {}",
-                    task_id, strerror(errno));
-        for (int fd : opened_fd) {
-          close(fd);
-        }
+                    task_id, std::strerror(err_no));
+        m_final_info_.reason = "Failed to initialize task standard error pipe";
+        close_opened_fds();
         return std::unexpected(CraneErrCode::ERR_SYSTEM_ERR);
       }
       opened_fd.insert(from_crun_stderr_pipe[0]);
       opened_fd.insert(from_crun_stderr_pipe[1]);
-    } else {
-      if (meta->parsed_error_file_pattern.empty() &&
-          meta->parsed_output_file_pattern.empty()) {
-        int null_fd = open_dev_null();
-        if (null_fd == -1) {
-          return std::unexpected(CraneErrCode::ERR_SYSTEM_ERR);
-        }
-        stderr_local_fd = null_fd;
-      } else {
-        auto* err_path = meta->parsed_error_file_pattern.empty()
-                             ? &meta->parsed_output_file_pattern
-                             : &meta->parsed_error_file_pattern;
-        int fd = open(err_path->c_str(), O_RDWR | O_CREAT | open_mode, 0644);
-        if (fd == -1) {
-          CRANE_ERROR("[Task #{}] Failed to open err file {}: {}", task_id,
-                      *err_path, std::strerror(errno));
-          return std::unexpected(CraneErrCode::ERR_SYSTEM_ERR);
-        }
-        stderr_local_fd = fd;
+    }
+    if (meta->fwd_stdout) {
+      if (pipe(from_crun_stdout_pipe) == -1) {
+        const int err_no = errno;
+        CRANE_ERROR("[Task #{}] Failed to create pipe for task io forward: {}",
+                    task_id, std::strerror(err_no));
+        m_final_info_.reason = "Failed to initialize task standard output pipe";
+        close_opened_fds();
+        return std::unexpected(CraneErrCode::ERR_SYSTEM_ERR);
       }
-      opened_fd.insert(stderr_local_fd);
+      opened_fd.insert(from_crun_stdout_pipe[0]);
+      opened_fd.insert(from_crun_stdout_pipe[1]);
     }
   }
 
   pid_t pid = -1;
-  if (m_parent_step_inst_->pty && m_parent_step_inst_->task_ids.size() > 1) {
-    CRANE_ERROR("Crun pty task with task-per-node >1 not supported.");
-    return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
-  }
   if (m_parent_step_inst_->pty) {
     struct winsize terminal_size{};
     struct winsize* terminal_size_ptr = nullptr;
@@ -1198,57 +2891,88 @@ CraneExpected<pid_t> ProcInstance::ForkCrunAndInitIOfd_() {
   } else {
     pid = fork();
 
-    if (meta->fwd_stdin) {
-      meta->stdin_write = to_crun_pipe[1];
-      meta->stdin_read = to_crun_pipe[0];
-    } else {
-      meta->stdin_write = -1;
-      meta->stdin_read = stdin_local_fd;
-    }
-    if (meta->fwd_stdout) {
-      meta->stdout_write = from_crun_stdout_pipe[1];
-      meta->stdout_read = from_crun_stdout_pipe[0];
-    } else {
-      meta->stdout_write = stdout_local_fd;
-      meta->stdout_read = -1;
-    }
-
-    if (meta->fwd_stderr) {
-      meta->stderr_write = from_crun_stderr_pipe[1];
-      meta->stderr_read = from_crun_stderr_pipe[0];
-    } else {
-      meta->stderr_write = stderr_local_fd;
-      meta->stderr_read = -1;
-    }
+    meta->stdin_write = meta->fwd_stdin ? to_crun_pipe[1] : -1;
+    meta->stdin_read = meta->fwd_stdin ? to_crun_pipe[0] : -1;
+    meta->stdout_write = meta->fwd_stdout ? from_crun_stdout_pipe[1] : -1;
+    meta->stdout_read = meta->fwd_stdout ? from_crun_stdout_pipe[0] : -1;
+    meta->stderr_write = meta->fwd_stderr ? from_crun_stderr_pipe[1] : -1;
+    meta->stderr_read = meta->fwd_stderr ? from_crun_stderr_pipe[0] : -1;
 
     if (pid == -1) {
-      for (int fd : opened_fd) {
-        close(fd);
-      }
+      close_opened_fds();
+      meta->stdin_write = -1;
+      meta->stdin_read = -1;
+      meta->stdout_write = -1;
+      meta->stdout_read = -1;
+      meta->stderr_write = -1;
+      meta->stderr_read = -1;
     }
   }
 
   return pid;
 }
 
-bool ProcInstance::SetupCrunFwdAtParent_() {
+void ProcInstance::CloseCrunChildPipeEndsInParent_() {
+  auto* meta = GetCrunMeta_();
+  if (meta == nullptr || m_parent_step_inst_->pty) return;
+  // For non-pty tasks, pipe is used for forwarded streams and the child end
+  // should be closed in the parent.
+  if (meta->fwd_stdin && meta->stdin_read >= 0) {
+    close(meta->stdin_read);
+    meta->stdin_read = -1;
+  }
+  if (meta->fwd_stdout && meta->stdout_write >= 0) {
+    close(meta->stdout_write);
+    meta->stdout_write = -1;
+  }
+  if (meta->fwd_stderr && meta->stderr_write >= 0) {
+    close(meta->stderr_write);
+    meta->stderr_write = -1;
+  }
+}
+
+void ProcInstance::DiscardCrunParentPipesOnStartupFailure_() {
+  auto* meta = GetCrunMeta_();
+  if (meta == nullptr || m_parent_step_inst_->pty) return;
+  CloseCrunChildPipeEndsInParent_();
+  if (meta->stdin_write >= 0) {
+    close(meta->stdin_write);
+    meta->stdin_write = -1;
+  }
+  if (meta->stdout_read >= 0) {
+    close(meta->stdout_read);
+    meta->stdout_read = -1;
+  }
+  if (meta->stderr_read >= 0) {
+    close(meta->stderr_read);
+    meta->stderr_read = -1;
+  }
+  if (auto* parent_cfored_client = m_parent_step_inst_->GetCforedClient();
+      parent_cfored_client != nullptr) {
+    (void)parent_cfored_client->InitFwdMetaAndUvStdoutFwdHandler(
+        task_id, /*stdin_write=*/-1, /*stdout_read=*/-1, /*stderr_read=*/-1,
+        /*pty=*/false);
+  }
+}
+
+bool ProcInstance::SetupCrunFwdAtParent_(std::string initial_stdout,
+                                         std::string initial_stderr) {
   auto* meta = GetCrunMeta_();
 
-  if (!m_parent_step_inst_->pty) {
-    // For non-pty tasks, pipe is used for stdin/stdout and one end should be
-    // closed.
-    if (meta->fwd_stdin) close(meta->stdin_read);
-    if (meta->fwd_stdout) close(meta->stdout_write);
-    if (meta->fwd_stderr) close(meta->stderr_write);
-  }
+  CloseCrunChildPipeEndsInParent_();
   // For pty tasks, stdin_read and stdout_write are the same fd and should not
   // be closed.
 
   auto* parent_cfored_client = m_parent_step_inst_->GetCforedClient();
+  if (parent_cfored_client == nullptr) {
+    return !meta->fwd_stdin && !meta->fwd_stdout && !meta->fwd_stderr &&
+           !m_parent_step_inst_->pty;
+  }
 
   auto ok = parent_cfored_client->InitFwdMetaAndUvStdoutFwdHandler(
       task_id, meta->stdin_write, meta->stdout_read, meta->stderr_read,
-      m_parent_step_inst_->pty);
+      m_parent_step_inst_->pty, std::move(initial_stdout),
+      std::move(initial_stderr));
   if (!ok) return false;
   CRANE_INFO("Task #{} fwd ready.", task_id);
   return true;
@@ -1272,7 +2996,13 @@ void ProcInstance::ResetChildProcSigHandler_() {
   signal(SIGCHLD, SIG_DFL);
 }
 
-CraneErrCode ProcInstance::SetChildProcProperty_() {
+CraneErrCode ProcInstance::SetChildProcProperty_(std::string* error_reason,
+                                                 bool* privileges_dropped) {
+  if (privileges_dropped != nullptr) *privileges_dropped = false;
+  auto set_error = [&](std::string msg) {
+    if (error_reason != nullptr) *error_reason = std::move(msg);
+  };
+
   // Reset OOM score adjustment for child process
   std::filesystem::path oom_score_adj_file =
       fmt::format("/proc/{}/oom_score_adj", getpid());
@@ -1290,35 +3020,50 @@ CraneErrCode ProcInstance::SetChildProcProperty_() {
   std::vector<gid_t> gids = m_parent_step_inst_->gids;
   if (gids.empty()) {
     fmt::print(stderr, "[Subprocess] Error: resolved group list is empty\n");
+    set_error("Resolved execution group list is empty");
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
   int rc = setgroups(gids.size(), gids.data());
   if (rc == -1) {
+    const int err_no = errno;
     fmt::print(stderr, "[Subprocess] Error: setgroups() failed: {}\n",
-               strerror(errno));
+               strerror(err_no));
+    set_error(
+        fmt::format("Failed to drop task privileges: {}", strerror(err_no)));
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
   rc = setresgid(gids[0], gids[0], gids[0]);
   if (rc == -1) {
+    const int err_no = errno;
     fmt::print(stderr, "[Subprocess] Error: setegid() failed: {}\n",
-               strerror(errno));
+               strerror(err_no));
+    set_error(
+        fmt::format("Failed to drop task privileges: {}", strerror(err_no)));
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
   rc = setresuid(pwd.Uid(), pwd.Uid(), pwd.Uid());
   if (rc == -1) {
+    const int err_no = errno;
     fmt::print(stderr, "[Subprocess] Error: seteuid() failed: {}\n",
-               strerror(errno));
+               strerror(err_no));
+    set_error(
+        fmt::format("Failed to drop task privileges: {}", strerror(err_no)));
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
+
+  if (privileges_dropped != nullptr) *privileges_dropped = true;
 
   const std::string& cwd = GetParentStep().cwd();
   rc = chdir(cwd.c_str());
   if (rc == -1) {
+    const int err_no = errno;
     fmt::print(stderr, "[Subprocess] Error: chdir to {}. {}\n", cwd.c_str(),
-               strerror(errno));
+               strerror(err_no));
+    set_error(fmt::format("Failed to change working directory '{}': {}", cwd,
+                          strerror(err_no)));
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
@@ -1328,117 +3073,469 @@ CraneErrCode ProcInstance::SetChildProcProperty_() {
   return CraneErrCode::SUCCESS;
 }
 
-CraneErrCode ProcInstance::SetChildProcBatchFd_() {
-  int stdout_fd{-1}, stderr_fd{-1};
+bool ProcInstance::PrecheckChildIoPaths_(std::string* error_reason,
+                                         bool* write_diagnostic) const {
+  auto fail = [&](std::string reason, bool should_write_diag) {
+    if (error_reason != nullptr) *error_reason = std::move(reason);
+    if (write_diagnostic != nullptr) *write_diagnostic = should_write_diag;
+    return false;
+  };
+
+  if (m_parent_step_inst_->IsCrun()) {
+    if (m_parent_step_inst_->pty) return true;
+    const auto* meta = GetCrunMeta_();
+    if (meta == nullptr) return true;
+
+    const bool has_separate_local_stderr =
+        !meta->fwd_stderr && !meta->parsed_error_file_pattern.empty() &&
+        (meta->fwd_stdout ||
+         !SameLocalTargetPath_(meta->parsed_error_file_pattern,
+                               meta->parsed_output_file_pattern));
+
+    int err_no = 0;
+    if (!meta->fwd_stdin) {
+      if (meta->parsed_input_file_pattern.empty()) {
+        if (!PrecheckReadableLocalTarget_("/dev/null", &err_no) ||
+            !PrecheckWritableLocalTarget_("/dev/null", &err_no)) {
+          return fail("Failed to open /dev/null for task input", true);
+        }
+      } else if (!PrecheckReadableLocalTarget_(meta->parsed_input_file_pattern,
+                                               &err_no)) {
+        return fail(
+            fmt::format("Failed to open input file '{}': {}",
+                        meta->parsed_input_file_pattern, strerror(err_no)),
+            true);
+      }
+    }
+
+    if (has_separate_local_stderr &&
+        !PrecheckWritableLocalTarget_(meta->parsed_error_file_pattern,
+                                      &err_no)) {
+      return fail(
+          fmt::format("Failed to open error file '{}': {}",
+                      meta->parsed_error_file_pattern, strerror(err_no)),
+          false);
+    }
+
+    if (!meta->fwd_stdout) {
+      if (meta->parsed_output_file_pattern.empty()) {
+        if (!PrecheckReadableLocalTarget_("/dev/null", &err_no) ||
+            !PrecheckWritableLocalTarget_("/dev/null", &err_no)) {
+          return fail("Failed to open /dev/null for task output", true);
+        }
+      } else if (!PrecheckWritableLocalTarget_(meta->parsed_output_file_pattern,
+                                               &err_no)) {
+        return fail(
+            fmt::format("Failed to open output file '{}': {}",
+                        meta->parsed_output_file_pattern, strerror(err_no)),
+            true);
+      }
+    }
+
+    if (!meta->fwd_stderr && !has_separate_local_stderr) {
+      if (meta->parsed_error_file_pattern.empty() &&
+          meta->parsed_output_file_pattern.empty()) {
+        if (!PrecheckReadableLocalTarget_("/dev/null", &err_no) ||
+            !PrecheckWritableLocalTarget_("/dev/null", &err_no)) {
+          return fail("Failed to open /dev/null for task error", false);
+        }
+      } else if (meta->fwd_stdout) {
+        const std::string& err_path = meta->parsed_error_file_pattern.empty()
+                                          ? meta->parsed_output_file_pattern
+                                          : meta->parsed_error_file_pattern;
+        if (!PrecheckWritableLocalTarget_(err_path, &err_no)) {
+          return fail(fmt::format("Failed to open error file '{}': {}",
+                                  err_path, strerror(err_no)),
+                      false);
+        }
+      }
+    }
+    return true;
+  }
+
+  const auto* meta = dynamic_cast<const BatchInstanceMeta*>(m_meta_.get());
+  if (meta == nullptr) return true;
+
+  const std::string& stdin_file_path = meta->parsed_input_file_pattern;
+  const std::string& stdout_file_path = meta->parsed_output_file_pattern;
+  const std::string& stderr_file_path = meta->parsed_error_file_pattern;
+  const bool has_separate_stderr =
+      !stderr_file_path.empty() &&
+      !SameLocalTargetPath_(stderr_file_path, stdout_file_path);
+
+  int err_no = 0;
+  if (stdin_file_path.empty()) {
+    if (m_parent_step_inst_->IsBatch() &&
+        (!PrecheckReadableLocalTarget_("/dev/null", &err_no) ||
+         !PrecheckWritableLocalTarget_("/dev/null", &err_no))) {
+      return fail(fmt::format("Failed to open /dev/null for stdin: {}",
+                              strerror(err_no)),
+                  true);
+    }
+  } else if (!PrecheckReadableLocalTarget_(stdin_file_path, &err_no)) {
+    return fail(fmt::format("Failed to open input file '{}': {}",
+                            stdin_file_path, strerror(err_no)),
+                true);
+  }
+
+  if (has_separate_stderr &&
+      !PrecheckWritableLocalTarget_(stderr_file_path, &err_no)) {
+    return fail(fmt::format("Failed to open error file '{}': {}",
+                            stderr_file_path, strerror(err_no)),
+                false);
+  }
+
+  if (!PrecheckWritableLocalTarget_(stdout_file_path, &err_no)) {
+    return fail(fmt::format("Failed to open output file '{}': {}",
+                            stdout_file_path, strerror(err_no)),
+                true);
+  }
+
+  return true;
+}
+
+void ProcInstance::WriteChildStartupDiagnostic_(
+    const std::string& reason) const {
+  if (reason.empty()) return;
+  if (m_parent_step_inst_->IsCrun()) {
+    if (m_parent_step_inst_->pty) {
+      WriteDiagnosticLineToFd_(STDERR_FILENO, reason);
+      return;
+    }
+    const auto* meta = GetCrunMeta_();
+    if (meta == nullptr) return;
+    if (meta->fwd_stderr) {
+      // Forwarded startup diagnostics are emitted by the supervisor parent via
+      // CforedClient with is_startup_diagnostic=true after receiving
+      // ChildProcessReady(ok=false), so the submit side never mistakes them for
+      // normal task output and never truncates existing files.
+      return;
+    }
+    AppendDiagnosticToSeparateLocalFile_(meta->parsed_error_file_pattern,
+                                         meta->parsed_output_file_pattern,
+                                         reason);
+    return;
+  }
+
+  const auto* meta = dynamic_cast<const BatchInstanceMeta*>(m_meta_.get());
+  if (meta == nullptr) return;
+  AppendDiagnosticToSeparateLocalFile_(meta->parsed_error_file_pattern,
+                                       meta->parsed_output_file_pattern,
+                                       reason);
+}
+
+CraneErrCode ProcInstance::SetChildProcBatchFd_(std::string* error_reason) {
+  int stdin_fd{-1}, stdout_fd{-1}, stderr_fd{-1};
+  auto close_if_open = [](int& fd) {
+    if (fd >= 0) {
+      close(fd);
+      fd = -1;
+    }
+  };
+  auto fail = [&](std::string reason, int diagnostic_fd) {
+    if (diagnostic_fd >= 0) {
+      WriteDiagnosticLineToFd_(diagnostic_fd, reason);
+    } else {
+      WriteChildStartupDiagnostic_(reason);
+    }
+    if (error_reason != nullptr) *error_reason = std::move(reason);
+    close_if_open(stdin_fd);
+    close_if_open(stdout_fd);
+    close_if_open(stderr_fd);
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  };
 
   auto* meta = dynamic_cast<BatchInstanceMeta*>(m_meta_.get());
   const std::string& stdin_file_path = meta->parsed_input_file_pattern;
   const std::string& stdout_file_path = meta->parsed_output_file_pattern;
   const std::string& stderr_file_path = meta->parsed_error_file_pattern;
 
-  int open_mode =
-      GetParentStep().io_meta().open_mode_append() ? O_APPEND : O_TRUNC;
+  const bool append = GetParentStep().io_meta().open_mode_append();
+  // Open write targets without O_TRUNC first so a subsequent open failure never
+  // discards existing stdout/stderr contents; truncate regular files only once
+  // all pre-launch checks and descriptor opens have succeeded.
+  const int write_flags = O_WRONLY | O_CREAT | (append ? O_APPEND : 0);
+  const bool has_separate_stderr =
+      !stderr_file_path.empty() &&
+      !SameLocalTargetPath_(stderr_file_path, stdout_file_path);
+
   if (stdin_file_path.empty()) {
     // Close stdin for batch tasks.
-
     // If these file descriptors are not closed, a program like mpirun may
     // keep waiting for the input from stdin or other fds and will never
     // end.
     if (m_parent_step_inst_->IsBatch()) {
-      int dev_null_fd = open("/dev/null", O_RDWR);
-      if (dev_null_fd == -1) {
-        fmt::println(stderr, "[Task #{}] Subprocess error: open /dev/null. {}",
-                     task_id, std::strerror(errno));
-        return CraneErrCode::ERR_SYSTEM_ERR;
+      stdin_fd = open("/dev/null", O_RDWR);
+      if (stdin_fd == -1) {
+        const int err_no = errno;
+        return fail(fmt::format("Failed to open /dev/null for stdin: {}",
+                                strerror(err_no)),
+                    -1);
       }
-      if (dup2(dev_null_fd, STDIN_FILENO) == -1) {
-        fmt::println(stderr,
-                     "[Task #{}] Subprocess error: dup2 /dev/null to stdin. {}",
-                     task_id, std::strerror(errno));
-        return CraneErrCode::ERR_SYSTEM_ERR;
-      }
-      fmt::println(stderr, "[Task #{}] Subprocess stdin: dup2 /dev/null",
-                   task_id);
     }
-    fmt::println(stderr, "[Task #{}] Subprocess stdin: closed", task_id);
   } else {
-    int stdin_fd = open(stdin_file_path.c_str(), O_RDONLY);
+    stdin_fd = open(stdin_file_path.c_str(), O_RDONLY);
     if (stdin_fd == -1) {
-      fmt::println(stderr, "[Task #{}] Subprocess error: open stdin: {}. {}\n",
-                   task_id, stdin_file_path, strerror(errno));
-      return CraneErrCode::ERR_SYSTEM_ERR;
+      const int err_no = errno;
+      return fail(fmt::format("Failed to open input file '{}': {}",
+                              stdin_file_path, strerror(err_no)),
+                  -1);
     }
-    fmt::println(stderr, "[Task #{}] Subprocess stdin: {}", task_id,
-                 stdin_file_path);
-    // STDIN -> input file
-    if (dup2(stdin_fd, STDIN_FILENO) == -1) {
-      fmt::println(stderr,
-                   "[Task #{}] Subprocess error: dup2 stdin file to stdin. {}",
-                   task_id, strerror(errno));
+  }
+
+  // Open an explicitly configured separate error file before stdout so an
+  // invalid error path fails before creating/touching stdout, while a valid
+  // error file can capture diagnostics (without truncation) if stdout fails.
+  if (has_separate_stderr) {
+    stderr_fd = open(stderr_file_path.c_str(), write_flags, 0644);
+    if (stderr_fd == -1) {
+      const int err_no = errno;
+      if (error_reason != nullptr) {
+        *error_reason = fmt::format("Failed to open error file '{}': {}",
+                                    stderr_file_path, strerror(err_no));
+      }
+      close_if_open(stdin_fd);
       return CraneErrCode::ERR_SYSTEM_ERR;
     }
   }
 
-  stdout_fd =
-      open(stdout_file_path.c_str(), O_RDWR | O_CREAT | open_mode, 0644);
+  stdout_fd = open(stdout_file_path.c_str(), write_flags, 0644);
   if (stdout_fd == -1) {
-    fmt::println(stderr, "[Task #{}] Subprocess Error: open {}. {}", task_id,
-                 stdout_file_path, strerror(errno));
-    return CraneErrCode::ERR_SYSTEM_ERR;
+    const int err_no = errno;
+    return fail(fmt::format("Failed to open output file '{}': {}",
+                            stdout_file_path, strerror(err_no)),
+                stderr_fd);
+  }
+
+  if (stderr_fd >= 0 && SameOpenFd_(stdout_fd, stderr_fd)) {
+    close_if_open(stderr_fd);
+  }
+
+  if (!append) {
+    std::string trunc_err;
+    int trunc_diag_fd = -1;
+    if (!TruncateConfiguredLocalFiles_(
+            stdout_fd, stdout_file_path, /*truncate_stdout=*/true, stderr_fd,
+            stderr_file_path, /*truncate_stderr=*/stderr_fd >= 0, stderr_fd,
+            &trunc_err, &trunc_diag_fd)) {
+      return fail(std::move(trunc_err), trunc_diag_fd);
+    }
+  }
+
+  const int configured_err_fd = stderr_fd != -1 ? stderr_fd : stdout_fd;
+  if (stdin_fd != -1 && dup2(stdin_fd, STDIN_FILENO) == -1) {
+    const int err_no = errno;
+    return fail(
+        fmt::format("Failed to redirect standard input: {}", strerror(err_no)),
+        configured_err_fd);
   }
   if (dup2(stdout_fd, STDOUT_FILENO) == -1) {
-    fmt::println(stderr,
-                 "[Task #{}] Subprocess error: dup2 stdout file to stdout. {}",
-                 task_id, strerror(errno));
-    return CraneErrCode::ERR_SYSTEM_ERR;
+    const int err_no = errno;
+    return fail(
+        fmt::format("Failed to redirect standard output: {}", strerror(err_no)),
+        configured_err_fd);
   }
-  fmt::println(stderr, "[Task #{}] Subprocess stdout: {}", task_id,
-               stdout_file_path);
+  if (dup2(configured_err_fd, STDERR_FILENO) == -1) {
+    const int err_no = errno;
+    return fail(
+        fmt::format("Failed to redirect standard error: {}", strerror(err_no)),
+        configured_err_fd);
+  }
 
-  if (stderr_file_path.empty()) {
-    fmt::println(stderr, "[Task #{}] Subprocess stderr: {}", task_id,
-                 stdout_file_path);
-    // if stderr file is not set, redirect stderr to stdout
-    if (dup2(stdout_fd, STDERR_FILENO) == -1) {
-      fmt::println(stderr,
-                   "[Task #{}] Subprocess error: dup2 stderr using stdout. {}",
-                   task_id, strerror(errno));
-      return CraneErrCode::ERR_SYSTEM_ERR;
-    }
-  } else {
-    stderr_fd =
-        open(stderr_file_path.c_str(), O_RDWR | O_CREAT | open_mode, 0644);
-    if (stderr_fd == -1) {
-      fmt::println(stderr, "[Task #{}] Subprocess error: open {}. {}", task_id,
-                   stderr_file_path, strerror(errno));
-      return CraneErrCode::ERR_SYSTEM_ERR;
-    }
-    fmt::println(stderr, "[Task #{}] Subprocess stderr: {}", task_id,
-                 stderr_file_path);
-    if (dup2(stderr_fd, STDERR_FILENO) == -1) {
-      fmt::println(
-          stderr, "[Task #{}] Subprocess error: dup2 stderr file to stderr. {}",
-          task_id, strerror(errno));
-      return CraneErrCode::ERR_SYSTEM_ERR;
-    }
-    close(stderr_fd);
-  }
-  close(stdout_fd);
+  if (stdin_fd > STDERR_FILENO) close(stdin_fd);
+  if (stderr_fd > STDERR_FILENO) close(stderr_fd);
+  if (stdout_fd > STDERR_FILENO) close(stdout_fd);
 
   return CraneErrCode::SUCCESS;
 }
 
-void ProcInstance::SetupCrunFwdAtChild_() {
+bool ProcInstance::SetupCrunFwdAtChild_(std::string* error_reason) {
   const auto* meta = GetCrunMeta_();
+  if (m_parent_step_inst_->pty) return true;
 
-  if (!m_parent_step_inst_->pty) {
-    if (dup2(meta->stdin_read, STDIN_FILENO) == -1) std::exit(1);
-    if (dup2(meta->stdout_write, STDOUT_FILENO) == -1) std::exit(1);
-    if (dup2(meta->stderr_write, STDERR_FILENO) == -1) std::exit(1);
-    close(meta->stdin_read);
-    close(meta->stdout_write);
-    close(meta->stderr_write);
+  int stdin_fd = meta->fwd_stdin ? meta->stdin_read : -1;
+  int stdout_fd = meta->fwd_stdout ? meta->stdout_write : -1;
+  int stderr_fd = meta->fwd_stderr ? meta->stderr_write : -1;
+  std::vector<int> locally_opened_fds;
+  auto close_local_fds = [&locally_opened_fds]() {
+    for (int fd : locally_opened_fds) {
+      if (fd >= 0) close(fd);
+    }
+    locally_opened_fds.clear();
+  };
+  auto fail = [&](std::string reason, int diagnostic_fd) {
+    if (diagnostic_fd >= 0) {
+      WriteDiagnosticLineToFd_(diagnostic_fd, reason);
+    } else {
+      WriteChildStartupDiagnostic_(reason);
+    }
+    if (error_reason != nullptr) *error_reason = std::move(reason);
+    close_local_fds();
+    return false;
+  };
+
+  const bool append = GetParentStep().io_meta().open_mode_append();
+  const int write_flags = O_WRONLY | O_CREAT | (append ? O_APPEND : 0);
+  bool has_separate_local_stderr =
+      !meta->fwd_stderr && !meta->parsed_error_file_pattern.empty() &&
+      (meta->fwd_stdout ||
+       !SameLocalTargetPath_(meta->parsed_error_file_pattern,
+                             meta->parsed_output_file_pattern));
+
+  if (!meta->fwd_stdin) {
+    if (meta->parsed_input_file_pattern.empty()) {
+      stdin_fd = open("/dev/null", O_RDWR);
+      if (stdin_fd == -1) {
+        return fail("Failed to open /dev/null for task input", -1);
+      }
+    } else {
+      stdin_fd = open(meta->parsed_input_file_pattern.c_str(), O_RDONLY);
+      if (stdin_fd == -1) {
+        const int err_no = errno;
+        return fail(
+            fmt::format("Failed to open input file '{}': {}",
+                        meta->parsed_input_file_pattern, strerror(err_no)),
+            -1);
+      }
+    }
+    locally_opened_fds.push_back(stdin_fd);
   }
+
+  // Open an explicitly configured separate local stderr before stdout so an
+  // invalid error path fails before creating/touching stdout, while a valid
+  // separate local stderr can receive diagnostics (without truncation) if
+  // stdout fails to open.
+  if (has_separate_local_stderr) {
+    stderr_fd =
+        open(meta->parsed_error_file_pattern.c_str(), write_flags, 0644);
+    if (stderr_fd == -1) {
+      const int err_no = errno;
+      if (error_reason != nullptr) {
+        *error_reason =
+            fmt::format("Failed to open error file '{}': {}",
+                        meta->parsed_error_file_pattern, strerror(err_no));
+      }
+      close_local_fds();
+      return false;
+    }
+    locally_opened_fds.push_back(stderr_fd);
+  }
+
+  if (!meta->fwd_stdout) {
+    const int local_err_diag_fd = has_separate_local_stderr ? stderr_fd : -1;
+    if (meta->parsed_output_file_pattern.empty()) {
+      stdout_fd = open("/dev/null", O_RDWR);
+      if (stdout_fd == -1) {
+        return fail("Failed to open /dev/null for task output",
+                    local_err_diag_fd);
+      }
+    } else {
+      stdout_fd =
+          open(meta->parsed_output_file_pattern.c_str(), write_flags, 0644);
+      if (stdout_fd == -1) {
+        const int err_no = errno;
+        return fail(
+            fmt::format("Failed to open output file '{}': {}",
+                        meta->parsed_output_file_pattern, strerror(err_no)),
+            local_err_diag_fd);
+      }
+    }
+    locally_opened_fds.push_back(stdout_fd);
+  }
+
+  if (has_separate_local_stderr && !meta->fwd_stdout && stdout_fd >= 0 &&
+      stderr_fd >= 0 && SameOpenFd_(stdout_fd, stderr_fd)) {
+    // Both paths resolved to the same inode; share one open file description so
+    // stdout and stderr share a single offset and truncate once.
+    auto it = std::find(locally_opened_fds.begin(), locally_opened_fds.end(),
+                        stderr_fd);
+    if (it != locally_opened_fds.end()) locally_opened_fds.erase(it);
+    close(stderr_fd);
+    stderr_fd = dup(stdout_fd);
+    if (stderr_fd == -1) {
+      const int err_no = errno;
+      return fail(fmt::format("Failed to initialize task standard error: {}",
+                              strerror(err_no)),
+                  -1);
+    }
+    locally_opened_fds.push_back(stderr_fd);
+    has_separate_local_stderr = false;
+  }
+
+  if (!meta->fwd_stderr && !has_separate_local_stderr && stderr_fd == -1) {
+    if (meta->parsed_error_file_pattern.empty() &&
+        meta->parsed_output_file_pattern.empty()) {
+      stderr_fd = open("/dev/null", O_RDWR);
+      if (stderr_fd == -1) {
+        return fail("Failed to open /dev/null for task error", -1);
+      }
+      locally_opened_fds.push_back(stderr_fd);
+    } else if (!meta->fwd_stdout && stdout_fd >= 0) {
+      stderr_fd = dup(stdout_fd);
+      if (stderr_fd == -1) {
+        const int err_no = errno;
+        return fail(fmt::format("Failed to initialize task standard error: {}",
+                                strerror(err_no)),
+                    -1);
+      }
+      locally_opened_fds.push_back(stderr_fd);
+    } else {
+      const std::string& err_path = meta->parsed_error_file_pattern.empty()
+                                        ? meta->parsed_output_file_pattern
+                                        : meta->parsed_error_file_pattern;
+      stderr_fd = open(err_path.c_str(), write_flags, 0644);
+      if (stderr_fd == -1) {
+        const int err_no = errno;
+        if (error_reason != nullptr) {
+          *error_reason = fmt::format("Failed to open error file '{}': {}",
+                                      err_path, strerror(err_no));
+        }
+        close_local_fds();
+        return false;
+      }
+      locally_opened_fds.push_back(stderr_fd);
+    }
+  }
+
+  const bool truncate_stdout =
+      !append && !meta->fwd_stdout && !meta->parsed_output_file_pattern.empty();
+  const bool truncate_stderr = !append && has_separate_local_stderr;
+  if (truncate_stdout || truncate_stderr) {
+    std::string trunc_err;
+    int trunc_diag_fd = -1;
+    const int local_err_diag_fd = has_separate_local_stderr ? stderr_fd : -1;
+    if (!TruncateConfiguredLocalFiles_(
+            stdout_fd, meta->parsed_output_file_pattern, truncate_stdout,
+            stderr_fd, meta->parsed_error_file_pattern, truncate_stderr,
+            local_err_diag_fd, &trunc_err, &trunc_diag_fd)) {
+      return fail(std::move(trunc_err), trunc_diag_fd);
+    }
+  }
+
+  const int redirect_diag_fd = has_separate_local_stderr ? stderr_fd : -1;
+  if (dup2(stdin_fd, STDIN_FILENO) == -1) {
+    return fail(
+        fmt::format("Failed to redirect standard input: {}", strerror(errno)),
+        redirect_diag_fd);
+  }
+  if (dup2(stdout_fd, STDOUT_FILENO) == -1) {
+    return fail(
+        fmt::format("Failed to redirect standard output: {}", strerror(errno)),
+        redirect_diag_fd);
+  }
+  if (dup2(stderr_fd, STDERR_FILENO) == -1) {
+    return fail(
+        fmt::format("Failed to redirect standard error: {}", strerror(errno)),
+        redirect_diag_fd);
+  }
+
+  if (stdin_fd > STDERR_FILENO) close(stdin_fd);
+  if (stdout_fd > STDERR_FILENO && stdout_fd != stdin_fd) close(stdout_fd);
+  if (stderr_fd > STDERR_FILENO && stderr_fd != stdin_fd &&
+      stderr_fd != stdout_fd) {
+    close(stderr_fd);
+  }
+  return true;
 }
 
 void ProcInstance::SetupChildProcCrunX11_() {
@@ -1523,7 +3620,7 @@ CraneErrCode ProcInstance::SetChildProcEnv_() const {
 std::vector<std::string> ProcInstance::GetChildProcExecArgv_() const {
   // "bash (--login) -c 'm_executable_ [m_arguments_...]'"
   std::vector<std::string> argv;
-  argv.emplace_back("/bin/bash");
+  argv.emplace_back(m_exec_shell_path_);
   if (GetParentStep().get_user_env()) {
     // Use --login to load user's shell settings
     argv.emplace_back("--login");
@@ -1721,46 +3818,17 @@ CraneErrCode PodInstance::ResolveUserNsMapping_(
   return CraneErrCode::SUCCESS;
 }
 
-void PodInstance::SetPodLabels_(
-    const crane::grpc::PodJobAdditionalMeta& pod_meta, uid_t uid,
-    job_id_t job_id, const std::string& job_name) {
-  m_pod_config_.mutable_labels()->insert(
-      {{std::string(cri::kCriUidKey), std::to_string(uid)},
-       {std::string(cri::kCriJobIdKey), std::to_string(job_id)},
-       {std::string(cri::kCriJobNameKey), job_name}});
-  m_pod_config_.mutable_labels()->insert(pod_meta.labels().begin(),
-                                         pod_meta.labels().end());
-}
-
-void PodInstance::SetPodAnnotations_(
-    const crane::grpc::PodJobAdditionalMeta& pod_meta, uid_t uid,
-    job_id_t job_id, const std::string& job_name, const std::string& hostname) {
-  auto prefix = [](std::string_view key) -> std::string {
-    return std::string(cri::kCriAnnotationPrefix) + std::string(key);
-  };
-
-  std::string fqdn =
-      std::format("{}.{}", hostname, g_config.Container.Dns.ClusterDomain);
-
-  m_pod_config_.mutable_annotations()->insert(
-      {{prefix(cri::kCriUidKey), std::to_string(uid)},
-       {prefix(cri::kCriJobIdKey), std::to_string(job_id)},
-       {prefix(cri::kCriJobNameKey), job_name},
-       {prefix(cri::kCriHostnameKey), hostname},
-       {prefix(cri::kCriFQDNKey), std::move(fqdn)}});
-  m_pod_config_.mutable_annotations()->insert(pod_meta.annotations().begin(),
-                                              pod_meta.annotations().end());
-}
-
-CraneErrCode PodInstance::SetPodSandboxConfig_(
-    const crane::grpc::PodJobAdditionalMeta& pod_meta) {
-  // All steps in a job share the same pod.
+CraneErrCode PodInstance::BuildPodSandboxConfig_(
+    const StepInstance& step_inst,
+    const crane::grpc::PodJobAdditionalMeta& pod_meta,
+    const std::filesystem::path& log_dir,
+    std::optional<std::string_view> pod_attempt,
+    cri::api::PodSandboxConfig* out_config, std::string* error_reason) {
+  out_config->Clear();
   job_id_t job_id = g_config.JobId;
-
   const std::string& job_name = g_config.JobName;
   const std::string& node_name = g_config.CranedIdOfThisNode;
-
-  uid_t uid = m_parent_step_inst_->pwd.Uid();
+  uid_t uid = step_inst.pwd.Uid();
 
   // Generate hash for pod name and uid.
   std::string h16 = MakeHashId_(job_id, job_name, node_name);
@@ -1768,51 +3836,62 @@ CraneErrCode PodInstance::SetPodSandboxConfig_(
   std::string hostname = util::SlugDns1123(
       std::format("job-{}-{}", job_id, node_name), kCriDnsMaxLabelLen);
 
-  // metadata
-  auto* metadata = m_pod_config_.mutable_metadata();
-  // pod name：same as hostname; pod uid: <h16>
+  auto* metadata = out_config->mutable_metadata();
+  metadata->set_namespace_(std::string(cri::kCriDefaultPodNamespace));
   metadata->set_name(hostname);
   metadata->set_uid(std::move(h16));
 
-  // labels
-  SetPodLabels_(pod_meta, uid, job_id, job_name);
+  auto* labels = out_config->mutable_labels();
+  labels->insert({{std::string(cri::kCriDefaultLabel), "true"},
+                  {std::string(cri::kCriUidKey), std::to_string(uid)},
+                  {std::string(cri::kCriJobIdKey), std::to_string(job_id)},
+                  {std::string(cri::kCriJobNameKey), job_name}});
+  labels->insert(pod_meta.labels().begin(), pod_meta.labels().end());
 
-  // annotations
-  SetPodAnnotations_(pod_meta, uid, job_id, job_name, hostname);
+  auto prefix = [](std::string_view key) -> std::string {
+    return std::string(cri::kCriAnnotationPrefix) + std::string(key);
+  };
+  std::string fqdn =
+      std::format("{}.{}", hostname, g_config.Container.Dns.ClusterDomain);
+  auto* annotations = out_config->mutable_annotations();
+  annotations->insert({{prefix(cri::kCriUidKey), std::to_string(uid)},
+                       {prefix(cri::kCriJobIdKey), std::to_string(job_id)},
+                       {prefix(cri::kCriJobNameKey), job_name},
+                       {prefix(cri::kCriHostnameKey), hostname},
+                       {prefix(cri::kCriFQDNKey), std::move(fqdn)}});
+  annotations->insert(pod_meta.annotations().begin(),
+                      pod_meta.annotations().end());
+  if (pod_attempt.has_value() && !pod_attempt->empty()) {
+    (*annotations)[std::string(kPodAttemptAnnotationKey)] =
+        std::string(*pod_attempt);
+  } else {
+    annotations->erase(std::string(kPodAttemptAnnotationKey));
+  }
 
-  auto* dns_config = m_pod_config_.mutable_dns_config();
-  dns_config->clear_servers();
-  dns_config->clear_searches();
-  dns_config->clear_options();
-
-  // User-specified DNS servers are prepended (higher priority)
+  auto* dns_config = out_config->mutable_dns_config();
   for (const auto& s : pod_meta.dns_servers()) dns_config->add_servers(s);
-  // System default DNS servers follow
   for (const auto& s : g_config.Container.Dns.Servers)
     dns_config->add_servers(s);
-
-  // Prepend ClusterDomain as the first search domain
   dns_config->add_searches(g_config.Container.Dns.ClusterDomain);
   for (const auto& s : g_config.Container.Dns.Searches)
     dns_config->add_searches(s);
   for (const auto& s : g_config.Container.Dns.Options)
     dns_config->add_options(s);
 
-  // log directory
-  m_pod_config_.set_log_directory(m_log_dir_);
+  out_config->set_log_directory(log_dir.string());
 
-  // FIXME: This is just a workaround. Let's use job's cgroup before resourceV3
-  // refactoring. Here set cgroup parent to <job_id>/
-  auto* linux_config = m_pod_config_.mutable_linux();
+  auto* linux_config = out_config->mutable_linux();
   linux_config->set_cgroup_parent(std::filesystem::path(g_config.SupvCgroupPath)
                                       .parent_path()
                                       .parent_path()
                                       .string());
 
-  // security context
   auto* sec_ctx = linux_config->mutable_security_context();
-  if (m_parent_step_inst_->gids.empty()) {
+  if (step_inst.gids.empty()) {
     CRANE_ERROR("Container job #{} has no resolved execution groups", job_id);
+    if (error_reason != nullptr) {
+      *error_reason = "Resolved execution group list is empty";
+    }
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
   auto* ns_options = sec_ctx->mutable_namespace_options();
@@ -1824,11 +3903,10 @@ CraneErrCode PodInstance::SetPodSandboxConfig_(
       static_cast<cri::api::NamespaceMode>(pod_meta.namespace_().ipc()));
   ns_options->set_target_id(pod_meta.namespace_().target_id());
 
-  // If network is not host mode, set hostname and port mappings
   if (ns_options->network() != cri::api::NamespaceMode::NODE) {
-    m_pod_config_.set_hostname(std::move(hostname));
+    out_config->set_hostname(std::move(hostname));
     for (const auto& ports : pod_meta.ports()) {
-      auto* p = m_pod_config_.add_port_mappings();
+      auto* p = out_config->add_port_mappings();
       p->set_protocol(static_cast<cri::api::Protocol>(ports.protocol()));
       p->set_host_port(ports.host_port());
       p->set_container_port(ports.container_port());
@@ -1836,53 +3914,95 @@ CraneErrCode PodInstance::SetPodSandboxConfig_(
     }
   }
 
-  // Resolve mappings before checking the requested container identity.
   if (pod_meta.userns()) {
-    if (ResolveUserNsMapping_(m_parent_step_inst_->pwd, sec_ctx) !=
+    if (ResolveUserNsMapping_(step_inst.pwd, sec_ctx) !=
         CraneErrCode::SUCCESS) {
       CRANE_ERROR("Failed to setup userns config for pod of job #{}", job_id);
+      if (error_reason != nullptr) {
+        *error_reason = "Failed to configure container user-namespace mapping";
+      }
       return CraneErrCode::ERR_SYSTEM_ERR;
     }
   }
 
-  auto identity =
-      SetContainerIdentity_(uid, m_parent_step_inst_->gids, pod_meta, sec_ctx);
+  auto identity = SetContainerIdentity_(uid, step_inst.gids, pod_meta, sec_ctx);
   if (!identity) {
     CRANE_ERROR("Invalid container identity for pod #{}: {}", job_id,
                 identity.error());
+    if (error_reason != nullptr) {
+      *error_reason = util::SanitizeStateReason(identity.error());
+    }
     return CraneErrCode::ERR_INVALID_PARAM;
   }
 
   return CraneErrCode::SUCCESS;
 }
 
+CraneErrCode PodInstance::SetPodSandboxConfig_(
+    const crane::grpc::PodJobAdditionalMeta& pod_meta) {
+  m_pod_attempt_id_ = GeneratePodAttemptId_();
+  std::string build_error;
+  const CraneErrCode err =
+      BuildPodSandboxConfig_(*m_parent_step_inst_, pod_meta, m_log_dir_,
+                             m_pod_attempt_id_, &m_pod_config_, &build_error);
+  if (err != CraneErrCode::SUCCESS && !build_error.empty()) {
+    m_final_info_.reason = std::move(build_error);
+  }
+  return err;
+}
+
+PodInstance::~PodInstance() { ReleaseOwnedPodDirFd_(); }
+
+void PodInstance::ReleaseOwnedPodDirFd_() noexcept {
+  if (m_owned_pod_dir_fd_ >= 0) {
+    close(m_owned_pod_dir_fd_);
+    m_owned_pod_dir_fd_ = -1;
+  }
+  m_owns_config_file_ = false;
+  m_owned_config_dev_ = 0;
+  m_owned_config_ino_ = 0;
+  m_owns_lock_file_ = false;
+  m_owned_lock_dev_ = 0;
+  m_owned_lock_ino_ = 0;
+}
+
 CraneErrCode PodInstance::PersistPodSandboxInfo_() {
-  std::ofstream output(m_config_file_,
-                       std::ios::out | std::ios::trunc | std::ios::binary);
-  if (!output) {
-    CRANE_ERROR("Failed to open config file {}: {}", m_config_file_,
-                strerror(errno));
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-  if (!m_pod_config_.SerializeToOstream(&output)) {
-    CRANE_ERROR("Failed to write config to file {}: {}", m_config_file_,
-                strerror(errno));
+  if (m_owned_pod_dir_fd_ < 0 || m_parent_step_inst_->gids.empty()) {
+    CRANE_ERROR("Missing owned pod log directory for job #{}", g_config.JobId);
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
-  m_lock_file_ = m_log_dir_ / std::format(kPodIdLockFilePattern,
-                                          g_config.CranedIdOfThisNode);
-  std::ofstream pid_output(m_lock_file_, std::ios::out | std::ios::trunc);
-  if (!pid_output) {
-    CRANE_WARN("Failed to open pod id file {}: {}", m_lock_file_,
-               strerror(errno));
-    // Not a critical error; container path can still fall back to label query.
-  } else {
-    pid_output << m_pod_id_;
+  std::string serialized_config;
+  if (!m_pod_config_.SerializeToString(&serialized_config)) {
+    CRANE_ERROR("Failed to serialize pod config for job #{}", g_config.JobId);
+    return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
-  CRANE_DEBUG("Pod config saved to {}, id saved to {}", m_config_file_,
-              m_lock_file_);
+  const std::string config_name = m_config_file_.filename().string();
+  const std::string lock_name = m_lock_file_.filename().string();
+  dev_t cfg_dev = 0;
+  ino_t cfg_ino = 0;
+  dev_t lock_dev = 0;
+  ino_t lock_ino = 0;
+  int pub_errno = 0;
+  if (!PublishPodMetadataPairAsJobUser_(
+          m_owned_pod_dir_fd_, config_name, serialized_config, lock_name,
+          m_pod_id_, m_parent_step_inst_->pwd.Uid(), m_parent_step_inst_->gids,
+          m_force_no_linkat_for_test_, &cfg_dev, &cfg_ino, &lock_dev, &lock_ino,
+          &pub_errno)) {
+    CRANE_ERROR("Failed to publish pod metadata pair in {}: {}", m_log_dir_,
+                strerror(pub_errno));
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  m_owns_config_file_ = true;
+  m_owned_config_dev_ = cfg_dev;
+  m_owned_config_ino_ = cfg_ino;
+  m_owns_lock_file_ = true;
+  m_owned_lock_dev_ = lock_dev;
+  m_owned_lock_ino_ = lock_ino;
+
+  CRANE_DEBUG("Pod metadata published in {} for job #{}", m_log_dir_,
+              g_config.JobId);
 
   return CraneErrCode::SUCCESS;
 }
@@ -1893,15 +4013,17 @@ CraneErrCode PodInstance::StopAndRemovePodSandbox_(std::string_view context) {
   auto stop_ret = cri_client->StopPodSandbox(m_pod_id_);
   if (!stop_ret.has_value()) {
     const auto& rich_err = stop_ret.error();
-    CRANE_WARN("Failed to stop pod sandbox {} {} for job #{}: {}", m_pod_id_,
-               context, g_config.JobId, rich_err.description());
+    CRANE_WARN("Failed to stop pod sandbox {} for job #{}: {}", context,
+               g_config.JobId,
+               util::SanitizeStateReason(rich_err.description()));
   }
 
   auto remove_ret = cri_client->RemovePodSandbox(m_pod_id_);
   if (!remove_ret.has_value()) {
     const auto& rich_err = remove_ret.error();
-    CRANE_ERROR("Failed to remove pod sandbox {} {} for job #{}: {}", m_pod_id_,
-                context, g_config.JobId, rich_err.description());
+    CRANE_ERROR("Failed to remove pod sandbox {} for job #{}: {}", context,
+                g_config.JobId,
+                util::SanitizeStateReason(rich_err.description()));
     return rich_err.code();
   }
 
@@ -1909,40 +4031,67 @@ CraneErrCode PodInstance::StopAndRemovePodSandbox_(std::string_view context) {
 }
 
 CraneErrCode PodInstance::Prepare() {
+  ReleaseOwnedPodDirFd_();
   const auto& step_to_supv = m_parent_step_inst_->GetStep();
   const auto* pod_meta =
       step_to_supv.has_pod_meta() ? &step_to_supv.pod_meta() : nullptr;
 
   if (pod_meta == nullptr) {
     CRANE_ERROR("Missing pod meta for container job #{}", g_config.JobId);
+    m_final_info_.reason = "Missing pod configuration";
     return CraneErrCode::ERR_INVALID_PARAM;
   }
-
-  // Generate log pathes
-  m_log_dir_ = std::filesystem::path(step_to_supv.cwd()) /
-               std::format(kPodLogDirPattern, g_config.JobId);
-  m_config_file_ = m_log_dir_ / std::format(kPodConfigFilePattern,
-                                            g_config.CranedIdOfThisNode);
-
-  // Create private directory for container job
-  if (!util::os::CreateFoldersForFileEx(m_config_file_,
-                                        m_parent_step_inst_->pwd.Uid(),
-                                        m_parent_step_inst_->pwd.Gid(), 0700)) {
-    CRANE_ERROR("Failed to create log directory {} for container #{}.{}",
-                m_log_dir_, g_config.JobId, g_config.StepId);
+  if (m_parent_step_inst_->gids.empty()) {
+    CRANE_ERROR("Container job #{} has no resolved execution groups",
+                g_config.JobId);
+    m_final_info_.reason = "Resolved execution group list is empty";
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
-  // If already exists, launch failed.
-  if (std::filesystem::exists(m_config_file_)) {
-    CRANE_ERROR("Pod config file {} already exists for container #{}.{}",
-                m_config_file_, g_config.JobId, g_config.StepId);
+  // Generate log paths without creating directories or marking ownership yet.
+  const std::string log_dir_name =
+      std::format(kPodLogDirPattern, g_config.JobId);
+  const std::string config_name =
+      std::format(kPodConfigFilePattern, g_config.CranedIdOfThisNode);
+  const std::string lock_name =
+      std::format(kPodIdLockFilePattern, g_config.CranedIdOfThisNode);
+  m_log_dir_ = std::filesystem::path(step_to_supv.cwd()) / log_dir_name;
+  m_config_file_ = m_log_dir_ / config_name;
+  m_lock_file_ = m_log_dir_ / lock_name;
+
+  // Validate host working directory and check for pre-existing pod metadata
+  // (.bin or .lock) under the job's effective user and execution groups before
+  // touching the host fs.
+  std::string precheck_error;
+  if (!ValidateHostWorkingDirAndPodMetadataAbsence_(
+          step_to_supv.cwd(), log_dir_name, config_name, lock_name,
+          m_parent_step_inst_->pwd.Uid(), m_parent_step_inst_->gids,
+          &precheck_error)) {
+    CRANE_ERROR("Pod prepare host precheck failed for container #{}.{}: {}",
+                g_config.JobId, g_config.StepId, precheck_error);
+    m_final_info_.reason = std::move(precheck_error);
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
-  // Pod is solely associated with job, not step.
+  // Validate pod configuration before touching the host filesystem.
   if (auto err = SetPodSandboxConfig_(*pod_meta); err != CraneErrCode::SUCCESS)
     return err;
+
+  // Create or verify the private log directory under the job's effective user
+  // and execution groups, retaining the directory fd for ownership-scoped
+  // metadata publication and cleanup.
+  int dir_fd = -1;
+  std::string dir_error;
+  if (!PreparePodLogDirAsJobUser_(step_to_supv.cwd(), log_dir_name, config_name,
+                                  lock_name, m_parent_step_inst_->pwd.Uid(),
+                                  m_parent_step_inst_->gids, &dir_fd,
+                                  &dir_error)) {
+    CRANE_ERROR("Failed to prepare log directory {} for container #{}.{}: {}",
+                m_log_dir_, g_config.JobId, g_config.StepId, dir_error);
+    m_final_info_.reason = std::move(dir_error);
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  m_owned_pod_dir_fd_ = dir_fd;
 
   return CraneErrCode::SUCCESS;
 }
@@ -1953,17 +4102,20 @@ CraneErrCode PodInstance::Spawn() {
   auto pod_id_expt = cri_client->RunPodSandbox(&m_pod_config_);
   if (!pod_id_expt.has_value()) {
     const auto& rich_err = pod_id_expt.error();
+    std::string reason = util::SanitizeStateReason(rich_err.description());
     CRANE_ERROR("Failed to run pod sandbox for container job #{}: {}",
-                g_config.JobId, rich_err.description());
+                g_config.JobId, reason);
+    m_final_info_.reason = std::move(reason);
     return rich_err.code();
   }
 
   m_pod_id_ = std::move(pod_id_expt.value());
-  CRANE_DEBUG("Pod {} created for job #{}", m_pod_id_, g_config.JobId);
+  CRANE_DEBUG("Pod sandbox created for job #{}", g_config.JobId);
 
   if (auto err = PersistPodSandboxInfo_(); err != CraneErrCode::SUCCESS) {
     CRANE_ERROR("Failed to persist pod sandbox config for job #{}",
                 g_config.JobId);
+    m_final_info_.reason = "Failed to persist pod sandbox metadata";
     if (StopAndRemovePodSandbox_("after persist error") ==
         CraneErrCode::SUCCESS) {
       m_pod_id_.clear();
@@ -1982,37 +4134,51 @@ CraneErrCode PodInstance::Kill(int /*signum*/) {
       err != CraneErrCode::SUCCESS)
     return err;
 
-  CRANE_DEBUG("Pod {} stopped for job #{}", m_pod_id_, g_config.JobId);
+  CRANE_DEBUG("Pod sandbox stopped for job #{}", g_config.JobId);
   HandlePodExited();
 
   return CraneErrCode::SUCCESS;
 }
 
 CraneErrCode PodInstance::Cleanup() {
-  g_thread_pool->detach_task([cfg = m_config_file_, lock = m_lock_file_]() {
-    auto remove_if_exists = [](const std::filesystem::path& path,
-                               std::string_view label) {
-      if (path.empty()) {
-        CRANE_TRACE("Pod {} file was never created; skipping cleanup.", label);
-        return;
-      }
+  const int dir_fd = std::exchange(m_owned_pod_dir_fd_, -1);
+  const bool owns_cfg = std::exchange(m_owns_config_file_, false);
+  const dev_t cfg_dev = std::exchange(m_owned_config_dev_, 0);
+  const ino_t cfg_ino = std::exchange(m_owned_config_ino_, 0);
+  const bool owns_lock = std::exchange(m_owns_lock_file_, false);
+  const dev_t lock_dev = std::exchange(m_owned_lock_dev_, 0);
+  const ino_t lock_ino = std::exchange(m_owned_lock_ino_, 0);
+  const std::string cfg_name =
+      owns_cfg ? m_config_file_.filename().string() : std::string{};
+  const std::string lock_name =
+      owns_lock ? m_lock_file_.filename().string() : std::string{};
 
-      std::error_code ec;
-      bool removed = std::filesystem::remove(path, ec);
-      if (removed) return;
+  const uid_t job_uid = m_parent_step_inst_->pwd.Uid();
+  const std::vector<gid_t> job_gids = m_parent_step_inst_->gids;
+  if (dir_fd < 0 || (!owns_cfg && !owns_lock) || job_gids.empty()) {
+    if (dir_fd >= 0) close(dir_fd);
+    CRANE_TRACE(
+        "No pod metadata owned by this attempt; skipping metadata cleanup.");
+    return CraneErrCode::SUCCESS;
+  }
 
-      if (ec) {
-        CRANE_ERROR("Failed to remove pod {} file {}: {}", label, path,
-                    ec.message());
-      } else {
-        CRANE_TRACE("Pod {} file {} already absent during cleanup.", label,
-                    path);
-      }
-    };
+  auto cleanup_task = [dir_fd, owns_cfg, cfg_name, cfg_dev, cfg_ino, owns_lock,
+                       lock_name, lock_dev, lock_ino, job_uid, job_gids]() {
+    int unlink_errno = 0;
+    if (!UnlinkPodMetadataAsJobUser_(
+            dir_fd, owns_cfg, cfg_name, cfg_dev, cfg_ino, owns_lock, lock_name,
+            lock_dev, lock_ino, job_uid, job_gids, &unlink_errno)) {
+      CRANE_ERROR("Failed to remove pod metadata under job identity: {}",
+                  strerror(unlink_errno));
+    }
+    close(dir_fd);
+  };
 
-    remove_if_exists(cfg, "config");
-    remove_if_exists(lock, "lock");
-  });
+  if (g_thread_pool != nullptr) {
+    g_thread_pool->detach_task(std::move(cleanup_task));
+  } else {
+    cleanup_task();
+  }
 
   return CraneErrCode::SUCCESS;
 }
@@ -2031,6 +4197,44 @@ const TaskExitInfo& PodInstance::HandlePodExited() {
   return m_final_info_.raw_exit.value();
 }
 
+ContainerInstance::~ContainerInstance() { ReleaseAllLogFileHolds_(); }
+
+void ContainerInstance::ReleaseLogRollbackHold_() noexcept {
+  if (m_created_log_dir_fd_ >= 0) {
+    close(m_created_log_dir_fd_);
+    m_created_log_dir_fd_ = -1;
+  }
+  m_created_log_by_this_attempt_ = false;
+  m_created_log_flock_ok_ = false;
+  m_created_log_name_.clear();
+  m_created_log_dev_ = 0;
+  m_created_log_ino_ = 0;
+}
+
+void ContainerInstance::ReleaseAllLogFileHolds_() noexcept {
+  if (m_held_log_fd_ >= 0) {
+    close(m_held_log_fd_);
+    m_held_log_fd_ = -1;
+  }
+  ReleaseLogRollbackHold_();
+}
+
+void ContainerInstance::RemoveCreatedEmptyLogFile_() noexcept {
+  if (!m_created_log_by_this_attempt_ || !m_created_log_flock_ok_ ||
+      m_held_log_fd_ < 0 || m_created_log_dir_fd_ < 0 ||
+      m_created_log_name_.empty() || m_parent_step_inst_ == nullptr ||
+      m_parent_step_inst_->gids.empty()) {
+    ReleaseAllLogFileHolds_();
+    return;
+  }
+
+  (void)UnlinkCreatedEmptyLogFileAsJobUser_(
+      m_created_log_dir_fd_, m_held_log_fd_, m_created_log_name_,
+      m_created_log_dev_, m_created_log_ino_, m_parent_step_inst_->pwd.Uid(),
+      m_parent_step_inst_->gids);
+  ReleaseAllLogFileHolds_();
+}
+
 void ContainerInstance::InitEnvMap() {
   ITaskInstance::InitEnvMap();
   if (!GetParentStep().has_container_meta()) return;
@@ -2041,6 +4245,7 @@ void ContainerInstance::InitEnvMap() {
 }
 
 CraneErrCode ContainerInstance::Prepare() {
+  ReleaseAllLogFileHolds_();
   const auto& step_to_supv = m_parent_step_inst_->GetStep();
   const auto* pod_meta =
       step_to_supv.has_pod_meta() ? &step_to_supv.pod_meta() : nullptr;
@@ -2052,75 +4257,138 @@ CraneErrCode ContainerInstance::Prepare() {
 
   if (ca_meta == nullptr) {
     CRANE_ERROR("Missing container meta for container job #{}", g_config.JobId);
+    m_final_info_.reason = "Missing container configuration";
     return CraneErrCode::ERR_INVALID_PARAM;
   }
+  if (pod_meta == nullptr) {
+    CRANE_ERROR("Missing pod meta for container step #{}.{}", g_config.JobId,
+                g_config.StepId);
+    m_final_info_.reason = "Missing pod configuration";
+    return CraneErrCode::ERR_INVALID_PARAM;
+  }
+  if (m_parent_step_inst_->gids.empty()) {
+    CRANE_ERROR("Container step #{}.{} has no resolved execution groups",
+                g_config.JobId, g_config.StepId);
+    m_final_info_.reason = "Resolved execution group list is empty";
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  if (step_to_supv.cwd().empty()) {
+    CRANE_ERROR("Empty working directory for container #{}.{}", g_config.JobId,
+                g_config.StepId);
+    m_final_info_.reason = "Working directory is empty";
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
 
-  // Generate log pathes
+  // Generate log paths
   // NOTE：These should be consistent with ccon CLI.
-  m_log_dir_ = std::filesystem::path(step_to_supv.cwd()) /
-               std::format(PodInstance::kPodLogDirPattern, g_config.JobId);
-  m_log_file_ =
-      m_log_dir_ / std::format(kContainerLogFilePattern, g_config.StepId,
-                               g_config.CranedIdOfThisNode);
+  const std::string log_dir_name =
+      std::format(PodInstance::kPodLogDirPattern, g_config.JobId);
+  const std::string log_name = std::format(
+      kContainerLogFilePattern, g_config.StepId, g_config.CranedIdOfThisNode);
+  m_log_dir_ = std::filesystem::path(step_to_supv.cwd()) / log_dir_name;
+  m_log_file_ = m_log_dir_ / log_name;
 
-  // Create private directory for container job
-  if (!util::os::CreateFoldersForFileEx(m_log_file_,
-                                        m_parent_step_inst_->pwd.Uid(),
-                                        m_parent_step_inst_->pwd.Gid(), 0700)) {
-    CRANE_ERROR("Failed to create log directory {} for container #{}.{}",
-                m_log_file_, g_config.JobId, g_config.StepId);
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-
-  // Create the log file before container runtime and chmod/chown it,
-  // so the log file is always owned by the user, not root.
-  std::ofstream(m_log_file_).close();
-  if (chmod(m_log_file_.c_str(), 0600) != 0) {
-    CRANE_ERROR("Failed to chmod log file {}", m_log_file_);
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-  if (chown(m_log_file_.c_str(), m_parent_step_inst_->pwd.Uid(),
-            m_parent_step_inst_->pwd.Gid()) != 0) {
-    CRANE_ERROR("Failed to chown log file {}", m_log_file_);
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-
+  // Verify host cwd, pod sandbox metadata (under job identity), pull image,
+  // and validate container config (mounts, identity) BEFORE creating or
+  // touching the user log file so pre-launch failures do not create empty logs
+  // or alter existing retry logs.
   if (auto err = LoadPodSandboxInfo_(pod_meta); err != CraneErrCode::SUCCESS)
     return err;
 
   // Pull image according to pull policy
-  auto image_id_opt = cri_client->PullImage(
+  auto image_id_expt = cri_client->PullImage(
       ca_meta->image().image(), ca_meta->image().username(),
       ca_meta->image().password(), ca_meta->image().pull_policy());
 
-  if (!image_id_opt.has_value()) {
-    CRANE_ERROR("Failed to pull image {} for container step #{}.{}",
-                ca_meta->image().image(), g_config.JobId, g_config.StepId);
+  if (!image_id_expt.has_value()) {
+    const auto& rich_err = image_id_expt.error();
+    std::string reason = util::SanitizeStateReason(rich_err.description());
+    CRANE_ERROR("Failed to pull image for container step #{}.{}: {}",
+                g_config.JobId, g_config.StepId, reason);
+    m_final_info_.reason = std::move(reason);
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
-  m_image_id_ = std::move(image_id_opt.value());
+  m_image_id_ = std::move(image_id_expt.value());
 
   // Prepare environment variables, will be used in SetContainerConfig_
   InitEnvMap();
 
-  // Create the container but not start here
+  // Build and validate container config before creating/touching the log file.
   if (auto err = SetContainerConfig_(*ca_meta, pod_meta);
       err != CraneErrCode::SUCCESS)
     return err;
+
+  // Prepare the host container log directory and file strictly under the job's
+  // effective UID and authorized execution groups. Newly created logs use mode
+  // 0600 and effective GID gids[0]; pre-existing retry logs preserve their
+  // content, permissions, and group ownership. Both hold a shared flock so
+  // concurrent attempts cannot unlink an active empty log.
+  int dir_fd = -1;
+  int log_fd = -1;
+  JobFsResult log_res{};
+  if (!PrepareContainerLogFileAsJobUser_(
+          step_to_supv.cwd(), log_dir_name, log_name,
+          m_parent_step_inst_->pwd.Uid(), m_parent_step_inst_->gids, &dir_fd,
+          &log_fd, &log_res)) {
+    switch (log_res.stage) {
+    case JobFsStage::kCwdOpen:
+      m_final_info_.reason =
+          FormatCwdOpenError_(step_to_supv.cwd(), log_res.err_no);
+      break;
+    case JobFsStage::kLogDirOwner:
+      m_final_info_.reason =
+          "Failed to prepare container log directory: unexpected directory "
+          "owner";
+      break;
+    case JobFsStage::kLogDirCreate:
+    case JobFsStage::kLogDirOpen:
+      m_final_info_.reason =
+          fmt::format("Failed to create container log directory '{}': {}",
+                      m_log_dir_.string(), strerror(log_res.err_no));
+      break;
+    case JobFsStage::kLogFileOwner:
+      m_final_info_.reason =
+          "Failed to prepare container log file: unexpected file owner";
+      break;
+    default:
+      m_final_info_.reason =
+          fmt::format("Failed to prepare container log file: {}",
+                      strerror(log_res.err_no != 0 ? log_res.err_no : EIO));
+      break;
+    }
+    CRANE_ERROR("Failed to prepare container log {} for #{}.{}: {}",
+                m_log_file_, g_config.JobId, g_config.StepId,
+                *m_final_info_.reason);
+    m_bindfs_mounts_.clear();
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+
+  m_held_log_fd_ = log_fd;
+  if (log_res.created) {
+    m_created_log_dir_fd_ = dir_fd;
+    m_created_log_by_this_attempt_ = true;
+    m_created_log_flock_ok_ = log_res.flock_ok;
+    m_created_log_name_ = log_name;
+    m_created_log_dev_ = log_res.dev;
+    m_created_log_ino_ = log_res.ino;
+  }
+
   auto container_id_expt = cri_client->CreateContainer(m_pod_id_, m_pod_config_,
                                                        &m_container_config_);
   if (!container_id_expt.has_value()) {
     const auto& rich_err = container_id_expt.error();
+    std::string reason = util::SanitizeStateReason(rich_err.description());
     CRANE_ERROR("Failed to create container for #{}.{}: {}", g_config.JobId,
-                g_config.StepId, rich_err.description());
+                g_config.StepId, reason);
+    m_final_info_.reason = std::move(reason);
     m_bindfs_mounts_.clear();
+    RemoveCreatedEmptyLogFile_();
     return rich_err.code();
   }
 
   m_container_id_ = std::move(container_id_expt.value());
-  CRANE_DEBUG("Container {} created for #{}.{}", m_container_id_,
-              g_config.JobId, g_config.StepId);
+  CRANE_DEBUG("Container created for #{}.{}", g_config.JobId, g_config.StepId);
   return CraneErrCode::SUCCESS;
 }
 
@@ -2145,7 +4413,10 @@ CraneErrCode ContainerInstance::Spawn() {
                   cri::api::ContainerEventType::CONTAINER_DELETED_EVENT)
             return;
 
-          CRANE_TRACE("Received CRI event: {}", ev.ShortDebugString());
+          CRANE_TRACE(
+              "Received CRI event: type={}, container_statuses={}",
+              cri::api::ContainerEventType_Name(ev.container_event_type()),
+              ev.containers_statuses_size());
 
           auto changes =
               ev.containers_statuses() |
@@ -2168,10 +4439,17 @@ CraneErrCode ContainerInstance::Spawn() {
   auto ret = cri_client->StartContainer(m_container_id_);
   if (!ret.has_value()) {
     const auto& rich_err = ret.error();
+    std::string reason = util::SanitizeStateReason(rich_err.description());
     CRANE_ERROR("Failed to start container for #{}.{}: {}", job_id, step_id,
-                rich_err.description());
+                reason);
+    m_final_info_.reason = std::move(reason);
+    RemoveCreatedEmptyLogFile_();
     return rich_err.code();
   }
+  // Keep m_held_log_fd_ (holding LOCK_SH) open until container teardown so no
+  // stale rollback can unlink an active empty log, while dropping rollback
+  // state now that startup succeeded.
+  ReleaseLogRollbackHold_();
 
   return CraneErrCode::SUCCESS;
 }
@@ -2192,8 +4470,9 @@ CraneErrCode ContainerInstance::Kill(int signum) {
     auto stop_ret = cri_client->StopContainer(m_container_id_, timeout);
     if (!stop_ret.has_value()) {
       const auto& rich_err = stop_ret.error();
-      CRANE_ERROR("Failed to stop container {}: {}", m_container_id_,
-                  rich_err.description());
+      CRANE_ERROR("Failed to stop container for #{}.{}: {}", g_config.JobId,
+                  g_config.StepId,
+                  util::SanitizeStateReason(rich_err.description()));
       // Try best effort to remove container, continue even if stopping fails.
     } else {
       m_container_stopped_ = true;
@@ -2204,18 +4483,22 @@ CraneErrCode ContainerInstance::Kill(int signum) {
   auto remove_ret = cri_client->RemoveContainer(m_container_id_);
   if (!remove_ret.has_value()) {
     const auto& rich_err = remove_ret.error();
-    CRANE_ERROR("Failed to remove container {}: {}", m_container_id_,
-                rich_err.description());
+    CRANE_ERROR("Failed to remove container for #{}.{}: {}", g_config.JobId,
+                g_config.StepId,
+                util::SanitizeStateReason(rich_err.description()));
     return rich_err.code();
   }
   m_container_removed_ = true;
+  ReleaseAllLogFileHolds_();
 
   return CraneErrCode::SUCCESS;
 }
 
 CraneErrCode ContainerInstance::Cleanup() {
   // Do not grant another grace period when retrying failed termination.
-  return Kill(SIGKILL);
+  const CraneErrCode err = Kill(SIGKILL);
+  ReleaseAllLogFileHolds_();
+  return err;
 }
 
 const TaskExitInfo& ContainerInstance::HandleContainerExited(
@@ -2231,91 +4514,241 @@ const TaskExitInfo& ContainerInstance::HandleContainerExited(
 
 CraneErrCode ContainerInstance::LoadPodSandboxInfo_(
     const crane::grpc::PodJobAdditionalMeta* pod_meta) {
-  using cri::kCriDefaultLabel;
-  using cri::kCriJobIdKey;
-  using cri::kCriJobNameKey;
-  using cri::kCriUidKey;
-
   auto* cri_client = m_parent_step_inst_->GetCriClient();
-  auto pod_config_file =
-      m_log_dir_ / std::format(PodInstance::kPodConfigFilePattern,
-                               g_config.CranedIdOfThisNode);
-  if (!std::filesystem::exists(pod_config_file)) {
-    CRANE_ERROR("Pod config file {} does not exist for container #{}.{}",
-                pod_config_file, g_config.JobId, g_config.StepId);
-    return CraneErrCode::ERR_SYSTEM_ERR;
+  const auto& step_to_supv = m_parent_step_inst_->GetStep();
+  if (pod_meta == nullptr) {
+    m_final_info_.reason = "Missing pod configuration";
+    return CraneErrCode::ERR_INVALID_PARAM;
   }
 
-  std::ifstream input(pod_config_file, std::ios::in | std::ios::binary);
-  if (!input) {
-    CRANE_ERROR("Failed to open pod config file {}: {}", pod_config_file,
-                strerror(errno));
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-  if (!m_pod_config_.ParseFromIstream(&input)) {
-    CRANE_ERROR("Failed to parse pod config from file {}", pod_config_file);
-    return CraneErrCode::ERR_SYSTEM_ERR;
+  // Build the authoritative PodSandboxConfig from trusted supervisor inputs so
+  // user-writable host metadata files can never alter CRI sandbox config.
+  cri::api::PodSandboxConfig expected_pod_config;
+  std::string build_error;
+  if (const CraneErrCode err = PodInstance::BuildPodSandboxConfig_(
+          *m_parent_step_inst_, *pod_meta, m_log_dir_,
+          /*pod_attempt=*/std::nullopt, &expected_pod_config, &build_error);
+      err != CraneErrCode::SUCCESS) {
+    if (!build_error.empty()) m_final_info_.reason = std::move(build_error);
+    return err;
   }
 
-  auto lock_file = m_log_dir_ / std::format(PodInstance::kPodIdLockFilePattern,
+  const std::string log_dir_name =
+      std::format(PodInstance::kPodLogDirPattern, g_config.JobId);
+  const std::string config_name = std::format(
+      PodInstance::kPodConfigFilePattern, g_config.CranedIdOfThisNode);
+  const std::string lock_name = std::format(PodInstance::kPodIdLockFilePattern,
                                             g_config.CranedIdOfThisNode);
+  auto pod_config_file = m_log_dir_ / config_name;
+  auto lock_file = m_log_dir_ / lock_name;
+
+  int config_fd = -1;
+  int lock_fd = -1;
+  JobFsResult meta_res{};
+  if (!ReadPodMetadataFilesAsJobUser_(
+          step_to_supv.cwd(), log_dir_name, config_name, lock_name,
+          m_parent_step_inst_->pwd.Uid(), m_parent_step_inst_->gids, &config_fd,
+          &lock_fd, &meta_res)) {
+    if (meta_res.stage == JobFsStage::kCwdOpen) {
+      m_final_info_.reason =
+          FormatCwdOpenError_(step_to_supv.cwd(), meta_res.err_no);
+    } else if (meta_res.stage == JobFsStage::kLogDirOwner ||
+               meta_res.stage == JobFsStage::kConfigOwner ||
+               meta_res.stage == JobFsStage::kLockOwner) {
+      m_final_info_.reason =
+          "Failed to read pod sandbox metadata: unexpected file owner";
+    } else if (meta_res.err_no == ENOENT) {
+      m_final_info_.reason = "Pod sandbox metadata not found";
+    } else {
+      m_final_info_.reason = "Failed to read pod sandbox metadata";
+    }
+    CRANE_ERROR("Failed to open pod config file {} for container #{}.{}: {}",
+                pod_config_file, g_config.JobId, g_config.StepId,
+                *m_final_info_.reason);
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+
+  constexpr size_t kMaxPodMetadataBytes = 16 * 1024 * 1024;
+  std::string config_bytes;
+  const bool read_cfg_ok =
+      ReadAllFd_(config_fd, &config_bytes, kMaxPodMetadataBytes);
+  const int read_cfg_errno = errno;
+  close(config_fd);
+  if (!read_cfg_ok) {
+    if (lock_fd >= 0) close(lock_fd);
+    CRANE_ERROR("Failed to read pod config file {}: {}", pod_config_file,
+                strerror(read_cfg_errno));
+    m_final_info_.reason = "Failed to read pod sandbox metadata";
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  cri::api::PodSandboxConfig disk_pod_config;
+  if (!disk_pod_config.ParseFromString(config_bytes)) {
+    if (lock_fd >= 0) close(lock_fd);
+    CRANE_ERROR("Failed to parse pod config from file {}", pod_config_file);
+    m_final_info_.reason = "Invalid pod sandbox metadata";
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+
+  std::optional<std::string> disk_attempt;
+  if (!VerifyDiskPodConfigMatchesTrusted_(disk_pod_config, expected_pod_config,
+                                          &disk_attempt)) {
+    if (lock_fd >= 0) close(lock_fd);
+    CRANE_ERROR(
+        "Pod config file {} does not match trusted job config for #{}.{}",
+        pod_config_file, g_config.JobId, g_config.StepId);
+    m_final_info_.reason =
+        "Pod sandbox metadata does not match job configuration";
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
 
   std::string pod_id;
-  if (std::filesystem::exists(lock_file)) {
-    std::ifstream pid_input(lock_file);
-    if (!pid_input) {
-      CRANE_WARN("Failed to open pod id file {}: {}", lock_file,
-                 strerror(errno));
-    } else if (!(pid_input >> pod_id)) {
-      CRANE_WARN("Pod id file {} is empty for container #{}.{}", lock_file,
-                 g_config.JobId, g_config.StepId);
+  if (lock_fd >= 0) {
+    std::string lock_bytes;
+    if (!ReadAllFd_(lock_fd, &lock_bytes, 4096)) {
+      close(lock_fd);
+      CRANE_ERROR("Failed to read pod id file {}: {}", lock_file,
+                  strerror(errno));
+      m_final_info_.reason = "Failed to read pod sandbox metadata";
+      return CraneErrCode::ERR_SYSTEM_ERR;
+    }
+    close(lock_fd);
+    std::istringstream pid_input(lock_bytes);
+    std::string extra_token;
+    if (!(pid_input >> pod_id) || (pid_input >> extra_token)) {
+      CRANE_WARN("Pod id file {} is empty or malformed for container #{}.{}",
+                 lock_file, g_config.JobId, g_config.StepId);
       pod_id.clear();
     } else {
-      CRANE_DEBUG("Read pod id {} from lock file {}", pod_id, lock_file);
+      CRANE_DEBUG("Loaded pod sandbox metadata lock file {} for #{}.{}",
+                  lock_file, g_config.JobId, g_config.StepId);
     }
   }
 
+  std::unordered_map<std::string, std::string> label_selector(
+      expected_pod_config.labels().begin(), expected_pod_config.labels().end());
+
+  std::optional<std::vector<cri::api::PodSandbox>> listed_sandboxes;
   if (pod_id.empty()) {
-    std::unordered_map<std::string, std::string> label_selector{
-        {std::string(kCriDefaultLabel), "true"},
-        {std::string(kCriJobIdKey), std::to_string(g_config.JobId)},
-        {std::string(kCriUidKey),
-         std::to_string(m_parent_step_inst_->pwd.Uid())},
-        {std::string(kCriJobNameKey), g_config.JobName}};
-
-    if (pod_meta != nullptr) {
-      label_selector.insert(pod_meta->labels().begin(),
-                            pod_meta->labels().end());
-    }
-
-    auto pod_id_expt = cri_client->GetPodSandboxId(label_selector);
-    if (!pod_id_expt.has_value()) {
-      const auto& rich_err = pod_id_expt.error();
+    auto sandboxes_expt = cri_client->ListPodSandbox(label_selector);
+    if (!sandboxes_expt.has_value()) {
+      const auto& rich_err = sandboxes_expt.error();
+      std::string reason = util::SanitizeStateReason(rich_err.description());
       CRANE_ERROR("Failed to find pod sandbox for #{}.{}: {}", g_config.JobId,
-                  g_config.StepId, rich_err.description());
+                  g_config.StepId, reason);
+      m_final_info_.reason = std::move(reason);
       return rich_err.code();
     }
+    listed_sandboxes = std::move(sandboxes_expt.value());
 
-    pod_id = std::move(pod_id_expt.value());
-    CRANE_DEBUG("Resolved pod id {} via label selector for #{}.{}", pod_id,
+    std::vector<std::string> matched_ids;
+    size_t job_ready_count = 0;
+    for (const auto& sb : *listed_sandboxes) {
+      if (PodSandboxMatchesTrustedJob_(sb, expected_pod_config)) {
+        ++job_ready_count;
+      }
+      if (PodSandboxMatchesTrusted_(sb, expected_pod_config, disk_attempt)) {
+        matched_ids.push_back(sb.id());
+      }
+    }
+    if (matched_ids.empty()) {
+      CRANE_ERROR("No matching ready pod sandbox found for #{}.{}",
+                  g_config.JobId, g_config.StepId);
+      m_final_info_.reason =
+          "Failed to locate pod sandbox: pod sandbox unavailable";
+      return CraneErrCode::ERR_CRI_GENERIC;
+    }
+    if (matched_ids.size() > 1 ||
+        (!disk_attempt.has_value() && job_ready_count > 1)) {
+      CRANE_ERROR(
+          "Multiple ({}) ready pod sandboxes matched trusted metadata for "
+          "#{}.{}",
+          !disk_attempt.has_value() ? job_ready_count : matched_ids.size(),
+          g_config.JobId, g_config.StepId);
+      m_final_info_.reason = "Multiple active pod sandboxes match job metadata";
+      return CraneErrCode::ERR_CRI_GENERIC;
+    }
+
+    pod_id = std::move(matched_ids.front());
+    CRANE_DEBUG("Resolved pod sandbox via trusted CRI query for #{}.{}",
                 g_config.JobId, g_config.StepId);
   }
 
   auto status_expt = cri_client->GetPodSandboxStatus(pod_id);
   if (!status_expt.has_value()) {
     const auto& rich_err = status_expt.error();
-    CRANE_ERROR("Failed to get status for pod {}: {}", pod_id,
-                rich_err.description());
+    std::string reason = util::SanitizeStateReason(rich_err.description());
+    CRANE_ERROR("Failed to get pod sandbox status for #{}.{}: {}",
+                g_config.JobId, g_config.StepId, reason);
+    m_final_info_.reason = std::move(reason);
     return rich_err.code();
   }
 
   const auto& status = status_expt.value();
-  if (status.state() != cri::api::PodSandboxState::SANDBOX_READY) {
-    CRANE_ERROR("Pod {} state is {} (expected READY)", pod_id,
-                cri::api::PodSandboxState_Name(status.state()));
+  std::optional<std::string> status_attempt;
+  std::string verify_reason;
+  if (!VerifyPodSandboxStatusMatchesTrusted_(status, pod_id,
+                                             expected_pod_config, disk_attempt,
+                                             &status_attempt, &verify_reason)) {
+    CRANE_ERROR("Pod sandbox verification failed for #{}.{}: {}",
+                g_config.JobId, g_config.StepId, verify_reason);
+    m_final_info_.reason = std::move(verify_reason);
     return CraneErrCode::ERR_CRI_GENERIC;
   }
 
+  if (!disk_attempt.has_value()) {
+    // Legacy pods without a per-attempt annotation cannot disambiguate
+    // multiple Ready sandboxes by attempt ID; require CRI ListPodSandbox to
+    // succeed and report exactly one Ready sandbox for this job (across both
+    // legacy and attempt-tagged sandboxes) whose ID matches pod_id.
+    if (!listed_sandboxes.has_value()) {
+      auto sandboxes_expt = cri_client->ListPodSandbox(label_selector);
+      if (!sandboxes_expt.has_value()) {
+        const auto& rich_err = sandboxes_expt.error();
+        std::string reason = util::SanitizeStateReason(rich_err.description());
+        CRANE_ERROR(
+            "Failed to verify legacy pod sandbox uniqueness for #{}.{}: {}",
+            g_config.JobId, g_config.StepId, reason);
+        m_final_info_.reason = std::move(reason);
+        return rich_err.code();
+      }
+      listed_sandboxes = std::move(sandboxes_expt.value());
+    }
+
+    std::vector<std::string> job_ready_ids;
+    for (const auto& sb : *listed_sandboxes) {
+      if (PodSandboxMatchesTrustedJob_(sb, expected_pod_config)) {
+        job_ready_ids.push_back(sb.id());
+      }
+    }
+    if (job_ready_ids.empty()) {
+      CRANE_ERROR("Legacy pod sandbox not found in CRI list for #{}.{}",
+                  g_config.JobId, g_config.StepId);
+      m_final_info_.reason =
+          "Failed to locate pod sandbox: pod sandbox unavailable";
+      return CraneErrCode::ERR_CRI_GENERIC;
+    }
+    if (job_ready_ids.size() > 1) {
+      CRANE_ERROR(
+          "Multiple ({}) active pod sandboxes matched legacy metadata for "
+          "#{}.{}",
+          job_ready_ids.size(), g_config.JobId, g_config.StepId);
+      m_final_info_.reason = "Multiple active pod sandboxes match job metadata";
+      return CraneErrCode::ERR_CRI_GENERIC;
+    }
+    if (job_ready_ids.front() != pod_id) {
+      CRANE_ERROR("Legacy pod sandbox ID mismatch against CRI list for #{}.{}",
+                  g_config.JobId, g_config.StepId);
+      m_final_info_.reason =
+          "Pod sandbox metadata does not match active pod sandbox";
+      return CraneErrCode::ERR_CRI_GENERIC;
+    }
+  }
+
+  if (status_attempt.has_value()) {
+    (*expected_pod_config.mutable_annotations())[std::string(
+        PodInstance::kPodAttemptAnnotationKey)] = *status_attempt;
+  }
+  m_pod_config_ = std::move(expected_pod_config);
   m_pod_id_ = std::move(pod_id);
   return CraneErrCode::SUCCESS;
 }
@@ -2370,6 +4803,7 @@ CraneErrCode ContainerInstance::SetContainerConfig_(
   if (m_parent_step_inst_->gids.empty()) {
     CRANE_ERROR("Container #{}.{} has no resolved execution groups", job_id,
                 step_id);
+    m_final_info_.reason = "Resolved execution group list is empty";
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
   // Currently we don't support setting namespace mode per container.
@@ -2383,6 +4817,7 @@ CraneErrCode ContainerInstance::SetContainerConfig_(
   if (!identity) {
     CRANE_ERROR("Invalid container identity for container #{}.{}: {}", job_id,
                 step_id, identity.error());
+    m_final_info_.reason = util::SanitizeStateReason(identity.error());
     return CraneErrCode::ERR_INVALID_PARAM;
   }
 
@@ -2401,6 +4836,8 @@ CraneErrCode ContainerInstance::SetContainerConfig_(
     if (!std::filesystem::exists(host_path)) {
       CRANE_ERROR("Mount host path {} does not exist for #{}.{}", host_path,
                   job_id, step_id);
+      m_final_info_.reason = fmt::format(
+          "Container mount path '{}' does not exist", host_path.string());
       return CraneErrCode::ERR_INVALID_PARAM;
     }
 
@@ -2409,6 +4846,9 @@ CraneErrCode ContainerInstance::SetContainerConfig_(
             uid, m_parent_step_inst_->gids.front(), host_path)) {
       CRANE_ERROR("User {} does not have permission to access mount path {}",
                   uid, host_path);
+      m_final_info_.reason =
+          fmt::format("Permission denied accessing container mount path '{}'",
+                      host_path.string());
       return CraneErrCode::ERR_INVALID_PARAM;
     }
 
@@ -2419,6 +4859,9 @@ CraneErrCode ContainerInstance::SetContainerConfig_(
             "Bindfs only supports directory mounts. Host path {} is invalid "
             "for #{}.{}",
             host_path, job_id, step_id);
+        m_final_info_.reason =
+            fmt::format("Container mount path '{}' must be a directory",
+                        host_path.string());
         return CraneErrCode::ERR_INVALID_PARAM;
       }
     }
@@ -2434,6 +4877,8 @@ CraneErrCode ContainerInstance::SetContainerConfig_(
           m_parent_step_inst_->pwd, m_parent_step_inst_->gids.front(),
           &m_container_config_, use_bindfs) != CraneErrCode::SUCCESS) {
     CRANE_ERROR("Failed to apply idmapped mounts for #{}.{}", job_id, step_id);
+    m_final_info_.reason =
+        "Failed to configure container user-namespace mounts";
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
@@ -2515,7 +4960,8 @@ CraneErrCode ContainerInstance::SetupIdMappedBindFs_(
       bindfs_mounts.emplace_back(std::move(mount));
     }
   } catch (const std::exception& e) {
-    CRANE_ERROR("Failed to setup bindfs: {}", e.what());
+    CRANE_ERROR("Failed to setup bindfs: {}",
+                util::SanitizeStateReason(e.what()));
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
@@ -2611,6 +5057,8 @@ CraneErrCode ProcInstance::Prepare() {
   if (auto prepared = PrepareCpuAffinity_(); !prepared) {
     CRANE_ERROR("CPU binding preparation failed for task {}: {}", task_id,
                 prepared.error());
+    m_final_info_.reason =
+        fmt::format("CPU binding failed: {}", prepared.error());
     return CraneErrCode::ERR_INVALID_PARAM;
   }
   // Create cgroup for task.
@@ -2636,6 +5084,7 @@ CraneErrCode ProcInstance::Prepare() {
                  g_config.JobId, g_config.StepId, task_id,
                  static_cast<int>(cg_expt.error()));
       task_cg_span.SetStatus(crane::StatusCode::kError, "task_cgroup_failed");
+      m_final_info_.reason = "Failed to allocate task cgroup";
       return cg_expt.error();
     }
     m_task_cg_ = std::move(cg_expt.value());
@@ -2665,7 +5114,7 @@ CraneErrCode ProcInstance::Prepare() {
       auto [path, fwd] =
           CrunParseFilePattern_(GetParentStep().io_meta().input_file_pattern());
       meta->fwd_stdin = fwd;
-      meta->parsed_output_file_pattern = path;
+      meta->parsed_input_file_pattern = path;
     }
     {
       auto [path, fwd] =
@@ -2720,7 +5169,7 @@ CraneErrCode ProcInstance::Spawn() {
   std::vector<int> from_crun_pipe(2, -1);
 
   // NOLINTNEXTLINE(hicpp-no-array-decay)
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl_sock_pair) != 0) {
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ctrl_sock_pair) != 0) {
     CRANE_ERROR("Failed to create socket pair: {}", strerror(errno));
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
@@ -2728,7 +5177,11 @@ CraneErrCode ProcInstance::Spawn() {
   pid_t child_pid = -1;
   if (m_parent_step_inst_->IsCrun()) {
     auto pid_expt = ForkCrunAndInitIOfd_();
-    if (!pid_expt) return pid_expt.error();
+    if (!pid_expt) {
+      close(ctrl_sock_pair[0]);
+      close(ctrl_sock_pair[1]);
+      return pid_expt.error();
+    }
 
     child_pid = pid_expt.value();
 
@@ -2737,7 +5190,12 @@ CraneErrCode ProcInstance::Spawn() {
   }
 
   if (child_pid == -1) {
-    CRANE_ERROR("fork() failed for task #{}: {}", task_id, strerror(errno));
+    const int err_no = errno;
+    CRANE_ERROR("fork() failed for task #{}: {}", task_id, strerror(err_no));
+    close(ctrl_sock_pair[0]);
+    close(ctrl_sock_pair[1]);
+    m_final_info_.reason =
+        fmt::format("Failed to fork task process: {}", strerror(err_no));
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
@@ -2749,33 +5207,60 @@ CraneErrCode ProcInstance::Spawn() {
     close(ctrl_sock_pair[1]);
 
     bool ok;
-    FileInputStream istream(ctrl_fd);
     FileOutputStream ostream(ctrl_fd);
     CanStartMessage msg;
     ChildProcessReady child_process_ready;
 
-    auto handle_comm_err = [this](std::string msg) {
+    auto handle_comm_err = [this](std::string msg,
+                                  std::optional<uint32_t> startup_exit_code =
+                                      std::nullopt) {
       // Communication failure caused by process crash or grpc error.
-      // Since now the parent cannot ask the child process to commit suicide,
-      // kill child process here and just return.
+      // Since now the parent cannot ask the child process to commit
+      // suicide, kill child process here and just return.
 
       // We must return SUCCESS, as child process will be reaped in SIGCHLD
       // handler and thus only ONE TaskStatusChange will be triggered!
 
       m_final_info_.cause = TaskFinalizeCause::TASK_SPAWN_FAILED;
+      m_final_info_.startup_exit_code = startup_exit_code;
       m_final_info_.reason = std::move(msg);
+    };
+
+    auto fail_crun_startup = [&](std::string final_reason,
+                                 std::optional<uint32_t> startup_exit_code =
+                                     std::nullopt) {
+      if (m_parent_step_inst_->IsCrun() && !m_parent_step_inst_->pty) {
+        // Discard any pre-exec bytes in the pipes and mark streams stopped
+        // so only the tagged startup diagnostic reaches the submit side.
+        DiscardCrunParentPipesOnStartupFailure_();
+        if (const auto* meta = GetCrunMeta_();
+            meta != nullptr && meta->fwd_stderr) {
+          if (auto* cfored = m_parent_step_inst_->GetCforedClient();
+              cfored != nullptr) {
+            cfored->TaskStartupDiagnosticForward(
+                FormatDiagnosticLine_(final_reason));
+          }
+        }
+      }
+      handle_comm_err(std::move(final_reason), startup_exit_code);
+      Kill(SIGKILL);
+      return CraneErrCode::SUCCESS;
     };
 
     bool crun_init_success{true};
     if (m_parent_step_inst_->IsCrun()) {
       if (m_parent_step_inst_->x11) {
-        crun_init_success = SetupCrunFwdAtParent_();
         msg.set_x11_port(m_parent_step_inst_->x11_meta.value().x11_port);
-      } else {
-        crun_init_success = SetupCrunFwdAtParent_();
       }
-
-      CRANE_DEBUG("Task #{} has initialized crun forwarding.", task_id);
+      if (m_parent_step_inst_->pty) {
+        crun_init_success = SetupCrunFwdAtParent_();
+      } else {
+        // Defer attaching non-PTY read ends to CforedClient until execv is
+        // confirmed via FD_CLOEXEC EOF on ctrl_fd, so pre-exec failures never
+        // forward raw stdout/stderr bytes as normal task output.
+        CloseCrunChildPipeEndsInParent_();
+      }
+      CRANE_DEBUG("Task #{} prepared parent crun pipes.", task_id);
     }
 
     CRANE_TRACE("New task #{} is ready. Asking subprocess to execv...",
@@ -2795,49 +5280,241 @@ CraneErrCode ProcInstance::Spawn() {
       CRANE_ERROR("Failed to send ok=true to subprocess {} for task #{}: {}",
                   child_pid, task_id, strerror(ostream.GetErrno()));
       close(ctrl_fd);
-
-      handle_comm_err("Failed to flush message to subprocess");
-      Kill(SIGKILL);
-      return CraneErrCode::SUCCESS;
+      return fail_crun_startup("Failed to flush message to subprocess");
     }
 
-    ok = ParseDelimitedFromZeroCopyStream(&child_process_ready, &istream,
-                                          nullptr);
+    // Message 1 confirms pre-exec setup (cgroup, privileges, cwd, affinity,
+    // task prologs, and I/O redirection). Message 2 must be clean EOF caused
+    // by FD_CLOEXEC closing ctrl_fd on successful execv(); a delimited message
+    // reports execv() failure.
+    // While waiting for ctrl_fd EOF in non-PTY crun mode, also drain
+    // stdout_read/stderr_read into parent buffers so large prolog stdout or
+    // verbose cpu-bind output cannot fill the pipe buffer and deadlock the
+    // child before execv(). Those buffers are forwarded only if execv()
+    // succeeds and discarded on any startup failure.
+    std::string ctrl_bytes;
+    std::string buffered_stdout;
+    std::string buffered_stderr;
+    int ctrl_read_errno = 0;
+    {
+      constexpr size_t kMaxCtrlBytes = 64 * 1024;
+      constexpr size_t kMinStartupPipeBuffer = 8 * 1024 * 1024;
+      constexpr size_t kStartupPipeReadChunk = 64 * 1024;
+      const size_t prolog_script_count =
+          g_config.JobLifecycleHook.TaskPrologs.size() +
+          (GetParentStep().task_prolog().empty() ? 0U : 1U);
+      size_t max_startup_stdout_buffer = kMinStartupPipeBuffer;
+      if (prolog_script_count > 0 &&
+          g_config.JobLifecycleHook.MaxOutputSize > 0) {
+        const uint64_t per_script = g_config.JobLifecycleHook.MaxOutputSize;
+        constexpr size_t kHeadroom = 64 * 1024;
+        if (per_script > (std::numeric_limits<size_t>::max() - kHeadroom) /
+                             prolog_script_count) {
+          max_startup_stdout_buffer = std::numeric_limits<size_t>::max();
+        } else {
+          max_startup_stdout_buffer = std::max<size_t>(
+              kMinStartupPipeBuffer,
+              static_cast<size_t>(prolog_script_count * per_script) +
+                  kHeadroom);
+        }
+      }
+      int poll_stdout_fd = -1;
+      int poll_stderr_fd = -1;
+      if (m_parent_step_inst_->IsCrun() && !m_parent_step_inst_->pty) {
+        if (const auto* meta = GetCrunMeta_(); meta != nullptr) {
+          poll_stdout_fd = meta->stdout_read;
+          poll_stderr_fd = meta->stderr_read;
+          if (poll_stdout_fd >= 0) util::os::SetFdNonBlocking(poll_stdout_fd);
+          if (poll_stderr_fd >= 0) util::os::SetFdNonBlocking(poll_stderr_fd);
+        }
+      }
+      struct pollfd pfds[3]{
+          {.fd = ctrl_fd, .events = POLLIN, .revents = 0},
+          {.fd = poll_stdout_fd, .events = POLLIN, .revents = 0},
+          {.fd = poll_stderr_fd, .events = POLLIN, .revents = 0},
+      };
+      std::vector<char> pipe_buf(kStartupPipeReadChunk);
+      // Read at most one bounded chunk per poll iteration so ctrl_fd is always
+      // serviced promptly, and stop polling (leaving remaining bytes in the
+      // kernel pipe for libuv) once the cap is reached rather than dropping.
+      auto read_one_nonblocking_chunk = [&pipe_buf](int fd, std::string* dst,
+                                                    size_t max_bytes) -> bool {
+        if (dst->size() >= max_bytes) return false;
+        const size_t to_read =
+            std::min(pipe_buf.size(), max_bytes - dst->size());
+        while (true) {
+          const ssize_t n = read(fd, pipe_buf.data(), to_read);
+          if (n > 0) {
+            dst->append(pipe_buf.data(), static_cast<size_t>(n));
+            return dst->size() < max_bytes;
+          }
+          if (n == 0) return false;  // EOF
+          if (errno == EINTR) continue;
+          if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+          return false;
+        }
+      };
+
+      bool ctrl_open = true;
+      while (ctrl_open) {
+        for (auto& pfd : pfds) pfd.revents = 0;
+        const int rc = poll(pfds, 3, -1);
+        if (rc < 0) {
+          if (errno == EINTR) continue;
+          ctrl_read_errno = errno;
+          break;
+        }
+        // Always prioritize ctrl_fd so FD_CLOEXEC EOF on successful execv()
+        // terminates the handshake loop immediately without draining post-exec
+        // user output out of the pipe.
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+          char buf[1024];
+          const ssize_t n = read(ctrl_fd, buf, sizeof(buf));
+          if (n > 0) {
+            if (ctrl_bytes.size() + static_cast<size_t>(n) > kMaxCtrlBytes) {
+              ctrl_read_errno = EMSGSIZE;
+              ctrl_open = false;
+            } else {
+              ctrl_bytes.append(buf, static_cast<size_t>(n));
+            }
+          } else if (n == 0) {
+            ctrl_open = false;
+          } else if (errno != EINTR) {
+            ctrl_read_errno = errno;
+            ctrl_open = false;
+          }
+          continue;
+        }
+        if (pfds[1].fd >= 0 &&
+            (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+          if (!read_one_nonblocking_chunk(pfds[1].fd, &buffered_stdout,
+                                          max_startup_stdout_buffer)) {
+            pfds[1].fd = -1;
+          }
+        }
+        if (pfds[2].fd >= 0 &&
+            (pfds[2].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+          if (!read_one_nonblocking_chunk(pfds[2].fd, &buffered_stderr,
+                                          kMinStartupPipeBuffer)) {
+            pfds[2].fd = -1;
+          }
+        }
+      }
+    }
+
+    ok = (ctrl_read_errno == 0);
+    std::optional<uint32_t> startup_exit_code;
+    if (ok) {
+      google::protobuf::io::ArrayInputStream ctrl_in(
+          ctrl_bytes.data(), static_cast<int>(ctrl_bytes.size()));
+      ok = ParseDelimitedFromZeroCopyStream(&child_process_ready, &ctrl_in,
+                                            nullptr);
+      if (ok && child_process_ready.ok()) {
+        ChildProcessReady exec_ready;
+        bool exec_clean_eof = false;
+        const bool has_exec_msg = ParseDelimitedFromZeroCopyStream(
+            &exec_ready, &ctrl_in, &exec_clean_eof);
+        if (has_exec_msg) {
+          child_process_ready = std::move(exec_ready);
+          if (child_process_ready.ok()) {
+            child_process_ready.set_ok(false);
+            child_process_ready.set_reason(
+                "Unexpected response from subprocess");
+          } else {
+            // Message 1 (ok=true) followed by Message 2 (ok=false) marks a
+            // failure after the legacy pre-exec handshake (PMIx init, task
+            // prologs, or execv), preserving external Failed/1 exit code.
+            startup_exit_code = static_cast<uint32_t>(EXIT_FAILURE);
+          }
+        } else if (!exec_clean_eof) {
+          ok = false;
+        }
+      }
+    }
+
     if (!ok || !child_process_ready.ok()) {
-      if (!ok)
+      std::string child_reason;
+      if (!ok) {
         CRANE_ERROR("Socket child endpoint failed: {}",
-                    strerror(istream.GetErrno()));
-      if (!child_process_ready.ok())
-        CRANE_ERROR("False from subprocess {} of task #{}", child_pid, task_id);
+                    ctrl_read_errno != 0 ? strerror(ctrl_read_errno)
+                                         : "invalid or truncated message");
+      }
+      if (ok && !child_process_ready.ok()) {
+        child_reason = util::SanitizeStateReason(child_process_ready.reason());
+        CRANE_ERROR("False from subprocess {} of task #{}: {}", child_pid,
+                    task_id,
+                    child_reason.empty() ? "unknown error" : child_reason);
+      }
       close(ctrl_fd);
 
-      handle_comm_err("Failed to receive response from subprocess");
-      Kill(SIGKILL);
-      return CraneErrCode::SUCCESS;
+      std::string final_reason =
+          child_reason.empty()
+              ? std::string("Failed to receive response from subprocess")
+              : std::move(child_reason);
+      return fail_crun_startup(std::move(final_reason), startup_exit_code);
     }
 
     close(ctrl_fd);
+    if (m_parent_step_inst_->IsCrun() && !m_parent_step_inst_->pty) {
+      if (!SetupCrunFwdAtParent_(std::move(buffered_stdout),
+                                 std::move(buffered_stderr))) {
+        return fail_crun_startup("Failed to initialize task I/O forwarding");
+      }
+      CRANE_DEBUG("Task #{} has initialized crun forwarding.", task_id);
+    }
     return CraneErrCode::SUCCESS;
 
   } else {  // Child proc
     ResetChildProcSigHandler_();
-
-    auto success = m_task_cg_->MigrateProcIn(getpid());
-    if (!success) {
-      fmt::print(stderr, "[Subprocess] MigrateProcIn returned {}\n", success);
-      _exit(EXIT_FAILURE);
-    }
-    CraneErrCode err = SetChildProcProperty_();
-    if (err != CraneErrCode::SUCCESS) _exit(EXIT_FAILURE);
-
     close(ctrl_sock_pair[0]);
     int ctrl_fd = ctrl_sock_pair[1];
+    if (ctrl_fd <= STDERR_FILENO) {
+      const int duped = fcntl(ctrl_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+      if (duped >= 0) {
+        close(ctrl_fd);
+        ctrl_fd = duped;
+      }
+    }
+    (void)fcntl(ctrl_fd, F_SETFD, FD_CLOEXEC);
 
     FileInputStream istream(ctrl_fd);
     FileOutputStream ostream(ctrl_fd);
     CanStartMessage msg;
     ChildProcessReady child_process_ready;
     bool ok;
+
+    auto report_startup_error_and_exit = [&](std::string reason,
+                                             bool legacy_exit_failure = false) {
+      if (legacy_exit_failure) {
+        child_process_ready.Clear();
+        child_process_ready.set_ok(true);
+        SerializeDelimitedToZeroCopyStream(child_process_ready, &ostream);
+      }
+      child_process_ready.Clear();
+      child_process_ready.set_ok(false);
+      // Avoid calling RE2/absl::Mutex (util::SanitizeStateReason) in the
+      // forked child; the parent runs full SanitizeStateReason on receipt.
+      child_process_ready.set_reason(SanitizeChildDiagnosticText_(reason));
+      SerializeDelimitedToZeroCopyStream(child_process_ready, &ostream);
+      ostream.Flush();
+      close(ctrl_fd);
+      _exit(EXIT_FAILURE);
+    };
+
+    std::string early_error;
+    bool privileges_dropped = false;
+    auto success = m_task_cg_->MigrateProcIn(getpid());
+    if (!success) {
+      fmt::print(stderr, "[Subprocess] MigrateProcIn returned {}\n", success);
+      early_error = "Failed to join task cgroup";
+    }
+    if (early_error.empty()) {
+      CraneErrCode err =
+          SetChildProcProperty_(&early_error, &privileges_dropped);
+      if (err != CraneErrCode::SUCCESS && early_error.empty()) {
+        early_error = "Failed to configure task execution environment";
+      }
+    }
 
     ok = ParseDelimitedFromZeroCopyStream(&msg, &istream, nullptr);
     if (!ok || !msg.ok()) {
@@ -2854,65 +5531,72 @@ CraneErrCode ProcInstance::Spawn() {
                    "[Subprocess] Error: Parent process ask to suicide.\n");
       }
 
+      close(ctrl_fd);
       _exit(EXIT_FAILURE);
     }
 
-    if (m_parent_step_inst_->IsCrun()) {
-      SetupCrunFwdAtChild_();
-    } else if (SetChildProcBatchFd_() != CraneErrCode::SUCCESS) {
-      _exit(EXIT_FAILURE);
+    if (!early_error.empty()) {
+      if (privileges_dropped) {
+        WriteChildStartupDiagnostic_(early_error);
+      }
+      report_startup_error_and_exit(std::move(early_error));
     }
 
+    // Pre-validate local I/O paths read-only (without creating or truncating
+    // files) before CPU affinity, X11, PMIx, and TaskPrologs so pre-existing
+    // output/error/input path failures keep baseline priority (Failed/324)
+    // without executing site hooks or clobbering existing stdout/stderr.
+    {
+      std::string io_precheck_err;
+      bool write_diag = false;
+      if (!PrecheckChildIoPaths_(&io_precheck_err, &write_diag)) {
+        if (write_diag) {
+          WriteChildStartupDiagnostic_(io_precheck_err);
+        }
+        report_startup_error_and_exit(std::move(io_precheck_err));
+      }
+    }
+
+    // Apply CPU affinity before running hooks or opening/truncating user I/O
+    // files so an affinity failure never discards existing stdout/stderr.
     if (m_cpu_affinity_) {
       if (auto applied = ApplyCpuAffinity_(); !applied) {
-        fmt::print(stderr, "CPU binding failed for task {}: {}\n", task_id,
-                   applied.error());
-        _exit(EXIT_FAILURE);
-      }
-      if (GetParentStep().cpu_binding().verbose()) {
-        const auto& requested =
-            GetParentStep().task_res_map().at(task_id).cpu_ids();
-        const auto& effective = m_cpu_affinity_->effective;
-        const size_t mask_bits =
-            effective.size() * std::numeric_limits<unsigned long>::digits;
-        const size_t mask_bytes = effective.size() * sizeof(unsigned long);
-        const auto* mask = reinterpret_cast<const cpu_set_t*>(effective.data());
-        auto effective_ids = std::views::iota(size_t{0}, mask_bits) |
-                             std::views::filter([=](size_t id) {
-                               return CPU_ISSET_S(id, mask_bytes, mask) != 0;
-                             });
-        fmt::print(stderr,
-                   "cpu-bind: node={} job={} step={} task={} mode={} bound={} "
-                   "allocated={} effective={}\n",
-                   g_config.CranedIdOfThisNode, g_config.JobId, g_config.StepId,
-                   task_id,
-                   GetParentStep().cpu_binding().mode() ==
-                           crane::grpc::CpuBinding::THREADS
-                       ? "threads"
-                       : "none",
-                   m_cpu_affinity_->bind, fmt::join(requested, ","),
-                   fmt::join(effective_ids, ","));
+        const std::string cpu_err =
+            fmt::format("CPU binding failed: {}", applied.error());
+        WriteChildStartupDiagnostic_(cpu_err);
+        report_startup_error_and_exit(cpu_err);
       }
     }
 
-    child_process_ready.set_ok(true);
-    ok = SerializeDelimitedToZeroCopyStream(child_process_ready, &ostream);
-    ok &= ostream.Flush();
-    if (!ok) {
-      fmt::print(stderr, "[Subprocess] Error: Failed to flush.\n");
-      _exit(EXIT_FAILURE);
+    // Close unrelated supervisor fds before running X11/PMIx/task prologs,
+    // retaining ctrl_fd and non-PTY crun pipe ends needed for I/O setup.
+    {
+      std::set<int> keep_fds{ctrl_fd};
+      if (m_parent_step_inst_->IsCrun() && !m_parent_step_inst_->pty) {
+        if (const auto* meta = GetCrunMeta_(); meta != nullptr) {
+          if (meta->stdin_read >= 0) keep_fds.insert(meta->stdin_read);
+          if (meta->stdout_write >= 0) keep_fds.insert(meta->stdout_write);
+          if (meta->stderr_write >= 0) keep_fds.insert(meta->stderr_write);
+        }
+      }
+      util::os::CloseFdFromExcept(3, keep_fds);
     }
-
-    close(ctrl_fd);
-    util::os::CloseFdFrom(3);
 
     if (m_parent_step_inst_->IsCrun() && m_parent_step_inst_->x11) {
       SetupChildProcCrunX11_();
     }
 
-    // Apply environment variables
+    // Build environment variables and run task prologs BEFORE opening or
+    // truncating any user output files or reporting task startup.
+    m_init_env_error_.clear();
     InitEnvMap();
+    if (!m_init_env_error_.empty()) {
+      WriteChildStartupDiagnostic_(m_init_env_error_);
+      report_startup_error_and_exit(std::move(m_init_env_error_),
+                                    /*legacy_exit_failure=*/true);
+    }
 
+    std::string pending_prolog_stdout;
     if (!g_config.JobLifecycleHook.TaskPrologs.empty()) {
       RunPrologEpilogArgs run_prolog_args{
           .scripts = g_config.JobLifecycleHook.TaskPrologs,
@@ -2928,14 +5612,15 @@ CraneErrCode ProcInstance::Spawn() {
       auto result = util::os::RunPrologOrEpiLog(run_prolog_args);
       if (!result) {
         auto status = result.error();
-        fmt::print(
-            stderr,
-            "[Subprocess] Error: Failed to run task prolog, status={}:{}\n",
-            status.exit_code, status.signal_num);
-        _exit(EXIT_FAILURE);
+        const std::string prolog_err =
+            fmt::format("Failed to run task prolog, status={}:{}",
+                        status.exit_code, status.signal_num);
+        WriteChildStartupDiagnostic_(prolog_err);
+        report_startup_error_and_exit(prolog_err,
+                                      /*legacy_exit_failure=*/true);
       }
-      util::os::ApplyPrologOutputToEnvAndStdout(result.value(), &m_env_,
-                                                STDOUT_FILENO);
+      util::os::ApplyPrologOutputToEnvAndBuffer(result.value(), &m_env_,
+                                                &pending_prolog_stdout);
     }
 
     if (!m_parent_step_inst_->GetStep().task_prolog().empty()) {
@@ -2944,6 +5629,7 @@ CraneErrCode ProcInstance::Spawn() {
               std::vector<std::string>{
                   m_parent_step_inst_->GetStep().task_prolog()},
           .envs = m_env_,
+          .timeout_sec = g_config.JobLifecycleHook.PrologTimeout,
           .run_uid = m_parent_step_inst_->uid,
           .run_gid = m_parent_step_inst_->gids[0],
           .output_size = g_config.JobLifecycleHook.MaxOutputSize};
@@ -2955,38 +5641,148 @@ CraneErrCode ProcInstance::Spawn() {
       auto result = util::os::RunPrologOrEpiLog(run_prolog_args);
       if (!result) {
         auto status = result.error();
-        fmt::print(stderr,
-                   "[Subprocess] Error: Failed to run step task prolog, "
-                   "status={}:{}\n",
-                   status.exit_code, status.signal_num);
-        _exit(EXIT_FAILURE);
+        const std::string prolog_err =
+            fmt::format("Failed to run step task prolog, status={}:{}",
+                        status.exit_code, status.signal_num);
+        WriteChildStartupDiagnostic_(prolog_err);
+        report_startup_error_and_exit(prolog_err,
+                                      /*legacy_exit_failure=*/true);
       }
-      util::os::ApplyPrologOutputToEnvAndStdout(result.value(), &m_env_,
-                                                STDOUT_FILENO);
+      util::os::ApplyPrologOutputToEnvAndBuffer(result.value(), &m_env_,
+                                                &pending_prolog_stdout);
     }
 
-    err = SetChildProcEnv_();
-    if (err != CraneErrCode::SUCCESS) {
+    const CraneErrCode env_err = SetChildProcEnv_();
+    if (env_err != CraneErrCode::SUCCESS) {
       fmt::print(stderr, "[Subprocess] Error: Failed to set environment ");
     }
 
-    // Prepare the command line arguments.
+    // Prepare and pre-validate execv target before opening/truncating local
+    // output files so missing or non-executable binaries preserve prior output.
     auto argv = GetChildProcExecArgv_();
+    if (argv.empty() || argv[0].empty()) {
+      const std::string exec_err =
+          "Failed to execute task: empty executable path";
+      WriteChildStartupDiagnostic_(exec_err);
+      report_startup_error_and_exit(exec_err, /*legacy_exit_failure=*/true);
+    }
+    {
+      struct stat exec_st{};
+      if (stat(argv[0].c_str(), &exec_st) != 0) {
+        const std::string exec_err = fmt::format(
+            "Failed to execute task '{}': {}", argv[0], strerror(errno));
+        WriteChildStartupDiagnostic_(exec_err);
+        report_startup_error_and_exit(exec_err, /*legacy_exit_failure=*/true);
+      }
+      if (!S_ISREG(exec_st.st_mode)) {
+        const std::string exec_err = fmt::format(
+            "Failed to execute task '{}': {}", argv[0],
+            S_ISDIR(exec_st.st_mode) ? strerror(EISDIR) : strerror(EACCES));
+        WriteChildStartupDiagnostic_(exec_err);
+        report_startup_error_and_exit(exec_err, /*legacy_exit_failure=*/true);
+      }
+      if (access(argv[0].c_str(), X_OK) != 0) {
+        const std::string exec_err = fmt::format(
+            "Failed to execute task '{}': {}", argv[0], strerror(errno));
+        WriteChildStartupDiagnostic_(exec_err);
+        report_startup_error_and_exit(exec_err, /*legacy_exit_failure=*/true);
+      }
+    }
+
+    std::string io_error;
+    if (m_parent_step_inst_->IsCrun()) {
+      if (!SetupCrunFwdAtChild_(&io_error)) {
+        report_startup_error_and_exit(
+            io_error.empty() ? "Failed to set up task I/O redirection"
+                             : std::move(io_error));
+      }
+    } else if (SetChildProcBatchFd_(&io_error) != CraneErrCode::SUCCESS) {
+      report_startup_error_and_exit(io_error.empty()
+                                        ? "Failed to open task I/O files"
+                                        : std::move(io_error));
+    }
+
+    if (!pending_prolog_stdout.empty()) {
+      (void)WriteAllFd_(STDOUT_FILENO, pending_prolog_stdout.data(),
+                        pending_prolog_stdout.size());
+    }
+
+    if (m_cpu_affinity_ && GetParentStep().cpu_binding().verbose()) {
+      const auto& requested =
+          GetParentStep().task_res_map().at(task_id).cpu_ids();
+      const auto& effective = m_cpu_affinity_->effective;
+      const size_t mask_bits =
+          effective.size() * std::numeric_limits<unsigned long>::digits;
+      const size_t mask_bytes = effective.size() * sizeof(unsigned long);
+      const auto* mask = reinterpret_cast<const cpu_set_t*>(effective.data());
+      auto effective_ids = std::views::iota(size_t{0}, mask_bits) |
+                           std::views::filter([=](size_t id) {
+                             return CPU_ISSET_S(id, mask_bytes, mask) != 0;
+                           });
+      fmt::print(stderr,
+                 "cpu-bind: node={} job={} step={} task={} mode={} bound={} "
+                 "allocated={} effective={}\n",
+                 g_config.CranedIdOfThisNode, g_config.JobId, g_config.StepId,
+                 task_id,
+                 GetParentStep().cpu_binding().mode() ==
+                         crane::grpc::CpuBinding::THREADS
+                     ? "threads"
+                     : "none",
+                 m_cpu_affinity_->bind, fmt::join(requested, ","),
+                 fmt::join(effective_ids, ","));
+      fflush(stderr);
+    }
+
     auto argv_ptrs = argv |
                      std::ranges::views::transform(
                          [](const std::string& s) { return s.c_str(); }) |
                      std::ranges::to<std::vector<const char*>>();
     argv_ptrs.push_back(nullptr);
 
+    util::os::CloseFdFromExcept(3, {ctrl_fd});
+    (void)fcntl(ctrl_fd, F_SETFD, FD_CLOEXEC);
+
+    // Send pre-exec ready marker, keeping ctrl_fd open with FD_CLOEXEC so the
+    // parent observes clean EOF if and only if execv() succeeds.
+    child_process_ready.Clear();
+    child_process_ready.set_ok(true);
+    ok = SerializeDelimitedToZeroCopyStream(child_process_ready, &ostream);
+    ok &= ostream.Flush();
+    if (!ok) {
+      close(ctrl_fd);
+      _exit(EXIT_FAILURE);
+    }
+
     // Exec
     execv(argv_ptrs[0], const_cast<char* const*>(argv_ptrs.data()));
 
-    // Error occurred since execv returned. At this point, errno is set.
-    fmt::print(stderr, "[Subprocess] Error: execv failed: {}\n",
-               strerror(errno));
-    // TODO: See https://tldp.org/LDP/abs/html/exitcodes.html, return standard
-    //  exit codes
-    _exit(EXIT_FAILURE);
+    // Error occurred since execv returned. At this point, errno is set and
+    // ctrl_fd is still open so we report failure as Message 2 to the parent.
+    const int exec_errno = errno;
+    const std::string exec_err = fmt::format("Failed to execute task '{}': {}",
+                                             argv[0], strerror(exec_errno));
+    if (m_parent_step_inst_->IsCrun()) {
+      if (m_parent_step_inst_->pty) {
+        WriteDiagnosticLineToFd_(STDERR_FILENO, exec_err);
+      } else if (const auto* meta = GetCrunMeta_();
+                 meta != nullptr && !meta->fwd_stderr &&
+                 !meta->parsed_error_file_pattern.empty() &&
+                 (meta->fwd_stdout ||
+                  !SameLocalTargetPath_(meta->parsed_error_file_pattern,
+                                        meta->parsed_output_file_pattern))) {
+        WriteDiagnosticLineToFd_(STDERR_FILENO, exec_err);
+      }
+    } else if (const auto* meta =
+                   dynamic_cast<const BatchInstanceMeta*>(m_meta_.get());
+               meta != nullptr && !meta->parsed_error_file_pattern.empty() &&
+               !SameLocalTargetPath_(meta->parsed_error_file_pattern,
+                                     meta->parsed_output_file_pattern)) {
+      WriteDiagnosticLineToFd_(STDERR_FILENO, exec_err);
+    }
+    // Message 1 (ok=true) was already sent right before execv(), so sending
+    // only Message 2 (ok=false) here signals a post-handshake failure (exit 1).
+    report_startup_error_and_exit(exec_err, /*legacy_exit_failure=*/false);
+    std::unreachable();
   }
 }
 
@@ -3305,10 +6101,31 @@ void TaskManager::FinalizeTaskAsync(task_id_t task_id, TaskFinalizeCause cause,
 
   auto* final_info = task->GetFinalInfo();
   final_info->cause = cause;
+  if (cause != TaskFinalizeCause::TASK_SPAWN_FAILED) {
+    final_info->startup_exit_code.reset();
+  }
   final_info->reason = std::move(reason);
 
   m_task_finalizing_queue_.enqueue(task_id);
   m_task_finalizing_async_handle_->send();
+}
+
+uint32_t TaskManager::ResolveSpawnFailureExitCode(
+    const TaskFinalInfo& fi) noexcept {
+  return fi.startup_exit_code.value_or(ExitCode::EC_SPAWN_FAILED);
+}
+
+std::pair<uint32_t, bool> TaskManager::ResolveCrunTaskExitStatus(
+    const TaskFinalInfo& fi, const TaskExitInfo& raw_exit) noexcept {
+  if (fi.cause == TaskFinalizeCause::TASK_SPAWN_FAILED &&
+      fi.startup_exit_code.has_value()) {
+    return {*fi.startup_exit_code, false};
+  }
+  uint32_t exit_code = raw_exit.value;
+  if (raw_exit.is_terminated_by_signal) {
+    exit_code += ExitCode::KCrunExitCodeStatusNum;
+  }
+  return {exit_code, raw_exit.is_terminated_by_signal};
 }
 
 void TaskManager::FinalizeTaskAsync(task_id_t task_id) {
@@ -3445,9 +6262,13 @@ CraneErrCode TaskManager::LaunchExecution_(ITaskInstance* task) {
     err = task->Prepare();
     if (err != CraneErrCode::SUCCESS) {
       prepare_span.SetStatus(crane::StatusCode::kError, "task_prepare_failed");
+      std::string reason = task->GetFinalInfo()->reason.value_or("");
+      if (reason.empty()) {
+        reason = std::format("Failed to prepare task, code: {}",
+                             static_cast<int>(err));
+      }
       FinalizeTaskAsync(task->task_id, TaskFinalizeCause::TASK_PREPARE_FAILED,
-                        std::format("Failed to prepare task, code: {}",
-                                    static_cast<int>(err)));
+                        util::SanitizeStateReason(reason));
       return err;
     }
   }
@@ -3461,10 +6282,13 @@ CraneErrCode TaskManager::LaunchExecution_(ITaskInstance* task) {
     err = task->Spawn();
     if (err != CraneErrCode::SUCCESS) {
       spawn_span.SetStatus(crane::StatusCode::kError, "task_spawn_failed");
-      FinalizeTaskAsync(
-          task->task_id, TaskFinalizeCause::TASK_SPAWN_FAILED,
-          std::format("Cannot spawn child process in task, code: {}",
-                      static_cast<int>(err)));
+      std::string reason = task->GetFinalInfo()->reason.value_or("");
+      if (reason.empty()) {
+        reason = std::format("Cannot spawn child process in task, code: {}",
+                             static_cast<int>(err));
+      }
+      FinalizeTaskAsync(task->task_id, TaskFinalizeCause::TASK_SPAWN_FAILED,
+                        util::SanitizeStateReason(reason));
       return err;
     }
   }
@@ -3514,9 +6338,13 @@ void TaskManager::EvExecuteDaemonPodCb_() {
     if (err != CraneErrCode::SUCCESS) {
       CRANE_ERROR("Failed to prepare pod: {}", static_cast<int>(err));
       SetAllowDaemonShutdown();
+      std::string reason =
+          m_step_.prepare_error_reason.empty()
+              ? std::format("Failed to prepare pod step, code: {}",
+                            static_cast<int>(err))
+              : m_step_.prepare_error_reason;
       FinalizeTaskAsync(task_id, TaskFinalizeCause::STEP_PREPARE_FAILED,
-                        std::format("Failed to prepare pod step, code: {}",
-                                    static_cast<int>(err)));
+                        util::SanitizeStateReason(reason));
       ev.ok_prom.set_value(CraneErrCode::ERR_SYSTEM_ERR);
       continue;
     }
@@ -3532,7 +6360,7 @@ void TaskManager::EvExecuteDaemonPodCb_() {
     if (err != CraneErrCode::SUCCESS) SetAllowDaemonShutdown();
     if (err == CraneErrCode::SUCCESS) {
       auto pod_id = instance->GetExecId().value();
-      CRANE_INFO("Pod is running, pod id: {}.", std::get<std::string>(pod_id));
+      CRANE_INFO("Pod is running for job #{}.", m_step_.job_id);
       m_exec_id_task_id_map_[pod_id] = task_id;
     }
 
@@ -3697,11 +6525,9 @@ void TaskManager::EvCleanSigchldQueueCb_() {
     if (m_step_.IsCrun()) {
       // TaskStatusChange of a crun task is triggered in
       // CforedManager.
-      uint32_t exit_code = exit_info->value;
-      if (exit_info->is_terminated_by_signal)
-        exit_code += ExitCode::KCrunExitCodeStatusNum;
-      m_step_.GetCforedClient()->TaskProcessStop(
-          task_id, exit_code, exit_info->is_terminated_by_signal);
+      const auto [exit_code, signaled] =
+          ResolveCrunTaskExitStatus(*task->GetFinalInfo(), *exit_info);
+      m_step_.GetCforedClient()->TaskProcessStop(task_id, exit_code, signaled);
     } else /* Batch / Calloc */ {
       FinalizeTaskAsync(task_id);
     }
@@ -3733,17 +6559,20 @@ void TaskManager::EvCleanCriEventQueueCb_() {
       auto* task = dynamic_cast<PodInstance*>(t);
       const auto& exit_info = task->HandlePodExited();
 
-      CRANE_INFO("Receiving pod exited event: {}. Signaled: {}, Value: {}",
-                 status.id(), exit_info.is_terminated_by_signal,
-                 exit_info.value);
+      CRANE_INFO(
+          "Receiving pod exited event for #{}.{}. Signaled: {}, Value: {}",
+          m_step_.job_id, m_step_.step_id, exit_info.is_terminated_by_signal,
+          exit_info.value);
 
     } else if (m_step_.IsContainer()) {
       auto* task = dynamic_cast<ContainerInstance*>(t);
       const auto& exit_info = task->HandleContainerExited(status);
 
       CRANE_INFO(
-          "Receiving container exited event: {}. Signaled: {}, Value: {}",
-          status.id(), exit_info.is_terminated_by_signal, exit_info.value);
+          "Receiving container exited event for #{}.{}. Signaled: {}, Value: "
+          "{}",
+          m_step_.job_id, m_step_.step_id, exit_info.is_terminated_by_signal,
+          exit_info.value);
 
     } else {
       std::unreachable();
@@ -3866,7 +6695,7 @@ void TaskManager::EvCleanFinalizingTaskQueueCb_() {
       continue;
     case TaskFinalizeCause::TASK_SPAWN_FAILED:
       ResolveFinishedTask_(task_id, crane::grpc::JobStatus::Failed,
-                           ExitCode::EC_SPAWN_FAILED, fi->reason);
+                           ResolveSpawnFailureExitCode(*fi), fi->reason);
       continue;
     case TaskFinalizeCause::STEP_PWD_LOOKUP_FAILED:
       ResolveFinishedTask_(task_id, crane::grpc::JobStatus::Failed,
@@ -4344,11 +7173,15 @@ void TaskManager::EvGrpcExecuteStepCb_() {
         prep_span.SetStatus(crane::StatusCode::kError, "prepare_failed");
         m_step_.ExecuteSpan().SetStatus(crane::StatusCode::kError,
                                         "prepare_failed");
+        std::string reason =
+            m_step_.prepare_error_reason.empty()
+                ? std::format("Failed to prepare step, code: {}",
+                              static_cast<int>(err))
+                : m_step_.prepare_error_reason;
         for (auto task_id : m_step_.task_ids) {
-          g_task_mgr->FinalizeTaskAsync(
-              task_id, TaskFinalizeCause::STEP_PREPARE_FAILED,
-              std::format("Failed to prepare step, code: {}",
-                          static_cast<int>(err)));
+          g_task_mgr->FinalizeTaskAsync(task_id,
+                                        TaskFinalizeCause::STEP_PREPARE_FAILED,
+                                        util::SanitizeStateReason(reason));
         }
         elem.ok_prom.set_value(CraneErrCode::ERR_SYSTEM_ERR);
         continue;
@@ -4438,6 +7271,7 @@ void TaskManager::EvGrpcExecuteStepCb_() {
                              static_cast<int64_t>(m_step_.task_ids.size()));
 
     CraneErrCode err = CraneErrCode::SUCCESS;
+    bool any_task_started = false;
     for (auto task_id : m_step_.task_ids) {
       auto* task = m_step_.GetTaskInstance(task_id);
       // TODO: Maybe we can launch tasks in parallel
@@ -4447,15 +7281,27 @@ void TaskManager::EvGrpcExecuteStepCb_() {
         err = task_err;
       } else {
         auto exec_id = task->GetExecId().value();
-        CRANE_INFO("[task #{}] Launched exection, id: {}.", task_id,
-                   std::visit([](auto&& arg) { return std::format("{}", arg); },
-                              exec_id));
+        if (std::holds_alternative<pid_t>(exec_id)) {
+          CRANE_INFO("[task #{}] Launched execution, pid: {}.", task_id,
+                     std::get<pid_t>(exec_id));
+        } else {
+          CRANE_INFO("[task #{}] Launched container execution.", task_id);
+        }
         m_exec_id_task_id_map_[exec_id] = task_id;
+        if (task->GetFinalInfo()->cause !=
+            TaskFinalizeCause::TASK_SPAWN_FAILED) {
+          any_task_started = true;
+        }
       }
     }
     launch_span.End();
 
-    if (m_step_.IsCrun()) m_step_.StartCforedClient();
+    if (m_step_.IsCrun()) {
+      if (auto* cfored = m_step_.GetCforedClient(); cfored != nullptr) {
+        cfored->SetHasStartedTasks(any_task_started);
+      }
+      m_step_.StartCforedClient();
+    }
 
     elem.ok_prom.set_value(err);
   }

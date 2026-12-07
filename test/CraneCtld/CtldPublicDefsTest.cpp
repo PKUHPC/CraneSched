@@ -28,6 +28,7 @@
 #include "CtldPublicDefs.h"
 #include "Database/EmbeddedDbClient.h"
 #include "crane/PrologEpilogExecutor.h"
+#include "crane/StateReason.h"
 
 namespace {
 
@@ -2006,5 +2007,662 @@ TEST_F(StepLifecycleTest, FullJobLifecycleDaemonAndPrimary) {
     EXPECT_EQ(result->first, crane::grpc::JobStatus::Completed);
     EXPECT_EQ(result->second, 0U);
     EXPECT_EQ(job.DaemonStep(), nullptr);
+    EXPECT_TRUE(job.StateReason().empty());
   }
+}
+
+TEST_F(StepLifecycleTest,
+       PrimaryStartupFailureReasonPropagatesAndSurvivesDaemon) {
+  constexpr job_id_t kJobId = 64;
+  const std::vector<CranedId> craned_ids{"node-a"};
+  const std::string startup_reason =
+      "Failed to change working directory '/missing/dir': No such file or "
+      "directory";
+
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Batch;
+  job.SetJobId(kJobId);
+  job.SetStatus(crane::grpc::JobStatus::Configuring);
+  job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  job.time_limit = absl::Hours(1);
+  SetupJobAllocation(job, craned_ids);
+  job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({job.DaemonStep()}));
+
+  Ctld::StepStatusChangeContext ctx;
+  auto* daemon = job.DaemonStep();
+  ASSERT_FALSE(daemon
+                   ->StepStatusChange(crane::grpc::JobStatus::Running, 0U, "",
+                                      "node-a", TimestampAt(800), &ctx)
+                   .has_value());
+  auto* primary = job.PrimaryStep();
+  ASSERT_NE(primary, nullptr);
+  ASSERT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Starting, 0U, "",
+                                      "node-a", TimestampAt(801), &ctx)
+                   .has_value());
+  ASSERT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                      ExitCode::EC_SPAWN_FAILED, startup_reason,
+                                      "node-a", TimestampAt(802), &ctx)
+                   .has_value());
+  // Even while Completing, live JobInfo / StepInfo already exposes the reason.
+  crane::grpc::JobInfo live_info;
+  job.SetFieldsOfJobInfo(&live_info);
+  EXPECT_EQ(live_info.state_reason(), startup_reason);
+  crane::grpc::StepInfo live_step_info;
+  primary->SetFieldsOfStepInfo(&live_step_info);
+  EXPECT_EQ(live_step_info.state_reason(), startup_reason);
+
+  ASSERT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Failed,
+                                      ExitCode::EC_SPAWN_FAILED, startup_reason,
+                                      "node-a", TimestampAt(803), &ctx)
+                   .has_value());
+  EXPECT_EQ(job.PrimaryStepStatus(), crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(job.PrimaryStepExitCode(), ExitCode::EC_SPAWN_FAILED);
+  EXPECT_EQ(job.PrimaryStepStateReason(), startup_reason);
+
+  auto result = daemon->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
+                                         "", "node-a", TimestampAt(804), &ctx);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->first, crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(result->second, ExitCode::EC_SPAWN_FAILED);
+  job.SetStatus(result->first);
+  job.SetExitCode(result->second);
+  EXPECT_EQ(job.StateReason(), startup_reason);
+
+  crane::grpc::JobInfo final_info;
+  job.SetFieldsOfJobInfo(&final_info);
+  EXPECT_EQ(final_info.status(), crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(final_info.exit_code(), ExitCode::EC_SPAWN_FAILED);
+  EXPECT_EQ(final_info.state_reason(), startup_reason);
+  crane::grpc::StepInfo final_step_info;
+  primary->SetFieldsOfStepInfo(&final_step_info);
+  EXPECT_EQ(final_step_info.state_reason(), startup_reason);
+
+  // Requeue resets state_reason and primary_step_state_reason.
+  job.ResetForRequeue();
+  EXPECT_TRUE(job.StateReason().empty());
+  EXPECT_TRUE(job.PrimaryStepStateReason().empty());
+}
+
+TEST_F(StepLifecycleTest, MultiNodeFailureReasonsAggregateDeterministically) {
+  constexpr job_id_t kJobId = 65;
+  const std::vector<CranedId> craned_ids{"crnd1", "crnd2"};
+
+  // Case 1: two nodes report distinct reasons in reverse order.
+  {
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Interactive;
+    job.SetJobId(kJobId);
+    job.SetStatus(crane::grpc::JobStatus::Running);
+    job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+    job.time_limit = absl::Hours(1);
+    SetupJobAllocation(job, craned_ids);
+    job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
+    job.DaemonStep()->SetStatus(crane::grpc::JobStatus::Running);
+    auto primary = MakePrimaryStep(&job, craned_ids);
+    auto* primary_ptr = primary.get();
+    job.SetPrimaryStep(std::move(primary));
+
+    Ctld::StepStatusChangeContext ctx;
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Starting, 0U, "",
+                                  "crnd1", TimestampAt(900), &ctx);
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Starting, 0U, "",
+                                  "crnd2", TimestampAt(900), &ctx);
+    primary_ptr->StepStatusChange(
+        crane::grpc::JobStatus::Completing, ExitCode::EC_SPAWN_FAILED,
+        "Failed to open output file '/tmp/missing2/out': No such file", "crnd2",
+        TimestampAt(901), &ctx);
+    primary_ptr->StepStatusChange(
+        crane::grpc::JobStatus::Completing, ExitCode::EC_SPAWN_FAILED,
+        "Failed to change working directory '/missing1': No such file", "crnd1",
+        TimestampAt(901), &ctx);
+    primary_ptr->StepStatusChange(
+        crane::grpc::JobStatus::Failed, ExitCode::EC_SPAWN_FAILED,
+        "Failed to open output file '/tmp/missing2/out': No such file", "crnd2",
+        TimestampAt(902), &ctx);
+    primary_ptr->StepStatusChange(
+        crane::grpc::JobStatus::Failed, ExitCode::EC_SPAWN_FAILED,
+        "Failed to change working directory '/missing1': No such file", "crnd1",
+        TimestampAt(902), &ctx);
+
+    EXPECT_EQ(
+        job.PrimaryStepStateReason(),
+        "crnd1: Failed to change working directory '/missing1': No such file; "
+        "crnd2: Failed to open output file '/tmp/missing2/out': No such file");
+  }
+
+  // Case 2: two nodes report the exact same reason -> grouped hostlist.
+  {
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Container;
+    job.SetJobId(kJobId + 1);
+    job.SetStatus(crane::grpc::JobStatus::Running);
+    job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+    job.time_limit = absl::Hours(1);
+    SetupJobAllocation(job, craned_ids);
+    job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
+    job.DaemonStep()->SetStatus(crane::grpc::JobStatus::Running);
+    auto primary = MakePrimaryStep(&job, craned_ids);
+    auto* primary_ptr = primary.get();
+    job.SetPrimaryStep(std::move(primary));
+
+    Ctld::StepStatusChangeContext ctx;
+    const std::string same_reason =
+        "Failed to pull container image 'missing:v1': image or tag not found";
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Starting, 0U, "",
+                                  "crnd1", TimestampAt(910), &ctx);
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Starting, 0U, "",
+                                  "crnd2", TimestampAt(910), &ctx);
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                  ExitCode::EC_FILE_NOT_FOUND, same_reason,
+                                  "crnd2", TimestampAt(911), &ctx);
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                  ExitCode::EC_FILE_NOT_FOUND, same_reason,
+                                  "crnd1", TimestampAt(911), &ctx);
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Failed,
+                                  ExitCode::EC_FILE_NOT_FOUND, same_reason,
+                                  "crnd2", TimestampAt(912), &ctx);
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Failed,
+                                  ExitCode::EC_FILE_NOT_FOUND, same_reason,
+                                  "crnd1", TimestampAt(912), &ctx);
+
+    EXPECT_EQ(job.PrimaryStepStateReason(), "crnd[1-2]: " + same_reason);
+  }
+}
+
+TEST_F(StepLifecycleTest, RecoveryPreservesStateReasonAndHandlesLegacyRecords) {
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Batch;
+  job.SetJobId(67);
+  job.SetStatus(crane::grpc::JobStatus::Running);
+  job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  job.time_limit = absl::Hours(1);
+  SetupJobAllocation(job, {"node-a"});
+
+  // New embedded DB records with state_reason recover cleanly.
+  crane::grpc::StepInEmbeddedDb primary_rec;
+  primary_rec.mutable_runtime_attr()->set_step_type(crane::grpc::PRIMARY);
+  primary_rec.mutable_runtime_attr()->set_status(
+      crane::grpc::JobStatus::Failed);
+  primary_rec.mutable_runtime_attr()->set_exit_code(ExitCode::EC_SPAWN_FAILED);
+  primary_rec.mutable_runtime_attr()->set_state_reason(
+      "Failed to open output file '/bad/out': No such file or directory");
+  primary_rec.mutable_runtime_attr()->mutable_end_time()->set_seconds(1000);
+
+  crane::grpc::StepInEmbeddedDb daemon_rec;
+  daemon_rec.mutable_runtime_attr()->set_step_type(crane::grpc::DAEMON);
+  daemon_rec.mutable_runtime_attr()->set_status(
+      crane::grpc::JobStatus::Completed);
+  daemon_rec.mutable_runtime_attr()->set_exit_code(0);
+  daemon_rec.mutable_runtime_attr()->mutable_end_time()->set_seconds(1001);
+
+  EXPECT_TRUE(job.RecoverTerminalStepOutcomes({primary_rec, daemon_rec}));
+  EXPECT_EQ(job.Status(), crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(job.ExitCode(), ExitCode::EC_SPAWN_FAILED);
+  EXPECT_EQ(job.StateReason(),
+            "Failed to open output file '/bad/out': No such file or directory");
+
+  // Legacy records without state_reason fields recover with empty reason.
+  Ctld::JobInCtld legacy_job;
+  legacy_job.type = crane::grpc::Batch;
+  legacy_job.SetJobId(68);
+  legacy_job.SetStatus(crane::grpc::JobStatus::Running);
+  legacy_job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  legacy_job.time_limit = absl::Hours(1);
+  SetupJobAllocation(legacy_job, {"node-a"});
+
+  crane::grpc::StepInEmbeddedDb legacy_primary;
+  legacy_primary.mutable_runtime_attr()->set_step_type(crane::grpc::PRIMARY);
+  legacy_primary.mutable_runtime_attr()->set_status(
+      crane::grpc::JobStatus::Failed);
+  legacy_primary.mutable_runtime_attr()->set_exit_code(
+      ExitCode::EC_SPAWN_FAILED);
+  legacy_primary.mutable_runtime_attr()->mutable_end_time()->set_seconds(1000);
+
+  EXPECT_TRUE(
+      legacy_job.RecoverTerminalStepOutcomes({legacy_primary, daemon_rec}));
+  EXPECT_EQ(legacy_job.Status(), crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(legacy_job.ExitCode(), ExitCode::EC_SPAWN_FAILED);
+  EXPECT_TRUE(legacy_job.StateReason().empty());
+}
+
+TEST_F(StepLifecycleTest, MultiNodeLargeScaleLazyAggregationAndRecovery) {
+  constexpr job_id_t kJobId = 69;
+  constexpr size_t kNodeCount = 256;
+  std::vector<CranedId> craned_ids;
+  craned_ids.reserve(kNodeCount);
+  for (size_t i = 1; i <= kNodeCount; ++i) {
+    craned_ids.push_back(fmt::format("node{:03d}", i));
+  }
+
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Interactive;
+  job.SetJobId(kJobId);
+  job.SetStatus(crane::grpc::JobStatus::Running);
+  job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  job.time_limit = absl::Hours(1);
+  SetupJobAllocation(job, craned_ids);
+  job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
+  job.DaemonStep()->SetStatus(crane::grpc::JobStatus::Running);
+  auto primary = MakePrimaryStep(&job, craned_ids);
+  auto* primary_ptr = primary.get();
+  job.SetPrimaryStep(std::move(primary));
+
+  Ctld::StepStatusChangeContext ctx;
+  for (const auto& node : craned_ids) {
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Starting, 0U, "",
+                                  node, TimestampAt(1100), &ctx);
+  }
+  // Report Completing in reverse order with 3 distinct reasons + duplicates.
+  for (size_t i = kNodeCount; i >= 1; --i) {
+    const std::string& node = craned_ids[i - 1];
+    std::string reason =
+        (i % 3 == 0)
+            ? "Failed to pull container image 'example/a:v1': image or tag not "
+              "found"
+        : (i % 3 == 1)
+            ? "Failed to change working directory '/missing/path': No "
+              "such file"
+            : "Failed to open output file '/missing/out': Permission "
+              "denied";
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                  ExitCode::EC_SPAWN_FAILED, reason, node,
+                                  TimestampAt(1101), &ctx);
+  }
+
+  // Simulate recovery from an intermediate Completing snapshot where
+  // pending_final_reason was deferred while pending_final_node_reasons holds
+  // all per-node entries.
+  crane::grpc::StepInEmbeddedDb mid_snapshot;
+  *mid_snapshot.mutable_step_to_ctld() = primary_ptr->StepToCtld();
+  *mid_snapshot.mutable_runtime_attr() = primary_ptr->RuntimeAttr();
+  EXPECT_TRUE(mid_snapshot.runtime_attr().pending_final_reason().empty());
+  EXPECT_EQ(mid_snapshot.runtime_attr().pending_final_node_reasons_size(),
+            static_cast<int>(kNodeCount));
+
+  Ctld::CommonStepInCtld recovered_mid;
+  recovered_mid.RecoverFromDb(job, mid_snapshot);
+  const std::string recovered_reason = recovered_mid.PendingFinalReason();
+  EXPECT_FALSE(recovered_reason.empty());
+  EXPECT_LE(recovered_reason.size(), util::kMaxStateReasonLength);
+  EXPECT_NE(recovered_reason.find("more"), std::string::npos)
+      << recovered_reason;
+
+  // Report terminal Failed for all nodes in reverse order; lazy aggregation
+  // materializes deterministically on finalization.
+  for (size_t i = kNodeCount; i >= 1; --i) {
+    const std::string& node = craned_ids[i - 1];
+    std::string reason =
+        (i % 3 == 0)
+            ? "Failed to pull container image 'example/a:v1': image or tag not "
+              "found"
+        : (i % 3 == 1)
+            ? "Failed to change working directory '/missing/path': No "
+              "such file"
+            : "Failed to open output file '/missing/out': Permission "
+              "denied";
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Failed,
+                                  ExitCode::EC_SPAWN_FAILED, reason, node,
+                                  TimestampAt(1102), &ctx);
+  }
+
+  EXPECT_EQ(job.PrimaryStepStateReason(), recovered_reason);
+  EXPECT_LE(job.PrimaryStepStateReason().size(), util::kMaxStateReasonLength);
+}
+
+TEST_F(StepLifecycleTest,
+       MultiRecoveryRebuildsPendingReasonFromSavedNodeTable) {
+  constexpr job_id_t kJobId = 70;
+  const std::vector<CranedId> craned_ids{"node-a", "node-b", "node-c"};
+
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Interactive;
+  job.SetJobId(kJobId);
+  job.SetStatus(crane::grpc::JobStatus::Running);
+  job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  job.time_limit = absl::Hours(1);
+  SetupJobAllocation(job, craned_ids);
+  job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
+  job.DaemonStep()->SetStatus(crane::grpc::JobStatus::Running);
+  auto primary = MakePrimaryStep(&job, craned_ids);
+  auto* primary_ptr = primary.get();
+  job.SetPrimaryStep(std::move(primary));
+
+  Ctld::StepStatusChangeContext ctx;
+  for (const auto& node : craned_ids) {
+    primary_ptr->StepStatusChange(crane::grpc::JobStatus::Starting, 0U, "",
+                                  node, TimestampAt(1200), &ctx);
+  }
+
+  // Node-a reports Completing first; snapshot #1 has only node-a.
+  primary_ptr->StepStatusChange(
+      crane::grpc::JobStatus::Completing, ExitCode::EC_SPAWN_FAILED,
+      "Failed to change working directory '/missing/a': No such file", "node-a",
+      TimestampAt(1201), &ctx);
+
+  crane::grpc::StepInEmbeddedDb snap1;
+  *snap1.mutable_step_to_ctld() = primary_ptr->StepToCtld();
+  *snap1.mutable_runtime_attr() = primary_ptr->RuntimeAttr();
+
+  // Recovery #1 materializes a non-empty summary for node-a.
+  auto recovered1 = std::make_unique<Ctld::CommonStepInCtld>();
+  recovered1->RecoverFromDb(job, snap1);
+  EXPECT_EQ(recovered1->PendingFinalReason(),
+            "node-a: Failed to change working directory '/missing/a': No such "
+            "file");
+  EXPECT_EQ(recovered1->RuntimeAttr().pending_final_reason(),
+            recovered1->PendingFinalReason());
+
+  // After Recovery #1, node-b reports Completing with a second reason.
+  // The persisted summary must be invalidated immediately so a subsequent
+  // snapshot never carries a stale summary.
+  Ctld::StepStatusChangeContext ctx2;
+  recovered1->StepStatusChange(
+      crane::grpc::JobStatus::Completing, ExitCode::EC_SPAWN_FAILED,
+      "Failed to open output file '/missing/b': Permission denied", "node-b",
+      TimestampAt(1202), &ctx2);
+  EXPECT_TRUE(recovered1->RuntimeAttr().pending_final_reason().empty());
+  EXPECT_EQ(recovered1->RuntimeAttr().pending_final_node_reasons_size(), 2);
+
+  // Even if snapshot #2 still carries an older stale pending_final_reason
+  // alongside the updated per-node table, Recovery #2 must rebuild from the
+  // per-node table rather than reusing the stale summary.
+  crane::grpc::StepInEmbeddedDb snap2;
+  *snap2.mutable_step_to_ctld() = recovered1->StepToCtld();
+  *snap2.mutable_runtime_attr() = recovered1->RuntimeAttr();
+  snap2.mutable_runtime_attr()->set_pending_final_reason(
+      "node-a: Failed to change working directory '/missing/a': No such file");
+
+  auto recovered2 = std::make_unique<Ctld::CommonStepInCtld>();
+  recovered2->RecoverFromDb(job, snap2);
+  EXPECT_NE(recovered2->PendingFinalReason().find("node-a"), std::string::npos);
+  EXPECT_NE(recovered2->PendingFinalReason().find("node-b"), std::string::npos);
+
+  // Node-c completes Configuring/Running and triggers Completing; then node-c
+  // sends a partial terminal Failed report with a third reason before node-a
+  // and node-b finish. That partial terminal update must mark the step for
+  // persistence.
+  Ctld::StepStatusChangeContext ctx3;
+  recovered2->StepStatusChange(
+      crane::grpc::JobStatus::Completing, ExitCode::EC_FILE_NOT_FOUND,
+      "Failed to pull container image 'example/c:v1': image or tag not found",
+      "node-c", TimestampAt(1203), &ctx3);
+  EXPECT_EQ(recovered2->Status(), crane::grpc::JobStatus::Completing);
+
+  Ctld::StepStatusChangeContext ctx4;
+  recovered2->StepStatusChange(
+      crane::grpc::JobStatus::Failed, ExitCode::EC_FILE_NOT_FOUND,
+      "Failed to pull container image 'example/c:v1': image or tag not found",
+      "node-c", TimestampAt(1204), &ctx4);
+  EXPECT_TRUE(ctx4.rn_step_raw_ptrs.contains(recovered2.get()));
+
+  // Recovery #3 from the partial-terminal snapshot, followed by duplicate
+  // terminal reports from node-a and node-b (which match their already-saved
+  // node entries and short-circuit), must still finalize with all 3 nodes.
+  crane::grpc::StepInEmbeddedDb snap3;
+  *snap3.mutable_step_to_ctld() = recovered2->StepToCtld();
+  *snap3.mutable_runtime_attr() = recovered2->RuntimeAttr();
+
+  auto recovered3 = std::make_unique<Ctld::CommonStepInCtld>();
+  recovered3->RecoverFromDb(job, snap3);
+  auto* recovered3_ptr = recovered3.get();
+  (void)job.ReleasePrimaryStep();
+  job.SetPrimaryStep(std::move(recovered3));
+
+  Ctld::StepStatusChangeContext final_ctx;
+  recovered3_ptr->StepStatusChange(
+      crane::grpc::JobStatus::Failed, ExitCode::EC_SPAWN_FAILED,
+      "Failed to change working directory '/missing/a': No such file", "node-a",
+      TimestampAt(1205), &final_ctx);
+  EXPECT_TRUE(final_ctx.rn_step_raw_ptrs.contains(recovered3_ptr));
+  recovered3_ptr->StepStatusChange(
+      crane::grpc::JobStatus::Failed, ExitCode::EC_SPAWN_FAILED,
+      "Failed to open output file '/missing/b': Permission denied", "node-b",
+      TimestampAt(1206), &final_ctx);
+
+  const std::string& final_reason = job.PrimaryStepStateReason();
+  EXPECT_NE(final_reason.find("node-a"), std::string::npos) << final_reason;
+  EXPECT_NE(final_reason.find("node-b"), std::string::npos) << final_reason;
+  EXPECT_NE(final_reason.find("node-c"), std::string::npos) << final_reason;
+
+  // Also verify DaemonStepInCtld rebuilds across multiple recoveries and
+  // persists partial terminal updates while Completing.
+  Ctld::JobInCtld daemon_job;
+  daemon_job.type = crane::grpc::Container;
+  daemon_job.SetJobId(71);
+  daemon_job.SetStatus(crane::grpc::JobStatus::Running);
+  daemon_job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  daemon_job.time_limit = absl::Hours(1);
+  SetupJobAllocation(daemon_job, {"node-a", "node-b"});
+  auto daemon = MakeDaemonStep(&daemon_job, {"node-a", "node-b"});
+  auto* daemon_ptr = daemon.get();
+  daemon_job.SetDaemonStep(std::move(daemon));
+
+  Ctld::StepStatusChangeContext dctx1;
+  daemon_ptr->StepStatusChange(
+      crane::grpc::JobStatus::Completing, ExitCode::EC_FILE_NOT_FOUND,
+      "Working directory '/missing/pod-a' does not exist", "node-a",
+      TimestampAt(1300), &dctx1);
+
+  crane::grpc::StepInEmbeddedDb dsnap1;
+  *dsnap1.mutable_step_to_ctld() = daemon_ptr->StepToCtld();
+  *dsnap1.mutable_runtime_attr() = daemon_ptr->RuntimeAttr();
+
+  auto drec1 = std::make_unique<Ctld::DaemonStepInCtld>();
+  drec1->RecoverFromDb(daemon_job, dsnap1);
+  EXPECT_NE(drec1->PendingFinalReason().find("node-a"), std::string::npos);
+
+  Ctld::StepStatusChangeContext dctx2;
+  drec1->StepStatusChange(crane::grpc::JobStatus::Completing,
+                          ExitCode::EC_FILE_NOT_FOUND,
+                          "Working directory '/missing/pod-b' does not exist",
+                          "node-b", TimestampAt(1301), &dctx2);
+  EXPECT_EQ(drec1->Status(), crane::grpc::JobStatus::Completing);
+  EXPECT_TRUE(drec1->RuntimeAttr().pending_final_reason().empty());
+
+  Ctld::StepStatusChangeContext dctx3;
+  drec1->StepStatusChange(crane::grpc::JobStatus::Failed,
+                          ExitCode::EC_FILE_NOT_FOUND,
+                          "Working directory '/missing/pod-a' does not exist",
+                          "node-a", TimestampAt(1302), &dctx3);
+  EXPECT_TRUE(dctx3.rn_step_raw_ptrs.contains(drec1.get()));
+
+  crane::grpc::StepInEmbeddedDb dsnap2;
+  *dsnap2.mutable_step_to_ctld() = drec1->StepToCtld();
+  *dsnap2.mutable_runtime_attr() = drec1->RuntimeAttr();
+  dsnap2.mutable_runtime_attr()->set_pending_final_reason("stale summary");
+
+  auto drec2 = std::make_unique<Ctld::DaemonStepInCtld>();
+  drec2->RecoverFromDb(daemon_job, dsnap2);
+  auto* drec2_ptr = drec2.get();
+  (void)daemon_job.ReleaseDaemonStep();
+  daemon_job.SetDaemonStep(std::move(drec2));
+
+  Ctld::StepStatusChangeContext dctx4;
+  auto daemon_done = drec2_ptr->StepStatusChange(
+      crane::grpc::JobStatus::Failed, ExitCode::EC_FILE_NOT_FOUND,
+      "Working directory '/missing/pod-b' does not exist", "node-b",
+      TimestampAt(1303), &dctx4);
+  ASSERT_TRUE(daemon_done.has_value());
+  EXPECT_EQ(daemon_done->first, crane::grpc::JobStatus::Failed);
+  EXPECT_NE(daemon_job.StateReason().find("node-a"), std::string::npos)
+      << daemon_job.StateReason();
+  EXPECT_NE(daemon_job.StateReason().find("node-b"), std::string::npos)
+      << daemon_job.StateReason();
+}
+
+TEST_F(StepLifecycleTest,
+       ConfiguringCtldPrologFailureIsPersistedAndSurvivesRecovery) {
+  constexpr job_id_t kJobId = 72;
+  const std::vector<CranedId> craned_ids{"node-a", "node-b"};
+
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Batch;
+  job.SetJobId(kJobId);
+  job.SetStatus(crane::grpc::JobStatus::Running);
+  job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  job.time_limit = absl::Hours(1);
+  SetupJobAllocation(job, craned_ids);
+  auto daemon = MakeDaemonStep(&job, craned_ids);
+  daemon->SetCtldPrologPending(true);
+  auto* daemon_ptr = daemon.get();
+  job.SetDaemonStep(std::move(daemon));
+
+  // CraneCtldProlog fails while compute nodes are still Configuring.
+  // Both Completing and Cancelled events use kCtldPrologInternalNodeIndex and
+  // must mark the step for EmbeddedDB snapshot persistence even though no
+  // compute node reported in this batch.
+  Ctld::StepStatusChangeContext ctx1;
+  auto res1 = daemon_ptr->StepStatusChange(
+      crane::grpc::JobStatus::Completing, ExitCode::EC_PROLOG_ERR,
+      "CraneCtldPrologError", kCtldPrologInternalNodeIndex, TimestampAt(1400),
+      &ctx1);
+  EXPECT_FALSE(res1.has_value());
+  EXPECT_EQ(daemon_ptr->Status(), crane::grpc::JobStatus::Configuring);
+  EXPECT_TRUE(ctx1.rn_step_raw_ptrs.contains(daemon_ptr));
+
+  Ctld::StepStatusChangeContext ctx2;
+  auto res2 = daemon_ptr->StepStatusChange(
+      crane::grpc::JobStatus::Cancelled, ExitCode::EC_PROLOG_ERR,
+      "CraneCtldPrologError", kCtldPrologInternalNodeIndex, TimestampAt(1401),
+      &ctx2);
+  EXPECT_FALSE(res2.has_value());
+  EXPECT_EQ(daemon_ptr->Status(), crane::grpc::JobStatus::Configuring);
+  EXPECT_TRUE(ctx2.rn_step_raw_ptrs.contains(daemon_ptr));
+  EXPECT_EQ(daemon_ptr->RuntimeAttr().pending_final_status(),
+            crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(daemon_ptr->RuntimeAttr().pending_final_exit_code(),
+            ExitCode::EC_PROLOG_ERR);
+  ASSERT_TRUE(daemon_ptr->RuntimeAttr().pending_final_node_reasons().contains(
+      std::string{}));
+  EXPECT_EQ(daemon_ptr->RuntimeAttr().pending_final_node_reasons().at(""),
+            "CraneCtldPrologError");
+
+  // Persist the snapshot, simulate controller restart, and recover.
+  crane::grpc::StepInEmbeddedDb snap;
+  *snap.mutable_step_to_ctld() = daemon_ptr->StepToCtld();
+  *snap.mutable_runtime_attr() = daemon_ptr->RuntimeAttr();
+
+  auto recovered = std::make_unique<Ctld::DaemonStepInCtld>();
+  recovered->RecoverFromDb(job, snap);
+  auto* recovered_ptr = recovered.get();
+  (void)job.ReleaseDaemonStep();
+  job.SetDaemonStep(std::move(recovered));
+
+  EXPECT_EQ(recovered_ptr->Status(), crane::grpc::JobStatus::Configuring);
+  EXPECT_EQ(recovered_ptr->PendingFinalReason(), "CraneCtldPrologError");
+
+  // Once both compute nodes finish configuring, the recovered daemon step must
+  // enter cleanup (Completing) instead of starting a primary step, and must
+  // finalize as Cancelled/EC_PROLOG_ERR with the persisted prolog reason.
+  Ctld::StepStatusChangeContext ctx3;
+  recovered_ptr->StepStatusChange(crane::grpc::JobStatus::Running, 0U, "",
+                                  "node-a", TimestampAt(1402), &ctx3);
+  EXPECT_EQ(recovered_ptr->Status(), crane::grpc::JobStatus::Configuring);
+  recovered_ptr->StepStatusChange(crane::grpc::JobStatus::Running, 0U, "",
+                                  "node-b", TimestampAt(1403), &ctx3);
+  EXPECT_EQ(recovered_ptr->Status(), crane::grpc::JobStatus::Completing);
+  EXPECT_EQ(job.PrimaryStep(), nullptr);
+
+  Ctld::StepStatusChangeContext ctx4;
+  recovered_ptr->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
+                                  "node-a", TimestampAt(1404), &ctx4);
+  auto done =
+      recovered_ptr->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
+                                      "node-b", TimestampAt(1405), &ctx4);
+  ASSERT_TRUE(done.has_value());
+  EXPECT_EQ(done->first, crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(done->second, ExitCode::EC_PROLOG_ERR);
+  EXPECT_EQ(recovered_ptr->StateReason(), "CraneCtldPrologError");
+  EXPECT_EQ(job.StateReason(), "CraneCtldPrologError");
+}
+
+TEST_F(StepLifecycleTest,
+       ConfiguringCtldPrologFirstEventSnapshotSurvivesRestartBeforeCancelled) {
+  auto saved_prologs = g_config.JobLifecycleHook.CranectldPrologs;
+  g_config.JobLifecycleHook.CranectldPrologs = {"/bin/true"};
+  struct RestorePrologs {
+    std::vector<std::string>& dst;
+    std::vector<std::string> orig;
+    ~RestorePrologs() { dst = std::move(orig); }
+  } restore{g_config.JobLifecycleHook.CranectldPrologs,
+            std::move(saved_prologs)};
+
+  constexpr job_id_t kJobId = 8810;
+  const std::vector<CranedId> craned_ids{"node-a", "node-b"};
+
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Batch;
+  job.SetJobId(kJobId);
+  job.SetStatus(crane::grpc::JobStatus::Running);
+  job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  job.time_limit = absl::Hours(1);
+  SetupJobAllocation(job, craned_ids);
+  auto daemon = MakeDaemonStep(&job, craned_ids);
+  daemon->SetCtldPrologPending(true);
+  auto* daemon_ptr = daemon.get();
+  job.SetDaemonStep(std::move(daemon));
+
+  // Process ONLY the first Completing event of the paired prolog failure
+  // before the companion Cancelled event runs, then immediately persist a
+  // snapshot and simulate a controller restart.
+  Ctld::StepStatusChangeContext ctx1;
+  auto res1 = daemon_ptr->StepStatusChange(
+      crane::grpc::JobStatus::Completing, ExitCode::EC_PROLOG_ERR,
+      "CraneCtldPrologError", kCtldPrologInternalNodeIndex, TimestampAt(1500),
+      &ctx1);
+  EXPECT_FALSE(res1.has_value());
+  EXPECT_EQ(daemon_ptr->Status(), crane::grpc::JobStatus::Configuring);
+  EXPECT_TRUE(ctx1.rn_step_raw_ptrs.contains(daemon_ptr));
+  EXPECT_EQ(daemon_ptr->RuntimeAttr().pending_final_status(),
+            crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(daemon_ptr->RuntimeAttr().pending_final_exit_code(),
+            ExitCode::EC_PROLOG_ERR);
+  ASSERT_TRUE(daemon_ptr->RuntimeAttr().pending_final_node_reasons().contains(
+      std::string{}));
+  EXPECT_EQ(daemon_ptr->RuntimeAttr().pending_final_node_reasons().at(""),
+            "CraneCtldPrologError");
+
+  crane::grpc::StepInEmbeddedDb first_snap;
+  *first_snap.mutable_step_to_ctld() = daemon_ptr->StepToCtld();
+  *first_snap.mutable_runtime_attr() = daemon_ptr->RuntimeAttr();
+
+  auto recovered = std::make_unique<Ctld::DaemonStepInCtld>();
+  recovered->RecoverFromDb(job, first_snap);
+  auto* recovered_ptr = recovered.get();
+  (void)job.ReleaseDaemonStep();
+  job.SetDaemonStep(std::move(recovered));
+
+  EXPECT_EQ(recovered_ptr->Status(), crane::grpc::JobStatus::Configuring);
+  EXPECT_EQ(recovered_ptr->PendingFinalStatus(),
+            crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(recovered_ptr->PendingFinalExitCode(), ExitCode::EC_PROLOG_ERR);
+  EXPECT_EQ(recovered_ptr->PendingFinalReason(), "CraneCtldPrologError");
+
+  // Once both nodes finish configuring after restart (without the second
+  // Cancelled event ever re-arriving), the recovered step must enter cleanup
+  // and must NOT transition to Running or start a primary step.
+  Ctld::StepStatusChangeContext ctx2;
+  recovered_ptr->StepStatusChange(crane::grpc::JobStatus::Running, 0U, "",
+                                  "node-a", TimestampAt(1501), &ctx2);
+  EXPECT_EQ(recovered_ptr->Status(), crane::grpc::JobStatus::Configuring);
+  recovered_ptr->StepStatusChange(crane::grpc::JobStatus::Running, 0U, "",
+                                  "node-b", TimestampAt(1502), &ctx2);
+  EXPECT_EQ(recovered_ptr->Status(), crane::grpc::JobStatus::Completing);
+  EXPECT_EQ(job.PrimaryStep(), nullptr);
+
+  Ctld::StepStatusChangeContext ctx3;
+  recovered_ptr->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
+                                  "node-a", TimestampAt(1503), &ctx3);
+  auto done =
+      recovered_ptr->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
+                                      "node-b", TimestampAt(1504), &ctx3);
+  ASSERT_TRUE(done.has_value());
+  EXPECT_EQ(done->first, crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(done->second, ExitCode::EC_PROLOG_ERR);
+  EXPECT_EQ(recovered_ptr->StateReason(), "CraneCtldPrologError");
+  EXPECT_EQ(job.StateReason(), "CraneCtldPrologError");
 }

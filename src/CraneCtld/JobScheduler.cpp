@@ -41,6 +41,7 @@
 #include "crane/OS.h"
 #include "crane/PluginClient.h"
 #include "crane/PrologEpilogExecutor.h"
+#include "crane/StateReason.h"
 #include "crane/Tracing.h"
 #include "protos/Crane.pb.h"
 #include "protos/PublicDefs.pb.h"
@@ -2242,7 +2243,8 @@ void JobScheduler::ScheduleThread_() {
               for (const auto step_id : step_ids.steps()) {
                 StepCompletingAndStatusChangeAsync(
                     job_id, step_id, craned_id, crane::grpc::JobStatus::Failed,
-                    ExitCode::EC_RPC_ERR, "AllocStepsRejected", now);
+                    ExitCode::EC_RPC_ERR,
+                    "Step allocation rejected by execution node", now);
               }
             }
             CRANE_ERROR("AllocSteps for steps [{}] to {} failed by Craned.",
@@ -2361,6 +2363,7 @@ void JobScheduler::ScheduleThread_() {
         for (auto& job : jobs_failed) {
           job->SetStatus(crane::grpc::Failed);
           job->SetExitCode(ExitCode::EC_CGROUP_ERR);
+          job->SetStateReason("Failed to allocate job on execution node");
           job->SetEndTime(absl::Now());
           if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
             auto parents = m_array_manager_->OnChildTerminal(
@@ -6078,7 +6081,9 @@ void JobScheduler::StepStatusChangeAsync(
          .timestamp = std::move(timestamp)});
     m_job_status_change_queue_size_.fetch_add(1, std::memory_order_relaxed);
   }
-  m_job_status_change_async_handle_->send();
+  if (m_job_status_change_async_handle_) {
+    m_job_status_change_async_handle_->send();
+  }
 }
 
 void JobScheduler::StepCompletingAndStatusChangeAsync(
@@ -6095,7 +6100,8 @@ void JobScheduler::StepCompletingAndStatusChangeAsync(
          .new_status = crane::grpc::JobStatus::Completing,
          .craned_index = craned_index,
          .reason = std::move(reason),
-         .timestamp = timestamp});
+         .timestamp = timestamp,
+         .paired_with_next = true});
     m_job_status_change_incoming_.push_back(
         {.job_id = job_id,
          .step_id = step_id,
@@ -6103,10 +6109,13 @@ void JobScheduler::StepCompletingAndStatusChangeAsync(
          .new_status = terminal_status,
          .craned_index = craned_index,
          .reason = std::move(terminal_reason),
-         .timestamp = std::move(timestamp)});
+         .timestamp = std::move(timestamp),
+         .paired_with_next = false});
     m_job_status_change_queue_size_.fetch_add(2, std::memory_order_relaxed);
   }
-  m_job_status_change_async_handle_->send();
+  if (m_job_status_change_async_handle_) {
+    m_job_status_change_async_handle_->send();
+  }
 }
 
 bool JobScheduler::SynthesizeStepStatusIfCranedDown_(
@@ -6239,6 +6248,8 @@ void JobScheduler::HandleExecuteStepsFailure_(
         steps_to_complete[job_id].insert(step_id);
         step->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,
                                            ExitCode::EC_RPC_ERR);
+        step->RecordNodeFailureReason(failed_craned_id,
+                                      "Failed to start step on execution node");
 
         for (const auto& craned_id : step->ExecutionNodes()) {
           steps_to_terminate[craned_id][job_id].insert(step_id);
@@ -6254,9 +6265,9 @@ void JobScheduler::HandleExecuteStepsFailure_(
   auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
   for (const auto& [job_id, step_ids] : steps_to_complete) {
     for (step_id_t step_id : step_ids) {
-      StepStatusChangeAsync(job_id, step_id, failed_craned_id,
-                            crane::grpc::JobStatus::Completing,
-                            ExitCode::EC_RPC_ERR, "ExecRpcError", now);
+      StepStatusChangeAsync(
+          job_id, step_id, failed_craned_id, crane::grpc::JobStatus::Completing,
+          ExitCode::EC_RPC_ERR, "Failed to start step on execution node", now);
     }
   }
 }
@@ -6322,19 +6333,22 @@ void JobScheduler::JobStatusChangeAsyncCb_() {
     m_clean_job_status_change_handle_->send();
 }
 
-void JobScheduler::CleanJobStatusChangeQueueCb_() {
+std::vector<JobScheduler::JobStatusChangeArg>
+JobScheduler::DrainJobStatusChangeBatch_(size_t max_drain_per_tick) {
   {
     absl::MutexLock lock(&m_job_status_change_queue_mtx_);
     if (m_job_status_change_pending_.empty())
       m_job_status_change_pending_.swap(m_job_status_change_incoming_);
   }
 
-  const size_t queue_size =
-      m_job_status_change_queue_size_.load(std::memory_order_relaxed);
-  const size_t max_drain_per_tick =
-      std::max<uint32_t>(1, g_config.CtldConf.StatusChangeMaxDrainPerTick);
-  const size_t drain_size =
-      std::min(m_job_status_change_pending_.size(), max_drain_per_tick);
+  const size_t limit = std::max<size_t>(1, max_drain_per_tick);
+  size_t drain_size = std::min(m_job_status_change_pending_.size(), limit);
+  // Keep StepCompletingAndStatusChangeAsync pairs in the same drain batch so
+  // no snapshot boundary ever splits a paired Completing + terminal decision.
+  if (drain_size > 0 && drain_size < m_job_status_change_pending_.size() &&
+      m_job_status_change_pending_[drain_size - 1].paired_with_next) {
+    ++drain_size;
+  }
 
   std::vector<JobStatusChangeArg> args;
   args.reserve(drain_size);
@@ -6342,10 +6356,23 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     args.emplace_back(std::move(m_job_status_change_pending_.front()));
     m_job_status_change_pending_.pop_front();
   }
+  if (!args.empty()) {
+    const size_t previous_queue_size =
+        m_job_status_change_queue_size_.fetch_sub(args.size(),
+                                                  std::memory_order_relaxed);
+    CRANE_ASSERT(previous_queue_size >= args.size());
+  }
+  return args;
+}
+
+void JobScheduler::CleanJobStatusChangeQueueCb_() {
+  const size_t queue_size =
+      m_job_status_change_queue_size_.load(std::memory_order_relaxed);
+  const size_t max_drain_per_tick =
+      std::max<uint32_t>(1, g_config.CtldConf.StatusChangeMaxDrainPerTick);
+  std::vector<JobStatusChangeArg> args =
+      DrainJobStatusChangeBatch_(max_drain_per_tick);
   const size_t actual_size = args.size();
-  const size_t previous_queue_size = m_job_status_change_queue_size_.fetch_sub(
-      actual_size, std::memory_order_relaxed);
-  CRANE_ASSERT(previous_queue_size >= actual_size);
   if (actual_size == 0) {
     if (m_job_status_change_queue_size_.load(std::memory_order_relaxed) > 0)
       m_clean_job_status_change_handle_->send();
@@ -6437,7 +6464,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
               "[Step #{}.{}] Ignoring unknown step in StepStatusChange "
               "(status: {}, from: {}, exit_code: {}, reason: {}).",
               job_id, step_id, util::StepStatusToString(new_status),
-              craned_index, exit_code, reason);
+              craned_index, exit_code, util::SanitizeStateReason(reason));
           continue;
         }
 

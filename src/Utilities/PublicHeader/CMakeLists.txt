@@ -1,7 +1,9 @@
 add_library(Utility_PublicHeader
         AccountingTime.cpp
+        StateReason.cpp
         String.cpp Network.cpp OS.cpp PublicHeader.cpp Logger.cpp
         include/crane/AccountingTime.h
+        include/crane/StateReason.h
         include/crane/String.h
         include/crane/Network.h
         include/crane/OS.h

@@ -10,7 +10,7 @@ cacct
 
 ## Query Visibility and Historical Resources
 
-Job state, resources, times, and node summaries remain public. Private details such as comments require an authenticated owner or a global `Operator/Admin/Root` role. Restricted text displays `<restricted>`; JSON retains field types and includes `query_visibility`. Non-TLS queries also receive only public summaries, and user or Job ID filters do not grant access. See [ccontrol](ccontrol.md) for the full policy.
+Job state, resources, times, and node summaries remain public. Private details such as comments and failure reasons require an authenticated owner or a global `Operator/Admin/Root` role. In the public view, restricted text fields such as `Comment` display `<restricted>`, while restricted failure reasons omit the conditional `Reason` column in the default table and render as blank cells in `-F/--full` or explicit `-o %R` output (a job's public `PendingReason` is still shown). JSON retains field types using empty or omitted values and includes `query_visibility` so callers can distinguish restricted access from an absent reason. Non-TLS queries also receive only public summaries, and user or Job ID filters do not grant access. See [ccontrol](ccontrol.md) for the full policy.
 
 Newly archived jobs and steps retain requested task counts and requested GRES. Older records that did not save these fields remain unknown; allocation values are not substituted for requests. JSON omits missing `ntasks` and `req_total_res_view.gres_map` fields, while a known empty GRES request retains an empty GRES map. JSON consumers should distinguish missing fields from known zero or empty values; `<restricted>` instead indicates an access restriction.
 
@@ -103,7 +103,7 @@ Specify task types to view (comma-separated list). Valid values: 'Interactive', 
 **-F, --full**
 
 :   **Applies to:** `Job`, `Step`  
-Display full information without truncating fields. By default, each cell displays only 30 characters.
+Display all full-table columns without truncating cells. Without this option, regular cells in the default table are truncated to 30 characters (the conditional `Reason` column stays untruncated); `-o/--format` does not apply the default 30-character truncation, though fields with an explicit width (such as `%5R`) truncate to that width.
 
 **-N, --noheader**
 
@@ -141,6 +141,7 @@ When displaying default format, the following fields are shown:
 - **AllocCPUs**: Number of allocated CPUs
 - **State**: Job/job step state (e.g., COMPLETED, FAILED, CANCELLED)
 - **ExitCode**: Exit code (format: exitcode:signal, see [Exit Code Reference](../reference/exit_code.md))
+- **Reason** (conditional, untruncated): Appended to the default table automatically without 30-character truncation when any returned job or step carries a failure reason visible to the caller; omitted in the default table when only public summaries are visible. Also included with `-F/--full` or `-o %R` (restricted failure reasons appear blank in the public view).
 
 For an array with parent ID `P`, cacct lists materialized children without filtering them out. Children retain their
 canonical raw job IDs, while `ArrayJobId=P` and `ArrayTaskId=i` identify each child. While unmaterialized work remains,
@@ -179,7 +180,7 @@ The following format identifiers are supported (case-insensitive):
 | %P / %Partition       | Partition associated with job/job step              |
 | %p / %Priority        | Priority of job                                     |
 | %q / %Qos             | Quality of service level                            |
-| %R / %Reason          | Reason for pending state                            |
+| %R / %Reason          | Pending reason of a job, or failure reason of a job/step (failure details require detail visibility; omitted from default table and blank in `-F`/`-o %R` for public view) |
 | %r / %ReqNodes        | Requested nodes                                     |
 | %S / %StartTime       | Start time of job/job step                          |
 | %s / %SubmitTime      | Submit time of job                                  |
@@ -264,7 +265,7 @@ Flags:
                                 %P/%Partition         - Display the partition associated with the job.
                                 %p/%Priority          - Display the priority of the job.
                                 %q/%Qos               - Display the QoS of the job.
-                                %R/%Reason            - Display the reason of pending.
+                                %R/%Reason            - Display the pending reason of a job, or the failure reason of a job/step (failure details require detail visibility; omitted/blank in public view).
                                 %r/%ReqNodes          - Display the reqnodes of the job.
                                 %S/%StartTime         - Display the start time of the job.
                                 %s/%SubmitTime        - Display the submit time num of the job.
@@ -283,7 +284,7 @@ Flags:
                              
                              Note: If the format is invalid or unrecognized, the program will terminate with an error message.
                              
-  -F, --full                 Display full information (If not set, only display 30 characters per cell)
+  -F, --full                 Display full information without 30-character cell truncation (default table keeps the conditional Reason column untruncated)
   -h, --help                 help for cacct
   -j, --job string           Select job ids to view (comma separated list), default is all
       --json                 Output in JSON format

@@ -88,6 +88,380 @@ type ReplyReceiveItem struct {
 	err   error
 }
 
+type remoteErrOutput struct {
+	data              []byte
+	startupDiagnostic bool
+}
+
+type outputTargetKind int
+
+const (
+	outputTargetTerminal outputTargetKind = iota
+	outputTargetDiscard
+	outputTargetFile
+)
+
+type crunFileSink struct {
+	mu       sync.Mutex
+	filePath string
+	file     *os.File
+	writer   *bufio.Writer
+	refs     atomic.Int32
+}
+
+func newCrunFileSink(filePath string) *crunFileSink {
+	return &crunFileSink{filePath: filePath}
+}
+
+func newOpenedCrunFileSink(filePath string, file *os.File) *crunFileSink {
+	return &crunFileSink{
+		filePath: filePath,
+		file:     file,
+		writer:   bufio.NewWriter(file),
+	}
+}
+
+func (s *crunFileSink) acquire() {
+	s.refs.Add(1)
+}
+
+func (s *crunFileSink) release() {
+	if s.refs.Add(-1) != 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.writer != nil {
+		if err := s.writer.Flush(); err != nil {
+			log.Errorf("Failed to flush file %s: %s", s.filePath, err)
+		}
+		s.writer = nil
+	}
+	if s.file != nil {
+		if err := s.file.Close(); err != nil {
+			log.Errorf("Failed to close file %s: %s", s.filePath, err)
+		}
+		s.file = nil
+	}
+}
+
+func (s *crunFileSink) openTruncateLocked() error {
+	if s.file != nil {
+		return nil
+	}
+	opened, info, created, createdDirs, err := openOutputNoTruncate(s.filePath)
+	if err != nil {
+		return err
+	}
+	if err := truncateOpenedOutputFile(s.filePath, opened, info); err != nil {
+		rollbackOpenedOutput(s.filePath, opened, info, created, createdDirs)
+		return err
+	}
+	s.file = opened
+	s.writer = bufio.NewWriter(opened)
+	return nil
+}
+
+func (s *crunFileSink) stat() (os.FileInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file == nil {
+		return nil, os.ErrNotExist
+	}
+	return s.file.Stat()
+}
+
+func (s *crunFileSink) writeNormal(msg []byte) error {
+	if len(msg) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.openTruncateLocked(); err != nil {
+		return err
+	}
+	if _, err := s.writer.Write(msg); err != nil {
+		return fmt.Errorf("write to file %s: %w", s.filePath, err)
+	}
+	if err := s.writer.Flush(); err != nil {
+		return fmt.Errorf("flush file %s: %w", s.filePath, err)
+	}
+	return nil
+}
+
+func (s *crunFileSink) writeStartupDiagnostic(msg []byte, allowSeparateFile bool, fallback io.Writer) {
+	if len(msg) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file != nil {
+		if _, err := s.writer.Write(msg); err != nil {
+			log.Errorf("Failed to write diagnostic to file %s: %s", s.filePath, err)
+			return
+		}
+		if err := s.writer.Flush(); err != nil {
+			log.Errorf("Failed to flush diagnostic to file %s: %s", s.filePath, err)
+		}
+		return
+	}
+	if !allowSeparateFile {
+		if fallback != nil {
+			_, _ = fallback.Write(msg)
+		}
+		return
+	}
+	// Preserve pre-existing stderr content without truncating or creating missing
+	// parent directories when no task started.
+	f, err := os.OpenFile(s.filePath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		if fallback != nil {
+			_, _ = fallback.Write(msg)
+		}
+		return
+	}
+	_, writeErr := f.Write(msg)
+	closeErr := f.Close()
+	if writeErr != nil || closeErr != nil {
+		if fallback != nil && writeErr != nil {
+			_, _ = fallback.Write(msg)
+		}
+	}
+}
+
+func rawSplitParentBase(path string) (parent string, base string, ok bool) {
+	trimmed := strings.TrimRight(path, "/")
+	if trimmed == "" {
+		return "", "", false
+	}
+	idx := strings.LastIndexByte(trimmed, '/')
+	if idx < 0 {
+		return ".", trimmed, true
+	}
+	if idx == 0 {
+		return "/", trimmed[1:], trimmed[1:] != ""
+	}
+	return trimmed[:idx], trimmed[idx+1:], trimmed[idx+1:] != ""
+}
+
+// ensureParentDir creates missing parent directories without lexically
+// collapsing "symlink/.." before the kernel resolves symlinks.
+func ensureParentDir(filePath string) ([]string, error) {
+	parent, _, ok := rawSplitParentBase(filePath)
+	if !ok || parent == "." || parent == "/" {
+		return nil, nil
+	}
+	if info, err := os.Stat(parent); err == nil {
+		if !info.IsDir() {
+			return nil, fmt.Errorf("create output dir %s: %w", parent, syscall.ENOTDIR)
+		}
+		return nil, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("create output dir %s: %w", parent, err)
+	}
+
+	var missing []string
+	cur := parent
+	for {
+		info, err := os.Stat(cur)
+		if err == nil {
+			if !info.IsDir() {
+				return nil, fmt.Errorf("create output dir %s: %w", cur, syscall.ENOTDIR)
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("create output dir %s: %w", cur, err)
+		}
+		p, b, splitOK := rawSplitParentBase(cur)
+		if !splitOK || p == cur {
+			break
+		}
+		missing = append(missing, b)
+		cur = p
+	}
+
+	var createdDirs []string
+	targetDir := cur
+	for i := len(missing) - 1; i >= 0; i-- {
+		comp := missing[i]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			for j := len(createdDirs) - 1; j >= 0; j-- {
+				_ = os.Remove(createdDirs[j])
+			}
+			return nil, fmt.Errorf("create output dir %s: %w", parent, os.ErrNotExist)
+		}
+		if targetDir == "/" {
+			targetDir = "/" + comp
+		} else if targetDir == "." {
+			targetDir = comp
+		} else {
+			targetDir = targetDir + "/" + comp
+		}
+		if err := os.Mkdir(targetDir, 0o755); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				info, statErr := os.Stat(targetDir)
+				if statErr == nil && info.IsDir() {
+					continue
+				}
+			}
+			for j := len(createdDirs) - 1; j >= 0; j-- {
+				_ = os.Remove(createdDirs[j])
+			}
+			return nil, fmt.Errorf("create output dir %s: %w", targetDir, err)
+		}
+		createdDirs = append(createdDirs, targetDir)
+	}
+	return createdDirs, nil
+}
+
+func openOutputNoTruncate(filePath string) (*os.File, os.FileInfo, bool, []string, error) {
+	if opened, err := os.OpenFile(filePath, os.O_WRONLY, 0o644); err == nil {
+		info, statErr := opened.Stat()
+		if statErr != nil {
+			_ = opened.Close()
+			return nil, nil, false, nil, fmt.Errorf("stat file %s: %w", filePath, statErr)
+		}
+		return opened, info, false, nil, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, false, nil, fmt.Errorf("open file %s: %w", filePath, err)
+	}
+
+	createdDirs, err := ensureParentDir(filePath)
+	if err != nil {
+		return nil, nil, false, nil, err
+	}
+	if opened, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644); err == nil {
+		info, statErr := opened.Stat()
+		if statErr != nil {
+			_ = opened.Close()
+			for j := len(createdDirs) - 1; j >= 0; j-- {
+				_ = os.Remove(createdDirs[j])
+			}
+			return nil, nil, false, nil, fmt.Errorf("stat file %s: %w", filePath, statErr)
+		}
+		return opened, info, true, createdDirs, nil
+	} else if !errors.Is(err, os.ErrExist) {
+		for j := len(createdDirs) - 1; j >= 0; j-- {
+			_ = os.Remove(createdDirs[j])
+		}
+		return nil, nil, false, nil, fmt.Errorf("open file %s: %w", filePath, err)
+	}
+
+	// File appeared concurrently or path is a dangling symlink whose target can
+	// now be created without truncating any existing contents.
+	opened, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		for j := len(createdDirs) - 1; j >= 0; j-- {
+			_ = os.Remove(createdDirs[j])
+		}
+		return nil, nil, false, nil, fmt.Errorf("open file %s: %w", filePath, err)
+	}
+	info, statErr := opened.Stat()
+	if statErr != nil {
+		_ = opened.Close()
+		for j := len(createdDirs) - 1; j >= 0; j-- {
+			_ = os.Remove(createdDirs[j])
+		}
+		return nil, nil, false, nil, fmt.Errorf("stat file %s: %w", filePath, statErr)
+	}
+	return opened, info, false, createdDirs, nil
+}
+
+func truncateOpenedOutputFile(filePath string, file *os.File, info os.FileInfo) error {
+	if file == nil || info == nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	if err := file.Truncate(0); err != nil {
+		return fmt.Errorf("truncate file %s: %w", filePath, err)
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek file %s: %w", filePath, err)
+	}
+	return nil
+}
+
+func rollbackOpenedOutput(filePath string, file *os.File, info os.FileInfo, created bool, createdDirs []string) {
+	if file != nil {
+		shouldRemove := false
+		if created && info != nil {
+			if curInfo, err := file.Stat(); err == nil && curInfo.Mode().IsRegular() && curInfo.Size() == 0 {
+				if linfo, lerr := os.Lstat(filePath); lerr == nil && linfo.Mode().IsRegular() && os.SameFile(curInfo, linfo) {
+					shouldRemove = true
+				}
+			}
+		}
+		_ = file.Close()
+		if shouldRemove {
+			_ = os.Remove(filePath)
+		}
+	}
+	for j := len(createdDirs) - 1; j >= 0; j-- {
+		_ = os.Remove(createdDirs[j])
+	}
+}
+
+func resolveNonExistentTarget(path string) (os.FileInfo, string, bool) {
+	cur := path
+	for hop := 0; hop < 16; hop++ {
+		parent, base, ok := rawSplitParentBase(cur)
+		if !ok {
+			return nil, "", false
+		}
+		if linfo, err := os.Lstat(cur); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(cur)
+			if err != nil {
+				return nil, "", false
+			}
+			if filepath.IsAbs(target) {
+				cur = target
+			} else if parent == "/" {
+				cur = "/" + target
+			} else {
+				cur = parent + "/" + target
+			}
+			continue
+		}
+		pInfo, err := os.Stat(parent)
+		if err != nil {
+			return nil, "", false
+		}
+		return pInfo, base, true
+	}
+	return nil, "", false
+}
+
+func sameOutputFile(pathA, pathB string, sinkA *crunFileSink) bool {
+	if pathA == "" || pathB == "" {
+		return false
+	}
+	var infoA os.FileInfo
+	var errA error
+	if sinkA != nil {
+		infoA, errA = sinkA.stat()
+	}
+	if errA != nil || infoA == nil {
+		infoA, errA = os.Stat(pathA)
+	}
+	infoB, errB := os.Stat(pathB)
+	if errA == nil && errB == nil {
+		return os.SameFile(infoA, infoB)
+	}
+	if (errA == nil && errors.Is(errB, os.ErrNotExist)) ||
+		(errB == nil && errors.Is(errA, os.ErrNotExist)) {
+		return false
+	}
+	pInfoA, baseA, okA := resolveNonExistentTarget(pathA)
+	pInfoB, baseB, okB := resolveNonExistentTarget(pathB)
+	if okA && okB {
+		return os.SameFile(pInfoA, pInfoB) && baseA == baseB
+	}
+	return pathA == pathB
+}
+
 type StateMachineOfCrun struct {
 	job    *protos.JobToCtld
 	step   *protos.StepToCtld
@@ -133,7 +507,9 @@ type StateMachineOfCrun struct {
 	writerWg                sync.WaitGroup
 	chanInputFromLocal      chan []byte
 	chanOutputFromRemote    chan []byte
-	chanErrOutputFromRemote chan []byte
+	chanErrOutputFromRemote chan remoteErrOutput
+	noTasksStarted          bool
+	diagFallbackWriter      io.Writer
 	X11SessionMgr           *X11SessionMgr
 	jobLifecycleHook        JobLifecycleHook
 }
@@ -524,6 +900,7 @@ func (m *StateMachineOfCrun) StateWaitForward() {
 			cforedPayload := cforedReply.GetPayloadTaskIoForwardReadyReply()
 			Ok := cforedPayload.Ok
 			if Ok {
+				m.noTasksStarted = cforedPayload.HasStartedTasks != nil && !cforedPayload.GetHasStartedTasks()
 				if !FlagQuiet {
 					fmt.Println("Job io forward ready, waiting input.")
 				}
@@ -536,7 +913,7 @@ func (m *StateMachineOfCrun) StateWaitForward() {
 				return
 			}
 		case protos.StreamCrunReply_STEP_CANCEL_REQUEST:
-			m.startOutputForwarding()
+			m.startCancelOutputDrain()
 			m.state = JobKilling
 		case protos.StreamCrunReply_STEP_COMPLETION_ACK_REPLY:
 			// Job launch failed !
@@ -546,12 +923,12 @@ func (m *StateMachineOfCrun) StateWaitForward() {
 			return
 		default:
 			log.Errorf("Received unhandeled msg type %s", cforedReply.Type.String())
-			m.startOutputForwarding()
+			m.startCancelOutputDrain()
 			m.state = JobKilling
 		}
 
 	case sig := <-m.sigs:
-		m.startOutputForwarding()
+		m.startCancelOutputDrain()
 		if sig == syscall.SIGINT {
 			m.state = JobKilling
 		} else {
@@ -635,8 +1012,12 @@ func (m *StateMachineOfCrun) StateForwarding() {
 					case <-m.stopWriteCtx.Done():
 					}
 				case protos.StreamCrunReply_TASK_ERR_OUTPUT_FORWARD:
+					errReply := cforedReply.GetPayloadTaskIoErrOutputForwardReply()
 					select {
-					case m.chanErrOutputFromRemote <- cforedReply.GetPayloadTaskIoErrOutputForwardReply().Msg:
+					case m.chanErrOutputFromRemote <- remoteErrOutput{
+						data:              errReply.GetMsg(),
+						startupDiagnostic: errReply.GetIsStartupDiagnostic(),
+					}:
 					case <-m.stopWriteCtx.Done():
 					}
 
@@ -870,8 +1251,12 @@ func (m *StateMachineOfCrun) StateWaitAck() {
 		}
 		return // Still in WaitAck state
 	case protos.StreamCrunReply_TASK_ERR_OUTPUT_FORWARD:
+		errReply := cforedReply.GetPayloadTaskIoErrOutputForwardReply()
 		select {
-		case m.chanErrOutputFromRemote <- cforedReply.GetPayloadTaskIoErrOutputForwardReply().Msg:
+		case m.chanErrOutputFromRemote <- remoteErrOutput{
+			data:              errReply.GetMsg(),
+			startupDiagnostic: errReply.GetIsStartupDiagnostic(),
+		}:
 		case <-m.stopWriteCtx.Done():
 		}
 		return
@@ -1046,15 +1431,22 @@ writing:
 	}
 }
 
+func (m *StateMachineOfCrun) fallbackStderrWriter() io.Writer {
+	if m.diagFallbackWriter != nil {
+		return m.diagFallbackWriter
+	}
+	return os.Stderr
+}
+
 func (m *StateMachineOfCrun) StderrWriterRoutine() {
 	log.Trace("Starting StderrWriterRoutine")
-	writer := bufio.NewWriter(os.Stderr)
+	writer := bufio.NewWriter(m.fallbackStderrWriter())
 
 writing:
 	for {
 		select {
 		case msg := <-m.chanErrOutputFromRemote:
-			if _, err := writer.Write(msg); err != nil {
+			if _, err := writer.Write(msg.data); err != nil {
 				fmt.Fprintf(os.Stderr, "Failed to write to stderr: %v\n", err)
 				break writing
 			}
@@ -1067,7 +1459,7 @@ writing:
 			for {
 				select {
 				case msg := <-m.chanErrOutputFromRemote:
-					writer.Write(msg)
+					writer.Write(msg.data)
 				default:
 					writer.Flush()
 					return
@@ -1088,41 +1480,22 @@ func (m *StateMachineOfCrun) DiscardRoutine(src <-chan []byte, name string) {
 	}
 }
 
-func (m *StateMachineOfCrun) FileWriterRoutine(filePath string, src <-chan []byte) {
-	if filePath == "" {
-		return
-	}
-
-	if dir := filepath.Dir(filePath); dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			log.Errorf("Failed to create output dir %s: %s", dir, err)
-			m.stopStepCb()
+func (m *StateMachineOfCrun) DiscardErrRoutine(src <-chan remoteErrOutput, name string) {
+	log.Tracef("Starting DiscardErrRoutine(%s)", name)
+	for {
+		select {
+		case <-src:
+		case <-m.stopWriteCtx.Done():
 			return
 		}
 	}
+}
 
-	file, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		log.Errorf("Failed to open file %s: %s", filePath, err)
-		m.stopStepCb()
-		return
-	}
-	defer func() {
-		if err := file.Close(); err != nil {
-			log.Errorf("Failed to close file %s: %s", filePath, err)
-		}
-	}()
-
-	writer := bufio.NewWriter(file)
-
+func (m *StateMachineOfCrun) writeOutputToSink(sink *crunFileSink, src <-chan []byte) {
+	defer sink.release()
 	writeMessage := func(msg []byte) bool {
-		if _, err := writer.Write(msg); err != nil {
-			log.Errorf("Failed to write to file %s: %s", filePath, err)
-			m.stopStepCb()
-			return false
-		}
-		if err := writer.Flush(); err != nil {
-			log.Errorf("Failed to flush file %s: %s", filePath, err)
+		if err := sink.writeNormal(msg); err != nil {
+			log.Errorf("Failed to %s", err)
 			m.stopStepCb()
 			return false
 		}
@@ -1133,6 +1506,7 @@ func (m *StateMachineOfCrun) FileWriterRoutine(filePath string, src <-chan []byt
 		select {
 		case msg := <-src:
 			if !writeMessage(msg) {
+				m.DiscardRoutine(src, sink.filePath)
 				return
 			}
 		case <-m.stopWriteCtx.Done():
@@ -1150,34 +1524,42 @@ func (m *StateMachineOfCrun) FileWriterRoutine(filePath string, src <-chan []byt
 	}
 }
 
-func (m *StateMachineOfCrun) StdoutFileWriterRoutine(filePattern string) {
-	parsedFilePath, isLocalFile, err := m.ParseFilePattern(filePattern)
-	if err != nil {
-		log.Errorf("Failed to parse file pattern %s: %s", filePattern, err)
-		m.stopStepCb()
-		return
+func (m *StateMachineOfCrun) writeErrToSink(sink *crunFileSink, src <-chan remoteErrOutput, allowSeparateDiagFile bool) {
+	defer sink.release()
+	fallback := m.fallbackStderrWriter()
+	writeMessage := func(msg remoteErrOutput) bool {
+		if msg.startupDiagnostic {
+			sink.writeStartupDiagnostic(msg.data, allowSeparateDiagFile, fallback)
+			return true
+		}
+		if err := sink.writeNormal(msg.data); err != nil {
+			log.Errorf("Failed to %s", err)
+			m.stopStepCb()
+			return false
+		}
+		return true
 	}
-	if !isLocalFile {
-		log.Debugf("Output file pattern is remote-only, skip: %s", filePattern)
-		return
-	}
-	log.Debugf("Writing stdout to file %s", parsedFilePath)
-	m.FileWriterRoutine(parsedFilePath, m.chanOutputFromRemote)
-}
 
-func (m *StateMachineOfCrun) StderrFileWriterRoutine(filePattern string) {
-	parsedFilePath, isLocalFile, err := m.ParseFilePattern(filePattern)
-	if err != nil {
-		log.Errorf("Failed to parse file pattern %s: %s", filePattern, err)
-		m.stopStepCb()
-		return
+	for {
+		select {
+		case msg := <-src:
+			if !writeMessage(msg) {
+				m.DiscardErrRoutine(src, sink.filePath)
+				return
+			}
+		case <-m.stopWriteCtx.Done():
+			for {
+				select {
+				case msg := <-src:
+					if !writeMessage(msg) {
+						return
+					}
+				default:
+					return
+				}
+			}
+		}
 	}
-	if !isLocalFile {
-		log.Debugf("Error file pattern is remote-only, skip: %s", filePattern)
-		return
-	}
-	log.Debugf("Writing stderr to file %s", parsedFilePath)
-	m.FileWriterRoutine(parsedFilePath, m.chanErrOutputFromRemote)
 }
 
 func setFileNonblocking(fd int) (int, error) {
@@ -1439,7 +1821,46 @@ func (m *StateMachineOfCrun) initIOForwarding() {
 
 	m.chanInputFromLocal = make(chan []byte, 100)
 	m.chanOutputFromRemote = make(chan []byte, 20)
-	m.chanErrOutputFromRemote = make(chan []byte, 20)
+	m.chanErrOutputFromRemote = make(chan remoteErrOutput, 20)
+}
+
+func (m *StateMachineOfCrun) classifyOutputTarget(flag string) outputTargetKind {
+	if strings.EqualFold(flag, FlagIOForwardALL) {
+		return outputTargetTerminal
+	}
+	if strings.EqualFold(flag, FlagIOForwardNONE) {
+		return outputTargetDiscard
+	}
+	taskId, err := strconv.ParseUint(flag, 10, 32)
+	if err == nil && taskId < uint64(m.ntasksTotal) {
+		return outputTargetTerminal
+	}
+	return outputTargetFile
+}
+
+// startCancelOutputDrain drains any late output messages during cancellation
+// before forwarding becomes ready, without creating directories or touching
+// user-configured output/error files.
+func (m *StateMachineOfCrun) startCancelOutputDrain() {
+	startWriter := func(f func()) {
+		m.writerWg.Add(1)
+		go func() {
+			defer m.writerWg.Done()
+			f()
+		}()
+	}
+
+	if m.classifyOutputTarget(m.outputFlag) == outputTargetTerminal {
+		startWriter(m.StdoutWriterRoutine)
+	} else {
+		startWriter(func() { m.DiscardRoutine(m.chanOutputFromRemote, "stdout") })
+	}
+
+	if m.classifyOutputTarget(m.errorFlag) == outputTargetTerminal {
+		startWriter(m.StderrWriterRoutine)
+	} else {
+		startWriter(func() { m.DiscardErrRoutine(m.chanErrOutputFromRemote, "stderr") })
+	}
 }
 
 func (m *StateMachineOfCrun) startOutputForwarding() {
@@ -1451,48 +1872,151 @@ func (m *StateMachineOfCrun) startOutputForwarding() {
 		}()
 	}
 
-	if strings.ToLower(m.outputFlag) == FlagIOForwardALL {
-		log.Debugf("Output to stdout")
-		startWriter(m.StdoutWriterRoutine)
-	} else if strings.ToLower(m.outputFlag) == FlagIOForwardNONE {
-		log.Debugf("Output discarded")
-		startWriter(func() { m.DiscardRoutine(m.chanOutputFromRemote, "stdout") })
-	} else {
-		taskId, err := strconv.ParseUint(m.outputFlag, 10, 32)
+	outKind := m.classifyOutputTarget(m.outputFlag)
+	errKind := m.classifyOutputTarget(m.errorFlag)
+
+	var (
+		outPath     string
+		outSink     *crunFileSink
+		errPath     string
+		errSink     *crunFileSink
+		sharedFile  bool
+		parseFailed bool
+	)
+
+	if outKind == outputTargetFile {
+		parsedPath, isLocal, err := m.ParseFilePattern(m.outputFlag)
 		if err != nil {
-			log.Debugf("Output to file %s", m.outputFlag)
-			startWriter(func() { m.StdoutFileWriterRoutine(m.outputFlag) })
+			log.Errorf("Failed to parse file pattern %s: %s", m.outputFlag, err)
+			m.stopStepCb()
+			parseFailed = true
+		} else if !isLocal {
+			log.Debugf("Output file pattern is remote-only, skip: %s", m.outputFlag)
+		} else if parsedPath != "" {
+			outPath = parsedPath
+		}
+	}
+
+	if errKind == outputTargetFile {
+		parsedPath, isLocal, err := m.ParseFilePattern(m.errorFlag)
+		if err != nil {
+			log.Errorf("Failed to parse file pattern %s: %s", m.errorFlag, err)
+			m.stopStepCb()
+			parseFailed = true
+		} else if !isLocal {
+			log.Debugf("Error file pattern is remote-only, skip: %s", m.errorFlag)
+		} else if parsedPath != "" {
+			errPath = parsedPath
+		}
+	}
+
+	if !parseFailed && (outPath != "" || errPath != "") {
+		if m.noTasksStarted {
+			if outPath != "" {
+				outSink = newCrunFileSink(outPath)
+			}
+			if errPath != "" {
+				if outPath != "" && sameOutputFile(outPath, errPath, outSink) {
+					sharedFile = true
+					errSink = outSink
+				} else {
+					errSink = newCrunFileSink(errPath)
+				}
+			}
 		} else {
-			if taskId < uint64(m.ntasksTotal) {
-				log.Debugf("Output to stdout (filtered by sender task %d)", taskId)
-				startWriter(m.StdoutWriterRoutine)
-			} else {
-				log.Debugf("Output to file %s (task id %d >= ntasksTotal %d)", m.outputFlag, taskId, m.ntasksTotal)
-				startWriter(func() { m.StdoutFileWriterRoutine(m.outputFlag) })
+			var (
+				outFile        *os.File
+				outInfo        os.FileInfo
+				outCreated     bool
+				outCreatedDirs []string
+				errFile        *os.File
+				errInfo        os.FileInfo
+				errCreated     bool
+				errCreatedDirs []string
+				openFailed     bool
+			)
+			if outPath != "" {
+				var err error
+				outFile, outInfo, outCreated, outCreatedDirs, err = openOutputNoTruncate(outPath)
+				if err != nil {
+					log.Errorf("Failed to %s", err)
+					m.stopStepCb()
+					openFailed = true
+				}
+			}
+			if !openFailed && errPath != "" {
+				var err error
+				errFile, errInfo, errCreated, errCreatedDirs, err = openOutputNoTruncate(errPath)
+				if err != nil {
+					log.Errorf("Failed to %s", err)
+					rollbackOpenedOutput(outPath, outFile, outInfo, outCreated, outCreatedDirs)
+					outFile = nil
+					m.stopStepCb()
+					openFailed = true
+				}
+			}
+			if !openFailed {
+				if outFile != nil && errFile != nil && os.SameFile(outInfo, errInfo) {
+					_ = errFile.Close()
+					errFile = nil
+					if err := truncateOpenedOutputFile(outPath, outFile, outInfo); err != nil {
+						log.Errorf("Failed to %s", err)
+						rollbackOpenedOutput(outPath, outFile, outInfo, outCreated, outCreatedDirs)
+						m.stopStepCb()
+					} else {
+						sharedFile = true
+						outSink = newOpenedCrunFileSink(outPath, outFile)
+						errSink = outSink
+					}
+				} else {
+					if err := truncateOpenedOutputFile(outPath, outFile, outInfo); err != nil {
+						log.Errorf("Failed to %s", err)
+						rollbackOpenedOutput(errPath, errFile, errInfo, errCreated, errCreatedDirs)
+						rollbackOpenedOutput(outPath, outFile, outInfo, outCreated, outCreatedDirs)
+						m.stopStepCb()
+					} else if err := truncateOpenedOutputFile(errPath, errFile, errInfo); err != nil {
+						log.Errorf("Failed to %s", err)
+						rollbackOpenedOutput(errPath, errFile, errInfo, errCreated, errCreatedDirs)
+						rollbackOpenedOutput(outPath, outFile, outInfo, outCreated, outCreatedDirs)
+						m.stopStepCb()
+					} else {
+						if outFile != nil {
+							outSink = newOpenedCrunFileSink(outPath, outFile)
+						}
+						if errFile != nil {
+							errSink = newOpenedCrunFileSink(errPath, errFile)
+						}
+					}
+				}
 			}
 		}
 	}
 
-	if strings.ToLower(m.errorFlag) == FlagIOForwardALL {
+	switch {
+	case outKind == outputTargetTerminal:
+		log.Debugf("Output to stdout")
+		startWriter(m.StdoutWriterRoutine)
+	case outSink != nil:
+		log.Debugf("Writing stdout to file %s", outPath)
+		outSink.acquire()
+		startWriter(func() { m.writeOutputToSink(outSink, m.chanOutputFromRemote) })
+	default:
+		log.Debugf("Output discarded")
+		startWriter(func() { m.DiscardRoutine(m.chanOutputFromRemote, "stdout") })
+	}
+
+	switch {
+	case errKind == outputTargetTerminal:
 		log.Debugf("Stderr output to stderr")
 		startWriter(m.StderrWriterRoutine)
-	} else if strings.EqualFold(m.errorFlag, "none") {
+	case errSink != nil:
+		log.Debugf("Writing stderr to file %s", errPath)
+		errSink.acquire()
+		allowSeparateDiagFile := !sharedFile
+		startWriter(func() { m.writeErrToSink(errSink, m.chanErrOutputFromRemote, allowSeparateDiagFile) })
+	default:
 		log.Debugf("Stderr output discarded")
-		startWriter(func() { m.DiscardRoutine(m.chanErrOutputFromRemote, "stderr") })
-	} else {
-		taskId, err := strconv.ParseUint(m.errorFlag, 10, 32)
-		if err != nil {
-			log.Debugf("Stderr output to file %s", m.errorFlag)
-			startWriter(func() { m.StderrFileWriterRoutine(m.errorFlag) })
-		} else {
-			if taskId < uint64(m.ntasksTotal) {
-				log.Debugf("Stderr output to stderr (filtered by sender task %d)", taskId)
-				startWriter(m.StderrWriterRoutine)
-			} else {
-				log.Debugf("Stderr output to file %s (task id %d >= ntasksTotal %d)", m.errorFlag, taskId, m.ntasksTotal)
-				startWriter(func() { m.StderrFileWriterRoutine(m.errorFlag) })
-			}
-		}
+		startWriter(func() { m.DiscardErrRoutine(m.chanErrOutputFromRemote, "stderr") })
 	}
 }
 

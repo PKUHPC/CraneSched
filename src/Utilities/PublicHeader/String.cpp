@@ -589,6 +589,23 @@ std::expected<CertPair, std::string> ParseCertificate(
   return CertPair{cn, formatted_serial_number};
 }
 
+bool CertificatesMatch(std::string_view cert_pem_a,
+                       std::string_view cert_pem_b) {
+  auto parse_x509 = [](std::string_view pem) {
+    using X509Ptr = std::unique_ptr<X509, decltype(&X509_free)>;
+    if (pem.empty()) return X509Ptr(nullptr, &X509_free);
+    std::unique_ptr<BIO, decltype(&BIO_free)> bio(
+        BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), &BIO_free);
+    if (!bio) return X509Ptr(nullptr, &X509_free);
+    return X509Ptr(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr),
+                   &X509_free);
+  };
+  auto cert_a = parse_x509(cert_pem_a);
+  auto cert_b = parse_x509(cert_pem_b);
+  if (!cert_a || !cert_b) return false;
+  return X509_cmp(cert_a.get(), cert_b.get()) == 0;
+}
+
 std::string StepIdsToString(const job_id_t job_id, const step_id_t step_id) {
   return fmt::format("{}.{}", job_id, step_id);
 }

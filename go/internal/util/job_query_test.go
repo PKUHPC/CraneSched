@@ -126,3 +126,25 @@ func TestPrivateJobFieldAndRequiredDetails(t *testing.T) {
 		}
 	}
 }
+
+func TestVisibleStateReason(t *testing.T) {
+	details := protos.QueryVisibility_QUERY_VISIBILITY_DETAILS
+	public := protos.QueryVisibility_QUERY_VISIBILITY_PUBLIC
+	const reason = "  Failed to pull container image 'example/app:v1': image or tag not found  "
+
+	if got := VisibleStateReason(protos.JobStatus_Failed, reason, details); got != "Failed to pull container image 'example/app:v1': image or tag not found" {
+		t.Fatalf("Failed+details got %q", got)
+	}
+	if got := VisibleStateReason(protos.JobStatus_Completing, reason, details); got == "" {
+		t.Fatalf("Completing+details should keep reason")
+	}
+	if got := VisibleStateReason(protos.JobStatus_Failed, reason, public); got != "" {
+		t.Fatalf("Failed+public leaked %q", got)
+	}
+	if got := VisibleStateReason(protos.JobStatus_Completed, reason, details); got != "" {
+		t.Fatalf("Completed+details leaked %q", got)
+	}
+	if got := VisibleStateReason(protos.JobStatus_Pending, reason, details); got != "" {
+		t.Fatalf("Pending+details leaked %q", got)
+	}
+}

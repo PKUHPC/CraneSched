@@ -27,6 +27,7 @@ namespace Craned::Supervisor {
 
 class CforedClient {
   friend class CforedExitTest;
+  friend class ProcStartupFailureTest;
 
   struct X11FdInfo {
     int fd;
@@ -78,11 +79,19 @@ class CforedClient {
 
   bool InitFwdMetaAndUvStdoutFwdHandler(task_id_t task_id, int stdin_write,
                                         int stdout_read, int stderr_read,
-                                        bool pty);
+                                        bool pty,
+                                        std::string initial_stdout = {},
+                                        std::string initial_stderr = {});
 
   uint16_t InitUvX11FwdHandler();
 
   void TaskProcessStop(task_id_t task_id, uint32_t exit_code, bool signaled);
+
+  void SetHasStartedTasks(bool has_started_tasks) {
+    m_has_started_tasks_.store(has_started_tasks, std::memory_order::release);
+  }
+
+  void TaskStartupDiagnosticForward(std::string_view diagnostic_line);
 
   const std::string& CforedName() const { return m_cfored_name_; }
 
@@ -93,6 +102,8 @@ class CforedClient {
 
   struct CreateStdoutFwdQueueElem {
     TaskFwdMeta meta;
+    std::string initial_stdout;
+    std::string initial_stderr;
     std::promise<bool> promise;
   };
   ConcurrentQueue<CreateStdoutFwdQueueElem> m_create_stdout_fwd_queue_;
@@ -119,7 +130,7 @@ class CforedClient {
   void AsyncSendRecvThread_();
 
   void TaskOutPutForward(task_id_t task_id, std::unique_ptr<char[]>&& data,
-                         size_t len);
+                         size_t len, bool enforce_queue_limit = true);
 
   void TaskErrOutPutForward(std::unique_ptr<char[]>&& data, size_t len);
 
@@ -141,11 +152,19 @@ class CforedClient {
   std::atomic<bool> m_stopped_{false};
   std::atomic<bool> m_wait_reconn_{false};
   std::atomic<bool> m_output_drained_{false};
+  std::atomic<bool> m_has_started_tasks_{true};
 
   std::atomic<size_t> m_output_queue_bytes_{0};
   struct IOFwdRequest {
     // true for stdout, false for stderr
     bool is_stdout;
+    bool is_startup_diagnostic{false};
+    // Pre-exec buffered startup stdout (e.g., TaskPrologs print output) is
+    // enqueued before StartCforedClient() starts the consumer thread and is
+    // already bounded per task by startup pipe caps; exclude it from the shared
+    // runtime congestion drop budget while keeping kMaxOutputQueueBytes for
+    // steady-state pipe/tty reads.
+    bool counts_toward_queue_limit{true};
     task_id_t task_id{0};  // The rank/id of the task that produced this output.
     std::unique_ptr<char[]> data;
     size_t len;

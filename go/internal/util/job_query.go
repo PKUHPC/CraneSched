@@ -8,6 +8,7 @@ import (
 	"context"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"os"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -64,4 +65,16 @@ func RequireJobDetails(visibility protos.QueryVisibility) error {
 		return NewCraneErr(ErrorBackend, "Job details are restricted; an authenticated owner or administrator is required")
 	}
 	return nil
+}
+
+// VisibleStateReason returns a trimmed failure/termination reason only for
+// non-Pending, non-Completed records when the caller holds details visibility.
+func VisibleStateReason(status protos.JobStatus, stateReason string, visibility protos.QueryVisibility) string {
+	if status == protos.JobStatus_Pending || status == protos.JobStatus_Completed {
+		return ""
+	}
+	if visibility != protos.QueryVisibility_QUERY_VISIBILITY_DETAILS {
+		return ""
+	}
+	return strings.TrimSpace(stateReason)
 }

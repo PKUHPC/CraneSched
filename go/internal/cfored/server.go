@@ -34,6 +34,7 @@ import (
 type RequestSupervisorChannel struct {
 	valid                  *atomic.Bool
 	supportsTerminalResize bool
+	hasStartedTasks        bool
 	crunRequestChannel     chan *protos.StreamCrunRequest
 	cattachRequestChannel  chan *protos.StreamCattachRequest
 }
@@ -124,6 +125,11 @@ func NewCranedChannelKeeper() *SupervisorChannelKeeper {
 }
 
 func (keeper *SupervisorChannelKeeper) supervisorUpAndSetMsgToSupervisorChannel(jobId uint32, stepId uint32, cranedId string, msgChannel chan *protos.StreamCrunRequest, cattachMsgChannel chan *protos.StreamCattachRequest, valid *atomic.Bool, supportsTerminalResize bool) {
+	keeper.supervisorUpAndSetMsgToSupervisorChannelWithStartup(
+		jobId, stepId, cranedId, msgChannel, cattachMsgChannel, valid, supportsTerminalResize, true)
+}
+
+func (keeper *SupervisorChannelKeeper) supervisorUpAndSetMsgToSupervisorChannelWithStartup(jobId uint32, stepId uint32, cranedId string, msgChannel chan *protos.StreamCrunRequest, cattachMsgChannel chan *protos.StreamCattachRequest, valid *atomic.Bool, supportsTerminalResize bool, hasStartedTasks bool) {
 	keeper.toSupervisorChannelMtx.Lock()
 	stepIdentity := StepIdentifier{JobId: jobId, StepId: stepId}
 	if _, exist := keeper.toSupervisorChannels[stepIdentity]; !exist {
@@ -134,6 +140,7 @@ func (keeper *SupervisorChannelKeeper) supervisorUpAndSetMsgToSupervisorChannel(
 		valid:                  valid,
 		cattachRequestChannel:  cattachMsgChannel,
 		supportsTerminalResize: supportsTerminalResize,
+		hasStartedTasks:        hasStartedTasks,
 	}
 	keeper.toSupervisorChannelCV.Broadcast()
 	keeper.toSupervisorChannelMtx.Unlock()
@@ -206,19 +213,23 @@ func (keeper *SupervisorChannelKeeper) waitSupervisorChannelsReady(cranedIds []s
 	stepIdentity := StepIdentifier{JobId: jobId, StepId: stepId}
 	for !stopWaiting.Load() {
 		allReady := true
+		anyStarted := false
 		for _, node := range cranedIds {
 			channel, exists := keeper.toSupervisorChannels[stepIdentity][node]
 			if !exists || !channel.valid.Load() {
 				allReady = false
 				break
 			}
+			if channel.hasStartedTasks {
+				anyStarted = true
+			}
 		}
 		if !allReady {
 			keeper.toSupervisorChannelCV.Wait() // gVars.toSupervisorChannelMtx is unlocked.
 			// Once Wait() returns, the lock is held again.
 		} else {
-			log.Debugf("[Cfored<->Crun][Step #%d.%d] All related craned up now", jobId, stepId)
-			readyChan <- true
+			log.Debugf("[Cfored<->Crun][Step #%d.%d] All related craned up now (anyStarted=%v)", jobId, stepId, anyStarted)
+			readyChan <- anyStarted
 			break
 		}
 	}
@@ -720,15 +731,20 @@ CforedSupervisorStateMachineLoop:
 				break CforedSupervisorStateMachineLoop
 			}
 
-			cranedId = cranedReq.GetPayloadRegisterReq().GetCranedId()
-			jobId = cranedReq.GetPayloadRegisterReq().GetJobId()
-			stepId = cranedReq.GetPayloadRegisterReq().GetStepId()
-			log.Debugf("[Supervisor->Cfored][Step #%d.%d] Receive SupervisorReg from node %s", jobId, stepId, cranedId)
+			regReq := cranedReq.GetPayloadRegisterReq()
+			cranedId = regReq.GetCranedId()
+			jobId = regReq.GetJobId()
+			stepId = regReq.GetStepId()
+			hasStartedTasks := true
+			if regReq.HasStartedTasks != nil {
+				hasStartedTasks = regReq.GetHasStartedTasks()
+			}
+			log.Debugf("[Supervisor->Cfored][Step #%d.%d] Receive SupervisorReg from node %s (hasStartedTasks=%v)", jobId, stepId, cranedId, hasStartedTasks)
 
-			gSupervisorChanKeeper.supervisorUpAndSetMsgToSupervisorChannel(
+			gSupervisorChanKeeper.supervisorUpAndSetMsgToSupervisorChannelWithStartup(
 				jobId, stepId, cranedId, pendingCrunReqToSupervisorChannel,
 				pendingCattachReqToSupervisorChannel, valid,
-				cranedReq.GetPayloadRegisterReq().GetSupportsTerminalResize())
+				regReq.GetSupportsTerminalResize(), hasStartedTasks)
 
 			reply = &protos.StreamStepIOReply{
 				Type: protos.StreamStepIOReply_SUPERVISOR_REGISTER_REPLY,

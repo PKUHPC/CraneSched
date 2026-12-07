@@ -83,6 +83,7 @@ class StepInstance {
   std::optional<X11Meta> x11_meta;
 
   std::optional<std::filesystem::path> script_path;
+  std::string prepare_error_reason;
 
   // Cgroup of this step
   // For daemon step, this cgroup will be used for SSH user.
@@ -291,6 +292,12 @@ struct TaskFinalInfo {
   // Task exited after spawning. Raw exit info from waitpid/CRI events.
   std::optional<TaskExitInfo> raw_exit{std::nullopt};
 
+  // Optional completion exit code override for pre-exec startup failures that
+  // historically exited with EXIT_FAILURE (1) after the legacy handshake
+  // (PMIx init, task prologs, execv), preserving external exit code 1 while
+  // keeping TASK_SPAWN_FAILED / has_started_tasks=false semantics.
+  std::optional<uint32_t> startup_exit_code{std::nullopt};
+
   // Extra diagnostic information for status reporting.
   std::optional<std::string> reason;
 };
@@ -348,7 +355,7 @@ class PodInstance : public ITaskInstance {
  public:
   explicit PodInstance(StepInstance* step_spec, task_id_t task_id)
       : ITaskInstance(step_spec, task_id) {}
-  ~PodInstance() override = default;
+  ~PodInstance() override;
 
   PodInstance(const PodInstance&) = delete;
   PodInstance(PodInstance&&) = delete;
@@ -375,6 +382,8 @@ class PodInstance : public ITaskInstance {
   // We get PodSandboxConfig from this file in another common steps.
   static constexpr std::string_view kPodConfigFilePattern = ".{}.bin";
   static constexpr std::string_view kPodIdLockFilePattern = ".{}.lock";
+  static constexpr std::string_view kPodAttemptAnnotationKey =
+      "cranesched.internal/pod_attempt";
 
  private:
   static constexpr size_t kCriDnsMaxLabelLen = 63;  // DNS-1123 len limit
@@ -384,34 +393,48 @@ class PodInstance : public ITaskInstance {
   static CraneErrCode ResolveUserNsMapping_(
       const PasswordEntry& pwd, cri::api::LinuxSandboxSecurityContext* sec_ctx);
 
-  void SetPodLabels_(const crane::grpc::PodJobAdditionalMeta& pod_meta,
-                     uid_t uid, job_id_t job_id, const std::string& job_name);
-  void SetPodAnnotations_(const crane::grpc::PodJobAdditionalMeta& pod_meta,
-                          uid_t uid, job_id_t job_id,
-                          const std::string& job_name,
-                          const std::string& hostname);
+  static CraneErrCode BuildPodSandboxConfig_(
+      const StepInstance& step_inst,
+      const crane::grpc::PodJobAdditionalMeta& pod_meta,
+      const std::filesystem::path& log_dir,
+      std::optional<std::string_view> pod_attempt,
+      cri::api::PodSandboxConfig* out_config, std::string* error_reason);
 
   CraneErrCode SetPodSandboxConfig_(
       const crane::grpc::PodJobAdditionalMeta& pod_meta);
   CraneErrCode PersistPodSandboxInfo_();
   CraneErrCode StopAndRemovePodSandbox_(std::string_view context);
+  void ReleaseOwnedPodDirFd_() noexcept;
+
+  friend class ContainerInstance;
+  friend class ContainerStartupFailureTest;
 
   cri::api::PodSandboxConfig m_pod_config_;
   std::string m_pod_id_;
+  std::string m_pod_attempt_id_;
+  bool m_force_no_linkat_for_test_{false};
 
   std::filesystem::path m_log_dir_;
   std::filesystem::path m_config_file_;
   std::filesystem::path m_lock_file_;
+  int m_owned_pod_dir_fd_{-1};
+  bool m_owns_config_file_{false};
+  dev_t m_owned_config_dev_{0};
+  ino_t m_owned_config_ino_{0};
+  bool m_owns_lock_file_{false};
+  dev_t m_owned_lock_dev_{0};
+  ino_t m_owned_lock_ino_{0};
 };
 
 class ContainerInstance : public ITaskInstance {
   friend class ContainerMountIdentityTest;
+  friend class ContainerStartupFailureTest;
   friend class ContainerTerminationTest;
 
  public:
   explicit ContainerInstance(StepInstance* step_spec, task_id_t task_id)
       : ITaskInstance(step_spec, task_id) {}
-  ~ContainerInstance() override = default;
+  ~ContainerInstance() override;
 
   ContainerInstance(const ContainerInstance&) = delete;
   ContainerInstance(ContainerInstance&&) = delete;
@@ -463,6 +486,9 @@ class ContainerInstance : public ITaskInstance {
   CraneErrCode SetContainerConfig_(
       const crane::grpc::ContainerJobAdditionalMeta& ca_meta,
       const crane::grpc::PodJobAdditionalMeta* pod_meta);
+  void ReleaseLogRollbackHold_() noexcept;
+  void ReleaseAllLogFileHolds_() noexcept;
+  void RemoveCreatedEmptyLogFile_() noexcept;
 
   std::string m_image_id_;
   std::string m_pod_id_;
@@ -475,6 +501,13 @@ class ContainerInstance : public ITaskInstance {
 
   std::filesystem::path m_log_dir_;
   std::filesystem::path m_log_file_;
+  int m_created_log_dir_fd_{-1};
+  int m_held_log_fd_{-1};
+  bool m_created_log_by_this_attempt_{false};
+  bool m_created_log_flock_ok_{false};
+  std::string m_created_log_name_;
+  dev_t m_created_log_dev_{0};
+  ino_t m_created_log_ino_{0};
   std::vector<std::unique_ptr<bindfs::IdMappedBindFs>> m_bindfs_mounts_;
 };
 
@@ -510,19 +543,21 @@ struct CrunInstanceMeta final : ProcInstanceMeta {
   CrunInstanceMeta& operator=(const CrunInstanceMeta&) = delete;
   CrunInstanceMeta& operator=(CrunInstanceMeta&&) = delete;
 
-  int stdin_write;
-  int stdout_write;
-  int stderr_write;
-  int stdin_read;
-  int stdout_read;
-  int stderr_read;
+  int stdin_write{-1};
+  int stdout_write{-1};
+  int stderr_write{-1};
+  int stdin_read{-1};
+  int stdout_read{-1};
+  int stderr_read{-1};
 
-  bool fwd_stdin;
-  bool fwd_stdout;
-  bool fwd_stderr;
+  bool fwd_stdin{false};
+  bool fwd_stdout{false};
+  bool fwd_stderr{false};
 };
 
 class ProcInstance : public ITaskInstance {
+  friend class ProcStartupFailureTest;
+
  public:
   explicit ProcInstance(StepInstance* step_spec, task_id_t task_id)
       : ITaskInstance(step_spec, task_id) {}
@@ -572,18 +607,25 @@ class ProcInstance : public ITaskInstance {
 
   CraneExpected<pid_t> ForkCrunAndInitIOfd_();
 
-  bool SetupCrunFwdAtParent_();
-  void SetupCrunFwdAtChild_();
+  void CloseCrunChildPipeEndsInParent_();
+  void DiscardCrunParentPipesOnStartupFailure_();
+  bool SetupCrunFwdAtParent_(std::string initial_stdout = {},
+                             std::string initial_stderr = {});
+  bool SetupCrunFwdAtChild_(std::string* error_reason);
 
   void SetupChildProcCrunX11_();
 
   // Methods related to Batch only
-  CraneErrCode SetChildProcBatchFd_();
+  CraneErrCode SetChildProcBatchFd_(std::string* error_reason);
 
   // Methods shared by Batch/Crun
   static void ResetChildProcSigHandler_();
+  bool PrecheckChildIoPaths_(std::string* error_reason,
+                             bool* write_diagnostic) const;
+  void WriteChildStartupDiagnostic_(const std::string& reason) const;
 
-  CraneErrCode SetChildProcProperty_();
+  CraneErrCode SetChildProcProperty_(std::string* error_reason,
+                                     bool* privileges_dropped);
 
   CraneErrCode SetChildProcEnv_() const;
 
@@ -604,6 +646,8 @@ class ProcInstance : public ITaskInstance {
   pid_t m_pid_{0};  // forked pid
   std::optional<CpuAffinityState> m_cpu_affinity_;
 
+  std::string m_exec_shell_path_{"/bin/bash"};
+  std::string m_init_env_error_;
   std::string m_executable_;  // bash -c "m_executable_ [m_arguments_...]"
   std::vector<std::string> m_arguments_;  // NOTE: Not used currently.
 };
@@ -708,6 +752,10 @@ class TaskManager {
   void FinalizeTaskAsync(task_id_t task_id);
   void FinalizeTaskAsync(task_id_t task_id, TaskFinalizeCause cause,
                          std::optional<std::string> reason = std::nullopt);
+
+  static uint32_t ResolveSpawnFailureExitCode(const TaskFinalInfo& fi) noexcept;
+  static std::pair<uint32_t, bool> ResolveCrunTaskExitStatus(
+      const TaskFinalInfo& fi, const TaskExitInfo& raw_exit) noexcept;
 
   std::future<CraneErrCode> ExecuteStepAsync();
 

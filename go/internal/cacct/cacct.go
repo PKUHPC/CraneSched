@@ -195,10 +195,20 @@ func QueryJob() error {
 		return stepId1 < stepId2
 	})
 
+	if err := renderAccountingTable(items); err != nil {
+		return err
+	}
+	printIncompleteQueryWarning(reply.GetHasMore(), len(reply.GetJobInfoList()))
+	return nil
+}
+
+func renderAccountingTable(items []*JobOrStep) error {
 	table := tablewriter.NewWriter(os.Stdout)
 	util.SetBorderlessTable(table)
 	var header []string
+	var err error
 	tableData := make([][]string, len(items))
+	untrimmedCols := make([]int, 0, 1)
 	if FlagFull {
 		nodeListHeader := "CranedList"
 		if util.IsSlurmOutputMode() {
@@ -206,7 +216,7 @@ func QueryJob() error {
 		}
 		header = []string{"JobId", "ArrayJobId", "JobName", "UserName", "Partition",
 			"NodeNum", "Account", "ReqCPUs", "ReqMemPerNode", "AllocCPUs", "AllocMemPerNode", "State", "TimeLimit",
-			"StartTime", "EndTime", "SubmitTime", "Qos", "Exclusive", "Held", "Priority", nodeListHeader, "ExitCode", "wckey", "Deadline"}
+			"StartTime", "EndTime", "SubmitTime", "Qos", "Exclusive", "Held", "Priority", nodeListHeader, "ExitCode", "wckey", "Deadline", "Reason"}
 		for i, jobOrStep := range items {
 			tableData[i] = []string{
 				ProcessJobID(jobOrStep),
@@ -233,6 +243,7 @@ func QueryJob() error {
 				ProcessExitCode(jobOrStep),
 				jobOrStep.job.Wckey,
 				ProcessDeadline(jobOrStep),
+				ProcessReason(jobOrStep),
 			}
 		}
 	} else {
@@ -288,6 +299,14 @@ func QueryJob() error {
 					tableData[i] = append(tableData[i], ProcessDeadline(items[i]))
 				}
 			}
+
+			if hasVisibleStateReason(items) {
+				untrimmedCols = append(untrimmedCols, len(header))
+				header = append(header, "Reason")
+				for i := 0; i < len(tableData); i++ {
+					tableData[i] = append(tableData[i], ProcessReason(items[i]))
+				}
+			}
 		}
 	}
 
@@ -296,12 +315,11 @@ func QueryJob() error {
 	}
 
 	if !FlagFull && FlagFormat == "" {
-		util.TrimTable(&tableData)
+		util.TrimTableExcept(&tableData, untrimmedCols...)
 	}
 
 	table.AppendBulk(tableData)
 	table.Render()
-	printIncompleteQueryWarning(reply.GetHasMore(), len(reply.GetJobInfoList()))
 	return nil
 }
 
@@ -658,14 +676,43 @@ func ProcessQos(item *JobOrStep) string {
 	return item.job.Qos
 }
 
+func hasVisibleStateReason(items []*JobOrStep) bool {
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		if item.isStep {
+			if item.stepInfo != nil && util.VisibleStateReason(item.stepInfo.Status, item.stepInfo.GetStateReason(), item.stepInfo.QueryVisibility) != "" {
+				return true
+			}
+			continue
+		}
+		if item.job != nil && util.VisibleStateReason(item.job.Status, item.job.GetStateReason(), item.job.QueryVisibility) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // Reason (R)
 func ProcessReason(item *JobOrStep) string {
-	if item.isStep {
+	if item == nil {
 		return ""
 	}
-
+	if item.isStep {
+		if item.stepInfo == nil {
+			return ""
+		}
+		return util.VisibleStateReason(item.stepInfo.Status, item.stepInfo.GetStateReason(), item.stepInfo.QueryVisibility)
+	}
+	if item.job == nil {
+		return ""
+	}
 	if item.job.Status == protos.JobStatus_Pending {
 		return item.job.GetPendingReason()
+	}
+	if reason := util.VisibleStateReason(item.job.Status, item.job.GetStateReason(), item.job.QueryVisibility); reason != "" {
+		return reason
 	}
 	return " "
 }

@@ -1,10 +1,12 @@
 package cacct
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"github.com/PKUHPC/CraneSched/go/internal/testutil"
 
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -147,4 +149,155 @@ func TestAccountingNonTerminalBehavior(t *testing.T) {
 	if got := ProcessEndTime(pending); got != "unknown" {
 		t.Fatalf("pending end time=%q", got)
 	}
+}
+
+func TestProcessReasonForJobsStepsVisibilityAndLegacy(t *testing.T) {
+	const failureReason = "Failed to change working directory '/missing/dir': No such file or directory"
+
+	pendingJob := &JobOrStep{job: &protos.JobInfo{
+		Status:                    protos.JobStatus_Pending,
+		PendingReasonOrCranedList: &protos.JobInfo_PendingReason{PendingReason: "Resources"},
+		QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_PUBLIC,
+	}}
+	if got := ProcessReason(pendingJob); got != "Resources" {
+		t.Fatalf("pending reason=%q, want Resources", got)
+	}
+
+	failedOwnerJob := &JobOrStep{job: &protos.JobInfo{
+		Status:          protos.JobStatus_Failed,
+		StateReason:     failureReason,
+		QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+	}}
+	if got := ProcessReason(failedOwnerJob); got != failureReason {
+		t.Fatalf("owner failed reason=%q, want %q", got, failureReason)
+	}
+
+	failedPublicJob := &JobOrStep{job: &protos.JobInfo{
+		Status:          protos.JobStatus_Failed,
+		StateReason:     failureReason,
+		QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_PUBLIC,
+	}}
+	if got := ProcessReason(failedPublicJob); got != " " {
+		t.Fatalf("public failed reason=%q, want blank space", got)
+	}
+
+	completedJob := &JobOrStep{job: &protos.JobInfo{
+		Status:          protos.JobStatus_Completed,
+		StateReason:     "stale-reason",
+		QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+	}}
+	if got := ProcessReason(completedJob); got != " " {
+		t.Fatalf("completed reason=%q, want blank space", got)
+	}
+
+	legacyFailedJob := &JobOrStep{job: &protos.JobInfo{
+		Status:          protos.JobStatus_Failed,
+		QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+	}}
+	if got := ProcessReason(legacyFailedJob); got != " " {
+		t.Fatalf("legacy failed reason=%q, want blank space", got)
+	}
+
+	failedOwnerStep := &JobOrStep{isStep: true, stepInfo: &protos.StepInfo{
+		Status:          protos.JobStatus_Failed,
+		StateReason:     "Failed to pull container image 'missing:v1': image or tag not found",
+		QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+	}}
+	if got := ProcessReason(failedOwnerStep); got != "Failed to pull container image 'missing:v1': image or tag not found" {
+		t.Fatalf("owner failed step reason=%q", got)
+	}
+
+	failedPublicStep := &JobOrStep{isStep: true, stepInfo: &protos.StepInfo{
+		Status:          protos.JobStatus_Failed,
+		StateReason:     failureReason,
+		QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_PUBLIC,
+	}}
+	if got := ProcessReason(failedPublicStep); got != "" {
+		t.Fatalf("public failed step reason=%q, want empty", got)
+	}
+}
+
+func TestRenderAccountingTableShowsFailureReasonAndRespectsVisibility(t *testing.T) {
+	oldFull, oldFormat, oldNoHeader := FlagFull, FlagFormat, FlagNoHeader
+	oldStart, oldEnd, oldSubmit, oldDeadline := FlagFilterStartTime, FlagFilterEndTime, FlagFilterSubmitTime, FlagDeadlineTime
+	t.Cleanup(func() {
+		FlagFull, FlagFormat, FlagNoHeader = oldFull, oldFormat, oldNoHeader
+		FlagFilterStartTime, FlagFilterEndTime, FlagFilterSubmitTime, FlagDeadlineTime = oldStart, oldEnd, oldSubmit, oldDeadline
+	})
+	FlagFull, FlagFormat, FlagNoHeader = false, "", false
+	FlagFilterStartTime, FlagFilterEndTime, FlagFilterSubmitTime, FlagDeadlineTime = "", "", "", false
+
+	const longReason = "Failed to open output file '/home/alice/missing_output_dir/job.out': No such file or directory"
+	makeJob := func(status protos.JobStatus, exitCode uint32, reason string, vis protos.QueryVisibility) *JobOrStep {
+		return &JobOrStep{job: &protos.JobInfo{
+			JobId:           42,
+			Name:            "startup_fail",
+			Partition:       "CPU",
+			Account:         "acct1",
+			Status:          status,
+			ExitCode:        exitCode,
+			StateReason:     reason,
+			QueryVisibility: vis,
+			TimeLimit:       durationpb.New(time.Hour),
+			SubmitTime:      testTimestamp(1_700_000_000),
+			StartTime:       testTimestamp(1_700_000_001),
+			EndTime:         testTimestamp(1_700_000_002),
+			AllocatedResView: &protos.ResourceView{
+				CpuCount: 1,
+			},
+			ReqTotalResView: &protos.ResourceView{
+				CpuCount: 1,
+			},
+		}}
+	}
+
+	t.Run("default table omits Reason column for normal completed job", func(t *testing.T) {
+		out, err := testutil.CaptureStdout(t, func() error {
+			return renderAccountingTable([]*JobOrStep{makeJob(protos.JobStatus_Completed, 0, "", protos.QueryVisibility_QUERY_VISIBILITY_DETAILS)})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "REASON") {
+			t.Fatalf("unexpected REASON header for completed job:\n%s", out)
+		}
+	})
+
+	t.Run("default table shows untruncated Reason for owner failed job", func(t *testing.T) {
+		out, err := testutil.CaptureStdout(t, func() error {
+			return renderAccountingTable([]*JobOrStep{makeJob(protos.JobStatus_Failed, 324, longReason, protos.QueryVisibility_QUERY_VISIBILITY_DETAILS)})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "REASON") || !strings.Contains(out, longReason) || !strings.Contains(out, "0:68") {
+			t.Fatalf("default table missing full reason or exit code:\n%s", out)
+		}
+	})
+
+	t.Run("default table hides private Reason for public visibility", func(t *testing.T) {
+		out, err := testutil.CaptureStdout(t, func() error {
+			return renderAccountingTable([]*JobOrStep{makeJob(protos.JobStatus_Failed, 324, longReason, protos.QueryVisibility_QUERY_VISIBILITY_PUBLIC)})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "REASON") || strings.Contains(out, "missing_output_dir") {
+			t.Fatalf("private reason leaked in public view:\n%s", out)
+		}
+	})
+
+	t.Run("full table includes Reason column", func(t *testing.T) {
+		FlagFull = true
+		defer func() { FlagFull = false }()
+		out, err := testutil.CaptureStdout(t, func() error {
+			return renderAccountingTable([]*JobOrStep{makeJob(protos.JobStatus_Failed, 324, longReason, protos.QueryVisibility_QUERY_VISIBILITY_DETAILS)})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "REASON") || !strings.Contains(out, longReason) {
+			t.Fatalf("full table missing reason:\n%s", out)
+		}
+	})
 }

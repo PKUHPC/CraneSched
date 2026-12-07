@@ -729,6 +729,8 @@ class MongodbClient {
   document JobInCtldToDocument_(JobInCtld* job);
   document JobInEmbeddedDbToDocument_(
       crane::grpc::JobInEmbeddedDb const& job_in_db);
+  void ViewToJobInfo_(const bsoncxx::document::view& view,
+                      crane::grpc::JobInfo* job_info);
 
   // Shared by job/step archival. A null GRES pointer means unknown;
   // an empty map is a known request with no GRES.
@@ -759,6 +761,11 @@ class MongodbClient {
 
   void BsonToResourceView(const bsoncxx::document::view& view,
                           const std::string& field, ResourceView* resource);
+
+  struct DocumentCodecOnlyTag {};
+  explicit MongodbClient(DocumentCodecOnlyTag) {}
+
+  friend class DbClientStateReasonTest;
 
   std::string m_db_name_, m_connect_uri_;
   const std::string m_job_collection_name_{"job_table"};

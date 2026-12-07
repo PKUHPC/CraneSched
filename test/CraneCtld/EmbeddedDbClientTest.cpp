@@ -163,10 +163,120 @@ void RunEmbeddedDbSmoke(const std::string& backend) {
   CleanupDbPath(db_path);
 }
 
+void RunStateReasonRestartRoundTrip(const std::string& backend) {
+  g_config.CraneEmbeddedDbBackend = backend;
+  g_config.RocksDb.SyncWrites = true;
+
+  const std::string db_path = DbBasePath(backend + "_state_reason");
+  CleanupDbPath(db_path);
+
+  const std::string job_reason =
+      "Failed to change working directory '/missing/cwd': No such file";
+  const std::string primary_reason =
+      "Failed to open output file '/missing/out': No such file";
+  const std::string step_reason =
+      "Failed to pull container image 'example/img:v1': image or tag not found";
+
+  job_id_t saved_job_id = 0;
+  Ctld::job_db_id_t saved_job_db_id = 0;
+  Ctld::step_db_id_t saved_step_db_id = 0;
+  Ctld::step_db_id_t saved_completing_step_db_id = 0;
+
+  {
+    auto client = Ctld::MakeEmbeddedDbClient(backend);
+    ASSERT_NE(client, nullptr);
+    ASSERT_TRUE(client->Init(db_path));
+
+    auto job = MakeJob("failed-reason-job", crane::grpc::Running);
+    job->SetFieldsByJobToCtld(job->JobToCtld());
+    job->SetCranedIds({"crnd1", "crnd2"});
+    ASSERT_TRUE(client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+    saved_job_id = job->JobId();
+    saved_job_db_id = job->JobDbId();
+
+    job->SetStatus(crane::grpc::Failed);
+    job->SetExitCode(324U);
+    job->SetStateReason(job_reason);
+    job->SetPrimaryStepStateReason(primary_reason);
+    ASSERT_TRUE(
+        client->UpdateRuntimeAttrOfJob(0, job->JobDbId(), job->RuntimeAttr()));
+
+    auto failed_step = MakeStep(job.get(), "failed-step");
+    failed_step->SetStepType(crane::grpc::COMMON);
+    failed_step->SetExecutionNodes({"crnd1"});
+    failed_step->SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
+    failed_step->SetStatus(crane::grpc::Failed);
+    failed_step->SetExitCode(323U);
+    failed_step->SetStateReason(step_reason);
+
+    auto completing_step = MakeStep(job.get(), "completing-step");
+    completing_step->SetStepType(crane::grpc::COMMON);
+    completing_step->SetExecutionNodes({"crnd1", "crnd2"});
+    completing_step->SetStatus(crane::grpc::Completing);
+    completing_step->SetPendingFinalStatus(crane::grpc::Failed);
+    completing_step->SetPendingFinalExitCode(324U);
+    completing_step->RecordNodeFailureReason("crnd2", "Reason on node two");
+    completing_step->RecordNodeFailureReason("crnd1", "Reason on node one");
+
+    ASSERT_TRUE(
+        client->AppendSteps({failed_step.get(), completing_step.get()}));
+    saved_step_db_id = failed_step->StepDbId();
+    saved_completing_step_db_id = completing_step->StepDbId();
+    ASSERT_TRUE(client->UpdateRuntimeAttrOfStep(0, failed_step->StepDbId(),
+                                                failed_step->RuntimeAttr()));
+    ASSERT_TRUE(client->UpdateRuntimeAttrOfStep(
+        0, completing_step->StepDbId(), completing_step->RuntimeAttr()));
+  }
+
+  // Reopen fresh embedded DB client and recover through JobInCtld / StepInCtld.
+  {
+    auto reopened = Ctld::MakeEmbeddedDbClient(backend);
+    ASSERT_NE(reopened, nullptr);
+    ASSERT_TRUE(reopened->Init(db_path));
+
+    crane::grpc::JobInEmbeddedDb saved_job;
+    ASSERT_TRUE(reopened->FetchJobDataInDb(0, saved_job_db_id, &saved_job));
+    Ctld::JobInCtld recovered_job;
+    recovered_job.SetFieldsByJobToCtld(saved_job.job_to_ctld());
+    recovered_job.SetFieldsByRuntimeAttrOfJob(saved_job.runtime_attr());
+    EXPECT_EQ(recovered_job.Status(), crane::grpc::Failed);
+    EXPECT_EQ(recovered_job.StateReason(), job_reason);
+    EXPECT_EQ(recovered_job.PrimaryStepStateReason(), primary_reason);
+
+    crane::grpc::StepInEmbeddedDb saved_failed_step;
+    ASSERT_TRUE(
+        reopened->FetchStepDataInDb(0, saved_step_db_id, &saved_failed_step));
+    Ctld::CommonStepInCtld recovered_failed_step;
+    recovered_failed_step.RecoverFromDb(recovered_job, saved_failed_step);
+    EXPECT_EQ(recovered_failed_step.Status(), crane::grpc::Failed);
+    EXPECT_EQ(recovered_failed_step.StateReason(), step_reason);
+
+    crane::grpc::StepInEmbeddedDb saved_completing;
+    ASSERT_TRUE(reopened->FetchStepDataInDb(0, saved_completing_step_db_id,
+                                            &saved_completing));
+    Ctld::CommonStepInCtld recovered_completing;
+    recovered_completing.RecoverFromDb(recovered_job, saved_completing);
+    EXPECT_EQ(recovered_completing.Status(), crane::grpc::Completing);
+    EXPECT_EQ(recovered_completing.PendingFinalReason(),
+              "crnd1: Reason on node one; crnd2: Reason on node two");
+
+    Ctld::EmbeddedDbClient::StepDbSnapshot step_snapshot;
+    ASSERT_TRUE(reopened->RetrieveStepInfo(&step_snapshot));
+    ASSERT_TRUE(step_snapshot.steps.contains(saved_job_id));
+    EXPECT_EQ(step_snapshot.steps.at(saved_job_id).size(), 2U);
+  }
+
+  CleanupDbPath(db_path);
+}
+
 }  // namespace
 
 TEST(EmbeddedDbClientTest, UnqliteCurrentApiSmoke) {
   RunEmbeddedDbSmoke("Unqlite");
+}
+
+TEST(EmbeddedDbClientTest, UnqliteStateReasonRestartRoundTrip) {
+  RunStateReasonRestartRoundTrip("Unqlite");
 }
 
 TEST(EmbeddedDbClientTest, UnqliteStepCountersArePerJob) {
@@ -368,5 +478,9 @@ TEST(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
 
 TEST(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
   RunEmbeddedDbSmoke("RocksDB");
+}
+
+TEST(EmbeddedDbClientTest, RocksDbStateReasonRestartRoundTrip) {
+  RunStateReasonRestartRoundTrip("RocksDB");
 }
 #endif

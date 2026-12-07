@@ -4,6 +4,10 @@
 
 #include <absl/cleanup/cleanup.h>
 #include <gtest/gtest.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <filesystem>
 #include <future>
@@ -299,6 +303,7 @@ JobInfo MakeJob(uint32_t id = 71, uint32_t owner = 1001,
   job.set_cmd_line(kPrivate);
   job.set_cwd(kPrivate);
   job.set_extra_attr(kPrivate);
+  job.set_state_reason(kPrivate);
   (*job.mutable_env())[kPrivate] = kPrivate;
   job.mutable_pod_meta()->set_name(kPrivate);
 
@@ -331,6 +336,7 @@ JobInfo MakeJob(uint32_t id = 71, uint32_t owner = 1001,
   step->set_cmd_line(kPrivate);
   step->set_cwd(kPrivate);
   step->set_extra_attr(kPrivate);
+  step->set_state_reason(kPrivate);
   auto* container = step->mutable_container_meta();
   container->set_command(kPrivate);
   container->add_args(kPrivate);
@@ -352,6 +358,7 @@ TEST(JobQuery, PublicViewPreservesEveryKnownSummaryField) {
   expected.clear_cwd();
   expected.clear_env();
   expected.clear_extra_attr();
+  expected.clear_state_reason();
   expected.clear_pod_meta();
   expected.clear_io_meta();
   expected.set_query_visibility(QUERY_VISIBILITY_PUBLIC);
@@ -359,6 +366,7 @@ TEST(JobQuery, PublicViewPreservesEveryKnownSummaryField) {
     step.clear_cmd_line();
     step.clear_cwd();
     step.clear_extra_attr();
+    step.clear_state_reason();
     step.clear_io_meta();
     step.mutable_container_meta()->Clear();
     step.set_query_visibility(QUERY_VISIBILITY_PUBLIC);
@@ -733,7 +741,8 @@ TEST(JobQuery, QuerySchemaRequiresExplicitFieldClassification) {
                                        "cpus_per_task",
                                        "max_step_wait_status",
                                        "submitted_size",
-                                       "query_visibility"});
+                                       "query_visibility",
+                                       "state_reason"});
   ExpectFields(crane::grpc::StepInfo::descriptor(), {"type",
                                                      "step_type",
                                                      "job_id",
@@ -765,7 +774,8 @@ TEST(JobQuery, QuerySchemaRequiresExplicitFieldClassification) {
                                                      "io_meta",
                                                      "cpus_per_task",
                                                      "gres_per_node",
-                                                     "query_visibility"});
+                                                     "query_visibility",
+                                                     "state_reason"});
   ExpectFields(crane::grpc::ResourceView::descriptor(),
                {"cpu_count", "memory_bytes", "memory_sw_bytes", "gres_map"});
   ExpectFields(crane::grpc::SubmittedJobSize::descriptor(),
@@ -1708,5 +1718,413 @@ INSTANTIATE_TEST_SUITE_P(FrontendExit, InteractiveStepCompletionTest,
                            return info.param ? "ServerCancelled"
                                              : "ShellExited";
                          });
+
+TEST(JobQueryStateReason, VisibilityControlsAndSanitizesStateReason) {
+  auto source = MakeJob();
+  source.set_status(crane::grpc::Failed);
+  source.set_exit_code(ExitCode::EC_SPAWN_FAILED);
+  source.set_state_reason(
+      "Failed to open output file '/home/alice/missing/out': "
+      "password=top-secret-pw unix:///run/containerd/containerd.sock");
+  source.mutable_step_info_list(0)->set_status(crane::grpc::Failed);
+  source.mutable_step_info_list(0)->set_state_reason(
+      "Failed to pull container image 'private/img:v1': "
+      "Bearer secret-token-value");
+
+  // Owner and admin get sanitized state_reason without credentials or sockets.
+  for (const auto uid : {1001U, 0U}) {
+    const auto details = ProjectJobForQuery(source, uid, uid == 0);
+    EXPECT_EQ(details.query_visibility(), QUERY_VISIBILITY_DETAILS);
+    EXPECT_NE(details.state_reason().find("Failed to open output file"),
+              std::string::npos);
+    EXPECT_EQ(details.state_reason().find("top-secret-pw"), std::string::npos);
+    EXPECT_EQ(details.state_reason().find("containerd.sock"),
+              std::string::npos);
+    ASSERT_EQ(details.step_info_list_size(), 1);
+    EXPECT_NE(details.step_info_list(0).state_reason().find("private/img:v1"),
+              std::string::npos);
+    EXPECT_EQ(details.step_info_list(0).state_reason().find("secret-token"),
+              std::string::npos);
+  }
+
+  // Non-owner, unauthenticated, and public_queue callers get empty
+  // state_reason.
+  for (const auto& [caller, public_queue] :
+       std::vector<std::pair<std::optional<uint32_t>, bool>>{
+           {1002U, false},
+           {std::nullopt, false},
+           {1001U, true}}) {
+    const auto view = ProjectJobForQuery(source, caller, false, public_queue);
+    EXPECT_EQ(view.query_visibility(), QUERY_VISIBILITY_PUBLIC);
+    EXPECT_TRUE(view.state_reason().empty());
+    ASSERT_EQ(view.step_info_list_size(), 1);
+    EXPECT_TRUE(view.step_info_list(0).state_reason().empty());
+  }
+
+  // Completed jobs/steps never expose a stale state_reason even to owner.
+  source.set_status(crane::grpc::Completed);
+  source.mutable_step_info_list(0)->set_status(crane::grpc::Completed);
+  const auto completed = ProjectJobForQuery(source, 1001U, false);
+  EXPECT_TRUE(completed.state_reason().empty());
+  EXPECT_TRUE(completed.step_info_list(0).state_reason().empty());
+}
+
+class DbClientStateReasonTest : public ::testing::Test {
+ protected:
+  static MongodbClient MakeCodecClient() {
+    return MongodbClient(MongodbClient::DocumentCodecOnlyTag{});
+  }
+  static bsoncxx::builder::basic::document JobToDoc(MongodbClient& client,
+                                                    JobInCtld* job) {
+    return client.JobInCtldToDocument_(job);
+  }
+  static bsoncxx::builder::basic::document EmbeddedJobToDoc(
+      MongodbClient& client, const crane::grpc::JobInEmbeddedDb& job) {
+    return client.JobInEmbeddedDbToDocument_(job);
+  }
+  static void DocToJobInfo(MongodbClient& client,
+                           const bsoncxx::document::view& view,
+                           crane::grpc::JobInfo* info) {
+    client.ViewToJobInfo_(view, info);
+  }
+  static bsoncxx::builder::basic::document StepToDoc(MongodbClient& client,
+                                                     StepInCtld* step) {
+    return client.StepInCtldToDocument_(step);
+  }
+  static bsoncxx::builder::basic::document EmbeddedStepToDoc(
+      MongodbClient& client, const crane::grpc::StepInEmbeddedDb& step) {
+    return client.StepInEmbeddedDbToDocument_(step);
+  }
+  static void DocToStepInfo(MongodbClient& client,
+                            const bsoncxx::document::view& view,
+                            crane::grpc::StepInfo* info) {
+    client.ViewToStepInfo_(view, info);
+  }
+};
+
+TEST_F(DbClientStateReasonTest, RoundTripsStateReasonAndSupportsLegacyDocs) {
+  auto client = MakeCodecClient();
+
+  const std::string failure_reason =
+      "Failed to open output file '/home/alice/missing/job.out': No such file "
+      "or directory";
+
+  // 1. JobInCtld -> BSON -> JobInfo preserves state_reason on Failed jobs.
+  JobInCtld job;
+  job.type = crane::grpc::Batch;
+  job.SetJobId(901);
+  job.SetJobDbId(901);
+  job.SetUsername("alice");
+  job.name = "startup-fail";
+  job.account = "acct1";
+  job.partition_id = "CPU";
+  job.qos = "normal";
+  job.uid = 1001;
+  job.gid = 1001;
+  job.cwd = "/home/alice";
+  job.cmd_line = "cbatch job.sh";
+  job.submit_hostname = "login1";
+  job.nodes_alloc = 1;
+  job.ntasks = 1;
+  job.allocated_craneds_regex = "crnd1";
+  job.SetCranedIds({"crnd1"});
+  job.executing_craned_ids = {"crnd1"};
+  job.time_limit = absl::Minutes(5);
+  job.SetSubmitTimeByUnixSecond(1'700'000'000);
+  job.SetStartTimeByUnixSecond(1'700'000'001);
+  job.SetEndTimeByUnixSecond(1'700'000'002);
+  job.SetStatus(crane::grpc::JobStatus::Failed);
+  job.SetExitCode(ExitCode::EC_SPAWN_FAILED);
+  job.SetStateReason(failure_reason);
+
+  auto failed_doc = JobToDoc(client, &job);
+  crane::grpc::JobInfo restored_failed;
+  DocToJobInfo(client, failed_doc.view(), &restored_failed);
+  EXPECT_EQ(restored_failed.status(), crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(restored_failed.exit_code(), ExitCode::EC_SPAWN_FAILED);
+  EXPECT_EQ(restored_failed.state_reason(), failure_reason);
+
+  // 2. JobInEmbeddedDb -> BSON -> JobInfo preserves state_reason too.
+  crane::grpc::JobInEmbeddedDb embedded_job;
+  *embedded_job.mutable_job_to_ctld() = job.JobToCtld();
+  embedded_job.mutable_job_to_ctld()->set_type(crane::grpc::Batch);
+  embedded_job.mutable_job_to_ctld()->set_name("startup-fail");
+  embedded_job.mutable_job_to_ctld()->set_account("acct1");
+  embedded_job.mutable_job_to_ctld()->set_partition_name("CPU");
+  embedded_job.mutable_job_to_ctld()->set_qos("normal");
+  embedded_job.mutable_job_to_ctld()->set_cwd("/home/alice");
+  embedded_job.mutable_job_to_ctld()->set_ntasks(1);
+  *embedded_job.mutable_runtime_attr() = job.RuntimeAttr();
+  auto embedded_doc = EmbeddedJobToDoc(client, embedded_job);
+  crane::grpc::JobInfo restored_embedded;
+  DocToJobInfo(client, embedded_doc.view(), &restored_embedded);
+  EXPECT_EQ(restored_embedded.state_reason(), failure_reason);
+
+  // 3. Completed job clears state_reason on write & read.
+  job.SetStatus(crane::grpc::JobStatus::Completed);
+  job.SetExitCode(0U);
+  auto completed_doc = JobToDoc(client, &job);
+  crane::grpc::JobInfo restored_completed;
+  DocToJobInfo(client, completed_doc.view(), &restored_completed);
+  EXPECT_TRUE(restored_completed.state_reason().empty());
+
+  // 4. Legacy MongoDB job doc without "state_reason" decodes cleanly.
+  bsoncxx::builder::basic::document legacy_job_doc;
+  for (auto&& elem : failed_doc.view()) {
+    if (elem.key() == "state_reason") continue;
+    legacy_job_doc.append(
+        bsoncxx::builder::basic::kvp(elem.key(), elem.get_value()));
+  }
+  crane::grpc::JobInfo restored_legacy_job;
+  DocToJobInfo(client, legacy_job_doc.view(), &restored_legacy_job);
+  EXPECT_EQ(restored_legacy_job.status(), crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(restored_legacy_job.exit_code(), ExitCode::EC_SPAWN_FAILED);
+  EXPECT_TRUE(restored_legacy_job.state_reason().empty());
+
+  // 5. StepInCtld -> BSON -> StepInfo preserves state_reason and handles legacy
+  // step docs without "state_reason".
+  CommonStepInCtld step;
+  step.job = &job;
+  step.job_id = 901;
+  step.type = crane::grpc::Container;
+  step.name = "ctr-step";
+  step.uid = 1001;
+  step.gids = {1001};
+  step.ntasks = 1;
+  step.time_limit = absl::Minutes(5);
+  step.SetStepId(1);
+  step.SetStepType(crane::grpc::PRIMARY);
+  step.SetCranedIds({"crnd1"});
+  step.SetExecutionNodes({"crnd1"});
+  step.SetSubmitTime(absl::FromUnixSeconds(1'700'000'000));
+  step.SetStartTime(absl::FromUnixSeconds(1'700'000'001));
+  step.SetEndTime(absl::FromUnixSeconds(1'700'000'002));
+  step.SetStatus(crane::grpc::JobStatus::Failed);
+  step.SetExitCode(ExitCode::EC_FILE_NOT_FOUND);
+  step.SetStateReason(
+      "Failed to pull container image 'missing:v1': image or tag not found");
+
+  auto step_doc = StepToDoc(client, &step);
+  crane::grpc::StepInfo restored_step;
+  DocToStepInfo(client, step_doc.view(), &restored_step);
+  EXPECT_EQ(
+      restored_step.state_reason(),
+      "Failed to pull container image 'missing:v1': image or tag not found");
+
+  bsoncxx::builder::basic::document legacy_step_doc;
+  for (auto&& elem : step_doc.view()) {
+    if (elem.key() == "state_reason") continue;
+    legacy_step_doc.append(
+        bsoncxx::builder::basic::kvp(elem.key(), elem.get_value()));
+  }
+  crane::grpc::StepInfo restored_legacy_step;
+  DocToStepInfo(client, legacy_step_doc.view(), &restored_legacy_step);
+  EXPECT_EQ(restored_legacy_step.status(), crane::grpc::JobStatus::Failed);
+  EXPECT_TRUE(restored_legacy_step.state_reason().empty());
+
+  // 6. StepInEmbeddedDb -> BSON -> StepInfo preserves state_reason on Failed
+  //    steps and clears it on Completed steps.
+  crane::grpc::StepInEmbeddedDb embedded_step;
+  *embedded_step.mutable_step_to_ctld() = step.StepToCtld();
+  embedded_step.mutable_step_to_ctld()->set_job_id(901);
+  embedded_step.mutable_step_to_ctld()->set_type(crane::grpc::Container);
+  embedded_step.mutable_step_to_ctld()->set_name("ctr-step");
+  embedded_step.mutable_step_to_ctld()->set_uid(1001);
+  embedded_step.mutable_step_to_ctld()->add_gids(1001);
+  embedded_step.mutable_step_to_ctld()->set_node_num(1);
+  embedded_step.mutable_step_to_ctld()->set_ntasks(1);
+  embedded_step.mutable_step_to_ctld()->set_cwd("/home/alice");
+  *embedded_step.mutable_runtime_attr() = step.RuntimeAttr();
+  auto embedded_step_doc = EmbeddedStepToDoc(client, embedded_step);
+  crane::grpc::StepInfo restored_embedded_step;
+  DocToStepInfo(client, embedded_step_doc.view(), &restored_embedded_step);
+  EXPECT_EQ(restored_embedded_step.status(), crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(
+      restored_embedded_step.state_reason(),
+      "Failed to pull container image 'missing:v1': image or tag not found");
+
+  embedded_step.mutable_runtime_attr()->set_status(
+      crane::grpc::JobStatus::Completed);
+  auto completed_embedded_step_doc = EmbeddedStepToDoc(client, embedded_step);
+  crane::grpc::StepInfo restored_completed_embedded_step;
+  DocToStepInfo(client, completed_embedded_step_doc.view(),
+                &restored_completed_embedded_step);
+  EXPECT_TRUE(restored_completed_embedded_step.state_reason().empty());
+}
+
+namespace {
+
+TlsCertificates MakeSelfSignedTestCert(const std::string& cn,
+                                       const std::string& san_dns) {
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(EVP_RSA_gen(2048),
+                                                           &EVP_PKEY_free);
+  EXPECT_NE(pkey, nullptr);
+  std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), &X509_free);
+  EXPECT_NE(cert, nullptr);
+  X509_set_version(cert.get(), 2);
+  ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1);
+  X509_gmtime_adj(X509_get_notBefore(cert.get()), -60);
+  X509_gmtime_adj(X509_get_notAfter(cert.get()), 3600);
+  X509_set_pubkey(cert.get(), pkey.get());
+
+  X509_NAME* name = X509_get_subject_name(cert.get());
+  X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                             reinterpret_cast<const unsigned char*>(cn.c_str()),
+                             -1, -1, 0);
+  X509_set_issuer_name(cert.get(), name);
+
+  X509V3_CTX v3_ctx;
+  X509V3_set_ctx_nodb(&v3_ctx);
+  X509V3_set_ctx(&v3_ctx, cert.get(), cert.get(), nullptr, nullptr, 0);
+  auto add_ext = [&](int nid, const char* val) {
+    std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> ext(
+        X509V3_EXT_conf_nid(nullptr, &v3_ctx, nid, val), &X509_EXTENSION_free);
+    EXPECT_NE(ext, nullptr);
+    X509_add_ext(cert.get(), ext.get(), -1);
+  };
+  add_ext(NID_basic_constraints, "CA:TRUE");
+  const std::string san = "DNS:" + san_dns + ",IP:127.0.0.1";
+  add_ext(NID_subject_alt_name, san.c_str());
+
+  EXPECT_GT(X509_sign(cert.get(), pkey.get(), EVP_sha256()), 0);
+
+  auto bio_to_string = [](BIO* bio) {
+    char* data = nullptr;
+    const long len = BIO_get_mem_data(bio, &data);
+    return std::string(data, static_cast<size_t>(len));
+  };
+  std::unique_ptr<BIO, decltype(&BIO_free)> cert_bio(BIO_new(BIO_s_mem()),
+                                                     &BIO_free);
+  std::unique_ptr<BIO, decltype(&BIO_free)> key_bio(BIO_new(BIO_s_mem()),
+                                                    &BIO_free);
+  EXPECT_EQ(PEM_write_bio_X509(cert_bio.get(), cert.get()), 1);
+  EXPECT_EQ(PEM_write_bio_PrivateKey(key_bio.get(), pkey.get(), nullptr,
+                                     nullptr, 0, nullptr, nullptr),
+            1);
+  return TlsCertificates{
+      .CertContent = bio_to_string(cert_bio.get()),
+      .KeyContent = bio_to_string(key_bio.get()),
+  };
+}
+
+}  // namespace
+
+TEST(InternalStepStatusChangeTrustTest,
+     EnforcesMtlsAndValidatesAllowedNodeIdentity) {
+  auto old_config = std::move(g_config);
+  auto old_meta = std::move(g_meta_container);
+  auto old_scheduler = std::move(g_job_scheduler);
+  const auto old_ready = g_runtime_status.srv_ready.load();
+  absl::Cleanup restore = [&] {
+    g_runtime_status.srv_ready.store(old_ready);
+    g_job_scheduler = std::move(old_scheduler);
+    g_meta_container = std::move(old_meta);
+    g_config = std::move(old_config);
+  };
+
+  g_config = Ctld::Config{};
+  const TlsCertificates internal_cert =
+      MakeSelfSignedTestCert("*.example.invalid", "localhost");
+  const TlsCertificates other_cert =
+      MakeSelfSignedTestCert("1001.example.invalid", "localhost");
+  EXPECT_TRUE(util::CertificatesMatch(internal_cert.CertContent,
+                                      internal_cert.CertContent));
+  EXPECT_FALSE(util::CertificatesMatch(internal_cert.CertContent,
+                                       other_cert.CertContent));
+
+  g_config.ListenConf.TlsConfig.Enabled = true;
+  g_config.ListenConf.TlsConfig.DomainSuffix = "example.invalid";
+  g_config.ListenConf.TlsConfig.InternalCerts = internal_cert;
+  g_config.ListenConf.TlsConfig.CaContent = internal_cert.CertContent;
+
+  auto node_conf = std::make_shared<Ctld::Config::Node>();
+  node_conf->node_hostname = "crnd1";
+  node_conf->cpu = 4;
+  node_conf->memory_bytes = 8192;
+  g_config.Nodes.emplace("crnd1", node_conf);
+  g_config.NodeOrder.push_back("crnd1");
+  g_config.CranedIdByAlias.emplace("crnd1", "crnd1");
+  g_config.Partitions["batch"].nodes.emplace("crnd1");
+  g_config.PartitionOrder = {"batch"};
+  g_config.DefaultPartition = "batch";
+
+  g_job_scheduler = std::make_unique<Ctld::JobScheduler>();
+  g_meta_container = std::make_unique<Ctld::CranedMetaContainer>();
+  g_meta_container->InitFromConfig(g_config);
+  g_runtime_status.srv_ready.store(true);
+
+  Ctld::CtldServer controller;
+  Ctld::CtldForInternalServiceImpl service(&controller);
+  grpc::ServerBuilder builder;
+  int port = 0;
+  ServerBuilderAddTcpTlsListeningRandomPort(&builder, "127.0.0.1",
+                                            internal_cert, &port);
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  absl::Cleanup shutdown_server = [&] {
+    server->Shutdown();
+    server->Wait();
+  };
+
+  grpc::ChannelArguments args;
+  SetTlsTargetNameOverride(&args, "localhost");
+  auto channel = CreateTcpTlsCustomChannelByIp(
+      "127.0.0.1", std::to_string(port), internal_cert, args);
+  auto stub = crane::grpc::CraneCtldForInternal::NewStub(channel);
+
+  // Authorized internal daemon reporting for an allowed node succeeds.
+  {
+    grpc::ClientContext ctx;
+    crane::grpc::StepStatusChangeRequest req;
+    req.set_job_id(100);
+    req.set_step_id(0);
+    req.set_craned_id("crnd1");
+    req.set_new_status(crane::grpc::JobStatus::Failed);
+    req.set_exit_code(324);
+    req.set_reason(
+        "Failed to open output file '/tmp/missing/out': No such file");
+    crane::grpc::StepStatusChangeReply reply;
+    const auto status = stub->StepStatusChange(&ctx, req, &reply);
+    EXPECT_TRUE(status.ok()) << status.error_message();
+    EXPECT_TRUE(reply.ok());
+  }
+
+  // Unknown node identifier is rejected.
+  {
+    grpc::ClientContext ctx;
+    crane::grpc::StepStatusChangeRequest req;
+    req.set_job_id(100);
+    req.set_step_id(0);
+    req.set_craned_id("unregistered-node");
+    req.set_new_status(crane::grpc::JobStatus::Failed);
+    crane::grpc::StepStatusChangeReply reply;
+    const auto status = stub->StepStatusChange(&ctx, req, &reply);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::PERMISSION_DENIED);
+    EXPECT_FALSE(reply.ok());
+  }
+
+  // Internal prolog sentinel cannot be submitted over RPC.
+  {
+    grpc::ClientContext ctx;
+    crane::grpc::StepStatusChangeRequest req;
+    req.set_job_id(100);
+    req.set_step_id(0);
+    req.set_craned_id(kCtldPrologInternalNodeIndex);
+    req.set_new_status(crane::grpc::JobStatus::Failed);
+    crane::grpc::StepStatusChangeReply reply;
+    const auto status = stub->StepStatusChange(&ctx, req, &reply);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_FALSE(reply.ok());
+  }
+
+  // Missing TLS auth context is rejected when TLS is enabled.
+  {
+    grpc::ServerContext empty_ctx;
+    EXPECT_TRUE(Ctld::CtldForInternalServiceImpl::CheckInternalPeerAllowed_(
+                    &empty_ctx, "crnd1")
+                    .has_value());
+  }
+}
 
 }  // namespace Ctld

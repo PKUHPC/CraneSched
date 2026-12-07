@@ -351,6 +351,9 @@ class CtldForInternalServiceImpl final
       const crane::grpc::BroadcastPmixPortRequest* request,
       crane::grpc::BroadcastPmixPortReply* response) override;
 
+  static std::optional<std::string> CheckInternalPeerAllowed_(
+      const grpc::ServerContext* context, const CranedId& craned_id);
+
  private:
   CtldServer* m_ctld_server_;
 };

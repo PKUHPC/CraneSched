@@ -32,11 +32,72 @@
 #include "Security/VaultClient.h"
 #include "absl/strings/ascii.h"
 #include "crane/PluginClient.h"
+#include "crane/StateReason.h"
 #include "crane/TraceConfigProto.h"
 #include "crane/Tracing.h"
 #include "protos/PublicDefs.pb.h"
 
 namespace Ctld {
+
+std::optional<std::string>
+CtldForInternalServiceImpl::CheckInternalPeerAllowed_(
+    const grpc::ServerContext* context, const CranedId& craned_id) {
+  if (!g_config.ListenConf.TlsConfig.Enabled) return std::nullopt;
+  if (context == nullptr || context->auth_context() == nullptr) {
+    return "Missing TLS authentication context";
+  }
+
+  auto certs = context->auth_context()->FindPropertyValues("x509_pem_cert");
+  if (certs.empty()) return "Internal client certificate is required";
+
+  const std::string peer_cert(certs[0].data(), certs[0].size());
+  if (util::CertificatesMatch(
+          peer_cert, g_config.ListenConf.TlsConfig.InternalCerts.CertContent)) {
+    return std::nullopt;
+  }
+
+  // Also allow a CA-verified per-node certificate whose CN matches the
+  // reporting node's configured identity, while rejecting user (<uid>.suffix)
+  // and external certificates.
+  auto parsed = util::ParseCertificate(peer_cert);
+  if (!parsed) return parsed.error();
+
+  const std::string& cn = parsed->first;
+  if (cn.empty()) return "Internal client certificate CN is empty";
+
+  std::vector<std::string> cn_parts = absl::StrSplit(cn, '.');
+  if (cn_parts.empty() || cn_parts[0].empty()) {
+    return "Internal client certificate CN is invalid";
+  }
+  const bool numeric_uid_prefix =
+      std::all_of(cn_parts[0].begin(), cn_parts[0].end(),
+                  [](unsigned char c) { return std::isdigit(c) != 0; });
+  if (numeric_uid_prefix || absl::EqualsIgnoreCase(cn_parts[0], "external")) {
+    return "Client certificate is not authorized for internal RPC";
+  }
+
+  if (!craned_id.empty()) {
+    const std::string& suffix = g_config.ListenConf.TlsConfig.DomainSuffix;
+    if (absl::EqualsIgnoreCase(cn, craned_id) ||
+        (!suffix.empty() &&
+         absl::EqualsIgnoreCase(cn, fmt::format("{}.{}", craned_id, suffix)))) {
+      return std::nullopt;
+    }
+    if (auto it = g_config.Nodes.find(craned_id);
+        it != g_config.Nodes.end() && it->second != nullptr) {
+      const std::string& hostname = it->second->node_hostname;
+      if (!hostname.empty() &&
+          (absl::EqualsIgnoreCase(cn, hostname) ||
+           (!suffix.empty() &&
+            absl::EqualsIgnoreCase(cn,
+                                   fmt::format("{}.{}", hostname, suffix))))) {
+        return std::nullopt;
+      }
+    }
+  }
+
+  return "Client certificate is not authorized for internal node reporting";
+}
 
 grpc::Status CtldForInternalServiceImpl::StepStatusChange(
     grpc::ServerContext* context,
@@ -46,9 +107,31 @@ grpc::Status CtldForInternalServiceImpl::StepStatusChange(
     return grpc::Status{grpc::StatusCode::UNAVAILABLE,
                         "CraneCtld Server is not ready"};
 
+  if (request->craned_id().empty() ||
+      request->craned_id() == kCtldPrologInternalNodeIndex) {
+    response->set_ok(false);
+    return grpc::Status{grpc::StatusCode::INVALID_ARGUMENT,
+                        "Valid craned_id is required"};
+  }
+
+  const CranedId craned_id = ResolveCranedIdAlias(request->craned_id());
+  if (auto auth_err = CheckInternalPeerAllowed_(context, craned_id); auth_err) {
+    CRANE_WARN("Rejecting StepStatusChange for node {}: {}", craned_id,
+               *auth_err);
+    response->set_ok(false);
+    return grpc::Status{grpc::StatusCode::UNAUTHENTICATED, *auth_err};
+  }
+  if (g_meta_container != nullptr &&
+      !g_meta_container->CheckCranedAllowed(craned_id)) {
+    CRANE_WARN("Rejecting StepStatusChange from unknown node {}", craned_id);
+    response->set_ok(false);
+    return grpc::Status{grpc::StatusCode::PERMISSION_DENIED,
+                        "Unknown execution node"};
+  }
+
   g_job_scheduler->StepStatusChangeAsync(
-      request->job_id(), request->step_id(), request->craned_id(),
-      request->new_status(), request->exit_code(), request->reason(),
+      request->job_id(), request->step_id(), craned_id, request->new_status(),
+      request->exit_code(), util::SanitizeStateReason(request->reason()),
       request->timestamp());
   response->set_ok(true);
   return grpc::Status::OK;
@@ -1568,6 +1651,13 @@ crane::grpc::StepInfo ProjectStep(const crane::grpc::StepInfo& source,
     result = source;
     if (result.has_container_meta() && result.container_meta().has_image())
       result.mutable_container_meta()->mutable_image()->clear_password();
+    if (auto visible_reason = util::FormatVisibleStateReason(
+            result.status(), result.state_reason());
+        visible_reason.empty()) {
+      result.clear_state_reason();
+    } else {
+      result.set_state_reason(std::move(visible_reason));
+    }
     result.DiscardUnknownFields();
     result.set_query_visibility(crane::grpc::QUERY_VISIBILITY_DETAILS);
     return result;
@@ -1634,6 +1724,13 @@ crane::grpc::JobInfo ProjectJobForQuery(
   crane::grpc::JobInfo result;
   if (details && !public_queue) {
     result = source;
+    if (auto visible_reason = util::FormatVisibleStateReason(
+            result.status(), result.state_reason());
+        visible_reason.empty()) {
+      result.clear_state_reason();
+    } else {
+      result.set_state_reason(std::move(visible_reason));
+    }
     result.clear_step_info_list();
     result.DiscardUnknownFields();
   } else {
@@ -3504,7 +3601,7 @@ void CtldServer::Start(const Config::CraneCtldListenConf& listen_conf) {
   if (g_config.CompressedRpc) ServerBuilderSetCompression(&internal_builder);
 
   if (listen_conf.TlsConfig.Enabled)
-    ServerBuilderAddTcpTlsListeningPort(
+    ServerBuilderAddTcpTlsListeningPortForInternal(
         &internal_builder, cranectld_listen_addr,
         listen_conf.CraneCtldForInternalListenPort,
         listen_conf.TlsConfig.InternalCerts, listen_conf.TlsConfig.CaContent);

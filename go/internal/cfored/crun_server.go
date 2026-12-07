@@ -61,16 +61,18 @@ func HandleSupervisorRequest(jobId uint32, stepId uint32, msg *protos.StreamStep
 		log.Tracef("[Supervisor->Cfored->Crun][Step #%d.%d] fowarding msg size[%d]",
 			jobId, stepId, len(msg.GetPayloadTaskOutputReq().GetMsg()))
 	case protos.StreamStepIORequest_TASK_ERR_OUTPUT:
+		errReq := msg.GetPayloadTaskErrOutputReq()
 		*reply = &protos.StreamCrunReply{
 			Type: protos.StreamCrunReply_TASK_ERR_OUTPUT_FORWARD,
 			Payload: &protos.StreamCrunReply_PayloadTaskIoErrOutputForwardReply{
 				PayloadTaskIoErrOutputForwardReply: &protos.StreamCrunReply_TaskIOErrOutputForwardReply{
-					Msg: msg.GetPayloadTaskErrOutputReq().Msg,
+					Msg:                 errReq.GetMsg(),
+					IsStartupDiagnostic: errReq.GetIsStartupDiagnostic(),
 				},
 			},
 		}
-		log.Tracef("[Supervisor->Cfored->Crun][Step #%d.%d] fowarding err msg size[%d]",
-			jobId, stepId, len(msg.GetPayloadTaskErrOutputReq().GetMsg()))
+		log.Tracef("[Supervisor->Cfored->Crun][Step #%d.%d] fowarding err msg size[%d] startup_diag[%v]",
+			jobId, stepId, len(errReq.GetMsg()), errReq.GetIsStartupDiagnostic())
 
 	case protos.StreamStepIORequest_STEP_X11_CONN:
 		req := msg.GetPayloadStepX11FwdConnReq()
@@ -566,12 +568,14 @@ CforedCrunStateMachineLoop:
 				}
 				state = CrunWaitCtldAck
 
-			case <-readyChannel:
+			case anyStarted := <-readyChannel:
+				hasStarted := anyStarted
 				reply = &protos.StreamCrunReply{
 					Type: protos.StreamCrunReply_TASK_IO_FORWARD_READY,
 					Payload: &protos.StreamCrunReply_PayloadTaskIoForwardReadyReply{
 						PayloadTaskIoForwardReadyReply: &protos.StreamCrunReply_TaskIOForwardReadyReply{
-							Ok: true,
+							Ok:              true,
+							HasStartedTasks: &hasStarted,
 						},
 					},
 				}

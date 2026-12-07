@@ -342,6 +342,9 @@ message RuntimeAttrOfJob {
   string hold_reason = 33;
   // When present, overrides the submitted reservation, including an empty name.
   optional string reservation = 34;
+  // Field 36 is reserved for cancel_requested.
+  string state_reason = 37;
+  string primary_step_state_reason = 38;
 }
 
 message StepToCtld {
@@ -427,6 +430,10 @@ message RuntimeAttrOfStep {
 
   // Normalized query request, retained for recovery archival.
   GresMap requested_gres = 36;
+  // Fields 37-42 are reserved for cleanup lifecycle state.
+  string pending_final_reason = 43;
+  string state_reason = 44;
+  map<string, string> pending_final_node_reasons = 45;
 }
 
 message StepNextIdInEmbeddedDb {
@@ -756,6 +763,7 @@ message JobInfo {
   optional double cpus_per_task = 62;
   optional uint32 max_step_wait_status = 63;
   SubmittedJobSize submitted_size = 64;
+  string state_reason = 65;
 }
 
 message StepInfo {
@@ -808,6 +816,7 @@ message StepInfo {
   IoMeta io_meta = 43;
   GresMap gres_per_node = 44;
   optional double cpus_per_task = 45;
+  string state_reason = 46;
 }
 
 // Physical CPU topology of a node or job topology constraint.

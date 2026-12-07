@@ -140,6 +140,9 @@ std::string NormalizeClusterDomain(std::string domain);
 std::expected<CertPair, std::string> ParseCertificate(
     const std::string& cert_pem);
 
+bool CertificatesMatch(std::string_view cert_pem_a,
+                       std::string_view cert_pem_b);
+
 template <typename YamlNode>
 std::optional<std::string> ParseCertConfig(const std::string& cert_name,
                                            const YamlNode& tls_config,

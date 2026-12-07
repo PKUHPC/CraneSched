@@ -1146,6 +1146,7 @@ message StreamCrunReply {
 
   message TaskIOForwardReadyReply {
     bool ok = 1;
+    optional bool has_started_tasks = 2;
   }
 
   message TaskIOForwardReply {
@@ -1154,6 +1155,7 @@ message StreamCrunReply {
 
   message TaskIOErrOutputForwardReply {
     bytes msg = 1;
+    bool is_startup_diagnostic = 2;
   }
 
   message StepX11ConnReply {
@@ -1292,6 +1294,7 @@ message StreamStepIORequest {
     uint32 job_id = 2;
     uint32 step_id = 3;
     bool supports_terminal_resize = 4;
+    optional bool has_started_tasks = 5;
   }
 
   message TaskOutputReq {
@@ -1301,6 +1304,7 @@ message StreamStepIORequest {
 
   message TaskErrOutputReq {
     bytes msg = 1;
+    bool is_startup_diagnostic = 2;
   }
 
   message SupervisorUnRegisterReq {}
