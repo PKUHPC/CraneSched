@@ -56,9 +56,21 @@ enum class TaskFinalizeCause : uint8_t {
 class ITaskInstance;
 struct TaskFinalInfo;
 
+struct StepTerminationPlan {
+  bool is_deadline = false;
+  bool expired = false;
+  absl::Time target_end_time;
+  std::chrono::milliseconds remaining{0};
+};
+
+StepTerminationPlan ComputeStepTerminationPlan(
+    absl::Time now, absl::Time time_limit_end_time,
+    std::optional<absl::Time> deadline_time);
+
 class StepInstance {
  public:
   std::shared_ptr<uvw::timer_handle> termination_timer{nullptr};
+  bool termination_timer_is_deadline{false};
   std::vector<std::shared_ptr<uvw::timer_handle>> signal_timers;
   PasswordEntry pwd;
 
@@ -645,17 +657,11 @@ class TaskManager {
         std::chrono::duration_cast<std::chrono::milliseconds>(duration),
         std::chrono::seconds(0));
     m_step_.termination_timer = termination_handle;
+    m_step_.termination_timer_is_deadline = is_deadline;
   }
 
   void AddTerminationTimer_(int64_t secs, bool is_deadline) {
-    auto termination_handle = m_uvw_loop_->resource<uvw::timer_handle>();
-    termination_handle->on<uvw::timer_event>(
-        [this, is_deadline](const uvw::timer_event&, uvw::timer_handle& h) {
-          EvStepTimerCb_(is_deadline);
-        });
-    termination_handle->start(std::chrono::seconds(secs),
-                              std::chrono::seconds(0));
-    m_step_.termination_timer = termination_handle;
+    AddTerminationTimer_(std::chrono::seconds(secs), is_deadline);
   }
 
   void DelTerminationTimer_() {
@@ -664,9 +670,11 @@ class TaskManager {
       m_step_.termination_timer->close();
       m_step_.termination_timer.reset();
     }
+    m_step_.termination_timer_is_deadline = false;
   }
 
-  void AddSignalTimer_(int64_t secs, int signal_number) {
+  template <typename Duration>
+  void AddSignalTimer_(Duration duration, int signal_number) {
     auto signal_handle = m_uvw_loop_->resource<uvw::timer_handle>();
     signal_handle->on<uvw::timer_event>(
         [this, signal_number, TaskIds = m_step_.GetTaskIds()](
@@ -678,9 +686,18 @@ class TaskManager {
             }
           }
         });
-    signal_handle->start(std::chrono::seconds(secs), std::chrono::seconds(0));
+    signal_handle->start(
+        std::chrono::duration_cast<std::chrono::milliseconds>(duration),
+        std::chrono::seconds(0));
     m_step_.signal_timers.emplace_back(std::move(signal_handle));
   }
+
+  void AddSignalTimer_(int64_t secs, int signal_number) {
+    AddSignalTimer_(std::chrono::seconds(secs), signal_number);
+  }
+
+  void AddSignalTimersForRemaining_(const StepToSupv& step,
+                                    std::chrono::milliseconds remaining);
 
   void DelSignalTimers_() {
     for (const auto& signal_timer : m_step_.signal_timers) {

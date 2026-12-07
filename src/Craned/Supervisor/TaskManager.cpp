@@ -4125,8 +4125,60 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
     m_task_finalizing_async_handle_->send();
 }
 
+StepTerminationPlan ComputeStepTerminationPlan(
+    absl::Time now, absl::Time time_limit_end_time,
+    std::optional<absl::Time> deadline_time) {
+  StepTerminationPlan plan;
+  if (deadline_time.has_value() && *deadline_time <= time_limit_end_time) {
+    plan.is_deadline = true;
+    plan.target_end_time = *deadline_time;
+  } else {
+    plan.is_deadline = false;
+    plan.target_end_time = time_limit_end_time;
+  }
+
+  if (now >= plan.target_end_time) {
+    plan.expired = true;
+    plan.remaining = std::chrono::milliseconds(0);
+    return plan;
+  }
+
+  const absl::Duration remaining = plan.target_end_time - now;
+  // Round sub-millisecond remainders up so the timer never fires strictly
+  // before target_end_time.
+  int64_t remaining_ms = absl::ToInt64Milliseconds(remaining);
+  if (absl::Milliseconds(remaining_ms) < remaining) {
+    ++remaining_ms;
+  }
+  plan.remaining =
+      std::chrono::milliseconds(std::max<int64_t>(1, remaining_ms));
+  return plan;
+}
+
+void TaskManager::AddSignalTimersForRemaining_(
+    const StepToSupv& step, std::chrono::milliseconds remaining) {
+  for (const auto& signal : step.signals()) {
+    if (signal.signal_flag() == crane::grpc::Signal_SignalFlag_BATCH_ONLY &&
+        !m_step_.IsPrimary())
+      continue;
+    if (signal.signal_flag() != crane::grpc::Signal_SignalFlag_BATCH_ONLY &&
+        m_step_.IsPrimary())
+      continue;
+    const auto lead = std::chrono::seconds(signal.signal_time());
+    if (lead >= remaining) {
+      CRANE_TRACE(
+          "signal {} time of {}s >= remaining {}ms, ignore this signal.",
+          signal.signal_number(), signal.signal_time(), remaining.count());
+      continue;
+    }
+    AddSignalTimer_(remaining - lead, signal.signal_number());
+    CRANE_INFO("Add a signal time of {}s for signal {}", signal.signal_time(),
+               signal.signal_number());
+  }
+}
+
 void TaskManager::EvCleanChangeStepTimeConstraintQueueCb_() {
-  absl::Time now = absl::Now();
+  const absl::Time now = absl::Now();
 
   ChangeStepTimeConstraintQueueElem elem;
   std::vector<ChangeStepTimeConstraintQueueElem> not_ready_elems;
@@ -4174,72 +4226,40 @@ void TaskManager::EvCleanChangeStepTimeConstraintQueueCb_() {
     std::optional<int64_t> effective_deadline_time = elem.deadline_time;
     if (!effective_deadline_time && step.has_deadline_time())
       effective_deadline_time = step.deadline_time().seconds();
-    if (effective_deadline_time)
+    if (effective_deadline_time &&
+        *effective_deadline_time == kJobMaxTimeStampSec) {
+      step.clear_deadline_time();
+      effective_deadline_time.reset();
+    } else if (effective_deadline_time) {
       step.mutable_deadline_time()->set_seconds(*effective_deadline_time);
+    }
 
     // Delete the old timer.
     DelTerminationTimer_();
     DelSignalTimers_();
     CRANE_TRACE("Delete the old timer.");
 
-    absl::Time start_time = absl::FromUnixSeconds(step.start_time().seconds());
-    absl::Duration new_time_limit = absl::Seconds(step.time_limit().seconds());
-    absl::Time time_limit_end_time = start_time + new_time_limit;
-    bool deadline_reached =
-        effective_deadline_time.has_value() &&
-        now >= absl::FromUnixSeconds(*effective_deadline_time);
-    bool time_limit_reached = now >= time_limit_end_time;
+    const absl::Time start_time =
+        absl::FromUnixSeconds(step.start_time().seconds());
+    const absl::Duration new_time_limit =
+        absl::Seconds(step.time_limit().seconds());
+    const absl::Time time_limit_end_time = start_time + new_time_limit;
+    std::optional<absl::Time> deadline_time;
+    if (effective_deadline_time) {
+      deadline_time = absl::FromUnixSeconds(*effective_deadline_time);
+    }
 
-    if (deadline_reached && (!time_limit_reached ||
-                             absl::FromUnixSeconds(*effective_deadline_time) <=
-                                 time_limit_end_time)) {
-      StepTerminateQueueElem ev_step_terminate{.cause =
-                                                   TaskFinalizeCause::DEADLINE};
+    const StepTerminationPlan plan =
+        ComputeStepTerminationPlan(now, time_limit_end_time, deadline_time);
+    if (plan.expired) {
+      StepTerminateQueueElem ev_step_terminate{
+          .cause = plan.is_deadline ? TaskFinalizeCause::DEADLINE
+                                    : TaskFinalizeCause::TIMEOUT};
       m_step_terminate_queue_.enqueue(ev_step_terminate);
       m_terminate_step_async_handle_->send();
-
-    } else if (time_limit_reached) {
-      StepTerminateQueueElem ev_step_terminate{.cause =
-                                                   TaskFinalizeCause::TIMEOUT};
-      m_step_terminate_queue_.enqueue(ev_step_terminate);
-      m_terminate_step_async_handle_->send();
-
     } else {
-      // If the step hasn't timed out, set up a new timer.
-      int64_t new_sec;
-      int64_t new_time_limit_sec =
-          ToInt64Seconds((new_time_limit - (absl::Now() - start_time)));
-
-      if (effective_deadline_time.has_value()) {
-        int64_t deadline_sec =
-            *effective_deadline_time - absl::ToUnixSeconds(now);
-        if (deadline_sec <= new_time_limit_sec) {
-          AddTerminationTimer_(deadline_sec, true);
-          new_sec = deadline_sec;
-        } else {
-          AddTerminationTimer_(new_time_limit_sec, false);
-          new_sec = new_time_limit_sec;
-        }
-      } else {
-        AddTerminationTimer_(new_time_limit_sec, false);
-        new_sec = new_time_limit_sec;
-      }
-
-      for (const auto& signal : step.signals()) {
-        if (signal.signal_flag() == crane::grpc::Signal_SignalFlag_BATCH_ONLY &&
-            !m_step_.IsPrimary())
-          continue;
-        if (signal.signal_flag() != crane::grpc::Signal_SignalFlag_BATCH_ONLY &&
-            m_step_.IsPrimary())
-          continue;
-        if (signal.signal_time() >= new_sec) {
-          CRANE_TRACE(
-              "signal {} time of {}s >= time_limit {}s, ignore this signal.",
-              signal.signal_number(), signal.signal_time(), new_sec);
-          continue;
-        }
-        AddSignalTimer_(new_sec - signal.signal_time(), signal.signal_number());
-      }
+      AddTerminationTimer_(plan.remaining, plan.is_deadline);
+      AddSignalTimersForRemaining_(step, plan.remaining);
     }
 
     elem.ok_prom.set_value(CraneErrCode::SUCCESS);
@@ -4356,36 +4376,24 @@ void TaskManager::EvGrpcExecuteStepCb_() {
     }
 
     // Add a timer to limit the execution time of a task.
-    int64_t time_limit_sec = m_step_.GetStep().time_limit().seconds();
-    int64_t sec = time_limit_sec;
-    std::string log_timer = "time_limit";
-    bool is_deadline = false;
-    if (m_step_.GetStep().has_deadline_time()) {
-      int64_t deadline_sec = m_step_.GetStep().deadline_time().seconds() -
-                             absl::ToUnixSeconds(absl::Now());
-      sec = std::min(deadline_sec, time_limit_sec);
-      log_timer = deadline_sec <= time_limit_sec ? "deadline" : "time_limit";
-      is_deadline = deadline_sec <= time_limit_sec;
+    const absl::Time now = absl::Now();
+    const absl::Time time_limit_end_time =
+        now + absl::Seconds(m_step_.GetStep().time_limit().seconds());
+    std::optional<absl::Time> deadline_time;
+    if (m_step_.GetStep().has_deadline_time() &&
+        m_step_.GetStep().deadline_time().seconds() != kJobMaxTimeStampSec) {
+      deadline_time =
+          absl::FromUnixSeconds(m_step_.GetStep().deadline_time().seconds());
     }
+    const StepTerminationPlan plan =
+        ComputeStepTerminationPlan(now, time_limit_end_time, deadline_time);
+    const std::string log_timer = plan.is_deadline ? "deadline" : "time_limit";
 
-    AddTerminationTimer_(sec, is_deadline);
-    CRANE_TRACE("Add a {} timer of {} seconds", log_timer, sec);
+    AddTerminationTimer_(plan.remaining, plan.is_deadline);
+    CRANE_TRACE("Add a {} timer of {} ms", log_timer, plan.remaining.count());
 
-    for (const auto& signal : m_step_.GetStep().signals()) {
-      if (signal.signal_flag() == crane::grpc::Signal_SignalFlag_BATCH_ONLY &&
-          !m_step_.IsPrimary())
-        continue;
-      if (signal.signal_flag() != crane::grpc::Signal_SignalFlag_BATCH_ONLY &&
-          m_step_.IsPrimary())
-        continue;
-      if (signal.signal_time() >= sec) {
-        CRANE_TRACE("signal time of {}s > time_limit {}s, ignore this signal.",
-                    signal.signal_time(), sec);
-        continue;
-      }
-      AddSignalTimer_(sec - signal.signal_time(), signal.signal_number());
-      CRANE_INFO("Add a signal time of {}s for signal {}", signal.signal_time(),
-                 signal.signal_number());
+    if (!plan.expired) {
+      AddSignalTimersForRemaining_(m_step_.GetStep(), plan.remaining);
     }
 
     // TODO: We dont need to exec task for a calloc job

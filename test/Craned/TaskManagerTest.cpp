@@ -1259,7 +1259,11 @@ class SuspendTimerTest : public ::testing::Test {
   bool HasTimer() const {
     return manager_->m_step_.termination_timer != nullptr;
   }
+  bool IsDeadlineTimer() const {
+    return manager_->m_step_.termination_timer_is_deadline;
+  }
   const StepToSupv& Spec() const { return manager_->m_step_.GetStep(); }
+  StepToSupv& MutableSpec() { return manager_->m_step_.GetMutableStep(); }
   std::unique_ptr<TaskManager> manager_;
   StepToSupv old_spec_;
   decltype(g_config.JobLifecycleHook) old_hooks_;
@@ -1286,6 +1290,86 @@ TEST_F(SuspendTimerTest, AbortedRequestCannotDisableTimerWhenItArrivesLate) {
   EXPECT_TRUE(HasTimer());
   Change(std::nullopt, std::nullopt, true, "next-attempt");
   EXPECT_FALSE(HasTimer());
+}
+
+TEST_F(SuspendTimerTest,
+       AddingRunningDeadlinePreservesTimeLimitAndSelectsDeadline) {
+  auto& mutable_spec = MutableSpec();
+  const int64_t start_sec = absl::ToUnixSeconds(absl::Now()) - 2;
+  mutable_spec.mutable_start_time()->set_seconds(start_sec);
+  mutable_spec.mutable_time_limit()->set_seconds(30);
+  mutable_spec.clear_deadline_time();
+
+  // Adding a deadline earlier than start + time_limit leaves time_limit intact
+  // and arms the deadline timer.
+  const int64_t earlier_deadline = start_sec + 13;
+  Change(std::nullopt, earlier_deadline);
+  EXPECT_TRUE(HasTimer());
+  EXPECT_TRUE(IsDeadlineTimer());
+  EXPECT_EQ(Spec().time_limit().seconds(), 30);
+  EXPECT_EQ(Spec().deadline_time().seconds(), earlier_deadline);
+
+  // Moving the deadline past start + time_limit switches back to time_limit.
+  const int64_t later_deadline = start_sec + 60;
+  Change(std::nullopt, later_deadline);
+  EXPECT_TRUE(HasTimer());
+  EXPECT_FALSE(IsDeadlineTimer());
+  EXPECT_EQ(Spec().time_limit().seconds(), 30);
+  EXPECT_EQ(Spec().deadline_time().seconds(), later_deadline);
+
+  // Exact tie between deadline and start + time_limit still selects deadline.
+  Change(std::nullopt, start_sec + 30);
+  EXPECT_TRUE(HasTimer());
+  EXPECT_TRUE(IsDeadlineTimer());
+
+  // Shortening time_limit below deadline switches to time_limit.
+  Change(15, std::nullopt);
+  EXPECT_TRUE(HasTimer());
+  EXPECT_FALSE(IsDeadlineTimer());
+  EXPECT_EQ(Spec().time_limit().seconds(), 15);
+}
+
+TEST(StepTerminationPlanTest,
+     ComparesAbsoluteEndTimesWithSingleNowAndRoundsUp) {
+  const absl::Time now = absl::FromUnixSeconds(1002) + absl::Milliseconds(400);
+  const absl::Time tie_end = absl::FromUnixSeconds(1013);
+
+  // Previously, truncating (time_limit - elapsed) to 10s while computing
+  // deadline - ToUnixSeconds(now) = 11s picked TIMEOUT and fired 600ms early.
+  const auto tie_plan = ComputeStepTerminationPlan(now, tie_end, tie_end);
+  EXPECT_FALSE(tie_plan.expired);
+  EXPECT_TRUE(tie_plan.is_deadline);
+  EXPECT_EQ(tie_plan.target_end_time, tie_end);
+  EXPECT_EQ(tie_plan.remaining, std::chrono::milliseconds(10600));
+
+  // Sub-millisecond remainder rounds up so timer never fires early.
+  const auto sub_ms_plan = ComputeStepTerminationPlan(
+      now + absl::Microseconds(100), absl::FromUnixSeconds(1030), tie_end);
+  EXPECT_FALSE(sub_ms_plan.expired);
+  EXPECT_TRUE(sub_ms_plan.is_deadline);
+  EXPECT_EQ(sub_ms_plan.remaining, std::chrono::milliseconds(10600));
+
+  // Time limit strictly earlier than deadline picks TIMEOUT.
+  const auto timeout_plan = ComputeStepTerminationPlan(
+      now, absl::FromUnixSeconds(1020), absl::FromUnixSeconds(1030));
+  EXPECT_FALSE(timeout_plan.expired);
+  EXPECT_FALSE(timeout_plan.is_deadline);
+  EXPECT_EQ(timeout_plan.remaining, std::chrono::milliseconds(17600));
+
+  // Expired constraints respect the same earliest-end tie-breaker.
+  const auto expired_deadline = ComputeStepTerminationPlan(
+      absl::FromUnixSeconds(1020), absl::FromUnixSeconds(1015),
+      absl::FromUnixSeconds(1015));
+  EXPECT_TRUE(expired_deadline.expired);
+  EXPECT_TRUE(expired_deadline.is_deadline);
+  EXPECT_EQ(expired_deadline.remaining, std::chrono::milliseconds(0));
+
+  const auto expired_timeout = ComputeStepTerminationPlan(
+      absl::FromUnixSeconds(1020), absl::FromUnixSeconds(1014),
+      absl::FromUnixSeconds(1015));
+  EXPECT_TRUE(expired_timeout.expired);
+  EXPECT_FALSE(expired_timeout.is_deadline);
+  EXPECT_EQ(expired_timeout.remaining, std::chrono::milliseconds(0));
 }
 
 TEST(CranedTerminationRegistration,

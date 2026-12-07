@@ -155,6 +155,7 @@ class CranedStub {
   std::function<void(CranedStub *)> m_clean_up_cb_;
 
   friend class CranedKeeper;
+  friend class RunningDeadlineUpdateTest;
 };
 
 class CranedKeeper {
@@ -258,6 +259,8 @@ class CranedKeeper {
   std::thread m_period_connect_thread_;
 
   std::atomic_uint64_t m_channel_count_{0};
+
+  friend class RunningDeadlineUpdateTest;
 };
 
 }  // namespace Ctld
