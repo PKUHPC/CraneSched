@@ -1566,8 +1566,8 @@ class JobScheduler {
   }
 
   static CraneExpected<void> HandleUnsetOptionalInJobToCtld(JobInCtld* job);
-  static CraneExpectedRich<void> AcquireJobAttributes(
-      JobInCtld* job, bool is_recovery = false);
+  static CraneExpectedRich<void> AcquireJobAttributes(JobInCtld* job,
+                                                      bool is_recovery = false);
   static CraneExpectedRich<void> CheckJobValidity(JobInCtld* job,
                                                   bool recovering = false);
 

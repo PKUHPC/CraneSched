@@ -9250,11 +9250,11 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
 
   invalid_nodes = FindNodesNotInPartition_(required_nodes, job->partition_id);
   if (!invalid_nodes.empty()) {
-    return std::unexpected(FormatRichErr(
-        CraneErrCode::ERR_REQUESTED_NODES_NOT_IN_PARTITION,
-        "{} nodes '{}' are not in partition '{}'",
-        is_recovery ? "Allocated" : "Requested",
-        absl::StrJoin(invalid_nodes, ", "), job->partition_id));
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_REQUESTED_NODES_NOT_IN_PARTITION,
+                      "{} nodes '{}' are not in partition '{}'",
+                      is_recovery ? "Allocated" : "Requested",
+                      absl::StrJoin(invalid_nodes, ", "), job->partition_id));
   }
 
   // Exclusions retain their meaning if a node is deleted or leaves the
