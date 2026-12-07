@@ -94,10 +94,6 @@ class MongodbClient {
   using document = bsoncxx::builder::basic::document;
   using sub_array = bsoncxx::builder::basic::sub_array;
   using sub_document = bsoncxx::builder::basic::sub_document;
-  struct JobSummary {
-    enum class Type : std::uint8_t { HOUR, DAY, MONTH };
-  };
-
   // Job aggregation information for acc_usage tables
   struct JobAggregationInfo {
     std::string account;
@@ -163,7 +159,6 @@ class MongodbClient {
 
   // Job summary (hour/day/month tables) relies on aggregation features.
   // - Queries use $unionWith (MongoDB >= 4.4)
-  // - Aggregation uses $merge (MongoDB >= 4.2)
   // We intentionally disable the feature on older servers to avoid crashes.
   [[nodiscard]] bool JobSummaryEnabled() const {
     return m_job_summary_enabled_;
@@ -210,19 +205,6 @@ class MongodbClient {
       const crane::grpc::QueryJobSummaryRequest* request,
       grpc::ServerWriter<::crane::grpc::QueryJobSummaryReply>* stream);
 
-  // Real-time aggregation: append job to acc_usage tables
-  void AppendToAccUsageTable(const bsoncxx::document::view& job_doc,
-                             mongocxx::client_session* session = nullptr);
-  void AppendToAccUsageTable(const JobInCtld* job,
-                             mongocxx::client_session* session = nullptr);
-
-  // Mark job as aggregated in job_table (keyed by job_id + requeue_count)
-  void MarkJobAsAggregated(job_id_t job_id, int32_t requeue_count,
-                           mongocxx::client_session* session = nullptr);
-
-  // Recovery functions for startup
-  void RecoverMissingAggregations_();
-
  private:
   bool CheckStepExisted(job_id_t job_id, int32_t requeue_count,
                         step_id_t step_id);
@@ -232,45 +214,6 @@ class MongodbClient {
     return m_mongo_server_version_.minor >= minor;
   }
 
-  bool UpdateJobSummaryLastSuccessTime_(JobSummary::Type summary_type,
-                                        std::chrono::sys_seconds last_success);
-  static std::string JobSummaryTypeToString_(JobSummary::Type summary_type);
-  static std::string SummaryMetadataIdFromType_(JobSummary::Type summary_type);
-  std::optional<std::chrono::sys_seconds> GetJobSummaryLastSuccessTime_(
-      JobSummary::Type summary_type);
-
-  // Initial aggregation completion tracking
-  bool GetInitialAggregationCompleted_(JobSummary::Type type);
-  void SetInitialAggregationCompleted_(JobSummary::Type type, bool completed);
-
-  std::chrono::sys_seconds GetJobMinStartTime_();
-
-  // Execute aggregation for a single hour (worker function for thread pool)
-  // Returns: discovered min_start on success, std::nullopt on failure
-  std::optional<int64_t> AggregateJobSummaryForSingleHour_(
-      std::chrono::sys_seconds hour_start, std::chrono::sys_seconds hour_end,
-      const std::string& job_collection_name, int64_t cached_min_start);
-
-  // (For new cluster initialization only)
-  bool AggregateJobSummaryByHour_(std::chrono::sys_seconds start_sec,
-                                  std::chrono::sys_seconds end_sec,
-                                  const std::string& job_collection_name);
-
-  // (For new cluster initialization only)
-  bool AggregateJobSummaryByDayOrMonth_(
-      JobSummary::Type src_type, JobSummary::Type dst_type,
-      std::chrono::sys_seconds period_start_tp,
-      std::chrono::sys_seconds period_end_tp);
-
-  // New acc_usage aggregation helpers - each handles one granularity
-  void AppendToHourTable_(const JobAggregationInfo& info,
-                          mongocxx::client_session* session = nullptr);
-  void AppendToDayTable_(const JobAggregationInfo& info,
-                         mongocxx::client_session* session = nullptr);
-  void AppendToMonthTable_(const JobAggregationInfo& info,
-                           mongocxx::client_session* session = nullptr);
-
-  [[nodiscard]] bool JobAggregationAsyncMode_() const;
   void StartJobAggregationWorker_();
   void StopJobAggregationWorker_();
   void NotifyJobAggregationWorker_(size_t job_count);
@@ -295,11 +238,6 @@ class MongodbClient {
       mongocxx::client_session* session,
       const std::vector<PendingJobAggregationInfo>& jobs, int64_t* elapsed_ms);
   void SubtractPendingJobAggregationCount_(size_t job_count);
-
-  // Recovery helper functions
-  void RecoverNewClusterAggregations_(bool hour_done, bool day_done,
-                                      bool month_done);
-  void RecoverExistingClusterAggregations_();
 
   // Database schema migration
   static constexpr int kCurrentDbSchemaVersion = 1;

@@ -8,8 +8,6 @@
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Debug",
                 "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-                "ENABLE_UNQLITE": "ON",
-                "ENABLE_BERKELEY_DB": "OFF",
                 "CRANE_FULL_DYNAMIC": "OFF",
                 "CRANE_USE_GITEE_SOURCE": "OFF",
                 "CRANE_ENABLE_TRACING": "ON",
@@ -23,8 +21,6 @@
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Release",
                 "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-                "ENABLE_UNQLITE": "ON",
-                "ENABLE_BERKELEY_DB": "OFF",
                 "CRANE_FULL_DYNAMIC": "OFF",
                 "CRANE_USE_GITEE_SOURCE": "OFF",
                 "CRANE_ENABLE_BPF": "ON"
@@ -68,8 +64,6 @@
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Release",
                 "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-                "ENABLE_UNQLITE": "ON",
-                "ENABLE_BERKELEY_DB": "OFF",
                 "CRANE_FULL_DYNAMIC": "OFF",
                 "CRANE_USE_GITEE_SOURCE": "OFF",
                 "CRANE_ENABLE_TRACING": "ON"

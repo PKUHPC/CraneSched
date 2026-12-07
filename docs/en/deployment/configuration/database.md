@@ -13,10 +13,10 @@ Complete `/etc/crane/database.yaml` example:
 
 ```yaml
 # ============ Embedded Database Settings ============
-# Embedded database backend: RocksDB (default), Unqlite, or BerkeleyDB
+# Embedded database backend: RocksDB
 CraneEmbeddedDbBackend: RocksDB
 
-# File path of CraneCtld embedded DB
+# Path prefix of the CraneCtld embedded database
 # Relative to CraneBaseDir (when Keepalived is set, relative to CraneSharedBaseDir)
 CraneCtldDbPath: cranectld/embedded.db
 
@@ -37,11 +37,15 @@ DbPort: 27017
 DbReplSetName: crane_rs
 DbName: crane_db
 
-# Job aggregation timeout in milliseconds for MongoDB operations
+# Report query time limit (ms)
 JobAggregationTimeoutMs: 600000
 
-# Job aggregation batch size for MongoDB operations
+# Report query cursor batch size
 JobAggregationBatchSize: 100
+JobAggregationWorkerBatchSize: 500
+JobAggregationPollIntervalMs: 200
+JobAggregationRetryBackoffMs: 500
+JobAggregationMaxRetryBackoffMs: 10000
 
 # ============ Vault Settings (Optional, for PKI/TLS) ============
 Vault:
@@ -64,61 +68,24 @@ The embedded database runs directly inside the CraneCtld process — no separate
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `CraneEmbeddedDbBackend` | String | `RocksDB` | Embedded database engine: `RocksDB`, `Unqlite`, or `BerkeleyDB` |
-| `CraneCtldDbPath` | Path | `cranectld/embedded.db` | Database file storage path |
+| `CraneEmbeddedDbBackend` | String | `RocksDB` | Embedded database engine. Accepts `RocksDB`. |
+| `CraneCtldDbPath` | Path | `cranectld/embedded.db` | Path prefix for the RocksDB directory. |
 
-### Backend Selection
+From the matching product source distribution, stop all controllers using the database before running `scripts/wipe_data.py embedded`. This command removes exactly the configured RocksDB directory. With `--keep-id`, the matching installed `cranectld` on PATH clears the database and retains the next public job ID, job database ID and step database ID. Python requires PyYAML, and MongoDB operations also require PyMongo.
 
-#### RocksDB (Default, Recommended for Large Queues)
+Use `mongo --summary_table` to clear only the three usage collections. Use `all --summary_table --keep-id` to also clear embedded state while retaining job history and identifiers. In `all` mode, keep the controller offline until both MongoDB and embedded cleanup have completed.
 
-[RocksDB](https://rocksdb.org/) is an embeddable persistent key-value store. CraneSched uses it as the default embedded database backend for larger pending queues and high-throughput status updates.
+#### RocksDb settings
 
-```yaml
-CraneEmbeddedDbBackend: RocksDB
-RocksDb:
-  SyncWrites: true
-  ManualWalSyncIntervalMs: 1000
-  WriteBufferSizeMB: 64
-  MaxWriteBufferNumber: 4
-  TargetFileSizeBaseMB: 64
-  MaxBackgroundJobs: 4
-  Compression: lz4
-```
-
-- **Advantages**: Better write batching and cleanup behavior for large-scale scheduling tests
-- **Prerequisites**: RocksDB support must be enabled at compile time, and RocksDB development libraries must be installed or provided by the build
-
-!!! warning
-    If CraneSched was built without RocksDB support, selecting `RocksDB` will cause CraneCtld startup to fail. Set `CraneEmbeddedDbBackend` to `Unqlite` or `BerkeleyDB` to roll back to a legacy backend.
-    If your previous configuration omitted `CraneEmbeddedDbBackend` or set it to `null`, set `CraneEmbeddedDbBackend: Unqlite` in `database.yaml` before upgrading to keep using your existing UnQLite database.
-
-#### Unqlite
-
-[Unqlite](https://unqlite.org/) is an embedded NoSQL database engine — zero-configuration with no external dependencies.
-
-```yaml
-CraneEmbeddedDbBackend: Unqlite
-```
-
-- **Advantages**: Zero configuration, works out of the box, lightweight
-- **Use case**: Legacy deployments or environments where RocksDB is unavailable
-
-!!! note
-    Unqlite has a limit of approximately 900,000 records per transaction, which affects the maximum pending queue capacity.
-
-#### BerkeleyDB
-
-[BerkeleyDB](https://www.oracle.com/database/technologies/related/berkeleydb.html) is a high-performance embedded database provided by Oracle.
-
-```yaml
-CraneEmbeddedDbBackend: BerkeleyDB
-```
-
-- **Advantages**: More mature transaction support, suitable for large-scale deployments
-- **Prerequisites**: BerkeleyDB support must be enabled at compile time, and BerkeleyDB development libraries must be installed
-
-!!! warning
-    Using BerkeleyDB requires that CraneSched was compiled with BerkeleyDB support (CMake detects it automatically). If BerkeleyDB was not detected at compile time, selecting this backend at runtime will cause a startup failure.
+| NAME | Default | Meaning |
+| --- | --- | --- |
+| `SyncWrites` | true | Sync the WAL before acknowledging each write. |
+| `ManualWalSyncIntervalMs` | 1000 | Interval between WAL syncs when SyncWrites is false; 0 disables the timer. |
+| `WriteBufferSizeMB` | 64 | Size of a memtable in MiB. |
+| `MaxWriteBufferNumber` | 4 | Maximum write buffers per column family. |
+| `TargetFileSizeBaseMB` | 64 | Base target size for SST files in MiB. |
+| `MaxBackgroundJobs` | 4 | Maximum background flush and compaction jobs. |
+| `Compression` | lz4 | SST compression in the packaged build: lz4 or none. |
 
 ### Database Path
 
@@ -126,7 +93,7 @@ CraneEmbeddedDbBackend: BerkeleyDB
 CraneCtldDbPath: cranectld/embedded.db
 ```
 
-- **Relative path**: Relative to `CraneBaseDir` in `config.yaml` (default `/var/crane/`), so the actual path would be `/var/crane/cranectld/embedded.db`
+- **Relative path**: Relative to `CraneBaseDir` in `config.yaml` (default `/var/crane/`), so the actual path would be `/var/crane/cranectld/embedded.db.rocksdb/`
 - **Absolute path**: You can also specify an absolute path, e.g., `/data/crane/embedded.db`
 - **Keepalived environments**: If Keepalived HA is configured, the path is relative to `CraneSharedBaseDir`
 
@@ -301,22 +268,16 @@ DbName: crane_db
 
 ## 3. Job Aggregation Parameters
 
-Job aggregation parameters control how CraneSched batches completed jobs for writing to MongoDB, affecting system performance and database write efficiency.
+A background worker rolls completed jobs into hourly, daily and monthly usage.
 
-```yaml
-JobAggregationTimeoutMs: 600000
-JobAggregationBatchSize: 100
-```
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `JobAggregationTimeoutMs` | Integer | `600000` (10 min) | Job aggregation timeout in milliseconds. A write is triggered after this timeout even if the batch size has not been reached |
-| `JobAggregationBatchSize` | Integer | `100` | Job aggregation batch size. A bulk write is triggered after accumulating this many completed jobs |
-
-!!! tip "Tuning Recommendations"
-    - **High-throughput clusters** (many short jobs): Increase `JobAggregationBatchSize` (e.g., 500) to reduce MongoDB write frequency
-    - **Low-throughput clusters**: Decrease `JobAggregationTimeoutMs` (e.g., 60000 = 1 minute) to see job history sooner
-    - A write is triggered when **either** condition is met: timeout **or** batch size reached
+| Parameter | Default | Purpose |
+| --- | --- | --- |
+| `JobAggregationTimeoutMs` | 600000 | Report query time limit (ms). |
+| `JobAggregationBatchSize` | 100 | Report query cursor batch size. |
+| `JobAggregationWorkerBatchSize` | 500 | Completed jobs per rollup batch. |
+| `JobAggregationPollIntervalMs` | 200 | Idle polling interval (ms). |
+| `JobAggregationRetryBackoffMs` | 500 | Initial retry interval (ms). |
+| `JobAggregationMaxRetryBackoffMs` | 10000 | Maximum retry interval (ms). |
 
 ---
 
@@ -393,11 +354,7 @@ chown crane:crane /etc/crane/database.yaml
 
 ### Embedded Database Issues
 
-**Database backend error at startup**:
-
-- Check that `CraneEmbeddedDbBackend` is spelled correctly (case-sensitive: `RocksDB`, `Unqlite`, or `BerkeleyDB`)
-- If using `RocksDB` or `BerkeleyDB`, confirm the selected backend was included during compilation
-- To roll back from RocksDB, set `CraneEmbeddedDbBackend` to `Unqlite` or `BerkeleyDB` and restart CraneCtld after preserving or removing the old embedded DB path as appropriate
+**Database backend error at startup**: check the configured RocksDB path and backend name.
 
 **Database file permission issues**:
 

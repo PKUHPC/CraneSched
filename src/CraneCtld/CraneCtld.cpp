@@ -32,6 +32,7 @@
 #include "CtldPublicDefs.h"
 #include "Database/DbClient.h"
 #include "Database/EmbeddedDbClient.h"
+#include "Database/RocksDbEmbeddedStore.h"
 #include "JobScheduler.h"
 #include "Lua/LuaJobHandler.h"
 #include "Node/CranedMetaContainer.h"
@@ -135,6 +136,8 @@ void ParseConfig(int argc, char** argv) {
       cxxopts::value<std::string>()->default_value("0.0.0.0"))
       ("p,port", "Listening port, format: <IP>:<port>",
       cxxopts::value<std::string>()->default_value(kCtldDefaultPort))
+      ("wipe-keeping-ids", "Clear an offline RocksDB directory while retaining its global identifiers",
+       cxxopts::value<std::string>())
       ("v,version", "Display version information")
       ("h,help", "Display help for CraneCtld")
       ;
@@ -156,6 +159,11 @@ void ParseConfig(int argc, char** argv) {
   if (parsed_args.count("version") > 0) {
     fmt::print("Version: {}\n", CRANE_VERSION_STRING);
     std::exit(0);
+  }
+
+  if (parsed_args.count("wipe-keeping-ids")) {
+    const auto directory = parsed_args["wipe-keeping-ids"].as<std::string>();
+    std::exit(Ctld::RocksDbEmbeddedStore::WipeKeepingIds(directory) ? 0 : 1);
   }
 
   std::string config_path = parsed_args["config"].as<std::string>();
@@ -971,19 +979,10 @@ void ParseConfig(int argc, char** argv) {
     try {
       YAML::Node config = YAML::LoadFile(db_config_path);
 
-      if (config["CraneEmbeddedDbBackend"] &&
-          !config["CraneEmbeddedDbBackend"].IsNull()) {
-        g_config.CraneEmbeddedDbBackend =
-            config["CraneEmbeddedDbBackend"].as<std::string>();
-      } else {
-        g_config.CraneEmbeddedDbBackend = "RocksDB";
-      }
-
-      if (!Ctld::IsValidCraneEmbeddedDbBackend(
-              g_config.CraneEmbeddedDbBackend)) {
-        CRANE_CRITICAL("Invalid CraneEmbeddedDbBackend '{}'. Valid values: {}",
-                       g_config.CraneEmbeddedDbBackend,
-                       fmt::join(Ctld::kCraneEmbeddedDbBackendValues, ", "));
+      const auto backend = config["CraneEmbeddedDbBackend"];
+      if (backend && !backend.IsNull() &&
+          (!backend.IsScalar() || backend.Scalar() != "RocksDB")) {
+        CRANE_CRITICAL("Unsupported CraneEmbeddedDbBackend; expected RocksDB.");
         std::exit(1);
       }
 
@@ -1054,17 +1053,6 @@ void ParseConfig(int argc, char** argv) {
       if (config["JobAggregationBatchSize"]) {
         g_config.JobAggregationBatchSize =
             config["JobAggregationBatchSize"].as<uint32_t>();
-      }
-
-      if (config["JobAggregationMode"]) {
-        g_config.JobAggregationMode =
-            config["JobAggregationMode"].as<std::string>();
-        if (g_config.JobAggregationMode != "async" &&
-            g_config.JobAggregationMode != "sync") {
-          CRANE_ERROR("Unknown JobAggregationMode '{}'. Valid: async|sync",
-                      g_config.JobAggregationMode);
-          std::exit(1);
-        }
       }
 
       g_config.JobAggregationWorkerBatchSize =
@@ -1297,8 +1285,7 @@ void InitializeCtldGlobalVariables() {
   }
 
   bool ok;
-  g_embedded_db_client =
-      Ctld::MakeEmbeddedDbClient(g_config.CraneEmbeddedDbBackend);
+  g_embedded_db_client = Ctld::MakeEmbeddedDbClient();
   ok = g_embedded_db_client &&
        g_embedded_db_client->Init(g_config.CraneCtldDbPath);
   if (!ok) {

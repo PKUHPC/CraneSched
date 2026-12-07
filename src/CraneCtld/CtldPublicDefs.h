@@ -82,9 +82,7 @@ constexpr uint16_t kCompletionQueueEstablishedTimeoutSeconds = 45;
 
 constexpr uint16_t kProxiedCriReqTimeoutSeconds = 180;
 
-// Since Unqlite has a limitation of about 900000 jobs per transaction,
-// we use this value to set the batch size of one dequeue action on
-// pending concurrent queue.
+// Maximum number of pending jobs accepted in one dequeue.
 constexpr uint32_t kPendingQueueMaxSize = 900000;
 // TODO: temporary cap; revisit once array submission limits are settled.
 constexpr uint32_t kMaxArrayTaskCount = 10000;
@@ -258,7 +256,6 @@ struct Config {
   std::string CraneCtldDebugLevel;
   std::filesystem::path CraneCtldLogFile;
 
-  std::string CraneEmbeddedDbBackend;
   std::filesystem::path CraneCtldDbPath;
 
   struct RocksDbConfig {
@@ -310,7 +307,6 @@ struct Config {
   uint32_t JobAggregationTimeoutMs{
       600000};  // Job aggregation timeout (ms, default 10 minutes)
   uint32_t JobAggregationBatchSize{100};  // Job aggregation batch size
-  std::string JobAggregationMode{"async"};
   uint32_t JobAggregationWorkerBatchSize{kJobAggregationWorkerBatchSize};
   uint32_t JobAggregationPollIntervalMs{kJobAggregationPollIntervalMs};
   uint32_t JobAggregationRetryBackoffMs{kJobAggregationRetryBackoffMs};

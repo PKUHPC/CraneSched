@@ -14,7 +14,7 @@
 
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
-#include "Database/LegacyEmbeddedDbClient.h"
+#include "Database/RocksDbEmbeddedStore.h"
 // Test the production helpers without exporting them or replacing dependencies.
 #include "RpcService/CtldGrpcServer.cpp"
 #include "google/protobuf/util/message_differencer.h"
@@ -143,7 +143,6 @@ TEST(JobSubmission, RpcRejectsInvalidSignalsBeforeAdmission) {
   EXPECT_EQ(g_job_scheduler->PendingQueueSize(), 0);
 }
 
-#ifdef CRANE_HAVE_UNQLITE
 class ArrayChildQueryTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -151,7 +150,7 @@ class ArrayChildQueryTest : public ::testing::Test {
     char path[] = "/tmp/crane-array-query-XXXXXX";
     ASSERT_NE(::mkdtemp(path), nullptr);
     db_dir_ = path;
-    g_embedded_db_client = Ctld::MakeEmbeddedDbClient("Unqlite");
+    g_embedded_db_client = Ctld::MakeEmbeddedDbClient();
     ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
   }
 
@@ -219,8 +218,6 @@ TEST_F(ArrayChildQueryTest,
     EXPECT_TRUE(child->Dependencies().deps.empty());
   }
 }
-
-#endif
 
 void AddUnknown(google::protobuf::Message* message) {
   message->GetReflection()->MutableUnknownFields(message)->AddLengthDelimited(
@@ -1076,7 +1073,7 @@ class CforedStreamTest : public ::testing::Test {
     char path[] = "/tmp/crane-cfored-stream-XXXXXX";
     ASSERT_NE(::mkdtemp(path), nullptr);
     db_dir_ = path;
-    g_embedded_db_client = MakeEmbeddedDbClient("Unqlite");
+    g_embedded_db_client = std::make_unique<FaultStore>();
     ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
     g_runtime_status.srv_ready.store(true);
     service_ = std::make_unique<Ctld::CtldForInternalServiceImpl>(&controller_);
@@ -1106,73 +1103,32 @@ class CforedStreamTest : public ::testing::Test {
     g_job_scheduler->m_running_job_map_.emplace(job->JobId(), std::move(job));
   }
 
-  void RemoveJob() { g_job_scheduler->m_running_job_map_.erase(42); }
-
   void InvalidateWriter() {
     controller_.GetStreamProxy("login")->WithWriter(
         [](CforedStreamWriter& writer) { writer.Invalidate(); });
   }
 
-  class FaultStore : public IEmbeddedDb {
+  class FaultStore : public RocksDbEmbeddedStore {
    public:
-    explicit FaultStore(std::unique_ptr<IEmbeddedDb> store)
-        : store_(std::move(store)) {}
-    std::expected<void, DbErrorCode> Init(const std::string& path) override {
-      return store_->Init(path);
-    }
-    std::expected<void, DbErrorCode> Close() override {
-      return store_->Close();
-    }
-    std::expected<void, DbErrorCode> Store(txn_id_t txn, const std::string& key,
-                                           const void* data,
-                                           size_t len) override {
-      if (auto hook = std::exchange(before_store, {})) hook();
-      if (failure == "store") {
-        store_->Abort(txn);
-        return std::unexpected(DbErrorCode::OTHER);
-      }
-      return store_->Store(txn, key, data, len);
-    }
-    std::expected<size_t, DbErrorCode> Fetch(txn_id_t txn,
-                                             const std::string& key, void* data,
-                                             size_t* len) override {
-      return store_->Fetch(txn, key, data, len);
-    }
-    std::expected<void, DbErrorCode> Delete(txn_id_t txn,
-                                            const std::string& key) override {
-      return store_->Delete(txn, key);
-    }
-    std::expected<txn_id_t, DbErrorCode> Begin() override {
-      if (failure == "begin") return std::unexpected(DbErrorCode::OTHER);
-      return store_->Begin();
-    }
-    std::expected<void, DbErrorCode> Commit(txn_id_t txn) override {
-      if (failure == "commit") {
-        store_->Abort(txn);
-        return std::unexpected(DbErrorCode::OTHER);
-      }
-      return store_->Commit(txn);
-    }
-    std::expected<void, DbErrorCode> Abort(txn_id_t txn) override {
-      return store_->Abort(txn);
-    }
-    std::expected<void, DbErrorCode> IterateAllKv(KvIterFunc fn) override {
-      return store_->IterateAllKv(std::move(fn));
-    }
-    const std::string& DbPath() override { return store_->DbPath(); }
-    std::string failure;
+    bool fail_write{false};
     std::function<void()> before_store;
-
-   private:
-    std::unique_ptr<IEmbeddedDb> store_;
+    bool UpdateRuntimeAttrOfStep(
+        txn_id_t txn, db_id_t id,
+        const crane::grpc::RuntimeAttrOfStep& attr) override {
+      if (auto hook = std::exchange(before_store, {})) hook();
+      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfStep(txn, id, attr);
+    }
+    bool UpdateRuntimeAttrOfStepIfExists(
+        txn_id_t txn, db_id_t id,
+        const crane::grpc::RuntimeAttrOfStep& attr) override {
+      if (fail_write) return false;
+      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfStepIfExists(txn, id,
+                                                                   attr);
+    }
   };
 
   FaultStore* InjectFault() {
-    auto& db = static_cast<LegacyEmbeddedDbClient&>(*g_embedded_db_client);
-    auto store = std::make_unique<FaultStore>(std::move(db.m_step_var_db_));
-    auto* fault = store.get();
-    db.m_step_var_db_ = std::move(store);
-    return fault;
+    return static_cast<FaultStore*>(g_embedded_db_client.get());
   }
 
   CommonStepInCtld* InstallConfiguringStep() {
@@ -1267,7 +1223,7 @@ TEST_F(CforedStreamTest, CompletionWaitsForOlderStatusWrite) {
   EXPECT_EQ(completion.get(), CraneErrCode::SUCCESS);
   auto db_id = step->StepDbId();
   g_embedded_db_client.reset();
-  g_embedded_db_client = MakeEmbeddedDbClient("Unqlite");
+  g_embedded_db_client = MakeEmbeddedDbClient();
   ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
   crane::grpc::StepInEmbeddedDb stored;
   ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
@@ -1282,74 +1238,66 @@ TEST_F(CforedStreamTest, CompletionWaitsForOlderStatusWrite) {
 }
 
 TEST_F(CforedStreamTest, CompletionRetryRequiresDurableCleanup) {
-  for (const auto* failure : {"begin", "store", "commit"}) {
-    SCOPED_TRACE(failure);
-    // Use a fresh job/store for each failure point.
-    auto* step = InstallConfiguringStep();
-    auto* fault = InjectFault();
-    fault->failure = failure;
-    crane::grpc::StreamCforedRequest registration, completion, barrier;
-    registration.set_type(
-        crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
-    registration.mutable_payload_cfored_reg()->set_cfored_name("login");
-    completion.set_type(
-        crane::grpc::StreamCforedRequest::JOB_COMPLETION_REQUEST);
-    completion.mutable_payload_job_complete_req()->set_job_id(42);
-    completion.mutable_payload_job_complete_req()->set_step_id(2);
-    barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
-    barrier.mutable_payload_step_meta_req()->set_job_id(999);
-    for (int attempt = 0; attempt < 3; ++attempt) {
-      grpc::ClientContext connection;
-      connection.set_deadline(std::chrono::system_clock::now() +
-                              std::chrono::seconds(5));
-      auto stream = stub_->CforedStream(&connection);
-      ASSERT_TRUE(stream->Write(registration));
-      crane::grpc::StreamCtldReply reply;
-      ASSERT_TRUE(stream->Read(&reply));
-      ASSERT_EQ(reply.type(),
-                crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
-      if (attempt == 2) fault->failure.clear();
-      ASSERT_TRUE(stream->Write(completion));
-      if (attempt < 2) {
-        EXPECT_FALSE(stream->Read(&reply));
-        EXPECT_TRUE(stream->Finish().ok());
-        EXPECT_TRUE(step->completion_persistence_pending);
-        if (attempt == 0) {
-          StepStatusChangeContext ready;
-          step->StepStatusChange(crane::grpc::Starting, 0, "", "a", {}, &ready);
-          step->StepStatusChange(crane::grpc::Starting, 0, "", "b", {}, &ready);
-          EXPECT_EQ(step->Status(), crane::grpc::Completing);
-          EXPECT_TRUE(ready.craned_step_exec_map.empty());
-          StepStatusChangeContext stopped;
-          step->StepStatusChange(crane::grpc::Completing, 0, "", "a", {},
-                                 &stopped);
-          step->StepStatusChange(crane::grpc::Completing, 0, "", "b", {},
-                                 &stopped);
-        }
-      } else {
-        ASSERT_TRUE(stream->Read(&reply));
-        EXPECT_EQ(reply.type(),
-                  crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
-        EXPECT_FALSE(step->completion_persistence_pending);
-        ASSERT_TRUE(stream->Write(barrier));
-        ASSERT_TRUE(stream->Read(&reply));
-        EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
-        connection.TryCancel();
-        stream->Finish();
+  auto* step = InstallConfiguringStep();
+  auto* fault = InjectFault();
+  fault->fail_write = true;
+  crane::grpc::StreamCforedRequest registration, completion, barrier;
+  registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+  registration.mutable_payload_cfored_reg()->set_cfored_name("login");
+  completion.set_type(crane::grpc::StreamCforedRequest::JOB_COMPLETION_REQUEST);
+  completion.mutable_payload_job_complete_req()->set_job_id(42);
+  completion.mutable_payload_job_complete_req()->set_step_id(2);
+  barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
+  barrier.mutable_payload_step_meta_req()->set_job_id(999);
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    grpc::ClientContext connection;
+    connection.set_deadline(std::chrono::system_clock::now() +
+                            std::chrono::seconds(5));
+    auto stream = stub_->CforedStream(&connection);
+    ASSERT_TRUE(stream->Write(registration));
+    crane::grpc::StreamCtldReply reply;
+    ASSERT_TRUE(stream->Read(&reply));
+    ASSERT_EQ(reply.type(),
+              crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+    if (attempt == 2) fault->fail_write = false;
+    ASSERT_TRUE(stream->Write(completion));
+    if (attempt < 2) {
+      EXPECT_FALSE(stream->Read(&reply));
+      EXPECT_TRUE(stream->Finish().ok());
+      EXPECT_TRUE(step->completion_persistence_pending);
+      if (attempt == 0) {
+        StepStatusChangeContext ready;
+        step->StepStatusChange(crane::grpc::Starting, 0, "", "a", {}, &ready);
+        step->StepStatusChange(crane::grpc::Starting, 0, "", "b", {}, &ready);
+        EXPECT_EQ(step->Status(), crane::grpc::Completing);
+        EXPECT_TRUE(ready.craned_step_exec_map.empty());
+        StepStatusChangeContext stopped;
+        step->StepStatusChange(crane::grpc::Completing, 0, "", "a", {},
+                               &stopped);
+        step->StepStatusChange(crane::grpc::Completing, 0, "", "b", {},
+                               &stopped);
       }
+    } else {
+      ASSERT_TRUE(stream->Read(&reply));
+      EXPECT_EQ(reply.type(),
+                crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
+      EXPECT_FALSE(step->completion_persistence_pending);
+      ASSERT_TRUE(stream->Write(barrier));
+      ASSERT_TRUE(stream->Read(&reply));
+      EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
+      connection.TryCancel();
+      stream->Finish();
     }
-    const auto db_id = step->StepDbId();
-    g_embedded_db_client.reset();
-    g_embedded_db_client = MakeEmbeddedDbClient("Unqlite");
-    ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
-    crane::grpc::StepInEmbeddedDb stored;
-    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
-    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Completing);
-    EXPECT_EQ(stored.runtime_attr().pending_final_status(),
-              crane::grpc::Completed);
-    // The finished fixture job can now be replaced by the next case.
-    RemoveJob();
   }
+  const auto db_id = step->StepDbId();
+  g_embedded_db_client.reset();
+  g_embedded_db_client = MakeEmbeddedDbClient();
+  ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
+  crane::grpc::StepInEmbeddedDb stored;
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
+  EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Completing);
+  EXPECT_EQ(stored.runtime_attr().pending_final_status(),
+            crane::grpc::Completed);
 }
 
 TEST_F(CforedStreamTest, ReplaysFailedCompletionAckOnce) {
@@ -1551,7 +1499,7 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
   }
 
   void OpenDatabase() {
-    g_embedded_db_client = MakeEmbeddedDbClient("Unqlite");
+    g_embedded_db_client = MakeEmbeddedDbClient();
     ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
   }
 

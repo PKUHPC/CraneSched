@@ -20,8 +20,8 @@ add_executable(cranectld
         Accounting/LicenseManager.cpp
         Database/EmbeddedDbClient.cpp
         Database/EmbeddedDbClient.h
-        Database/LegacyEmbeddedDbClient.cpp
-        Database/LegacyEmbeddedDbClient.h
+        Database/RocksDbEmbeddedStore.cpp
+        Database/RocksDbEmbeddedStore.h
 
         Security/VaultClient.cpp
         Security/VaultClient.h
@@ -79,37 +79,13 @@ target_link_libraries(cranectld PRIVATE
         bs_thread_pool
 
         yaml-cpp
+        rocksdb
         mongocxx_static
 
         range-v3::range-v3
 
         Backward::Interface
 )
-
-if (ENABLE_BERKELEY_DB AND BERKELEYDB_FOUND)
-    target_compile_definitions(cranectld PRIVATE CRANE_HAVE_BERKELEY_DB)
-    target_include_directories(cranectld PRIVATE ${BERKELEY_DB_INCLUDE_DIR})
-    target_link_libraries(cranectld PRIVATE ${BERKELEY_DB_CXX_LIBRARIES})
-endif ()
-
-if (ENABLE_UNQLITE)
-    target_compile_definitions(cranectld PRIVATE CRANE_HAVE_UNQLITE)
-    target_link_libraries(cranectld PRIVATE unqlite)
-endif ()
-
-if (ENABLE_ROCKSDB)
-    target_sources(cranectld PRIVATE
-            Database/RocksDbEmbeddedStore.cpp
-            Database/RocksDbEmbeddedStore.h)
-    target_compile_definitions(cranectld PRIVATE CRANE_HAVE_ROCKSDB)
-    if (TARGET rocksdb)
-        target_link_libraries(cranectld PRIVATE rocksdb)
-    elseif (TARGET rocksdb-shared)
-        target_link_libraries(cranectld PRIVATE rocksdb-shared)
-    else ()
-        message(FATAL_ERROR "ENABLE_ROCKSDB is ON but no RocksDB target was generated.")
-    endif ()
-endif ()
 
 if (CRANE_ENABLE_SCHED_ALGO_TRACE_LOG)
     target_compile_definitions(cranectld PRIVATE CRANE_ENABLE_SCHED_ALGO_TRACE_LOG)
