@@ -3,6 +3,15 @@ name: Build, Test and Publish
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - 'mkdocs.yaml'
+      - '.readthedocs.yaml'
+      - 'README_EN.md'
+      - '**/README.md'
+      - '.github/workflows/pages.yaml'
+      - '.github/workflows/label.yaml'
+      - '.coderabbit.yaml'
   pull_request:
     branches: [master]
     types: [opened, reopened, synchronize, ready_for_review]
@@ -25,9 +34,9 @@ on:
         default: false
         type: boolean
 
-# Only master pushes share a group. Other events keep their own run ID.
+# Master pushes and pull requests cancel superseded runs; other events keep their own run ID.
 concurrency:
-  group: crane-product-ci-${{ github.event_name == 'push' && 'master-push' || github.run_id }}
+  group: crane-product-ci-${{ github.event_name == 'push' && 'master-push' || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -38,9 +47,43 @@ defaults:
     shell: bash
 
 jobs:
+  scope:
+    name: Check CI scope
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_ci: ${{ steps.scope.outputs.run_ci }}
+      reason: ${{ steps.scope.outputs.reason }}
+    steps:
+      - name: Checkout CI scripts from the workflow revision
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ github.sha }}
+          path: .ci-tools
+          sparse-checkout: |
+            .github/ci
+            .github/workflows
+          persist-credentials: false
+
+      - name: Determine whether full CI is required
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_PATH: .ci-tools/.github/workflows/ci.yaml
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" || "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
+            python3 .ci-tools/.github/ci/check_scope.py
+          else
+            echo "run_ci=true" >> "$GITHUB_OUTPUT"
+            echo "reason=Event ${GITHUB_EVENT_NAME} always runs full CI." >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Format, build and prepare tests
-    if: ${{ !github.event.pull_request.draft }}
+    needs: scope
+    if: ${{ !github.event.pull_request.draft && needs.scope.outputs.run_ci == 'true' }}
     timeout-minutes: 150
     outputs:
       harness_sha: ${{ steps.suite.outputs.harness_sha }}
@@ -87,7 +130,7 @@ jobs:
           fi
           echo "source_branch=$source_branch" >> "$GITHUB_OUTPUT"
 
-      - name: Check C++ and proto formatting
+      - name: Check C++, proto and Go formatting
         run: |
           clang-format --version
           find src test -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \
@@ -95,6 +138,12 @@ jobs:
             -exec clang-format --dry-run --Werror --style=file {} +
           find protos -type f -name '*.proto' \
             -exec clang-format --dry-run --Werror --style=file:.clang-format-proto {} +
+          unformatted="$(gofmt -l go)"
+          if [[ -n "$unformatted" ]]; then
+            printf '%s\n' "$unformatted"
+            echo '::error::Run gofmt on the listed files.'
+            exit 1
+          fi
 
       - name: Select and freeze the integration suite
         id: suite
@@ -143,7 +192,7 @@ jobs:
   publish:
     name: Publish this build's RPMs
     needs: build
-    if: &publish_requested ${{ github.event_name == 'push' || inputs.publish_packages }}
+    if: ${{ github.event_name == 'push' || inputs.publish_packages == true }}
     concurrency:
       group: crane-ci-publish-master-rhel10-amd64
       cancel-in-progress: false
@@ -162,31 +211,26 @@ jobs:
       RPM_DISTRO: '10'
       VERSION: master
     steps:
-      - name: Checkout the uploader from the workflow revision
+      - name: Checkout CI scripts from the workflow revision
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           ref: ${{ github.sha }}
-          persist-credentials: false
+          path: .ci-tools
           sparse-checkout: .github/ci
+          persist-credentials: false
 
       - name: Verify and upload the build output
-        run: bash .github/ci/upload_packages.sh
+        run: bash .ci-tools/.github/ci/upload_packages.sh
 
   summary:
-    # Reserve the required check name for merge candidates that run CI.
-    name: >-
-      ${{ (github.event_name == 'merge_group' ||
-           (github.event_name == 'pull_request' && !github.event.pull_request.draft))
-          && 'PR CI result' || 'CI result' }}
-    needs: [build, integration, publish]
-    if: ${{ !github.event.pull_request.draft && (github.event_name != 'push' || !cancelled()) }}
-    runs-on: crane-ci
+    name: CI Result
+    needs: [scope, build, integration, publish]
+    if: ${{ always() && !github.event.pull_request.draft && !(github.event_name == 'push' && cancelled()) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
-    container:
-      image: ${{ vars.CRANE_CI_DEV_IMAGE }}
     env:
       JOB_RESULTS: ${{ toJSON(needs) }}
-      PUBLISH_REQUESTED: *publish_requested
+      PUBLISH_REQUESTED: ${{ github.event_name == 'push' || inputs.publish_packages == true }}
     steps:
       - name: Checkout CI scripts from the workflow revision
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
