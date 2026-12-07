@@ -1577,6 +1577,32 @@ void Recover(const crane::grpc::ConfigureCranedRequest& config_from_ctld) {
   g_server->MarkSupervisorAsRecovered();
 }
 
+std::expected<void, std::string> CheckContainerRuntimeCgroupDriver(
+    const cri::CriClient& cri_client, std::string_view runtime_name,
+    std::string_view runtime_version) {
+  auto cgroup_driver = cri_client.GetCgroupDriver();
+  if (!cgroup_driver.has_value()) {
+    return std::unexpected(cgroup_driver.error().description());
+  }
+  if (!cgroup_driver->has_value()) {
+    CRANE_WARN(
+        "CRI runtime '{}' ({}) did not report a Linux cgroup driver; ensure "
+        "it uses cgroupfs so container jobs run under CraneSched cgroups.",
+        runtime_name, runtime_version);
+    return {};
+  }
+  if (**cgroup_driver != cri::api::CgroupDriver::CGROUPFS) {
+    return std::unexpected(fmt::format(
+        "Container runtime cgroup driver '{}' is unsupported; CraneSched "
+        "requires cgroupfs (SystemdCgroup = false for containerd or "
+        "cgroup_manager = \"cgroupfs\" for CRI-O).",
+        cri::api::CgroupDriver_Name(**cgroup_driver)));
+  }
+  CRANE_INFO("CRI runtime cgroup driver: {}",
+             cri::api::CgroupDriver_Name(**cgroup_driver));
+  return {};
+}
+
 void GlobalVariableInit() {
   CreateRequiredDirectories();
 
@@ -1663,6 +1689,14 @@ void GlobalVariableInit() {
           "Container runtime version '{}' is unsupported; container jobs "
           "require containerd 1.7.0 or newer.",
           runtime_version->runtime_version());
+      std::exit(1);
+    }
+    if (auto cg_ok = CheckContainerRuntimeCgroupDriver(
+            *g_cri_client, runtime_version->runtime_name(),
+            runtime_version->runtime_version());
+        !cg_ok) {
+      CRANE_ERROR("Container runtime compatibility check failed: {}",
+                  cg_ok.error());
       std::exit(1);
     }
   }

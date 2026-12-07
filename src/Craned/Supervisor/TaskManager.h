@@ -345,6 +345,8 @@ class ITaskInstance {
 // NOTE: Pod instance is only used in daemon step.
 // Its creation and termination are DIFFERENT from other tasks.
 class PodInstance : public ITaskInstance {
+  friend class ContainerCgroupConfigTest;
+
  public:
   explicit PodInstance(StepInstance* step_spec, task_id_t task_id)
       : ITaskInstance(step_spec, task_id) {}
@@ -405,6 +407,7 @@ class PodInstance : public ITaskInstance {
 };
 
 class ContainerInstance : public ITaskInstance {
+  friend class ContainerCgroupConfigTest;
   friend class ContainerMountIdentityTest;
   friend class ContainerTerminationTest;
 

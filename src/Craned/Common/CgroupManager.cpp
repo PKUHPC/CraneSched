@@ -2154,7 +2154,7 @@ bool CgroupManager::InitCpuPool(const std::set<uint32_t>& node_cpus) {
   m_overflow_bits_.assign(m_core_count_, false);
   for (uint32_t c : node_cpus) m_overflow_bits_[c] = true;
 
-  auto all_cpus_str = FormatCpusetString_(node_cpus);
+  auto all_cpus_str = FormatCpusetString(node_cpus);
 
   // cgroupv1 cpuset: initialize crane/ and overflow/ in the cpuset hierarchy.
   // In v1, cpuset is a separate hierarchy. Empty cpuset.cpus means "nothing
@@ -2208,7 +2208,7 @@ void CgroupManager::ReleaseJobCpuPool(
     ReleaseCoresForIntJob(cpu_set.core_ids);
     WriteOverflowCpuset();
     CRANE_DEBUG("Released INT job #{} cpus=[{}]", job_id,
-                FormatCpusetString_(cpu_set.core_ids));
+                FormatCpusetString(cpu_set.core_ids));
   } else {
     CRANE_DEBUG("Released overflow job #{}", job_id);
   }
@@ -2263,7 +2263,7 @@ std::string CgroupManager::FormatOverflowCpusetString_() {
   return result;
 }
 
-std::string CgroupManager::FormatCpusetString_(const std::set<uint32_t>& cpus) {
+std::string CgroupManager::FormatCpusetString(const std::set<uint32_t>& cpus) {
   if (cpus.empty()) return "";
 
   std::string result;

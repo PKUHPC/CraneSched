@@ -109,6 +109,9 @@ class CriClient {
   // ==== Runtime Service ====
   CraneExpectedRich<api::VersionResponse> GetVersion() const;
   void Version() const;
+  // Returns std::nullopt when RuntimeConfig is UNIMPLEMENTED (e.g. containerd
+  // 1.7) or omits Linux runtime configuration.
+  CraneExpectedRich<std::optional<api::CgroupDriver>> GetCgroupDriver() const;
   void RuntimeConfig() const;
 
   static std::optional<std::pair<uint32_t, uint32_t>>

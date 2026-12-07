@@ -1310,4 +1310,126 @@ TEST(CranedTerminationRegistration,
   std::filesystem::remove_all(directory);
 }
 
+#ifdef linux
+#  pragma push_macro("linux")
+#  undef linux
+#endif
+class ContainerCgroupConfigTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    old_fields_ = std::make_tuple(g_config.JobId, g_config.StepId,
+                                  g_config.JobName, g_config.CranedIdOfThisNode,
+                                  g_config.JobCgStr, g_config.SupvCgroupPath);
+    std::string pattern = "/tmp/crane-cg-cfg-XXXXXX";
+    ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+    dir_ = pattern;
+    g_config.JobName = "cg-job";
+    g_config.CranedIdOfThisNode = "node01";
+  }
+
+  void TearDown() override {
+    std::tie(g_config.JobId, g_config.StepId, g_config.JobName,
+             g_config.CranedIdOfThisNode, g_config.JobCgStr,
+             g_config.SupvCgroupPath) = old_fields_;
+    std::filesystem::remove_all(dir_);
+  }
+
+  std::unique_ptr<StepInstance> MakeStep(
+      job_id_t jid, step_id_t sid, double cpus,
+      std::initializer_list<uint32_t> cpu_ids, uint64_t mem_bytes) {
+    StepToSupv spec;
+    spec.set_job_id(jid);
+    spec.set_step_id(sid);
+    spec.set_name("step");
+    spec.set_cwd(dir_.string());
+    spec.mutable_res()->set_cpu_count(cpus);
+    for (uint32_t id : cpu_ids) spec.mutable_res()->add_cpu_ids(id);
+    spec.mutable_res()->set_memory_bytes(mem_bytes);
+    auto step = std::make_unique<StepInstance>(spec);
+    step->pwd = PasswordEntry(getuid());
+    step->gids = {step->pwd.Gid()};
+    return step;
+  }
+
+  CraneErrCode BuildPod(StepInstance& step, cri::api::PodSandboxConfig* out) {
+    PodInstance pod(&step, 0);
+    auto err = pod.SetPodSandboxConfig_(pod_meta_);
+    if (err == CraneErrCode::SUCCESS && out) *out = pod.m_pod_config_;
+    return err;
+  }
+
+  CraneErrCode BuildContainer(StepInstance& step,
+                              const cri::api::PodSandboxConfig& pod_cfg,
+                              cri::api::LinuxContainerResources* out) {
+    ContainerInstance c(&step, 0);
+    c.m_pod_config_ = pod_cfg;
+    c.m_image_id_ = "img-1";
+    c.m_log_file_ = "0.log";
+    auto err = c.SetContainerConfig_(ca_meta_, &pod_meta_);
+    if (err == CraneErrCode::SUCCESS && out)
+      *out = c.m_container_config_.linux().resources();
+    return err;
+  }
+
+  std::filesystem::path dir_;
+  std::tuple<job_id_t, step_id_t, std::string, std::string, std::string,
+             std::string>
+      old_fields_;
+  crane::grpc::PodJobAdditionalMeta pod_meta_;
+  crane::grpc::ContainerJobAdditionalMeta ca_meta_;
+};
+
+TEST_F(ContainerCgroupConfigTest,
+       SetsCgroupfsParentAndStepLimitsForIntegerAndFractionalJobs) {
+  // 1. Integer-core job: relative /crane/job_42 parent + step CPU/cpuset/mem.
+  g_config.JobId = 42;
+  g_config.StepId = 1;
+  g_config.JobCgStr = "job_42";
+  g_config.SupvCgroupPath = "/sys/fs/cgroup/crane/job_42/step_0/system";
+  auto int_step = MakeStep(42, 1, 2.0, {1, 2, 5}, 256ULL * 1024 * 1024);
+  cri::api::PodSandboxConfig int_pod;
+  cri::api::LinuxContainerResources int_res;
+  ASSERT_EQ(BuildPod(*int_step, &int_pod), CraneErrCode::SUCCESS);
+  EXPECT_EQ(int_pod.linux().cgroup_parent(), "/crane/job_42");
+  ASSERT_EQ(BuildContainer(*int_step, int_pod, &int_res),
+            CraneErrCode::SUCCESS);
+  EXPECT_EQ(int_res.cpu_period(), 65536);
+  EXPECT_EQ(int_res.cpu_quota(), 131072);
+  EXPECT_EQ(int_res.cpuset_cpus(), "1-2,5");
+  EXPECT_EQ(int_res.memory_limit_in_bytes(), 256LL * 1024 * 1024);
+  EXPECT_EQ(int_res.memory_swap_limit_in_bytes(), 0);
+
+  // 2. Fractional v2 job: /crane/overflow/job_77, empty cpuset, kCgMinMem
+  //    floor.
+  g_config.JobId = 77;
+  g_config.JobCgStr = "overflow/job_77";
+  g_config.SupvCgroupPath =
+      "/sys/fs/cgroup/crane/overflow/job_77/step_0/system";
+  auto frac_step = MakeStep(77, 1, 0.5, {}, 10ULL * 1024 * 1024);
+  cri::api::PodSandboxConfig frac_pod;
+  cri::api::LinuxContainerResources frac_res;
+  ASSERT_EQ(BuildPod(*frac_step, &frac_pod), CraneErrCode::SUCCESS);
+  EXPECT_EQ(frac_pod.linux().cgroup_parent(), "/crane/overflow/job_77");
+  ASSERT_EQ(BuildContainer(*frac_step, frac_pod, &frac_res),
+            CraneErrCode::SUCCESS);
+  EXPECT_EQ(frac_res.cpu_period(), 65536);
+  EXPECT_EQ(frac_res.cpu_quota(), 32768);
+  EXPECT_TRUE(frac_res.cpuset_cpus().empty());
+  EXPECT_EQ(frac_res.memory_limit_in_bytes(),
+            static_cast<int64_t>(Common::CgConstant::kCgMinMem));
+}
+
+TEST_F(ContainerCgroupConfigTest, RejectsInvalidJobCgroupPath) {
+  g_config.JobId = 42;
+  g_config.StepId = 1;
+  auto step = MakeStep(42, 1, 1.0, {0}, Common::CgConstant::kCgMinMem);
+  for (const char* bad_job_cg : {"", "/crane/job_42", "../job_42"}) {
+    g_config.JobCgStr = bad_job_cg;
+    EXPECT_EQ(BuildPod(*step, nullptr), CraneErrCode::ERR_CGROUP);
+  }
+}
+#ifdef linux
+#  pragma pop_macro("linux")
+#endif
+
 }  // namespace Craned::Supervisor

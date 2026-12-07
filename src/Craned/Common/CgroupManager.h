@@ -589,6 +589,9 @@ class CgroupManager {
   static void ReleaseCoresForIntJob(const std::set<uint32_t>& core_ids);
   static void WriteOverflowCpuset();
 
+  // Format a sorted CPU set as a compressed Linux cpuset list (e.g., "0-2,5").
+  static std::string FormatCpusetString(const std::set<uint32_t>& cpus);
+
   // Construct cgroup path info for a job based on its CPU allocation and
   // the active cgroup version. See CgroupPathInfo struct for semantics.
   static CgroupPathInfo MakeCgroupPathInfo(job_id_t job_id,
@@ -661,7 +664,6 @@ class CgroupManager {
       ControllerFlags required_controllers, bool retrieve);
 
   // --- CPU Pool internals ---
-  static std::string FormatCpusetString_(const std::set<uint32_t>& cpus);
   static std::string FormatOverflowCpusetString_();
 
   // cgroupv1 only: write a value to a cpuset hierarchy file directly.

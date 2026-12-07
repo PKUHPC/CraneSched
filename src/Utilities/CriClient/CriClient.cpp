@@ -215,7 +215,8 @@ bool CriClient::IsRuntimeVersionSupported(std::string_view version) {
          (major == kCriMinRuntimeMajor && minor >= kCriMinRuntimeMinor);
 }
 
-void CriClient::RuntimeConfig() const {
+CraneExpectedRich<std::optional<api::CgroupDriver>> CriClient::GetCgroupDriver()
+    const {
   using api::RuntimeConfigRequest;
   using api::RuntimeConfigResponse;
 
@@ -227,21 +228,43 @@ void CriClient::RuntimeConfig() const {
                        m_config_.request_timeout);
 
   auto status = m_rs_stub_->RuntimeConfig(&context, request, &response);
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+    return std::optional<api::CgroupDriver>{std::nullopt};
+  }
   if (!status.ok()) {
-    CRANE_ERROR("Failed to get CRI runtime config: {}", status.error_message());
-    return;
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CRI_GENERIC,
+        std::format("Failed to get CRI runtime config: [gRPC:{}] {}",
+                    static_cast<int>(status.error_code()),
+                    status.error_message())));
   }
 
 #ifdef linux
 #  pragma push_macro("linux")
 #  undef linux
 #endif
+  if (!response.has_linux()) {
+    return std::optional<api::CgroupDriver>{std::nullopt};
+  }
   auto cg = response.linux().cgroup_driver();
 #ifdef linux
 #  pragma pop_macro("linux")
 #endif
 
-  CRANE_TRACE("CRI replied: cgroup_driver={}", api::CgroupDriver_Name(cg));
+  return std::optional<api::CgroupDriver>{cg};
+}
+
+void CriClient::RuntimeConfig() const {
+  auto cg = GetCgroupDriver();
+  if (!cg.has_value()) {
+    CRANE_ERROR("{}", cg.error().description());
+    return;
+  }
+  if (!cg->has_value()) {
+    CRANE_TRACE("CRI runtime did not report a Linux cgroup driver");
+    return;
+  }
+  CRANE_TRACE("CRI replied: cgroup_driver={}", api::CgroupDriver_Name(**cg));
 }
 
 std::optional<std::string> CriClient::GetImageId(
