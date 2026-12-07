@@ -1175,6 +1175,9 @@ struct JobInCtld {
   // Persisted to the database via RuntimeAttr.
   absl::Time suspend_time{absl::InfinitePast()};
   absl::Time last_step_end_time{absl::InfinitePast()};
+  // Cumulative duration spent suspended across prior resume cycles, preserved
+  // independently of any deadline-clipped end_time.
+  absl::Duration accumulated_suspended_duration{absl::ZeroDuration()};
 
   bool array_parent_started{false};
 
@@ -1281,6 +1284,11 @@ struct JobInCtld {
 
   void SetSuspendTime(absl::Time const& val);
   absl::Time const& SuspendTime() const { return suspend_time; }
+
+  void SetAccumulatedSuspendedDuration(absl::Duration val);
+  absl::Duration AccumulatedSuspendedDuration() const {
+    return accumulated_suspended_duration;
+  }
 
   void SetActualLicenses(
       std::unordered_map<LicenseId, uint32_t>&& actual_licenses);

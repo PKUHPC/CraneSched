@@ -346,6 +346,8 @@ message RuntimeAttrOfJob {
   optional string reservation = 34;
   // Latest confirmed step end time across completed steps of this attempt.
   google.protobuf.Timestamp last_step_end_time = 36;
+  // Total duration the job spent suspended across prior suspend/resume cycles.
+  google.protobuf.Duration accumulated_suspended_duration = 37;
 }
 
 message StepToCtld {
