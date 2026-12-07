@@ -168,6 +168,32 @@ class ReservationFlexTest : public ::testing::Test {
   job_id_t next_id_{1};
 };
 
+TEST_F(ReservationFlexTest, NumaSelectionsSharePhysicalCpusAcrossReservations) {
+  {
+    auto node = g_meta_container->GetCranedMetaPtr("n2");
+    auto& topology = node->static_meta.node_topo_info.numa_nodes;
+    topology.resize(2);
+    topology[0].numa_id = 0;
+    topology[0].cpu_ids = {0, 2};
+    topology[1].numa_id = 1;
+    topology[1].cpu_ids = {1, 3};
+    node->cpu_numa_map = AffinityManager::BuildCpuNumaMap(topology);
+  }
+  Reserve("a", 90, 120);
+  Reserve("b", 130, 160);
+  auto& first = Pending("a", 20, "n2", 2);
+  auto& second = Pending("b", 20, "n2", 2, 1, "shared");
+  auto& ordinary = Pending("", 10, "n2", 1);
+  Schedule();
+  ASSERT_EQ(first.start_time, At(100));
+  ASSERT_EQ(second.start_time, At(100));
+  EXPECT_EQ(first.allocated_res.At("n2").GetCpuSet().core_ids,
+            (std::set<uint32_t>{0, 2}));
+  EXPECT_EQ(second.allocated_res.At("n2").GetCpuSet().core_ids,
+            (std::set<uint32_t>{1, 3}));
+  EXPECT_EQ(ordinary.start_time, At(120));
+}
+
 TEST_F(ReservationFlexTest, StartsEarlyAndCrossesBothBoundaries) {
   Reserve("r", 110, 120);
   auto& flex = Pending("r", 40);

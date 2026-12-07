@@ -8030,9 +8030,12 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
   ResourceV3 resv_allocated_res;
   for (const auto& [craned_id, planned_res] : job->planned_res) {
     const auto* node = m_node_selector_->GetNodeState(craned_id);
-    ResourceInNodeV3 available_res = node->PhysicalNode()->res_avail_v3;
+    const auto* node_state = node->PhysicalNode();
+    ResourceInNodeV3 available_res = node_state->res_avail_v3;
+    std::optional<AffinityManager> trial_affinity;
 
     if (resources_to_release != nullptr) {
+      trial_affinity.emplace(node_state->affinity_manager);
       for (const auto& released_job : *resources_to_release) {
         std::visit(
             [&](auto* released) {
@@ -8040,14 +8043,18 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
                   released->allocated_res.EachNodeResMap().find(craned_id);
               if (it != released->allocated_res.EachNodeResMap().end()) {
                 available_res += it->second;
+                trial_affinity->ReleaseCpus(it->second.GetCpuSet().core_ids);
               }
             },
             released_job);
       }
     }
 
+    const auto& affinity =
+        trial_affinity ? *trial_affinity : node_state->affinity_manager;
     ResourceInNodeV3 feasible_res;
-    if (!planned_res.GetFeasibleResourceInNode(available_res, &feasible_res)) {
+    if (!planned_res.GetFeasibleResourceInNode(available_res, &feasible_res,
+                                               &affinity)) {
       CRANE_ERROR(
           "Failed to materialize planned resources for job #{} on craned {}; "
           "resource view and concrete resource state are inconsistent",
@@ -8386,6 +8393,8 @@ void SchedulerAlgo::NodeSelect(
                            NodeState(craned_id, craned_meta->res_total,
                                      craned_meta->alive && !craned_meta->drain))
                   .first;
+          it->second.affinity_manager =
+              AffinityManager(craned_meta->cpu_numa_map, {});
         }
       }
     }
@@ -8410,8 +8419,11 @@ void SchedulerAlgo::NodeSelect(
     }
   }
 
-  for (auto& [craned_id, node_state] : node_state_map)
+  for (auto& [craned_id, node_state] : node_state_map) {
     node_state.InitTimeAvailResMap(now);
+    node_state.affinity_manager.ReleaseCpus(
+        node_state.res_avail_v3.GetCpuSet().core_ids);
+  }
 
   // For nodes in reservation, res_avail on node and running jobs are
   // collected

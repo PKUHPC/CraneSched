@@ -16,6 +16,78 @@
 #include "Database/RocksDbEmbeddedStore.h"
 #include "JobScheduler.h"
 
+namespace Ctld {
+
+TEST(SchedulerAlgoTest, PreemptionTrialMatchesCommittedNumaRelease) {
+  const auto at = [](int seconds) { return absl::FromUnixSeconds(seconds); };
+  ResourceInNodeV3 total;
+  total.GetCpuSet().cpu_count = cpu_t{4};
+  total.GetCpuSet().core_ids = {0, 1, 2, 3};
+  total.SetMemoryBytes(8192);
+  total.SetMemorySwBytes(8192);
+  ResourceInNodeV3 used;
+  used.GetCpuSet().cpu_count = cpu_t{2};
+  used.GetCpuSet().core_ids = {0, 2};
+  ResourceV3 allocation;
+  allocation.AddResourceInNode("n1", used);
+  JobInCtld source{};
+  source.SetJobId(100);
+  source.qos = "low";
+  source.SetStartTime(at(90));
+  source.SetEndTime(at(200));
+  source.SetAllocatedRes(std::move(allocation));
+  RnJobInScheduler victim(&source);
+
+  absl::flat_hash_map<CranedId, SchedulerAlgo::NodeState> nodes;
+  auto& node = nodes.try_emplace("n1", "n1", total, true).first->second;
+  node.AddAllocatedRes(victim.end_time, victim.allocated_res.At("n1"));
+  node.InitTimeAvailResMap(at(100));
+  std::vector<NumaNodeInfo> topology(2);
+  topology[0].numa_id = 0;
+  topology[0].cpu_ids = {0, 2};
+  topology[1].numa_id = 1;
+  topology[1].cpu_ids = {1, 3};
+  node.affinity_manager =
+      AffinityManager(AffinityManager::BuildCpuNumaMap(topology),
+                      node.res_avail_v3.GetCpuSet().core_ids);
+  node.qos_job_map["low"].insert(&victim);
+  SchedulerAlgo::LocalScheduler scheduler;
+  scheduler.InitializeNodeSelector<MinCpuTimeRatioFirst>(at(100), {&node},
+                                                         nodes);
+  JobInCtld request{};
+  request.SetJobId(101);
+  request.qos = "high";
+  request.time_limit = absl::Seconds(10);
+  request.node_num = 1;
+  request.ntasks = 1;
+  request.ntasks_per_node_min = 1;
+  request.ntasks_per_node_max = 1;
+  request.req_task_res_view.SetCpuCount(cpu_t{3});
+  request.req_total_res_view = request.req_task_res_view;
+  PdJobInScheduler pending(&request);
+  std::vector<SchedulerAlgo::NodeState*> candidates;
+  EXPECT_FALSE(
+      scheduler.GetNodesAndTrySchedule_(at(100), &pending, &candidates));
+  ASSERT_EQ(candidates.size(), 1);
+  ASSERT_TRUE(scheduler.TryPreempt_(at(100), &pending, candidates,
+                                    {{"high", {"low"}}}, {}));
+  ASSERT_EQ(pending.preempted_jobs.size(), 1);
+  EXPECT_EQ(pending.allocated_res.At("n1").GetCpuSet().core_ids,
+            (std::set<uint32_t>{0, 1, 2}));
+  EXPECT_EQ(node.affinity_manager.SelectCpus(2), (std::set<uint32_t>{1, 3}));
+  EXPECT_EQ(node.res_avail_v3.GetCpuSet().core_ids, (std::set<uint32_t>{1, 3}));
+
+  scheduler.UpdateNodeSelectorWithPreemptedJob(at(100), &victim);
+  EXPECT_EQ(node.affinity_manager.SelectCpus(3),
+            pending.allocated_res.At("n1").GetCpuSet().core_ids);
+  pending.end_time = at(110);
+  scheduler.UpdateNodeSelectorWithScheduledJob(at(100), &pending);
+  EXPECT_EQ(node.affinity_manager.SelectCpus(1), (std::set<uint32_t>{3}));
+  EXPECT_EQ(node.res_avail_v3.GetCpuSet().core_ids, (std::set<uint32_t>{3}));
+}
+
+}  // namespace Ctld
+
 namespace {
 
 constexpr uint64_t kMemPerCpu = 3872ULL * 1024 * 1024;

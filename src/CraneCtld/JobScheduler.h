@@ -30,6 +30,7 @@
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
 #include "Node/CranedMetaContainer.h"
+#include "crane/AffinityManager.h"
 #include "protos/Crane.pb.h"
 
 namespace util::os {
@@ -366,6 +367,9 @@ class SchedulerAlgo {
       const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs);
 
  private:
+  friend class
+      SchedulerAlgoTest_PreemptionTrialMatchesCommittedNumaRelease_Test;
+
   static constexpr bool kAlgoTraceOutput =
 #ifdef CRANE_ENABLE_SCHED_ALGO_TRACE_LOG
       true;
@@ -397,6 +401,7 @@ class SchedulerAlgo {
     const bool available;
     ResourceView res_avail;
     ResourceInNodeV3 res_avail_v3;
+    AffinityManager affinity_manager;
     std::vector<AllocatedRes> allocated_res;
     std::vector<ReservedRes> reserved_res;
     std::vector<INodeSelector*> selectors;
@@ -730,7 +735,10 @@ class SchedulerAlgo {
       if (concrete_res != nullptr) {
         for (const auto& [craned_id, res_in_node] :
              concrete_res->EachNodeResMap()) {
-          m_node_state_map_.at(craned_id).res_avail_v3 -= res_in_node;
+          auto& node_state = m_node_state_map_.at(craned_id);
+          node_state.res_avail_v3 -= res_in_node;
+          node_state.affinity_manager.AllocateCpus(
+              res_in_node.GetCpuSet().core_ids);
         }
       }
     }
@@ -749,7 +757,10 @@ class SchedulerAlgo {
         for (const auto& [craned_id, res_in_node] :
              concrete_res->EachNodeResMap()) {
           auto* node_state = GetPhysicalNodeStateOrNull(craned_id);
-          if (node_state) node_state->res_avail_v3 += res_in_node;
+          if (!node_state) continue;
+          node_state->res_avail_v3 += res_in_node;
+          node_state->affinity_manager.ReleaseCpus(
+              res_in_node.GetCpuSet().core_ids);
         }
       }
     }
