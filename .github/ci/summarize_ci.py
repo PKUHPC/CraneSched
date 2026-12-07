@@ -37,6 +37,11 @@ def case_summary(expected, passed, report):
 
 def main():
     jobs = json.loads(os.environ['JOB_RESULTS'])
+    scope = jobs.get('scope', {})
+    scope_outputs = scope.get('outputs', {})
+    scope_result = scope.get('result', 'missing')
+    run_ci = scope_outputs.get('run_ci')
+    scope_reason = scope_outputs.get('reason', '')
     integration = jobs.get('integration', {}).get('outputs', {})
     upload = os.environ['PUBLISH_REQUESTED'] == 'true'
     complete = integration.get('complete') == 'true'
@@ -44,21 +49,35 @@ def main():
     passed = int(integration.get('passed') or '0')
     results = {name: jobs.get(name, {}).get('result', 'missing')
                for name in ('build', 'integration', 'publish')}
-    success = (all(results[name] == 'success' for name in ('build', 'integration'))
-               and complete and expected > 0 and passed == expected
-               and results['publish'] == ('success' if upload else 'skipped'))
+
+    skipped_for_scope = (scope_result == 'success' and run_ci == 'false' and not upload
+                         and all(results[name] == 'skipped' for name in ('build', 'integration', 'publish')))
+    full_ci_passed = (scope_result == 'success' and run_ci == 'true'
+                      and all(results[name] == 'success' for name in ('build', 'integration'))
+                      and complete and expected > 0 and passed == expected
+                      and results['publish'] == ('success' if upload else 'skipped'))
+    success = skipped_for_scope or full_ci_passed
+
+    scope_line = f'- Scope check: {scope_result}'
+    if scope_reason:
+        scope_line += f' ({scope_reason})'
     lines = ['### Build, Test and Publish', '',
+             scope_line,
              f"- Build: {results['build']}",
              f"- Integration: {results['integration']}",
              f"- Package upload: {results['publish']} (requested: {str(upload).lower()})"]
-    lines.extend(['', *case_summary(expected, passed, integration.get('case_report'))])
+    if not skipped_for_scope:
+        lines.extend(['', *case_summary(expected, passed, integration.get('case_report'))])
     report = '\n'.join(lines)
     with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as summary:
         summary.write(report + '\n')
     print(report, flush=True)
     if not success:
         raise SystemExit('A required phase failed, was cancelled, skipped or incomplete.')
-    print('All requested CI phases completed successfully.')
+    if skipped_for_scope:
+        print('Full CI skipped for documentation or non-CI workflow changes.')
+    else:
+        print('All requested CI phases completed successfully.')
 
 
 if __name__ == '__main__':

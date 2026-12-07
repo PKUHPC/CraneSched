@@ -3,6 +3,16 @@ name: Build, Test and Publish
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - 'mkdocs.yaml'
+      - '.readthedocs.yaml'
+      - 'README.md'
+      - 'README_EN.md'
+      - '**/README.md'
+      - '.github/workflows/pages.yaml'
+      - '.github/workflows/label.yaml'
+      - '.coderabbit.yaml'
   pull_request:
     branches: [master]
     types: [opened, reopened, synchronize, ready_for_review]
@@ -38,9 +48,46 @@ defaults:
     shell: bash
 
 jobs:
+  scope:
+    name: Check CI scope
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run_ci: ${{ steps.scope.outputs.run_ci }}
+      reason: ${{ steps.scope.outputs.reason }}
+    steps:
+      - name: Checkout CI scripts from the workflow revision
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ github.sha }}
+          path: .ci-tools
+          sparse-checkout: |
+            .github/ci
+            .github/workflows
+          persist-credentials: false
+
+      - name: Determine whether full CI is required
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_PATH: .ci-tools/.github/workflows/ci.yaml
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" || "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
+            python3 .ci-tools/.github/ci/check_scope.py
+          else
+            echo "run_ci=true" >> "$GITHUB_OUTPUT"
+            echo "reason=Event ${GITHUB_EVENT_NAME} always runs full CI." >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Format, build and prepare tests
-    if: ${{ !github.event.pull_request.draft }}
+    needs: scope
+    if: ${{ !github.event.pull_request.draft && needs.scope.outputs.run_ci == 'true' }}
     timeout-minutes: 150
     outputs:
       harness_sha: ${{ steps.suite.outputs.harness_sha }}
@@ -173,17 +220,11 @@ jobs:
         run: bash .github/ci/upload_packages.sh
 
   summary:
-    # Reserve the required check name for merge candidates that run CI.
-    name: >-
-      ${{ (github.event_name == 'merge_group' ||
-           (github.event_name == 'pull_request' && !github.event.pull_request.draft))
-          && 'PR CI result' || 'CI result' }}
-    needs: [build, integration, publish]
-    if: ${{ !github.event.pull_request.draft && (github.event_name != 'push' || !cancelled()) }}
-    runs-on: crane-ci
+    name: CI Result
+    needs: [scope, build, integration, publish]
+    if: ${{ always() && !github.event.pull_request.draft && !(github.event_name == 'push' && cancelled()) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
-    container:
-      image: ${{ vars.CRANE_CI_DEV_IMAGE }}
     env:
       JOB_RESULTS: ${{ toJSON(needs) }}
       PUBLISH_REQUESTED: *publish_requested
