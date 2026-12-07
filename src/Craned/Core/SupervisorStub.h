@@ -67,8 +67,8 @@ class SupervisorStub {
       const std::string& suspend_token = {});
   CraneErrCode MigrateSshProcToCg(pid_t pid);
   CraneErrCode ShutdownSupervisor();
-  CraneErrCode ReceivePmixPort(
-      const std::vector<std::pair<CranedId, std::string>>& pmix_ports);
+  CraneErrCode ReceiveMpiEndpoints(
+      const crane::grpc::mpi::ReceiveMpiEndpointsRequest& request);
 
  private:
   void InitChannelAndStub_(const std::string& endpoint);

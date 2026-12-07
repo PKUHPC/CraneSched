@@ -913,18 +913,30 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     if (job->IsInteractive()) {
       auto& meta = std::get<InteractiveMeta>(job->meta);
       if (meta.cb_step_cancel) {
+        const auto final_status =
+            this->PendingFinalStatus().value_or(crane::grpc::JobStatus::Failed);
+        const uint32_t final_exit_code = this->PendingFinalStatus().has_value()
+                                             ? this->PendingFinalExitCode()
+                                             : ExitCode::EC_TERMINATED;
         if (!meta.has_been_cancelled_on_front_end) {
           meta.has_been_cancelled_on_front_end = true;
-          meta.cb_step_cancel({.job_id = job_id, .step_id = kPrimaryStepId});
+          meta.cb_step_cancel({.job_id = job_id,
+                               .step_id = kPrimaryStepId,
+                               .final_status = final_status,
+                               .final_exit_code = final_exit_code});
           meta.cb_step_completed({.job_id = job_id,
                                   .step_id = kPrimaryStepId,
                                   .send_completion_ack = false,
-                                  .cfored_name = meta.cfored_name});
+                                  .cfored_name = meta.cfored_name,
+                                  .final_status = final_status,
+                                  .final_exit_code = final_exit_code});
         } else {
           meta.cb_step_completed({.job_id = job_id,
                                   .step_id = kPrimaryStepId,
                                   .send_completion_ack = true,
-                                  .cfored_name = meta.cfored_name});
+                                  .cfored_name = meta.cfored_name,
+                                  .final_status = final_status,
+                                  .final_exit_code = final_exit_code});
         }
       }
     }
@@ -1427,12 +1439,12 @@ crane::grpc::StepToD CommonStepInCtld::GetStepToD(
 }
 
 std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
-CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
-                                   uint32_t exit_code,
-                                   const std::string& reason,
-                                   const CranedId& craned_id,
-                                   const google::protobuf::Timestamp& timestamp,
-                                   StepStatusChangeContext* context) {
+CommonStepInCtld::StepStatusChange(
+    crane::grpc::JobStatus new_status, uint32_t exit_code,
+    const std::string& reason, const CranedId& craned_id,
+    const google::protobuf::Timestamp& timestamp,
+    StepStatusChangeContext* context,
+    std::optional<crane::grpc::JobStatus> final_status) {
   if (!m_execute_nodes_.contains(craned_id)) {
     CRANE_WARN("[Step #{}.{}] Ignoring status {} from non-execution node {}.",
                job_id, this->StepId(), util::StepStatusToString(new_status),
@@ -1448,6 +1460,28 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
    * For both status, job finish if primary step.
    */
   auto step_id = this->StepId();
+
+  // A task-level MPI failure is a step failure. Record it once and let the
+  // scheduler dispatch the same failure cause to every execution node after
+  // the state-machine lock is released.
+  if (exit_code == ExitCode::EC_MPI_ERR &&
+      (new_status == crane::grpc::JobStatus::Completing ||
+       new_status == crane::grpc::JobStatus::Failed) &&
+      this->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,
+                                         exit_code)) {
+    CRANE_WARN("[Step #{}.{}] MPI failure from {}; terminating the whole step.",
+               job_id, step_id, craned_id);
+    for (const auto& node : this->ExecutionNodes()) {
+      if (node != craned_id && !m_completing_nodes_.contains(node))
+        context->craned_mpi_failure_steps[node][job->JobId()].insert(step_id);
+    }
+  }
+
+  if (new_status == crane::grpc::JobStatus::Completing &&
+      final_status.has_value() && IsFinishedStepStatus(*final_status) &&
+      *final_status != crane::grpc::JobStatus::Completed) {
+    this->SetPendingFinalResultIfUnset(*final_status, exit_code);
+  }
 
   bool step_finished{false};
   bool step_all_completing{false};
@@ -1608,22 +1642,34 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     // Notify frontend (interactive steps)
     if (this->ia_meta.has_value()) {
       auto& meta = this->ia_meta.value();
+      const auto step_final_status = this->PendingFinalStatus().value_or(
+          crane::grpc::JobStatus::Completed);
+      const uint32_t step_final_exit_code =
+          this->PendingFinalStatus().has_value() ? this->PendingFinalExitCode()
+                                                 : 0U;
       if (!meta.has_been_cancelled_on_front_end) {
         meta.has_been_cancelled_on_front_end = true;
-        meta.cb_step_cancel({.job_id = job_id, .step_id = step_id});
+        meta.cb_step_cancel({.job_id = job_id,
+                             .step_id = step_id,
+                             .final_status = step_final_status,
+                             .final_exit_code = step_final_exit_code});
         // Completion ack will send in grpc server triggered by step complete
         // req
         meta.cb_step_completed({.job_id = job_id,
                                 .step_id = step_id,
                                 .send_completion_ack = false,
-                                .cfored_name = meta.cfored_name});
+                                .cfored_name = meta.cfored_name,
+                                .final_status = step_final_status,
+                                .final_exit_code = step_final_exit_code});
       } else {
         // Send Completion Ack only after the frontend's intent was persisted.
         meta.cb_step_completed(
             {.job_id = job_id,
              .step_id = step_id,
              .send_completion_ack = !this->completion_persistence_pending,
-             .cfored_name = meta.cfored_name});
+             .cfored_name = meta.cfored_name,
+             .final_status = step_final_status,
+             .final_exit_code = step_final_exit_code});
       }
     }
 
@@ -1650,12 +1696,17 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
             if (!meta.has_been_cancelled_on_front_end) {
               meta.has_been_cancelled_on_front_end = true;
               meta.cb_step_cancel({.job_id = comm_step->job_id,
-                                   .step_id = comm_step->StepId()});
+                                   .step_id = comm_step->StepId(),
+                                   .final_status = crane::grpc::Cancelled,
+                                   .final_exit_code = ExitCode::EC_TERMINATED});
             }
-            meta.cb_step_completed({.job_id = comm_step->job_id,
-                                    .step_id = comm_step->StepId(),
-                                    .send_completion_ack = true,
-                                    .cfored_name = meta.cfored_name});
+            meta.cb_step_completed(
+                {.job_id = comm_step->job_id,
+                 .step_id = comm_step->StepId(),
+                 .send_completion_ack = true,
+                 .cfored_name = meta.cfored_name,
+                 .final_status = crane::grpc::Cancelled,
+                 .final_exit_code = ExitCode::EC_TERMINATED});
           }
           pd_steps.insert(comm_step->StepId());
         } else if (IsFinishedStepStatus(comm_step->Status()) ||
@@ -1717,11 +1768,8 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       context->step_ptrs.insert(job->EraseStep(step_id));
     }
 
-    if (this->IsPmix()) {
-      g_job_scheduler->GetPmixPortsMetaMap().erase({job_id, step_id});
-      CRANE_DEBUG("[Step #{}.{}] Erased PMIx port meta for this step.", job_id,
-                  step_id);
-    }
+    if (this->IsPmi2() || this->IsPmix())
+      g_job_scheduler->GetMpiEndpointsMap().erase({job_id, step_id});
   }
 
   if (job->AllStepsFinished())

@@ -25,7 +25,7 @@ target_link_libraries(task_manager_test
         craned_common
         Utility_CriClient
         Utility_BindFs
-        Utility_Pmix)
+        Utility_Mpi)
 gtest_discover_tests(task_manager_test)
 
 # Exercise the production completion polling, config parser and shutdown.
@@ -49,6 +49,6 @@ add_executable(oom_cgroup_integration_test
         ${task_manager_test_support})
 target_link_libraries(oom_cgroup_integration_test PRIVATE
         GTest::gtest GTest::gtest_main
-        craned_common Utility_CriClient Utility_BindFs Utility_Pmix)
+        craned_common Utility_CriClient Utility_BindFs Utility_Mpi)
 gtest_discover_tests(oom_cgroup_integration_test
         PROPERTIES LABELS "kernel" RUN_SERIAL TRUE TIMEOUT 40)

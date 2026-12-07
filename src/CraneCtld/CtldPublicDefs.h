@@ -473,12 +473,16 @@ struct InteractiveMeta {
     step_id_t step_id;
     bool send_completion_ack;
     std::string cfored_name;
+    std::optional<crane::grpc::JobStatus> final_status{std::nullopt};
+    uint32_t final_exit_code{0};
   };
   std::function<void(StepCompeteArgs)> cb_step_completed;
 
   struct StepCancelArgs {
     job_id_t job_id;
     step_id_t step_id;
+    std::optional<crane::grpc::JobStatus> final_status{std::nullopt};
+    uint32_t final_exit_code{0};
   };
   // This will ask front end like crun/calloc to exit
   std::function<void(StepCancelArgs)> cb_step_cancel;
@@ -626,6 +630,10 @@ struct StepStatusChangeContext {
   std::unordered_map<CranedId,
                      std::unordered_map<job_id_t, std::set<step_id_t>>>
       craned_cancel_steps{};
+  // MPI failures terminate the whole step with an explicit failure cause.
+  std::unordered_map<CranedId,
+                     std::unordered_map<job_id_t, std::set<step_id_t>>>
+      craned_mpi_failure_steps{};
   // Steps will update in embeddedDb
   std::unordered_set<StepInCtld*> rn_step_raw_ptrs;
   std::unordered_set<StepInCtld*> step_raw_ptrs;
@@ -762,6 +770,12 @@ struct StepInCtld {
            m_step_to_ctld_.interactive_meta().interactive_type() ==
                crane::grpc::InteractiveJobType::Crun &&
            m_step_to_ctld_.interactive_meta().mpi() == kMpiTypePmix;
+  }
+  bool IsPmi2() const {
+    return type == crane::grpc::JobType::Interactive &&
+           m_step_to_ctld_.interactive_meta().interactive_type() ==
+               crane::grpc::InteractiveJobType::Crun &&
+           m_step_to_ctld_.interactive_meta().mpi() == kMpiTypePmi2;
   }
 
   void SetStepType(crane::grpc::StepType type);
@@ -932,7 +946,8 @@ struct CommonStepInCtld : StepInCtld {
       crane::grpc::JobStatus new_status, uint32_t exit_code,
       const std::string& reason, const CranedId& craned_id,
       const google::protobuf::Timestamp& timestamp,
-      StepStatusChangeContext* context);
+      StepStatusChangeContext* context,
+      std::optional<crane::grpc::JobStatus> final_status = std::nullopt);
   void RecoverFromDb(const JobInCtld& job,
                      const crane::grpc::StepInEmbeddedDb& step_in_db) override;
   void SetFieldsOfStepInfo(
@@ -1164,6 +1179,12 @@ struct JobInCtld {
            job_to_ctld.interactive_meta().interactive_type() ==
                crane::grpc::InteractiveJobType::Crun &&
            job_to_ctld.interactive_meta().mpi() == kMpiTypePmix;
+  }
+  bool IsPmi2() const {
+    return type == crane::grpc::JobType::Interactive &&
+           job_to_ctld.interactive_meta().interactive_type() ==
+               crane::grpc::InteractiveJobType::Crun &&
+           job_to_ctld.interactive_meta().mpi() == kMpiTypePmi2;
   }
 
   bool IsContainer() const { return type == crane::grpc::Container; }

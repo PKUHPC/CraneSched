@@ -20,6 +20,8 @@
 
 #include <grpcpp/support/status.h>
 
+#include <charconv>
+
 #include "Account/AccountManager.h"
 #include "Accounting/AccountMetaContainer.h"
 #include "Accounting/LicenseManager.h"
@@ -46,10 +48,12 @@ grpc::Status CtldForInternalServiceImpl::StepStatusChange(
     return grpc::Status{grpc::StatusCode::UNAVAILABLE,
                         "CraneCtld Server is not ready"};
 
+  std::optional<crane::grpc::JobStatus> final_status;
+  if (request->has_final_status()) final_status = request->final_status();
   g_job_scheduler->StepStatusChangeAsync(
       request->job_id(), request->step_id(), request->craned_id(),
       request->new_status(), request->exit_code(), request->reason(),
-      request->timestamp());
+      request->timestamp(), final_status);
   response->set_ok(true);
   return grpc::Status::OK;
 }
@@ -531,76 +535,35 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
   }
 }
 
-grpc::Status CtldForInternalServiceImpl::BroadcastPmixPort(
-    grpc::ServerContext* context,
-    const crane::grpc::BroadcastPmixPortRequest* request,
-    crane::grpc::BroadcastPmixPortReply* response) {
+grpc::Status CtldForInternalServiceImpl::BroadcastMpiEndpoint(
+    grpc::ServerContext*,
+    const crane::grpc::mpi::BroadcastMpiEndpointRequest* request,
+    crane::grpc::mpi::BroadcastMpiEndpointReply* response) {
   if (!g_runtime_status.srv_ready.load(std::memory_order_acquire))
-    return grpc::Status{grpc::StatusCode::UNAVAILABLE,
-                        "CraneCtld Server is not ready"};
-
-  auto& pmix_ports_map = g_job_scheduler->GetPmixPortsMetaMap();
-
-  using PmixPortsMetaMapKey = std::pair<job_id_t, step_id_t>;
-  using PmixPortsMetaMapValue = std::unordered_map<CranedId, std::string>;
-
-  PmixPortsMetaMapKey map_key(request->job_id(), request->step_id());
-
-  // Snapshot of the completed port map, populated inside the locked callback.
-  // Empty means not all ports have arrived yet and no broadcast is needed.
-  std::optional<PmixPortsMetaMapValue> ports_to_broadcast;
-
-  pmix_ports_map.lazy_emplace_l(
-      map_key,
-      [&](std::pair<const PmixPortsMetaMapKey, PmixPortsMetaMapValue>& pair) {
-        pair.second.emplace(request->craned_id(), request->port());
-
-        if (pair.second.size() == request->craned_ids().size()) {
-          CRANE_TRACE(
-              "[Step#{}.{}] All pmix ports have been collected, start "
-              "broadcasting.",
-              request->job_id(), request->step_id());
-          ports_to_broadcast = pair.second;
-        }
-      },
-      [&](auto&& ctor) {
-        // First time insert
-
-        PmixPortsMetaMapValue value;
-        value.emplace(request->craned_id(), request->port());
-
-        ctor(map_key, std::move(value));
-      });
-
-  // The map lock has been released at this point.  Perform the fanout now.
-  if (ports_to_broadcast.has_value()) {
-    auto ports_shared =
-        std::make_shared<PmixPortsMetaMapValue>(std::move(*ports_to_broadcast));
-
-    job_id_t job_id = request->job_id();
-    step_id_t step_id = request->step_id();
-
-    for (const auto& craned_id : request->craned_ids()) {
-      g_thread_pool->detach_task([craned_id, ports_shared, job_id, step_id]() {
-        auto craned_stub = g_craned_keeper->GetCranedStub(craned_id);
-        if (!craned_stub) {
-          CRANE_ERROR(
-              "[Step#{}.{}] Craned {} stub not found when broadcasting "
-              "pmix port.",
-              job_id, step_id, craned_id);
-          return;
-        }
-        auto result =
-            craned_stub->ReceivePmixPort(job_id, step_id, *ports_shared);
-        if (result != CraneErrCode::SUCCESS) {
-          CRANE_ERROR(
-              "[Step#{}.{}] Failed to broadcast pmix port to craned {}.",
-              job_id, step_id, craned_id);
-        }
+    return {grpc::StatusCode::UNAVAILABLE, "CraneCtld server is not ready"};
+  std::expected<std::optional<crane::grpc::mpi::ReceiveMpiEndpointsRequest>,
+                std::string>
+      result = std::unexpected("expired MPI rendezvous");
+  auto& endpoints = g_job_scheduler->GetMpiEndpointsMap();
+  endpoints.modify_if(
+      {request->job_id(), request->step_id()},
+      [&](auto& entry) { result = entry.second.Accept(*request); });
+  if (!result) return {grpc::StatusCode::FAILED_PRECONDITION, result.error()};
+  if (*result) {
+    // Build one immutable snapshot; fanout holds no scheduler/map lock.
+    auto snapshot =
+        std::make_shared<const crane::grpc::mpi::ReceiveMpiEndpointsRequest>(
+            std::move(**result));
+    for (const auto& endpoint : snapshot->endpoints()) {
+      g_thread_pool->detach_task([snapshot, node = endpoint.craned_id()] {
+        auto stub = g_craned_keeper->GetCranedStub(node);
+        if (!stub ||
+            stub->ReceiveMpiEndpoints(*snapshot) != CraneErrCode::SUCCESS)
+          CRANE_ERROR("[Step #{}.{}] Failed to deliver MPI endpoints to {}",
+                      snapshot->job_id(), snapshot->step_id(), node);
       });
     }
   }
-
   response->set_ok(true);
   return grpc::Status::OK;
 }
@@ -3414,22 +3377,28 @@ InteractiveMeta CtldServer::MakeInteractiveMeta(
           });
         }
       };
-  meta.cb_step_cancel =
-      [proxy_weak_ptr](StepInteractiveMeta::StepCancelArgs const& args) {
-        auto& [job_id, step_id] = args;
-        CRANE_TRACE("[Step #{}.{}] Sending JobCancelRequest in job_cancel",
-                    job_id, step_id);
-        if (auto proxy = proxy_weak_ptr.lock(); proxy) {
-          proxy->RequestCancel(job_id, step_id);
-        }
-      };
+  meta.cb_step_cancel = [proxy_weak_ptr](
+                            StepInteractiveMeta::StepCancelArgs const& args) {
+    auto& [job_id, step_id, final_status, final_exit_code] = args;
+    CRANE_TRACE("[Step #{}.{}] Sending JobCancelRequest in job_cancel", job_id,
+                step_id);
+    if (auto proxy = proxy_weak_ptr.lock(); proxy) {
+      proxy->RequestCancel(job_id, step_id, {final_status, final_exit_code});
+    }
+  };
   meta.cb_step_completed =
       [this, proxy_weak_ptr](StepInteractiveMeta::StepCompeteArgs const& args) {
-        auto& [job_id, step_id, send_completion_ack, cfored_name] = args;
+        auto& [job_id, step_id, send_completion_ack, cfored_name, final_status,
+               final_exit_code] = args;
         CRANE_TRACE("[Step #{}.{}] The completion callback of has been called.",
                     job_id, step_id);
         if (auto proxy = proxy_weak_ptr.lock(); proxy) {
-          if (send_completion_ack) proxy->Complete(job_id, step_id);
+          if (send_completion_ack) {
+            proxy->Complete(job_id, step_id, {final_status, final_exit_code});
+          } else {
+            proxy->RecordCompletionResult(job_id, step_id,
+                                          {final_status, final_exit_code});
+          }
         } else {
           CRANE_ERROR(
               "[Step #{}.{}] Stream writer of has been destroyed. "
@@ -3487,9 +3456,16 @@ void CtldServer::RestoreInteractiveStep(CommonStepInCtld* step) {
   // Re-issue the idempotent cancellation even if cfored has not registered yet.
   if (step->Status() == crane::grpc::Completing) {
     step->ia_meta->has_been_cancelled_on_front_end = true;
-    step->ia_meta->cb_step_cancel({step->job_id, step->StepId()});
-    step->ia_meta->cb_step_completed(
-        {step->job_id, step->StepId(), false, stored.cfored_name()});
+    const auto final_status =
+        step->PendingFinalStatus().value_or(crane::grpc::JobStatus::Completed);
+    const uint32_t final_exit_code = step->PendingFinalStatus().has_value()
+                                         ? step->PendingFinalExitCode()
+                                         : 0U;
+    step->ia_meta->cb_step_cancel(
+        {step->job_id, step->StepId(), final_status, final_exit_code});
+    step->ia_meta->cb_step_completed({step->job_id, step->StepId(), false,
+                                      stored.cfored_name(), final_status,
+                                      final_exit_code});
   }
 }
 

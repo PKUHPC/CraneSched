@@ -36,6 +36,11 @@ using crane::grpc::Craned;
 using grpc::Channel;
 using grpc::Server;
 
+struct StepCompletionResult {
+  std::optional<crane::grpc::JobStatus> status{std::nullopt};
+  uint32_t exit_code{0};
+};
+
 class CforedStreamWriter {
  private:
   using Mutex = absl::Mutex;
@@ -110,7 +115,8 @@ class CforedStreamWriter {
     return m_stream_->Write(reply);
   }
 
-  bool WriteJobCompletionAckReply(job_id_t job_id, step_id_t step_id) {
+  bool WriteJobCompletionAckReply(job_id_t job_id, step_id_t step_id,
+                                  const StepCompletionResult& result = {}) {
     LockGuard guard(&m_stream_mtx_);
     if (!m_valid_) return false;
     CRANE_TRACE("Sending JobCompletionAckReply to cfored of job id {}", job_id);
@@ -120,6 +126,10 @@ class CforedStreamWriter {
     auto* job_completion_ack = reply.mutable_payload_job_completion_ack();
     job_completion_ack->set_job_id(job_id);
     job_completion_ack->set_step_id(step_id);
+    if (result.status.has_value()) {
+      job_completion_ack->set_status(*result.status);
+      job_completion_ack->set_exit_code(result.exit_code);
+    }
 
     return m_stream_->Write(reply);
   }
@@ -256,7 +266,8 @@ class StreamWriterProxy {
     for (const auto& [job_id, step_id] : cancellations_)
       writer_->WriteJobCancelRequest(job_id, step_id);
     for (auto it = completions_.begin(); it != completions_.end();) {
-      if (writer_->WriteJobCompletionAckReply(it->first, it->second))
+      if (writer_->WriteJobCompletionAckReply(it->first.first, it->first.second,
+                                              it->second))
         it = completions_.erase(it);
       else
         ++it;
@@ -277,10 +288,20 @@ class StreamWriterProxy {
 
   // Keep cancellation until the frontend's completion request confirms it
   // was received. A successful gRPC Write alone does not establish delivery.
-  void RequestCancel(job_id_t job_id, step_id_t step_id) {
+  void RequestCancel(job_id_t job_id, step_id_t step_id,
+                     StepCompletionResult result = {}) {
     absl::MutexLock lock(&mtx_);
+    if (result.status.has_value())
+      completion_results_[{job_id, step_id}] = result;
     cancellations_.emplace(job_id, step_id);
     if (writer_) writer_->WriteJobCancelRequest(job_id, step_id);
+  }
+
+  void RecordCompletionResult(job_id_t job_id, step_id_t step_id,
+                              StepCompletionResult result) {
+    if (!result.status.has_value()) return;
+    absl::MutexLock lock(&mtx_);
+    completion_results_[{job_id, step_id}] = result;
   }
 
   void AcknowledgeCancel(job_id_t job_id, step_id_t step_id) {
@@ -288,19 +309,31 @@ class StreamWriterProxy {
     cancellations_.erase({job_id, step_id});
   }
 
-  void Complete(job_id_t job_id, step_id_t step_id) {
+  void Complete(job_id_t job_id, step_id_t step_id,
+                StepCompletionResult result = {}) {
     absl::MutexLock lock(&mtx_);
-    if (!writer_ || !writer_->WriteJobCompletionAckReply(job_id, step_id))
-      completions_.emplace(job_id, step_id);
+    const std::pair<job_id_t, step_id_t> key{job_id, step_id};
+    if (!result.status.has_value()) {
+      if (auto it = completion_results_.find(key);
+          it != completion_results_.end())
+        result = it->second;
+    }
+    completion_results_.erase(key);
+    if (!writer_ ||
+        !writer_->WriteJobCompletionAckReply(job_id, step_id, result))
+      completions_[key] = result;
     else
-      completions_.erase({job_id, step_id});
+      completions_.erase(key);
   }
 
  private:
   absl::Mutex mtx_;
   std::shared_ptr<CforedStreamWriter> writer_ ABSL_GUARDED_BY(mtx_);
   std::set<std::pair<job_id_t, step_id_t>> cancellations_ ABSL_GUARDED_BY(mtx_);
-  std::set<std::pair<job_id_t, step_id_t>> completions_ ABSL_GUARDED_BY(mtx_);
+  std::map<std::pair<job_id_t, step_id_t>, StepCompletionResult> completions_
+      ABSL_GUARDED_BY(mtx_);
+  std::map<std::pair<job_id_t, step_id_t>, StepCompletionResult>
+      completion_results_ ABSL_GUARDED_BY(mtx_);
 };
 
 class CtldServer;
@@ -346,10 +379,10 @@ class CtldForInternalServiceImpl final
                                crane::grpc::StreamCforedRequest>* stream)
       override;
 
-  grpc::Status BroadcastPmixPort(
+  grpc::Status BroadcastMpiEndpoint(
       grpc::ServerContext* context,
-      const crane::grpc::BroadcastPmixPortRequest* request,
-      crane::grpc::BroadcastPmixPortReply* response) override;
+      const crane::grpc::mpi::BroadcastMpiEndpointRequest* request,
+      crane::grpc::mpi::BroadcastMpiEndpointReply* response) override;
 
  private:
   CtldServer* m_ctld_server_;

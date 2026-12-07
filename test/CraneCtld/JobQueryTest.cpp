@@ -1405,6 +1405,83 @@ TEST_F(CforedStreamTest, ReplaysFailedCompletionAckOnce) {
   }
 }
 
+TEST_F(CforedStreamTest, CompletionAckCarriesRuntimeFailureAfterStepRemoval) {
+  auto job = std::make_unique<Ctld::JobInCtld>();
+  job->type = crane::grpc::Batch;
+  job->SetJobId(42);
+  crane::grpc::StepInEmbeddedDb snapshot;
+  auto* request = snapshot.mutable_step_to_ctld();
+  request->set_job_id(42);
+  request->set_type(crane::grpc::Interactive);
+  request->mutable_interactive_meta()->set_cfored_name("login");
+  request->mutable_interactive_meta()->set_interactive_type(crane::grpc::Crun);
+  auto* runtime = snapshot.mutable_runtime_attr();
+  runtime->set_step_id(2);
+  runtime->set_step_type(crane::grpc::COMMON);
+  runtime->set_status(crane::grpc::Running);
+  runtime->add_execution_nodes("node");
+  runtime->add_running_nodes("node");
+  runtime->set_pending_final_status(crane::grpc::Invalid);
+  auto step = std::make_unique<Ctld::CommonStepInCtld>();
+  step->job = job.get();
+  step->RecoverFromDb(*job, snapshot);
+  auto* current = step.get();
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({current}));
+  current->SetStepId(2);
+  ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+      0, current->StepDbId(), current->RuntimeAttr()));
+  job->AddStep(std::move(step));
+  InstallJob(std::move(job));
+  controller_.RestoreInteractiveStep(current);
+
+  crane::grpc::StreamCforedRequest registration;
+  registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+  registration.mutable_payload_cfored_reg()->set_cfored_name("login");
+  grpc::ClientContext connection;
+  connection.set_deadline(std::chrono::system_clock::now() +
+                          std::chrono::seconds(5));
+  auto stream = stub_->CforedStream(&connection);
+  ASSERT_TRUE(stream->Write(registration));
+  crane::grpc::StreamCtldReply reply;
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+
+  // Completing with final_status=Failed (e.g. step prepare failure) must record
+  // the failure and preserve it even if the step finishes and is removed before
+  // cfored sends JOB_COMPLETION_REQUEST.
+  StepStatusChangeContext completing_ctx;
+  current->StepStatusChange(crane::grpc::Completing,
+                            ExitCode::EC_FILE_NOT_FOUND, "prepare failed",
+                            "node", {}, &completing_ctx, crane::grpc::Failed);
+  EXPECT_EQ(current->PendingFinalStatus(), crane::grpc::Failed);
+  EXPECT_EQ(current->PendingFinalExitCode(), ExitCode::EC_FILE_NOT_FOUND);
+
+  StepStatusChangeContext finished_ctx;
+  current->StepStatusChange(crane::grpc::Failed, ExitCode::EC_FILE_NOT_FOUND,
+                            "prepare failed", "node", {}, &finished_ctx);
+  EXPECT_EQ(finished_ctx.step_ptrs.size(), 1u);
+
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_CANCEL_REQUEST);
+
+  crane::grpc::StreamCforedRequest completion;
+  completion.set_type(crane::grpc::StreamCforedRequest::JOB_COMPLETION_REQUEST);
+  completion.mutable_payload_job_complete_req()->set_job_id(42);
+  completion.mutable_payload_job_complete_req()->set_step_id(2);
+  ASSERT_TRUE(stream->Write(completion));
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
+  const auto& ack = reply.payload_job_completion_ack();
+  EXPECT_TRUE(ack.has_status());
+  EXPECT_EQ(ack.status(), crane::grpc::Failed);
+  EXPECT_EQ(ack.exit_code(), ExitCode::EC_FILE_NOT_FOUND);
+
+  connection.TryCancel();
+  stream->Finish();
+}
+
 class InteractiveStepRecoveryTest : public CforedStreamTest,
                                     public ::testing::WithParamInterface<int> {
 };
