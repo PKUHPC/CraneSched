@@ -71,10 +71,6 @@ constexpr uint32_t kJobAggregationPollIntervalMs = 200;
 constexpr uint32_t kJobAggregationRetryBackoffMs = 500;
 constexpr uint32_t kJobAggregationMaxRetryBackoffMs = 10000;
 
-// Validate and adjust end_time to prevent it from exceeding time_limit
-// by too much. Allow 5 seconds of floating tolerance.
-constexpr int64_t kEndTimeToleranceSec = 5;
-
 //*********************************************************
 
 // CranedKeeper Constants
@@ -751,6 +747,7 @@ struct StepInCtld {
   uint32_t m_exit_code_{};
 
   bool m_held_{false};
+  absl::Time m_last_node_end_time_{absl::InfinitePast()};
 
  private:
   /* ------ duplicate of the fields [1] above just for convenience ----- */
@@ -839,6 +836,8 @@ struct StepInCtld {
 
   void SetEndTime(absl::Time end_time);
   absl::Time EndTime() const { return m_end_time_; }
+  void RecordNodeEndTime(absl::Time end_time);
+  [[nodiscard]] absl::Time ResolvedEndTime(absl::Time end_time) const;
 
   void SetPendingFinalStatus(crane::grpc::JobStatus pending_final_status);
   std::optional<crane::grpc::JobStatus> PendingFinalStatus() const {
@@ -1170,6 +1169,7 @@ struct JobInCtld {
   // does not count toward the execution timeout (matching Slurm behavior).
   // Persisted to the database via RuntimeAttr.
   absl::Time suspend_time{absl::InfinitePast()};
+  absl::Time last_step_end_time{absl::InfinitePast()};
 
   bool array_parent_started{false};
 
@@ -1269,6 +1269,10 @@ struct JobInCtld {
   void SetEndTimeByUnixSecond(uint64_t val);
   absl::Time const& EndTime() const { return end_time; }
   int64_t EndTimeInUnixSecond() const { return ToUnixSeconds(end_time); }
+  void RecordStepEndTime(absl::Time end_time);
+  [[nodiscard]] absl::Time LastStepEndTime() const {
+    return last_step_end_time;
+  }
 
   void SetSuspendTime(absl::Time const& val);
   absl::Time const& SuspendTime() const { return suspend_time; }

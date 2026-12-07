@@ -1806,53 +1806,66 @@ TEST(CtldStepStateMachineTest,
 }
 
 TEST(CtldStepStateMachineTest, RetainsDaemonCheckpointUntilLastPeerFinishes) {
-  for (bool daemon_archived : {false, true}) {
-    SCOPED_TRACE(::testing::Message()
-                 << "first Mongo step insert succeeded=" << daemon_archived);
-    Ctld::JobInCtld job{};
-    job.type = crane::grpc::Batch;
-    job.SetJobId(54);
-    job.SetStatus(crane::grpc::Running);
-    job.SetPrimaryStepStatus(crane::grpc::Failed);
-    job.SetPrimaryStepExitCode(7);
-    job.SetDaemonStep(MakeDaemonStep(&job, {"node-a"}));
-    auto* daemon = job.DaemonStep();
-    daemon->SetStepDbId(21);
-    daemon->SetStatus(crane::grpc::Completing);
-    auto peer = std::make_unique<Ctld::CommonStepInCtld>();
-    peer->type = crane::grpc::Interactive;
-    peer->job_id = job.JobId();
-    peer->SetStepType(crane::grpc::COMMON);
-    peer->SetStepId(2);
-    peer->SetStepDbId(22);
-    peer->SetExecutionNodes({"node-a"});
-    peer->SetRunningNodes({"node-a"});
-    peer->SetPendingFinalStatus(crane::grpc::Invalid);
-    peer->SetStatus(crane::grpc::Completing);
-    job.AddStep(std::move(peer));
+  struct TimingCase {
+    int64_t daemon_end;
+    int64_t peer_end;
+  };
+  for (const auto& timing : {TimingCase{100, 101}, TimingCase{1090, 1080}}) {
+    for (bool daemon_archived : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "daemon_end=" << timing.daemon_end
+                   << " peer_end=" << timing.peer_end
+                   << " first Mongo step insert succeeded=" << daemon_archived);
+      Ctld::JobInCtld job{};
+      job.type = crane::grpc::Batch;
+      job.SetJobId(54);
+      job.SetStatus(crane::grpc::Running);
+      job.SetPrimaryStepStatus(crane::grpc::Failed);
+      job.SetPrimaryStepExitCode(7);
+      job.SetDaemonStep(MakeDaemonStep(&job, {"node-a"}));
+      auto* daemon = job.DaemonStep();
+      daemon->SetStepDbId(21);
+      daemon->SetStatus(crane::grpc::Completing);
+      auto peer = std::make_unique<Ctld::CommonStepInCtld>();
+      peer->type = crane::grpc::Interactive;
+      peer->job_id = job.JobId();
+      peer->SetStepType(crane::grpc::COMMON);
+      peer->SetStepId(2);
+      peer->SetStepDbId(22);
+      peer->SetExecutionNodes({"node-a"});
+      peer->SetRunningNodes({"node-a"});
+      peer->SetPendingFinalStatus(crane::grpc::Invalid);
+      peer->SetStatus(crane::grpc::Completing);
+      job.AddStep(std::move(peer));
 
-    {
-      Ctld::StepStatusChangeContext batch;
-      EXPECT_FALSE(daemon->StepStatusChange(
-          crane::grpc::Completed, 0, "", "node-a", TimestampAt(100), &batch));
-      ASSERT_TRUE(batch.step_raw_ptrs.contains(daemon));
-      EXPECT_TRUE(batch.FinishStepArchive(daemon_archived, true).empty());
+      {
+        Ctld::StepStatusChangeContext batch;
+        EXPECT_FALSE(
+            daemon->StepStatusChange(crane::grpc::Completed, 0, "", "node-a",
+                                     TimestampAt(timing.daemon_end), &batch));
+        ASSERT_TRUE(batch.step_raw_ptrs.contains(daemon));
+        EXPECT_TRUE(batch.FinishStepArchive(daemon_archived, true).empty());
+      }
+      Ctld::StepStatusChangeContext last_batch;
+      const auto result = job.GetStep(2)->StepStatusChange(
+          crane::grpc::Completed, 0, "", "node-a", TimestampAt(timing.peer_end),
+          &last_batch);
+      ASSERT_TRUE(result);
+      EXPECT_EQ(result->first, crane::grpc::Failed);
+      EXPECT_EQ(result->second, 7U);
+      EXPECT_EQ(
+          job.LastStepEndTime(),
+          absl::FromUnixSeconds(std::max(timing.daemon_end, timing.peer_end)));
+      last_batch.job_raw_ptrs.insert(&job);
+      ASSERT_FALSE(last_batch.step_raw_ptrs.contains(daemon));
+      EXPECT_TRUE(last_batch.FinishStepArchive(true, false).empty());
+      auto ids = last_batch.FinishStepArchive(true, true);
+      std::ranges::sort(ids);
+      if (daemon_archived)
+        EXPECT_EQ(ids, (std::vector<Ctld::step_db_id_t>{21, 22}));
+      else
+        EXPECT_EQ(ids, (std::vector<Ctld::step_db_id_t>{22}));
     }
-    Ctld::StepStatusChangeContext last_batch;
-    const auto result = job.GetStep(2)->StepStatusChange(
-        crane::grpc::Completed, 0, "", "node-a", TimestampAt(101), &last_batch);
-    ASSERT_TRUE(result);
-    EXPECT_EQ(result->first, crane::grpc::Failed);
-    EXPECT_EQ(result->second, 7U);
-    last_batch.job_raw_ptrs.insert(&job);
-    ASSERT_FALSE(last_batch.step_raw_ptrs.contains(daemon));
-    EXPECT_TRUE(last_batch.FinishStepArchive(true, false).empty());
-    auto ids = last_batch.FinishStepArchive(true, true);
-    std::ranges::sort(ids);
-    if (daemon_archived)
-      EXPECT_EQ(ids, (std::vector<Ctld::step_db_id_t>{21, 22}));
-    else
-      EXPECT_EQ(ids, (std::vector<Ctld::step_db_id_t>{22}));
   }
 }
 

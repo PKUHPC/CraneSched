@@ -1377,7 +1377,7 @@ class JobScheduler {
       crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
       google::protobuf::Timestamp timestamp,
       std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
-      bool mpi_failure = false);
+      bool mpi_failure = false, bool clamp_to_expected_end = false);
 
   void StepCompletingAndStatusChangeAsync(
       job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
@@ -1913,8 +1913,10 @@ class JobScheduler {
     std::optional<crane::grpc::JobStatus> final_status{std::nullopt};
     bool mpi_cancel{false};
     bool mpi_failure{false};
+    bool clamp_to_expected_end{false};
     std::optional<std::pair<crane::grpc::JobStatus, uint32_t>> ApplyTo(
-        CommonStepInCtld& step, StepStatusChangeContext& context) const;
+        CommonStepInCtld& step, StepStatusChangeContext& context,
+        const google::protobuf::Timestamp& effective_timestamp) const;
   };
 
   void QueueMpiCancellation_(const CommonStepInCtld& step);

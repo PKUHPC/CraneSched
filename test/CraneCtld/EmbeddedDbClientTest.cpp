@@ -228,7 +228,7 @@ TEST_F(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
   job->SetFieldsByJobToCtld(job->JobToCtld());
   job->SetCranedIds({"n1"});
   job->SetPrimaryStepStatus(Invalid);
-  job->SetEndTimeByUnixSecond(1000);
+  job->SetEndTimeByUnixSecond(101);
   ASSERT_TRUE(db->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
   auto daemon = MakeStep(job.get(), "daemon");
   daemon->SetStepType(DAEMON);
