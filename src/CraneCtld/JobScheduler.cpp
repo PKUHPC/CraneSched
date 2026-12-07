@@ -1833,6 +1833,8 @@ void JobScheduler::ScheduleThread_() {
         launch_job->SetTaskNodeList(job_in_scheduler->craned_id_to_task_num);
         launch_job->SetStepResAvail(job_in_scheduler->allocated_res);
         launch_job->SetAllocatedRes(std::move(job_in_scheduler->allocated_res));
+        launch_job->SetAffinityManagers(
+            std::move(job_in_scheduler->node_affinities));
         launch_job->SetActualLicenses(
             std::move(job_in_scheduler->actual_licenses));
         launch_job->allocated_res_view.SetToZero();
@@ -8028,6 +8030,7 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
         resources_to_release) const {
   ResourceV3 allocated_res;
   ResourceV3 resv_allocated_res;
+  JobInCtld::NodeAffinityMap node_affinities;
   for (const auto& [craned_id, planned_res] : job->planned_res) {
     const auto* node = m_node_selector_->GetNodeState(craned_id);
     const auto* node_state = node->PhysicalNode();
@@ -8064,10 +8067,16 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
     allocated_res.AddResourceInNode(craned_id, feasible_res);
     if (node->part_node_state)
       resv_allocated_res.AddResourceInNode(craned_id, feasible_res);
+    const auto& cpu_numa_map = affinity.GetCpuNumaMap();
+    const auto& cpu_ids = feasible_res.GetCpuSet().core_ids;
+    if (cpu_ids.size() > 1 && cpu_numa_map && !cpu_numa_map->empty())
+      node_affinities.emplace(
+          craned_id, std::make_unique<AffinityManager>(cpu_numa_map, cpu_ids));
   }
 
   job->allocated_res = std::move(allocated_res);
   job->resv_allocated_res = std::move(resv_allocated_res);
+  job->node_affinities = std::move(node_affinities);
   return true;
 }
 

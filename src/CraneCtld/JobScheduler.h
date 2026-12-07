@@ -227,6 +227,7 @@ struct PdJobInScheduler {
   NodeResourceViewMap planned_res;
   ResourceV3 allocated_res;
   ResourceV3 resv_allocated_res;
+  JobInCtld::NodeAffinityMap node_affinities;
   std::vector<CranedId> craned_ids;
   std::vector<std::variant<PdJobInScheduler*, RnJobInScheduler*>>
       preempted_jobs;

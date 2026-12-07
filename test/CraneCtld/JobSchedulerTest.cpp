@@ -84,6 +84,18 @@ TEST(SchedulerAlgoTest, PreemptionTrialMatchesCommittedNumaRelease) {
   scheduler.UpdateNodeSelectorWithScheduledJob(at(100), &pending);
   EXPECT_EQ(node.affinity_manager.SelectCpus(1), (std::set<uint32_t>{3}));
   EXPECT_EQ(node.res_avail_v3.GetCpuSet().core_ids, (std::set<uint32_t>{3}));
+
+  ASSERT_TRUE(pending.node_affinities.contains("n1"));
+  const auto* prepared = pending.node_affinities.at("n1").get();
+  EXPECT_EQ(prepared->GetCpuNumaMap(), node.affinity_manager.GetCpuNumaMap());
+  JobInCtld launched;
+  launched.SetStepResAvail(pending.allocated_res);
+  launched.SetAllocatedRes(ResourceV3(pending.allocated_res));
+  launched.SetAffinityManagers(std::move(pending.node_affinities));
+  EXPECT_EQ(launched.GetAffinityManager("n1"), prepared);
+  EXPECT_EQ(prepared->SelectCpus(3),
+            launched.AllocatedRes().At("n1").GetCpuSet().core_ids);
+  EXPECT_EQ(prepared->SelectCpus(2), (std::set<uint32_t>{0, 2}));
 }
 
 }  // namespace Ctld
@@ -181,12 +193,159 @@ class JobSchedulerTest : public ::testing::Test {
     return Ctld::JobScheduler::CheckStepValidity(step);
   }
 
+  static std::shared_ptr<const CpuNumaMap> NumaTopology() {
+    std::vector<NumaNodeInfo> topology(2);
+    topology[0].numa_id = 0;
+    topology[0].cpu_ids = {0, 2};
+    topology[1].numa_id = 1;
+    topology[1].cpu_ids = {1, 3};
+    return AffinityManager::BuildCpuNumaMap(topology);
+  }
+
+  crane::grpc::StepToCtld CpuStepRequest() {
+    auto request = Request(1, 1, 2);
+    request.clear_mem_per_node();
+    request.set_mem_per_cpu(kMemPerCpu);
+    return request;
+  }
+
   Ctld::JobInCtld job_;
 
  private:
   decltype(g_config.Partitions) original_partitions_;
   decltype(g_config.Nodes) original_nodes_;
 };
+
+TEST_F(JobSchedulerTest, TasksPreferNumaDomainsAndReuseReleasedCpus) {
+  job_.InitAffinityManager("node0", NumaTopology());
+  for (step_id_t id = 1; id <= 3; ++id) {
+    auto step = MakeStep(CpuStepRequest(), id);
+    ASSERT_TRUE(Admit(step.get()).has_value());
+    job_.AddStep(std::move(step));
+  }
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 2);
+  ASSERT_EQ(scheduled.size(), 2);
+  EXPECT_EQ(scheduled[0]->task_res_map.at(0).GetCpuSet().core_ids,
+            (std::set<uint32_t>{0, 2}));
+  EXPECT_EQ(scheduled[1]->task_res_map.at(0).GetCpuSet().core_ids,
+            (std::set<uint32_t>{1, 3}));
+  EXPECT_TRUE(job_.StepResAvail().At("node0").GetCpuSet().core_ids.empty());
+
+  auto released = job_.EraseStep(1);
+  ASSERT_NE(released, nullptr);
+  scheduled.clear();
+  ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 1);
+  ASSERT_EQ(scheduled.size(), 1);
+  EXPECT_EQ(scheduled.front()->StepId(), 3);
+  EXPECT_EQ(scheduled.front()->task_res_map.at(0).GetCpuSet().core_ids,
+            released->AllocatedRes().At("node0").GetCpuSet().core_ids);
+  EXPECT_EQ(job_.StepResAvail().At("node0").GetMemoryBytes(), 0);
+}
+
+TEST_F(JobSchedulerTest, PrimaryTasksUseTheSameNumaSelection) {
+  job_.InitAffinityManager("node0", NumaTopology());
+  auto request = job_.JobToCtld();
+  request.set_type(crane::grpc::Interactive);
+  request.mutable_interactive_meta()->set_interactive_type(crane::grpc::Crun);
+  request.set_ntasks(2);
+  request.set_ntasks_per_node(2);
+  request.set_cpus_per_task(2);
+  job_.SetFieldsByJobToCtld(request);
+  job_.meta.emplace<Ctld::InteractiveMeta>().interactive_type =
+      crane::grpc::Crun;
+  job_.ntasks_per_node_min = 2;
+  job_.ntasks_per_node_max = 2;
+  job_.executing_craned_ids = {"node0"};
+  Ctld::CommonStepInCtld primary;
+  primary.InitPrimaryStepFromJob(job_);
+  ASSERT_EQ(primary.task_res_map.size(), 2);
+  EXPECT_EQ(primary.task_res_map.at(0).GetCpuSet().core_ids,
+            (std::set<uint32_t>{0, 2}));
+  EXPECT_EQ(primary.task_res_map.at(1).GetCpuSet().core_ids,
+            (std::set<uint32_t>{1, 3}));
+  EXPECT_EQ(job_.StepResAvail().At("node0").GetCpuSet().cpu_count, cpu_t{0});
+}
+
+TEST_F(JobSchedulerTest,
+       ExplicitAffinityInitializationUsesRemainingAllocation) {
+  EXPECT_EQ(job_.GetAffinityManager("node0"), nullptr);
+  ResourceInNodeV3 used;
+  used.GetCpuSet().cpu_count = cpu_t{1};
+  used.GetCpuSet().core_ids = {0};
+  job_.AllocateStepResource("node0", used);
+  const auto topology = NumaTopology();
+  job_.InitAffinityManager("node0", topology);
+  auto* affinity = job_.GetAffinityManager("node0");
+  ASSERT_NE(affinity, nullptr);
+  EXPECT_EQ(affinity->SelectCpus(2), (std::set<uint32_t>{1, 3}));
+  EXPECT_EQ(affinity->SelectCpus(3), (std::set<uint32_t>{1, 2, 3}));
+  job_.InitAffinityManager("node0", std::make_shared<const CpuNumaMap>(
+                                        CpuNumaMap{{1, 0}, {2, 0}, {8, 1}}));
+  EXPECT_EQ(job_.GetAffinityManager("node0"), affinity);
+  EXPECT_EQ(affinity->GetCpuNumaMap(), topology);
+  EXPECT_EQ(job_.AllocatedRes().At("node0").GetCpuSet().core_ids,
+            (std::set<uint32_t>{0, 1, 2, 3}));
+  EXPECT_EQ(job_.AllocatedRes().At("node0").GetCpuSet().cpu_count, cpu_t{4});
+  EXPECT_EQ(job_.StepResAvail().At("node0").GetCpuSet().core_ids,
+            (std::set<uint32_t>{1, 2, 3}));
+  EXPECT_EQ(job_.StepResAvail().At("node0").GetCpuSet().cpu_count, cpu_t{3});
+  EXPECT_EQ(affinity->SelectCpus(3), (std::set<uint32_t>{1, 2, 3}));
+  EXPECT_EQ(affinity->SelectCpus(2), (std::set<uint32_t>{1, 3}));
+  used.GetCpuSet().core_ids = {1};
+  job_.AllocateStepResource("node0", used);
+  EXPECT_EQ(affinity->SelectCpus(1), (std::set<uint32_t>{2}));
+}
+
+TEST_F(JobSchedulerTest, SkipsAffinityForUnknownTopologyAndSmallAllocations) {
+  const auto topology = NumaTopology();
+  for (const auto cpu_count : {cpu_t{0.5}, cpu_t{1}, cpu_t{4}}) {
+    SCOPED_TRACE(static_cast<double>(cpu_count));
+    ResourceInNodeV3 resource;
+    resource.GetCpuSet().cpu_count = cpu_count;
+    if (cpu_count == cpu_t{1}) resource.GetCpuSet().core_ids = {3};
+    if (cpu_count == cpu_t{4}) resource.GetCpuSet().core_ids = {0, 1, 2, 3};
+    ResourceV3 allocation;
+    allocation.AddResourceInNode("node0", resource);
+    job_.SetStepResAvail(allocation);
+    job_.SetAllocatedRes(std::move(allocation));
+    job_.InitAffinityManager("node0",
+                             cpu_count == cpu_t{4} ? nullptr : topology);
+    EXPECT_EQ(job_.GetAffinityManager("node0"), nullptr);
+    ResourceView request;
+    request.SetCpuCount(std::min(cpu_count, cpu_t{2}));
+    ResourceInNodeV3 selected;
+    ASSERT_TRUE(request.GetFeasibleResourceInNode(
+        job_.StepResAvail().At("node0"), &selected,
+        job_.GetAffinityManager("node0")));
+    if (cpu_count == cpu_t{0.5})
+      EXPECT_TRUE(selected.GetCpuSet().core_ids.empty());
+    else if (cpu_count == cpu_t{1})
+      EXPECT_EQ(selected.GetCpuSet().core_ids, (std::set<uint32_t>{3}));
+    else
+      EXPECT_EQ(selected.GetCpuSet().core_ids, (std::set<uint32_t>{0, 1}));
+  }
+}
+
+TEST_F(JobSchedulerTest, RequeueClearsTheOldAllocationAndAffinity) {
+  job_.InitAffinityManager("node0", NumaTopology());
+  ASSERT_NE(job_.GetAffinityManager("node0"), nullptr);
+  job_.ResetForRequeue();
+  EXPECT_TRUE(job_.StepResAvail().EachNodeResMap().empty());
+  EXPECT_TRUE(job_.AllocatedRes().EachNodeResMap().empty());
+  ResourceV3 allocation;
+  ResourceInNodeV3 resource;
+  resource.GetCpuSet().cpu_count = cpu_t{2};
+  resource.GetCpuSet().core_ids = {1, 3};
+  allocation.AddResourceInNode("node0", resource);
+  job_.SetStepResAvail(allocation);
+  job_.SetAllocatedRes(std::move(allocation));
+  EXPECT_EQ(job_.GetAffinityManager("node0"), nullptr);
+  job_.InitAffinityManager("node0", NumaTopology());
+  ASSERT_NE(job_.GetAffinityManager("node0"), nullptr);
+  EXPECT_EQ(job_.GetAffinityManager("node0")->SelectCpus(2),
+            (std::set<uint32_t>{1, 3}));
+}
 
 TEST_F(JobSchedulerTest, OnlyRestorablePeersKeepFinishedAllocationRunning) {
   using namespace crane::grpc;
