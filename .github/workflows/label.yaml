@@ -14,7 +14,10 @@ permissions:
 jobs:
   manage-labels:
     runs-on: ubuntu-latest
-    if: github.event.action != 'edited'
+    if: github.event.action != 'edited' || github.event.changes.base != null
+    concurrency:
+      group: pr-labels-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     permissions:
       issues: write
       pull-requests: write
@@ -44,7 +47,7 @@ jobs:
             const paths = files.flatMap((file) =>
               file.previous_filename ? [file.filename, file.previous_filename] : [file.filename]
             );
-            const complete = pr.changed_files <= files.length;
+            const complete = files.length < 3000;
             const isDocsOnly = complete && paths.length > 0 && paths.every(isDocsPath);
 
             console.log(`PR #${prNumber}: ${paths.length} path(s), isDocsOnly=${isDocsOnly}`);
