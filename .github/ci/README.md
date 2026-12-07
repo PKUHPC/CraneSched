@@ -20,11 +20,12 @@ Triggers, path filters, concurrency groups, inputs, and job topology are defined
 
 - `harness_ref` (when blank) is resolved by the runner launcher: matching product branch first,
   then `master`.
+- To upgrade the Dev image for all self-hosted jobs, update the `&dev_image` digest in
+  [ci.yaml](../workflows/ci.yaml). The build job's `CI_TEST_TARGET` sets the Test image push target.
 - Integration live logs stream per-shard progress; the `CI Result` summary renders case counts and
   failed case IDs (older suite revisions report aggregate counts only).
 - Repository variables and secrets:
-  - `CRANE_CI_DEV_IMAGE` (pinned Dev digest for self-hosted jobs), `CRANE_CI_TEST_IMAGE` (Test
-    image push target), `CRANE_CI_GOPROXY` (optional Go module proxy override).
+  - `CRANE_CI_GOPROXY` (optional Go module proxy override).
   - `HTTPS_PROXY` (optional secret used only during CMake dependency downloads; compilation and
     native tests run without proxy variables).
   - `CCREPO_URL`, `CCREPO_USERNAME`, `CCREPO_PASSWORD` (RPM repository upload credentials).

@@ -92,11 +92,11 @@ jobs:
       asset_dir: ${{ steps.prepare.outputs.asset_dir }}
     runs-on: crane-build
     container:
-      image: ${{ vars.CRANE_CI_DEV_IMAGE }}
+      image: &dev_image 192.168.2.16:30003/cranesched/crane-dev@sha256:71349600e36a62740fe70225f1b7406c53601716a1ba4b5ee2a656290b85ec48
 
     env:
-      CI_DEV_IMAGE: ${{ vars.CRANE_CI_DEV_IMAGE }}
-      CI_TEST_TARGET: ${{ vars.CRANE_CI_TEST_IMAGE }}
+      CI_DEV_IMAGE: *dev_image
+      CI_TEST_TARGET: 192.168.2.16:30003/cranesched/crane-test:ci-build
       GOPROXY: ${{ vars.CRANE_CI_GOPROXY || 'https://goproxy.cn,direct' }}
       GOWORK: 'off'
     steps:
@@ -173,7 +173,7 @@ jobs:
     runs-on: crane-ci
     timeout-minutes: 180
     container:
-      image: ${{ vars.CRANE_CI_DEV_IMAGE }}
+      image: *dev_image
     outputs:
       complete: ${{ steps.integration.outputs.complete }}
       expected: ${{ steps.integration.outputs.expected }}
@@ -200,7 +200,7 @@ jobs:
     runs-on: crane-ci
     timeout-minutes: 20
     container:
-      image: ${{ vars.CRANE_CI_DEV_IMAGE }}
+      image: *dev_image
     env:
       PACKAGE_DIR: ${{ needs.build.outputs.rpm_dir }}
       NEXUS_URL: ${{ secrets.CCREPO_URL }}
