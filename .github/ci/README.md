@@ -2,10 +2,11 @@
 
 Ready pull requests targeting `master` check their changed paths against `on.push.paths-ignore`
 in the [CI workflow](../workflows/ci.yaml) when opened, reopened, updated or marked ready for
-review. Changes outside those ignored paths run formatting, native tests, the RPM build and full
-integration tests. Changes limited to ignored paths — documentation, `.github/workflows/pages.yaml`,
-`.github/workflows/label.yaml`, and `.coderabbit.yaml` — skip build and integration jobs while
-still reporting a passing `CI Result`. Draft PR events skip all jobs. Merge queue entries run the
+review. A newer pull request event for the same pull request cancels any previous in-progress or
+queued run for that pull request. Changes outside those ignored paths run formatting, native tests,
+the RPM build and full integration tests. Changes limited to ignored paths — documentation,
+`.github/workflows/pages.yaml`, `.github/workflows/label.yaml`, and `.coderabbit.yaml` — skip build
+and integration jobs while still reporting a passing `CI Result`. Draft PR events skip all jobs. Merge queue entries run the
 same scope check and checks on the queue candidate. The required `CI Result` check reports the
 outcome across all events. A push to `master` that only changes ignored paths does not trigger the
 workflow; otherwise it runs on the landed commit and automatically uploads its RPMs after a

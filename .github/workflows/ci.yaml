@@ -35,9 +35,9 @@ on:
         default: false
         type: boolean
 
-# Only master pushes share a group. Other events keep their own run ID.
+# Master pushes and pull requests cancel superseded runs; other events keep their own run ID.
 concurrency:
-  group: crane-product-ci-${{ github.event_name == 'push' && 'master-push' || github.run_id }}
+  group: crane-product-ci-${{ github.event_name == 'push' && 'master-push' || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)) || github.run_id }}
   cancel-in-progress: true
 
 permissions:
