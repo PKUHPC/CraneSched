@@ -1410,6 +1410,10 @@ class JobScheduler {
   void QueryRnJobOnCtldForNodeConfig(const CranedId& craned_id,
                                      crane::grpc::ConfigureCranedRequest* req);
 
+  void InitMissingJobAffinitiesAsync(
+      const CranedId& craned_id,
+      std::shared_ptr<const CpuNumaMap> cpu_numa_map);
+
   void TerminateStepsOnOtherNodes(
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
       const CranedId& excluded_node);
@@ -1750,6 +1754,9 @@ class JobScheduler {
 
   std::thread m_step_schedule_thread_;
   void StepScheduleThread_();
+  using JobAffinityInitQueueElem =
+      std::pair<CranedId, std::shared_ptr<const CpuNumaMap>>;
+  ConcurrentQueue<JobAffinityInitQueueElem> m_job_affinity_init_queue_;
 
   std::thread m_job_release_thread_;
   void ReleaseJobThread_(const std::shared_ptr<uvw::loop>& uvw_loop);

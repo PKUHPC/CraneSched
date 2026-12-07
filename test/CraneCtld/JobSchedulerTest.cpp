@@ -209,6 +209,13 @@ class JobSchedulerTest : public ::testing::Test {
     return request;
   }
 
+  static crane::grpc::StepInEmbeddedDb SaveStep(const Ctld::StepInCtld& step) {
+    crane::grpc::StepInEmbeddedDb record;
+    *record.mutable_step_to_ctld() = step.StepToCtld();
+    *record.mutable_runtime_attr() = step.RuntimeAttr();
+    return record;
+  }
+
   Ctld::JobInCtld job_;
 
  private:
@@ -345,6 +352,235 @@ TEST_F(JobSchedulerTest, RequeueClearsTheOldAllocationAndAffinity) {
   ASSERT_NE(job_.GetAffinityManager("node0"), nullptr);
   EXPECT_EQ(job_.GetAffinityManager("node0")->SelectCpus(2),
             (std::set<uint32_t>{1, 3}));
+}
+
+TEST_F(JobSchedulerTest, ExclusivePrimaryPersistsOnlyItsConsumedResources) {
+  job_.InitAffinityManager("node0", NumaTopology());
+  auto request = job_.JobToCtld();
+  request.set_type(crane::grpc::Container);
+  request.mutable_pod_meta()->set_userns(true);
+  request.mutable_container_meta();
+  request.set_exclusive(true);
+  request.set_ntasks(1);
+  request.set_ntasks_per_node(1);
+  request.set_cpus_per_task(2);
+  request.clear_mem_per_node();
+  request.set_mem_per_cpu(kMemPerCpu);
+  job_.SetFieldsByJobToCtld(request);
+  job_.SetReqTotalResView(job_.req_task_res_view);
+  job_.ntasks_per_node_min = 1;
+  job_.executing_craned_ids = {"node0"};
+  job_.SetStatus(crane::grpc::Running);
+  Ctld::CommonStepInCtld primary;
+  primary.InitPrimaryStepFromJob(job_);
+  primary.SetStepId(Ctld::kPrimaryStepId);
+  ASSERT_EQ(primary.AllocatedRes().At("node0").GetCpuSet().core_ids,
+            (std::set<uint32_t>{0, 2}));
+  EXPECT_EQ(primary.AllocatedRes().At("node0").GetMemoryBytes(),
+            2 * kMemPerCpu);
+  EXPECT_EQ(job_.AllocatedRes().At("node0").GetCpuSet().cpu_count, cpu_t{4});
+
+  auto peer = MakeStep(CpuStepRequest(), 2);
+  ASSERT_TRUE(Admit(peer.get()).has_value());
+  job_.AddStep(std::move(peer));
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 1);
+  ASSERT_EQ(scheduled.size(), 1);
+  EXPECT_EQ(scheduled.front()->AllocatedRes().At("node0").GetCpuSet().core_ids,
+            (std::set<uint32_t>{1, 3}));
+
+  for (bool reverse : {false, true}) {
+    std::vector<crane::grpc::StepInEmbeddedDb> records{
+        SaveStep(primary), SaveStep(*scheduled.front())};
+    if (reverse) std::ranges::reverse(records);
+    Ctld::JobInCtld recovered;
+    recovered.SetFieldsByJobToCtld(job_.JobToCtld());
+    recovered.SetFieldsByRuntimeAttrOfJob(job_.RuntimeAttr());
+    recovered.SetReqTotalResView(job_.req_total_res_view);
+    std::vector<Ctld::step_db_id_t> rejected;
+    Ctld::JobScheduler::RecoverJobSteps(recovered, records, rejected);
+    ASSERT_TRUE(rejected.empty());
+    ASSERT_NE(recovered.PrimaryStep(), nullptr);
+    ASSERT_NE(recovered.GetStep(2), nullptr);
+    EXPECT_TRUE(recovered.StepResAvail().At("node0").IsZero());
+    const auto& primary_res =
+        recovered.PrimaryStep()->AllocatedRes().At("node0");
+    EXPECT_EQ(primary_res.GetCpuSet().core_ids, (std::set<uint32_t>{0, 2}));
+    recovered.EraseStep(2);
+    EXPECT_EQ(recovered.StepResAvail().At("node0").GetCpuSet().core_ids,
+              (std::set<uint32_t>{1, 3}));
+  }
+}
+
+TEST_F(JobSchedulerTest, RecoveryRetainsResourcesUntilTheStepIsReleased) {
+  job_.InitAffinityManager("node0", NumaTopology());
+  auto step = MakeStep(CpuStepRequest());
+  ASSERT_TRUE(Admit(step.get()).has_value());
+  job_.AddStep(std::move(step));
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 1);
+  ASSERT_EQ(scheduled.size(), 1);
+  job_.SetStatus(crane::grpc::Running);
+  job_.SetPrimaryStepStatus(crane::grpc::Running);
+
+  for (const auto status : {crane::grpc::Configuring, crane::grpc::Running,
+                            crane::grpc::Completing}) {
+    SCOPED_TRACE(status);
+    scheduled.front()->SetStatus(status);
+    auto conflicting = SaveStep(*scheduled.front());
+    conflicting.mutable_runtime_attr()->set_step_id(3);
+    conflicting.mutable_runtime_attr()->set_step_db_id(43);
+    std::vector<crane::grpc::StepInEmbeddedDb> records{
+        SaveStep(*scheduled.front()), conflicting};
+    Ctld::JobInCtld recovered;
+    recovered.SetFieldsByJobToCtld(job_.JobToCtld());
+    recovered.SetFieldsByRuntimeAttrOfJob(job_.RuntimeAttr());
+    recovered.SetReqTotalResView(job_.req_total_res_view);
+    std::vector<Ctld::step_db_id_t> rejected;
+    Ctld::JobScheduler::RecoverJobSteps(recovered, records, rejected);
+    EXPECT_EQ(recovered.GetAffinityManager("node0"), nullptr);
+    recovered.InitAffinityManager("node0", NumaTopology());
+    EXPECT_EQ(rejected, (std::vector<Ctld::step_db_id_t>{43}));
+    EXPECT_EQ(recovered.GetStep(3), nullptr);
+    ASSERT_NE(recovered.GetStep(1), nullptr);
+    EXPECT_EQ(recovered.GetStep(1)->Status(), status);
+    EXPECT_EQ(
+        recovered.GetStep(1)->AllocatedRes().At("node0").GetCpuSet().core_ids,
+        (std::set<uint32_t>{0, 2}));
+    EXPECT_EQ(recovered.StepResAvail().At("node0").GetCpuSet().core_ids,
+              (std::set<uint32_t>{1, 3}));
+    EXPECT_EQ(recovered.StepResAvail().At("node0").GetMemoryBytes(),
+              2 * kMemPerCpu);
+
+    auto next = MakeStep(CpuStepRequest(), 2);
+    next->job = &recovered;
+    ASSERT_TRUE(Admit(next.get()).has_value());
+    recovered.AddStep(std::move(next));
+    std::vector<Ctld::CommonStepInCtld*> new_steps;
+    ASSERT_EQ(recovered.SchedulePendingSteps(&new_steps), 1);
+    ASSERT_EQ(new_steps.size(), 1);
+    EXPECT_EQ(new_steps.front()->StepId(), 2);
+    EXPECT_EQ(new_steps.front()->task_res_map.at(0).GetCpuSet().core_ids,
+              (std::set<uint32_t>{1, 3}));
+    recovered.EraseStep(1);
+    EXPECT_EQ(recovered.GetAffinityManager("node0")->SelectCpus(2),
+              (std::set<uint32_t>{0, 2}));
+    EXPECT_EQ(recovered.StepResAvail().At("node0").GetMemoryBytes(),
+              2 * kMemPerCpu);
+  }
+}
+
+TEST_F(JobSchedulerTest,
+       RecoveryDoesNotChargeOrchestrationOrExternalLaunchers) {
+  job_.executing_craned_ids = {"node0"};
+  Ctld::CommonStepInCtld primary;
+  primary.InitPrimaryStepFromJob(job_);
+  auto launcher_request = Request();
+  launcher_request.set_external_launcher(true);
+  auto launcher = MakeStep(launcher_request, 1);
+  ASSERT_TRUE(Admit(launcher.get()).has_value());
+  job_.AddStep(std::move(launcher));
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 1);
+  ASSERT_EQ(scheduled.size(), 1);
+  auto terminal = SaveStep(*scheduled.front());
+  terminal.mutable_step_to_ctld()->set_external_launcher(false);
+  terminal.mutable_runtime_attr()->set_step_id(2);
+  terminal.mutable_runtime_attr()->set_status(crane::grpc::Completed);
+  auto pending = terminal;
+  pending.mutable_runtime_attr()->set_step_id(3);
+  pending.mutable_runtime_attr()->set_step_db_id(43);
+  pending.mutable_runtime_attr()->set_status(crane::grpc::Pending);
+  std::vector<crane::grpc::StepInEmbeddedDb> records{
+      SaveStep(primary), SaveStep(*scheduled.front()), terminal, pending};
+  Ctld::JobInCtld recovered;
+  recovered.SetFieldsByJobToCtld(job_.JobToCtld());
+  recovered.SetJobId(job_.JobId());
+  recovered.SetCranedIds({"node0"});
+  recovered.SetAllocatedRes(ResourceV3(job_.AllocatedRes()));
+  recovered.SetReqTotalResView(job_.req_total_res_view);
+  std::vector<Ctld::step_db_id_t> rejected;
+  Ctld::JobScheduler::RecoverJobSteps(recovered, records, rejected);
+  EXPECT_EQ(rejected, (std::vector<Ctld::step_db_id_t>{43}));
+  ASSERT_NE(recovered.PrimaryStep(), nullptr);
+  ASSERT_NE(recovered.GetStep(1), nullptr);
+  EXPECT_EQ(recovered.StepResAvail().At("node0").GetCpuSet().core_ids,
+            (std::set<uint32_t>{0, 1, 2, 3}));
+  EXPECT_EQ(recovered.StepResAvail().At("node0").GetMemoryBytes(),
+            kJobMemPerNode);
+  recovered.EraseStep(1);
+  EXPECT_EQ(recovered.StepResAvail().At("node0").GetCpuSet().cpu_count,
+            cpu_t{4});
+  std::vector<Ctld::CommonStepInCtld*> new_steps;
+  EXPECT_EQ(recovered.SchedulePendingSteps(&new_steps), 0);
+  EXPECT_TRUE(new_steps.empty());
+}
+
+TEST_F(JobSchedulerTest,
+       RecoveryRejectsInvalidAllocationsWithoutPartialCharges) {
+  SetJobAllocation(2);
+  auto job_allocation = job_.AllocatedRes();
+  for (auto& [node, res] : job_allocation.EachNodeResMap())
+    res.GetGres()["gpu"]["generic"].insert("/dev/gpu0");
+  job_.SetAllocatedRes(std::move(job_allocation));
+  auto request = Request(2, 2);
+  request.clear_mem_per_node();
+  request.set_mem_per_cpu(kMemPerCpu);
+  auto step = MakeStep(request);
+  ASSERT_TRUE(Admit(step.get()).has_value());
+  step->SetStepDbId(42);
+  step->SetStatus(crane::grpc::Running);
+  ResourceInNodeV3 used;
+  used.GetCpuSet().cpu_count = cpu_t{1};
+  used.GetCpuSet().core_ids = {0};
+  used.SetMemoryBytes(kMemPerCpu);
+  used.SetMemorySwBytes(kMemPerCpu);
+
+  for (const std::string node : {"node0", "node1"}) {
+    for (const std::string failure :
+         {"node", "cpus", "memory", "swap", "cpu_id", "cpu_count",
+          "negative_cpu", "gres"}) {
+      SCOPED_TRACE(node + ": " + failure);
+      ResourceV3 allocation;
+      allocation.AddResourceInNode("node0", used);
+      allocation.AddResourceInNode("node1", used);
+      auto& invalid = allocation.At(node);
+      if (failure == "node") {
+        allocation.AddResourceInNode("unknown", invalid);
+        allocation.EachNodeResMap().erase(node);
+      } else if (failure == "cpus") {
+        invalid.GetCpuSet().cpu_count = cpu_t{5};
+        invalid.GetCpuSet().core_ids = {0, 1, 2, 3, 4};
+      } else if (failure == "memory") {
+        invalid.SetMemoryBytes(kJobMemPerNode + 1);
+      } else if (failure == "swap") {
+        invalid.SetMemorySwBytes(kJobMemPerNode + 1);
+      } else if (failure == "cpu_id") {
+        invalid.GetCpuSet().core_ids = {99};
+      } else if (failure == "cpu_count") {
+        invalid.GetCpuSet().cpu_count = cpu_t{2};
+      } else if (failure == "negative_cpu") {
+        invalid.GetCpuSet().core_ids.clear();
+        invalid.GetCpuSet().cpu_count = cpu_t{-1};
+      } else {
+        invalid.GetGres()["gpu"]["generic"].insert("/dev/gpu1");
+      }
+      step->SetAllocatedRes(allocation);
+      std::vector<crane::grpc::StepInEmbeddedDb> records{SaveStep(*step)};
+      std::vector<Ctld::step_db_id_t> rejected;
+      Ctld::JobScheduler::RecoverJobSteps(job_, records, rejected);
+      EXPECT_EQ(rejected, (std::vector<Ctld::step_db_id_t>{42}));
+      EXPECT_TRUE(records.empty());
+      EXPECT_EQ(job_.GetStep(1), nullptr);
+      for (const auto& [id, expected] : job_.AllocatedRes().EachNodeResMap()) {
+        const auto& remaining = job_.StepResAvail().At(id);
+        EXPECT_TRUE(expected <= remaining);
+        EXPECT_TRUE(remaining <= expected);
+        EXPECT_EQ(remaining.GetCpuSet().core_ids,
+                  expected.GetCpuSet().core_ids);
+      }
+    }
+  }
 }
 
 TEST_F(JobSchedulerTest, OnlyRestorablePeersKeepFinishedAllocationRunning) {

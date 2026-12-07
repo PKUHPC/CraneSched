@@ -1321,7 +1321,8 @@ struct JobInCtld {
   void AddStep(std::unique_ptr<CommonStepInCtld>&& step) {
     CRANE_ASSERT(step->type != crane::grpc::JobType::Batch);
     step->job = this;
-    pending_step_ids_.push(step->StepId());
+    if (step->Status() == crane::grpc::Pending)
+      pending_step_ids_.push(step->StepId());
     m_steps_.emplace(step->StepId(), std::move(step));
   }
 
