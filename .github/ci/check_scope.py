@@ -8,7 +8,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-MAX_PR_FILES_PAGES = 30
 COMPARE_FILES_LIMIT = 300
 HTTP_RETRY_ATTEMPTS = 3
 
@@ -125,19 +124,6 @@ def collect_paths(file_entries):
     return paths
 
 
-def fetch_pr_paths(api_url, repo, pr_number, token):
-    paths = []
-    for page in range(1, MAX_PR_FILES_PAGES + 1):
-        url = f'{api_url}/repos/{repo}/pulls/{pr_number}/files?per_page=100&page={page}'
-        entries = github_get_json(url, token)
-        if not isinstance(entries, list):
-            raise ValueError('Unexpected pull request files payload')
-        paths.extend(collect_paths(entries))
-        if len(entries) < 100:
-            return paths, False
-    return paths, True
-
-
 def fetch_compare_paths(api_url, repo, base_sha, head_sha, token):
     spec = urllib.parse.quote(f'{base_sha}...{head_sha}', safe='.')
     url = f'{api_url}/repos/{repo}/compare/{spec}?per_page=1'
@@ -158,8 +144,8 @@ def decide_scope(paths, truncated, patterns):
     compiled = [glob_to_regex(pattern) for pattern in patterns]
     triggering = [path for path in paths if not is_ignored_path(path, compiled)]
     if triggering:
-        return True, f'Non-documentation change detected ({len(triggering)} path(s), e.g. {triggering[0]}).'
-    return False, f'Only ignored documentation or non-CI workflow files changed ({len(paths)} path(s)).'
+        return True, f'Change outside ignored paths detected ({len(triggering)} path(s), e.g. {triggering[0]}).'
+    return False, f'Only ignored documentation, non-CI workflow, or review config files changed ({len(paths)} path(s)).'
 
 
 def write_outputs(output_path, run_ci, reason):
@@ -187,13 +173,15 @@ def main():
     token = os.environ.get('GH_TOKEN', '')
 
     if event_name == 'pull_request':
-        pr_number = event['pull_request']['number']
-        paths, truncated = fetch_pr_paths(api_url, repo, pr_number, token)
+        pull_request = event['pull_request']
+        base_sha = pull_request['base']['sha']
+        head_sha = pull_request['head']['sha']
     else:
         merge_group = event['merge_group']
-        paths, truncated = fetch_compare_paths(
-            api_url, repo, merge_group['base_sha'], merge_group['head_sha'], token
-        )
+        base_sha = merge_group['base_sha']
+        head_sha = merge_group['head_sha']
+
+    paths, truncated = fetch_compare_paths(api_url, repo, base_sha, head_sha, token)
 
     run_ci, reason = decide_scope(paths, truncated, patterns)
     print(f'run_ci={str(run_ci).lower()}: {reason}', flush=True)

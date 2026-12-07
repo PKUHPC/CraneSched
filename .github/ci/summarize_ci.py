@@ -75,7 +75,7 @@ def main():
     if not success:
         raise SystemExit('A required phase failed, was cancelled, skipped or incomplete.')
     if skipped_for_scope:
-        print('Full CI skipped for documentation or non-CI workflow changes.')
+        print('Full CI skipped for ignored documentation, non-CI workflow, or review config changes.')
     else:
         print('All requested CI phases completed successfully.')
 

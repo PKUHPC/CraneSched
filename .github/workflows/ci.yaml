@@ -53,9 +53,6 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
     outputs:
       run_ci: ${{ steps.scope.outputs.run_ci }}
       reason: ${{ steps.scope.outputs.reason }}

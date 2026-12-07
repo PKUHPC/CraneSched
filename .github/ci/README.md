@@ -1,16 +1,18 @@
 # Build, Test and Publish
 
-Ready pull requests targeting `master` check whether any source, build, test or CI files changed
-when opened, reopened, updated or marked ready for review. When non-documentation files changed,
-they run formatting, native tests, the RPM build and full integration tests. Documentation-only
-changes skip build and integration jobs while still reporting a passing `CI Result`. Draft PR
-events skip all jobs. Merge queue entries run the same scope check and checks on the queue
-candidate. The required `CI Result` check reports the outcome across all events. A push to
-`master` ignores documentation-only updates; otherwise it runs the workflow on the landed commit
-and automatically uploads its RPMs after a successful build. A newer push to `master` cancels the
-previous master push run, including queued work. Publication and integration run in parallel.
-Manual runs always run full CI and upload RPMs only when requested. RPMs already uploaded when a
-run is cancelled remain in the package repository.
+Ready pull requests targeting `master` check their changed paths against `on.push.paths-ignore`
+in the [CI workflow](../workflows/ci.yaml) when opened, reopened, updated or marked ready for
+review. Changes outside those ignored paths run formatting, native tests, the RPM build and full
+integration tests. Changes limited to ignored paths — documentation, `.github/workflows/pages.yaml`,
+`.github/workflows/label.yaml`, and `.coderabbit.yaml` — skip build and integration jobs while
+still reporting a passing `CI Result`. Draft PR events skip all jobs. Merge queue entries run the
+same scope check and checks on the queue candidate. The required `CI Result` check reports the
+outcome across all events. A push to `master` that only changes ignored paths does not trigger the
+workflow; otherwise it runs on the landed commit and automatically uploads its RPMs after a
+successful build. A newer push to `master` that triggers this workflow cancels the previous master
+push run, including queued work; ignored pushes do not start a workflow and do not cancel an active
+run. Publication and integration run in parallel. Manual runs always run full CI and upload RPMs
+only when requested. RPMs already uploaded when a run is cancelled remain in the package repository.
 To retry the same workflow run, open its Actions page and choose **Re-run all jobs**.
 To select new inputs, use **Run workflow**. Fix formatting diagnostics locally using
 the repository’s C++ and proto styles.
@@ -39,7 +41,7 @@ compilation and native tests run without HTTP proxy variables. Publication requi
 
 | Script | Purpose |
 | --- | --- |
-| `check_scope.py` | Skip full CI for pull requests and merge groups that only change ignored documentation paths |
+| `check_scope.py` | Skip full CI for pull requests and merge groups that only change ignored documentation, non-CI workflow, or review config paths |
 | `build_product.sh` | Check, build, test and package the selected product revision |
 | `build_golden_tree.sh` | Produce a checked C++ build baseline |
 | `upload_packages.sh` | Upload this build's final RPMs |
