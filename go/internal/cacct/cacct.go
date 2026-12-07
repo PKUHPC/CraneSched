@@ -574,12 +574,24 @@ func finiteTimeLimitSeconds(limit *durationpb.Duration) (int64, bool) {
 	return seconds, true
 }
 
+func stepInheritsParentTimeLimit(step *protos.StepInfo) bool {
+	if step == nil {
+		return false
+	}
+	switch step.StepType {
+	case protos.StepType_DAEMON, protos.StepType_PRIMARY:
+		return true
+	default:
+		return false
+	}
+}
+
 // TimeLimit (l)
 func ProcessTimeLimit(item *JobOrStep) string {
 	if item == nil {
 		return "unlimited"
 	}
-	if item.isStep && item.stepInfo != nil {
+	if item.isStep && item.stepInfo != nil && !stepInheritsParentTimeLimit(item.stepInfo) {
 		if seconds, ok := finiteTimeLimitSeconds(item.stepInfo.TimeLimit); ok {
 			return util.SecondTimeFormat(seconds)
 		}
