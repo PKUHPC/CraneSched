@@ -80,6 +80,7 @@ struct Server::Impl : crane::grpc::mpi::pmi::Pmi::Service {
   uint32_t m_node_{};
   size_t m_local_size_{};
   std::vector<uint32_t> m_local_ranks_;
+  std::string m_local_rank_list_;
   std::map<uint32_t, std::unique_ptr<Client>> m_clients_;
   Fields m_pending_kvs_;
   Fields m_visible_kvs_;

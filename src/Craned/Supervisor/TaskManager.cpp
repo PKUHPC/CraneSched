@@ -3739,6 +3739,12 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
 
   if (m_step_.AllTaskFinished()) {
     m_step_.FinalizeOomStatus();
+    if (m_step_.mpi_runtime && m_step_.mpi_runtime->Failed() &&
+        status.final_status_on_termination == StepStatus::Completed) {
+      status.final_status_on_termination = StepStatus::Failed;
+      status.max_exit_code = ExitCode::EC_MPI_ERR;
+      status.final_reason_on_termination = "MPI runtime failure";
+    }
     DelTerminationTimer_();
     DelSignalTimers_();
     m_step_.StopCforedClient();

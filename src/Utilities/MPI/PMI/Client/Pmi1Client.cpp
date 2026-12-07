@@ -104,9 +104,12 @@ int Session::Initialize(int* spawned) {
     m_appnum_ = *appnum;
     if (const char* jobid = std::getenv("PMI_JOBID")) m_jobid_ = jobid;
     m_local_ranks_.clear();
-    // Slurm's public clique extensions describe actual local membership,
-    // not a contiguous rank interval. Crane already supplies this task list.
-    if (const char* text = std::getenv("SLURM_GTIDS")) {
+    // Prefer the step-scoped local rank list injected unconditionally by the
+    // PMI runtime, falling back to Crane/Slurm task-id lists for compatibility.
+    const char* text = std::getenv("CRANE_PMI_LOCAL_RANKS");
+    if (!text || *text == '\0') text = std::getenv("CRANE_GTIDS");
+    if (!text || *text == '\0') text = std::getenv("SLURM_GTIDS");
+    if (text && *text != '\0') {
       std::string_view remaining(text);
       while (!remaining.empty()) {
         auto end = remaining.find(',');

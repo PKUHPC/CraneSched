@@ -338,6 +338,7 @@ bool PmixServer::JobSet_() {
     }
     bc.Wait();
     PMIX_INFO_FREE(ns_info, info_list.size());
+    m_nspace_registered_ = true;
   }
 
   {

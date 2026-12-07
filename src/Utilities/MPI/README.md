@@ -25,7 +25,7 @@ installed `libpmi.so.0` and `libpmi2.so.0` ABIs and `crane/pmi1/pmi.h` /
 The PMI-1 client installs under `${libdir}/crane/pmi1`, separately from Slurm's
 libraries. It uses the inherited `PMI_FD` channel, supports singleton operation,
 KVS/commit/barrier, finalization, abort and actual local clique membership from
-`SLURM_GTIDS`. KVS puts reach the server immediately; the barrier publishes the
+`CRANE_PMI_LOCAL_RANKS` (falling back to `CRANE_GTIDS` / `SLURM_GTIDS`). KVS puts reach the server immediately; the barrier publishes the
 round. Dynamic process creation and name services return an unsupported result.
 Open MPI's `s1` plugin can link this standard C ABI directly; no replacement of
 the MPI SDK itself is needed. Select the private library directory explicitly.

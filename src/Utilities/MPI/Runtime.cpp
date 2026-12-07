@@ -30,10 +30,14 @@ namespace mpi {
 namespace {
 
 bool IsInheritedIdentityVariable(std::string_view name) {
-  static constexpr std::array<std::string_view, 12> kPmiIdentityVariables{
-      "PMI_FD",         "PMI_RANK",       "PMI_SIZE",  "PMI_JOBID",
-      "PMI_LOCAL_RANK", "PMI_LOCAL_SIZE", "PMI_PORT",  "PMI_SPAWNED",
-      "PMI_ID",         "PMIX_NAMESPACE", "PMIX_RANK", "PMIX_SERVER_URI"};
+  static constexpr std::array<std::string_view, 13> kPmiIdentityVariables{
+      "PMI_FD",         "PMI_RANK",
+      "PMI_SIZE",       "PMI_JOBID",
+      "PMI_LOCAL_RANK", "PMI_LOCAL_SIZE",
+      "PMI_PORT",       "PMI_SPAWNED",
+      "PMI_ID",         "CRANE_PMI_LOCAL_RANKS",
+      "PMIX_NAMESPACE", "PMIX_RANK",
+      "PMIX_SERVER_URI"};
   return std::ranges::any_of(
       kPmiIdentityVariables, [name](std::string_view prefix) {
         return name == prefix ||

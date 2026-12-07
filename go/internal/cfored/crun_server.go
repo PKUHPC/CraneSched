@@ -841,11 +841,14 @@ CforedCrunStateMachineLoop:
 							jobId, stepId)
 					}
 
+					ack := ctldReply.GetPayloadJobCompletionAck()
 					completionAckReply = &protos.StreamCrunReply{
 						Type: protos.StreamCrunReply_STEP_COMPLETION_ACK_REPLY,
 						Payload: &protos.StreamCrunReply_PayloadStepCompletionAckReply{
 							PayloadStepCompletionAckReply: &protos.StreamCrunReply_StepCompletionAckReply{
-								Ok: true,
+								Ok:       true,
+								Status:   ack.Status,
+								ExitCode: ack.ExitCode,
 							},
 						},
 					}

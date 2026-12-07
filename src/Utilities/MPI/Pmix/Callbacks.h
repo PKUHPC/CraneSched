@@ -24,6 +24,8 @@
 #  include <optional>
 #endif
 
+#include <optional>
+
 #include "Types.h"
 
 namespace pmix {
@@ -39,8 +41,8 @@ extern "C" void PmixApplicationCallback(pmix_status_t status,
 class PmixServerCallbacks {
  public:
   static pmix_server_module_t* Module();
-  static void RegisterEvents();
-  static void DeregisterEvents();
+  static std::optional<size_t> RegisterErrHandler();
+  static void DeregisterErrHandler(size_t ref);
 
   static int ClientConnected(const pmix_proc_t* proc, void* server_object,
                              pmix_op_cbfunc_t cbfunc, void* cbdata);
@@ -84,9 +86,6 @@ class PmixServerCallbacks {
                     void* cbdata);
 
   static void OpCb(pmix_status_t status, void* cbdata);
-
-  static std::optional<size_t> RegisterErrHandler();
-  static void DeregisterErrHandler(size_t ref);
 };
 
 #endif  // HAVE_PMIX

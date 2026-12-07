@@ -79,6 +79,7 @@ bool Server::Init(const mpi::Config& config, const crane::grpc::StepToD& step,
   s.m_node_ = it - step.nodelist().begin();
   s.m_local_size_ = 0;
   s.m_local_ranks_.resize(step.task_node_list_size());
+  s.m_local_rank_list_.clear();
   std::vector<uint32_t> node_task_counts(step.nodelist_size());
   uint32_t task_rank = 0;
   for (auto node : step.task_node_list()) {
@@ -86,6 +87,8 @@ bool Server::Init(const mpi::Config& config, const crane::grpc::StepToD& step,
     ++node_task_counts[node];
     if (node == s.m_node_) {
       s.m_local_ranks_[task_rank] = s.m_local_size_;
+      if (!s.m_local_rank_list_.empty()) s.m_local_rank_list_ += ',';
+      s.m_local_rank_list_ += std::to_string(task_rank);
       ++s.m_local_size_;
     }
     ++task_rank;
@@ -171,7 +174,8 @@ std::optional<mpi::LaunchInfo> Server::PrepareTask(uint32_t rank) {
                 {"PMI_SIZE", std::to_string(s.m_step_.task_node_list_size())},
                 {"PMI_JOBID", s.m_jobid_},
                 {"PMI_LOCAL_RANK", std::to_string(local_rank)},
-                {"PMI_LOCAL_SIZE", std::to_string(s.m_local_size_)}};
+                {"PMI_LOCAL_SIZE", std::to_string(s.m_local_size_)},
+                {"CRANE_PMI_LOCAL_RANKS", s.m_local_rank_list_}};
   s.Wake_();
   return launch;
 }
@@ -223,6 +227,11 @@ void Server::TaskExited(uint32_t rank) {
   auto it = s.m_clients_.find(rank);
   if (it != s.m_clients_.end() && !it->second->finalized)
     s.Fail_("rank exited before Finalize");
+}
+bool Server::Failed() const {
+  auto& s = *impl_;
+  std::lock_guard lock(s.m_mutex_);
+  return s.m_failed_;
 }
 std::string Server::Port() const { return impl_->m_port_; }
 
@@ -378,6 +387,10 @@ class PmiRuntime final : public mpi::Runtime {
     return m_server_.ReceivePeers(peers);
   }
   void TaskExited(uint32_t rank) override { m_server_.TaskExited(rank); }
+  bool Failed() const override {
+    return m_server_.Failed() ||
+           (m_step_client_ && m_step_client_->TerminationRequested());
+  }
 
  private:
   // The server joins its callbacks before the step client is destroyed.

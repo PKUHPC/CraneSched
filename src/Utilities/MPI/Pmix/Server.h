@@ -78,6 +78,10 @@ class PmixServer {
   static PmixServer* GetInstance() { return nullptr; }
 #endif
 
+  bool Failed() const {
+    return m_step_client_ && m_step_client_->TerminationRequested();
+  }
+
   std::chrono::seconds GetTimeout() const { return m_timeout_; }
 
   std::string GetFenceType() const { return m_step_info_.fence_type; }
@@ -101,6 +105,7 @@ class PmixServer {
   bool ConnInit_(const Config& config);
 
   bool PmixInit_();
+  void DeregisterErrHandler_();
 
   void DeregisterErrHandler_();
 
@@ -128,6 +133,7 @@ class PmixServer {
   // Set to true only after PMIx_server_init() succeeds; guards against
   // double-finalize when Init() fails mid-way and the destructor also runs.
   bool m_pmix_inited_{false};
+  bool m_nspace_registered_{false};
 
   std::thread m_uvw_thread_;
   std::shared_ptr<uvw::async_handle> m_shutdown_handle_;

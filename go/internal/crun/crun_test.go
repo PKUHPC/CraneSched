@@ -319,3 +319,72 @@ func TestCrunX11ForwardingContinuesAfterStdinEOF(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyStepCompletionAckPropagatesRuntimeFailure(t *testing.T) {
+	completed := protos.JobStatus_Completed
+	failed := protos.JobStatus_Failed
+	timedOut := protos.JobStatus_ExceedTimeLimit
+	oom := protos.JobStatus_OutOfMemory
+	deadline := protos.JobStatus_Deadline
+	cancelled := protos.JobStatus_Cancelled
+	zeroCode := uint32(0)
+	mpiErr := uint32(331)
+
+	t.Run("normal completed step exits 0", func(t *testing.T) {
+		m := &StateMachineOfCrun{}
+		m.applyStepCompletionAck(&protos.StreamCrunReply_StepCompletionAckReply{
+			Ok:       true,
+			Status:   &completed,
+			ExitCode: &zeroCode,
+		})
+		if err := m.resultError(); err != nil {
+			t.Fatalf("resultError() = %v, want nil", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		status *protos.JobStatus
+	}{
+		{"failed", &failed},
+		{"exceed_time_limit", &timedOut},
+		{"out_of_memory", &oom},
+		{"deadline", &deadline},
+		{"cancelled", &cancelled},
+	} {
+		t.Run("runtime "+tc.name+" overrides zero task exit", func(t *testing.T) {
+			m := &StateMachineOfCrun{}
+			m.applyStepCompletionAck(&protos.StreamCrunReply_StepCompletionAckReply{
+				Ok:       true,
+				Status:   tc.status,
+				ExitCode: &mpiErr,
+			})
+			var craneErr *util.CraneError
+			if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
+				t.Fatalf("resultError() = %v, want CraneError(%d)", err, util.ErrorBackend)
+			}
+		})
+	}
+
+	t.Run("preserves non-zero task exit code on failed step", func(t *testing.T) {
+		m := &StateMachineOfCrun{taskExitCode: 42}
+		m.applyStepCompletionAck(&protos.StreamCrunReply_StepCompletionAckReply{
+			Ok:       true,
+			Status:   &failed,
+			ExitCode: &mpiErr,
+		})
+		var cmdErr *util.CommandExitError
+		if err := m.resultError(); !errors.As(err, &cmdErr) || cmdErr.Code != 42 {
+			t.Fatalf("resultError() = %v, want CommandExitError(42)", err)
+		}
+	})
+
+	t.Run("ack ok false sets backend error", func(t *testing.T) {
+		m := &StateMachineOfCrun{}
+		m.applyStepCompletionAck(&protos.StreamCrunReply_StepCompletionAckReply{Ok: false})
+		var craneErr *util.CraneError
+		if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
+			t.Fatalf("resultError() = %v, want CraneError(%d)", err, util.ErrorBackend)
+		}
+	})
+}

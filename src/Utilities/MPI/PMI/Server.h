@@ -41,6 +41,7 @@ class Server {
   std::optional<mpi::LaunchInfo> PrepareTask(uint32_t rank);
   bool ReceivePeers(const std::vector<std::pair<CranedId, std::string>>& peers);
   void TaskExited(uint32_t rank);
+  bool Failed() const;
   std::string Port() const;
 
  private:
