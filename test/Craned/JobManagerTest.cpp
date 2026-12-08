@@ -369,4 +369,317 @@ TEST_F(TerminationSuspendTest, RecoveredTerminationStillBlocksSuspend) {
 }
 
 }  // namespace
+
+class EpilogCleanupIntegrationTest : public ::testing::Test {
+ protected:
+  class MockController : public crane::grpc::CraneCtldForInternal::Service {
+   public:
+    grpc::Status UpdateNodeDrainState(
+        grpc::ServerContext*,
+        const crane::grpc::UpdateNodeDrainStateRequest* req,
+        crane::grpc::UpdateNodeDrainStateReply* reply) override {
+      std::lock_guard<std::mutex> lock(mu);
+      requests.emplace_back(req->drain(), req->reason());
+      reply->set_ok(!reject);
+      return grpc::Status::OK;
+    }
+    std::vector<std::pair<bool, std::string>> TakeRequests() {
+      std::lock_guard<std::mutex> lock(mu);
+      auto out = std::move(requests);
+      requests.clear();
+      return out;
+    }
+    std::mutex mu;
+    bool reject{false};
+    std::vector<std::pair<bool, std::string>> requests;
+  };
+
+  void SetUp() override {
+    if (geteuid() != 0) GTEST_SKIP() << "Epilog runs as uid/gid 0";
+    saved_hook_ = g_config.JobLifecycleHook;
+    saved_port_ = g_config.CraneCtldForInternalListenPort;
+    saved_id_ = g_config.CranedIdOfThisNode;
+    std::string pattern = "/tmp/crane-epilog-jm-XXXXXX";
+    ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+    dir_ = pattern;
+
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(),
+                             &port);
+    builder.RegisterService(&controller_);
+    server_ = builder.BuildAndStart();
+    ASSERT_NE(server_, nullptr);
+    ASSERT_GT(port, 0);
+
+    g_config.CraneCtldForInternalListenPort = std::to_string(port);
+    g_config.CranedIdOfThisNode = "crnd-test";
+    g_config.JobLifecycleHook.PrologFlags = 0;
+    g_config.JobLifecycleHook.EpilogTimeout = 5;
+    g_config.JobLifecycleHook.PrologEpilogTimeout = 0;
+    g_config.JobLifecycleHook.MaxOutputSize = 4096;
+
+    g_ctld_client = std::make_unique<CtldClient>();
+    g_ctld_client->SetCranedId("crnd-test");
+    g_ctld_client->InitGrpcChannel("127.0.0.1", "127.0.0.1");
+    manager_ = std::make_unique<JobManager>();
+    manager_->Start([] {});
+  }
+
+  void TearDown() override {
+    manager_.reset();
+    if (g_ctld_client) {
+      g_ctld_client->Shutdown();
+      g_ctld_client->StartGrpcCtldConnection();
+    }
+    g_ctld_client.reset();
+    if (server_) server_->Shutdown();
+    if (!dir_.empty()) {
+      g_config.JobLifecycleHook = saved_hook_;
+      g_config.CraneCtldForInternalListenPort = saved_port_;
+      g_config.CranedIdOfThisNode = saved_id_;
+      std::error_code ec;
+      std::filesystem::remove_all(dir_, ec);
+    }
+  }
+
+  std::string WriteScript(std::string_view name, std::string_view body) {
+    auto path = dir_ / name;
+    std::ofstream(path) << "#!/bin/sh\n" << body << '\n';
+    std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    return path.string();
+  }
+
+  std::string WritePidSleepScript(std::string_view name,
+                                  const std::filesystem::path& pid_file,
+                                  std::string_view prefix = "") {
+    const auto tmp = pid_file.string() + ".tmp";
+    return WriteScript(name, std::string(prefix) + "echo $$ > '" + tmp +
+                                 "'\nmv '" + tmp + "' '" + pid_file.string() +
+                                 "'\nexec /bin/sleep 30");
+  }
+
+  static pid_t WaitForPid(const std::filesystem::path& file,
+                          std::chrono::milliseconds budget = 2000ms) {
+    for (const auto end = std::chrono::steady_clock::now() + budget;
+         std::chrono::steady_clock::now() < end;
+         std::this_thread::sleep_for(5ms)) {
+      std::ifstream in(file);
+      pid_t pid = 0;
+      if (in >> pid && pid > 0) return pid;
+    }
+    return -1;
+  }
+
+  static bool SignalSleepProcess(const std::filesystem::path& pid_file, int sig,
+                                 std::chrono::milliseconds budget = 2000ms) {
+    const pid_t pid = WaitForPid(pid_file, budget);
+    if (pid <= 0) return false;
+    for (const auto end = std::chrono::steady_clock::now() + budget;
+         std::chrono::steady_clock::now() < end;
+         std::this_thread::sleep_for(2ms)) {
+      std::ifstream in("/proc/" + std::to_string(pid) + "/comm");
+      std::string comm;
+      if (std::getline(in, comm) && comm == "sleep") return kill(pid, sig) == 0;
+    }
+    return false;
+  }
+
+  static int CountLines(const std::filesystem::path& file) {
+    std::ifstream in(file);
+    std::string line;
+    int count = 0;
+    while (std::getline(in, line)) ++count;
+    return count;
+  }
+
+  void RunCleanup(job_id_t job_id) {
+    StepInstance::DaemonJobCleanupCtx ctx{};
+    manager_->CleanUpJobEnvironment_(job_id, std::move(ctx), true);
+  }
+
+  void ExpectSingleDrain(std::string_view expected_reason) {
+    auto reqs = controller_.TakeRequests();
+    ASSERT_EQ(reqs.size(), 1U);
+    EXPECT_TRUE(reqs[0].first);
+    EXPECT_EQ(reqs[0].second, expected_reason);
+  }
+
+  MockController controller_;
+  std::unique_ptr<grpc::Server> server_;
+  std::unique_ptr<JobManager> manager_;
+  std::filesystem::path dir_;
+  decltype(g_config.JobLifecycleHook) saved_hook_{};
+  std::string saved_port_;
+  std::string saved_id_;
+};
+
+TEST_F(EpilogCleanupIntegrationTest,
+       ClassifiesExitTimeoutSignalLaunchErrorAndBoundaries) {
+  g_config.JobLifecycleHook.Epilogs = {WriteScript("ok.sh", "exit 0")};
+  RunCleanup(100);
+  EXPECT_TRUE(controller_.TakeRequests().empty());
+
+  g_config.JobLifecycleHook.Epilogs = {WriteScript("exit7.sh", "exit 7")};
+  RunCleanup(101);
+  ExpectSingleDrain("Epilog failed (exit 7)");
+
+  g_config.JobLifecycleHook.Epilogs = {WriteScript("exit1.sh", "exit 1")};
+  RunCleanup(102);
+  ExpectSingleDrain("Epilog failed (exit 1)");
+
+  g_config.JobLifecycleHook.Epilogs = {(dir_ / "missing.sh").string()};
+  RunCleanup(103);
+  ExpectSingleDrain("Epilog failed (launch error)");
+
+  g_config.JobLifecycleHook.EpilogTimeout = 1;
+  g_config.JobLifecycleHook.Epilogs = {
+      WriteScript("timeout.sh", "exec /bin/sleep 30")};
+  RunCleanup(104);
+  ExpectSingleDrain("Epilog failed (timeout)");
+
+  g_config.JobLifecycleHook.EpilogTimeout = 5;
+  for (int sig : {SIGHUP, SIGINT, SIGTERM, SIGKILL}) {
+    const auto runs = dir_ / ("sig_" + std::to_string(sig) + ".runs");
+    const auto pidf = dir_ / ("sig_" + std::to_string(sig) + ".pid");
+    g_config.JobLifecycleHook.Epilogs = {
+        WritePidSleepScript("sig_" + std::to_string(sig) + ".sh", pidf,
+                            "echo run >> '" + runs.string() + "'\n")};
+    bool signaled = false;
+    std::thread killer([&] { signaled = SignalSleepProcess(pidf, sig); });
+    RunCleanup(110 + sig);
+    killer.join();
+    ASSERT_TRUE(signaled);
+    ExpectSingleDrain("Epilog failed (signal " + std::to_string(sig) + ")");
+    EXPECT_EQ(CountLines(runs), 1);
+  }
+
+  g_config.JobLifecycleHook.PrologFlags = PrologFlagEnum::RunInJob;
+  g_config.JobLifecycleHook.Epilogs = {WriteScript("runinjob.sh", "exit 7")};
+  RunCleanup(130);
+  EXPECT_TRUE(controller_.TakeRequests().empty());
+
+  g_config.JobLifecycleHook.PrologFlags = 0;
+  controller_.reject = true;
+  const auto reject_runs = dir_ / "reject.runs";
+  g_config.JobLifecycleHook.Epilogs = {WriteScript(
+      "reject.sh", "echo run >> '" + reject_runs.string() + "'\nexit 4")};
+  RunCleanup(131);
+  ExpectSingleDrain("Epilog failed (exit 4)");
+  EXPECT_EQ(CountLines(reject_runs), 1);
+  controller_.reject = false;
+}
+
+TEST_F(EpilogCleanupIntegrationTest, HandlesPipeHoldersAndTimeoutVariants) {
+  g_config.JobLifecycleHook.EpilogTimeout = 1;
+
+  // Descendant holds stdout after exit 0: closes after short flush grace
+  // without burning the full EpilogTimeout budget, and emits 0 drain.
+  {
+    g_config.JobLifecycleHook.EpilogTimeout = 5;
+    const auto sid_pid_file = dir_ / "setsid_ok.pid";
+    const auto sid_tmp = sid_pid_file.string() + ".tmp";
+    g_config.JobLifecycleHook.Epilogs = {WriteScript(
+        "setsid_ok.sh",
+        "/usr/bin/setsid /bin/sh -c 'echo $$ > \"" + sid_tmp + "\"; mv \"" +
+            sid_tmp + "\" \"" + sid_pid_file.string() +
+            "\"; exec /bin/sleep 3' &\nwhile [ ! -f '" + sid_pid_file.string() +
+            "' ]; do /bin/sleep 0.01; done\nexit 0")};
+    const auto t0 = std::chrono::steady_clock::now();
+    RunCleanup(202);
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1500ms);
+    EXPECT_TRUE(controller_.TakeRequests().empty());
+    const pid_t sid_pid = WaitForPid(sid_pid_file);
+    ASSERT_GT(sid_pid, 0);
+    (void)kill(sid_pid, SIGKILL);
+  }
+
+  // Timeout sends SIGKILL directly to the process group, killing both the
+  // leader and any same-group descendant that ignores SIGTERM.
+  {
+    g_config.JobLifecycleHook.EpilogTimeout = 1;
+    const auto child_pid_file = dir_ / "stubborn_child.pid";
+    const auto child_tmp = child_pid_file.string() + ".tmp";
+    g_config.JobLifecycleHook.Epilogs = {WriteScript(
+        "stubborn_pg.sh",
+        "/bin/sh -c 'trap \"\" TERM; echo $$ > \"" + child_tmp + "\"; mv \"" +
+            child_tmp + "\" \"" + child_pid_file.string() +
+            "\"; exec /bin/sleep 30' &\nwhile [ ! -f '" +
+            child_pid_file.string() +
+            "' ]; do /bin/sleep 0.01; done\n/bin/sleep 30 &\nwait")};
+    const auto t0 = std::chrono::steady_clock::now();
+    RunCleanup(203);
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 2000ms);
+    ExpectSingleDrain("Epilog failed (timeout)");
+    const pid_t child_pid = WaitForPid(child_pid_file);
+    ASSERT_GT(child_pid, 0);
+    auto is_dead = [](pid_t pid) {
+      if (kill(pid, 0) == -1 && errno == ESRCH) return true;
+      std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+      std::string line;
+      if (!std::getline(stat, line)) return true;
+      const auto rparen = line.rfind(')');
+      return rparen != std::string::npos && rparen + 2 < line.size() &&
+             (line[rparen + 2] == 'Z' || line[rparen + 2] == 'X');
+    };
+    bool gone = false;
+    for (const auto end = std::chrono::steady_clock::now() + 500ms;
+         std::chrono::steady_clock::now() < end;
+         std::this_thread::sleep_for(10ms)) {
+      if (is_dead(child_pid)) {
+        gone = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(gone);
+    if (!gone) (void)kill(child_pid, SIGKILL);
+  }
+
+  // Script still running past deadline with trap 'exit 0' TERM + lingering pipe
+  // still classifies as timeout.
+  {
+    const auto sid_pid_file = dir_ / "trap_timeout_sid.pid";
+    const auto sid_tmp = sid_pid_file.string() + ".tmp";
+    g_config.JobLifecycleHook.Epilogs = {WriteScript(
+        "trap_timeout.sh",
+        "trap 'exit 0' TERM\n"
+        "/usr/bin/setsid /bin/sh -c 'echo $$ > \"" +
+            sid_tmp + "\"; mv \"" + sid_tmp + "\" \"" + sid_pid_file.string() +
+            "\"; exec /bin/sleep 3' &\n"
+            "while [ ! -f '" +
+            sid_pid_file.string() +
+            "' ]; do /bin/sleep 0.01; done\n"
+            "/bin/sleep 30 &\nwait")};
+    const auto t0 = std::chrono::steady_clock::now();
+    RunCleanup(204);
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 2500ms);
+    ExpectSingleDrain("Epilog failed (timeout)");
+    const pid_t sid_pid = WaitForPid(sid_pid_file);
+    ASSERT_GT(sid_pid, 0);
+    (void)kill(sid_pid, SIGKILL);
+  }
+}
+
+TEST_F(EpilogCleanupIntegrationTest, ShutdownInFlightAndPostStopNoDeadlock) {
+  const auto pidf = dir_ / "inflight.pid";
+  g_config.JobLifecycleHook.EpilogTimeout = 5;
+  g_config.JobLifecycleHook.Epilogs = {
+      WritePidSleepScript("inflight.sh", pidf)};
+  std::thread stop([&] {
+    ASSERT_GT(WaitForPid(pidf), 0);
+    ASSERT_EQ(kill(getpid(), SIGTERM), 0);
+    manager_->Wait();
+    ASSERT_TRUE(SignalSleepProcess(pidf, SIGTERM));
+  });
+  const auto t0 = std::chrono::steady_clock::now();
+  RunCleanup(301);
+  stop.join();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 3000ms);
+  ExpectSingleDrain("Epilog failed (signal 15)");
+
+  g_config.JobLifecycleHook.Epilogs = {WriteScript("post_e3.sh", "exit 3")};
+  RunCleanup(302);
+  ExpectSingleDrain("Epilog failed (exit 3)");
+}
+
 }  // namespace Craned

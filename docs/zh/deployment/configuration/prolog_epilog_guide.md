@@ -69,8 +69,8 @@ echo "print This message has been printed with TaskProlog"
 
 ## 故障处理
 
-- 如果 `Prolog` 失败（返回非零退出码），该节点会被置为 `DRAIN` 状态且作业会设为失败。
-  如果 `Epilog` 失败（返回非零退出码），该节点会被置为 `DRAIN` 状态。
+- 如果 `Prolog` 失败（由 `craned` 执行，即 `PrologFlags` 未启用 `RunInJob`），`craned` 会请求 `cranectld` 将节点置为 `DRAIN`（是否生效取决于控制器连通性与节点当前状态）并将作业设为失败；启用 `RunInJob` 时改由 daemon step 的 `csupervisor` 执行，失败仅使步骤失败，不会请求节点 `DRAIN`。
+  如果 `Epilog` 失败（由 `craned` 执行，即 `PrologFlags` 未启用 `RunInJob`，包括脚本明确返回非零退出码、超时、信号终止或启动/监控异常），`craned` 会记录错误日志并向 `cranectld` 请求将节点置为 `DRAIN` 并附上分类原因，不自动重试脚本；实际是否生效及是否更新原因取决于控制器连通性与节点当前状态（例如控制器断连或节点处于 `DOWN` 时请求可能失败，节点已处于 `DRAIN` 时会保留原有原因）。若主 `Epilog` 脚本在未执行超时的前提下已正常以 `0` 退出、仅后代进程在刷新宽限后仍持有输出管道，`craned` 会关闭管道并记录告警，按主脚本 `0` 退出视为成功而不触发节点 `DRAIN`。启用 `RunInJob` 时改由 daemon step 的 `csupervisor` 执行，失败仅记录调试日志与追踪状态，不会请求节点 `DRAIN`。
 - 如果 `CraneCtldProlog` 失败（返回非零退出码）， 作业会设为失败。
   如果 `CraneCtldEpilog` 失败（返回非零退出码），仅会记录日志。
 - 如果 `task prolog` 失败（返回非零退出码）， 该任务会设为失败。

@@ -25,7 +25,9 @@
 
 #include <expected>
 #include <filesystem>
-#include <future>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -49,6 +51,96 @@ struct NodeSpecInfo {
 };
 
 // prolog or epilog
+enum class PrologEpilogFailureKind {
+  kNone = 0,
+  kNonZeroExit,
+  kTimedOut,
+  kSignaled,
+  kLauncherError,
+};
+
+struct RunPrologEpilogStatus {
+  int exit_code{0};
+  int signal_num{0};
+  PrologEpilogFailureKind kind{PrologEpilogFailureKind::kNone};
+  std::string failed_script;
+};
+
+class ChildExitWatcher {
+ public:
+  enum class State { kWatching, kDelivered, kDetached, kReapedDirectly };
+
+  struct WatchSlot {
+    std::mutex mu;
+    pid_t pid{-1};
+    State state{State::kWatching};
+    int status{0};
+
+    bool TryTakeStatus(int* status_out, bool* detached_out) noexcept {
+      std::lock_guard<std::mutex> lock(mu);
+      if (state == State::kDelivered) {
+        if (status_out) *status_out = status;
+        if (detached_out) *detached_out = false;
+        return true;
+      }
+      if (detached_out) *detached_out = (state == State::kDetached);
+      return false;
+    }
+
+    void MarkReapedDirectly() noexcept {
+      std::lock_guard<std::mutex> lock(mu);
+      state = State::kReapedDirectly;
+    }
+  };
+
+  using WatchHandle = std::shared_ptr<WatchSlot>;
+
+  WatchHandle PrepareWatch() {
+    auto slot = std::make_shared<WatchSlot>();
+    waiters_.reserve(waiters_.size() + 1);
+    return slot;
+  }
+
+  void AttachPrepared(pid_t pid, const WatchHandle& handle) {
+    if (!handle) return;
+    handle->pid = pid;
+    waiters_.insert_or_assign(pid, handle);
+  }
+
+  WatchHandle Watch(pid_t pid) {
+    auto h = PrepareWatch();
+    AttachPrepared(pid, h);
+    return h;
+  }
+
+  bool TryDeliver(pid_t pid, int status) noexcept {
+    auto it = waiters_.find(pid);
+    if (it == waiters_.end()) return false;
+    auto slot = std::move(it->second);
+    waiters_.erase(it);
+    std::lock_guard<std::mutex> lock(slot->mu);
+    slot->status = status;
+    slot->state = State::kDelivered;
+    return true;
+  }
+
+  void DetachAll() noexcept {
+    for (auto& [pid, slot] : waiters_) {
+      std::lock_guard<std::mutex> lock(slot->mu);
+      if (slot->state == State::kWatching) slot->state = State::kDetached;
+    }
+    waiters_.clear();
+  }
+
+  bool SignalWatched(const WatchHandle& handle, bool reaper_active, int sig,
+                     bool process_group) const noexcept;
+
+ private:
+  bool IsOwnedUnreaped_(const WatchHandle& handle,
+                        bool reaper_active) const noexcept;
+  absl::flat_hash_map<pid_t, WatchHandle> waiters_;
+};
+
 struct RunPrologEpilogArgs {
   std::vector<std::string> scripts;
   std::unordered_map<std::string, std::string> envs;
@@ -56,35 +148,15 @@ struct RunPrologEpilogArgs {
   uid_t run_uid;
   gid_t run_gid;
   uint64_t output_size;
-  using ForkAndWatchFn =
-      std::function<std::optional<std::pair<pid_t, std::future<int>>>(
-          std::function<pid_t()> do_fork)>;
-  ForkAndWatchFn fork_and_watch_fn;
-};
-
-struct RunPrologEpilogStatus {
-  int exit_code;
-  int signal_num;
-};
-
-class ChildExitWatcher {
- public:
-  std::future<int> Watch(pid_t pid) {
-    auto& p = waiters_[pid];
-    return p.get_future();
-  }
-
-  bool TryDeliver(pid_t pid, int status) {
-    if (auto it = waiters_.find(pid); it != waiters_.end()) {
-      it->second.set_value(status);
-      waiters_.erase(it);
-      return true;
-    }
-    return false;
-  }
-
- private:
-  absl::flat_hash_map<pid_t, std::promise<int>> waiters_;
+  struct ForkAndWatchResult {
+    pid_t pid{-1};
+    ChildExitWatcher::WatchHandle watch_handle;
+  };
+  std::function<std::optional<ForkAndWatchResult>(std::function<pid_t()>)>
+      fork_and_watch_fn;
+  std::function<bool(const ChildExitWatcher::WatchHandle&, int, bool)>
+      signal_watched_child_fn;
+  bool decide_from_reaped_status_on_pipe_timeout{false};
 };
 
 namespace util::os {

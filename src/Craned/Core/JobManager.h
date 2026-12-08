@@ -91,6 +91,8 @@ struct JobInD {
  * SIGINT and SIGCHLD are processed in JobManager.
  */
 class JobManager {
+  friend class EpilogCleanupIntegrationTest;
+
  public:
   JobManager();
   void Start(std::function<void()> sigint_cb);
@@ -248,6 +250,8 @@ class JobManager {
   bool RunPrologWhenAllocSteps_(job_id_t job_id, step_id_t step_id,
                                 const EnvMap& job_env);
 
+  void AttachHookWatcher_(RunPrologEpilogArgs* args);
+
   void LaunchStepMt_(std::unique_ptr<StepInstance> step);
 
   /**
@@ -361,6 +365,8 @@ class JobManager {
   std::thread m_uvw_thread_;
 
   std::mutex m_fork_reap_mu_;
+  bool m_sigchld_started_{false};
+  bool m_sigchld_reaper_active_{false};
   ChildExitWatcher m_exit_watcher_;
 };
 }  // namespace Craned

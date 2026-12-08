@@ -18,6 +18,7 @@
 
 #include "JobManager.h"
 
+#include <absl/cleanup/cleanup.h>
 #include <pty.h>
 #include <sys/wait.h>
 
@@ -26,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <latch>
+#include <new>
 #include <set>
 #include <utility>
 
@@ -436,6 +438,8 @@ JobManager::JobManager() {
 
   if (int rc = m_sigchld_handle_->start(SIGCHLD); rc != 0) {
     CRANE_ERROR("Failed to start the SIGCHLD handle: {}", uv_err_name(rc));
+  } else {
+    m_sigchld_started_ = true;
   }
 
   m_sigint_handle_ = m_uvw_loop_->resource<uvw::signal_handle>();
@@ -522,7 +526,24 @@ JobManager::JobManager() {
 void JobManager::Start(std::function<void()> sigint_cb) {
   if (m_uvw_thread_.joinable() || m_is_ending_now_) return;
   m_sigint_cb_ = std::move(sigint_cb);
+  {
+    std::lock_guard<std::mutex> lock(m_fork_reap_mu_);
+    m_sigchld_reaper_active_ = m_sigchld_started_;
+  }
+  absl::Cleanup reset_active = [this] {
+    std::lock_guard<std::mutex> lock(m_fork_reap_mu_);
+    m_sigchld_reaper_active_ = false;
+  };
   m_uvw_thread_ = std::thread([this]() {
+    struct SigchldReaperGuard {
+      JobManager* self;
+      ~SigchldReaperGuard() noexcept {
+        std::lock_guard<std::mutex> lock(self->m_fork_reap_mu_);
+        self->m_sigchld_reaper_active_ = false;
+        self->m_exit_watcher_.DetachAll();
+      }
+    } reaper_guard{this};
+
     util::SetCurrentThreadName("JobMgrLoopThr");
     auto idle_handle = m_uvw_loop_->resource<uvw::idle_handle>();
     idle_handle->on<uvw::idle_event>(
@@ -538,6 +559,7 @@ void JobManager::Start(std::function<void()> sigint_cb) {
     }
     m_uvw_loop_->run();
   });
+  std::move(reset_active).Cancel();
 }
 
 CraneErrCode JobManager::Recover(
@@ -1331,8 +1353,9 @@ void JobManager::EvSigchldCb_() {
         // There's no child that needs reaping.
         break;
       } else if (pid < 0) {
+        if (errno == EINTR) continue;
         if (errno != ECHILD)
-          CRANE_DEBUG("waitpid() error: {}, {}", errno, strerror(errno));
+          CRANE_ERROR("waitpid() error: {}, {}", errno, strerror(errno));
         break;
       }
     }
@@ -1642,6 +1665,53 @@ std::optional<JobInD> JobManager::FreeJobInfoNoLock_(
   return job_opt;
 }
 
+std::string FormatEpilogDrainReason_(const RunPrologEpilogStatus& status) {
+  switch (status.kind) {
+  case PrologEpilogFailureKind::kTimedOut:
+    return "Epilog failed (timeout)";
+  case PrologEpilogFailureKind::kNonZeroExit:
+    return fmt::format("Epilog failed (exit {})", status.exit_code);
+  case PrologEpilogFailureKind::kSignaled:
+    return fmt::format("Epilog failed (signal {})", status.signal_num);
+  case PrologEpilogFailureKind::kLauncherError:
+    return "Epilog failed (launch error)";
+  case PrologEpilogFailureKind::kNone:
+    return "Epilog failed";
+  }
+  return "Epilog failed";
+}
+
+void JobManager::AttachHookWatcher_(RunPrologEpilogArgs* args) {
+  args->fork_and_watch_fn = [this](std::function<pid_t()> do_fork)
+      -> std::optional<RunPrologEpilogArgs::ForkAndWatchResult> {
+    std::unique_lock<std::mutex> lock(m_fork_reap_mu_);
+    ChildExitWatcher::WatchHandle prepared;
+    if (m_sigchld_reaper_active_) {
+      try {
+        prepared = m_exit_watcher_.PrepareWatch();
+      } catch (const std::bad_alloc&) {
+        return std::nullopt;
+      }
+    }
+    const pid_t pid = do_fork();
+    if (pid < 0) return std::nullopt;
+    if (pid == 0 || !m_sigchld_reaper_active_) {
+      return RunPrologEpilogArgs::ForkAndWatchResult{
+          .pid = pid,
+          .watch_handle = pid == 0 ? std::move(prepared) : nullptr};
+    }
+    m_exit_watcher_.AttachPrepared(pid, prepared);
+    return RunPrologEpilogArgs::ForkAndWatchResult{
+        .pid = pid,
+        .watch_handle = std::move(prepared)};
+  };
+  args->signal_watched_child_fn = [this](const ChildExitWatcher::WatchHandle& h,
+                                         int sig, bool pg) {
+    std::lock_guard<std::mutex> lock(m_fork_reap_mu_);
+    return m_exit_watcher_.SignalWatched(h, m_sigchld_reaper_active_, sig, pg);
+  };
+}
+
 void JobManager::CleanUpJobEnvironment_(job_id_t job_id,
                                         StepInstance::DaemonJobCleanupCtx&& ctx,
                                         bool run_epilog) {
@@ -1665,29 +1735,29 @@ void JobManager::CleanUpJobEnvironment_(job_id_t job_id,
         .run_gid = 0,
         .output_size = g_config.JobLifecycleHook.MaxOutputSize};
 
-    run_epilog_args.fork_and_watch_fn = [this](std::function<pid_t()> do_fork)
-        -> std::optional<std::pair<pid_t, std::future<int>>> {
-      std::unique_lock<std::mutex> lock(m_fork_reap_mu_);
-      pid_t pid = do_fork();
-      if (pid < 0) return std::nullopt;
-      if (pid == 0) return std::make_pair(pid, std::future<int>{});
-      return std::make_pair(pid, m_exit_watcher_.Watch(pid));
-    };
+    AttachHookWatcher_(&run_epilog_args);
+    run_epilog_args.decide_from_reaped_status_on_pipe_timeout = true;
 
     if (g_config.JobLifecycleHook.PrologEpilogTimeout > 0)
       run_epilog_args.timeout_sec =
           g_config.JobLifecycleHook.PrologEpilogTimeout;
 
     auto result = util::os::RunPrologOrEpiLog(run_epilog_args);
+    if (script_lock) m_prolog_serial_mutex_.Unlock();
     if (!result) {
-      auto status = result.error();
-      CRANE_DEBUG("[Job #{}]: Epilog failed status={}:{}", job_id,
-                  status.exit_code, status.signal_num);
-      g_ctld_client->UpdateNodeDrainState(true, "Epilog failed");
+      const auto& status = result.error();
+      const std::string reason = FormatEpilogDrainReason_(status);
+      CRANE_ERROR(
+          "[Job #{}]: Epilog '{}' failed (status={}:{}, timed_out={}); "
+          "requesting node drain: {}.",
+          job_id, status.failed_script, status.exit_code, status.signal_num,
+          status.kind == PrologEpilogFailureKind::kTimedOut, reason);
+      if (g_ctld_client) {
+        g_ctld_client->UpdateNodeDrainState(true, reason);
+      }
     } else {
       CRANE_DEBUG("[Job #{}]: Epilog success", job_id);
     }
-    if (script_lock) m_prolog_serial_mutex_.Unlock();
   }
 
   CgroupManager::ReleaseJobCpuPool(job_id, ctx.resource);
@@ -1767,14 +1837,7 @@ bool JobManager::RunPrologWhenAllocSteps_(job_id_t job_id, step_id_t step_id,
         .run_gid = 0,
         .output_size = g_config.JobLifecycleHook.MaxOutputSize};
 
-    args.fork_and_watch_fn = [this](std::function<pid_t()> do_fork)
-        -> std::optional<std::pair<pid_t, std::future<int>>> {
-      std::unique_lock<std::mutex> lock(m_fork_reap_mu_);
-      pid_t pid = do_fork();
-      if (pid < 0) return std::nullopt;
-      if (pid == 0) return std::make_pair(pid, std::future<int>{});
-      return std::make_pair(pid, m_exit_watcher_.Watch(pid));
-    };
+    AttachHookWatcher_(&args);
 
     // Contain is a compatibility flag: daemon steps already provide external
     // process adoption. Only RunInJob moves hook execution to the supervisor.
