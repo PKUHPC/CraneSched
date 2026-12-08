@@ -1977,19 +1977,25 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
           .final_status = status_change.final_status.value(),
           .exit_code = status_change.exit_code,
           .reason = status_change.reason.value_or(""),
-          .timestamp = status_change.timestamp};
+          .timestamp = status_change.timestamp,
+          .provisional = status_change.provisional};
     } else if (daemon_terminal) {
       pending_terminal = StepInstance::PendingTerminalStatus{
           .final_status = status_change.new_status,
           .exit_code = status_change.exit_code,
           .reason = status_change.reason.value_or(""),
-          .timestamp = status_change.timestamp};
+          .timestamp = status_change.timestamp,
+          .provisional = status_change.provisional};
     }
 
     // Lambda to update step fields once we have the pointer.
     auto update_step = [&](StepInstance* step) {
       step->GotNewStatus(status_change.new_status);
-      if (pending_terminal) step->pending_terminal_status = *pending_terminal;
+      if (pending_terminal && (!step->pending_terminal_status.has_value() ||
+                               (step->pending_terminal_status->provisional &&
+                                !pending_terminal->provisional))) {
+        step->pending_terminal_status = *pending_terminal;
+      }
       should_forward = !step->silent_cleanup &&
                        !(IsFinishedStepStatus(status_change.new_status) &&
                          step->pending_terminal_status.has_value());
@@ -2053,13 +2059,14 @@ void JobManager::ActivateStepStatusChangeAsync_(
     job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus new_status,
     uint32_t exit_code, std::optional<std::string> reason,
     std::optional<crane::grpc::JobStatus> final_status,
-    const google::protobuf::Timestamp& timestamp) {
+    const google::protobuf::Timestamp& timestamp, bool provisional) {
   StepStatusChangeQueueElem status_change{.job_id = job_id,
                                           .step_id = step_id,
                                           .new_status = new_status,
                                           .exit_code = exit_code,
                                           .final_status = final_status,
-                                          .timestamp = std::move(timestamp)};
+                                          .timestamp = std::move(timestamp),
+                                          .provisional = provisional};
   if (reason.has_value()) status_change.reason = std::move(reason);
 
   m_step_status_change_queue_.enqueue(std::move(status_change));
@@ -2072,10 +2079,12 @@ void JobManager::SendCompletingAndTerminal_(
   auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
   // Completing (drives AllNodesCompleting → FreeSteps)
   ActivateStepStatusChangeAsync_(job_id, step_id, StepStatus::Completing,
-                                 exit_code, reason, terminal_status, now);
+                                 exit_code, reason, terminal_status, now,
+                                 /*provisional=*/true);
   // Terminal (drives AllNodesFinished → release/FreeJobs)
   ActivateStepStatusChangeAsync_(job_id, step_id, terminal_status, exit_code,
-                                 std::move(reason), std::nullopt, now);
+                                 std::move(reason), std::nullopt, now,
+                                 /*provisional=*/true);
 }
 
 /**
@@ -2125,16 +2134,26 @@ bool JobManager::MigrateProcToCgroupOfJob(pid_t pid, job_id_t job_id) {
 
 std::map<job_id_t, std::map<step_id_t, StepStatus>>
 JobManager::GetAllocatedJobSteps() {
-  auto job_map_ptr = m_job_map_.GetMapExclusivePtr();
   std::map<job_id_t, std::map<step_id_t, StepStatus>> job_steps;
-  for (auto& [job_id, job] : *job_map_ptr) {
-    auto job_ptr = job.GetExclusivePtr();
-    absl::MutexLock lk(job_ptr->step_map_mtx.get());
-    std::map<step_id_t, StepStatus> step_status_map;
-    for (auto& [step_id, step] : job_ptr->step_map) {
-      step_status_map[step_id] = step->status;
+  {
+    auto job_map_ptr = m_job_map_.GetMapExclusivePtr();
+    for (auto& [job_id, job] : *job_map_ptr) {
+      auto job_ptr = job.GetExclusivePtr();
+      absl::MutexLock lk(job_ptr->step_map_mtx.get());
+      std::map<step_id_t, StepStatus> step_status_map;
+      for (const auto& [step_id, step] : job_ptr->step_map) {
+        if (!step) continue;
+        step_status_map[step_id] = step->status;
+      }
+      job_steps.emplace(job_id, std::move(step_status_map));
     }
-    job_steps[job_id] = std::move(step_status_map);
+  }
+  {
+    absl::MutexLock lk(&m_free_job_step_mtx_);
+    for (const auto& [step_key, state] : m_completing_step_retry_map_) {
+      if (state.step == nullptr) continue;
+      job_steps[step_key.first][step_key.second] = StepStatus::Completing;
+    }
   }
   return job_steps;
 }
@@ -2390,28 +2409,37 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
                  static_cast<int>(elem.terminate_source));
       bool terminate_job = elem.step_id == kDaemonStepId;
       auto map_ptr = m_job_map_.GetMapExclusivePtr();
-      if (!map_ptr->contains(elem.job_id)) {
+      auto handle_missing_step = [this, &elem](const char* missing_kind) {
+        {
+          absl::MutexLock free_lk(&m_free_job_step_mtx_);
+          if (m_completing_step_retry_map_.contains(
+                  StepKey{elem.job_id, elem.step_id})) {
+            CRANE_DEBUG(
+                "[Step #{}.{}] Step is already cleaning up, terminate request "
+                "is idempotently complete.",
+                elem.job_id, elem.step_id);
+            return;
+          }
+        }
         CRANE_DEBUG(
-            "[Step #{}.{}] Terminating a non-existent job, sending a status "
+            "[Step #{}.{}] Terminating a non-existent {}, sending a status "
             "change",
-            elem.job_id, elem.step_id);
+            elem.job_id, elem.step_id, missing_kind);
+        const auto [terminal_status, exit_code] =
+            TerminalResultForTerminateSource(elem.terminate_source);
         SendCompletingAndTerminal_(
-            elem.job_id, elem.step_id, crane::grpc::JobStatus::Cancelled,
-            ExitCode::EC_TERMINATED, "Terminated non-existent job.");
+            elem.job_id, elem.step_id, terminal_status, exit_code,
+            fmt::format("Terminated non-existent {}.", missing_kind));
+      };
+      if (!map_ptr->contains(elem.job_id)) {
+        handle_missing_step("job");
         continue;
       }
       auto job_instance = map_ptr->at(elem.job_id).RawPtr();
 
       absl::MutexLock lk(job_instance->step_map_mtx.get());
       if (!job_instance->step_map.contains(elem.step_id)) {
-        CRANE_DEBUG(
-            "[Step #{}.{}] Terminating a non-existent step, sending a status "
-            "change",
-            elem.job_id, elem.step_id);
-
-        SendCompletingAndTerminal_(
-            elem.job_id, elem.step_id, crane::grpc::JobStatus::Cancelled,
-            ExitCode::EC_TERMINATED, "Terminated non-existent step.");
+        handle_missing_step("step");
         continue;
       }
       auto& step = job_instance->step_map.at(elem.step_id);

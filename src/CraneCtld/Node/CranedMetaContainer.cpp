@@ -64,6 +64,7 @@ std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
   }
 
   node_meta->alive = true;
+  ++node_meta->online_epoch;
   node_meta->has_registered = true;
   if (!node_meta->drain) node_meta->outage.reset();
 
@@ -118,6 +119,7 @@ void CranedMetaContainer::CranedDown(const CranedId& craned_id) {
     return;
   }
   node_meta->alive = false;
+  ++node_meta->online_epoch;
   node_meta->craned_down_time = absl::Now();
   if (node_meta->power_state == crane::grpc::CRANE_POWER_ACTIVE ||
       node_meta->power_state == crane::grpc::CRANE_POWER_IDLE)
@@ -142,6 +144,15 @@ bool CranedMetaContainer::CheckCranedOnline(const CranedId& craned_id) {
   CRANE_ASSERT(craned_meta_ptr);
 
   return craned_meta_ptr->alive;
+}
+
+CranedMetaContainer::CranedOnlineState
+CranedMetaContainer::GetCranedOnlineState(const CranedId& craned_id) {
+  auto craned_meta_ptr = craned_meta_map_.GetValueExclusivePtr(craned_id);
+  CRANE_ASSERT(craned_meta_ptr);
+
+  return CranedOnlineState{.alive = craned_meta_ptr->alive,
+                           .epoch = craned_meta_ptr->online_epoch};
 }
 
 int CranedMetaContainer::GetOnlineCranedCount() {

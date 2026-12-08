@@ -66,25 +66,26 @@ grpc::Status CtldForInternalServiceImpl::CranedTriggerReverseConn(
     return grpc::Status::OK;
   }
 
-  if (!g_craned_keeper->IsCranedConnected(craned_id)) {
-    g_craned_keeper->PutNodeIntoUnavailSet(craned_id, request->token());
-  } else {
-    // Before configure, craned should be connected but not online
+  auto mark_offline_if_online = [&craned_id] {
     if (g_meta_container->CheckCranedOnline(craned_id)) {
       CRANE_TRACE(
           "Already online craned {} notify craned connected, consider it down.",
           craned_id);
       g_meta_container->CranedDown(craned_id);
     }
-    auto stub = g_craned_keeper->GetCranedStub(craned_id);
-    if (stub != nullptr) {
-      stub->SetRegToken(request->token());
-      g_thread_pool->detach_task([stub, token = request->token(), craned_id] {
-        stub->ConfigureCraned(craned_id, token);
-      });
-    } else {
-      g_craned_keeper->PutNodeIntoUnavailSet(craned_id, request->token());
-    }
+  };
+  auto stub = g_craned_keeper->GetCranedStub(craned_id);
+  // Mark the node as reconfiguring and take it offline atomically under
+  // stub->m_lock_ so a concurrent CranedRegister cannot publish online after a
+  // newer token is installed.
+  if (stub != nullptr) {
+    stub->SetRegToken(request->token(), mark_offline_if_online);
+    g_thread_pool->detach_task([stub, token = request->token(), craned_id] {
+      stub->ConfigureCraned(craned_id, token);
+    });
+  } else {
+    g_craned_keeper->PutNodeIntoUnavailSet(craned_id, request->token());
+    mark_offline_if_online();
   }
 
   return grpc::Status::OK;
@@ -143,6 +144,28 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
   }
   CRANE_INFO("Craned {} lost executing step: [{}]", request->craned_id(),
              util::JobStepsToString(orphaned_steps));
+
+  std::shared_ptr<const CpuNumaMap> cpu_numa_map;
+  auto commit_result = g_job_scheduler->ReconcileAndCommitCranedRegister(
+      request->craned_id(), *request, orphaned_steps, [&]() -> bool {
+        if (g_craned_keeper->GetCranedStub(request->craned_id()) != stub ||
+            !stub->TrySetReady(request->token(), [&] {
+              cpu_numa_map = g_meta_container->CranedUp(request->craned_id(),
+                                                        request->remote_meta());
+            })) {
+          CRANE_WARN(
+              "Reject register commit for node {}: connection or token changed "
+              "during reconciliation.",
+              request->craned_id());
+          return false;
+        }
+        return true;
+      });
+  if (!commit_result.accepted) {
+    response->set_ok(false);
+    return grpc::Status::OK;
+  }
+
   if (!orphaned_steps.empty()) {
     auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
     // Terminate steps on other alive nodes (normal cancel flow)
@@ -160,11 +183,11 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
     }
   }
 
-  stub->SetReady();
-  auto cpu_numa_map =
-      g_meta_container->CranedUp(request->craned_id(), request->remote_meta());
   g_job_scheduler->InitMissingJobAffinitiesAsync(request->craned_id(),
                                                  std::move(cpu_numa_map));
+  g_job_scheduler->DispatchPostRegisterCleanup(
+      request->craned_id(), std::move(commit_result.steps_to_free),
+      std::move(commit_result.steps_to_terminate));
   response->set_ok(true);
   return grpc::Status::OK;
 }

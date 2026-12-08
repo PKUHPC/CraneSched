@@ -67,7 +67,9 @@ void CranedStub::ConfigureCraned(const CranedId &craned_id,
         "Resetting token.",
         craned_id, status.error_message());
     absl::MutexLock lock(&m_lock_);
-    m_token_.reset();
+    if (m_token_.has_value() && m_token_.value() == token) {
+      m_token_.reset();
+    }
   }
 }
 
@@ -922,6 +924,17 @@ bool CranedKeeper::IsCranedConnected(const CranedId &craned_id) {
   return m_connected_craned_id_stub_map_.contains(craned_id);
 }
 
+bool CranedKeeper::IsCranedReconfiguring(const CranedId &craned_id) {
+  ReaderLock lock(&m_connect_craned_mtx_);
+  if (m_connecting_craned_set_.contains(craned_id)) return true;
+  if (auto iter = m_connected_craned_id_stub_map_.find(craned_id);
+      iter != m_connected_craned_id_stub_map_.end()) {
+    return iter->second && iter->second->IsReconfiguring();
+  }
+  util::lock_guard unavail_guard(m_unavail_craned_set_mtx_);
+  return m_unavail_craned_set_.contains(craned_id);
+}
+
 std::shared_ptr<CranedStub> CranedKeeper::GetCranedStub(
     const CranedId &craned_id) {
   ReaderLock lock(&m_connect_craned_mtx_);
@@ -1060,7 +1073,7 @@ void CranedKeeper::PeriodConnectCranedThreadFunc_() {
 
     // Use a window to limit the maximum number of connecting craned nodes.
     {
-      absl::ReaderMutexLock connected_reader_lock(&m_connect_craned_mtx_);
+      WriterLock connected_writer_lock(&m_connect_craned_mtx_);
       util::lock_guard guard(m_unavail_craned_set_mtx_);
 
       uint32_t fetch_num =

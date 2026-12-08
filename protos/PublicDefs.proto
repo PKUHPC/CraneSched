@@ -427,6 +427,10 @@ message RuntimeAttrOfStep {
 
   // Normalized query request, retained for recovery archival.
   GresMap requested_gres = 36;
+
+  // Durable step-level termination intent (level-triggered across reconnects
+  // and controller restarts).
+  optional TerminateSource terminate_source = 37;
 }
 
 message StepNextIdInEmbeddedDb {

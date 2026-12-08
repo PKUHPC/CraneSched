@@ -128,7 +128,16 @@ std::optional<Status> CtldClientStateMachine::RunRegistrationRpc(
 }
 
 void CtldClientStateMachine::Shutdown() {
-  m_stopping_ = true;
+  {
+    absl::MutexLock lk(&m_mtx_);
+    m_registration_stopped_ = true;
+    m_check_reg_timeout_ = false;
+    m_stopping_ = true;
+  }
+  {
+    // Wait for any backoff waiter or registration RPC before tearing down.
+    absl::WriterMutexLock rpc_lock(&m_registration_rpc_mtx_);
+  }
   if (m_uvw_thread_.joinable()) m_uvw_thread_.join();
 }
 
@@ -253,11 +262,22 @@ bool CtldClientStateMachine::EvGetRegisterReply(
   }
 
   if (reply.ok()) {
+    m_register_reject_count_ = 0;
     m_state_ = State::READY;
     ActionReady_();
   } else {
     m_state_ = State::REQUESTING_CONFIG;
-    ActionRequestConfig_();
+    const uint32_t shift = std::min<uint32_t>(m_register_reject_count_, 5);
+    ++m_register_reject_count_;
+    const auto backoff =
+        std::min(std::chrono::milliseconds(100) * (1U << shift),
+                 std::chrono::milliseconds(2000));
+    CRANE_LOGGER_WARN(
+        m_logger_,
+        "CranedRegister rejected by Ctld (attempt={}); retrying handshake in "
+        "{}ms.",
+        m_register_reject_count_, backoff.count());
+    ActionRequestConfig_(backoff);
   }
 
   return reply.ok();
@@ -275,6 +295,7 @@ void CtldClientStateMachine::EvGrpcConnected() {
     return;
   }
 
+  m_register_reject_count_ = 0;
   m_state_ = State::REQUESTING_CONFIG;
   ActionRequestConfig_();
 }
@@ -284,6 +305,7 @@ void CtldClientStateMachine::EvGrpcConnectionFailed() {
   if (m_registration_stopped_) return;
   m_last_op_time_ = std::chrono::steady_clock::now();
 
+  m_register_reject_count_ = 0;
   m_state_ = State::DISCONNECTED;
   ActionDisconnected_();
 }
@@ -322,6 +344,7 @@ void CtldClientStateMachine::EvPingFailed() {
   // Stop heartbeats under the same lock that re-enables them in ActionReady_.
   g_ctld_client->StopPingCtld();
   g_server->SetGrpcSrvReady(false);
+  m_register_reject_count_ = 0;
   m_state_ = State::REQUESTING_CONFIG;
   ActionRequestConfig_();
 }
@@ -337,7 +360,8 @@ bool CtldClientStateMachine::IsReadyNow() {
   return m_state_ == State::READY;
 }
 
-void CtldClientStateMachine::ActionRequestConfig_() {
+void CtldClientStateMachine::ActionRequestConfig_(
+    std::chrono::milliseconds delay) {
   CRANE_LOGGER_DEBUG(m_logger_,
                      "Ctld client state machine has entered state {}, start "
                      "check register operation timeout.",
@@ -345,10 +369,30 @@ void CtldClientStateMachine::ActionRequestConfig_() {
   m_check_reg_timeout_ = true;
   if (m_reg_token_.has_value()) CRANE_DEBUG("Reset register token.");
   m_reg_token_ = ToProtoTimestamp(std::chrono::steady_clock::now());
-  if (m_action_request_config_cb_)
-    g_thread_pool->detach_task([tok = m_reg_token_.value(), this] {
+  if (delay > std::chrono::milliseconds::zero()) {
+    // Count registration timeout from the scheduled dispatch time so a short
+    // CtldTimeoutSec cannot preempt the rejection backoff.
+    m_last_op_time_ = std::chrono::steady_clock::now() + delay;
+  }
+  if (m_action_request_config_cb_) {
+    g_thread_pool->detach_task([tok = m_reg_token_.value(), delay, this] {
+      if (delay > std::chrono::milliseconds::zero()) {
+        absl::ReaderMutexLock rpc_lock(&m_registration_rpc_mtx_);
+        absl::MutexLock lk(&m_mtx_);
+        auto should_wake = [this, &tok] {
+          return m_registration_stopped_.load(std::memory_order_acquire) ||
+                 m_stopping_.load(std::memory_order_acquire) ||
+                 m_state_ != State::REQUESTING_CONFIG ||
+                 !m_reg_token_.has_value() || m_reg_token_.value() != tok;
+        };
+        m_mtx_.AwaitWithTimeout(absl::Condition(&should_wake),
+                                absl::FromChrono(delay));
+        if (should_wake()) return;
+        m_last_op_time_ = std::chrono::steady_clock::now();
+      }
       m_action_request_config_cb_(tok);
     });
+  }
 }
 
 void CtldClientStateMachine::ActionConfigure_(
@@ -849,11 +893,15 @@ void CtldClient::Init() {
                           CraneErrStr(cleanup_result));
               return;
             }
+            // Drop any stale queued status changes for silently discarded steps
+            // so CranedRegister does not report them as both lost and pending.
+            g_ctld_client->DiscardStepStatusChanges(invalid_steps);
           }
 
           if (!invalid_jobs.empty()) {
             CRANE_INFO("Freeing invalid jobs: [{}].",
                        absl::StrJoin(invalid_jobs, ","));
+            const auto jobs_to_discard = invalid_jobs;
             auto cleanup_result = wait_job_futures(
                 g_job_mgr->FreeInvalidJobs(std::move(invalid_jobs)));
             if (cleanup_result != CraneErrCode::SUCCESS) {
@@ -861,6 +909,7 @@ void CtldClient::Init() {
                           CraneErrStr(cleanup_result));
               return;
             }
+            g_ctld_client->DiscardJobStatusChanges(jobs_to_discard);
           }
 
           if (!g_ctld_client_sm->EvConfigurationDone(token, lost_jobs,
@@ -1036,6 +1085,24 @@ CtldClient::GetAllStepStatusChange() {
   return step_status_map;
 }
 
+void CtldClient::DiscardStepStatusChanges(
+    const std::unordered_map<job_id_t, std::set<step_id_t>>& steps) {
+  if (steps.empty()) return;
+  absl::MutexLock lock(&m_step_status_change_mtx_);
+  std::erase_if(m_step_status_change_list_, [&steps](const auto& elem) {
+    auto it = steps.find(elem.job_id);
+    return it != steps.end() && it->second.contains(elem.step_id);
+  });
+}
+
+void CtldClient::DiscardJobStatusChanges(const std::set<job_id_t>& jobs) {
+  if (jobs.empty()) return;
+  absl::MutexLock lock(&m_step_status_change_mtx_);
+  std::erase_if(m_step_status_change_list_, [&jobs](const auto& elem) {
+    return jobs.contains(elem.job_id);
+  });
+}
+
 bool CtldClient::RequestConfigFromCtld_(RegToken const& token) {
   crane::grpc::CranedTriggerReverseConnRequest req;
   req.set_craned_id(g_config.CranedIdOfThisNode);
@@ -1104,6 +1171,26 @@ bool CtldClient::CranedRegister_(
 
   for (const auto& interface : g_config.CranedMeta.NetworkInterfaces) {
     *grpc_meta->add_network_interfaces() = interface;
+  }
+
+  auto* reported_jobs = ready_request.mutable_reported_jobs();
+  if (g_job_mgr) {
+    for (const auto& [job_id, step_status] :
+         g_job_mgr->GetAllocatedJobSteps()) {
+      auto* entry = reported_jobs->add_jobs();
+      entry->set_job_id(job_id);
+      auto* step_status_map = entry->mutable_step_status();
+      for (const auto& [step_id, status] : step_status) {
+        (*step_status_map)[step_id] = status;
+      }
+    }
+  }
+  auto& pending_steps = *reported_jobs->mutable_pending_status_change_steps();
+  for (const auto& [job_id, step_status_map] : GetAllStepStatusChange()) {
+    auto* step_ids = pending_steps[job_id].mutable_steps();
+    for (const auto& [step_id, _] : step_status_map) {
+      step_ids->Add(step_id);
+    }
   }
 
   grpc::ClientContext context;

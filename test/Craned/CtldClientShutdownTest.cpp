@@ -86,6 +86,11 @@ class CtldClientShutdownTest : public ::testing::Test {
     return machine.m_registration_stopped_;
   }
 
+  void SetRegisterRejectCount(CtldClientStateMachine& machine, uint32_t count) {
+    absl::MutexLock lock(&machine.m_mtx_);
+    machine.m_register_reject_count_ = count;
+  }
+
   void RunDuePing(absl::FunctionRef<bool()> ping) {
     g_ctld_client->m_last_active_time_ =
         std::chrono::steady_clock::now() -
@@ -413,6 +418,65 @@ TEST_F(CtldClientShutdownTest, DrainsStatusBeforeReadyWhenConnected) {
 TEST_F(CtldClientShutdownTest, DropsStatusBeforeReadyWhenDisconnected) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_EXIT(CheckSenderShutdown(false), ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(CtldClientShutdownTest,
+       RegisterRejectBackoffWakesImmediatelyOnStopRegistration) {
+  CtldClientStateMachine machine;
+  std::atomic_int config_requests{0};
+  RegToken token;
+  machine.SetActionRequestConfigCb([&](const RegToken& requested_token) {
+    token = requested_token;
+    ++config_requests;
+  });
+
+  machine.EvGrpcConnected();
+  g_thread_pool->wait();
+  ASSERT_EQ(config_requests.load(), 1);
+
+  crane::grpc::ConfigureCranedRequest cfg;
+  cfg.set_ok(true);
+  *cfg.mutable_token() = token;
+  ASSERT_TRUE(machine.EvRecvConfigFromCtld(cfg));
+  ASSERT_TRUE(machine.EvConfigurationDone(
+      token, std::set<job_id_t>{},
+      std::unordered_map<job_id_t, std::set<step_id_t>>{}));
+
+  // Push backoff count high (1600ms) so StopRegistration() must interrupt the
+  // wait rather than letting the timer expire naturally.
+  SetRegisterRejectCount(machine, 4);
+  crane::grpc::CranedRegisterReply reject_reply;
+  reject_reply.set_ok(false);
+  EXPECT_FALSE(machine.EvGetRegisterReply(reject_reply, token));
+
+  const auto stop_start = std::chrono::steady_clock::now();
+  machine.StopRegistration();
+  const auto stop_elapsed = std::chrono::steady_clock::now() - stop_start;
+  g_thread_pool->wait();
+
+  EXPECT_LT(stop_elapsed, 300ms);
+  EXPECT_EQ(config_requests.load(), 1);
+}
+
+TEST_F(CtldClientShutdownTest,
+       DiscardStepAndJobStatusChangesDropsOnlyMatchingEntries) {
+  ASSERT_NO_FATAL_FAILURE(StartRegistrationClient());
+  g_ctld_client->StepStatusChangeAsync(101, 1, crane::grpc::Starting, 0);
+  g_ctld_client->StepStatusChangeAsync(101, 2, crane::grpc::Running, 0);
+  g_ctld_client->StepStatusChangeAsync(102, 0, crane::grpc::Completed, 0);
+  g_ctld_client->StepStatusChangeAsync(103, 1, crane::grpc::Completed, 0);
+
+  g_ctld_client->DiscardStepStatusChanges({{101, {1}}});
+  g_ctld_client->DiscardJobStatusChanges({102});
+
+  const auto remaining = g_ctld_client->GetAllStepStatusChange();
+  ASSERT_TRUE(remaining.contains(101));
+  EXPECT_FALSE(remaining.at(101).contains(1));
+  ASSERT_TRUE(remaining.at(101).contains(2));
+  EXPECT_EQ(remaining.at(101).at(2), crane::grpc::Running);
+  EXPECT_FALSE(remaining.contains(102));
+  ASSERT_TRUE(remaining.contains(103));
+  EXPECT_EQ(remaining.at(103).at(1), crane::grpc::Completed);
 }
 
 }  // namespace Craned

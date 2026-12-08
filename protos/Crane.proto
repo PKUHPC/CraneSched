@@ -104,10 +104,24 @@ message UpdateTraceConfigReply {
   RuntimeTraceConfig config = 3;
 }
 
+message ReportedJobState {
+  uint32 job_id = 1;
+  reserved 2;  // Reserved for requeue_count.
+  map<uint32, JobStatus> step_status = 3;
+}
+
+message ReportedJobSteps {
+  repeated ReportedJobState jobs = 1;
+  // Steps with queued outbound status changes in CtldClient waiting for READY
+  // to flush to Ctld (including terminal and non-terminal reports).
+  map<uint32, JobStepIds> pending_status_change_steps = 2;
+}
+
 message CranedRegisterRequest {
   string craned_id = 1;
   CranedRemoteMeta remote_meta = 2;
   google.protobuf.Timestamp token = 3;
+  optional ReportedJobSteps reported_jobs = 4;
 }
 
 message CranedRegisterReply {

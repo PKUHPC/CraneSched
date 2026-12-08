@@ -118,7 +118,8 @@ class CtldClientStateMachine {
   }
 
   // State Actions:
-  void ActionRequestConfig_();
+  void ActionRequestConfig_(
+      std::chrono::milliseconds delay = std::chrono::milliseconds::zero());
   void ActionConfigure_(const crane::grpc::ConfigureCranedRequest& config_req);
   void ActionRegister_(
       std::set<job_id_t>&& lost_jobs,
@@ -146,6 +147,7 @@ class CtldClientStateMachine {
   std::optional<RegToken> m_reg_token_ ABSL_GUARDED_BY(m_mtx_);
   std::optional<std::chrono::time_point<std::chrono::steady_clock>>
       m_last_op_time_ ABSL_GUARDED_BY(m_mtx_){std::nullopt};
+  uint32_t m_register_reject_count_ ABSL_GUARDED_BY(m_mtx_){0};
 
   absl::Mutex m_mtx_;
   // Serialize shutdown with registration RPCs already queued on the pool.
@@ -222,6 +224,10 @@ class CtldClient {
 
   [[nodiscard]] std::map<job_id_t, std::map<step_id_t, StepStatus>>
   GetAllStepStatusChange();
+
+  void DiscardStepStatusChanges(
+      const std::unordered_map<job_id_t, std::set<step_id_t>>& steps);
+  void DiscardJobStatusChanges(const std::set<job_id_t>& jobs);
 
   [[nodiscard]] CranedId GetCranedId() const { return m_craned_id_; };
 

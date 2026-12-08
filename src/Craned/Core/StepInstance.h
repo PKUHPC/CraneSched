@@ -53,6 +53,7 @@ struct StepInstance {
     uint32_t exit_code;
     std::string reason;
     google::protobuf::Timestamp timestamp;
+    bool provisional{false};
   };
   std::optional<PendingTerminalStatus> pending_terminal_status;
 
