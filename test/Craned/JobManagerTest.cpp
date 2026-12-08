@@ -573,8 +573,10 @@ TEST_F(EpilogCleanupIntegrationTest,
 TEST_F(EpilogCleanupIntegrationTest, HandlesPipeHoldersAndTimeoutVariants) {
   g_config.JobLifecycleHook.EpilogTimeout = 1;
 
-  // Descendant holds stdout after exit 0: bounded return and 0 drain.
+  // Descendant holds stdout after exit 0: closes after short flush grace
+  // without burning the full EpilogTimeout budget, and emits 0 drain.
   {
+    g_config.JobLifecycleHook.EpilogTimeout = 5;
     const auto sid_pid_file = dir_ / "setsid_ok.pid";
     const auto sid_tmp = sid_pid_file.string() + ".tmp";
     g_config.JobLifecycleHook.Epilogs = {WriteScript(
@@ -585,21 +587,52 @@ TEST_F(EpilogCleanupIntegrationTest, HandlesPipeHoldersAndTimeoutVariants) {
             "' ]; do /bin/sleep 0.01; done\nexit 0")};
     const auto t0 = std::chrono::steady_clock::now();
     RunCleanup(202);
-    EXPECT_LT(std::chrono::steady_clock::now() - t0, 2000ms);
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1500ms);
     EXPECT_TRUE(controller_.TakeRequests().empty());
     const pid_t sid_pid = WaitForPid(sid_pid_file);
     ASSERT_GT(sid_pid, 0);
     (void)kill(sid_pid, SIGKILL);
   }
 
-  // Script ignoring SIGTERM is escalated to SIGKILL and drained as timeout.
+  // Timeout sends SIGKILL directly to the process group, killing both the
+  // leader and any same-group descendant that ignores SIGTERM.
   {
-    g_config.JobLifecycleHook.Epilogs = {
-        WriteScript("ignore_term.sh", "trap '' TERM\nexec /bin/sleep 30")};
+    g_config.JobLifecycleHook.EpilogTimeout = 1;
+    const auto child_pid_file = dir_ / "stubborn_child.pid";
+    const auto child_tmp = child_pid_file.string() + ".tmp";
+    g_config.JobLifecycleHook.Epilogs = {WriteScript(
+        "stubborn_pg.sh",
+        "/bin/sh -c 'trap \"\" TERM; echo $$ > \"" + child_tmp + "\"; mv \"" +
+            child_tmp + "\" \"" + child_pid_file.string() +
+            "\"; exec /bin/sleep 30' &\nwhile [ ! -f '" +
+            child_pid_file.string() +
+            "' ]; do /bin/sleep 0.01; done\n/bin/sleep 30 &\nwait")};
     const auto t0 = std::chrono::steady_clock::now();
     RunCleanup(203);
     EXPECT_LT(std::chrono::steady_clock::now() - t0, 2000ms);
     ExpectSingleDrain("Epilog failed (timeout)");
+    const pid_t child_pid = WaitForPid(child_pid_file);
+    ASSERT_GT(child_pid, 0);
+    auto is_dead = [](pid_t pid) {
+      if (kill(pid, 0) == -1 && errno == ESRCH) return true;
+      std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+      std::string line;
+      if (!std::getline(stat, line)) return true;
+      const auto rparen = line.rfind(')');
+      return rparen != std::string::npos && rparen + 2 < line.size() &&
+             (line[rparen + 2] == 'Z' || line[rparen + 2] == 'X');
+    };
+    bool gone = false;
+    for (const auto end = std::chrono::steady_clock::now() + 500ms;
+         std::chrono::steady_clock::now() < end;
+         std::this_thread::sleep_for(10ms)) {
+      if (is_dead(child_pid)) {
+        gone = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(gone);
+    if (!gone) (void)kill(child_pid, SIGKILL);
   }
 
   // Script still running past deadline with trap 'exit 0' TERM + lingering pipe

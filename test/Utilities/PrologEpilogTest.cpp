@@ -128,20 +128,38 @@ TEST_F(PrologEpilogSyncTest, OutputPipeTimeoutAndAggregateBudgetContracts) {
     EXPECT_EQ(res.error().kind, PrologEpilogFailureKind::kTimedOut);
   }
 
-  // Multi-script aggregate budget skips launching the second script once the
-  // deadline is exhausted.
+  // Node Epilog short pipe flush grace: clean exit 0 + lingering pipe on script
+  // 1 closes quickly and lets script 2 complete within the remaining budget.
   {
-    const auto second_marker = m_dir_ / "second.ran";
+    const auto second_marker = m_dir_ / "second_ran.marker";
     const auto second = Script(
-        "second.sh", "echo ran > '" + second_marker.string() + "'\nexit 0");
-    auto args = Args(
-        {Script("first.sh", "/usr/bin/setsid /bin/sleep 2 &\nexit 0"), second},
-        1);
+        "second_ok.sh", "echo ran > '" + second_marker.string() + "'\nexit 0");
+    auto args =
+        Args({Script("first_pipe.sh", "/usr/bin/setsid /bin/sleep 2 &\nexit 0"),
+              second},
+             3);
+    args.decide_from_reaped_status_on_pipe_timeout = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = util::os::RunPrologOrEpiLog(args);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 1500ms);
+    EXPECT_TRUE(std::filesystem::exists(second_marker));
+  }
+
+  // Multi-script aggregate budget skips launching the second script when the
+  // first script actually times out.
+  {
+    const auto second_marker = m_dir_ / "second_skipped.marker";
+    const auto first = Script("first_to.sh", "exec /bin/sleep 30");
+    const auto second =
+        Script("second_skip.sh",
+               "echo ran > '" + second_marker.string() + "'\nexit 0");
+    auto args = Args({first, second}, 1);
     args.decide_from_reaped_status_on_pipe_timeout = true;
     auto res = util::os::RunPrologOrEpiLog(args);
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().kind, PrologEpilogFailureKind::kTimedOut);
-    EXPECT_EQ(res.error().failed_script, second);
+    EXPECT_EQ(res.error().failed_script, first);
     EXPECT_FALSE(std::filesystem::exists(second_marker));
   }
 
@@ -168,6 +186,11 @@ TEST(ChildExitWatcherTest, IdentityBindingNoexceptDetachAndLostOwnership) {
   EXPECT_TRUE(detached);
   EXPECT_TRUE(watcher.SignalWatched(h2, /*reaper_active=*/false, 0, false));
   h2->MarkReapedDirectly();
+  int reaped_status = 42;
+  detached = true;
+  EXPECT_FALSE(h2->TryTakeStatus(&reaped_status, &detached));
+  EXPECT_FALSE(detached);
+  EXPECT_EQ(reaped_status, 42);
   EXPECT_FALSE(watcher.SignalWatched(h2, /*reaper_active=*/false, 0, false));
 }
 

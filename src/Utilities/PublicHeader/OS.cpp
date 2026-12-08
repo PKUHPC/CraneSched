@@ -36,7 +36,6 @@
 #include <cstring>
 #include <format>
 #include <fstream>
-#include <future>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -954,60 +953,21 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
       // cross-contamination between sequential script executions.
       auto loop = uvw::loop::create();
       auto pipe_handle = loop->uninitialized_resource<uvw::pipe_handle>(false);
-      auto timeout_timer = loop->resource<uvw::timer_handle>();
-
-      // poll_timer replaces the previous idle_handle + sleep_for(50ms) design.
-      // A repeating 50ms timer is far less invasive than sleeping inside an
-      // idle callback, which would block the entire event loop and delay both
-      // pipe reads and the timeout timer.
-      // CPU overhead: ~20 lightweight syscalls per second (waitpid/wait_for),
-      // which is negligible even on the busiest node.
-      auto poll_timer = loop->resource<uvw::timer_handle>();
 
       std::string script_output;
 
-      // -----------------------------------------------------------------------
-      // Completion state
-      //
-      // We need TWO independent events before it is safe to inspect results:
-      //
-      //   child_exited  – poll_timer detected the child has terminated and
-      //                   stored the raw waitpid() status in exit_status.
-      //
-      //   pipe_ended    – end_event fired, meaning the kernel has flushed all
-      //                   buffered pipe data to us via data_event callbacks.
-      //
-      // Checking child_exited alone would risk processing a truncated
-      // script_output if pipe data was still in flight.  Checking pipe_ended
-      // alone would miss the exit status.  try_finish() gates on both.
-      // -----------------------------------------------------------------------
       bool child_exited = false;
       bool pipe_ended = false;
       bool child_timed_out = false;
       bool pipe_timed_out = false;
       bool pipe_grace_started = false;
       bool kill_initiated = false;
-      bool sigkill_sent = false;
       bool reap_deadline_started = false;
       bool has_error = false;      // fatal error; suppress normal completion
       int exit_status = 0;         // raw waitpid() status (not just exit code)
       bool loop_stopping = false;  // guard against double-closing handles
       steady_clock::time_point pipe_grace_deadline{};
-      steady_clock::time_point sigkill_deadline{};
       steady_clock::time_point reap_deadline{};
-
-      // --- stop_loop
-      // ----------------------------------------------------------- Close all
-      // active handles.  Once every handle is closed, libuv exits loop->run()
-      // automatically.  Idempotent via loop_stopping guard.
-      // -------------------------------------------------------------------------
-      auto stop_loop = [&]() {
-        if (loop_stopping) return;
-        loop_stopping = true;
-        if (!pipe_handle->closing()) pipe_handle->close();
-        if (!timeout_timer->closing()) timeout_timer->close();
-        if (!poll_timer->closing()) poll_timer->close();
-      };
 
       auto send_group_signal = [&](int sig) -> bool {
         if (!exclusive_reap_owner && args.signal_watched_child_fn) {
@@ -1037,6 +997,41 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
             std::this_thread::sleep_for(milliseconds(10));
           }
         }
+      };
+
+      // Initialise the pipe handle before creating timers so early returns
+      // leave no unclosed handles on the local loop.
+      int err = pipe_handle->init();
+      if (err) {
+        CRANE_ERROR("Failed to init pipe_handle for '{}': {}", script,
+                    uv_strerror(err));
+        (void)send_group_signal(SIGKILL);
+        reap_direct_bounded();
+        close(stdout_pipe[0]);
+        return launcher_error();
+      }
+
+      err = pipe_handle->open(stdout_pipe[0]);
+      if (err) {
+        CRANE_ERROR("Failed to open pipe_handle for '{}': {}", script,
+                    uv_strerror(err));
+        (void)send_group_signal(SIGKILL);
+        reap_direct_bounded();
+        close(stdout_pipe[0]);
+        if (!pipe_handle->closing()) pipe_handle->close();
+        loop->run();
+        return launcher_error();
+      }
+
+      auto timeout_timer = loop->resource<uvw::timer_handle>();
+      auto poll_timer = loop->resource<uvw::timer_handle>();
+
+      auto stop_loop = [&]() {
+        if (loop_stopping) return;
+        loop_stopping = true;
+        if (!pipe_handle->closing()) pipe_handle->close();
+        if (!timeout_timer->closing()) timeout_timer->close();
+        if (!poll_timer->closing()) poll_timer->close();
       };
 
       // Proceed once both child_exited and pipe_ended are observed.
@@ -1165,20 +1160,16 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
                       script, pid);
           child_timed_out = true;
           kill_initiated = true;
-          (void)send_group_signal(SIGTERM);
-          sigkill_deadline = now + milliseconds(50);
+          (void)send_group_signal(SIGKILL);
           reap_deadline_started = true;
           reap_deadline = now + milliseconds(2000);
-        }
-        if (kill_initiated && !sigkill_sent && !child_exited &&
-            now >= sigkill_deadline) {
-          (void)send_group_signal(SIGKILL);
-          sigkill_sent = true;
         }
         if (child_exited && !pipe_ended && !pipe_grace_started) {
           pipe_grace_started = true;
           pipe_grace_deadline =
-              std::max(script_deadline, now + milliseconds(100));
+              args.decide_from_reaped_status_on_pipe_timeout
+                  ? now + milliseconds(100)
+                  : std::max(script_deadline, now + milliseconds(100));
         }
         if (pipe_grace_started && !pipe_ended && now >= pipe_grace_deadline) {
           CRANE_WARN(
@@ -1194,10 +1185,6 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
           return;
         }
         if (reap_deadline_started && now >= reap_deadline) {
-          if (kill_initiated && !sigkill_sent) {
-            (void)send_group_signal(SIGKILL);
-            sigkill_sent = true;
-          }
           if (!pipe_ended) {
             if (!pipe_handle->closing()) pipe_handle->close();
             pipe_ended = true;
@@ -1218,29 +1205,6 @@ std::expected<std::string, RunPrologEpilogStatus> RunPrologOrEpiLog(
           stop_loop();
         }
       };
-
-      // -----------------------------------------------------------------------
-      // Initialise the pipe handle and associate it with the OS pipe fd.
-      // -----------------------------------------------------------------------
-      int err = pipe_handle->init();
-      if (err) {
-        CRANE_ERROR("Failed to init pipe_handle for '{}': {}", script,
-                    uv_strerror(err));
-        (void)send_group_signal(SIGKILL);
-        reap_direct_bounded();
-        close(stdout_pipe[0]);
-        return launcher_error();
-      }
-
-      err = pipe_handle->open(stdout_pipe[0]);
-      if (err) {
-        CRANE_ERROR("Failed to open pipe_handle for '{}': {}", script,
-                    uv_strerror(err));
-        (void)send_group_signal(SIGKILL);
-        reap_direct_bounded();
-        close(stdout_pipe[0]);
-        return launcher_error();
-      }
 
       // -----------------------------------------------------------------------
       // Pipe: data event

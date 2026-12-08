@@ -26,7 +26,6 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -69,7 +68,7 @@ struct RunPrologEpilogStatus {
 
 class ChildExitWatcher {
  public:
-  enum class State { kWatching, kDelivered, kDetached };
+  enum class State { kWatching, kDelivered, kDetached, kReapedDirectly };
 
   struct WatchSlot {
     std::mutex mu;
@@ -90,7 +89,7 @@ class ChildExitWatcher {
 
     void MarkReapedDirectly() noexcept {
       std::lock_guard<std::mutex> lock(mu);
-      state = State::kDelivered;
+      state = State::kReapedDirectly;
     }
   };
 
