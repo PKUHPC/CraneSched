@@ -1,0 +1,28 @@
+version: "2"
+
+run:
+  tests: false
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - durationcheck
+    - errcheck
+    - govet
+    - ineffassign
+    - misspell
+    - nilerr
+    - staticcheck
+    - unconvert
+    - unused
+  settings:
+    staticcheck:
+      checks:
+        - "all"
+        - "-ST*"
+        - "-QF*"
+  exclusions:
+    generated: lax
+    paths:
+      - generated

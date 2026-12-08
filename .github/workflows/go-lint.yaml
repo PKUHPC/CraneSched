@@ -1,0 +1,55 @@
+name: Go Lint
+
+on:
+  workflow_dispatch: {}
+  pull_request:
+    paths:
+      - 'go/**'
+      - 'protos/**'
+      - '.github/workflows/go-lint.yaml'
+  push:
+    branches:
+      - master
+    paths:
+      - 'go/**'
+      - 'protos/**'
+      - '.github/workflows/go-lint.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: go-lint-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  golangci-lint:
+    name: golangci-lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Install protoc and Go protobuf plugins
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.5
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Generate Go protobuf files
+        run: make -C go protos
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          working-directory: go
