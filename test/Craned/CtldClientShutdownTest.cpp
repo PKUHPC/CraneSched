@@ -346,8 +346,8 @@ TEST_F(CtldClientShutdownTest, IgnoresLateEventsInEachHandshakeState) {
       ASSERT_TRUE(machine.EvRecvConfigFromCtld(configuration));
     const auto session = machine.GetSession();
     if (phase == Registering) {
-      ASSERT_TRUE(machine.EvConfigurationDone(
-          token, session.session_id, lost_jobs, lost_steps));
+      ASSERT_TRUE(machine.EvConfigurationDone(token, session.session_id,
+                                              lost_jobs, lost_steps));
     }
     g_thread_pool->wait();
 
