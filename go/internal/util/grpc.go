@@ -205,7 +205,10 @@ func GetStubToCtldByConfig(config *Config) protos.CraneCtldClient {
 		}
 
 		refreshCertificateFunc := func() error {
-			return DoSignAndSaveUserCertificate(config)
+			if err := DoSignAndSaveUserCertificate(config); err != nil && !IsConfirmUncertainError(err) {
+				return err
+			}
+			return nil
 		}
 
 		updateConnFunc := func() (*grpc.ClientConn, error) {
@@ -338,7 +341,7 @@ func UpdateTLSConfig(config *Config) (*tls.Config, error) {
 }
 
 func UpdateTLSConfigContext(ctx context.Context, config *Config) (*tls.Config, error) {
-	if err := SignAndSaveUserCertificateContext(ctx, config); err != nil {
+	if err := SignAndSaveUserCertificateContext(ctx, config); err != nil && !IsConfirmUncertainError(err) {
 		caCert, err := os.ReadFile(config.TlsConfig.CaFilePath)
 		if err != nil {
 			return nil, err

@@ -20,6 +20,7 @@
 #include "CtldPublicDefs.h"
 // Precompiled header comes first!
 
+#include <functional>
 #include <optional>
 
 #include "AccountDefs.h"
@@ -168,15 +169,41 @@ class AccountManager {
       uint32_t uid, const std::string& partition_name,
       const std::unordered_set<std::string>& accounts);
 
+  enum class CertIssueDecision {
+    kIssueFresh,
+    kReplaceUnconfirmed,
+    kRejectDuplicate,
+  };
+
+  static CertIssueDecision DecideUserCertificateIssuance(const User& user);
+  static void PreparePendingCertificateIssuance(User* user,
+                                                const std::string& new_serial);
+  static void RecordPendingCertificateRevocation(User* user,
+                                                 const std::string& serial);
+  static bool DrainPendingRevocations(
+      User* user, const std::function<bool(const std::string&)>& revoke_fn);
+  static bool IsSerialPendingRevocation(const User& user,
+                                        const std::string& serial);
+
+  bool IsCertificatePendingRevocation(uint32_t uid,
+                                      const std::string& serial_number);
+
   CraneExpected<std::string> SignUserCertificate(uint32_t uid,
                                                  const std::string& csr_content,
                                                  const std::string& alt_names);
+
+  CraneExpected<void> ConfirmUserCertificate(uint32_t uid,
+                                             const std::string& serial_number);
+
+  void ConfirmUserCertificateIfPending(uint32_t uid,
+                                       const std::string& serial_number);
 
   CraneExpectedRich<void> ResetUserCertificate(uint32_t uid,
                                                const std::string& username);
 
  private:
   void InitDataMap_();
+  void DrainUserPendingRevocationsNoLock_(User* user);
 
   CraneExpectedRich<const User*> GetUserInfoByUidNoLock_(uint32_t uid);
 

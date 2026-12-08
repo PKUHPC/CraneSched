@@ -93,7 +93,7 @@ func (s *Session) Query(ctx context.Context, call func(context.Context, protos.C
 }
 
 func (s *Session) renew(ctx context.Context) error {
-	if err := util.DoSignAndSaveUserCertificateContext(ctx, s.config); err != nil {
+	if err := util.DoSignAndSaveUserCertificateContext(ctx, s.config); err != nil && !util.IsConfirmUncertainError(err) {
 		return err
 	}
 	return s.connect(ctx)

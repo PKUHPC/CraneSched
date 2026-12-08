@@ -2007,6 +2007,94 @@ CraneExpectedRich<void> AccountManager::CheckIfUidHasPermOnUser(
                                          read_only_priv);
 }
 
+AccountManager::CertIssueDecision AccountManager::DecideUserCertificateIssuance(
+    const User& user) {
+  if (user.cert_number.empty()) return CertIssueDecision::kIssueFresh;
+  if (!user.cert_confirmed) return CertIssueDecision::kReplaceUnconfirmed;
+  return CertIssueDecision::kRejectDuplicate;
+}
+
+void AccountManager::RecordPendingCertificateRevocation(
+    User* user, const std::string& serial) {
+  if (!user || serial.empty()) return;
+  if (!ranges::contains(user->pending_revoke_certs, serial)) {
+    user->pending_revoke_certs.push_back(serial);
+  }
+}
+
+void AccountManager::PreparePendingCertificateIssuance(
+    User* user, const std::string& new_serial) {
+  if (!user) return;
+  if (!user->cert_number.empty() && user->cert_number != new_serial) {
+    RecordPendingCertificateRevocation(user, user->cert_number);
+  }
+  user->pending_revoke_certs.remove(new_serial);
+  user->cert_number = new_serial;
+  user->cert_confirmed = false;
+}
+
+bool AccountManager::DrainPendingRevocations(
+    User* user, const std::function<bool(const std::string&)>& revoke_fn) {
+  if (!user || user->pending_revoke_certs.empty()) return false;
+  bool changed = false;
+  for (auto it = user->pending_revoke_certs.begin();
+       it != user->pending_revoke_certs.end();) {
+    if (revoke_fn(*it)) {
+      it = user->pending_revoke_certs.erase(it);
+      changed = true;
+    } else {
+      ++it;
+    }
+  }
+  return changed;
+}
+
+bool AccountManager::IsSerialPendingRevocation(const User& user,
+                                               const std::string& serial) {
+  if (serial.empty()) return false;
+  return ranges::contains(user.pending_revoke_certs, serial);
+}
+
+bool AccountManager::IsCertificatePendingRevocation(
+    uint32_t uid, const std::string& serial_number) {
+  util::read_lock_guard user_guard(m_rw_user_mutex_);
+  auto user_result = GetUserInfoByUidNoLock_(uid);
+  if (!user_result) return false;
+  return IsSerialPendingRevocation(*user_result.value(), serial_number);
+}
+
+void AccountManager::DrainUserPendingRevocationsNoLock_(User* user) {
+  if (!user || user->pending_revoke_certs.empty() || !g_vault_client) return;
+
+  User candidate = *user;
+  const bool changed =
+      DrainPendingRevocations(&candidate, [](const std::string& serial) {
+        if (!g_vault_client->RevokeCert(serial)) {
+          CRANE_WARN(
+              "Failed to revoke pending certificate {}; keeping it tracked "
+              "and locally denied until revocation succeeds.",
+              serial);
+          return false;
+        }
+        return true;
+      });
+  if (!changed) return;
+
+  bool updated = false;
+  mongocxx::client_session::with_transaction_cb callback =
+      [&](mongocxx::client_session* session) {
+        updated = g_db_client->UpdateUser(candidate);
+      };
+  if (g_db_client->CommitTransaction(callback) && updated) {
+    user->pending_revoke_certs = candidate.pending_revoke_certs;
+  } else {
+    CRANE_WARN(
+        "Failed to clear revoked certificates from database for user {}; "
+        "will retry later.",
+        user->name);
+  }
+}
+
 CraneExpected<std::string> AccountManager::SignUserCertificate(
     uint32_t uid, const std::string& csr_content,
     const std::string& alt_names) {
@@ -2016,9 +2104,16 @@ CraneExpected<std::string> AccountManager::SignUserCertificate(
   if (!user_result) return std::unexpected(user_result.error().code());
   const User* op_user = user_result.value();
 
-  // Verify whether the serial number already exists in the user database.
-  if (!op_user->cert_number.empty())
+  // Only reject as duplicate once the issued certificate has been confirmed by
+  // the client. An unconfirmed serial indicates a previous local save or
+  // delivery failure and may be safely replaced and revoked.
+  const auto decision = DecideUserCertificateIssuance(*op_user);
+  if (decision == CertIssueDecision::kRejectDuplicate) {
     return std::unexpected(CraneErrCode::ERR_DUPLICATE_CERTIFICATE);
+  }
+  const std::string previous_unconfirmed_serial =
+      decision == CertIssueDecision::kReplaceUnconfirmed ? op_user->cert_number
+                                                         : std::string{};
 
   std::string common_name =
       g_config.ListenConf.TlsConfig.DomainSuffix.empty()
@@ -2030,24 +2125,129 @@ CraneExpected<std::string> AccountManager::SignUserCertificate(
   if (!sign_response)
     return std::unexpected(CraneErrCode::ERR_SIGN_CERTIFICATE);
 
-  // Save the serial number in the database.
+  User updated_user = *op_user;
+  PreparePendingCertificateIssuance(&updated_user,
+                                    sign_response->serial_number);
+
+  bool updated = false;
   mongocxx::client_session::with_transaction_cb callback =
       [&](mongocxx::client_session* session) {
-        g_db_client->UpdateEntityOne(MongodbClient::EntityType::USER, "$set",
-                                     op_user->name, "cert_number",
-                                     sign_response->serial_number);
+        updated = g_db_client->UpdateUser(updated_user);
       };
 
   // Update to database
-  if (!g_db_client->CommitTransaction(callback)) {
+  if (!g_db_client->CommitTransaction(callback) || !updated) {
+    if (!g_vault_client->RevokeCert(sign_response->serial_number)) {
+      CRANE_WARN(
+          "Failed to revoke uncommitted certificate {} for user {} after "
+          "database update failure; recording pending revocation.",
+          sign_response->serial_number, op_user->name);
+      User rollback_user = *op_user;
+      RecordPendingCertificateRevocation(&rollback_user,
+                                         sign_response->serial_number);
+      RecordPendingCertificateRevocation(m_user_map_[op_user->name].get(),
+                                         sign_response->serial_number);
+      bool persisted = false;
+      mongocxx::client_session::with_transaction_cb persist_revoke =
+          [&](mongocxx::client_session* session) {
+            persisted = g_db_client->UpdateUser(rollback_user);
+          };
+      if (!g_db_client->CommitTransaction(persist_revoke) || !persisted) {
+        CRANE_WARN(
+            "Failed to persist pending revocation for uncommitted certificate "
+            "{} of user {}; keeping it locally denied in memory.",
+            sign_response->serial_number, op_user->name);
+      }
+    }
     return std::unexpected(CraneErrCode::ERR_UPDATE_DATABASE);
   }
 
-  m_user_map_[op_user->name]->cert_number = sign_response->serial_number;
+  *m_user_map_[op_user->name] = updated_user;
+  DrainUserPendingRevocationsNoLock_(m_user_map_[op_user->name].get());
 
-  CRANE_INFO("The user {} successfully signed the certificate.", op_user->name);
+  if (!previous_unconfirmed_serial.empty() &&
+      previous_unconfirmed_serial != sign_response->serial_number) {
+    CRANE_INFO("Replaced unconfirmed certificate {} for user {} with {}.",
+               previous_unconfirmed_serial, op_user->name,
+               sign_response->serial_number);
+  } else {
+    CRANE_INFO("The user {} successfully signed the pending certificate {}.",
+               op_user->name, sign_response->serial_number);
+  }
 
   return sign_response->certificate;
+}
+
+CraneExpected<void> AccountManager::ConfirmUserCertificate(
+    uint32_t uid, const std::string& serial_number) {
+  {
+    util::read_lock_guard user_guard(m_rw_user_mutex_);
+    auto user_result = GetUserInfoByUidNoLock_(uid);
+    if (!user_result) return std::unexpected(user_result.error().code());
+    const User* op_user = user_result.value();
+    if (op_user->cert_number.empty() || op_user->cert_number != serial_number ||
+        IsSerialPendingRevocation(*op_user, serial_number)) {
+      return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
+    }
+    if (op_user->cert_confirmed && op_user->pending_revoke_certs.empty()) {
+      return {};
+    }
+  }
+
+  util::write_lock_guard user_guard(m_rw_user_mutex_);
+  auto user_result = GetUserInfoByUidNoLock_(uid);
+  if (!user_result) return std::unexpected(user_result.error().code());
+  const User* op_user = user_result.value();
+  if (op_user->cert_number.empty() || op_user->cert_number != serial_number ||
+      IsSerialPendingRevocation(*op_user, serial_number)) {
+    return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
+  }
+  if (op_user->cert_confirmed) {
+    DrainUserPendingRevocationsNoLock_(m_user_map_[op_user->name].get());
+    return {};
+  }
+
+  User updated_user = *op_user;
+  updated_user.cert_confirmed = true;
+  if (g_vault_client) {
+    DrainPendingRevocations(&updated_user, [](const std::string& serial) {
+      return g_vault_client->RevokeCert(serial);
+    });
+  }
+
+  bool updated = false;
+  mongocxx::client_session::with_transaction_cb callback =
+      [&](mongocxx::client_session* session) {
+        updated = g_db_client->UpdateUser(updated_user);
+      };
+  if (!g_db_client->CommitTransaction(callback) || !updated) {
+    return std::unexpected(CraneErrCode::ERR_UPDATE_DATABASE);
+  }
+
+  *m_user_map_[op_user->name] = updated_user;
+  CRANE_INFO("Confirmed certificate {} for user {}.", serial_number,
+             op_user->name);
+  return {};
+}
+
+void AccountManager::ConfirmUserCertificateIfPending(
+    uint32_t uid, const std::string& serial_number) {
+  {
+    util::read_lock_guard user_guard(m_rw_user_mutex_);
+    auto user_result = GetUserInfoByUidNoLock_(uid);
+    if (!user_result) return;
+    const User* op_user = user_result.value();
+    if (op_user->cert_confirmed || op_user->cert_number.empty() ||
+        op_user->cert_number != serial_number) {
+      return;
+    }
+  }
+
+  auto result = ConfirmUserCertificate(uid, serial_number);
+  if (!result) {
+    CRANE_WARN("Failed to confirm pending certificate {} for uid {}: {}",
+               serial_number, uid, static_cast<int>(result.error()));
+  }
 }
 
 CraneExpected<void> AccountManager::CheckModifyPartitionAcl(
@@ -2091,27 +2291,39 @@ CraneExpectedRich<void> AccountManager::ResetUserCertificate(
   auto result = CheckIfUserHasHigherPrivThan_(*op_user, User::None);
   if (!result) return result;
 
+  DrainUserPendingRevocationsNoLock_(m_user_map_[p_target_user->name].get());
+  if (!m_user_map_[p_target_user->name]->pending_revoke_certs.empty())
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_REVOKE_CERTIFICATE, username));
+
   if (!p_target_user->cert_number.empty() &&
       !g_vault_client->RevokeCert(p_target_user->cert_number))
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_REVOKE_CERTIFICATE, username));
 
-  // Save the serial number in the database.
+  User updated_user = *m_user_map_[p_target_user->name];
+  updated_user.cert_number.clear();
+  updated_user.cert_confirmed = false;
+  updated_user.pending_revoke_certs.clear();
+
+  // Clear the certificate serial and confirmation state in the database.
+  bool updated = false;
   mongocxx::client_session::with_transaction_cb callback =
       [&](mongocxx::client_session* session) {
-        g_db_client->UpdateEntityOne(MongodbClient::EntityType::USER, "$set",
-                                     p_target_user->name, "cert_number", "");
+        updated = g_db_client->UpdateUser(updated_user);
       };
 
   // Update to database
-  if (!g_db_client->CommitTransaction(callback))
+  if (!g_db_client->CommitTransaction(callback) || !updated)
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_UPDATE_DATABASE, ""));
 
   CRANE_DEBUG("Reset User {} Certificate {}", p_target_user->name,
               p_target_user->cert_number);
 
-  m_user_map_[p_target_user->name]->cert_number = "";
+  m_user_map_[p_target_user->name]->cert_number.clear();
+  m_user_map_[p_target_user->name]->cert_confirmed = false;
+  m_user_map_[p_target_user->name]->pending_revoke_certs.clear();
 
   return {};
 }
@@ -2855,7 +3067,12 @@ void AccountManager::InitDataMap_() {
   std::list<User> user_list;
   g_db_client->SelectAllUser(&user_list);
   for (auto& user : user_list) {
-    m_user_map_[user.name] = std::make_unique<User>(user);
+    auto& slot = m_user_map_[user.name];
+    slot = std::make_unique<User>(user);
+    if (g_config.VaultConf.Enabled && g_vault_client &&
+        !slot->pending_revoke_certs.empty()) {
+      DrainUserPendingRevocationsNoLock_(slot.get());
+    }
   }
 
   std::list<Account> account_list;
@@ -3290,11 +3507,22 @@ CraneExpectedRich<void> AccountManager::DeleteUser_(
     }
   }
 
-  if (g_config.VaultConf.Enabled) {
-    if (res_user.deleted && !res_user.cert_number.empty() &&
+  if (g_config.VaultConf.Enabled && res_user.deleted) {
+    DrainUserPendingRevocationsNoLock_(m_user_map_[user.name].get());
+    res_user.pending_revoke_certs =
+        m_user_map_[user.name]->pending_revoke_certs;
+    if (!res_user.pending_revoke_certs.empty())
+      return std::unexpected{
+          FormatRichErr(CraneErrCode::ERR_REVOKE_CERTIFICATE, user.name)};
+    if (!res_user.cert_number.empty() &&
         !g_vault_client->RevokeCert(res_user.cert_number))
       return std::unexpected{
           FormatRichErr(CraneErrCode::ERR_REVOKE_CERTIFICATE, user.name)};
+  }
+  if (res_user.deleted) {
+    res_user.cert_number.clear();
+    res_user.cert_confirmed = false;
+    res_user.pending_revoke_certs.clear();
   }
 
   mongocxx::client_session::with_transaction_cb callback =

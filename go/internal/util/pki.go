@@ -1,6 +1,7 @@
 package util
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -10,30 +11,73 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"syscall"
 	"time"
 
+	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"google.golang.org/grpc"
+	grpccodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	grpcstatus "google.golang.org/grpc/status"
 )
+
+const userCertReserveBytes = 8 * 1024
+
+var (
+	userCertConfirmTimeout     = 10 * time.Second
+	userCertConfirmMaxAttempts = 3
+	userCertConfirmRetryDelay  = 100 * time.Millisecond
+	createTempCredentialFile   = os.CreateTemp
+	syncCredentialDir          = defaultSyncCredentialDir
+)
+
+// ConfirmUncertainError reports that the user key and certificate were durably
+// saved locally, but the confirmation RPC did not reach a definitive outcome
+// (for example, due to a transport interruption or RPC timeout). Callers may
+// retain and present the saved pair so CraneCtld can confirm it on use.
+type ConfirmUncertainError struct {
+	Err error
+}
+
+func (e *ConfirmUncertainError) Error() string {
+	return fmt.Sprintf("confirm user certificate (uncertain): %v", e.Err)
+}
+
+func (e *ConfirmUncertainError) Unwrap() error {
+	return e.Err
+}
+
+func IsConfirmUncertainError(err error) bool {
+	var target *ConfirmUncertainError
+	return errors.As(err, &target)
+}
 
 func SignAndSaveUserCertificate(config *Config) error {
 	return SignAndSaveUserCertificateContext(context.Background(), config)
 }
 
 func SignAndSaveUserCertificateContext(ctx context.Context, config *Config) error {
+	certPath := filepath.Join(config.TlsConfig.UserTlsCertPath, "user.pem")
+	keyPath := filepath.Join(config.TlsConfig.UserTlsCertPath, "user.key")
 
-	certPath := fmt.Sprintf("%s/user.pem", config.TlsConfig.UserTlsCertPath)
-	keyPath := fmt.Sprintf("%s/user.key", config.TlsConfig.UserTlsCertPath)
-
-	if FileExists(certPath) && FileExists(keyPath) {
+	if hasUsableUserCredentials(certPath, keyPath) {
 		return nil
 	}
 
-	return DoSignAndSaveUserCertificateContext(ctx, config)
+	return signAndSaveUserCertificateLocked(ctx, config, true)
+}
+
+func hasUsableUserCredentials(certPath, keyPath string) bool {
+	if !FileExists(certPath) || !FileExists(keyPath) {
+		return false
+	}
+	_, err := tls.LoadX509KeyPair(certPath, keyPath)
+	return err == nil
 }
 
 func DoSignAndSaveUserCertificate(config *Config) error {
@@ -41,12 +85,79 @@ func DoSignAndSaveUserCertificate(config *Config) error {
 }
 
 func DoSignAndSaveUserCertificateContext(ctx context.Context, config *Config) error {
+	return signAndSaveUserCertificateLocked(ctx, config, false)
+}
+
+func lockUserCredentialDir(ctx context.Context, dir string) (func(), error) {
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	fd := int(dirFile.Fd())
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() {
+				_ = syscall.Flock(fd, syscall.LOCK_UN)
+				_ = dirFile.Close()
+			}, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
+			_ = dirFile.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			_ = dirFile.Close()
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func defaultSyncCredentialDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyIfMissing bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
+	dir := config.TlsConfig.UserTlsCertPath
+	certPath := filepath.Join(dir, "user.pem")
+	keyPath := filepath.Join(dir, "user.key")
+
+	createdDirs, err := mkdirAllTracked(dir, 0700)
+	if err != nil {
+		return fmt.Errorf("prepare user credential directory %s: %w", dir, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			for _, d := range slices.Backward(createdDirs) {
+				_ = os.Remove(d)
+			}
+		}
+	}()
+
+	unlock, err := lockUserCredentialDir(ctx, dir)
+	if err != nil {
+		return fmt.Errorf("lock user credential directory %s: %w", dir, err)
+	}
+	defer unlock()
+
+	if onlyIfMissing && hasUsableUserCredentials(certPath, keyPath) {
+		committed = true
+		return nil
+	}
+
 	uid := uint32(os.Getuid())
-	privateKey, privateKeyPEM, createKey, err := userCertificateKey(filepath.Join(config.TlsConfig.UserTlsCertPath, "user.key"))
+	privateKey, privateKeyPEM, createKey, err := userCertificateKey(keyPath)
 	if err != nil {
 		return err
 	}
@@ -68,6 +179,15 @@ func DoSignAndSaveUserCertificateContext(ctx context.Context, config *Config) er
 		Type:  "CERTIFICATE REQUEST",
 		Bytes: csrBytes,
 	})
+
+	// Stage and sync the key, CSR, and a certificate block reservation before
+	// contacting CraneCtld so unwritable or full home directories fail early
+	// with the real local I/O error instead of minting an unsaveable certificate.
+	stage, err := prepareUserCredentialStage(dir, privateKeyPEM, csrPEM, createKey)
+	if err != nil {
+		return err
+	}
+	defer stage.cleanup()
 
 	serverAddr := fmt.Sprintf("%s:%s", config.ControlMachineConnectAddr(), config.CraneCtldListenPort)
 
@@ -101,10 +221,111 @@ func DoSignAndSaveUserCertificateContext(ctx context.Context, config *Config) er
 	}
 
 	certificate := []byte(response.Certificate)
-	if _, err := tls.X509KeyPair(certificate, privateKeyPEM); err != nil {
+	signedPair, err := tls.X509KeyPair(certificate, privateKeyPEM)
+	if err != nil {
 		return fmt.Errorf("invalid signed user certificate: %w", err)
 	}
-	return saveUserCredentials(ctx, config.TlsConfig.UserTlsCertPath, privateKeyPEM, csrPEM, certificate, createKey)
+	expectedCert, err := x509.ParseCertificate(signedPair.Certificate[0])
+	if err != nil {
+		return fmt.Errorf("parse signed user certificate: %w", err)
+	}
+	if err := stage.commit(ctx, certificate); err != nil {
+		return err
+	}
+	committed = true
+	return confirmUserCertificateContext(ctx, config, uid, expectedCert)
+}
+
+func isDefinitiveConfirmError(err error) bool {
+	switch grpcstatus.Code(err) {
+	case grpccodes.Unauthenticated,
+		grpccodes.InvalidArgument,
+		grpccodes.PermissionDenied,
+		grpccodes.FailedPrecondition:
+		return true
+	default:
+		return false
+	}
+}
+
+func confirmUserCertificateContext(ctx context.Context, config *Config, uid uint32, expectedCert *x509.Certificate) error {
+	certPath := filepath.Join(config.TlsConfig.UserTlsCertPath, "user.pem")
+	keyPath := filepath.Join(config.TlsConfig.UserTlsCertPath, "user.key")
+
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return fmt.Errorf("reload saved user certificate: %w", err)
+	}
+	if expectedCert != nil {
+		installedCert, parseErr := x509.ParseCertificate(cert.Certificate[0])
+		if parseErr != nil {
+			return fmt.Errorf("parse installed user certificate: %w", parseErr)
+		}
+		if !bytes.Equal(installedCert.Raw, expectedCert.Raw) {
+			return fmt.Errorf("installed user certificate serial %s does not match signed serial %s",
+				installedCert.SerialNumber.String(), expectedCert.SerialNumber.String())
+		}
+	}
+	caCert, err := os.ReadFile(config.TlsConfig.CaFilePath)
+	if err != nil {
+		return err
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(caCert) {
+		return fmt.Errorf("failed to append CA certificate from %s", config.TlsConfig.CaFilePath)
+	}
+
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		RootCAs:      caPool,
+		ServerName:   "*." + config.TlsConfig.DomainSuffix,
+		MinVersion:   tls.VersionTLS13,
+	}
+	serverAddr := fmt.Sprintf("%s:%s", config.ControlMachineConnectAddr(), config.CraneCtldListenPort)
+	conn, err := grpc.NewClient(serverAddr,
+		grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)),
+		grpc.WithKeepaliveParams(ClientKeepAliveParams),
+		grpc.WithConnectParams(ClientConnectParams),
+		grpc.WithIdleTimeout(time.Duration(math.MaxInt64)))
+	if err != nil {
+		return &ConfirmUncertainError{Err: err}
+	}
+	defer conn.Close()
+
+	client := protos.NewCraneCtldClient(conn)
+	maxAttempts := max(userCertConfirmMaxAttempts, 1)
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 && userCertConfirmRetryDelay > 0 {
+			timer := time.NewTimer(userCertConfirmRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return &ConfirmUncertainError{Err: lastErr}
+			case <-timer.C:
+			}
+		}
+		callCtx, cancel := context.WithTimeout(ctx, userCertConfirmTimeout)
+		resp, err := client.ConfirmUserCertificate(callCtx, &protos.ConfirmUserCertificateRequest{Uid: uid})
+		cancel()
+		if err == nil {
+			if resp.Ok {
+				return nil
+			}
+			return fmt.Errorf("confirm user certificate: %s", ErrMsg(resp.Reason))
+		}
+		if grpcstatus.Code(err) == grpccodes.Unimplemented {
+			return nil
+		}
+		if isDefinitiveConfirmError(err) {
+			return fmt.Errorf("confirm user certificate: %w", err)
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return &ConfirmUncertainError{Err: lastErr}
 }
 
 // Renewal keeps the existing key so that replacing only the certificate is an
@@ -149,51 +370,209 @@ func userCertificateKey(path string) (*rsa.PrivateKey, []byte, bool, error) {
 	return key, keyPEM, true, nil
 }
 
-func saveUserCredentials(ctx context.Context, dir string, key, csr, certificate []byte, createKey bool) error {
-	if err := os.MkdirAll(dir, 0700); err != nil {
+type userCredentialStage struct {
+	dir         string
+	createKey   bool
+	createdDirs []string
+	keyPath     string
+	csrPath     string
+	pemPath     string
+	pemFile     *os.File
+	committed   bool
+}
+
+func mkdirAllTracked(dir string, perm os.FileMode) ([]string, error) {
+	clean := filepath.Clean(dir)
+	var missing []string
+	cur := clean
+	for {
+		info, err := os.Stat(cur)
+		if err == nil {
+			if !info.IsDir() {
+				return nil, fmt.Errorf("%s is not a directory", cur)
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	slices.Reverse(missing)
+	created := make([]string, 0, len(missing))
+	for _, p := range missing {
+		if err := os.Mkdir(p, perm); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			for _, c := range slices.Backward(created) {
+				_ = os.Remove(c)
+			}
+			return nil, err
+		}
+		created = append(created, p)
+	}
+	return created, nil
+}
+
+func writeSyncedTempFile(dir, prefix string, mode os.FileMode, data []byte) (string, error) {
+	tmp, err := createTempCredentialFile(dir, prefix)
+	if err != nil {
+		return "", err
+	}
+	name := tmp.Name()
+	if err = tmp.Chmod(mode); err == nil {
+		_, err = tmp.Write(data)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
+}
+
+func prepareUserCredentialStage(dir string, key, csr []byte, createKey bool) (*userCredentialStage, error) {
+	createdDirs, err := mkdirAllTracked(dir, 0700)
+	if err != nil {
+		return nil, fmt.Errorf("prepare user credential directory %s: %w", dir, err)
+	}
+	stage := &userCredentialStage{
+		dir:         dir,
+		createKey:   createKey,
+		createdDirs: createdDirs,
+	}
+	cleanupOnErr := true
+	defer func() {
+		if cleanupOnErr {
+			stage.cleanup()
+		}
+	}()
+
+	if createKey {
+		stage.keyPath, err = writeSyncedTempFile(dir, ".user.key-*", 0600, key)
+		if err != nil {
+			return nil, fmt.Errorf("stage user private key: %w", err)
+		}
+	}
+	stage.csrPath, err = writeSyncedTempFile(dir, ".user.csr-*", 0600, csr)
+	if err != nil {
+		return nil, fmt.Errorf("stage user CSR: %w", err)
+	}
+
+	pemFile, err := createTempCredentialFile(dir, ".user.pem-*")
+	if err != nil {
+		return nil, fmt.Errorf("stage user certificate: %w", err)
+	}
+	stage.pemFile = pemFile
+	stage.pemPath = pemFile.Name()
+	if err = pemFile.Chmod(0644); err == nil {
+		_, err = pemFile.Write(make([]byte, userCertReserveBytes))
+	}
+	if err == nil {
+		err = pemFile.Sync()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("stage user certificate: %w", err)
+	}
+
+	cleanupOnErr = false
+	return stage, nil
+}
+
+func (s *userCredentialStage) commit(ctx context.Context, certificate []byte) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	type credentialFile struct {
-		name string
-		data []byte
-		mode os.FileMode
-	}
-	files := []credentialFile{{"user.csr", csr, 0600}, {"user.pem", certificate, 0644}}
-	if createKey {
-		files = append(files, credentialFile{"user.key", key, 0600})
-	}
-	staged := make(map[string]string, len(files))
-	for _, file := range files {
-		tmp, err := os.CreateTemp(dir, "."+file.name+"-*")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(tmp.Name())
-		staged[file.name] = tmp.Name()
-		if err = tmp.Chmod(file.mode); err == nil {
-			_, err = tmp.Write(file.data)
+	if s.pemFile != nil {
+		_, err := s.pemFile.Seek(0, io.SeekStart)
+		if err == nil {
+			_, err = s.pemFile.Write(certificate)
 		}
 		if err == nil {
-			err = tmp.Sync()
+			err = s.pemFile.Truncate(int64(len(certificate)))
 		}
-		if err = errors.Join(err, tmp.Close()); err != nil {
-			return err
+		if err == nil {
+			err = s.pemFile.Sync()
+		}
+		err = errors.Join(err, s.pemFile.Close())
+		s.pemFile = nil
+		if err != nil {
+			return fmt.Errorf("write user certificate: %w", err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if createKey {
+
+	installedKey := false
+	keyDest := filepath.Join(s.dir, "user.key")
+	csrDest := filepath.Join(s.dir, "user.csr")
+	pemDest := filepath.Join(s.dir, "user.pem")
+	if s.createKey {
 		// Publish a complete key without overwriting one installed by another
 		// process while the signing RPC was in flight. The loser can retry.
-		if err := os.Link(staged["user.key"], filepath.Join(dir, "user.key")); err != nil {
+		if err := os.Link(s.keyPath, keyDest); err != nil {
 			return fmt.Errorf("install user private key: %w", err)
 		}
+		installedKey = true
 	}
-	for _, name := range []string{"user.csr", "user.pem"} {
-		if err := os.Rename(staged[name], filepath.Join(dir, name)); err != nil {
-			return err
+	if err := os.Rename(s.csrPath, csrDest); err != nil {
+		if installedKey {
+			_ = os.Remove(keyDest)
+		}
+		return err
+	}
+	s.csrPath = ""
+	if err := os.Rename(s.pemPath, pemDest); err != nil {
+		if installedKey {
+			_ = os.Remove(keyDest)
+			_ = os.Remove(csrDest)
+		}
+		return err
+	}
+	s.pemPath = ""
+	if err := syncCredentialDir(s.dir); err != nil {
+		if installedKey {
+			_ = os.Remove(keyDest)
+			_ = os.Remove(csrDest)
+			_ = os.Remove(pemDest)
+		}
+		return fmt.Errorf("sync user credential directory %s: %w", s.dir, err)
+	}
+	s.committed = true
+	return nil
+}
+
+func (s *userCredentialStage) cleanup() {
+	if s.pemFile != nil {
+		_ = s.pemFile.Close()
+		s.pemFile = nil
+	}
+	for _, p := range []string{s.keyPath, s.csrPath, s.pemPath} {
+		if p != "" {
+			_ = os.Remove(p)
 		}
 	}
-	return nil
+	if !s.committed {
+		for _, d := range slices.Backward(s.createdDirs) {
+			_ = os.Remove(d)
+		}
+	}
+}
+
+func saveUserCredentials(ctx context.Context, dir string, key, csr, certificate []byte, createKey bool) error {
+	stage, err := prepareUserCredentialStage(dir, key, csr, createKey)
+	if err != nil {
+		return err
+	}
+	defer stage.cleanup()
+	return stage.commit(ctx, certificate)
 }

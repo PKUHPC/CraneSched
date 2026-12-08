@@ -3500,6 +3500,16 @@ void MongodbClient::ViewToUser_(const bsoncxx::document::view& user_view,
     }
 
     user->cert_number = ViewValueOr_(user_view["cert_number"], std::string{""});
+    user->cert_confirmed =
+        ViewValueOr_(user_view["cert_confirmed"], !user->cert_number.empty());
+    if (auto pending_revokes = user_view["pending_revoke_certs"];
+        pending_revokes && pending_revokes.type() == bsoncxx::type::k_array) {
+      for (auto&& serial : pending_revokes.get_array().value) {
+        if (serial.type() == bsoncxx::type::k_string) {
+          user->pending_revoke_certs.emplace_back(serial.get_string().value);
+        }
+      }
+    }
 
     user->default_wckey =
         ViewValueOr_(user_view["default_wckey"], std::string{""});
@@ -3510,18 +3520,20 @@ void MongodbClient::ViewToUser_(const bsoncxx::document::view& user_view,
 
 bsoncxx::builder::basic::document MongodbClient::UserToDocument_(
     const Ctld::User& user) {
-  std::array<std::string, 9> fields{"deleted",
-                                    "uid",
-                                    "default_account",
-                                    "name",
-                                    "admin_level",
-                                    "account_to_attrs_map",
-                                    "coordinator_accounts",
-                                    "cert_number",
-                                    "default_wckey"};
+  std::array<std::string, 11> fields{"deleted",
+                                     "uid",
+                                     "default_account",
+                                     "name",
+                                     "admin_level",
+                                     "account_to_attrs_map",
+                                     "coordinator_accounts",
+                                     "cert_number",
+                                     "cert_confirmed",
+                                     "pending_revoke_certs",
+                                     "default_wckey"};
   std::tuple<bool, int64_t, std::string, std::string, int32_t,
-             User::AccountToAttrsMap, std::list<std::string>, std::string,
-             std::string>
+             User::AccountToAttrsMap, std::list<std::string>, std::string, bool,
+             std::list<std::string>, std::string>
       values{user.deleted,
              user.uid,
              user.default_account,
@@ -3530,6 +3542,8 @@ bsoncxx::builder::basic::document MongodbClient::UserToDocument_(
              user.account_to_attrs_map,
              user.coordinator_accounts,
              user.cert_number,
+             user.cert_confirmed,
+             user.pending_revoke_certs,
              user.default_wckey};
   return DocumentConstructor_(fields, values);
 }
