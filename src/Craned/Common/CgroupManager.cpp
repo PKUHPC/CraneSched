@@ -200,7 +200,23 @@ bool SignalCgroupPids(const std::set<pid_t>& pids, int signum,
   return success;
 }
 
-std::optional<std::vector<std::filesystem::path>> V1ControllerPaths(
+std::optional<std::filesystem::path> ResolveControllerMountPath(
+    const char* controller_str, const std::string& cg_name) {
+  char* mount_point = nullptr;
+  const int rc = cgroup_get_subsys_mount_point(controller_str, &mount_point);
+  if (rc != 0 || mount_point == nullptr) {
+    free(mount_point);
+    CRANE_ERROR(
+        "Failed to resolve mount point for controller '{}' (cgroup '{}'): {}",
+        controller_str, cg_name, cgroup_strerror(rc));
+    return std::nullopt;
+  }
+  std::filesystem::path path = std::filesystem::path(mount_point) / cg_name;
+  free(mount_point);
+  return path;
+}
+
+std::optional<std::set<std::filesystem::path>> V1ControllerPaths(
     Cgroup& cg_info) {
   const std::string& cg_name = cg_info.GetCgroupName();
   auto controller_count = cgroup_get_controller_count(cg_info.NativeHandle());
@@ -209,16 +225,18 @@ std::optional<std::vector<std::filesystem::path>> V1ControllerPaths(
     return std::nullopt;
   }
 
-  std::vector<std::filesystem::path> paths;
+  std::set<std::filesystem::path> paths;
   if (controller_count == 0) {
-    paths.push_back(CgConstant::kSystemCgPathPrefix /
-                    std::filesystem::path(CgConstant::GetControllerStringView(
-                        CgConstant::Controller::CPU_CONTROLLER)) /
-                    cg_name);
+    auto resolved =
+        ResolveControllerMountPath(CgConstant::GetControllerStringView(
+                                       CgConstant::Controller::CPU_CONTROLLER)
+                                       .data(),
+                                   cg_name);
+    if (!resolved.has_value()) return std::nullopt;
+    paths.insert(std::move(*resolved));
     return paths;
   }
 
-  paths.reserve(static_cast<size_t>(controller_count));
   for (int i = 0; i < controller_count; ++i) {
     struct cgroup_controller* controller =
         cgroup_get_controller_by_index(cg_info.NativeHandle(), i);
@@ -228,8 +246,9 @@ std::optional<std::vector<std::filesystem::path>> V1ControllerPaths(
       return std::nullopt;
     }
     const char* controller_str = cgroup_get_controller_name(controller);
-    paths.push_back(CgConstant::kSystemCgPathPrefix /
-                    std::filesystem::path(controller_str) / cg_name);
+    auto resolved = ResolveControllerMountPath(controller_str, cg_name);
+    if (!resolved.has_value()) return std::nullopt;
+    paths.insert(std::move(*resolved));
   }
   return paths;
 }
@@ -2074,9 +2093,15 @@ bool CgroupV2::KillAllProcesses(int signum) {
 
   const std::string& cg_name = m_cgroup_info_.GetCgroupName();
   CRANE_TRACE("Killing process with signal {} in cgroup: {}", signum, cg_name);
+  auto cg_path =
+      ResolveControllerMountPath(CgConstant::GetControllerStringView(
+                                     CgConstant::Controller::CPU_CONTROLLER_V2)
+                                     .data(),
+                                 cg_name);
+  if (!cg_path.has_value()) return false;
+
   std::set<pid_t> pids;
-  if (!CgroupManager::CollectCgroupTreeProcs(
-          CgConstant::kSystemCgPathPrefix / cg_name, &pids)) {
+  if (!CgroupManager::CollectCgroupTreeProcs(*cg_path, &pids)) {
     return false;
   }
 
@@ -2088,11 +2113,15 @@ bool CgroupV2::Empty() {
     return m_v2_fs_backend_->Empty(m_cgroup_info_.GetCgroupName());
   }
 
+  auto cg_path =
+      ResolveControllerMountPath(CgConstant::GetControllerStringView(
+                                     CgConstant::Controller::CPU_CONTROLLER_V2)
+                                     .data(),
+                                 m_cgroup_info_.GetCgroupName());
+  if (!cg_path.has_value()) return false;
+
   std::set<pid_t> pids;
-  return CgroupManager::CollectCgroupTreeProcs(
-             CgConstant::kSystemCgPathPrefix / m_cgroup_info_.GetCgroupName(),
-             &pids) &&
-         pids.empty();
+  return CgroupManager::CollectCgroupTreeProcs(*cg_path, &pids) && pids.empty();
 }
 
 void CgroupV2::Destroy() {
