@@ -1170,12 +1170,12 @@ bool CtldClient::CranedRegister_(
 
   auto* reported_jobs = ready_request.mutable_reported_jobs();
   if (g_job_mgr) {
-    for (const auto& [job_id, state] : g_job_mgr->GetReportedJobStates()) {
+    for (const auto& [job_id, step_status] :
+         g_job_mgr->GetAllocatedJobSteps()) {
       auto* entry = reported_jobs->add_jobs();
       entry->set_job_id(job_id);
-      entry->set_has_job_cgroup(state.has_job_cgroup);
       auto* step_status_map = entry->mutable_step_status();
-      for (const auto& [step_id, status] : state.step_status) {
+      for (const auto& [step_id, status] : step_status) {
         (*step_status_map)[step_id] = status;
       }
     }

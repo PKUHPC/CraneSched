@@ -1374,7 +1374,8 @@ class NodeReconnectReconcileTest : public ::testing::Test {
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
       crane::grpc::JobStatus status) {
     return g_job_scheduler->SynthesizeStepStatusIfCranedDown_(
-        craned_id, steps, status, 0, "TestCranedDown");
+               craned_id, steps, status, 0, "TestCranedDown") ==
+           JobScheduler::OfflineSynthesisState::Synthesized;
   }
 
   std::shared_ptr<CranedStub> InstallStub(const CranedId& craned_id,
@@ -1434,7 +1435,6 @@ TEST_F(NodeReconnectReconcileTest, ReconcileRejectsStaleJobOnCraned) {
   req.set_craned_id("node1");
   auto* reported_job = req.mutable_reported_jobs()->add_jobs();
   reported_job->set_job_id(401);
-  reported_job->set_has_job_cgroup(true);
   (*reported_job->mutable_step_status())[kDaemonStepId] =
       crane::grpc::JobStatus::Running;
 

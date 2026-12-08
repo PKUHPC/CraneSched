@@ -6184,13 +6184,14 @@ void JobScheduler::EnqueueStepCompletingAndStatusChangeAsync_(
   m_job_status_change_async_handle_->send();
 }
 
-bool JobScheduler::SynthesizeStepStatusIfCranedDown_(
+JobScheduler::OfflineSynthesisState
+JobScheduler::SynthesizeStepStatusIfCranedDown_(
     const CranedId& craned_id,
     const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
     crane::grpc::JobStatus new_status, uint32_t exit_code, const char* reason,
     bool include_completing) {
   const auto online_state = g_meta_container->GetCranedOnlineState(craned_id);
-  if (online_state.alive) return false;
+  if (online_state.alive) return OfflineSynthesisState::Online;
 
   if (g_craned_keeper && g_craned_keeper->IsCranedReconfiguring(craned_id)) {
     CRANE_DEBUG(
@@ -6198,7 +6199,7 @@ bool JobScheduler::SynthesizeStepStatusIfCranedDown_(
         "[{}].",
         craned_id, util::StepStatusToString(new_status),
         util::JobStepsToString(steps));
-    return false;
+    return OfflineSynthesisState::DeferredReconfiguring;
   }
 
   CRANE_ASSERT(include_completing
@@ -6226,7 +6227,7 @@ bool JobScheduler::SynthesizeStepStatusIfCranedDown_(
     }
   }
 
-  return true;
+  return OfflineSynthesisState::Synthesized;
 }
 
 void JobScheduler::DispatchFreeSteps_(
@@ -6236,19 +6237,12 @@ void JobScheduler::DispatchFreeSteps_(
 
   m_rpc_worker_pool_->detach_task([this, craned_id = std::move(craned_id),
                                    steps = std::move(steps)] {
-    auto synthesize_cleanup_if_down = [this, &craned_id, &steps] {
+    auto handle_if_offline = [this, &craned_id, &steps] {
       return SynthesizeStepStatusIfCranedDown_(
-          craned_id, steps, crane::grpc::JobStatus::Completed, 0,
-          "CranedDownDuringFreeSteps");
+                 craned_id, steps, crane::grpc::JobStatus::Completed, 0,
+                 "CranedDownDuringFreeSteps") != OfflineSynthesisState::Online;
     };
-    if (synthesize_cleanup_if_down()) return;
-    if (g_craned_keeper && g_craned_keeper->IsCranedReconfiguring(craned_id)) {
-      CRANE_DEBUG(
-          "Craned {} is actively reconfiguring; deferring FreeSteps for "
-          "[{}] until registration completes.",
-          craned_id, util::JobStepsToString(steps));
-      return;
-    }
+    if (handle_if_offline()) return;
 
     auto stub = g_craned_keeper->GetCranedStub(craned_id);
     const bool stub_valid = stub && !stub->Invalid();
@@ -6257,7 +6251,7 @@ void JobScheduler::DispatchFreeSteps_(
       if (err == CraneErrCode::SUCCESS) return;
     }
 
-    if (synthesize_cleanup_if_down()) return;
+    if (handle_if_offline()) return;
 
     if (stub_valid) {
       CRANE_ERROR(
@@ -6280,22 +6274,15 @@ void JobScheduler::DispatchTerminateSteps_(
 
   m_rpc_worker_pool_->detach_task([this, craned_id = std::move(craned_id),
                                    steps = std::move(steps), terminate_source] {
-    auto synthesize_terminate_if_down = [this, &craned_id, &steps,
-                                         terminate_source] {
+    auto handle_if_offline = [this, &craned_id, &steps, terminate_source] {
       const auto [terminal_status, exit_code] =
           TerminalResultForTerminateSource(terminate_source);
       return SynthesizeStepStatusIfCranedDown_(
-          craned_id, steps, terminal_status, exit_code,
-          "CranedDownDuringTerminateSteps", /*include_completing=*/true);
+                 craned_id, steps, terminal_status, exit_code,
+                 "CranedDownDuringTerminateSteps",
+                 /*include_completing=*/true) != OfflineSynthesisState::Online;
     };
-    if (synthesize_terminate_if_down()) return;
-    if (g_craned_keeper && g_craned_keeper->IsCranedReconfiguring(craned_id)) {
-      CRANE_DEBUG(
-          "Craned {} is actively reconfiguring; deferring TerminateSteps for "
-          "[{}] until registration completes.",
-          craned_id, util::JobStepsToString(steps));
-      return;
-    }
+    if (handle_if_offline()) return;
 
     auto stub = g_craned_keeper->GetCranedStub(craned_id);
     const bool stub_valid = stub && !stub->Invalid();
@@ -6304,7 +6291,7 @@ void JobScheduler::DispatchTerminateSteps_(
       if (err == CraneErrCode::SUCCESS) return;
     }
 
-    if (synthesize_terminate_if_down()) return;
+    if (handle_if_offline()) return;
 
     if (stub_valid) {
       CRANE_ERROR(
@@ -7825,6 +7812,16 @@ bool StepActiveOnNode_(const StepInCtld* step, const CranedId& craned_id) {
   return step->RunningNodes().contains(craned_id);
 }
 
+template <typename Fn>
+void ForEachActiveStepOnNode_(JobInCtld* job, const CranedId& craned_id,
+                              Fn&& fn) {
+  if (StepActiveOnNode_(job->DaemonStep(), craned_id)) fn(job->DaemonStep());
+  if (StepActiveOnNode_(job->PrimaryStep(), craned_id)) fn(job->PrimaryStep());
+  for (const auto& step : job->Steps() | std::views::values) {
+    if (StepActiveOnNode_(step.get(), craned_id)) fn(step.get());
+  }
+}
+
 }  // namespace
 
 void JobScheduler::QueryRnJobOnCtldForNodeConfig(
@@ -7864,33 +7861,16 @@ void JobScheduler::QueryRnJobOnCtldForNodeConfig(
           absl::FormatTime(expected_end_time), absl::FormatTime(now));
     }
 
-    const bool daemon_active = StepActiveOnNode_(daemon_step, craned_id);
-    const bool primary_active =
-        StepActiveOnNode_(job->PrimaryStep(), craned_id);
-    std::vector<const CommonStepInCtld*> active_common_steps;
-    for (const auto& step : job->Steps() | std::views::values) {
-      if (StepActiveOnNode_(step.get(), craned_id)) {
-        active_common_steps.push_back(step.get());
-      }
-    }
-    if (!daemon_active && !primary_active && active_common_steps.empty()) {
-      continue;
-    }
+    std::vector<const StepInCtld*> active_steps;
+    ForEachActiveStepOnNode_(job, craned_id, [&](const StepInCtld* step) {
+      active_steps.push_back(step);
+    });
+    if (active_steps.empty()) continue;
 
     *job_steps[job_id].mutable_job() = daemon_step->GetJobToD(craned_id);
     auto& steps = *job_steps[job_id].mutable_steps();
     auto& step_status = *job_steps[job_id].mutable_step_status();
-    if (daemon_active) {
-      steps[daemon_step->StepId()] = daemon_step->GetStepToD(craned_id);
-      step_status[daemon_step->StepId()] = daemon_step->Status();
-    }
-
-    if (primary_active) {
-      const auto* step = job->PrimaryStep();
-      steps[step->StepId()] = step->GetStepToD(craned_id);
-      step_status[step->StepId()] = step->Status();
-    }
-    for (const auto* step : active_common_steps) {
+    for (const StepInCtld* step : active_steps) {
       steps[step->StepId()] = step->GetStepToD(craned_id);
       step_status[step->StepId()] = step->Status();
     }
@@ -7956,19 +7936,9 @@ JobScheduler::ReconcileAndCommitCranedRegister(
       JobInCtld* job = job_it->second.get();
 
       std::unordered_map<step_id_t, CtldStepView> active_steps;
-      if (StepActiveOnNode_(job->DaemonStep(), craned_id)) {
-        active_steps[job->DaemonStep()->StepId()] =
-            make_step_view(job->DaemonStep());
-      }
-      if (StepActiveOnNode_(job->PrimaryStep(), craned_id)) {
-        active_steps[job->PrimaryStep()->StepId()] =
-            make_step_view(job->PrimaryStep());
-      }
-      for (const auto& step : job->Steps() | std::views::values) {
-        if (StepActiveOnNode_(step.get(), craned_id)) {
-          active_steps[step->StepId()] = make_step_view(step.get());
-        }
-      }
+      ForEachActiveStepOnNode_(job, craned_id, [&](const StepInCtld* step) {
+        active_steps[step->StepId()] = make_step_view(step);
+      });
       if (!active_steps.empty()) {
         ctld_active_jobs.emplace(job_id, std::move(active_steps));
       }
@@ -7987,9 +7957,8 @@ JobScheduler::ReconcileAndCommitCranedRegister(
       if (ctld_job_it == ctld_active_jobs.end()) {
         CRANE_INFO(
             "Reject CranedRegister from {}: stale job #{} still present on "
-            "Craned (steps={}, has_job_cgroup={}); requesting fresh handshake.",
-            craned_id, job_id, job_state.step_status_size(),
-            job_state.has_job_cgroup());
+            "Craned (steps={}); requesting fresh handshake.",
+            craned_id, job_id, job_state.step_status_size());
         return result;
       }
 

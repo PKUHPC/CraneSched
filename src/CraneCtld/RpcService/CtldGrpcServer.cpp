@@ -67,29 +67,23 @@ grpc::Status CtldForInternalServiceImpl::CranedTriggerReverseConn(
   }
 
   auto stub = g_craned_keeper->GetCranedStub(craned_id);
+  // Mark the node as reconfiguring before taking it offline so offline
+  // synthesis does not observe a brief unguarded down window.
   if (stub != nullptr) {
-    // Mark the stub as reconfiguring before taking the node offline so
-    // offline synthesis does not observe a brief unguarded down window.
     stub->SetRegToken(request->token());
-    if (g_meta_container->CheckCranedOnline(craned_id)) {
-      CRANE_TRACE(
-          "Already online craned {} notify craned connected, consider it "
-          "down.",
-          craned_id);
-      g_meta_container->CranedDown(craned_id);
-    }
+  } else {
+    g_craned_keeper->PutNodeIntoUnavailSet(craned_id, request->token());
+  }
+  if (g_meta_container->CheckCranedOnline(craned_id)) {
+    CRANE_TRACE(
+        "Already online craned {} notify craned connected, consider it down.",
+        craned_id);
+    g_meta_container->CranedDown(craned_id);
+  }
+  if (stub != nullptr) {
     g_thread_pool->detach_task([stub, token = request->token(), craned_id] {
       stub->ConfigureCraned(craned_id, token);
     });
-  } else {
-    g_craned_keeper->PutNodeIntoUnavailSet(craned_id, request->token());
-    if (g_meta_container->CheckCranedOnline(craned_id)) {
-      CRANE_TRACE(
-          "Already online craned {} notify craned connected, consider it "
-          "down.",
-          craned_id);
-      g_meta_container->CranedDown(craned_id);
-    }
   }
 
   return grpc::Status::OK;

@@ -825,3 +825,17 @@ VariantVisitor(Ts...) -> VariantVisitor<Ts...>;
     return false;
   }
 }
+
+[[nodiscard]] constexpr std::pair<crane::grpc::JobStatus, uint32_t>
+TerminalResultForTerminateSource(crane::grpc::TerminateSource source) noexcept {
+  switch (source) {
+  case crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION:
+    return {crane::grpc::JobStatus::Completed, 0U};
+  case crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT:
+    return {crane::grpc::JobStatus::Failed, ExitCode::EC_TERMINATED};
+  case crane::grpc::TERMINATE_SOURCE_USER_CANCEL:
+  case crane::grpc::TERMINATE_SOURCE_PREEMPT:
+  default:
+    return {crane::grpc::JobStatus::Cancelled, ExitCode::EC_TERMINATED};
+  }
+}

@@ -1704,7 +1704,13 @@ class JobScheduler {
       crane::grpc::JobStatus terminal_status, uint32_t exit_code,
       std::string reason, google::protobuf::Timestamp timestamp,
       std::optional<uint64_t> synthetic_down_epoch = std::nullopt);
-  bool SynthesizeStepStatusIfCranedDown_(
+  enum class OfflineSynthesisState : uint8_t {
+    Online,
+    DeferredReconfiguring,
+    Synthesized,
+  };
+
+  OfflineSynthesisState SynthesizeStepStatusIfCranedDown_(
       const CranedId& craned_id,
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
       crane::grpc::JobStatus new_status, uint32_t exit_code, const char* reason,

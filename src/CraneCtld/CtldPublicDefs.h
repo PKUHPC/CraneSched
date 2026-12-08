@@ -404,20 +404,6 @@ inline void OrderCranedIdListByNodeOrder(std::list<CranedId>* craned_ids) {
   });
 }
 
-inline std::pair<crane::grpc::JobStatus, uint32_t>
-TerminalResultForTerminateSource(crane::grpc::TerminateSource source) {
-  switch (source) {
-  case crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION:
-    return {crane::grpc::JobStatus::Completed, 0U};
-  case crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT:
-    return {crane::grpc::JobStatus::Failed, ExitCode::EC_TERMINATED};
-  case crane::grpc::TERMINATE_SOURCE_USER_CANCEL:
-  case crane::grpc::TERMINATE_SOURCE_PREEMPT:
-  default:
-    return {crane::grpc::JobStatus::Cancelled, ExitCode::EC_TERMINATED};
-  }
-}
-
 struct InteractiveMeta {
   InteractiveMeta() = default;
 

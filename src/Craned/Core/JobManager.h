@@ -148,16 +148,9 @@ class JobManager {
     return m_job_map_.GetValueExclusivePtr(job_id);
   }
 
-  struct ReportedJobState {
-    std::map<step_id_t, StepStatus> step_status;
-    bool has_job_cgroup{false};
-  };
-
   std::map<job_id_t, std::map<step_id_t, StepStatus>> GetAllocatedJobSteps();
 
   std::vector<step_id_t> GetAllocatedJobSteps(job_id_t job_id);
-
-  std::map<job_id_t, ReportedJobState> GetReportedJobStates();
 
   CraneErrCode PrepareStepTermination(job_id_t job_id, step_id_t step_id);
 

@@ -754,17 +754,9 @@ TEST_F(JobManagerReportedStateTest,
   completing_step->status = StepStatus::Completing;
   InsertCompletingRetryStep(manager, StepKey{401, 1}, completing_step.get());
 
-  const auto reported = manager.GetReportedJobStates();
-  ASSERT_TRUE(reported.contains(401));
-  const auto& state = reported.at(401);
-  EXPECT_FALSE(state.has_job_cgroup);
-  ASSERT_TRUE(state.step_status.contains(kDaemonStepId));
-  EXPECT_EQ(state.step_status.at(kDaemonStepId), StepStatus::Running);
-  ASSERT_TRUE(state.step_status.contains(1));
-  EXPECT_EQ(state.step_status.at(1), StepStatus::Completing);
-
-  // GetAllocatedJobSteps() must stay consistent with GetReportedJobStates()
-  // so ActionConfigure_ does not mark completing-retry steps as lost.
+  // GetAllocatedJobSteps() must include both active steps and steps in
+  // m_completing_step_retry_map_ so ActionConfigure_ and CranedRegister_ share
+  // a single consistent view.
   const auto allocated = manager.GetAllocatedJobSteps();
   ASSERT_TRUE(allocated.contains(401));
   ASSERT_TRUE(allocated.at(401).contains(kDaemonStepId));
