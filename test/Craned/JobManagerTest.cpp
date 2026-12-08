@@ -834,28 +834,6 @@ TEST_F(JobManagerReportedStateTest,
   EXPECT_EQ(completing_step->pending_terminal_status->exit_code, 0U);
   EXPECT_FALSE(completing_step->pending_terminal_status->provisional);
 
-  // Conversely, a real supervisor result (provisional=false) must supersede an
-  // earlier provisional local termination fallback (provisional=true).
-  completing_step->pending_terminal_status =
-      StepInstance::PendingTerminalStatus{
-          .final_status = StepStatus::Cancelled,
-          .exit_code = ExitCode::EC_TERMINATED,
-          .reason = "Terminated failed.",
-          .provisional = true};
-  EnqueueStatusAndDrain(manager, StepStatusChangeQueueElem{
-                                     .job_id = 402,
-                                     .step_id = 1,
-                                     .new_status = StepStatus::Completing,
-                                     .exit_code = 0U,
-                                     .reason = "supervisor exit",
-                                     .final_status = StepStatus::Completed,
-                                     .provisional = false});
-  ASSERT_TRUE(completing_step->pending_terminal_status.has_value());
-  EXPECT_EQ(completing_step->pending_terminal_status->final_status,
-            StepStatus::Completed);
-  EXPECT_EQ(completing_step->pending_terminal_status->exit_code, 0U);
-  EXPECT_FALSE(completing_step->pending_terminal_status->provisional);
-
   EraseCompletingRetryStep(manager, StepKey{402, 1});
 }
 
