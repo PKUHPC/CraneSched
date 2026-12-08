@@ -1403,6 +1403,21 @@ class NodeReconnectReconcileTest : public ::testing::Test {
     return g_job_scheduler->m_job_status_change_incoming_.size();
   }
 
+  void HandleExecFailure(
+      const CranedId& failed_craned_id,
+      const std::unordered_map<job_id_t, std::set<step_id_t>>& steps) {
+    g_job_scheduler->HandleExecuteStepsFailure_(failed_craned_id, steps);
+  }
+
+  void RetryCleanupSteps() { g_job_scheduler->RetryCompletingSteps_(); }
+
+  void IndexCleanupStep(job_id_t job_id, step_id_t step_id) {
+    absl::MutexLock lk(&g_job_scheduler->m_running_job_map_mtx_);
+    g_job_scheduler->m_completing_step_ids_[job_id].insert(step_id);
+  }
+
+  void WaitRpcPool() { g_job_scheduler->m_rpc_worker_pool_->wait(); }
+
   Config saved_config_;
   std::unique_ptr<CranedMetaContainer> saved_meta_;
   std::unique_ptr<CranedKeeper> saved_keeper_;
@@ -1526,8 +1541,12 @@ TEST_F(NodeReconnectReconcileTest,
   EXPECT_TRUE(result.steps_to_free.at(700).contains(kDaemonStepId));
   // Non-daemon Completing while Craned is Running dispatches TerminateSteps
   // instead of rejecting in a handshake loop.
-  EXPECT_TRUE(result.steps_to_terminate.contains(700));
-  EXPECT_TRUE(result.steps_to_terminate.at(700).contains(kPrimaryStepId));
+  const auto default_source = crane::grpc::TERMINATE_SOURCE_USER_CANCEL;
+  ASSERT_TRUE(result.steps_to_terminate.contains(default_source));
+  EXPECT_TRUE(result.steps_to_terminate.at(default_source).contains(700));
+  EXPECT_TRUE(result.steps_to_terminate.at(default_source)
+                  .at(700)
+                  .contains(kPrimaryStepId));
 }
 
 TEST_F(NodeReconnectReconcileTest,
@@ -1599,6 +1618,135 @@ TEST_F(NodeReconnectReconcileTest,
       "RealCleanupDone", google::protobuf::util::TimeUtil::GetCurrentTime());
   DrainIncomingStatusQueue();
   EXPECT_FALSE(job->DaemonStep()->RunningNodes().contains("node1"));
+}
+
+TEST_F(NodeReconnectReconcileTest,
+       ReconcileReplaysTerminationForRunningStepAfterExecuteStepsFailure) {
+  g_craned_keeper = std::make_unique<CranedKeeper>(2);
+  g_meta_container->CranedUp("node1", {});
+  auto stub2 = InstallStub("node2", /*disconnected=*/false);
+  stub2->SetRegToken(google::protobuf::util::TimeUtil::GetCurrentTime());
+  ASSERT_TRUE(g_craned_keeper->IsCranedReconfiguring("node2"));
+
+  JobInCtld* job =
+      AddRunningJob(901, {"node1", "node2"}, crane::grpc::JobStatus::Running,
+                    crane::grpc::JobStatus::Running);
+  auto* primary = job->PrimaryStep();
+  ASSERT_NE(primary, nullptr);
+
+  // node1 fails ExecuteSteps while node2 is reconfiguring.
+  HandleExecFailure("node1", {{901, {kPrimaryStepId}}});
+  WaitRpcPool();
+  DrainIncomingStatusQueue();
+
+  // Global primary step stays Running because only node1 reached Completing,
+  // but termination intent is recorded durably on the step.
+  EXPECT_EQ(primary->Status(), crane::grpc::JobStatus::Running);
+  EXPECT_TRUE(primary->TerminationRequested());
+  EXPECT_TRUE(primary->CompletingNodes().contains("node1"));
+  EXPECT_FALSE(primary->CompletingNodes().contains("node2"));
+
+  // node2 finishes registration reporting the step still live (even if a
+  // Starting status change is queued in pending_status_change_steps).
+  crane::grpc::CranedRegisterRequest req;
+  req.set_craned_id("node2");
+  auto* reported_job = req.mutable_reported_jobs()->add_jobs();
+  reported_job->set_job_id(901);
+  (*reported_job->mutable_step_status())[kDaemonStepId] =
+      crane::grpc::JobStatus::Running;
+  (*reported_job->mutable_step_status())[kPrimaryStepId] =
+      crane::grpc::JobStatus::Running;
+  (*req.mutable_reported_jobs()->mutable_pending_status_change_steps())[901]
+      .add_steps(kPrimaryStepId);
+
+  bool committed = false;
+  auto result =
+      g_job_scheduler->ReconcileAndCommitCranedRegister("node2", req, {}, [&] {
+        committed = true;
+        stub2->SetReady();
+        g_meta_container->CranedUp("node2", req.remote_meta());
+      });
+  EXPECT_TRUE(result.accepted);
+  EXPECT_TRUE(committed);
+  const auto source = crane::grpc::TERMINATE_SOURCE_USER_CANCEL;
+  ASSERT_TRUE(result.steps_to_terminate.contains(source));
+  ASSERT_TRUE(result.steps_to_terminate.at(source).contains(901));
+  EXPECT_TRUE(
+      result.steps_to_terminate.at(source).at(901).contains(kPrimaryStepId));
+  // Level-triggered intent remains set until node2 actually reports Completing.
+  EXPECT_TRUE(primary->TerminationRequested());
+}
+
+TEST_F(
+    NodeReconnectReconcileTest,
+    TerminationIntentPersistsAcrossRecoveryAndSuppressesConfiguringExecution) {
+  JobInCtld* job =
+      AddRunningJob(902, {"node1"}, crane::grpc::JobStatus::Running,
+                    crane::grpc::JobStatus::Configuring);
+  auto* primary = job->PrimaryStep();
+  ASSERT_NE(primary, nullptr);
+  ASSERT_FALSE(job->CancelRequested());
+
+  EXPECT_TRUE(
+      primary->RequestTermination(crane::grpc::TERMINATE_SOURCE_PREEMPT));
+  EXPECT_FALSE(
+      primary->RequestTermination(crane::grpc::TERMINATE_SOURCE_USER_CANCEL));
+  EXPECT_EQ(primary->TerminateSource(), crane::grpc::TERMINATE_SOURCE_PREEMPT);
+  EXPECT_TRUE(primary->RuntimeAttr().has_terminate_source());
+  EXPECT_EQ(primary->RuntimeAttr().terminate_source(),
+            crane::grpc::TERMINATE_SOURCE_PREEMPT);
+
+  // Verify RecoverFromDb restores termination intent.
+  crane::grpc::StepInEmbeddedDb step_in_db;
+  *step_in_db.mutable_runtime_attr() = primary->RuntimeAttr();
+  *step_in_db.mutable_step_to_ctld() = primary->StepToCtld();
+  CommonStepInCtld recovered;
+  recovered.RecoverFromDb(*job, step_in_db);
+  EXPECT_TRUE(recovered.TerminationRequested());
+  EXPECT_EQ(recovered.TerminateSource(), crane::grpc::TERMINATE_SOURCE_PREEMPT);
+
+  // Completing configuration on a step with TerminationRequested() must emit
+  // craned_cancel_steps instead of craned_step_exec_map even when
+  // job->CancelRequested() is false.
+  StepStatusChangeContext ctx;
+  auto finished = primary->StepStatusChange(
+      crane::grpc::JobStatus::Starting, 0, "Configured", "node1",
+      google::protobuf::util::TimeUtil::GetCurrentTime(), &ctx);
+  EXPECT_FALSE(finished.has_value());
+  EXPECT_TRUE(ctx.craned_step_exec_map.empty());
+  ASSERT_TRUE(ctx.craned_cancel_steps.contains("node1"));
+  EXPECT_TRUE(
+      ctx.craned_cancel_steps.at("node1").at(902).contains(kPrimaryStepId));
+}
+
+TEST_F(
+    NodeReconnectReconcileTest,
+    RetryCompletingStepsSynthesizesForTerminatingRunningStepAfterHandshakeExpires) {
+  g_craned_keeper = std::make_unique<CranedKeeper>(2);
+  g_meta_container->CranedUp("node1", {});
+  auto stub2 = InstallStub("node2", /*disconnected=*/false);
+  stub2->SetRegToken(google::protobuf::util::TimeUtil::GetCurrentTime());
+
+  JobInCtld* job =
+      AddRunningJob(903, {"node1", "node2"}, crane::grpc::JobStatus::Running,
+                    crane::grpc::JobStatus::Running);
+  auto* primary = job->PrimaryStep();
+  ASSERT_NE(primary, nullptr);
+  primary->StepOnNodeCompleting("node1");
+  primary->RequestTermination(crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  IndexCleanupStep(903, kPrimaryStepId);
+
+  // While node2 is reconfiguring, RetryCompletingSteps_ defers synthesis.
+  RetryCleanupSteps();
+  WaitRpcPool();
+  EXPECT_EQ(IncomingQueueSize(), 0U);
+
+  // Once handshake expires, RetryCompletingSteps_ synthesizes Completing for
+  // offline node2 (and does not re-dispatch to already-completing node1).
+  ExpireStubHandshake(stub2);
+  RetryCleanupSteps();
+  WaitRpcPool();
+  EXPECT_EQ(IncomingQueueSize(), 1U);
 }
 
 }  // namespace Ctld

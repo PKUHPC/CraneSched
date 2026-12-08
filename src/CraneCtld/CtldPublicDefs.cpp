@@ -262,6 +262,13 @@ bool StepInCtld::AllNodesCompleting() const {
          m_completing_nodes_ == m_execute_nodes_;
 }
 
+bool StepInCtld::RequestTermination(crane::grpc::TerminateSource source) {
+  if (m_terminate_source_.has_value()) return false;
+  m_terminate_source_ = source;
+  this->m_runtime_attr_.set_terminate_source(source);
+  return true;
+}
+
 void StepInCtld::SetSubmitTime(absl::Time submit_time) {
   m_submit_time_ = submit_time;
   this->m_runtime_attr_.mutable_submit_time()->set_seconds(
@@ -424,6 +431,11 @@ void StepInCtld::RecoverFromDb(
   SetStatus(runtime_attr.status());
   SetExitCode(runtime_attr.exit_code());
   SetHeld(runtime_attr.held());
+  if (runtime_attr.has_terminate_source()) {
+    m_terminate_source_ = runtime_attr.terminate_source();
+  } else {
+    m_terminate_source_.reset();
+  }
 
   m_step_to_ctld_ = step_to_ctld;
   m_runtime_attr_ = runtime_attr;
@@ -1490,6 +1502,7 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
         CRANE_INFO("[Step #{}.{}] CONFIGURE_FAILED, entering completing flow.",
                    job_id, step_id);
         this->SetStatus(crane::grpc::JobStatus::Completing);
+        this->RequestTermination();
         // Cancel nodes that have not already reported Completing/terminal.
         for (const auto& node : this->ExecutionNodes()) {
           if (!m_completing_nodes_.contains(node))
@@ -1504,6 +1517,7 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
         CRANE_INFO("[Step #{}.{}] CONFIGURE_COMPLETING, entering cleanup flow.",
                    job_id, step_id);
         this->SetStatus(crane::grpc::JobStatus::Completing);
+        this->RequestTermination();
         for (const auto& node : this->ExecutionNodes()) {
           if (!m_completing_nodes_.contains(node))
             context->craned_cancel_steps[node][job->JobId()].insert(step_id);
@@ -1527,11 +1541,12 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
           context->rn_job_raw_ptrs.insert(job);
         }
 
-        if (job->CancelRequested()) {
+        if (job->CancelRequested() || this->TerminationRequested()) {
           CRANE_INFO(
-              "[Step #{}.{}] Cancel was requested during Configuring. "
+              "[Step #{}.{}] Termination was requested during Configuring. "
               "Cancelling without launching step execution.",
               job_id, step_id);
+          this->RequestTermination();
           this->SetPendingFinalStatus(crane::grpc::JobStatus::Cancelled);
           this->SetPendingFinalExitCode(ExitCode::EC_TERMINATED);
           for (const auto& node : this->ExecutionNodes())
@@ -1668,6 +1683,8 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
                    comm_step->Status() == crane::grpc::JobStatus::Completing) {
           continue;
         } else {
+          comm_step->RequestTermination();
+          context->rn_step_raw_ptrs.insert(comm_step.get());
           for (const auto& node : comm_step->ExecutionNodes()) {
             context->craned_cancel_steps[node][comm_step->job_id].emplace(
                 comm_step->StepId());

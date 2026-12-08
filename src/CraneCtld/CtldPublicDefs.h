@@ -733,6 +733,7 @@ struct StepInCtld {
   uint32_t m_exit_code_{};
 
   bool m_held_{false};
+  std::optional<crane::grpc::TerminateSource> m_terminate_source_{std::nullopt};
 
  private:
   /* ------ duplicate of the fields [1] above just for convenience ----- */
@@ -804,7 +805,18 @@ struct StepInCtld {
   bool AllNodesFinished() const { return m_running_nodes_.empty(); }
 
   void StepOnNodeCompleting(const CranedId& node);
+  const std::unordered_set<CranedId>& CompletingNodes() const {
+    return m_completing_nodes_;
+  }
   bool AllNodesCompleting() const;
+
+  bool RequestTermination(crane::grpc::TerminateSource source =
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  bool TerminationRequested() const { return m_terminate_source_.has_value(); }
+  crane::grpc::TerminateSource TerminateSource() const {
+    return m_terminate_source_.value_or(
+        crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  }
 
   void SetSubmitTime(absl::Time submit_time);
   absl::Time SubmitTime() const { return m_submit_time_; }

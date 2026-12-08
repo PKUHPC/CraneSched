@@ -1407,10 +1407,15 @@ class JobScheduler {
                              std::unordered_map<CranedId, std::set<task_id_t>>*
                                  craned_task_map = nullptr);
 
+  using TerminateStepsBySource =
+      std::unordered_map<crane::grpc::TerminateSource,
+                         std::unordered_map<job_id_t, std::set<step_id_t>>,
+                         absl::Hash<crane::grpc::TerminateSource>>;
+
   struct CranedRegisterCommitResult {
     bool accepted{false};
     std::unordered_map<job_id_t, std::set<step_id_t>> steps_to_free;
-    std::unordered_map<job_id_t, std::set<step_id_t>> steps_to_terminate;
+    TerminateStepsBySource steps_to_terminate;
   };
 
   void QueryRnJobOnCtldForNodeConfig(const CranedId& craned_id,
@@ -1429,7 +1434,7 @@ class JobScheduler {
   void DispatchPostRegisterCleanup(
       const CranedId& craned_id,
       std::unordered_map<job_id_t, std::set<step_id_t>> steps_to_free,
-      std::unordered_map<job_id_t, std::set<step_id_t>> steps_to_terminate);
+      TerminateStepsBySource steps_to_terminate);
 
   void TerminateStepsOnOtherNodes(
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
@@ -1687,6 +1692,11 @@ class JobScheduler {
       job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
       crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
       google::protobuf::Timestamp timestamp, uint64_t down_epoch);
+  void EnqueueSyntheticDownStepCompletingAndStatusChangeAsync_(
+      job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
+      crane::grpc::JobStatus terminal_status, uint32_t exit_code,
+      std::string reason, google::protobuf::Timestamp timestamp,
+      uint64_t down_epoch);
   bool SynthesizeStepStatusIfCranedDown_(
       const CranedId& craned_id,
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
@@ -1697,7 +1707,9 @@ class JobScheduler {
       std::unordered_map<job_id_t, std::set<step_id_t>> steps);
   void DispatchTerminateSteps_(
       CranedId craned_id,
-      std::unordered_map<job_id_t, std::set<step_id_t>> steps);
+      std::unordered_map<job_id_t, std::set<step_id_t>> steps,
+      crane::grpc::TerminateSource terminate_source =
+          crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
   void HandleExecuteStepsFailure_(
       const CranedId& failed_craned_id,
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps);
