@@ -591,6 +591,11 @@ class CraneCtldServiceImpl final : public crane::grpc::CraneCtld::Service {
       const crane::grpc::SignUserCertificateRequest* request,
       crane::grpc::SignUserCertificateResponse* response) override;
 
+  grpc::Status ConfirmUserCertificate(
+      grpc::ServerContext* context,
+      const crane::grpc::ConfirmUserCertificateRequest* request,
+      crane::grpc::ConfirmUserCertificateResponse* response) override;
+
   grpc::Status AttachContainerStep(
       grpc::ServerContext* context,
       const crane::grpc::AttachContainerStepRequest* request,
@@ -613,6 +618,8 @@ class CraneCtldServiceImpl final : public crane::grpc::CraneCtld::Service {
       override;
 
  private:
+  static std::expected<std::string, std::string> VerifyCertAndUID_(
+      const grpc::ServerContext* context, uint32_t uid);
   static std::optional<std::string> CheckCertAndUIDAllowed_(
       const grpc::ServerContext* context, uint32_t uid);
 

@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "Account/AccountManager.h"
 #include "Accounting/AccountMetaContainer.h"
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
@@ -774,5 +775,23 @@ TEST_F(ArrayRequeueCancellationTest, ParentWithoutChildrenUsesOneFinishTime) {
 TEST_F(ArrayRequeueCancellationTest,
        ParentDeadlineKeepsResultAfterLaterCancel) {
   ExerciseDeadlineBeforeCancel();
+}
+
+TEST(AccountCertificatePolicyTest, DistinguishesFreshUnconfirmedAndConfirmed) {
+  User fresh;
+  EXPECT_EQ(AccountManager::DecideUserCertificateIssuance(fresh),
+            AccountManager::CertIssueDecision::kIssueFresh);
+
+  User unconfirmed;
+  unconfirmed.cert_number = "11:22:33";
+  unconfirmed.cert_confirmed = false;
+  EXPECT_EQ(AccountManager::DecideUserCertificateIssuance(unconfirmed),
+            AccountManager::CertIssueDecision::kReplaceUnconfirmed);
+
+  User confirmed;
+  confirmed.cert_number = "11:22:33";
+  confirmed.cert_confirmed = true;
+  EXPECT_EQ(AccountManager::DecideUserCertificateIssuance(confirmed),
+            AccountManager::CertIssueDecision::kRejectDuplicate);
 }
 }  // namespace Ctld

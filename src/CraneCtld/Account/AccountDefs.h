@@ -242,6 +242,7 @@ struct User {
   std::list<std::string> coordinator_accounts;
   AdminLevel admin_level;
   std::string cert_number;
+  bool cert_confirmed = false;
 
   std::string UserToString() const {
     std::string accounts_info = "{";

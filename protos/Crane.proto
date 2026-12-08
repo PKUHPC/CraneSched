@@ -30,9 +30,7 @@ message PrepareStepTerminationRequest {
   uint32 step_id = 2;
 }
 
-message PrepareStepTerminationReply {
-  ErrCode code = 1;
-}
+message PrepareStepTerminationReply { ErrCode code = 1; }
 
 message StepStatusChangeRequest {
   uint32 job_id = 1;
@@ -45,9 +43,7 @@ message StepStatusChangeRequest {
   optional JobStatus final_status = 8;
 }
 
-message StepStatusChangeReply {
-  bool ok = 1;
-}
+message StepStatusChangeReply { bool ok = 1; }
 
 message CranedTriggerReverseConnRequest {
   string craned_id = 1;
@@ -70,9 +66,7 @@ message RuntimeTraceConfig {
   bool clamped = 6;
 }
 
-message QueryTraceConfigRequest {
-  uint32 uid = 1;
-}
+message QueryTraceConfigRequest { uint32 uid = 1; }
 
 message QueryTraceConfigReply {
   bool ok = 1;
@@ -94,9 +88,7 @@ message SetTraceConfigReply {
   repeated string failed_craned_ids = 4;
 }
 
-message UpdateTraceConfigRequest {
-  RuntimeTraceConfig config = 1;
-}
+message UpdateTraceConfigRequest { RuntimeTraceConfig config = 1; }
 
 message UpdateTraceConfigReply {
   bool ok = 1;
@@ -110,9 +102,7 @@ message CranedRegisterRequest {
   google.protobuf.Timestamp token = 3;
 }
 
-message CranedRegisterReply {
-  bool ok = 1;
-}
+message CranedRegisterReply { bool ok = 1; }
 
 message CranedPingRequest {
   string craned_id = 1;
@@ -120,22 +110,16 @@ message CranedPingRequest {
   optional uint64 free_memory_mb = 3;
 }
 
-message CranedPingReply {
-  bool ok = 1;
-}
+message CranedPingReply { bool ok = 1; }
 
-message QueryCranedListFromJobIdRequest {
-  uint32 job_id = 1;
-}
+message QueryCranedListFromJobIdRequest { uint32 job_id = 1; }
 
 message QueryCranedListFromJobIdReply {
   bool ok = 1;
   string craned_list = 2;
 }
 
-message SubmitBatchJobRequest {
-  JobToCtld job = 1;
-}
+message SubmitBatchJobRequest { JobToCtld job = 1; }
 
 message SubmitBatchJobReply {
   bool ok = 1;
@@ -154,12 +138,11 @@ message SubmitBatchJobsRequest {
 message SubmitBatchJobsReply {
   repeated uint32 job_id_list = 1;
   repeated ErrCode code_list = 2;
-  repeated string reason_list = 3;  // Aligned with code_list, including empty reasons.
+  repeated string reason_list =
+      3;  // Aligned with code_list, including empty reasons.
 }
 
-message SubmitContainerStepRequest {
-  StepToCtld step = 1;
-}
+message SubmitContainerStepRequest { StepToCtld step = 1; }
 
 message SubmitContainerStepReply {
   bool ok = 1;
@@ -170,31 +153,19 @@ message SubmitContainerStepReply {
   }
 }
 
-message AllocJobsRequest {
-  repeated JobToD jobs = 1;
-}
+message AllocJobsRequest { repeated JobToD jobs = 1; }
 
-message AllocJobsReply {
-  repeated uint32 failed_job_ids = 1;
-}
+message AllocJobsReply { repeated uint32 failed_job_ids = 1; }
 
-message AllocStepsRequest {
-  repeated StepToD steps = 1;
-}
+message AllocStepsRequest { repeated StepToD steps = 1; }
 
-message AllocStepsReply {
-  map<uint32, JobStepIds> failed_job_step_ids_map = 1;
-}
+message AllocStepsReply { map<uint32, JobStepIds> failed_job_step_ids_map = 1; }
 
-message FreeStepsRequest {
-  map<uint32, JobStepIds> job_step_ids_map = 1;
-}
+message FreeStepsRequest { map<uint32, JobStepIds> job_step_ids_map = 1; }
 
 message FreeStepsReply {}
 
-message FreeJobsRequest {
-  repeated uint32 job_id_list = 1;
-}
+message FreeJobsRequest { repeated uint32 job_id_list = 1; }
 
 message FreeJobsReply {}
 
@@ -243,9 +214,7 @@ message ChangeJobTimeConstraintRequest {
   optional int64 deadline_time = 3;
 }
 
-message ChangeJobTimeConstraintReply {
-  bool ok = 1;
-}
+message ChangeJobTimeConstraintReply { bool ok = 1; }
 
 message CancelJobRequest {
   uint32 operator_uid = 1;
@@ -288,9 +257,7 @@ message RequeueJobReply {
   map<uint32, string> not_requeued_jobs = 2;
 }
 
-message QueryStepFromPortRequest {
-  uint32 port = 1;
-}
+message QueryStepFromPortRequest { uint32 port = 1; }
 
 message QueryStepFromPortReply {
   bool ok = 1;
@@ -310,17 +277,11 @@ message QueryStepFromPortForwardReply {
   string cgroup_path = 4;
 }
 
-message QueryCranedInfoRequest {
-  string craned_name = 1;
-}
+message QueryCranedInfoRequest { string craned_name = 1; }
 
-message QueryCranedInfoReply {
-  repeated CranedInfo craned_info_list = 1;
-}
+message QueryCranedInfoReply { repeated CranedInfo craned_info_list = 1; }
 
-message QueryPartitionInfoRequest {
-  string partition_name = 1;
-}
+message QueryPartitionInfoRequest { string partition_name = 1; }
 
 message QueryPartitionInfoReply {
   repeated PartitionInfo partition_info_list = 1;
@@ -337,9 +298,7 @@ message QueryReservationInfoReply {
   repeated ReservationInfo reservation_info_list = 3;
 }
 
-message QueryLicensesInfoRequest {
-  repeated string license_name_list = 1;
-}
+message QueryLicensesInfoRequest { repeated string license_name_list = 1; }
 
 message QueryLicensesInfoReply {
   bool ok = 1;
@@ -401,18 +360,14 @@ message ResetNextJobIdReply {
   string reason = 2;
 }
 
-message ResetNextStepDbIdRequest {
-  uint32 uid = 1;
-}
+message ResetNextStepDbIdRequest { uint32 uid = 1; }
 
 message ResetNextStepDbIdReply {
   bool ok = 1;
   string reason = 2;
 }
 
-message PurgeJobHistoryRequest {
-  uint32 uid = 1;
-}
+message PurgeJobHistoryRequest { uint32 uid = 1; }
 
 message PurgeJobHistoryReply {
   bool ok = 1;
@@ -648,13 +603,9 @@ message MigrateSshProcToCgroupRequest {
   uint32 job_id = 2;
 }
 
-message MigrateSshProcToCgroupReply {
-  bool ok = 1;
-}
+message MigrateSshProcToCgroupReply { bool ok = 1; }
 
-message QuerySshStepEnvVariablesRequest {
-  uint32 job_id = 1;
-}
+message QuerySshStepEnvVariablesRequest { uint32 job_id = 1; }
 
 message QuerySshStepEnvVariablesReply {
   bool ok = 1;
@@ -725,7 +676,8 @@ message QueryJobsInfoRequest {
   repeated string filter_reservations = 19;
   // Public CLI fields for the live queue only.
   bool include_public_queue_details = 20;
-  // Live job name, account and QoS filters. Partition and reservation names are exact.
+  // Live job name, account and QoS filters. Partition and reservation names are
+  // exact.
   bool case_insensitive_names = 21;
   repeated uint32 filter_uids = 22;
   bool omit_steps = 23;
@@ -843,12 +795,11 @@ message DeleteReservationReply {
 
 message ResetPartitionAclRequest {
   uint32 uid = 1;
-  bool reload_from_config = 2;  // true: reload defaults from config, false: clear all
+  bool reload_from_config =
+      2;  // true: reload defaults from config, false: clear all
 }
 
-message ResetPartitionAclReply {
-  bool ok = 1;
-}
+message ResetPartitionAclReply { bool ok = 1; }
 
 message StreamCallocRequest {
   enum CallocRequestType {
@@ -897,9 +848,7 @@ message StreamCallocReply {
 
   message JobCancelRequest {}
 
-  message JobCompletionAckReply {
-    bool ok = 1;
-  }
+  message JobCompletionAckReply { bool ok = 1; }
 
   CforedReplyType type = 1;
 
@@ -922,9 +871,7 @@ message StreamCforedRequest {
   }
   CforedRequestType type = 1;
 
-  message CforedReg {
-    string cfored_name = 1;
-  }
+  message CforedReg { string cfored_name = 1; }
 
   message JobReq {
     string cfored_name = 1;
@@ -946,9 +893,7 @@ message StreamCforedRequest {
     InteractiveJobType interactive_type = 5;
   }
 
-  message GracefulExitReq {
-    string cfored_name = 1;
-  }
+  message GracefulExitReq { string cfored_name = 1; }
 
   message StepMetaReq {
     uint32 uid = 1;
@@ -973,9 +918,7 @@ message CattachStepInfo {
   uint32 ntasks = 3;                  // for --layout
   uint32 node_num = 4;                // for --layout
   string nodelist = 5;                // for --layout and execCranedIds parsing
-  message NodeTasks {
-    repeated uint32 task_ids = 1;
-  }
+  message NodeTasks { repeated uint32 task_ids = 1; }
   map<string, NodeTasks> craned_task_map = 6;
 }
 
@@ -1005,9 +948,7 @@ message StreamCtldReply {
     string allocated_craned_regex = 4;
     string failure_reason = 5;
     repeated string craned_ids = 6;
-    message Tasks {
-      repeated uint32 task_ids = 1;
-    }
+    message Tasks { repeated uint32 task_ids = 1; }
     map<string, Tasks> craned_task_map = 7;
     uint32 ntasks_total = 8;
   }
@@ -1027,9 +968,7 @@ message StreamCtldReply {
     string failure_reason = 2;
   }
 
-  message CforedGracefulExitAck {
-    bool ok = 1;
-  }
+  message CforedGracefulExitAck { bool ok = 1; }
 
   message StepMetaReply {
     bool ok = 1;
@@ -1071,9 +1010,7 @@ message StreamCrunRequest {
     StepToCtld step = 2;
   }
 
-  message StepCompleteReq {
-    JobStatus status = 1;
-  }
+  message StepCompleteReq { JobStatus status = 1; }
 
   message TaskIOForwardReq {
     bytes msg = 1;
@@ -1131,30 +1068,20 @@ message StreamCrunReply {
     bool ok = 1;
     string allocated_craned_regex = 2;
     repeated string craned_ids = 3;
-    message Tasks {
-      repeated uint32 task_ids = 1;
-    }
+    message Tasks { repeated uint32 task_ids = 1; }
     map<string, Tasks> craned_task_map = 4;
     uint32 ntasks_total = 5;
   }
 
   message StepCancelRequest {}
 
-  message StepCompletionAckReply {
-    bool ok = 1;
-  }
+  message StepCompletionAckReply { bool ok = 1; }
 
-  message TaskIOForwardReadyReply {
-    bool ok = 1;
-  }
+  message TaskIOForwardReadyReply { bool ok = 1; }
 
-  message TaskIOForwardReply {
-    bytes msg = 1;
-  }
+  message TaskIOForwardReply { bytes msg = 1; }
 
-  message TaskIOErrOutputForwardReply {
-    bytes msg = 1;
-  }
+  message TaskIOErrOutputForwardReply { bytes msg = 1; }
 
   message StepX11ConnReply {
     string craned_id = 1;
@@ -1209,14 +1136,13 @@ message StreamCattachRequest {
     uint32 uid = 4;
   }
 
-  message StepCompleteReq {
-    JobStatus status = 1;
-  }
+  message StepCompleteReq { JobStatus status = 1; }
 
   message TaskIOForwardReq {
     bytes msg = 1;
     bool eof = 2;
-    optional uint32 task_id = 3;  // If set, forward stdin only to the specified task; otherwise broadcast.
+    optional uint32 task_id = 3;  // If set, forward stdin only to the specified
+                                  // task; otherwise broadcast.
   }
 
   CattachRequestType type = 1;
@@ -1246,22 +1172,16 @@ message StreamCattachReply {
 
   message StepCancelRequest {}
 
-  message StepCompletionAckReply {
-    bool ok = 1;
-  }
+  message StepCompletionAckReply { bool ok = 1; }
 
-  message TaskIOForwardReadyReply {
-    bool ok = 1;
-  }
+  message TaskIOForwardReadyReply { bool ok = 1; }
 
   message TaskIOForwardReply {
     bytes msg = 1;
     uint32 task_id = 2;
   }
 
-  message TaskIOErrOutputForwardReply {
-    bytes msg = 1;
-  }
+  message TaskIOErrOutputForwardReply { bytes msg = 1; }
 
   CforedCattachReplyType type = 1;
 
@@ -1299,9 +1219,7 @@ message StreamStepIORequest {
     uint32 task_id = 2;  // The rank/id of the task that produced this output.
   }
 
-  message TaskErrOutputReq {
-    bytes msg = 1;
-  }
+  message TaskErrOutputReq { bytes msg = 1; }
 
   message SupervisorUnRegisterReq {}
 
@@ -1350,19 +1268,16 @@ message StreamStepIOReply {
     TERMINAL_RESIZE = 4;
   }
 
-  message SupervisorRegisterReply {
-    bool ok = 1;
-  }
+  message SupervisorRegisterReply { bool ok = 1; }
 
   message TaskInputReq {
     bytes msg = 1;
     bool eof = 2;
-    optional uint32 task_id = 3;  // If set, deliver stdin only to the specified task; otherwise broadcast.
+    optional uint32 task_id = 3;  // If set, deliver stdin only to the specified
+                                  // task; otherwise broadcast.
   }
 
-  message SupervisorUnregisterReply {
-    bool ok = 1;
-  }
+  message SupervisorUnregisterReply { bool ok = 1; }
 
   message StepX11InputReq {
     bytes msg = 1;
@@ -1392,9 +1307,7 @@ message PowerStateChangeRequest {
   string reason = 3;
 }
 
-message PowerStateChangeReply {
-  bool ok = 1;
-}
+message PowerStateChangeReply { bool ok = 1; }
 
 message EnableAutoPowerControlRequest {
   uint32 uid = 1;
@@ -1418,6 +1331,13 @@ message SignUserCertificateResponse {
   bool ok = 1;
   string certificate = 2;
   ErrCode reason = 3;
+}
+
+message ConfirmUserCertificateRequest { uint32 uid = 1; }
+
+message ConfirmUserCertificateResponse {
+  bool ok = 1;
+  ErrCode reason = 2;
 }
 
 message ResetUserCredentialRequest {
@@ -1540,9 +1460,7 @@ message UpdateNodeDrainStateRequest {
   string reason = 3;
 }
 
-message UpdateNodeDrainStateReply {
-  bool ok = 1;
-}
+message UpdateNodeDrainStateReply { bool ok = 1; }
 
 message QueryJobSummaryRequest {
   enum JobSummaryReportType {
@@ -1564,9 +1482,7 @@ message QueryJobSummaryRequest {
   JobSummaryReportType report_type = 9;
 }
 
-message QueryJobSummaryReply {
-  repeated JobSummaryItem item_list = 1;
-}
+message QueryJobSummaryReply { repeated JobSummaryItem item_list = 1; }
 
 message QueryJobSizeSummaryRequest {
   repeated string filter_accounts = 1;
@@ -1582,9 +1498,7 @@ message QueryJobSizeSummaryRequest {
   repeated uint32 filter_gids = 11;
 }
 
-message QueryJobSizeSummaryReply {
-  repeated JobSizeSummaryItem item_list = 1;
-}
+message QueryJobSizeSummaryReply { repeated JobSizeSummaryItem item_list = 1; }
 
 message BroadcastPmixPortRequest {
   string craned_id = 1;            //  sender
@@ -1594,9 +1508,7 @@ message BroadcastPmixPortRequest {
   bytes port = 5;  // grpc port or ucx addr (must bytes)
 }
 
-message BroadcastPmixPortReply {
-  bool ok = 1;
-}
+message BroadcastPmixPortReply { bool ok = 1; }
 
 message ReceivePmixPortRequest {
   uint32 job_id = 1;
@@ -1609,9 +1521,7 @@ message ReceivePmixPortRequest {
   repeated PmixPorts pmix_ports = 3;
 }
 
-message ReceivePmixPortReply {
-  bool ok = 1;
-}
+message ReceivePmixPortReply { bool ok = 1; }
 
 service CraneCtld {
   /* RPCs called from ccancel */
@@ -1623,171 +1533,212 @@ service CraneCtld {
 
   /* RPCs called from cbatch */
 
-  // Possible ErrCodes in reply.code: ERR_CRI_DISABLED, ERR_LUA_FAILED, ERR_INVALID_PARTITION, ERR_INVALID_PARAM,
-  // ERR_BLOCKED_ACCOUNT, ERR_BLOCKED_USER, ERR_NO_RESOURCE, ERR_PERMISSION_DENIED, ERR_INVALID_USER, ERR_INVALID_UID,
-  // ERR_MAX_JOB_COUNT_PER_USER, ERR_MAX_JOB_COUNT_PER_ACCOUNT, ERR_QOS_JOB_COUNT_EXCEEDED,
-  // ERR_NOT_IN_ALLOWED_LIST, ERR_IN_DENIED_LIST, ERR_TRES_PER_JOB_BEYOND, ERR_MAX_TRES_PER_USER_BEYOND,
-  // ERR_MAX_TRES_PER_ACCOUNT_BEYOND, ERR_MISSING_DEPENDENCY, ERR_INVALID_DEADLINE, ERR_USER_ACCOUNT_MISMATCH,
-  // ERR_PARTITION_MISSING, ERR_HAS_NO_QOS_IN_PARTITION, ERR_DB_INSERT_FAILED, ERR_BEYOND_JOB_ID,
+  // Possible ErrCodes in reply.code: ERR_CRI_DISABLED, ERR_LUA_FAILED,
+  // ERR_INVALID_PARTITION, ERR_INVALID_PARAM, ERR_BLOCKED_ACCOUNT,
+  // ERR_BLOCKED_USER, ERR_NO_RESOURCE, ERR_PERMISSION_DENIED, ERR_INVALID_USER,
+  // ERR_INVALID_UID, ERR_MAX_JOB_COUNT_PER_USER, ERR_MAX_JOB_COUNT_PER_ACCOUNT,
+  // ERR_QOS_JOB_COUNT_EXCEEDED, ERR_NOT_IN_ALLOWED_LIST, ERR_IN_DENIED_LIST,
+  // ERR_TRES_PER_JOB_BEYOND, ERR_MAX_TRES_PER_USER_BEYOND,
+  // ERR_MAX_TRES_PER_ACCOUNT_BEYOND, ERR_MISSING_DEPENDENCY,
+  // ERR_INVALID_DEADLINE, ERR_USER_ACCOUNT_MISMATCH, ERR_PARTITION_MISSING,
+  // ERR_HAS_NO_QOS_IN_PARTITION, ERR_DB_INSERT_FAILED, ERR_BEYOND_JOB_ID,
   // ERR_TIME_TIMIT_BEYOND, ERR_INVALID_NODE_LIST, ERR_INVALID_EX_NODE_LIST,
   // ERR_REQUESTED_NODES_NOT_IN_PARTITION, ERR_INVALID_WCKEY,
-  // ERR_LICENSE_LEGAL_FAILED, ERR_NO_ENOUGH_NODE, ERR_INVALID_NODE_NUM, ERR_INVALID_RESOURCE
+  // ERR_LICENSE_LEGAL_FAILED, ERR_NO_ENOUGH_NODE, ERR_INVALID_NODE_NUM,
+  // ERR_INVALID_RESOURCE
   rpc SubmitBatchJob(SubmitBatchJobRequest) returns (SubmitBatchJobReply);
 
-  // Possible ErrCodes in reply.code_list (per-job, no Lua check unlike SubmitBatchJob):
-  // ERR_CRI_DISABLED, ERR_INVALID_PARTITION, ERR_INVALID_PARAM, ERR_BLOCKED_ACCOUNT, ERR_BLOCKED_USER,
-  // ERR_NO_RESOURCE, ERR_PERMISSION_DENIED, ERR_INVALID_USER, ERR_INVALID_UID,
-  // ERR_MAX_JOB_COUNT_PER_USER, ERR_MAX_JOB_COUNT_PER_ACCOUNT, ERR_QOS_JOB_COUNT_EXCEEDED,
-  // ERR_NOT_IN_ALLOWED_LIST, ERR_IN_DENIED_LIST, ERR_TRES_PER_JOB_BEYOND, ERR_MAX_TRES_PER_USER_BEYOND,
-  // ERR_MAX_TRES_PER_ACCOUNT_BEYOND, ERR_MISSING_DEPENDENCY, ERR_INVALID_DEADLINE, ERR_USER_ACCOUNT_MISMATCH,
-  // ERR_PARTITION_MISSING, ERR_HAS_NO_QOS_IN_PARTITION, ERR_DB_INSERT_FAILED, ERR_BEYOND_JOB_ID,
+  // Possible ErrCodes in reply.code_list (per-job, no Lua check unlike
+  // SubmitBatchJob): ERR_CRI_DISABLED, ERR_INVALID_PARTITION,
+  // ERR_INVALID_PARAM, ERR_BLOCKED_ACCOUNT, ERR_BLOCKED_USER, ERR_NO_RESOURCE,
+  // ERR_PERMISSION_DENIED, ERR_INVALID_USER, ERR_INVALID_UID,
+  // ERR_MAX_JOB_COUNT_PER_USER, ERR_MAX_JOB_COUNT_PER_ACCOUNT,
+  // ERR_QOS_JOB_COUNT_EXCEEDED, ERR_NOT_IN_ALLOWED_LIST, ERR_IN_DENIED_LIST,
+  // ERR_TRES_PER_JOB_BEYOND, ERR_MAX_TRES_PER_USER_BEYOND,
+  // ERR_MAX_TRES_PER_ACCOUNT_BEYOND, ERR_MISSING_DEPENDENCY,
+  // ERR_INVALID_DEADLINE, ERR_USER_ACCOUNT_MISMATCH, ERR_PARTITION_MISSING,
+  // ERR_HAS_NO_QOS_IN_PARTITION, ERR_DB_INSERT_FAILED, ERR_BEYOND_JOB_ID,
   // ERR_TIME_TIMIT_BEYOND, ERR_INVALID_NODE_LIST, ERR_INVALID_EX_NODE_LIST,
   // ERR_REQUESTED_NODES_NOT_IN_PARTITION, ERR_INVALID_WCKEY,
-  // ERR_LICENSE_LEGAL_FAILED, ERR_NO_ENOUGH_NODE, ERR_INVALID_NODE_NUM, ERR_INVALID_RESOURCE
+  // ERR_LICENSE_LEGAL_FAILED, ERR_NO_ENOUGH_NODE, ERR_INVALID_NODE_NUM,
+  // ERR_INVALID_RESOURCE
   rpc SubmitBatchJobs(SubmitBatchJobsRequest) returns (SubmitBatchJobsReply);
 
-  // Possible ErrCodes in reply.code: ERR_INVALID_PARAM, ERR_CRI_DISABLED, ERR_NON_EXISTENT,
-  // ERR_STEP_RES_BEYOND, ERR_PERMISSION_DENIED, ERR_INVALID_NODE_LIST, ERR_INVALID_EX_NODE_LIST,
+  // Possible ErrCodes in reply.code: ERR_INVALID_PARAM, ERR_CRI_DISABLED,
+  // ERR_NON_EXISTENT, ERR_STEP_RES_BEYOND, ERR_PERMISSION_DENIED,
+  // ERR_INVALID_NODE_LIST, ERR_INVALID_EX_NODE_LIST,
   // ERR_REQUESTED_NODES_NOT_IN_PARTITION,
   // ERR_INVALID_RESOURCE, ERR_TIME_TIMIT_BEYOND, ERR_NO_ENOUGH_NODE
-  rpc SubmitContainerStep(SubmitContainerStepRequest) returns (SubmitContainerStepReply);
+  rpc SubmitContainerStep(SubmitContainerStepRequest)
+      returns (SubmitContainerStepReply);
 
   /* PRCs called from ccontrol */
 
   rpc QueryCranedInfo(QueryCranedInfoRequest) returns (QueryCranedInfoReply);
 
-  rpc QueryPartitionInfo(QueryPartitionInfoRequest) returns (QueryPartitionInfoReply);
+  rpc QueryPartitionInfo(QueryPartitionInfoRequest)
+      returns (QueryPartitionInfoReply);
 
-  rpc QueryReservationInfo(QueryReservationInfoRequest) returns (QueryReservationInfoReply);
+  rpc QueryReservationInfo(QueryReservationInfoRequest)
+      returns (QueryReservationInfoReply);
 
-  rpc QueryLicensesInfo(QueryLicensesInfoRequest) returns (QueryLicensesInfoReply);
+  rpc QueryLicensesInfo(QueryLicensesInfoRequest)
+      returns (QueryLicensesInfoReply);
 
   rpc ModifyJob(ModifyJobRequest) returns (ModifyJobReply);
 
   rpc ModifyNode(ModifyCranedStateRequest) returns (ModifyCranedStateReply);
 
-  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER, ERR_PERMISSION_USER,
-  // ERR_INVALID_PARTITION, ERR_PARTITION_MISSING, ERR_INVALID_ACCOUNT
-  rpc ModifyPartitionAcl(ModifyPartitionAclRequest) returns (ModifyPartitionAclReply);
+  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
+  // ERR_PERMISSION_USER, ERR_INVALID_PARTITION, ERR_PARTITION_MISSING,
+  // ERR_INVALID_ACCOUNT
+  rpc ModifyPartitionAcl(ModifyPartitionAclRequest)
+      returns (ModifyPartitionAclReply);
 
-  rpc EnableAutoPowerControl(EnableAutoPowerControlRequest) returns (EnableAutoPowerControlReply);
+  rpc EnableAutoPowerControl(EnableAutoPowerControlRequest)
+      returns (EnableAutoPowerControlReply);
 
-  rpc ModifyJobsExtraAttrs(ModifyJobsExtraAttrsRequest) returns (ModifyJobsExtraAttrsReply);
+  rpc ModifyJobsExtraAttrs(ModifyJobsExtraAttrsRequest)
+      returns (ModifyJobsExtraAttrsReply);
 
   rpc ResetNextJobId(ResetNextJobIdRequest) returns (ResetNextJobIdReply);
 
-  rpc ResetNextStepDbId(ResetNextStepDbIdRequest) returns (ResetNextStepDbIdReply);
+  rpc ResetNextStepDbId(ResetNextStepDbIdRequest)
+      returns (ResetNextStepDbIdReply);
 
   rpc PurgeJobHistory(PurgeJobHistoryRequest) returns (PurgeJobHistoryReply);
 
   /* RPCs called from cacctmgr */
 
-  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER, ERR_PERMISSION_USER,
-  // ERR_USER_ACCESS_TO_ACCOUNT_DENIED, ERR_ACCOUNT_ALREADY_EXISTS, ERR_INVALID_PARENT_ACCOUNT,
+  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
+  // ERR_PERMISSION_USER, ERR_USER_ACCESS_TO_ACCOUNT_DENIED,
+  // ERR_ACCOUNT_ALREADY_EXISTS, ERR_INVALID_PARENT_ACCOUNT,
   // ERR_INVALID_PARTITION, ERR_PARENT_ACCOUNT_PARTITION_MISSING,
-  // ERR_INVALID_QOS, ERR_PARENT_ACCOUNT_QOS_MISSING, ERR_DEFAULT_QOS_NOT_INHERITED,
-  // ERR_UPDATE_DATABASE
+  // ERR_INVALID_QOS, ERR_PARENT_ACCOUNT_QOS_MISSING,
+  // ERR_DEFAULT_QOS_NOT_INHERITED, ERR_UPDATE_DATABASE
   rpc AddAccount(AddAccountRequest) returns (AddAccountReply);
 
-  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER, ERR_PERMISSION_USER,
-  // ERR_INVALID_USERNAME, ERR_NO_ACCOUNT_SPECIFIED, ERR_USER_ALREADY_EXISTS, ERR_INVALID_ACCOUNT,
-  // ERR_INVALID_PARTITION, ERR_PARENT_ACCOUNT_PARTITION_MISSING, ERR_PARTITION_MISSING,
+  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
+  // ERR_PERMISSION_USER, ERR_INVALID_USERNAME, ERR_NO_ACCOUNT_SPECIFIED,
+  // ERR_USER_ALREADY_EXISTS, ERR_INVALID_ACCOUNT, ERR_INVALID_PARTITION,
+  // ERR_PARENT_ACCOUNT_PARTITION_MISSING, ERR_PARTITION_MISSING,
   // ERR_INVALID_QOS, ERR_UPDATE_DATABASE
   rpc AddUser(AddUserRequest) returns (AddUserReply);
 
-  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER, ERR_PERMISSION_USER,
-  // ERR_INVALID_PARAM, ERR_TIME_LIMIT, ERR_DB_QOS_ALREADY_EXISTS, ERR_UPDATE_DATABASE
+  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
+  // ERR_PERMISSION_USER, ERR_INVALID_PARAM, ERR_TIME_LIMIT,
+  // ERR_DB_QOS_ALREADY_EXISTS, ERR_UPDATE_DATABASE
   rpc AddQos(AddQosRequest) returns (AddQosReply);
 
-  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER, ERR_PERMISSION_USER,
-  // ERR_INVALID_WCKEY, ERR_WCKEY_ALREADY_EXISTS, ERR_INVALID_USER, ERR_UPDATE_DATABASE
+  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
+  // ERR_PERMISSION_USER, ERR_INVALID_WCKEY, ERR_WCKEY_ALREADY_EXISTS,
+  // ERR_INVALID_USER, ERR_UPDATE_DATABASE
   rpc AddWckey(AddWckeyRequest) returns (AddWckeyReply);
 
-  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_PERMISSION_USER, ERR_USER_ACCESS_TO_ACCOUNT_DENIED, ERR_NOT_FORCE,
-  // ERR_INVALID_ACCOUNT, ERR_ACCOUNT_HAS_CHILDREN, ERR_USER_HAS_JOB, ERR_UPDATE_DATABASE
+  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_PERMISSION_USER,
+  // ERR_USER_ACCESS_TO_ACCOUNT_DENIED, ERR_NOT_FORCE, ERR_INVALID_ACCOUNT,
+  // ERR_ACCOUNT_HAS_CHILDREN, ERR_USER_HAS_JOB, ERR_UPDATE_DATABASE
   rpc DeleteAccount(DeleteAccountRequest) returns (DeleteAccountReply);
 
-  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_PERMISSION_USER, ERR_NOT_FORCE, ERR_INVALID_ACCOUNT, ERR_INVALID_USER,
-  // ERR_USER_ACCOUNT_MISMATCH, ERR_USER_HAS_JOB, ERR_UPDATE_DATABASE
+  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_PERMISSION_USER, ERR_NOT_FORCE,
+  // ERR_INVALID_ACCOUNT, ERR_INVALID_USER, ERR_USER_ACCOUNT_MISMATCH,
+  // ERR_USER_HAS_JOB, ERR_UPDATE_DATABASE
   rpc DeleteUser(DeleteUserRequest) returns (DeleteUserReply);
 
-  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_PERMISSION_USER, ERR_NOT_FORCE, ERR_INVALID_QOS, ERR_QOS_REFERENCES_EXIST,
-  // ERR_UPDATE_DATABASE
+  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_PERMISSION_USER, ERR_NOT_FORCE, ERR_INVALID_QOS,
+  // ERR_QOS_REFERENCES_EXIST, ERR_UPDATE_DATABASE
   rpc DeleteQos(DeleteQosRequest) returns (DeleteQosReply);
 
-  // Possible ErrCodes in reply.rich_error.code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_PERMISSION_USER, ERR_NOT_FORCE, ERR_INVALID_USER, ERR_INVALID_WCKEY,
-  // ERR_DEL_DEFAULT_WCKEY, ERR_UPDATE_DATABASE
+  // Possible ErrCodes in reply.rich_error.code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_PERMISSION_USER, ERR_NOT_FORCE, ERR_INVALID_USER,
+  // ERR_INVALID_WCKEY, ERR_DEL_DEFAULT_WCKEY, ERR_UPDATE_DATABASE
   rpc DeleteWckey(DeleteWckeyRequest) returns (DeleteWckeyReply);
 
-  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_INVALID_ACCOUNT, ERR_USER_ACCESS_TO_ACCOUNT_DENIED
+  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_INVALID_ACCOUNT, ERR_USER_ACCESS_TO_ACCOUNT_DENIED
   rpc QueryAccountInfo(QueryAccountInfoRequest) returns (QueryAccountInfoReply);
 
-  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_INVALID_USER, ERR_PERMISSION_USER
+  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_INVALID_USER, ERR_PERMISSION_USER
   rpc QueryUserInfo(QueryUserInfoRequest) returns (QueryUserInfoReply);
 
-  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_INVALID_QOS, ERR_QOS_MISSING
+  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_INVALID_QOS, ERR_QOS_MISSING
   rpc QueryQosInfo(QueryQosInfoRequest) returns (QueryQosInfoReply);
 
-  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER, ERR_PERMISSION_USER
+  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
+  // ERR_PERMISSION_USER
   rpc QueryWckeyInfo(QueryWckeyInfoRequest) returns (QueryWckeyInfoReply);
 
-  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_PERMISSION_USER, ERR_USER_ACCESS_TO_ACCOUNT_DENIED, ERR_INVALID_ACCOUNT,
-  // ERR_NO_ACCOUNT_SPECIFIED, ERR_INVALID_PARTITION, ERR_PARENT_ACCOUNT_PARTITION_MISSING,
-  // ERR_PARTITION_ALREADY_EXISTS, ERR_PARTITION_MISSING, ERR_CHILD_HAS_PARTITION,
-  // ERR_INVALID_QOS, ERR_PARENT_ACCOUNT_QOS_MISSING, ERR_QOS_ALREADY_EXISTS, ERR_QOS_MISSING,
-  // ERR_SET_ACCOUNT_QOS, ERR_DUPLICATE_DEFAULT_QOS, ERR_DEFAULT_QOS_MODIFICATION_DENIED,
-  // ERR_CHILD_HAS_DEFAULT_QOS, ERR_SET_ALLOWED_QOS, ERR_DEFAULT_QOS_NOT_INHERITED,
-  // ERR_UPDATE_DATABASE
+  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_PERMISSION_USER,
+  // ERR_USER_ACCESS_TO_ACCOUNT_DENIED, ERR_INVALID_ACCOUNT,
+  // ERR_NO_ACCOUNT_SPECIFIED, ERR_INVALID_PARTITION,
+  // ERR_PARENT_ACCOUNT_PARTITION_MISSING, ERR_PARTITION_ALREADY_EXISTS,
+  // ERR_PARTITION_MISSING, ERR_CHILD_HAS_PARTITION, ERR_INVALID_QOS,
+  // ERR_PARENT_ACCOUNT_QOS_MISSING, ERR_QOS_ALREADY_EXISTS, ERR_QOS_MISSING,
+  // ERR_SET_ACCOUNT_QOS, ERR_DUPLICATE_DEFAULT_QOS,
+  // ERR_DEFAULT_QOS_MODIFICATION_DENIED, ERR_CHILD_HAS_DEFAULT_QOS,
+  // ERR_SET_ALLOWED_QOS, ERR_DEFAULT_QOS_NOT_INHERITED, ERR_UPDATE_DATABASE
   rpc ModifyAccount(ModifyAccountRequest) returns (ModifyAccountReply);
 
-  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_PERMISSION_USER, ERR_USER_ACCESS_TO_ACCOUNT_DENIED, ERR_INVALID_USER,
-  // ERR_INVALID_ACCOUNT, ERR_USER_ACCOUNT_MISMATCH, ERR_INVALID_ADMIN_LEVEL,
-  // ERR_INVALID_PARTITION, ERR_PARENT_ACCOUNT_PARTITION_MISSING, ERR_PARTITION_ALREADY_EXISTS,
-  // ERR_PARTITION_MISSING, ERR_INVALID_QOS, ERR_USER_EMPTY_PARTITION, ERR_QOS_ALREADY_EXISTS,
-  // ERR_QOS_MISSING, ERR_SET_ALLOWED_QOS, ERR_SET_DEFAULT_QOS, ERR_DUPLICATE_DEFAULT_QOS,
+  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_PERMISSION_USER,
+  // ERR_USER_ACCESS_TO_ACCOUNT_DENIED, ERR_INVALID_USER, ERR_INVALID_ACCOUNT,
+  // ERR_USER_ACCOUNT_MISMATCH, ERR_INVALID_ADMIN_LEVEL, ERR_INVALID_PARTITION,
+  // ERR_PARENT_ACCOUNT_PARTITION_MISSING, ERR_PARTITION_ALREADY_EXISTS,
+  // ERR_PARTITION_MISSING, ERR_INVALID_QOS, ERR_USER_EMPTY_PARTITION,
+  // ERR_QOS_ALREADY_EXISTS, ERR_QOS_MISSING, ERR_SET_ALLOWED_QOS,
+  // ERR_SET_DEFAULT_QOS, ERR_DUPLICATE_DEFAULT_QOS,
   // ERR_DEFAULT_QOS_MODIFICATION_DENIED, ERR_UPDATE_DATABASE
   rpc ModifyUser(ModifyUserRequest) returns (ModifyUserReply);
 
-  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_PERMISSION_USER, ERR_INVALID_QOS, ERR_TIME_LIMIT, ERR_CONVERT_TO_INTEGER,
-  // ERR_CONVERT_TO_RESOURCE_VIEW, ERR_UPDATE_DATABASE
+  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_PERMISSION_USER, ERR_INVALID_QOS, ERR_TIME_LIMIT,
+  // ERR_CONVERT_TO_INTEGER, ERR_CONVERT_TO_RESOURCE_VIEW, ERR_UPDATE_DATABASE
   rpc ModifyQos(ModifyQosRequest) returns (ModifyQosReply);
 
-  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER, ERR_PERMISSION_USER,
-  // ERR_INVALID_USER, ERR_INVALID_WCKEY, ERR_UPDATE_DATABASE
-  rpc ModifyDefaultWckey(ModifyDefaultWckeyRequest) returns (ModifyDefaultWckeyReply);
+  // Possible ErrCodes in reply.code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
+  // ERR_PERMISSION_USER, ERR_INVALID_USER, ERR_INVALID_WCKEY,
+  // ERR_UPDATE_DATABASE
+  rpc ModifyDefaultWckey(ModifyDefaultWckeyRequest)
+      returns (ModifyDefaultWckeyReply);
 
-  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_PERMISSION_USER, ERR_USER_ACCESS_TO_ACCOUNT_DENIED, ERR_INVALID_ACCOUNT,
-  // ERR_INVALID_USER, ERR_USER_ACCOUNT_MISMATCH, ERR_UPDATE_DATABASE
-  rpc BlockAccountOrUser(BlockAccountOrUserRequest) returns (BlockAccountOrUserReply);
+  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_PERMISSION_USER,
+  // ERR_USER_ACCESS_TO_ACCOUNT_DENIED, ERR_INVALID_ACCOUNT, ERR_INVALID_USER,
+  // ERR_USER_ACCOUNT_MISMATCH, ERR_UPDATE_DATABASE
+  rpc BlockAccountOrUser(BlockAccountOrUserRequest)
+      returns (BlockAccountOrUserReply);
 
-  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID, ERR_INVALID_OP_USER,
-  // ERR_PERMISSION_USER, ERR_INVALID_USER, ERR_REVOKE_CERTIFICATE, ERR_UPDATE_DATABASE
-  rpc ResetUserCredential(ResetUserCredentialRequest) returns (ResetUserCredentialReply);
+  // Possible ErrCodes in reply.rich_error_list[].code: ERR_INVALID_UID,
+  // ERR_INVALID_OP_USER, ERR_PERMISSION_USER, ERR_INVALID_USER,
+  // ERR_REVOKE_CERTIFICATE, ERR_UPDATE_DATABASE
+  rpc ResetUserCredential(ResetUserCredentialRequest)
+      returns (ResetUserCredentialReply);
 
-  // Possible ErrCodes in reply.code: ERR_INVALID_USER, ERR_USER_NO_PRIVILEGE, ERR_GENERIC_FAILURE
+  // Possible ErrCodes in reply.code: ERR_INVALID_USER, ERR_USER_NO_PRIVILEGE,
+  // ERR_GENERIC_FAILURE
   rpc QueryTxnLog(QueryTxnLogRequest) returns (QueryTxnLogReply);
 
-  // Possible ErrCodes in reply.rich_err.code: ERR_INVALID_USER, ERR_USER_NO_PRIVILEGE, ERR_NOT_FORCE,
-  // ERR_RESOURCE_NOT_FOUND, ERR_UPDATE_DATABASE
-  rpc DeleteLicenseResource(DeleteLicenseResourceRequest) returns (DeleteLicenseResourceReply);
+  // Possible ErrCodes in reply.rich_err.code: ERR_INVALID_USER,
+  // ERR_USER_NO_PRIVILEGE, ERR_NOT_FORCE, ERR_RESOURCE_NOT_FOUND,
+  // ERR_UPDATE_DATABASE
+  rpc DeleteLicenseResource(DeleteLicenseResourceRequest)
+      returns (DeleteLicenseResourceReply);
 
-  // Possible ErrCodes in reply.rich_err.code: ERR_INVALID_USER, ERR_USER_NO_PRIVILEGE,
-  // ERR_RESOURCE_ALREADY_EXIST, ERR_RESOURCE_NOT_FOUND, ERR_INVALID_ARGUMENT, ERR_UPDATE_DATABASE
-  rpc AddOrModifyLicenseResource(AddOrModifyLicenseResourceRequest) returns (AddOrModifyLicenseResourceReply);
+  // Possible ErrCodes in reply.rich_err.code: ERR_INVALID_USER,
+  // ERR_USER_NO_PRIVILEGE, ERR_RESOURCE_ALREADY_EXIST, ERR_RESOURCE_NOT_FOUND,
+  // ERR_INVALID_ARGUMENT, ERR_UPDATE_DATABASE
+  rpc AddOrModifyLicenseResource(AddOrModifyLicenseResourceRequest)
+      returns (AddOrModifyLicenseResourceReply);
 
   // Possible ErrCodes in reply.rich_err.code: ERR_RESOURCE_NOT_FOUND
-  rpc QueryLicenseResource(QueryLicenseResourceRequest) returns (QueryLicenseResourceReply);
+  rpc QueryLicenseResource(QueryLicenseResourceRequest)
+      returns (QueryLicenseResourceReply);
 
   /* RPCs called from cinfo */
 
@@ -1799,19 +1750,24 @@ service CraneCtld {
 
   rpc QueryJobStates(QueryJobStatesRequest) returns (QueryJobStatesReply);
 
-  rpc CreateReservation(CreateReservationRequest) returns (CreateReservationReply);
+  rpc CreateReservation(CreateReservationRequest)
+      returns (CreateReservationReply);
 
-  rpc DeleteReservation(DeleteReservationRequest) returns (DeleteReservationReply);
+  rpc DeleteReservation(DeleteReservationRequest)
+      returns (DeleteReservationReply);
 
-  rpc ResetPartitionAcl(ResetPartitionAclRequest) returns (ResetPartitionAclReply);
+  rpc ResetPartitionAcl(ResetPartitionAclRequest)
+      returns (ResetPartitionAclReply);
 
   rpc QueryTraceConfig(QueryTraceConfigRequest) returns (QueryTraceConfigReply);
 
   rpc SetTraceConfig(SetTraceConfigRequest) returns (SetTraceConfigReply);
 
-  rpc QueryJobSummary(QueryJobSummaryRequest) returns (stream QueryJobSummaryReply);
+  rpc QueryJobSummary(QueryJobSummaryRequest)
+      returns (stream QueryJobSummaryReply);
 
-  rpc QueryJobSizeSummary(QueryJobSizeSummaryRequest) returns (stream QueryJobSizeSummaryReply);
+  rpc QueryJobSizeSummary(QueryJobSizeSummaryRequest)
+      returns (stream QueryJobSizeSummaryReply);
 
   /* RPC called form plugin */
 
@@ -1819,37 +1775,50 @@ service CraneCtld {
 
   /* RPCS called from PKI request */
 
-  // Possible ErrCodes in reply.reason: ERR_INVALID_PARAM, ERR_PERMISSION_USER, ERR_SIGN_CERTIFICATE,
-  // ERR_DUPLICATE_CERTIFICATE, ERR_INVALID_USER, ERR_UPDATE_DATABASE
-  rpc SignUserCertificate(SignUserCertificateRequest) returns (SignUserCertificateResponse);
+  // Possible ErrCodes in reply.reason: ERR_INVALID_PARAM, ERR_PERMISSION_USER,
+  // ERR_SIGN_CERTIFICATE, ERR_DUPLICATE_CERTIFICATE, ERR_INVALID_USER,
+  // ERR_UPDATE_DATABASE
+  rpc SignUserCertificate(SignUserCertificateRequest)
+      returns (SignUserCertificateResponse);
+
+  // Possible ErrCodes in reply.reason: ERR_INVALID_UID, ERR_INVALID_OP_USER,
+  // ERR_INVALID_PARAM, ERR_UPDATE_DATABASE
+  rpc ConfirmUserCertificate(ConfirmUserCertificateRequest)
+      returns (ConfirmUserCertificateResponse);
 
   /* RPCS called from ccon */
 
-  // Possible ErrCodes in reply.status.code: ERR_INVALID_PARAM, ERR_NON_EXISTENT,
-  // ERR_CRI_CONTAINER_NOT_READY, ERR_CRI_MULTIPLE_NODES, ERR_PERMISSION_USER,
-  // ERR_RPC_FAILURE, ERR_CRI_GENERIC
-  rpc AttachContainerStep(AttachContainerStepRequest) returns (AttachContainerStepReply);
+  // Possible ErrCodes in reply.status.code: ERR_INVALID_PARAM,
+  // ERR_NON_EXISTENT, ERR_CRI_CONTAINER_NOT_READY, ERR_CRI_MULTIPLE_NODES,
+  // ERR_PERMISSION_USER, ERR_RPC_FAILURE, ERR_CRI_GENERIC
+  rpc AttachContainerStep(AttachContainerStepRequest)
+      returns (AttachContainerStepReply);
 
-  // Possible ErrCodes in reply.status.code: ERR_INVALID_PARAM, ERR_NON_EXISTENT,
-  // ERR_CRI_CONTAINER_NOT_READY, ERR_CRI_MULTIPLE_NODES, ERR_PERMISSION_USER,
-  // ERR_RPC_FAILURE, ERR_CRI_GENERIC
-  rpc ExecInContainerStep(ExecInContainerStepRequest) returns (ExecInContainerStepReply);
+  // Possible ErrCodes in reply.status.code: ERR_INVALID_PARAM,
+  // ERR_NON_EXISTENT, ERR_CRI_CONTAINER_NOT_READY, ERR_CRI_MULTIPLE_NODES,
+  // ERR_PERMISSION_USER, ERR_RPC_FAILURE, ERR_CRI_GENERIC
+  rpc ExecInContainerStep(ExecInContainerStepRequest)
+      returns (ExecInContainerStepReply);
 }
 
 service PluginQueryService {
-  rpc QueryJobEfficiency(QueryJobEfficiencyRequest) returns (QueryJobEfficiencyReply);
+  rpc QueryJobEfficiency(QueryJobEfficiencyRequest)
+      returns (QueryJobEfficiencyReply);
   rpc QueryNodeEvents(QueryNodeEventsRequest) returns (QueryNodeEventsReply);
 }
 
 service CraneCtldForInternal {
   /* RPCs called from Craned */
   rpc StepStatusChange(StepStatusChangeRequest) returns (StepStatusChangeReply);
-  rpc CranedTriggerReverseConn(CranedTriggerReverseConnRequest) returns (google.protobuf.Empty);
+  rpc CranedTriggerReverseConn(CranedTriggerReverseConnRequest)
+      returns (google.protobuf.Empty);
   rpc CranedRegister(CranedRegisterRequest) returns (CranedRegisterReply);
   rpc CranedPing(CranedPingRequest) returns (CranedPingReply);
-  rpc BroadcastPmixPort(BroadcastPmixPortRequest) returns (BroadcastPmixPortReply);
+  rpc BroadcastPmixPort(BroadcastPmixPortRequest)
+      returns (BroadcastPmixPortReply);
 
-  rpc UpdateNodeDrainState(UpdateNodeDrainStateRequest) returns (UpdateNodeDrainStateReply);
+  rpc UpdateNodeDrainState(UpdateNodeDrainStateRequest)
+      returns (UpdateNodeDrainStateReply);
   rpc QueryCranedInfo(QueryCranedInfoRequest) returns (QueryCranedInfoReply);
 
   /* RPCs called from Cfored */
@@ -1857,9 +1826,11 @@ service CraneCtldForInternal {
 }
 
 service Craned {
-  /* ----------------------------------- Called from CraneCtld ---------------------------------------------------- */
+  /* ----------------------------------- Called from CraneCtld
+   * ---------------------------------------------------- */
   rpc Configure(ConfigureCranedRequest) returns (google.protobuf.Empty);
-  rpc UpdateTraceConfig(UpdateTraceConfigRequest) returns (UpdateTraceConfigReply);
+  rpc UpdateTraceConfig(UpdateTraceConfigRequest)
+      returns (UpdateTraceConfigReply);
   rpc ExecuteSteps(ExecuteStepsRequest) returns (ExecuteStepsReply);
 
   rpc AllocJobs(AllocJobsRequest) returns (AllocJobsReply);
@@ -1869,43 +1840,60 @@ service Craned {
   rpc ReceivePmixPort(ReceivePmixPortRequest) returns (ReceivePmixPortReply);
   /*
   If the job is an interactive job, the resource uuid is also revoked.
-   If there's no process in this interactive job, just deallocate all the resources.
-   If there are processes in this interactive job, kill all the processes and deallocate resources.
-  If the job is a batch job, just kill it.
+   If there's no process in this interactive job, just deallocate all the
+  resources. If there are processes in this interactive job, kill all the
+  processes and deallocate resources. If the job is a batch job, just kill it.
   */
   rpc TerminateSteps(TerminateStepsRequest) returns (TerminateStepsReply);
   rpc SuspendJobs(SuspendJobsRequest) returns (SuspendJobsReply);
   rpc ResumeJobs(ResumeJobsRequest) returns (ResumeJobsReply);
-  rpc ChangeJobTimeConstraint(ChangeJobTimeConstraintRequest) returns (ChangeJobTimeConstraintReply);
+  rpc ChangeJobTimeConstraint(ChangeJobTimeConstraintRequest)
+      returns (ChangeJobTimeConstraintReply);
 
   /*
   Craned will proxy the following container-related RPCs to CRI Service.
   */
-  rpc AttachContainerStep(AttachContainerStepRequest) returns (AttachContainerStepReply);
-  rpc ExecInContainerStep(ExecInContainerStepRequest) returns (ExecInContainerStepReply);
+  rpc AttachContainerStep(AttachContainerStepRequest)
+      returns (AttachContainerStepReply);
+  rpc ExecInContainerStep(ExecInContainerStepRequest)
+      returns (ExecInContainerStepReply);
 
-  /* ----------------------------------- Called from Craned  ------------------------------------------------------ */
-  rpc QueryStepFromPort(QueryStepFromPortRequest) returns (QueryStepFromPortReply);
-  rpc QuerySshStepEnvVariables(QuerySshStepEnvVariablesRequest) returns (QuerySshStepEnvVariablesReply);
-  /* ----------------------------------- Called from Supervisor  --------------------------------------------------- */
-  rpc PrepareStepTermination(PrepareStepTerminationRequest) returns (PrepareStepTerminationReply);
+  /* ----------------------------------- Called from Craned
+   * ------------------------------------------------------ */
+  rpc QueryStepFromPort(QueryStepFromPortRequest)
+      returns (QueryStepFromPortReply);
+  rpc QuerySshStepEnvVariables(QuerySshStepEnvVariablesRequest)
+      returns (QuerySshStepEnvVariablesReply);
+  /* ----------------------------------- Called from Supervisor
+   * --------------------------------------------------- */
+  rpc PrepareStepTermination(PrepareStepTerminationRequest)
+      returns (PrepareStepTerminationReply);
   rpc StepStatusChange(StepStatusChangeRequest) returns (StepStatusChangeReply);
-  /* ----------------------------------- Called from PMIX  -------------------------------------------------------- */
-  rpc BroadcastPmixPort(BroadcastPmixPortRequest) returns (BroadcastPmixPortReply);
+  /* ----------------------------------- Called from PMIX
+   * -------------------------------------------------------- */
+  rpc BroadcastPmixPort(BroadcastPmixPortRequest)
+      returns (BroadcastPmixPortReply);
 }
 
 service CranedForPam {
-  /* ----------------------------------- Called from Pam Module  --------------------------------------------------- */
-  rpc QueryStepFromPortForward(QueryStepFromPortForwardRequest) returns (QueryStepFromPortForwardReply);
-  rpc MigrateSshProcToCgroup(MigrateSshProcToCgroupRequest) returns (MigrateSshProcToCgroupReply);
+  /* ----------------------------------- Called from Pam Module
+   * --------------------------------------------------- */
+  rpc QueryStepFromPortForward(QueryStepFromPortForwardRequest)
+      returns (QueryStepFromPortForwardReply);
+  rpc MigrateSshProcToCgroup(MigrateSshProcToCgroupRequest)
+      returns (MigrateSshProcToCgroupReply);
   rpc QuerySshStepEnvVariablesForward(QuerySshStepEnvVariablesForwardRequest)
       returns (QuerySshStepEnvVariablesForwardReply);
 }
 
 service CraneForeD {
-  rpc CallocStream(stream StreamCallocRequest) returns (stream StreamCallocReply);
+  rpc CallocStream(stream StreamCallocRequest)
+      returns (stream StreamCallocReply);
   rpc CrunStream(stream StreamCrunRequest) returns (stream StreamCrunReply);
-  rpc CattachStream(stream StreamCattachRequest) returns (stream StreamCattachReply);
-  rpc StepIOStream(stream StreamStepIORequest) returns (stream StreamStepIOReply);
-  rpc QueryStepFromPort(QueryStepFromPortRequest) returns (QueryStepFromPortReply);
+  rpc CattachStream(stream StreamCattachRequest)
+      returns (stream StreamCattachReply);
+  rpc StepIOStream(stream StreamStepIORequest)
+      returns (stream StreamStepIOReply);
+  rpc QueryStepFromPort(QueryStepFromPortRequest)
+      returns (QueryStepFromPortReply);
 }
