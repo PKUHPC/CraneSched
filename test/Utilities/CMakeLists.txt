@@ -21,6 +21,13 @@ target_link_libraries(utilities_test
         )
 gtest_discover_tests(utilities_test)
 
+if (CRANE_ENABLE_PMIX)
+    add_executable(pmix_test PmixTest.cpp)
+    target_link_libraries(pmix_test PRIVATE GTest::gtest_main Utility_Pmix)
+    target_link_options(pmix_test PRIVATE "LINKER:--wrap=PMIx_Register_event_handler")
+    gtest_discover_tests(pmix_test PROPERTIES TIMEOUT 15)
+endif ()
+
 add_executable(prolog_epilog_test PrologEpilogTest.cpp)
 target_link_libraries(prolog_epilog_test
         GTest::gtest_main

@@ -25,6 +25,8 @@
 
 #include <sys/types.h>
 
+#include <atomic>
+#include <optional>
 #include <uvw.hpp>
 #include <vector>
 
@@ -60,7 +62,7 @@ class PmixServer {
   // destruction).  All PMIx C callbacks reach server state through this
   // accessor instead of a raw global variable.
 #ifdef HAVE_PMIX
-  static PmixServer* GetInstance() { return s_instance_; }
+  static PmixServer* GetInstance() { return s_instance_.load(); }
 #else
   static PmixServer* GetInstance() { return nullptr; }
 #endif
@@ -86,6 +88,8 @@ class PmixServer {
 
   bool PmixInit_();
 
+  void DeregisterErrHandler_();
+
   bool JobSet_();
 
   template <typename T>
@@ -94,7 +98,8 @@ class PmixServer {
 
   // Singleton instance pointer — set by Init(), cleared by ~PmixServer().
   // Private so external code must use GetInstance().
-  static PmixServer* s_instance_;
+  static std::atomic<PmixServer*> s_instance_;
+  std::optional<size_t> m_errhandler_ref_;
 #endif
 
   PmixStepInfo m_pmix_step_info_;

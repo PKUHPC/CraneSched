@@ -18,6 +18,10 @@
 
 #include "Pmix.h"
 
+#ifdef HAVE_PMIX
+#  include <pmix.h>
+#endif
+
 #include "PmixColl/PmixColl.h"
 #include "PmixConn/PmixGrpcClient.h"
 #include "PmixConn/PmixGrpcServer.h"
@@ -108,16 +112,6 @@ static void AppCbWrapper(pmix_status_t st, pmix_info_t inf[], size_t ni,
 static void OpCbWrapper(pmix_status_t st, void* cd) {
   pmix::PmixServerCallbacks::OpCb(st, cd);
 }
-static void ErrHandlerRegCbWrapper(pmix_status_t st, size_t ref, void* cd) {
-  pmix::PmixServerCallbacks::ErrHandlerRegCb(st, ref, cd);
-}
-static void ErrHandlerWrapper(size_t id, pmix_status_t st,
-                              const pmix_proc_t* src, pmix_info_t inf[],
-                              size_t ni, pmix_info_t* res, size_t nr,
-                              pmix_event_notification_cbfunc_fn_t cb,
-                              void* cd) {
-  pmix::PmixServerCallbacks::ErrHandler(id, st, src, inf, ni, res, nr, cb, cd);
-}
 
 }  // extern "C"
 
@@ -142,7 +136,7 @@ static pmix_server_module_t s_crane_pmix_module = {
 // Singleton definition — one per process, set by Init(), cleared by
 // ~PmixServer().
 #ifdef HAVE_PMIX
-PmixServer* PmixServer::s_instance_ = nullptr;
+std::atomic<PmixServer*> PmixServer::s_instance_{nullptr};
 #endif
 
 PmixServer::~PmixServer() {
@@ -152,17 +146,7 @@ PmixServer::~PmixServer() {
 
   util::os::DeleteFolders(m_pmix_step_info_.server_tmpdir);
 
-  // A null callback makes deregistration synchronous, so it completes before
-  // PMIx is finalized and needs no BlockingCounter callback data.
-  if (PmixServerCallbacks::s_errhandler_ref != 0) {
-    const pmix_status_t rc = PMIx_Deregister_event_handler(
-        PmixServerCallbacks::s_errhandler_ref, nullptr, nullptr);
-    if (rc != PMIX_SUCCESS) {
-      CRANE_ERROR("Failed to deregister PMIx event handler: {}",
-                  PMIx_Error_string(rc));
-    }
-    PmixServerCallbacks::s_errhandler_ref = 0;
-  }
+  DeregisterErrHandler_();
 
   // Drain all active collectives and pending dmodex requests before destroying
   // PmixClient.  Any in-flight gRPC callbacks that still hold a
@@ -195,6 +179,7 @@ PmixServer::~PmixServer() {
     m_pmix_inited_ = false;
   }
 
+  s_instance_.store(nullptr);
   m_pmix_async_server_.reset();
   m_dmodex_mgr_.reset();
   m_pmix_state_.reset();
@@ -204,8 +189,6 @@ PmixServer::~PmixServer() {
   CRANE_TRACE("[Step#{}.{}] Finalize PmixServer.", m_pmix_step_info_.job_id,
               m_pmix_step_info_.step_id);
 
-  // Clear the singleton so callbacks can detect that the server is gone.
-  s_instance_ = nullptr;
 #endif
 }
 
@@ -266,7 +249,7 @@ bool PmixServer::Init(const Config& config, const crane::grpc::StepToD& step) {
              PMIX_VERSION_MINOR, PMIX_VERSION_RELEASE);
 
   // Only register the singleton after full initialization succeeds.
-  s_instance_ = this;
+  s_instance_.store(this);
   return true;
 
 err_thread:
@@ -282,6 +265,7 @@ err_conn:
   // Only finalize if PmixInit_() succeeded; clear the flag so ~PmixServer()
   // does not attempt a second finalize on the same object.
   if (m_pmix_inited_) {
+    DeregisterErrHandler_();
     PMIx_server_finalize();
     m_pmix_inited_ = false;
   }
@@ -617,10 +601,14 @@ bool PmixServer::PmixInit_() {
   // Mark PMIx as initialized so the destructor knows it must finalize.
   m_pmix_inited_ = true;
 
-  PMIx_Register_event_handler(NULL, 0, NULL, 0, ErrHandlerWrapper,
-                              ErrHandlerRegCbWrapper, NULL);
-
+  m_errhandler_ref_ = PmixServerCallbacks::RegisterErrHandler();
   return true;
+}
+
+void PmixServer::DeregisterErrHandler_() {
+  if (!m_pmix_inited_ || !m_errhandler_ref_) return;
+  PmixServerCallbacks::DeregisterErrHandler(*m_errhandler_ref_);
+  m_errhandler_ref_.reset();
 }
 
 bool PmixServer::JobSet_() {
