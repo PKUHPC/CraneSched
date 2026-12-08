@@ -856,48 +856,17 @@ static bool HasStepInfo_(const crane::grpc::JobInfo& job_info,
   return false;
 }
 
-// Select the latest job_db_id per job through a covering index, then fetch
-// only that submission's latest requeue attempt.
-static void AppendLatestJobDocumentStages_(mongocxx::pipeline& pipeline,
-                                           const std::string& collection_name) {
-  using bsoncxx::builder::basic::make_array;
-  using bsoncxx::builder::basic::make_document;
-
-  pipeline.sort(make_document(kvp("job_id", 1), kvp("job_db_id", 1)));
-  pipeline.group(make_document(
-      kvp("_id", "$job_id"),
-      kvp("job_db_id", make_document(kvp("$last", "$job_db_id")))));
-  pipeline.sort(make_document(kvp("job_db_id", -1)));
-
-  auto lookup_expr = make_document(kvp(
-      "$and",
-      make_array(
-          make_document(kvp("$eq", make_array("$job_id", "$$latest_job_id"))),
-          make_document(
-              kvp("$eq", make_array("$job_db_id", "$$latest_job_db_id"))))));
-  auto lookup_match = make_document(
-      kvp("$match", make_document(kvp("$expr", lookup_expr.view()))));
-  pipeline.lookup(make_document(
-      kvp("from", collection_name),
-      kvp("let", make_document(kvp("latest_job_id", "$_id"),
-                               kvp("latest_job_db_id", "$job_db_id"))),
-      kvp("pipeline",
-          make_array(lookup_match.view(),
-                     make_document(
-                         kvp("$sort", make_document(kvp("requeue_count", -1)))),
-                     make_document(kvp("$limit", 1)))),
-      kvp("as", "latest_job")));
-  pipeline.unwind("$latest_job");
-  pipeline.replace_root(make_document(kvp("newRoot", "$latest_job")));
-}
-
 bool MongodbClient::FetchJobRecords(
     const crane::grpc::QueryJobsInfoRequest* request,
     std::unordered_map<job_id_t, crane::grpc::JobInfo>* job_info_map,
     size_t limit) {
-  using bsoncxx::builder::basic::make_array;
   using bsoncxx::builder::basic::make_document;
+  if (limit == 0) return true;
   document filter;
+  filter.append(kvp("is_latest", true), kvp("has_job_info", true));
+  if (!request->filter_job_ids().empty()) {
+    AppendJobIdSelectorClause_(request, filter);
+  }
   auto req_step_map = BuildRequestedStepMap_(request);
 
   bool has_submit_time_interval = request->has_filter_submit_time_interval();
@@ -1028,27 +997,10 @@ bool MongodbClient::FetchJobRecords(
     }));
   }
 
-  mongocxx::pipeline pipeline;
-  if (request->filter_job_ids().empty()) {
-    AppendLatestJobDocumentStages_(pipeline, m_job_collection_name_);
-  } else {
-    document job_id_filter;
-    AppendJobIdSelectorClause_(request, job_id_filter);
-    pipeline.match(job_id_filter.view());
-    AppendLatestJobDocumentStages_(pipeline, m_job_collection_name_);
-  }
-  pipeline.match(filter.view());
-  pipeline.sort(
-      make_document(kvp("state", 1), kvp("priority", -1), kvp("job_id", -1)));
   const size_t mongo_limit =
       std::min(limit, static_cast<size_t>(std::numeric_limits<int32_t>::max()));
-  pipeline.limit(static_cast<int32_t>(mongo_limit));
-
-  mongocxx::options::aggregate aggregate_options;
-  aggregate_options.allow_disk_use(true);
-  mongocxx::cursor cursor =
-      (*GetClient_())[m_db_name_][m_job_collection_name_].aggregate(
-          pipeline, aggregate_options);
+  auto sort_doc =
+      make_document(kvp("state", 1), kvp("priority", -1), kvp("job_id", -1));
 
   // 0  job_id        job_db_id      mod_time       deleted       account
   // 5  cpus_req      mem_req        job_name       env           id_user
@@ -1063,6 +1015,26 @@ bool MongodbClient::FetchJobRecords(
   // 50 array_job_id  array_task_id  array_start  array_end      array_stride
   // 55 array_max_concurrent requeue_count
   try {
+    auto coll = (*GetClient_())[m_db_name_][m_job_collection_name_];
+    mongocxx::cursor cursor = [&]() {
+      if (MongoVersionAtLeast_(4, 4)) {
+        mongocxx::options::find find_options;
+        find_options.sort(sort_doc.view());
+        find_options.limit(static_cast<int64_t>(mongo_limit));
+        find_options.allow_disk_use(true);
+        return coll.find(filter.view(), find_options);
+      }
+      // allowDiskUse on find() was introduced in MongoDB 4.4. On 4.0/4.2, use
+      // a 3-stage aggregate pipeline so unindexed sorts can still spill to
+      // disk without hitting the 32 MiB blocking-sort limit.
+      mongocxx::pipeline pipeline;
+      pipeline.match(filter.view());
+      pipeline.sort(sort_doc.view());
+      pipeline.limit(static_cast<std::int32_t>(mongo_limit));
+      mongocxx::options::aggregate agg_options;
+      agg_options.allow_disk_use(true);
+      return coll.aggregate(pipeline, agg_options);
+    }();
     for (auto view : cursor) {
       job_id_t job_id = view["job_id"].get_int32().value;
       int64_t array_job_id = ViewValueOr_(view["array_job_id"], int64_t{-1});
@@ -1070,11 +1042,7 @@ bool MongodbClient::FetchJobRecords(
       crane::grpc::JobInfo* job_info_ptr = nullptr;
       auto in_mem_job_it = job_info_map->find(job_id);
       bool has_in_mem_job_info = in_mem_job_it != job_info_map->end();
-      bool has_db_job_info = ViewValueOr_(view["has_job_info"], false);
       if (!has_in_mem_job_info) {
-        // Only got step info in db, no such jobinfo in db or memory, this is an
-        // incomplete record, skip.
-        if (!has_db_job_info) continue;
         crane::grpc::JobInfo job_info;
         job_info.set_type(
             static_cast<crane::grpc::JobType>(view["type"].get_int32().value));
@@ -1226,10 +1194,18 @@ bool MongodbClient::FetchJobRecords(
       } else {
         job_info_ptr = &in_mem_job_it->second;
       }
+      if (request->omit_steps()) continue;
       // TODO: Support fetch duplicate job records
       int32_t db_requeue_count =
           ViewGetArithmeticValue_<int32_t>(view["requeue_count"]);
-      if (db_requeue_count < job_info_ptr->requeue_count()) continue;
+      if (db_requeue_count != job_info_ptr->requeue_count()) continue;
+      if (has_in_mem_job_info && job_info_ptr->has_submit_time()) {
+        if (auto submit_elem = view["time_submit"];
+            submit_elem && ViewValueOr_(submit_elem, int64_t{-1}) !=
+                               job_info_ptr->submit_time().seconds()) {
+          continue;
+        }
+      }
       auto steps_elem = view["steps"];
       if (!steps_elem || steps_elem.type() != bsoncxx::type::k_array) continue;
       auto req_steps = RequestedStepsForJob_(job_id, array_job_id,
@@ -1250,6 +1226,7 @@ bool MongodbClient::FetchJobRecords(
     }
   } catch (const std::exception& e) {
     CRANE_LOGGER_ERROR(m_logger_, e.what());
+    return false;
   }
 
   return true;
@@ -1259,215 +1236,107 @@ bool MongodbClient::FetchJobStepRecords(
     const crane::grpc::QueryJobsInfoRequest* request,
     std::unordered_map<job_id_t, crane::grpc::JobInfo>* job_info_map) {
   using bsoncxx::builder::basic::make_document;
-  if (job_info_map->empty()) return true;
-  document filter;
+  if (job_info_map->empty() || request->omit_steps()) return true;
   auto req_step_map = BuildRequestedStepMap_(request);
 
-  bool has_submit_time_interval = request->has_filter_submit_time_interval();
-  if (has_submit_time_interval) {
-    const auto& interval = request->filter_submit_time_interval();
-    filter.append(kvp("time_submit", [&interval](sub_document time_submit_doc) {
-      if (interval.has_lower_bound()) {
-        time_submit_doc.append(kvp("$gte", interval.lower_bound().seconds()));
-      }
-      if (interval.has_upper_bound()) {
-        time_submit_doc.append(kvp("$lte", interval.upper_bound().seconds()));
-      }
-    }));
+  // Group live jobs by requeue_count so each chunk executes a single indexed
+  // {job_id: {$in: ...}, requeue_count: R} IXSCAN on job_id_1_requeue_count_1
+  // instead of a multi-hundred-branch $or plan.
+  absl::flat_hash_map<int32_t, std::vector<job_id_t>> ids_by_requeue;
+  for (const auto& [job_id, job_info] : *job_info_map) {
+    ids_by_requeue[job_info.requeue_count()].push_back(job_id);
   }
 
-  bool has_start_time_interval = request->has_filter_start_time_interval();
-  if (has_start_time_interval) {
-    const auto& interval = request->filter_start_time_interval();
-    filter.append(kvp("time_start", [&interval](sub_document time_start_doc) {
-      if (interval.has_lower_bound()) {
-        time_start_doc.append(kvp("$gte", interval.lower_bound().seconds()));
-      }
-      if (interval.has_upper_bound()) {
-        time_start_doc.append(kvp("$lte", interval.upper_bound().seconds()));
-      }
-    }));
-  }
+  mongocxx::options::find find_options;
+  find_options.projection(make_document(kvp("env", 0), kvp("script", 0),
+                                        kvp("steps.env", 0),
+                                        kvp("steps.script", 0)));
 
-  bool has_end_time_interval = request->has_filter_end_time_interval();
-  if (has_end_time_interval) {
-    const auto& interval = request->filter_end_time_interval();
-    filter.append(kvp("time_end", [&interval](sub_document time_end_doc) {
-      if (interval.has_lower_bound()) {
-        time_end_doc.append(kvp("$gte", interval.lower_bound().seconds()));
-      }
-      if (interval.has_upper_bound()) {
-        time_end_doc.append(kvp("$lte", interval.upper_bound().seconds()));
-      }
-    }));
-  }
-
-  bool has_accounts_constraint = !request->filter_accounts().empty();
-  if (has_accounts_constraint) {
-    filter.append(kvp("account", [&request](sub_document account_doc) {
-      array account_array;
-      for (const auto& account : request->filter_accounts()) {
-        account_array.append(account);
-      }
-      account_doc.append(kvp("$in", account_array));
-    }));
-  }
-
-  bool has_users_constraint = !request->filter_users().empty();
-  if (has_users_constraint) {
-    filter.append(kvp("username", [&request](sub_document user_doc) {
-      array user_array;
-      for (const auto& user : request->filter_users()) {
-        user_array.append(user);
-      }
-      user_doc.append(kvp("$in", user_array));
-    }));
-  }
-
-  bool has_job_names_constraint = !request->filter_job_names().empty();
-  if (has_job_names_constraint) {
-    filter.append(kvp("job_name", [&request](sub_document job_name_doc) {
-      array job_name_array;
-      for (const auto& job_name : request->filter_job_names()) {
-        job_name_array.append(job_name);
-      }
-      job_name_doc.append(kvp("$in", job_name_array));
-    }));
-  }
-
-  bool has_qos_constraint = !request->filter_qos().empty();
-  if (has_qos_constraint) {
-    filter.append(kvp("qos", [&request](sub_document qos_doc) {
-      array qos_array;
-      for (const auto& qos : request->filter_qos()) {
-        qos_array.append(qos);
-      }
-      qos_doc.append(kvp("$in", qos_array));
-    }));
-  }
-
-  bool has_partitions_constraint = !request->filter_partitions().empty();
-  if (has_partitions_constraint) {
-    filter.append(kvp("partition_name", [&request](sub_document partition_doc) {
-      array partition_array;
-      for (const auto& partition : request->filter_partitions()) {
-        partition_array.append(partition);
-      }
-      partition_doc.append(kvp("$in", partition_array));
-    }));
-  }
-
-  document latest_job_filter;
-  latest_job_filter.append(
-      kvp("job_id", [&job_info_map](sub_document job_id_doc) {
-        array job_id_array;
-        for (const auto job_id : *job_info_map | std::views::keys) {
-          job_id_array.append(static_cast<std::int32_t>(job_id));
-        }
-        job_id_doc.append(kvp("$in", job_id_array));
-      }));
-
-  bool has_job_status_constraint = !request->filter_states().empty();
-  if (has_job_status_constraint) {
-    filter.append(kvp("state", [&request](sub_document state_doc) {
-      array state_array;
-      for (const auto& state : request->filter_states()) {
-        state_array.append(state);
-      }
-      state_doc.append(kvp("$in", state_array));
-    }));
-  }
-
-  bool has_job_types_constraint = !request->filter_job_types().empty();
-  if (has_job_types_constraint) {
-    filter.append(kvp("type", [&request](sub_document type_doc) {
-      array type_array;
-      for (const auto& type : request->filter_job_types()) {
-        type_array.append(static_cast<std::int32_t>(type));
-      }
-      type_doc.append(kvp("$in", type_array));
-    }));
-  }
-
-  mongocxx::pipeline pipeline;
-  pipeline.match(latest_job_filter.view());
-  AppendLatestJobDocumentStages_(pipeline, m_job_collection_name_);
-  pipeline.match(filter.view());
-
-  mongocxx::options::aggregate aggregate_options;
-  aggregate_options.allow_disk_use(true);
-  mongocxx::cursor cursor =
-      (*GetClient_())[m_db_name_][m_job_collection_name_].aggregate(
-          pipeline, aggregate_options);
-
-  // 0  job_id        job_db_id      mod_time       deleted       account
-  // 5  cpus_req      mem_req        job_name       env           id_user
-  // 10 id_group      nodelist       nodes_alloc    node_inx      partition_name
-  // 15 priority      time_eligible  time_start     time_end      time_suspended
-  // 20 script        state          timelimit      time_submit   work_dir
-  // 25 submit_line   exit_code      username       qos           get_user_env
-  // 30 type          extra_attr     reservation    exclusive     cpus_alloc
-  // 35 mem_alloc     device_map     meta_pod       meta_container has_job_info
-  // 40 licenses_alloc nodename_list wckey          using_default_wckey cluster
-  // 45 submit_hostname req_nodes    exclude_nodes execution_nodes deadline
-  // 50 requeue_count
-
+  constexpr size_t kChunkSize = 500;
   try {
-    for (auto view : cursor) {
-      job_id_t job_id = view["job_id"].get_int32().value;
-      int64_t array_job_id = ViewValueOr_(view["array_job_id"], int64_t{-1});
-      int64_t array_task_id = ViewValueOr_(view["array_task_id"], int64_t{-1});
-      auto in_mem_job_it = job_info_map->find(job_id);
-      bool has_in_mem_job_info = in_mem_job_it != job_info_map->end();
-      if (!has_in_mem_job_info) {
-        CRANE_ERROR(
-            "Trying to fetch step records for non-existing job #{} in mem.",
-            job_id);
-        continue;
-      }
-      auto* job_info_ptr = &in_mem_job_it->second;
-
-      int32_t db_requeue_count =
-          ViewGetArithmeticValue_<int32_t>(view["requeue_count"]);
-      if (db_requeue_count < job_info_ptr->requeue_count()) continue;
-
-      auto steps_elem = view["steps"];
-      if (!steps_elem || steps_elem.type() != bsoncxx::type::k_array) continue;
-      auto req_steps = RequestedStepsForJob_(job_id, array_job_id,
-                                             array_task_id, req_step_map);
-      for (const auto& elem : steps_elem.get_array().value) {
-        auto step_doc = elem.get_document().value;
-        int64_t step_id = ViewValueOr_(step_doc["step_id"], int64_t{-1});
-        if (!ShouldAppendStep_(req_steps, step_id)) continue;
-        if (HasStepInfo_(*job_info_ptr, step_id)) continue;
-        auto* step_info = job_info_ptr->add_step_info_list();
-        ViewToStepInfo_(step_doc, step_info);
-        step_info->set_job_id(job_id);
-        if (job_info_ptr->has_deadline_time()) {
-          step_info->mutable_deadline_time()->CopyFrom(
-              job_info_ptr->deadline_time());
+    auto collection = (*GetClient_())[m_db_name_][m_job_collection_name_];
+    for (const auto& [requeue_count, job_ids] : ids_by_requeue) {
+      for (size_t offset = 0; offset < job_ids.size(); offset += kChunkSize) {
+        const size_t end = std::min(offset + kChunkSize, job_ids.size());
+        array id_array;
+        for (size_t i = offset; i < end; ++i) {
+          id_array.append(static_cast<std::int32_t>(job_ids[i]));
         }
-      }
+        auto filter =
+            make_document(kvp("job_id", make_document(kvp("$in", id_array))),
+                          kvp("requeue_count", requeue_count));
 
-      auto* mutable_licenses = job_info_ptr->mutable_licenses_count();
-      for (auto&& elem :
-           ViewValueOr_(view["licenses_alloc"],
-                        bsoncxx::builder::basic::make_document().view())) {
-        auto license_count = ViewValueOr_(elem, int64_t{0});
-        if (license_count < 0) continue;
-        mutable_licenses->emplace(std::string(elem.key()),
-                                  static_cast<uint32_t>(license_count));
-      }
+        mongocxx::cursor cursor = collection.find(filter.view(), find_options);
+        for (auto view : cursor) {
+          job_id_t job_id = view["job_id"].get_int32().value;
+          auto in_mem_job_it = job_info_map->find(job_id);
+          if (in_mem_job_it == job_info_map->end()) continue;
+          auto* job_info_ptr = &in_mem_job_it->second;
 
-      if (view["wckey"]) {
-        std::string wckey_info;
-        if (ViewValueOr_(view["using_default_wckey"], false)) wckey_info += "*";
-        wckey_info += ViewValueOr_(view["wckey"], std::string(""));
-        job_info_ptr->set_wckey(wckey_info);
+          const bool has_db_job_info =
+              ViewValueOr_(view["has_job_info"], false);
+          if (has_db_job_info && job_info_ptr->has_submit_time()) {
+            if (auto submit_elem = view["time_submit"];
+                submit_elem && ViewValueOr_(submit_elem, int64_t{-1}) !=
+                                   job_info_ptr->submit_time().seconds()) {
+              continue;
+            }
+          }
+
+          int64_t array_job_id =
+              job_info_ptr->has_array_task()
+                  ? static_cast<int64_t>(
+                        job_info_ptr->array_task().array_job_id())
+                  : ViewValueOr_(view["array_job_id"], int64_t{-1});
+          int64_t array_task_id =
+              job_info_ptr->has_array_task()
+                  ? static_cast<int64_t>(job_info_ptr->array_task().task_id())
+                  : ViewValueOr_(view["array_task_id"], int64_t{-1});
+
+          auto steps_elem = view["steps"];
+          if (steps_elem && steps_elem.type() == bsoncxx::type::k_array) {
+            auto req_steps = RequestedStepsForJob_(job_id, array_job_id,
+                                                   array_task_id, req_step_map);
+            for (const auto& elem : steps_elem.get_array().value) {
+              auto step_doc = elem.get_document().value;
+              int64_t step_id = ViewValueOr_(step_doc["step_id"], int64_t{-1});
+              if (!ShouldAppendStep_(req_steps, step_id)) continue;
+              if (HasStepInfo_(*job_info_ptr, step_id)) continue;
+              auto* step_info = job_info_ptr->add_step_info_list();
+              ViewToStepInfo_(step_doc, step_info);
+              step_info->set_job_id(job_id);
+              if (job_info_ptr->has_deadline_time()) {
+                step_info->mutable_deadline_time()->CopyFrom(
+                    job_info_ptr->deadline_time());
+              }
+            }
+          }
+
+          if (has_db_job_info) {
+            auto* mutable_licenses = job_info_ptr->mutable_licenses_count();
+            for (auto&& elem : ViewValueOr_(
+                     view["licenses_alloc"],
+                     bsoncxx::builder::basic::make_document().view())) {
+              auto license_count = ViewValueOr_(elem, int64_t{0});
+              if (license_count < 0) continue;
+              mutable_licenses->emplace(std::string(elem.key()),
+                                        static_cast<uint32_t>(license_count));
+            }
+
+            if (view["wckey"]) {
+              std::string wckey_info;
+              if (ViewValueOr_(view["using_default_wckey"], false))
+                wckey_info += "*";
+              wckey_info += ViewValueOr_(view["wckey"], std::string(""));
+              job_info_ptr->set_wckey(wckey_info);
+            }
+          }
+        }
       }
     }
   } catch (const std::exception& e) {
     CRANE_LOGGER_ERROR(m_logger_, e.what());
+    return false;
   }
 
   return true;
@@ -1506,6 +1375,7 @@ MongodbClient::FetchJobStatus(const std::unordered_set<job_id_t>& job_ids) {
 
   try {
     document filter;
+    filter.append(kvp("is_latest", true), kvp("has_job_info", true));
     filter.append(kvp("job_id", [&job_ids](sub_document job_id_doc) {
       array job_id_array;
       for (const auto& job_id : job_ids) {
@@ -1514,23 +1384,18 @@ MongodbClient::FetchJobStatus(const std::unordered_set<job_id_t>& job_ids) {
       job_id_doc.append(kvp("$in", job_id_array));
     }));
 
-    mongocxx::pipeline pipeline;
-    pipeline.match(filter.view());
-    AppendLatestJobDocumentStages_(pipeline, m_job_collection_name_);
-
+    mongocxx::options::find options;
     document projection;
     projection.append(kvp("job_id", 1));
     projection.append(kvp("state", 1));
     projection.append(kvp("exit_code", 1));
     projection.append(kvp("time_end", 1));
     projection.append(kvp("time_start", 1));
-    pipeline.project(projection.view());
+    options.projection(projection.view());
 
-    mongocxx::options::aggregate options;
-    options.allow_disk_use(true);
     mongocxx::cursor cursor =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].aggregate(pipeline,
-                                                                      options);
+        (*GetClient_())[m_db_name_][m_job_collection_name_].find(filter.view(),
+                                                                 options);
 
     for (auto view : cursor) {
       job_id_t fetched_job_id = view["job_id"].get_int32().value;
@@ -1556,7 +1421,8 @@ MongodbClient::FetchArrayTaskAggregateInfo(job_id_t array_job_id) {
 
   try {
     document filter;
-    filter.append(kvp("array_job_id", static_cast<std::int32_t>(array_job_id)));
+    filter.append(kvp("is_latest", true), kvp("has_job_info", true),
+                  kvp("array_job_id", static_cast<std::int32_t>(array_job_id)));
 
     mongocxx::options::find options;
     document projection;

@@ -1848,30 +1848,17 @@ grpc::Status CraneCtldServiceImpl::QueryJobsInfo(
   const bool accounting_query =
       request->mode() == crane::grpc::QUERY_JOBS_INFO_ACCOUNTING;
 
-  if (accounting_query) {
-    // Over-fetch to offset live records removed during raw-job-ID
-    // deduplication.
-    size_t db_limit = probe_limit;
-    if (job_info_map.size() <= std::numeric_limits<size_t>::max() - db_limit) {
-      db_limit += job_info_map.size();
-    } else {
-      db_limit = std::numeric_limits<size_t>::max();
-    }
-    if (!g_db_client->FetchJobRecords(request, &job_info_map, db_limit)) {
-      CRANE_ERROR("Failed to call g_db_client->FetchJobRecords");
+  if (accounting_query || request->option_include_completed_jobs()) {
+    // Hydrate steps for in-memory jobs before FetchJobRecords, since
+    // FetchJobRecords only scans has_job_info=true documents and skips active
+    // step-only placeholders.
+    if (!g_db_client->FetchJobStepRecords(request, &job_info_map)) {
+      CRANE_ERROR("Failed to call g_db_client->FetchJobStepRecords");
       return grpc::Status::OK;
     }
-  }
-
-  if (!accounting_query) {
-    if (job_info_map.size() >= probe_limit ||
-        !request->option_include_completed_jobs()) {
-      if (request->option_include_completed_jobs() &&
-          !g_db_client->FetchJobStepRecords(request, &job_info_map)) {
-        CRANE_ERROR("Failed to call g_db_client->FetchJobStepRecords");
-        return grpc::Status::OK;
-      }
-    } else {
+    if (accounting_query || job_info_map.size() < probe_limit) {
+      // Over-fetch to offset live records removed during raw-job-ID
+      // deduplication.
       size_t db_limit = probe_limit;
       if (job_info_map.size() <=
           std::numeric_limits<size_t>::max() - db_limit) {
