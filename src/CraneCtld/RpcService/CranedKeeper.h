@@ -21,6 +21,7 @@
 #include "CtldPublicDefs.h"
 // Precompiled header comes first!
 
+#include "absl/functional/function_ref.h"
 #include "crane/Lock.h"
 #include "crane/Network.h"
 #include "protos/Crane.grpc.pb.h"
@@ -45,6 +46,11 @@ class CranedStub {
   void Fini();
 
   void SetRegToken(const RegToken &token) {
+    SetRegToken(token, [] {});
+  }
+
+  void SetRegToken(const RegToken &token,
+                   absl::FunctionRef<void()> on_token_set) {
     absl::MutexLock l(&m_lock_);
     m_token_ = token;
     // Preserve the initial handshake start time across repeated registration
@@ -52,6 +58,7 @@ class CranedStub {
     if (!m_handshake_start_time_.has_value()) {
       m_handshake_start_time_ = std::chrono::steady_clock::now();
     }
+    on_token_set();
   }
 
   [[nodiscard]] bool IsReconfiguring(std::chrono::steady_clock::time_point now =
@@ -81,6 +88,11 @@ class CranedStub {
       const crane::grpc::RuntimeTraceConfig &trace_config);
 
   [[nodiscard]] bool TrySetReady(const RegToken &expected_token) {
+    return TrySetReady(expected_token, [] {});
+  }
+
+  [[nodiscard]] bool TrySetReady(const RegToken &expected_token,
+                                 absl::FunctionRef<void()> on_ready) {
     absl::MutexLock l(&m_lock_);
     if (m_disconnected_.load(std::memory_order_acquire) ||
         !m_token_.has_value() || m_token_.value() != expected_token) {
@@ -92,6 +104,7 @@ class CranedStub {
     UpdateLastActiveTime();
     m_token_.reset();
     m_handshake_start_time_.reset();
+    on_ready();
     return true;
   }
 

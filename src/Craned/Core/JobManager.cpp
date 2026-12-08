@@ -1977,19 +1977,23 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
           .final_status = status_change.final_status.value(),
           .exit_code = status_change.exit_code,
           .reason = status_change.reason.value_or(""),
-          .timestamp = status_change.timestamp};
+          .timestamp = status_change.timestamp,
+          .provisional = status_change.provisional};
     } else if (daemon_terminal) {
       pending_terminal = StepInstance::PendingTerminalStatus{
           .final_status = status_change.new_status,
           .exit_code = status_change.exit_code,
           .reason = status_change.reason.value_or(""),
-          .timestamp = status_change.timestamp};
+          .timestamp = status_change.timestamp,
+          .provisional = status_change.provisional};
     }
 
     // Lambda to update step fields once we have the pointer.
     auto update_step = [&](StepInstance* step) {
       step->GotNewStatus(status_change.new_status);
-      if (pending_terminal && !step->pending_terminal_status.has_value()) {
+      if (pending_terminal && (!step->pending_terminal_status.has_value() ||
+                               (step->pending_terminal_status->provisional &&
+                                !pending_terminal->provisional))) {
         step->pending_terminal_status = *pending_terminal;
       }
       should_forward = !step->silent_cleanup &&
@@ -2055,13 +2059,14 @@ void JobManager::ActivateStepStatusChangeAsync_(
     job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus new_status,
     uint32_t exit_code, std::optional<std::string> reason,
     std::optional<crane::grpc::JobStatus> final_status,
-    const google::protobuf::Timestamp& timestamp) {
+    const google::protobuf::Timestamp& timestamp, bool provisional) {
   StepStatusChangeQueueElem status_change{.job_id = job_id,
                                           .step_id = step_id,
                                           .new_status = new_status,
                                           .exit_code = exit_code,
                                           .final_status = final_status,
-                                          .timestamp = std::move(timestamp)};
+                                          .timestamp = std::move(timestamp),
+                                          .provisional = provisional};
   if (reason.has_value()) status_change.reason = std::move(reason);
 
   m_step_status_change_queue_.enqueue(std::move(status_change));
@@ -2074,10 +2079,12 @@ void JobManager::SendCompletingAndTerminal_(
   auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
   // Completing (drives AllNodesCompleting → FreeSteps)
   ActivateStepStatusChangeAsync_(job_id, step_id, StepStatus::Completing,
-                                 exit_code, reason, terminal_status, now);
+                                 exit_code, reason, terminal_status, now,
+                                 /*provisional=*/true);
   // Terminal (drives AllNodesFinished → release/FreeJobs)
   ActivateStepStatusChangeAsync_(job_id, step_id, terminal_status, exit_code,
-                                 std::move(reason), std::nullopt, now);
+                                 std::move(reason), std::nullopt, now,
+                                 /*provisional=*/true);
 }
 
 /**

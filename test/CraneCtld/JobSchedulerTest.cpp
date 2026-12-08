@@ -1720,15 +1720,26 @@ TEST_F(NodeReconnectReconcileTest,
        StaleSyntheticDownEventDroppedAfterCranedUpWhileRealStatusChangeKept) {
   JobInCtld* job = AddRunningJob(900, {"node1", "node2"},
                                  crane::grpc::JobStatus::Completing);
-  // Node node1 is down at epoch 0; synthesize Completed for node1.
+  // Also verify that starting reconfiguration while still offline at the same
+  // epoch drops a previously queued synthetic event.
+  g_craned_keeper = std::make_unique<CranedKeeper>(2);
+  auto stub1 = InstallStub("node1", /*disconnected=*/false);
   const std::unordered_map<job_id_t, std::set<step_id_t>> steps{
       {900, {kDaemonStepId}}};
   ASSERT_TRUE(
       SynthesizeDown("node1", steps, crane::grpc::JobStatus::Completed));
   ASSERT_EQ(IncomingQueueSize(), 1U);
+  stub1->SetRegToken(google::protobuf::util::TimeUtil::GetCurrentTime());
+  ASSERT_TRUE(g_craned_keeper->IsCranedReconfiguring("node1"));
+  DrainIncomingStatusQueue();
+  EXPECT_TRUE(job->DaemonStep()->RunningNodes().contains("node1"));
 
-  // Before the queue drains, node1 finishes CranedRegister and comes online
-  // (bumping online_epoch).
+  // Re-synthesize after handshake expires, then bring node1 online before
+  // draining (bumping online_epoch).
+  ExpireStubHandshake(stub1);
+  ASSERT_TRUE(
+      SynthesizeDown("node1", steps, crane::grpc::JobStatus::Completed));
+  ASSERT_EQ(IncomingQueueSize(), 1U);
   g_meta_container->CranedUp("node1", {});
   EXPECT_TRUE(g_meta_container->CheckCranedOnline("node1"));
 

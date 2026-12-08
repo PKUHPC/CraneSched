@@ -369,6 +369,11 @@ void CtldClientStateMachine::ActionRequestConfig_(
   m_check_reg_timeout_ = true;
   if (m_reg_token_.has_value()) CRANE_DEBUG("Reset register token.");
   m_reg_token_ = ToProtoTimestamp(std::chrono::steady_clock::now());
+  if (delay > std::chrono::milliseconds::zero()) {
+    // Count registration timeout from the scheduled dispatch time so a short
+    // CtldTimeoutSec cannot preempt the rejection backoff.
+    m_last_op_time_ = std::chrono::steady_clock::now() + delay;
+  }
   if (m_action_request_config_cb_) {
     g_thread_pool->detach_task([tok = m_reg_token_.value(), delay, this] {
       if (delay > std::chrono::milliseconds::zero()) {

@@ -267,7 +267,7 @@ class JobManager {
       job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus new_status,
       uint32_t exit_code, std::optional<std::string> reason,
       std::optional<crane::grpc::JobStatus> final_status,
-      const google::protobuf::Timestamp& timestamp);
+      const google::protobuf::Timestamp& timestamp, bool provisional = false);
 
   // Contains all the jobs that are running on this Craned node.
   JobMap m_job_map_;

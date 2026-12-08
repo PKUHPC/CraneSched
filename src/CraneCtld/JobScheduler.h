@@ -1574,11 +1574,14 @@ class JobScheduler {
       }
     }
 
+    CraneErrCode first_err = CraneErrCode::SUCCESS;
     for (auto* step : steps) {
       auto err = TerminateRunningStepNoLock_(step, terminate_source);
-      if (err != CraneErrCode::SUCCESS) return err;
+      if (err != CraneErrCode::SUCCESS && first_err == CraneErrCode::SUCCESS) {
+        first_err = err;
+      }
     }
-    return CraneErrCode::SUCCESS;
+    return first_err;
   }
 
   static CraneExpected<void> HandleUnsetOptionalInJobToCtld(JobInCtld* job);

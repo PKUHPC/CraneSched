@@ -6550,14 +6550,18 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       if (arg.synthetic_down_epoch.has_value() && g_meta_container != nullptr) {
         const auto online_state =
             g_meta_container->GetCranedOnlineState(craned_index);
+        const bool reconfiguring =
+            g_craned_keeper != nullptr &&
+            g_craned_keeper->IsCranedReconfiguring(craned_index);
         if (online_state.alive ||
-            online_state.epoch != *arg.synthetic_down_epoch) {
+            online_state.epoch != *arg.synthetic_down_epoch || reconfiguring) {
           CRANE_INFO(
               "[Step #{}.{}] Dropping stale synthetic {} for {} "
-              "(down_epoch={}, current_alive={}, current_epoch={}).",
+              "(down_epoch={}, current_alive={}, current_epoch={}, "
+              "reconfiguring={}).",
               job_id, step_id, util::StepStatusToString(new_status),
               craned_index, *arg.synthetic_down_epoch, online_state.alive,
-              online_state.epoch);
+              online_state.epoch, reconfiguring);
           continue;
         }
       }
