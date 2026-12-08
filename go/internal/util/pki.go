@@ -87,7 +87,7 @@ func DoSignAndSaveUserCertificateContext(ctx context.Context, config *Config) er
 	}
 
 	client := protos.NewCraneCtldClient(conn)
-	defer func() { _ = conn.Close() }()
+	defer conn.Close()
 
 	request := &protos.SignUserCertificateRequest{Uid: uid, CsrContent: string(csrPEM), AltNames: fmt.Sprintf("localhost, *.%s", config.TlsConfig.DomainSuffix)}
 

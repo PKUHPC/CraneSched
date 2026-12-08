@@ -17,6 +17,17 @@ linters:
     - unconvert
     - unused
   settings:
+    errcheck:
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        - (io.Closer).Close
+        - (net.Conn).Close
+        - (*os.File).Close
+        - (*google.golang.org/grpc.ClientConn).Close
+        - (*go.etcd.io/etcd/client/v3.Client).Close
+        - (*github.com/spf13/pflag.FlagSet).MarkDeprecated
     staticcheck:
       checks:
         - "all"

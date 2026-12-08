@@ -360,7 +360,7 @@ func QueryTableOutput(reply *protos.QueryClusterInfoReply, aliases map[string]st
 	if err := FillTable(reply, table); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprint(os.Stdout, trimTableLinePadding(output.String()))
+	fmt.Fprint(os.Stdout, trimTableLinePadding(output.String()))
 
 	if len(FlagFilterNodes) != 0 {
 		ExtraDealNodeList(reply, aliases)

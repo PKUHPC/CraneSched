@@ -161,7 +161,7 @@ func (i *IPMITool) WakeUp(nodeID string) error {
 			log.Errorf("failed to create UDP connection: %v", err)
 			continue
 		}
-		defer func() { _ = conn.Close() }()
+		defer conn.Close()
 
 		_, err = conn.Write(packet)
 		if err != nil {

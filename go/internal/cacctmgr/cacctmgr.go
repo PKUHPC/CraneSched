@@ -1112,7 +1112,7 @@ func QueryEventInfoByNodes(nodeRegex string, maxLines int) error {
 	if err != nil {
 		return util.WrapCraneErr(util.ErrorNetwork, "Failed to connect to cplugind: %v", err)
 	}
-	defer func() { _ = pluginConn.Close() }()
+	defer pluginConn.Close()
 
 	// Get current user for authorization
 	currentUser, err := user.Current()

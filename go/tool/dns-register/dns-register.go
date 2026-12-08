@@ -187,7 +187,7 @@ func cmdAdd(args *skel.CmdArgs) error {
 		}
 		return fmt.Errorf("failed to connect to etcd: %v", err)
 	}
-	defer func() { _ = cli.Close() }()
+	defer cli.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), kEtcdOpTimeout)
 	defer cancel()
@@ -257,7 +257,7 @@ func cmdDel(args *skel.CmdArgs) error {
 		}
 		return err
 	}
-	defer func() { _ = cli.Close() }()
+	defer cli.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), kEtcdOpTimeout)
 	defer cancel()

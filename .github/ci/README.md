@@ -13,8 +13,8 @@ Triggers, path filters, concurrency groups, inputs, and job topology are defined
 - RPMs already uploaded before a `master` push run is cancelled remain in the package repository.
 - Use **Re-run all jobs** to retry the same revision and inputs, or **Run workflow** to choose new
   inputs.
-- Fix formatting diagnostics locally with `clang-format` (`.clang-format` / `.clang-format-proto`)
-  and `gofmt`.
+- Fix formatting and Go static-check diagnostics locally with `clang-format`
+  (`.clang-format` / `.clang-format-proto`), `gofmt`, `go vet`, and `make -C go lint`.
 
 ## External contracts
 

@@ -103,7 +103,7 @@ func StartPredictorService(config *Config, configPath string) error {
 			resp, err := http.Get(predictorURL)
 			if err == nil {
 				status := resp.StatusCode
-				_ = resp.Body.Close()
+				resp.Body.Close()
 				if status == http.StatusOK {
 					log.Info("Predictor service started successfully")
 					return nil

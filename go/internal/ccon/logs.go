@@ -302,7 +302,7 @@ func readLogFileWithTimeFilter(logPath string, tail int, sinceTime, untilTime *t
 		}
 		return nil, fmt.Errorf("failed to open log file: %v", err)
 	}
-	defer func() { _ = file.Close() }()
+	defer file.Close()
 
 	var lines []string
 	scanner := bufio.NewScanner(file)

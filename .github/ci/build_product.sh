@@ -65,7 +65,6 @@ export CPM_SOURCE_CACHE=/ci/cache/cpm
 mkdir -p "$CPM_SOURCE_CACHE" "$CCACHE_DIR" "$CCACHE_TEMPDIR"
 
 make -C go protos
-(cd go && go vet -mod=readonly ./...)
 make -C go test
 
 HTTPS_PROXY="$download_proxy" cmake --preset ci-debug

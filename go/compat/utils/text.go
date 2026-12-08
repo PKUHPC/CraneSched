@@ -285,7 +285,7 @@ func TimeFormatter(command, format string, now time.Time, diagnostics io.Writer)
 			}
 		default:
 			if !strings.Contains(format, "%") || len(format) >= 32 {
-				_, _ = fmt.Fprintf(diagnostics, "%s: error: invalid SLURM_TIME_FORMAT = '%s'\n", command, format)
+				fmt.Fprintf(diagnostics, "%s: error: invalid SLURM_TIME_FORMAT = '%s'\n", command, format)
 			} else {
 				pattern = format
 			}

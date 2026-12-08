@@ -160,7 +160,7 @@ func memoryTRES(mib uint64) string {
 
 func renderStructured(w, diagnostics io.Writer, argv []string, rows []*row, snap *snapshot, o *plan, userName func(uint32) (string, bool)) error {
 	if strings.EqualFold(o.DataParser, "list") {
-		_, _ = fmt.Fprintln(diagnostics, "Possible data_parser plugins:")
+		fmt.Fprintln(diagnostics, "Possible data_parser plugins:")
 		_, err := io.WriteString(w, "data_parser/v0.0.45\n")
 		return err
 	}

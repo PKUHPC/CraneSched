@@ -72,9 +72,9 @@ func ParseDataParser(command, raw string, attached bool, diag io.Writer) (DataPa
 		case "complex":
 			result.Complex = true
 		case "prefer_refs":
-			_, _ = fmt.Fprintf(diag, "%s: data_parser/v0.0.45 ignoring default flag FLAG_PREFER_REFS\n", command)
+			fmt.Fprintf(diag, "%s: data_parser/v0.0.45 ignoring default flag FLAG_PREFER_REFS\n", command)
 		default:
-			_, _ = fmt.Fprintf(diag, "%s: warning: data_parser/v0.0.45 ignoring unknown flag %s\n", command, flag)
+			fmt.Fprintf(diag, "%s: warning: data_parser/v0.0.45 ignoring unknown flag %s\n", command, flag)
 		}
 	}
 	return result, nil

@@ -78,7 +78,7 @@ func ParseCmdArgs(args []string) {
 	cmdStr := getCmdStringByArgs(commandArgs)
 	command, err := ParseCControlCommand(cmdStr)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "ccontrol: error: command format is incorrect %v\n", err)
+		fmt.Fprintf(os.Stderr, "ccontrol: error: command format is incorrect %v\n", err)
 		os.Exit(util.ErrorCmdArg)
 	}
 
@@ -88,13 +88,13 @@ func ParseCmdArgs(args []string) {
 		if errors.As(result, &craneError) {
 			message := strings.TrimSpace(craneError.Message)
 			if message != "" {
-				_, _ = fmt.Fprintf(os.Stderr, "ccontrol: error: %s\n", message)
+				fmt.Fprintf(os.Stderr, "ccontrol: error: %s\n", message)
 			}
 			os.Exit(craneError.Code)
 		}
 		message := strings.TrimSpace(result.Error())
 		if message != "" {
-			_, _ = fmt.Fprintf(os.Stderr, "ccontrol: error: %s\n", message)
+			fmt.Fprintf(os.Stderr, "ccontrol: error: %s\n", message)
 		}
 		os.Exit(util.ErrorGeneric)
 	} else {

@@ -157,7 +157,7 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 		}
 		stopWriter()
 		if client.ctldConn != nil {
-			_ = client.ctldConn.Close()
+			client.ctldConn.Close()
 		}
 	}()
 	// Completion can be retried: Ctld suppresses repeated step termination and
@@ -209,7 +209,7 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 			if cancelStream != nil {
 				cancelStream()
 				stopWriter()
-				_ = client.ctldConn.Close()
+				client.ctldConn.Close()
 				// Ctld registration does not replay these replies. Fail only the
 				// incomplete handshakes, keeping established I/O sessions alive.
 				for pid, channel := range pendingJobIDs {

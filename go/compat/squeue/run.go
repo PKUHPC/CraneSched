@@ -36,7 +36,7 @@ func execute(ctx context.Context, config string, argv, environ []string, out, di
 		}
 	}
 	if err := run(ctx, config, argv, env, out, diag); err != nil {
-		_, _ = fmt.Fprintln(diag, err)
+		fmt.Fprintln(diag, err)
 		if _, ok := err.(*operandError); ok {
 			_, _ = io.WriteString(out, usage)
 		}
@@ -63,7 +63,7 @@ func run(ctx context.Context, config string, argv []string, env map[string]strin
 	case "helpformat", "helpFormat":
 		local = o.helpFields(o.action == "helpformat")
 	case "parsers":
-		_, _ = fmt.Fprintln(diag, "Possible data_parser plugins:")
+		fmt.Fprintln(diag, "Possible data_parser plugins:")
 		_, err = fmt.Fprintln(out, "data_parser/v0.0.45")
 		return err
 	case "autocomplete":
@@ -114,7 +114,7 @@ func run(ctx context.Context, config string, argv []string, env map[string]strin
 			if o.iterate == 0 {
 				return err
 			}
-			_, _ = fmt.Fprintln(diag, err)
+			fmt.Fprintln(diag, err)
 		} else if err := o.printFrame(out, diag, argv, cols, report, reply); err != nil {
 			return err
 		}
@@ -290,7 +290,7 @@ func (o *options) printFrame(out, diag io.Writer, argv []string, cols []column, 
 		return o.writeReport(out, report, argv, nil)
 	}
 	if strings.Contains(o.sort, "b") && o.serializer == "" {
-		_, _ = fmt.Fprintln(diag, "squeue: Invalid sort specification: b")
+		fmt.Fprintln(diag, "squeue: Invalid sort specification: b")
 	}
 	rows, err := o.rows(reply)
 	if err != nil {

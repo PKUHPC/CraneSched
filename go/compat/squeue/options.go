@@ -275,7 +275,7 @@ func parse(args []string, env map[string]string, diag io.Writer) (*options, erro
 		}
 		uid, err := strconv.ParseUint(value, 10, 32)
 		if err != nil {
-			_, _ = fmt.Fprintf(diag, "squeue: error: Invalid user: %s\n\n", name)
+			fmt.Fprintf(diag, "squeue: error: Invalid user: %s\n\n", name)
 			continue
 		}
 		o.users = append(o.users, uint32(uid))
@@ -339,7 +339,7 @@ func reservationNames(raw string, diag io.Writer) []string {
 		case ']':
 			hosts, err := utils.ParseHostList(strings.TrimSpace(raw[start : i+1]))
 			if err != nil {
-				_, _ = fmt.Fprintf(diag, "squeue: error: %v\n", err)
+				fmt.Fprintf(diag, "squeue: error: %v\n", err)
 			} else {
 				names = slices.AppendSeq(names, hosts.Names())
 				start = i + 1

@@ -145,6 +145,15 @@ jobs:
             exit 1
           fi
 
+      - name: Check Go vet and lint
+        env:
+          GOLANGCI_LINT_CACHE: /tmp/golangci-lint-cache
+        run: |
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          make -C go protos
+          (cd go && go vet -mod=readonly ./...)
+          make -C go lint
+
       - name: Select and freeze the integration suite
         id: suite
         env:
