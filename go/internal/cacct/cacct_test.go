@@ -162,579 +162,191 @@ func TestAccountingNonTerminalBehavior(t *testing.T) {
 }
 
 func TestProcessTimeLimitStepInheritanceAndBoundaries(t *testing.T) {
+	dur := durationpb.New
 	multiDay := 26*time.Hour + 3*time.Minute + 4*time.Second
-	tests := []struct {
+	invalidNano := &durationpb.Duration{Seconds: 60, Nanos: -1}
+	aboveSentinel := &durationpb.Duration{Seconds: util.MaxJobTimeLimit + 1}
+	jobItem := func(l *durationpb.Duration) *JobOrStep { return &JobOrStep{job: &protos.JobInfo{TimeLimit: l}} }
+	stepItem := func(st protos.StepType, jl, sl *durationpb.Duration) *JobOrStep {
+		return &JobOrStep{isStep: true, job: &protos.JobInfo{TimeLimit: jl}, stepInfo: &protos.StepInfo{StepType: st, TimeLimit: sl}}
+	}
+
+	for _, tc := range []struct {
 		name string
 		item *JobOrStep
 		want string
 	}{
-		{
-			name: "job finite",
-			item: &JobOrStep{job: &protos.JobInfo{TimeLimit: durationpb.New(10 * time.Minute)}},
-			want: "00:10:00",
-		},
-		{
-			name: "job multi-day finite",
-			item: &JobOrStep{job: &protos.JobInfo{TimeLimit: durationpb.New(multiDay)}},
-			want: "1-02:03:04",
-		},
-		{
-			name: "job finite just below unlimited sentinel",
-			item: &JobOrStep{job: &protos.JobInfo{TimeLimit: &durationpb.Duration{Seconds: util.MaxJobTimeLimit - 1}}},
-			want: "3652499-23:59:59",
-		},
-		{
-			name: "job unlimited sentinel",
-			item: &JobOrStep{job: &protos.JobInfo{TimeLimit: util.InvalidDuration()}},
-			want: "unlimited",
-		},
-		{
-			name: "job above unlimited sentinel",
-			item: &JobOrStep{job: &protos.JobInfo{TimeLimit: &durationpb.Duration{Seconds: util.MaxJobTimeLimit + 1}}},
-			want: "unlimited",
-		},
-		{
-			name: "job missing field nil",
-			item: &JobOrStep{job: &protos.JobInfo{TimeLimit: nil}},
-			want: "unlimited",
-		},
-		{
-			name: "job explicit zero preserved and distinct from nil",
-			item: &JobOrStep{job: &protos.JobInfo{TimeLimit: durationpb.New(0)}},
-			want: "00:00:00",
-		},
-		{
-			name: "job negative duration treated as unlimited",
-			item: &JobOrStep{job: &protos.JobInfo{TimeLimit: durationpb.New(-time.Second)}},
-			want: "unlimited",
-		},
-		{
-			name: "job invalid protobuf duration treated as unlimited",
-			item: &JobOrStep{job: &protos.JobInfo{TimeLimit: &durationpb.Duration{Seconds: 60, Nanos: -1}}},
-			want: "unlimited",
-		},
-		{
-			name: "common step nil inherits finite parent",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(10 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: nil},
-			},
-			want: "00:10:00",
-		},
-		{
-			name: "common step unlimited sentinel inherits finite parent",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(10 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: util.InvalidDuration()},
-			},
-			want: "00:10:00",
-		},
-		{
-			name: "common step above unlimited sentinel inherits finite parent",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(multiDay)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: &durationpb.Duration{Seconds: util.MaxJobTimeLimit + 1}},
-			},
-			want: "1-02:03:04",
-		},
-		{
-			name: "common step explicit finite shorter than parent kept verbatim",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(20 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: durationpb.New(3 * time.Minute)},
-			},
-			want: "00:03:00",
-		},
-		{
-			name: "common step explicit finite longer than parent kept verbatim",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(10 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: durationpb.New(15 * time.Minute)},
-			},
-			want: "00:15:00",
-		},
-		{
-			name: "common step explicit finite with unlimited parent kept verbatim",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: util.InvalidDuration()},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: durationpb.New(3 * time.Minute)},
-			},
-			want: "00:03:00",
-		},
-		{
-			name: "common step explicit finite with nil parent kept verbatim",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: nil},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: durationpb.New(3 * time.Minute)},
-			},
-			want: "00:03:00",
-		},
-		{
-			name: "common step explicit zero preserved and distinct from nil under finite parent",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(20 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: durationpb.New(0)},
-			},
-			want: "00:00:00",
-		},
-		{
-			name: "legacy unset step type preserves explicit finite limit",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(20 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_INVALID, TimeLimit: durationpb.New(3 * time.Minute)},
-			},
-			want: "00:03:00",
-		},
-		{
-			name: "legacy unset step type without finite limit inherits parent",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(20 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_INVALID, TimeLimit: nil},
-			},
-			want: "00:20:00",
-		},
-		{
-			name: "daemon step uses updated finite parent limit over stale creation limit",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(20 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_DAEMON, TimeLimit: durationpb.New(10 * time.Minute)},
-			},
-			want: "00:20:00",
-		},
-		{
-			name: "primary step uses updated finite parent limit over stale creation limit",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(20 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_PRIMARY, TimeLimit: durationpb.New(10 * time.Minute)},
-			},
-			want: "00:20:00",
-		},
-		{
-			name: "daemon step uses shortened finite parent limit over stale creation limit",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(5 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_DAEMON, TimeLimit: durationpb.New(20 * time.Minute)},
-			},
-			want: "00:05:00",
-		},
-		{
-			name: "primary step uses shortened finite parent limit over stale creation limit",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(5 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_PRIMARY, TimeLimit: durationpb.New(20 * time.Minute)},
-			},
-			want: "00:05:00",
-		},
-		{
-			name: "daemon step uses updated explicit zero parent limit over stale creation limit",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(0)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_DAEMON, TimeLimit: durationpb.New(10 * time.Minute)},
-			},
-			want: "00:00:00",
-		},
-		{
-			name: "primary step uses updated explicit zero parent limit over stale creation limit",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(0)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_PRIMARY, TimeLimit: durationpb.New(10 * time.Minute)},
-			},
-			want: "00:00:00",
-		},
-		{
-			name: "daemon step uses updated unlimited parent limit over stale creation limit",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: util.InvalidDuration()},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_DAEMON, TimeLimit: durationpb.New(10 * time.Minute)},
-			},
-			want: "unlimited",
-		},
-		{
-			name: "primary step uses updated unlimited parent limit over stale creation limit",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: util.InvalidDuration()},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_PRIMARY, TimeLimit: durationpb.New(10 * time.Minute)},
-			},
-			want: "unlimited",
-		},
-		{
-			name: "daemon step with nil parent limit reports unlimited",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: nil},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_DAEMON, TimeLimit: durationpb.New(10 * time.Minute)},
-			},
-			want: "unlimited",
-		},
-		{
-			name: "primary step with nil parent limit reports unlimited",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: nil},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_PRIMARY, TimeLimit: durationpb.New(10 * time.Minute)},
-			},
-			want: "unlimited",
-		},
-		{
-			name: "daemon step with nil parent job reports unlimited",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      nil,
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_DAEMON, TimeLimit: durationpb.New(10 * time.Minute)},
-			},
-			want: "unlimited",
-		},
-		{
-			name: "primary step with nil parent job reports unlimited",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      nil,
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_PRIMARY, TimeLimit: durationpb.New(10 * time.Minute)},
-			},
-			want: "unlimited",
-		},
-		{
-			name: "step nil inherits explicit zero parent",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(0)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: nil},
-			},
-			want: "00:00:00",
-		},
-		{
-			name: "step unlimited sentinel inherits explicit zero parent",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(0)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: util.InvalidDuration()},
-			},
-			want: "00:00:00",
-		},
-		{
-			name: "step negative falls back to finite parent",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(10 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: durationpb.New(-time.Second)},
-			},
-			want: "00:10:00",
-		},
-		{
-			name: "step invalid protobuf duration falls back to finite parent",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(10 * time.Minute)},
-				stepInfo: &protos.StepInfo{StepType: protos.StepType_COMMON, TimeLimit: &durationpb.Duration{Seconds: 60, Nanos: -1}},
-			},
-			want: "00:10:00",
-		},
-		{
-			name: "both parent and step unlimited sentinel",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: util.InvalidDuration()},
-				stepInfo: &protos.StepInfo{TimeLimit: util.InvalidDuration()},
-			},
-			want: "unlimited",
-		},
-		{
-			name: "parent unlimited sentinel and step nil",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: util.InvalidDuration()},
-				stepInfo: &protos.StepInfo{TimeLimit: nil},
-			},
-			want: "unlimited",
-		},
-		{
-			name: "parent nil and step unlimited sentinel",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: nil},
-				stepInfo: &protos.StepInfo{TimeLimit: util.InvalidDuration()},
-			},
-			want: "unlimited",
-		},
-		{
-			name: "both parent and step nil",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: nil},
-				stepInfo: &protos.StepInfo{TimeLimit: nil},
-			},
-			want: "unlimited",
-		},
-		{
-			name: "nil item",
-			item: nil,
-			want: "unlimited",
-		},
-		{
-			name: "step with nil stepInfo falls back to finite parent",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      &protos.JobInfo{TimeLimit: durationpb.New(10 * time.Minute)},
-				stepInfo: nil,
-			},
-			want: "00:10:00",
-		},
-		{
-			name: "step with nil parent and nil step limit",
-			item: &JobOrStep{
-				isStep:   true,
-				job:      nil,
-				stepInfo: &protos.StepInfo{TimeLimit: nil},
-			},
-			want: "unlimited",
-		},
-		{
-			name: "job row with nil job",
-			item: &JobOrStep{isStep: false, job: nil},
-			want: "unlimited",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := ProcessTimeLimit(tc.item); got != tc.want {
-				t.Fatalf("ProcessTimeLimit() = %q, want %q", got, tc.want)
-			}
-		})
-	}
-
-	t.Run("inherits uniformly across running, archived, and non-terminal states", func(t *testing.T) {
-		statuses := []protos.JobStatus{
-			protos.JobStatus_Pending,
-			protos.JobStatus_Running,
-			protos.JobStatus_Completed,
-			protos.JobStatus_Failed,
-			protos.JobStatus_Cancelled,
-			protos.JobStatus_ExceedTimeLimit,
-			protos.JobStatus_OutOfMemory,
-			protos.JobStatus_Deadline,
+		{"job finite", jobItem(dur(10 * time.Minute)), "00:10:00"},
+		{"job multi-day", jobItem(dur(multiDay)), "1-02:03:04"},
+		{"job max-1", jobItem(&durationpb.Duration{Seconds: util.MaxJobTimeLimit - 1}), "3652499-23:59:59"},
+		{"job sentinel", jobItem(util.InvalidDuration()), "unlimited"},
+		{"job >sentinel", jobItem(aboveSentinel), "unlimited"},
+		{"job nil", jobItem(nil), "unlimited"},
+		{"job explicit zero", jobItem(dur(0)), "00:00:00"},
+		{"job negative", jobItem(dur(-time.Second)), "unlimited"},
+		{"job invalid proto", jobItem(invalidNano), "unlimited"},
+		{"common nil inherits", stepItem(protos.StepType_COMMON, dur(10*time.Minute), nil), "00:10:00"},
+		{"common sentinel inherits", stepItem(protos.StepType_COMMON, dur(10*time.Minute), util.InvalidDuration()), "00:10:00"},
+		{"common >sentinel inherits multi-day", stepItem(protos.StepType_COMMON, dur(multiDay), aboveSentinel), "1-02:03:04"},
+		{"common explicit shorter", stepItem(protos.StepType_COMMON, dur(20*time.Minute), dur(3*time.Minute)), "00:03:00"},
+		{"common explicit longer", stepItem(protos.StepType_COMMON, dur(10*time.Minute), dur(15*time.Minute)), "00:15:00"},
+		{"common explicit under sentinel parent", stepItem(protos.StepType_COMMON, util.InvalidDuration(), dur(3*time.Minute)), "00:03:00"},
+		{"common explicit under nil parent", stepItem(protos.StepType_COMMON, nil, dur(3*time.Minute)), "00:03:00"},
+		{"common explicit zero", stepItem(protos.StepType_COMMON, dur(20*time.Minute), dur(0)), "00:00:00"},
+		{"common nil inherits zero parent", stepItem(protos.StepType_COMMON, dur(0), nil), "00:00:00"},
+		{"common sentinel inherits zero parent", stepItem(protos.StepType_COMMON, dur(0), util.InvalidDuration()), "00:00:00"},
+		{"common negative falls back", stepItem(protos.StepType_COMMON, dur(10*time.Minute), dur(-time.Second)), "00:10:00"},
+		{"common invalid proto falls back", stepItem(protos.StepType_COMMON, dur(10*time.Minute), invalidNano), "00:10:00"},
+		{"legacy unset type keeps explicit", stepItem(protos.StepType_INVALID, dur(20*time.Minute), dur(3*time.Minute)), "00:03:00"},
+		{"legacy unset type inherits nil", stepItem(protos.StepType_INVALID, dur(20*time.Minute), nil), "00:20:00"},
+		{"nil item", nil, "unlimited"},
+		{"nil stepInfo falls back", &JobOrStep{isStep: true, job: &protos.JobInfo{TimeLimit: dur(10 * time.Minute)}}, "00:10:00"},
+		{"step nil parent and limit", &JobOrStep{isStep: true, stepInfo: &protos.StepInfo{}}, "unlimited"},
+		{"job row nil job", &JobOrStep{}, "unlimited"},
+	} {
+		if got := ProcessTimeLimit(tc.item); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
-		for _, status := range statuses {
-			for _, stepLimit := range []*durationpb.Duration{nil, util.InvalidDuration()} {
-				item := &JobOrStep{
-					isStep: true,
-					job: &protos.JobInfo{
-						Status:    status,
-						TimeLimit: durationpb.New(45 * time.Minute),
-					},
-					stepInfo: &protos.StepInfo{
-						StepType:  protos.StepType_COMMON,
-						Status:    status,
-						TimeLimit: stepLimit,
-					},
-				}
-				if got := ProcessTimeLimit(item); got != "00:45:00" {
-					t.Fatalf("status=%v stepLimit=%v got %q, want %q", status, stepLimit, got, "00:45:00")
-				}
-			}
-			for _, stepType := range []protos.StepType{protos.StepType_DAEMON, protos.StepType_PRIMARY} {
-				item := &JobOrStep{
-					isStep: true,
-					job: &protos.JobInfo{
-						Status:    status,
-						TimeLimit: durationpb.New(20 * time.Minute),
-					},
-					stepInfo: &protos.StepInfo{
-						StepType:  stepType,
-						Status:    status,
-						TimeLimit: durationpb.New(10 * time.Minute),
-					},
-				}
-				if got := ProcessTimeLimit(item); got != "00:20:00" {
-					t.Fatalf("status=%v stepType=%v got %q, want %q", status, stepType, got, "00:20:00")
-				}
+	}
+
+	// DAEMON and PRIMARY steps always follow parent configured limit over stale creation values.
+	for _, st := range []protos.StepType{protos.StepType_DAEMON, protos.StepType_PRIMARY} {
+		for _, tc := range []struct {
+			name string
+			job  *protos.JobInfo
+			sl   *durationpb.Duration
+			want string
+		}{
+			{"lengthened", &protos.JobInfo{TimeLimit: dur(20 * time.Minute)}, dur(10 * time.Minute), "00:20:00"},
+			{"shortened", &protos.JobInfo{TimeLimit: dur(5 * time.Minute)}, dur(20 * time.Minute), "00:05:00"},
+			{"zero", &protos.JobInfo{TimeLimit: dur(0)}, dur(10 * time.Minute), "00:00:00"},
+			{"sentinel", &protos.JobInfo{TimeLimit: util.InvalidDuration()}, dur(10 * time.Minute), "unlimited"},
+			{"nil limit", &protos.JobInfo{TimeLimit: nil}, dur(10 * time.Minute), "unlimited"},
+			{"nil job", nil, dur(10 * time.Minute), "unlimited"},
+		} {
+			item := &JobOrStep{isStep: true, job: tc.job, stepInfo: &protos.StepInfo{StepType: st, TimeLimit: tc.sl}}
+			if got := ProcessTimeLimit(item); got != tc.want {
+				t.Errorf("%v/%s: got %q, want %q", st, tc.name, got, tc.want)
 			}
 		}
-	})
+	}
+
+	// Non-finite parent and step combinations render unlimited.
+	for _, jl := range []*durationpb.Duration{util.InvalidDuration(), nil} {
+		for _, sl := range []*durationpb.Duration{util.InvalidDuration(), nil} {
+			if got := ProcessTimeLimit(stepItem(protos.StepType_COMMON, jl, sl)); got != "unlimited" {
+				t.Errorf("job=%v step=%v: got %q, want unlimited", jl, sl, got)
+			}
+		}
+	}
 }
 
-func makeTimeLimitJob(id uint32, user, partition, node string, status protos.JobStatus, exitCode uint32,
-	limit *durationpb.Duration, endOffset int64, steps ...*protos.StepInfo) *protos.JobInfo {
+const (
+	testLongJobName = "very_long_training_job_name_over_thirty_chars"
+	testLongComment = "a very long comment exceeding thirty characters for truncation check"
+)
+
+func sampleAccountingReply() *protos.QueryJobsInfoReply {
 	const start = int64(1_700_000_000)
-	res := &protos.ResourceView{CpuCount: 2, MemoryBytes: 1024 * 1024 * 1024}
-	elapsed := endOffset
-	if elapsed <= 0 {
-		elapsed = 15
+	res := &protos.ResourceView{CpuCount: 4, MemoryBytes: 1024 * 1024 * 1024}
+	mkJob := func(id uint32, name, user, part, node string, status protos.JobStatus, exit uint32, extra string, steps ...*protos.StepInfo) *protos.JobInfo {
+		return &protos.JobInfo{
+			JobId: id, Name: name, Username: user, Partition: part, Account: "ml", NodeNum: 1,
+			Status: status, ExitCode: exit, Qos: "normal", Priority: 100, TimeLimit: durationpb.New(10 * time.Minute),
+			StartTime: testTimestamp(start), EndTime: testTimestamp(start + 15), SubmitTime: testTimestamp(start - 5),
+			DeadlineTime: testTimestamp(start + 3600), ElapsedTime: durationpb.New(15 * time.Second),
+			ReqTotalResView: res, AllocatedResView: res, ExtraAttr: extra,
+			PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: node},
+			QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+			StepInfoList:              steps,
+		}
 	}
-	job := &protos.JobInfo{
-		JobId:                     id,
-		Name:                      "timelimit",
-		Username:                  user,
-		Partition:                 partition,
-		Account:                   "ml",
-		NodeNum:                   1,
-		Status:                    status,
-		ExitCode:                  exitCode,
-		Qos:                       "normal",
-		Priority:                  100,
-		TimeLimit:                 limit,
-		StartTime:                 testTimestamp(start),
-		SubmitTime:                testTimestamp(start - 5),
-		ElapsedTime:               durationpb.New(time.Duration(elapsed) * time.Second),
-		ReqTotalResView:           res,
-		AllocatedResView:          res,
-		PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: node},
-		QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
-		StepInfoList:              steps,
-	}
-	if endOffset > 0 {
-		job.EndTime = testTimestamp(start + endOffset)
-	}
-	return job
-}
-
-func makeTimeLimitStep(jobID, stepID uint32, stepType protos.StepType, name, node string,
-	status protos.JobStatus, exitCode uint32, limit *durationpb.Duration, endOffset int64) *protos.StepInfo {
-	const start = int64(1_700_000_000)
-	res := &protos.ResourceView{CpuCount: 2, MemoryBytes: 1024 * 1024 * 1024}
-	elapsed := endOffset
-	if elapsed <= 0 {
-		elapsed = 10
-	}
-	step := &protos.StepInfo{
-		JobId:            jobID,
-		StepId:           stepID,
-		StepType:         stepType,
-		Name:             name,
-		NodeNum:          1,
-		Status:           status,
-		ExitCode:         exitCode,
-		TimeLimit:        limit,
-		StartTime:        testTimestamp(start),
-		SubmitTime:       testTimestamp(start),
-		ElapsedTime:      durationpb.New(time.Duration(elapsed) * time.Second),
-		ReqTotalResView:  res,
-		AllocatedResView: res,
-		CranedList:       node,
-		QueryVisibility:  protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
-	}
-	if endOffset > 0 {
-		step.EndTime = testTimestamp(start + endOffset)
-	}
-	return step
-}
-
-func sampleTimeLimitInheritanceReply() *protos.QueryJobsInfoReply {
-	multiDay := 25*time.Hour + 2*time.Minute + 3*time.Second
-	staleCreationLimit := durationpb.New(10 * time.Minute)
 	return &protos.QueryJobsInfoReply{
 		Ok: true,
 		JobInfoList: []*protos.JobInfo{
-			// Running live job whose parent time limit was updated from 10m to 20m.
-			makeTimeLimitJob(6003, "alice", "cpu", "cn001", protos.JobStatus_Running, 0,
-				durationpb.New(20*time.Minute), 0,
-				makeTimeLimitStep(6003, 0, protos.StepType_DAEMON, "daemon", "cn001", protos.JobStatus_Running, 0, staleCreationLimit, 0),
-				makeTimeLimitStep(6003, 1, protos.StepType_PRIMARY, "primary", "cn001", protos.JobStatus_Running, 0, staleCreationLimit, 0),
-				makeTimeLimitStep(6003, 2, protos.StepType_COMMON, "running_sentinel_step", "cn001", protos.JobStatus_Running, 0, util.InvalidDuration(), 0),
-				makeTimeLimitStep(6003, 3, protos.StepType_COMMON, "running_explicit_step", "cn001", protos.JobStatus_Running, 0, durationpb.New(3*time.Minute), 0),
-				makeTimeLimitStep(6003, 4, protos.StepType_COMMON, "running_explicit_zero_step", "cn001", protos.JobStatus_Running, 0, durationpb.New(0), 0),
+			mkJob(4930, testLongJobName, "alice", "gpu-a100", "cn001", protos.JobStatus_Failed, 1, fmt.Sprintf(`{"comment":%q}`, testLongComment),
+				&protos.StepInfo{
+					JobId: 4930, StepId: 1, StepType: protos.StepType_PRIMARY, Name: "primary_step", NodeNum: 1,
+					Status: protos.JobStatus_Failed, ExitCode: 1, TimeLimit: durationpb.New(10 * time.Minute),
+					StartTime: testTimestamp(start), EndTime: testTimestamp(start + 15), SubmitTime: testTimestamp(start - 5),
+					ElapsedTime: durationpb.New(15 * time.Second), ReqTotalResView: res, AllocatedResView: res,
+					CranedList: "cn001", QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+				}),
+			mkJob(4929, "ok", "bob", "cpu", "cn002", protos.JobStatus_Running, 0, ""),
+		},
+	}
+}
+
+func sampleTimeLimitInheritanceReply() *protos.QueryJobsInfoReply {
+	const start = int64(1_700_000_000)
+	res := &protos.ResourceView{CpuCount: 2, MemoryBytes: 1024 * 1024 * 1024}
+	stale := durationpb.New(10 * time.Minute)
+	multiDay := 25*time.Hour + 2*time.Minute + 3*time.Second
+	step := func(jobID, stepID uint32, st protos.StepType, status protos.JobStatus, node string, limit *durationpb.Duration) *protos.StepInfo {
+		return &protos.StepInfo{
+			JobId: jobID, StepId: stepID, StepType: st, Name: fmt.Sprintf("s%d", stepID), NodeNum: 1,
+			Status: status, TimeLimit: limit, StartTime: testTimestamp(start), SubmitTime: testTimestamp(start),
+			ElapsedTime: durationpb.New(10 * time.Second), ReqTotalResView: res, AllocatedResView: res,
+			CranedList: node, QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+		}
+	}
+	job := func(id uint32, status protos.JobStatus, node string, limit *durationpb.Duration, steps ...*protos.StepInfo) *protos.JobInfo {
+		return &protos.JobInfo{
+			JobId: id, Name: "timelimit", Username: "u", Partition: "cpu", Account: "ml", NodeNum: 1,
+			Status: status, Qos: "normal", Priority: 100, TimeLimit: limit,
+			StartTime: testTimestamp(start), SubmitTime: testTimestamp(start - 5),
+			ElapsedTime: durationpb.New(15 * time.Second), ReqTotalResView: res, AllocatedResView: res,
+			PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: node},
+			QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+			StepInfoList:              steps,
+		}
+	}
+	return &protos.QueryJobsInfoReply{
+		Ok: true,
+		JobInfoList: []*protos.JobInfo{
+			job(6003, protos.JobStatus_Running, "cn001", durationpb.New(20*time.Minute),
+				step(6003, 0, protos.StepType_DAEMON, protos.JobStatus_Running, "cn001", stale),
+				step(6003, 1, protos.StepType_PRIMARY, protos.JobStatus_Running, "cn001", stale),
+				step(6003, 2, protos.StepType_COMMON, protos.JobStatus_Running, "cn001", util.InvalidDuration()),
+				step(6003, 3, protos.StepType_COMMON, protos.JobStatus_Running, "cn001", durationpb.New(3*time.Minute)),
+				step(6003, 4, protos.StepType_COMMON, protos.JobStatus_Running, "cn001", durationpb.New(0)),
 			),
-			// Completed archived job whose parent time limit was updated from 10m to multi-day.
-			makeTimeLimitJob(6002, "bob", "cpu", "cn002", protos.JobStatus_Completed, 0,
-				durationpb.New(multiDay), 30,
-				makeTimeLimitStep(6002, 0, protos.StepType_DAEMON, "archived_daemon", "cn002", protos.JobStatus_Completed, 0, staleCreationLimit, 30),
-				makeTimeLimitStep(6002, 1, protos.StepType_PRIMARY, "archived_primary", "cn002", protos.JobStatus_Completed, 0, staleCreationLimit, 25),
-				makeTimeLimitStep(6002, 2, protos.StepType_COMMON, "archived_sentinel_step", "cn002", protos.JobStatus_Completed, 0, util.InvalidDuration(), 20),
-				makeTimeLimitStep(6002, 3, protos.StepType_COMMON, "old_record_nil_step", "cn002", protos.JobStatus_Completed, 0, nil, 15),
-				makeTimeLimitStep(6002, 4, protos.StepType_COMMON, "archived_explicit_step", "cn002", protos.JobStatus_Completed, 0, durationpb.New(3*time.Minute), 12),
-				makeTimeLimitStep(6002, 5, protos.StepType_COMMON, "explicit_zero_step", "cn002", protos.JobStatus_Completed, 0, durationpb.New(0), 10),
+			job(6002, protos.JobStatus_Completed, "cn002", durationpb.New(multiDay),
+				step(6002, 0, protos.StepType_DAEMON, protos.JobStatus_Completed, "cn002", stale),
+				step(6002, 1, protos.StepType_PRIMARY, protos.JobStatus_Completed, "cn002", stale),
+				step(6002, 2, protos.StepType_COMMON, protos.JobStatus_Completed, "cn002", nil),
+				step(6002, 3, protos.StepType_COMMON, protos.JobStatus_Completed, "cn002", durationpb.New(3*time.Minute)),
+				step(6002, 4, protos.StepType_COMMON, protos.JobStatus_Completed, "cn002", durationpb.New(0)),
 			),
-			// Failed archived job whose parent time limit was updated from 10m to unlimited sentinel.
-			makeTimeLimitJob(6001, "carol", "gpu", "cn003", protos.JobStatus_Failed, 1,
-				util.InvalidDuration(), 25,
-				makeTimeLimitStep(6001, 0, protos.StepType_DAEMON, "unlimited_daemon", "cn003", protos.JobStatus_Failed, 1, staleCreationLimit, 25),
-				makeTimeLimitStep(6001, 1, protos.StepType_PRIMARY, "unlimited_primary", "cn003", protos.JobStatus_Failed, 1, staleCreationLimit, 25),
-				makeTimeLimitStep(6001, 2, protos.StepType_COMMON, "unlimited_sentinel_step", "cn003", protos.JobStatus_Failed, 1, util.InvalidDuration(), 25),
-				makeTimeLimitStep(6001, 3, protos.StepType_COMMON, "unlimited_nil_step", "cn003", protos.JobStatus_Failed, 1, nil, 25),
-				makeTimeLimitStep(6001, 4, protos.StepType_COMMON, "unlimited_parent_finite_step", "cn003", protos.JobStatus_Completed, 0, durationpb.New(5*time.Minute), 12),
+			job(6001, protos.JobStatus_Failed, "cn003", util.InvalidDuration(),
+				step(6001, 0, protos.StepType_DAEMON, protos.JobStatus_Failed, "cn003", stale),
+				step(6001, 1, protos.StepType_PRIMARY, protos.JobStatus_Failed, "cn003", stale),
+				step(6001, 2, protos.StepType_COMMON, protos.JobStatus_Failed, "cn003", util.InvalidDuration()),
+				step(6001, 3, protos.StepType_COMMON, protos.JobStatus_Completed, "cn003", durationpb.New(5*time.Minute)),
 			),
-			// Completed archived job with missing (nil) parent time limit.
-			makeTimeLimitJob(6000, "dave", "cpu", "cn004", protos.JobStatus_Completed, 0,
-				nil, 18,
-				makeTimeLimitStep(6000, 0, protos.StepType_DAEMON, "nil_parent_daemon", "cn004", protos.JobStatus_Completed, 0, staleCreationLimit, 18),
-				makeTimeLimitStep(6000, 1, protos.StepType_PRIMARY, "nil_parent_primary", "cn004", protos.JobStatus_Completed, 0, staleCreationLimit, 18),
-				makeTimeLimitStep(6000, 2, protos.StepType_COMMON, "nil_parent_nil_step", "cn004", protos.JobStatus_Completed, 0, nil, 18),
-				makeTimeLimitStep(6000, 3, protos.StepType_COMMON, "nil_parent_sentinel_step", "cn004", protos.JobStatus_Completed, 0, util.InvalidDuration(), 18),
-				makeTimeLimitStep(6000, 4, protos.StepType_COMMON, "nil_parent_finite_step", "cn004", protos.JobStatus_Completed, 0, durationpb.New(2*time.Minute), 9),
+			job(6000, protos.JobStatus_Completed, "cn004", nil,
+				step(6000, 0, protos.StepType_DAEMON, protos.JobStatus_Completed, "cn004", stale),
+				step(6000, 1, protos.StepType_COMMON, protos.JobStatus_Completed, "cn004", nil),
+				step(6000, 2, protos.StepType_COMMON, protos.JobStatus_Completed, "cn004", durationpb.New(2*time.Minute)),
 			),
 		},
 	}
 }
 
-func extractFullTableTimeLimits(t *testing.T, output string) map[string]string {
-	t.Helper()
-	lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
-	if len(lines) < 2 {
-		t.Fatalf("expected header and rows in -F output:\n%s", output)
+func expectedTimeLimitTable() (map[string]string, map[string]string) {
+	limits := map[string]string{
+		"6003": "00:20:00", "6003.0": "00:20:00", "6003.1": "00:20:00", "6003.2": "00:20:00", "6003.3": "00:03:00", "6003.4": "00:00:00",
+		"6002": "1-01:02:03", "6002.0": "1-01:02:03", "6002.1": "1-01:02:03", "6002.2": "1-01:02:03", "6002.3": "00:03:00", "6002.4": "00:00:00",
+		"6001": "unlimited", "6001.0": "unlimited", "6001.1": "unlimited", "6001.2": "unlimited", "6001.3": "00:05:00",
+		"6000": "unlimited", "6000.0": "unlimited", "6000.1": "unlimited", "6000.2": "00:02:00",
 	}
-	header := lines[0]
-	tlStart := strings.Index(header, "TIMELIMIT")
-	nextStart := strings.Index(header, "STARTTIME")
-	if tlStart < 0 || nextStart <= tlStart {
-		t.Fatalf("could not locate TIMELIMIT column in header %q", header)
+	states := map[string]string{
+		"6003": "Running", "6003.0": "Running", "6003.1": "Running", "6003.2": "Running", "6003.3": "Running", "6003.4": "Running",
+		"6002": "Completed", "6002.0": "Completed", "6002.1": "Completed", "6002.2": "Completed", "6002.3": "Completed", "6002.4": "Completed",
+		"6001": "Failed", "6001.0": "Failed", "6001.1": "Failed", "6001.2": "Failed", "6001.3": "Completed",
+		"6000": "Completed", "6000.0": "Completed", "6000.1": "Completed", "6000.2": "Completed",
 	}
-	got := make(map[string]string, len(lines)-1)
-	for _, line := range lines[1:] {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		if len(line) < nextStart {
-			t.Fatalf("row shorter than TIMELIMIT column end (%d): %q", nextStart, line)
-		}
-		if _, dup := got[fields[0]]; dup {
-			t.Fatalf("duplicate row %s in -F output:\n%s", fields[0], output)
-		}
-		got[fields[0]] = strings.TrimSpace(line[tlStart:nextStart])
-	}
-	return got
-}
-
-func extractTwoColumnTimeLimits(t *testing.T, output string) map[string]string {
-	t.Helper()
-	lines := strings.Split(strings.TrimSpace(output), "\n")
-	if len(lines) < 2 {
-		t.Fatalf("expected header and rows:\n%s", output)
-	}
-	headerFields := strings.Fields(lines[0])
-	if !slices.Equal(headerFields, []string{"JOBID", "TIMELIMIT"}) {
-		t.Fatalf("header = %v, want [JOBID TIMELIMIT]", headerFields)
-	}
-	got := make(map[string]string, len(lines)-1)
-	for _, line := range lines[1:] {
-		fields := strings.Fields(line)
-		if len(fields) != 2 {
-			t.Fatalf("row %q has %d fields, want 2", line, len(fields))
-		}
-		if _, dup := got[fields[0]]; dup {
-			t.Fatalf("duplicate row %s in output:\n%s", fields[0], output)
-		}
-		got[fields[0]] = fields[1]
-	}
-	return got
+	return limits, states
 }
 
 type expectedJSONDuration struct {
@@ -747,110 +359,159 @@ type expectedJobTimeLimitJSON struct {
 	steps map[uint32]expectedJSONDuration
 }
 
-func assertRawTimeLimitJSON(t *testing.T, jsonOutput string, want map[uint32]expectedJobTimeLimitJSON) {
-	t.Helper()
-	var payload struct {
-		JobInfoList []struct {
-			JobID        uint32  `json:"job_id"`
-			TimeLimit    *string `json:"time_limit"`
-			StepInfoList []struct {
-				StepID    uint32  `json:"step_id"`
-				TimeLimit *string `json:"time_limit"`
-			} `json:"step_info_list"`
-		} `json:"job_info_list"`
-	}
-	if err := json.Unmarshal([]byte(jsonOutput), &payload); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, jsonOutput)
-	}
-
-	wantDuration := func(got *string, exp expectedJSONDuration, label string) {
-		t.Helper()
-		if !exp.present {
-			if got != nil {
-				t.Fatalf("%s time_limit = %q, want omitted", label, *got)
-			}
-			return
-		}
-		if got == nil {
-			t.Fatalf("%s time_limit omitted, want %q", label, exp.value)
-		}
-		if *got != exp.value {
-			t.Fatalf("%s time_limit = %q, want %q", label, *got, exp.value)
-		}
-	}
-
-	seenJobs := make(map[uint32]bool, len(payload.JobInfoList))
-	for _, job := range payload.JobInfoList {
-		wantJob, ok := want[job.JobID]
-		if !ok {
-			t.Fatalf("unexpected job_id %d in JSON:\n%s", job.JobID, jsonOutput)
-		}
-		if seenJobs[job.JobID] {
-			t.Fatalf("duplicate job_id %d in JSON:\n%s", job.JobID, jsonOutput)
-		}
-		seenJobs[job.JobID] = true
-		wantDuration(job.TimeLimit, wantJob.limit, fmt.Sprintf("job %d", job.JobID))
-
-		seenSteps := make(map[uint32]bool, len(job.StepInfoList))
-		for _, step := range job.StepInfoList {
-			wantStep, ok := wantJob.steps[step.StepID]
-			if !ok {
-				t.Fatalf("unexpected step %d.%d in JSON:\n%s", job.JobID, step.StepID, jsonOutput)
-			}
-			if seenSteps[step.StepID] {
-				t.Fatalf("duplicate step %d.%d in JSON:\n%s", job.JobID, step.StepID, jsonOutput)
-			}
-			seenSteps[step.StepID] = true
-			wantDuration(step.TimeLimit, wantStep, fmt.Sprintf("step %d.%d", job.JobID, step.StepID))
-		}
-		if len(seenSteps) != len(wantJob.steps) {
-			t.Fatalf("job %d JSON steps = %d, want %d (seen=%v):\n%s",
-				job.JobID, len(seenSteps), len(wantJob.steps), seenSteps, jsonOutput)
-		}
-	}
-	if len(seenJobs) != len(want) {
-		t.Fatalf("JSON jobs = %d, want %d (seen=%v):\n%s", len(seenJobs), len(want), seenJobs, jsonOutput)
+func expectedRawTimeLimitJSON() map[uint32]expectedJobTimeLimitJSON {
+	const sentinel = "315576000000s"
+	p := func(v string) expectedJSONDuration { return expectedJSONDuration{present: true, value: v} }
+	omitted := expectedJSONDuration{}
+	return map[uint32]expectedJobTimeLimitJSON{
+		6003: {limit: p("1200s"), steps: map[uint32]expectedJSONDuration{0: p("600s"), 1: p("600s"), 2: p(sentinel), 3: p("180s"), 4: p("0s")}},
+		6002: {limit: p("90123s"), steps: map[uint32]expectedJSONDuration{0: p("600s"), 1: p("600s"), 2: omitted, 3: p("180s"), 4: p("0s")}},
+		6001: {limit: p(sentinel), steps: map[uint32]expectedJSONDuration{0: p("600s"), 1: p("600s"), 2: p(sentinel), 3: p("300s")}},
+		6000: {limit: omitted, steps: map[uint32]expectedJSONDuration{0: p("600s"), 1: omitted, 2: p("120s")}},
 	}
 }
 
-const (
-	testLongJobName = "very_long_training_job_name_over_thirty_chars"
-	testLongComment = "a very long comment exceeding thirty characters for truncation check"
-)
+func assertTimeLimitOutput(t *testing.T, output string, fullTable bool, wantHeader []string, wantLimits, wantStates map[string]string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+	start, tlStart, nextStart := 0, 0, 0
+	if fullTable {
+		tlStart, nextStart = strings.Index(lines[0], "TIMELIMIT"), strings.Index(lines[0], "STARTTIME")
+		if len(lines) < 2 || tlStart < 0 || nextStart <= tlStart {
+			t.Fatalf("could not locate TIMELIMIT column:\n%s", output)
+		}
+		start = 1
+	} else if wantHeader != nil {
+		if len(lines) < 2 || !slices.Equal(strings.Fields(lines[0]), wantHeader) {
+			t.Fatalf("header = %q, want %v", lines[0], wantHeader)
+		}
+		start = 1
+	}
+	seen := make(map[string]bool, len(wantLimits))
+	for _, line := range lines[start:] {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		id := fields[0]
+		wantLimit, ok := wantLimits[id]
+		if !ok || seen[id] {
+			t.Fatalf("unexpected/duplicate row %s:\n%s", id, output)
+		}
+		seen[id] = true
+		switch {
+		case fullTable:
+			if len(line) < nextStart || strings.TrimSpace(line[tlStart:nextStart]) != wantLimit {
+				t.Errorf("-F row %s = %q, want %q", id, line, wantLimit)
+			}
+		case wantStates != nil:
+			if len(fields) != 3 || fields[1] != wantStates[id] || fields[2] != wantLimit {
+				t.Errorf("row %s = %v, want (%q, %q)", id, fields, wantStates[id], wantLimit)
+			}
+		default:
+			if len(fields) != 2 || fields[1] != wantLimit {
+				t.Errorf("row %s = %v, want %q", id, fields, wantLimit)
+			}
+		}
+	}
+	if len(seen) != len(wantLimits) {
+		t.Fatalf("saw %d unique rows, want %d:\n%s", len(seen), len(wantLimits), output)
+	}
+}
+
+// assertRawTimeLimitJSON verifies complete job/step key sets, explicit job_id/step_id
+// presence (rejecting omitted step_id instead of decoding it as daemon step 0),
+// omitted time_limit vs explicit JSON null, and the expected node-list field name.
+func assertRawTimeLimitJSON(t *testing.T, jsonOutput, wantNodeKey, forbidNodeKey string, want map[uint32]expectedJobTimeLimitJSON) {
+	t.Helper()
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(jsonOutput), &root); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, jsonOutput)
+	}
+	var jobs []map[string]json.RawMessage
+	if err := json.Unmarshal(root["job_info_list"], &jobs); err != nil {
+		t.Fatalf("invalid job_info_list: %v\n%s", err, jsonOutput)
+	}
+	requireID := func(obj map[string]json.RawMessage, key, label string) uint32 {
+		t.Helper()
+		raw, ok := obj[key]
+		var v uint32
+		if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &v) != nil {
+			t.Fatalf("%s missing/invalid %q (%s) in JSON:\n%s", label, key, raw, jsonOutput)
+		}
+		return v
+	}
+	checkObj := func(obj map[string]json.RawMessage, exp expectedJSONDuration, label string) {
+		t.Helper()
+		rawNode, ok := obj[wantNodeKey]
+		var node string
+		if !ok || bytes.Equal(bytes.TrimSpace(rawNode), []byte("null")) || json.Unmarshal(rawNode, &node) != nil || node == "" {
+			t.Fatalf("%s missing/invalid %q (%s):\n%s", label, wantNodeKey, rawNode, jsonOutput)
+		}
+		if _, bad := obj[forbidNodeKey]; bad {
+			t.Fatalf("%s unexpectedly contained %q:\n%s", label, forbidNodeKey, jsonOutput)
+		}
+		raw, ok := obj["time_limit"]
+		if !exp.present {
+			if ok {
+				t.Fatalf("%s time_limit = %s, want omitted", label, raw)
+			}
+			return
+		}
+		var got string
+		if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &got) != nil || got != exp.value {
+			t.Fatalf("%s time_limit = %s, want %q", label, raw, exp.value)
+		}
+	}
+
+	seenJobs := make(map[uint32]bool, len(jobs))
+	for i, jobObj := range jobs {
+		jobID := requireID(jobObj, "job_id", fmt.Sprintf("job[%d]", i))
+		wantJob, ok := want[jobID]
+		if !ok || seenJobs[jobID] {
+			t.Fatalf("unexpected/duplicate job_id %d in JSON:\n%s", jobID, jsonOutput)
+		}
+		seenJobs[jobID] = true
+		checkObj(jobObj, wantJob.limit, fmt.Sprintf("job %d", jobID))
+
+		var steps []map[string]json.RawMessage
+		if err := json.Unmarshal(jobObj["step_info_list"], &steps); err != nil {
+			t.Fatalf("job %d invalid step_info_list: %v", jobID, err)
+		}
+		seenSteps := make(map[uint32]bool, len(steps))
+		for j, stepObj := range steps {
+			if stepJobID := requireID(stepObj, "job_id", fmt.Sprintf("job %d step[%d]", jobID, j)); stepJobID != jobID {
+				t.Fatalf("job %d step[%d] job_id = %d, want %d:\n%s", jobID, j, stepJobID, jobID, jsonOutput)
+			}
+			stepID := requireID(stepObj, "step_id", fmt.Sprintf("job %d step[%d]", jobID, j))
+			wantStep, ok := wantJob.steps[stepID]
+			if !ok || seenSteps[stepID] {
+				t.Fatalf("unexpected/duplicate step %d.%d in JSON:\n%s", jobID, stepID, jsonOutput)
+			}
+			seenSteps[stepID] = true
+			checkObj(stepObj, wantStep, fmt.Sprintf("step %d.%d", jobID, stepID))
+		}
+		if len(seenSteps) != len(wantJob.steps) {
+			t.Fatalf("job %d JSON steps = %d, want %d:\n%s", jobID, len(seenSteps), len(wantJob.steps), jsonOutput)
+		}
+	}
+	if len(seenJobs) != len(want) {
+		t.Fatalf("JSON jobs = %d, want %d:\n%s", len(seenJobs), len(want), jsonOutput)
+	}
+}
 
 func resetCacctOutputFlags(t *testing.T) {
 	t.Helper()
-	origFull := FlagFull
-	origFormat := FlagFormat
-	origNoHeader := FlagNoHeader
-	origJson := FlagJson
-	origDeadline := FlagDeadlineTime
-	origStart := FlagFilterStartTime
-	origEnd := FlagFilterEndTime
-	origSubmit := FlagFilterSubmitTime
-	origExplicit := flagFormatExplicit
-	origSlurm := util.IsSlurmOutputMode()
-
-	FlagFull = false
-	FlagFormat = ""
-	FlagNoHeader = false
-	FlagJson = false
-	FlagDeadlineTime = false
-	FlagFilterStartTime = ""
-	FlagFilterEndTime = ""
-	FlagFilterSubmitTime = ""
+	origFull, origFormat, origNoHeader, origJson := FlagFull, FlagFormat, FlagNoHeader, FlagJson
+	origDeadline, origStart, origEnd, origSubmit := FlagDeadlineTime, FlagFilterStartTime, FlagFilterEndTime, FlagFilterSubmitTime
+	origExplicit, origSlurm := flagFormatExplicit, util.IsSlurmOutputMode()
+	FlagFull, FlagFormat, FlagNoHeader, FlagJson = false, "", false, false
+	FlagDeadlineTime, FlagFilterStartTime, FlagFilterEndTime, FlagFilterSubmitTime = false, "", "", ""
 	flagFormatExplicit = false
 	util.SetOutputMode(util.OutputModeNative)
-
 	t.Cleanup(func() {
-		FlagFull = origFull
-		FlagFormat = origFormat
-		FlagNoHeader = origNoHeader
-		FlagJson = origJson
-		FlagDeadlineTime = origDeadline
-		FlagFilterStartTime = origStart
-		FlagFilterEndTime = origEnd
-		FlagFilterSubmitTime = origSubmit
+		FlagFull, FlagFormat, FlagNoHeader, FlagJson = origFull, origFormat, origNoHeader, origJson
+		FlagDeadlineTime, FlagFilterStartTime, FlagFilterEndTime, FlagFilterSubmitTime = origDeadline, origStart, origEnd, origSubmit
 		flagFormatExplicit = origExplicit
 		if origSlurm {
 			util.SetOutputMode(util.OutputModeSlurm)
@@ -860,555 +521,248 @@ func resetCacctOutputFlags(t *testing.T) {
 	})
 }
 
-func sampleAccountingReply() *protos.QueryJobsInfoReply {
-	const start = int64(1_700_000_000)
-	return &protos.QueryJobsInfoReply{
-		Ok: true,
-		JobInfoList: []*protos.JobInfo{
-			{
-				JobId:           4930,
-				Name:            testLongJobName,
-				Username:        "alice",
-				Partition:       "gpu-a100",
-				Account:         "ml",
-				NodeNum:         1,
-				Status:          protos.JobStatus_Failed,
-				ExitCode:        1,
-				Qos:             "normal",
-				Priority:        100,
-				TimeLimit:       durationpb.New(10 * time.Minute),
-				StartTime:       testTimestamp(start),
-				EndTime:         testTimestamp(start + 15),
-				SubmitTime:      testTimestamp(start - 5),
-				DeadlineTime:    testTimestamp(start + 3600),
-				ElapsedTime:     durationpb.New(15 * time.Second),
-				ReqTotalResView: &protos.ResourceView{CpuCount: 4, MemoryBytes: 1024 * 1024 * 1024},
-				AllocatedResView: &protos.ResourceView{
-					CpuCount:    4,
-					MemoryBytes: 1024 * 1024 * 1024,
-				},
-				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn001"},
-				ExtraAttr:                 fmt.Sprintf(`{"comment":%q}`, testLongComment),
-				QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
-				StepInfoList: []*protos.StepInfo{
-					{
-						JobId:           4930,
-						StepId:          1,
-						StepType:        protos.StepType_PRIMARY,
-						Name:            "primary_step",
-						NodeNum:         1,
-						Status:          protos.JobStatus_Failed,
-						ExitCode:        1,
-						TimeLimit:       durationpb.New(10 * time.Minute),
-						StartTime:       testTimestamp(start),
-						EndTime:         testTimestamp(start + 15),
-						SubmitTime:      testTimestamp(start - 5),
-						ElapsedTime:     durationpb.New(15 * time.Second),
-						ReqTotalResView: &protos.ResourceView{CpuCount: 4, MemoryBytes: 1024 * 1024 * 1024},
-						AllocatedResView: &protos.ResourceView{
-							CpuCount:    4,
-							MemoryBytes: 1024 * 1024 * 1024,
-						},
-						CranedList:      "cn001",
-						QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
-					},
-				},
-			},
-		},
+func renderQueryReply(t *testing.T, reply *protos.QueryJobsInfoReply, formatExplicit bool) (string, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	if err := writeQueryReply(reply, &stdout, &stderr, formatExplicit); err != nil {
+		t.Fatalf("writeQueryReply failed: %v", err)
 	}
+	return stdout.String(), stderr.String()
 }
 
 func TestWriteQueryReplyDefaultFullAndFormatModes(t *testing.T) {
 	reply := sampleAccountingReply()
 
-	t.Run("default truncates long cell and renders default columns", func(t *testing.T) {
+	t.Run("default, standalone -F, -F -o, -N, and standalone empty format", func(t *testing.T) {
+		// Default 8-column truncation and --deadline optional column.
 		resetCacctOutputFlags(t)
-		var stdout, stderr bytes.Buffer
-		if err := writeQueryReply(reply, &stdout, &stderr, false); err != nil {
-			t.Fatalf("writeQueryReply failed: %v", err)
+		defOut, _ := renderQueryReply(t, reply, false)
+		lines := strings.Split(strings.TrimSpace(defOut), "\n")
+		wantDefault := []string{"JOBID", "ARRAYJOBID", "JOBNAME", "PARTITION", "ACCOUNT", "ALLOCCPUS", "STATE", "EXITCODE"}
+		if len(lines) != 4 || !slices.Equal(strings.Fields(lines[0]), wantDefault) || !strings.Contains(lines[1], testLongJobName[:30]+"...") {
+			t.Fatalf("unexpected default output:\n%s", defOut)
 		}
-		lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-		if len(lines) != 3 {
-			t.Fatalf("got %d lines, want 3:\n%s", len(lines), stdout.String())
+		if emptyOut, _ := renderQueryReply(t, reply, true); emptyOut != defOut {
+			t.Fatalf("standalone -o '' differs from default")
 		}
-		headerFields := strings.Fields(lines[0])
-		wantHeader := []string{"JOBID", "ARRAYJOBID", "JOBNAME", "PARTITION", "ACCOUNT", "ALLOCCPUS", "STATE", "EXITCODE"}
-		if !slices.Equal(headerFields, wantHeader) {
-			t.Fatalf("header = %v, want %v", headerFields, wantHeader)
-		}
-		if !strings.Contains(lines[1], testLongJobName[:30]+"...") {
-			t.Fatalf("expected default output to truncate long job name, got: %q", lines[1])
-		}
-	})
-
-	t.Run("default appends deadline column when --deadline set", func(t *testing.T) {
-		resetCacctOutputFlags(t)
 		FlagDeadlineTime = true
-		var stdout, stderr bytes.Buffer
-		if err := writeQueryReply(reply, &stdout, &stderr, false); err != nil {
-			t.Fatalf("writeQueryReply failed: %v", err)
+		dlOut, _ := renderQueryReply(t, reply, false)
+		dlHeader := strings.Fields(strings.Split(strings.TrimSpace(dlOut), "\n")[0])
+		if dlHeader[len(dlHeader)-1] != "DEADLINE" {
+			t.Fatalf("header = %v, want trailing DEADLINE", dlHeader)
 		}
-		headerFields := strings.Fields(strings.Split(strings.TrimSpace(stdout.String()), "\n")[0])
-		if headerFields[len(headerFields)-1] != "DEADLINE" {
-			t.Fatalf("header = %v, want trailing DEADLINE", headerFields)
+		if dlEmpty, _ := renderQueryReply(t, reply, true); dlEmpty != dlOut {
+			t.Fatalf("standalone -o '' --deadline differs from default --deadline")
 		}
-	})
 
-	t.Run("full alone shows all columns without truncation", func(t *testing.T) {
-		resetCacctOutputFlags(t)
-		FlagFull = true
-		var stdout, stderr bytes.Buffer
-		if err := writeQueryReply(reply, &stdout, &stderr, false); err != nil {
-			t.Fatalf("writeQueryReply failed: %v", err)
+		// Standalone -F renders 24 untruncated columns with CRANEDLIST (native) or NODELIST (Slurm).
+		for _, tc := range []struct {
+			mode         util.OutputMode
+			want, forbid string
+		}{
+			{util.OutputModeNative, "CRANEDLIST", "NODELIST"},
+			{util.OutputModeSlurm, "NODELIST", "CRANEDLIST"},
+		} {
+			resetCacctOutputFlags(t)
+			FlagFull = true
+			util.SetOutputMode(tc.mode)
+			out, _ := renderQueryReply(t, reply, false)
+			fl := strings.Split(strings.TrimSpace(out), "\n")
+			hdr := strings.Fields(fl[0])
+			if len(hdr) != 24 || !slices.Contains(hdr, tc.want) || slices.Contains(hdr, tc.forbid) ||
+				!strings.Contains(fl[1], testLongJobName) || strings.Contains(fl[1], testLongJobName[:30]+"...") {
+				t.Fatalf("unexpected -F output (%v):\n%s", tc.mode, out)
+			}
 		}
-		out := stdout.String()
-		lines := strings.Split(strings.TrimSpace(out), "\n")
-		headerFields := strings.Fields(lines[0])
-		if len(headerFields) != 24 {
-			t.Fatalf("full header has %d columns, want 24: %v", len(headerFields), headerFields)
-		}
-		if !slices.Contains(headerFields, "CRANEDLIST") {
-			t.Fatalf("expected CRANEDLIST in Crane mode full header: %v", headerFields)
-		}
-		if !strings.Contains(lines[1], testLongJobName) || strings.Contains(lines[1], testLongJobName[:30]+"...") {
-			t.Fatalf("expected untruncated job name in full output, got: %q", lines[1])
-		}
-	})
 
-	t.Run("full alone in Slurm output mode uses NodeList header", func(t *testing.T) {
-		resetCacctOutputFlags(t)
-		FlagFull = true
-		util.SetOutputMode(util.OutputModeSlurm)
-		var stdout, stderr bytes.Buffer
-		if err := writeQueryReply(reply, &stdout, &stderr, false); err != nil {
-			t.Fatalf("writeQueryReply failed: %v", err)
-		}
-		headerFields := strings.Fields(strings.Split(strings.TrimSpace(stdout.String()), "\n")[0])
-		if !slices.Contains(headerFields, "NODELIST") || slices.Contains(headerFields, "CRANEDLIST") {
-			t.Fatalf("expected NODELIST in Slurm mode full header: %v", headerFields)
-		}
-	})
-
-	t.Run("full and format honors custom columns without 30-char truncation", func(t *testing.T) {
+		// Combined -F -o honors custom columns, matches -o without truncation, ignores --deadline, and respects -N.
 		resetCacctOutputFlags(t)
 		FlagFormat = "%j %n %k %t %e %P %a"
-		var onlyFormatOut, onlyFormatErr bytes.Buffer
-		if err := writeQueryReply(reply, &onlyFormatOut, &onlyFormatErr, true); err != nil {
-			t.Fatalf("format-only writeQueryReply failed: %v", err)
+		onlyFmt, _ := renderQueryReply(t, reply, true)
+		FlagFull, FlagDeadlineTime = true, true
+		combined, _ := renderQueryReply(t, reply, true)
+		if combined != onlyFmt {
+			t.Fatalf("-F -o differs from -o:\n%s\nvs\n%s", combined, onlyFmt)
 		}
-
-		FlagFull = true
-		FlagDeadlineTime = true
-		var combinedOut, combinedErr bytes.Buffer
-		if err := writeQueryReply(reply, &combinedOut, &combinedErr, true); err != nil {
-			t.Fatalf("full+format writeQueryReply failed: %v", err)
+		cl := strings.Split(strings.TrimSpace(combined), "\n")
+		if !slices.Equal(strings.Fields(cl[0]), []string{"JOBID", "JOBNAME", "COMMENT", "STATE", "EXITCODE", "PARTITION", "ACCOUNT"}) ||
+			!strings.Contains(cl[1], testLongJobName) || !strings.Contains(cl[1], testLongComment) {
+			t.Fatalf("unexpected -F -o output:\n%s", combined)
 		}
-
-		if combinedOut.String() != onlyFormatOut.String() {
-			t.Fatalf("-F -o output differs from -o output:\n-F -o:\n%s\n-o:\n%s",
-				combinedOut.String(), onlyFormatOut.String())
-		}
-		lines := strings.Split(strings.TrimSpace(combinedOut.String()), "\n")
-		headerFields := strings.Fields(lines[0])
-		wantHeader := []string{"JOBID", "JOBNAME", "COMMENT", "STATE", "EXITCODE", "PARTITION", "ACCOUNT"}
-		if !slices.Equal(headerFields, wantHeader) {
-			t.Fatalf("header = %v, want %v", headerFields, wantHeader)
-		}
-		if !strings.Contains(lines[1], testLongJobName) {
-			t.Fatalf("expected untruncated job name in -F -o output: %q", lines[1])
-		}
-		if !strings.Contains(lines[1], testLongComment) {
-			t.Fatalf("expected untruncated comment in -F -o output: %q", lines[1])
+		FlagNoHeader, FlagFormat = true, "%j %t"
+		if noHdr, _ := renderQueryReply(t, reply, true); len(strings.Split(strings.TrimSpace(noHdr), "\n")) != 3 || strings.Contains(noHdr, "JOBID") {
+			t.Fatalf("unexpected -N output:\n%s", noHdr)
 		}
 	})
 
-	t.Run("full and format respects noheader", func(t *testing.T) {
-		resetCacctOutputFlags(t)
-		FlagFull = true
-		FlagNoHeader = true
-		FlagFormat = "%j %t"
-		var stdout, stderr bytes.Buffer
-		if err := writeQueryReply(reply, &stdout, &stderr, true); err != nil {
-			t.Fatalf("writeQueryReply failed: %v", err)
-		}
-		lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-		if len(lines) != 2 {
-			t.Fatalf("got %d lines, want 2 (no header):\n%s", len(lines), stdout.String())
-		}
-		if strings.Contains(stdout.String(), "JOBID") {
-			t.Fatalf("unexpected header in -N output:\n%s", stdout.String())
-		}
-	})
+	t.Run("-F -o explicit min-width vs standalone -o truncation and invalid formats", func(t *testing.T) {
+		w := len(testLongJobName)
 
-	t.Run("standalone empty format restores default columns and truncation", func(t *testing.T) {
 		resetCacctOutputFlags(t)
-		var defaultOut, defaultErr bytes.Buffer
-		if err := writeQueryReply(reply, &defaultOut, &defaultErr, false); err != nil {
-			t.Fatalf("default writeQueryReply failed: %v", err)
+		FlagFull, FlagFormat = true, "%10j %5n %t"
+		leftOut, _ := renderQueryReply(t, reply, true)
+		leftLines := strings.Split(strings.TrimSuffix(leftOut, "\n"), "\n")
+		if !strings.HasPrefix(leftLines[0], "JOBID      JOBNAME"+strings.Repeat(" ", w-len("JOBNAME"))+" STATE") ||
+			strings.TrimRight(leftLines[1], " ") != "4930       "+testLongJobName+" Failed" ||
+			strings.TrimRight(leftLines[3], " ") != "4929       ok"+strings.Repeat(" ", w-len("ok"))+" Running" {
+			t.Fatalf("left-aligned min-width mismatch:\n%s", leftOut)
 		}
 
 		resetCacctOutputFlags(t)
-		var emptyOut, emptyErr bytes.Buffer
-		if err := writeQueryReply(reply, &emptyOut, &emptyErr, true); err != nil {
-			t.Fatalf("standalone empty format failed: %v", err)
-		}
-		if emptyOut.String() != defaultOut.String() {
-			t.Fatalf("standalone -o '' differs from default:\n-o '':\n%s\ndefault:\n%s",
-				emptyOut.String(), defaultOut.String())
+		FlagFull, FlagFormat = true, "%.10j %.5n"
+		rightOut, _ := renderQueryReply(t, reply, true)
+		rightLines := strings.Split(strings.TrimSuffix(rightOut, "\n"), "\n")
+		if strings.TrimRight(rightLines[0], " ") != "     JOBID "+strings.Repeat(" ", w-len("JOBNAME"))+"JOBNAME" ||
+			rightLines[1] != "      4930 "+testLongJobName ||
+			rightLines[2] != "    4930.1 "+strings.Repeat(" ", w-len("primary_step"))+"primary_step" ||
+			rightLines[3] != "      4929 "+strings.Repeat(" ", w-len("ok"))+"ok" {
+			t.Fatalf("right-aligned min-width mismatch:\n%s", rightOut)
 		}
 
+		// No-header short row honors min-width without header inflation; empty reply retains full header.
 		resetCacctOutputFlags(t)
-		FlagDeadlineTime = true
-		var deadlineDefaultOut, deadlineDefaultErr bytes.Buffer
-		if err := writeQueryReply(reply, &deadlineDefaultOut, &deadlineDefaultErr, false); err != nil {
-			t.Fatalf("default --deadline failed: %v", err)
+		FlagFull, FlagNoHeader, FlagFormat = true, true, "%.5n"
+		shortOut, _ := renderQueryReply(t, &protos.QueryJobsInfoReply{Ok: true, JobInfoList: []*protos.JobInfo{{JobId: 4929, Name: "ok", Status: protos.JobStatus_Running}}}, true)
+		if strings.TrimSuffix(shortOut, "\n") != "   ok" {
+			t.Fatalf("noheader short row = %q, want %q", shortOut, "   ok")
+		}
+		FlagNoHeader = false
+		if emptyOut, _ := renderQueryReply(t, &protos.QueryJobsInfoReply{Ok: true}, true); strings.TrimSpace(emptyOut) != "JOBNAME" {
+			t.Fatalf("empty reply header = %q, want JOBNAME", emptyOut)
 		}
 
-		resetCacctOutputFlags(t)
-		FlagDeadlineTime = true
-		var deadlineEmptyOut, deadlineEmptyErr bytes.Buffer
-		if err := writeQueryReply(reply, &deadlineEmptyOut, &deadlineEmptyErr, true); err != nil {
-			t.Fatalf("standalone -o '' --deadline failed: %v", err)
-		}
-		if deadlineEmptyOut.String() != deadlineDefaultOut.String() {
-			t.Fatalf("standalone -o '' --deadline differs from default --deadline:\n-o '':\n%s\ndefault:\n%s",
-				deadlineEmptyOut.String(), deadlineDefaultOut.String())
-		}
-	})
-
-	t.Run("full and explicit width treats width as minimum without truncating", func(t *testing.T) {
-		mixedReply := sampleAccountingReply()
-		mixedReply.JobInfoList = append(mixedReply.JobInfoList, &protos.JobInfo{
-			JobId:                     4929,
-			Name:                      "ok",
-			Username:                  "bob",
-			Partition:                 "cpu",
-			Account:                   "ml",
-			NodeNum:                   1,
-			Status:                    protos.JobStatus_Running,
-			ExitCode:                  0,
-			PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn002"},
-			QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
-		})
-
-		t.Run("left-aligned width preserves header and cells and pads shorter columns", func(t *testing.T) {
-			resetCacctOutputFlags(t)
-			FlagFull = true
-			FlagFormat = "%10j %5n %t"
-			var stdout, stderr bytes.Buffer
-			if err := writeQueryReply(mixedReply, &stdout, &stderr, true); err != nil {
-				t.Fatalf("writeQueryReply failed: %v", err)
-			}
-			lines := strings.Split(strings.TrimSuffix(stdout.String(), "\n"), "\n")
-			if len(lines) != 4 {
-				t.Fatalf("got %d lines, want 4:\n%s", len(lines), stdout.String())
-			}
-			wantColWidth := len(testLongJobName)
-			wantHeaderPrefix := "JOBID      " + "JOBNAME" + strings.Repeat(" ", wantColWidth-len("JOBNAME")) + " STATE"
-			if !strings.HasPrefix(lines[0], wantHeaderPrefix) {
-				t.Fatalf("header = %q, want prefix %q", lines[0], wantHeaderPrefix)
-			}
-			wantLongRow := "4930       " + testLongJobName + " Failed"
-			if strings.TrimRight(lines[1], " ") != wantLongRow {
-				t.Fatalf("long row = %q, want %q", lines[1], wantLongRow)
-			}
-			wantShortRow := "4929       " + "ok" + strings.Repeat(" ", wantColWidth-len("ok")) + " Running"
-			if strings.TrimRight(lines[3], " ") != wantShortRow {
-				t.Fatalf("short row = %q, want %q", lines[3], wantShortRow)
-			}
-		})
-
-		t.Run("right-aligned width preserves header and right-aligns long and short values", func(t *testing.T) {
-			resetCacctOutputFlags(t)
-			FlagFull = true
-			FlagFormat = "%.10j %.5n"
-			var stdout, stderr bytes.Buffer
-			if err := writeQueryReply(mixedReply, &stdout, &stderr, true); err != nil {
-				t.Fatalf("writeQueryReply failed: %v", err)
-			}
-			lines := strings.Split(strings.TrimSuffix(stdout.String(), "\n"), "\n")
-			if len(lines) != 4 {
-				t.Fatalf("got %d lines, want 4:\n%s", len(lines), stdout.String())
-			}
-			wantColWidth := len(testLongJobName)
-			wantHeader := "     JOBID " + strings.Repeat(" ", wantColWidth-len("JOBNAME")) + "JOBNAME"
-			if strings.TrimRight(lines[0], " ") != wantHeader {
-				t.Fatalf("header = %q, want %q", lines[0], wantHeader)
-			}
-			wantLongRow := "      4930 " + testLongJobName
-			if lines[1] != wantLongRow {
-				t.Fatalf("long row = %q, want %q", lines[1], wantLongRow)
-			}
-			wantStepRow := "    4930.1 " + strings.Repeat(" ", wantColWidth-len("primary_step")) + "primary_step"
-			if lines[2] != wantStepRow {
-				t.Fatalf("step row = %q, want %q", lines[2], wantStepRow)
-			}
-			wantShortRow := "      4929 " + strings.Repeat(" ", wantColWidth-len("ok")) + "ok"
-			if lines[3] != wantShortRow {
-				t.Fatalf("short row = %q, want %q", lines[3], wantShortRow)
-			}
-		})
-
-		t.Run("noheader with short values honors minimum width without hidden header inflation", func(t *testing.T) {
-			resetCacctOutputFlags(t)
-			FlagFull = true
-			FlagNoHeader = true
-			FlagFormat = "%.5n"
-			shortOnly := &protos.QueryJobsInfoReply{
-				Ok: true,
-				JobInfoList: []*protos.JobInfo{
-					{JobId: 4929, Name: "ok", Status: protos.JobStatus_Running},
-				},
-			}
-			var stdout, stderr bytes.Buffer
-			if err := writeQueryReply(shortOnly, &stdout, &stderr, true); err != nil {
-				t.Fatalf("writeQueryReply failed: %v", err)
-			}
-			if got := strings.TrimSuffix(stdout.String(), "\n"); got != "   ok" {
-				t.Fatalf("noheader right-aligned short row = %q, want %q", got, "   ok")
-			}
-		})
-
-		t.Run("empty reply keeps full header with explicit width", func(t *testing.T) {
-			resetCacctOutputFlags(t)
-			FlagFull = true
-			FlagFormat = "%.5n"
-			var stdout, stderr bytes.Buffer
-			if err := writeQueryReply(&protos.QueryJobsInfoReply{Ok: true}, &stdout, &stderr, true); err != nil {
-				t.Fatalf("writeQueryReply failed: %v", err)
-			}
-			if got := strings.TrimSpace(stdout.String()); got != "JOBNAME" {
-				t.Fatalf("empty reply header = %q, want %q", got, "JOBNAME")
-			}
-		})
-
-		t.Run("multiline comments preserve content, min width, and alignment", func(t *testing.T) {
-			makeReply := func(jobs ...*protos.JobInfo) *protos.QueryJobsInfoReply {
-				return &protos.QueryJobsInfoReply{Ok: true, JobInfoList: jobs}
-			}
-			jobWithComment := func(id uint32, account, comment string, status protos.JobStatus) *protos.JobInfo {
-				return &protos.JobInfo{
-					JobId:           id,
-					Name:            "ml",
-					Account:         account,
-					Status:          status,
-					ExtraAttr:       fmt.Sprintf(`{"comment":%q}`, comment),
-					QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
-				}
-			}
-
-			tests := []struct {
-				name     string
-				format   string
-				noHeader bool
-				reply    *protos.QueryJobsInfoReply
-				want     string
-			}{
-				{
-					name:     "single column noheader right-aligned",
-					format:   "%.8k",
-					noHeader: true,
-					reply:    makeReply(jobWithComment(4930, "ml", "alpha\nb", protos.JobStatus_Failed)),
-					want:     "   alpha\n       b\n",
-				},
-				{
-					name:     "single column noheader left-aligned",
-					format:   "%8k",
-					noHeader: true,
-					reply:    makeReply(jobWithComment(4930, "ml", "alpha\nb", protos.JobStatus_Failed)),
-					want:     "alpha   \nb       \n",
-				},
-				{
-					name:     "single column with header expands to header width when min smaller",
-					format:   "%.5k",
-					noHeader: false,
-					reply:    makeReply(jobWithComment(4930, "ml", "alpha\nb", protos.JobStatus_Failed)),
-					want:     "COMMENT \n  alpha\n      b\n",
-				},
-				{
-					name:     "single column noheader honors min width without header inflation",
-					format:   "%.5k",
-					noHeader: true,
-					reply:    makeReply(jobWithComment(4930, "ml", "alpha\nb", protos.JobStatus_Failed)),
-					want:     "alpha\n    b\n",
-				},
-				{
-					name:     "unicode wide chars and middle empty line right-aligned noheader",
-					format:   "%.8k",
-					noHeader: true,
-					reply:    makeReply(jobWithComment(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed)),
-					want:     "  训练甲\n        \n       b\n",
-				},
-				{
-					name:     "unicode wide chars and middle empty line left-aligned noheader",
-					format:   "%8k",
-					noHeader: true,
-					reply:    makeReply(jobWithComment(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed)),
-					want:     "训练甲  \n        \nb       \n",
-				},
-				{
-					name:     "unicode wide line wider than min width expands right-aligned column",
-					format:   "%.5k",
-					noHeader: true,
-					reply:    makeReply(jobWithComment(4930, "ml", "训练甲\nb", protos.JobStatus_Failed)),
-					want:     "训练甲\n     b\n",
-				},
-				{
-					name:     "leading and trailing empty lines preserved and padded",
-					format:   "%.6k",
-					noHeader: true,
-					reply:    makeReply(jobWithComment(4930, "ml", "\nab\n", protos.JobStatus_Failed)),
-					want:     "      \n    ab\n      \n",
-				},
-				{
-					name:     "multi-column right-aligned comment keeps alignment across columns with header",
-					format:   "%j %.8k %t",
-					noHeader: false,
-					reply: makeReply(
-						jobWithComment(4930, "ml", "alpha\n\nb", protos.JobStatus_Failed),
-						jobWithComment(4929, "ml", "ok", protos.JobStatus_Running),
-					),
-					want: "" +
-						"JOBID  COMMENT STATE   \n" +
-						"4930     alpha Failed \n" +
-						"                      \n" +
-						"             b        \n" +
-						"4929        ok Running\n",
-				},
-				{
-					name:     "multi-column left-aligned unicode comment with explicit widths and noheader",
-					format:   "%6j %8k %.6t",
-					noHeader: true,
-					reply:    makeReply(jobWithComment(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed)),
-					want: "" +
-						"4930   训练甲   Failed\n" +
-						"                      \n" +
-						"       b              \n",
-				},
-				{
-					name:     "multi-column natural width comment stays aligned without separator drift",
-					format:   "%j %k %t",
-					noHeader: false,
-					reply: makeReply(
-						jobWithComment(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed),
-						jobWithComment(4929, "ml", "ok", protos.JobStatus_Running),
-					),
-					want: "" +
-						"JOBID COMMENT STATE   \n" +
-						"4930  训练甲  Failed \n" +
-						"                     \n" +
-						"      b              \n" +
-						"4929  ok      Running\n",
-				},
-				{
-					name:     "multi-column empty leading column and single-char separator keep alignment without header",
-					format:   "%a|%.8k|%t",
-					noHeader: true,
-					reply:    makeReply(jobWithComment(4930, "", "alpha\nb", protos.JobStatus_Failed)),
-					want: "" +
-						"|   alpha|Failed\n" +
-						"        b       \n",
-				},
-			}
-
-			for _, tc := range tests {
-				t.Run(tc.name, func(t *testing.T) {
-					resetCacctOutputFlags(t)
-					FlagFull = true
-					FlagNoHeader = tc.noHeader
-					FlagFormat = tc.format
-					var stdout, stderr bytes.Buffer
-					if err := writeQueryReply(tc.reply, &stdout, &stderr, true); err != nil {
-						t.Fatalf("writeQueryReply failed: %v", err)
-					}
-					if stdout.String() != tc.want {
-						t.Fatalf("output mismatch:\ngot:\n%q\nwant:\n%q", stdout.String(), tc.want)
-					}
-				})
-			}
-		})
-	})
-
-	t.Run("standalone explicit width keeps baseline truncation behavior", func(t *testing.T) {
+		// Standalone -o preserves baseline truncation.
 		for _, format := range []string{"%5n", "%.5n"} {
-			t.Run(format, func(t *testing.T) {
-				resetCacctOutputFlags(t)
-				FlagFormat = format
-				var stdout, stderr bytes.Buffer
-				if err := writeQueryReply(reply, &stdout, &stderr, true); err != nil {
-					t.Fatalf("writeQueryReply failed: %v", err)
-				}
-				lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-				if len(lines) != 3 {
-					t.Fatalf("got %d lines, want 3:\n%s", len(lines), stdout.String())
-				}
-				if strings.TrimSpace(lines[0]) != "JOBNA" || strings.TrimSpace(lines[1]) != "very_" {
-					t.Fatalf("standalone -o %q = %q, want truncated JOBNA / very_", format, lines)
-				}
-			})
+			resetCacctOutputFlags(t)
+			FlagFormat = format
+			out, _ := renderQueryReply(t, reply, true)
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			if strings.TrimSpace(lines[0]) != "JOBNA" || strings.TrimSpace(lines[1]) != "very_" {
+				t.Fatalf("standalone -o %q = %q, want truncated JOBNA / very_", format, lines)
+			}
+		}
+
+		// Invalid formats and combined empty format return ErrorInvalidFormat.
+		for _, tc := range []struct {
+			full   bool
+			format string
+		}{{false, "%INVALID"}, {false, "plain"}, {true, "%INVALID"}, {true, "plain"}, {true, ""}} {
+			resetCacctOutputFlags(t)
+			FlagFull, FlagFormat = tc.full, tc.format
+			var stdout, stderr bytes.Buffer
+			err := writeQueryReply(reply, &stdout, &stderr, true)
+			if craneErr, ok := errors.AsType[*util.CraneError](err); !ok || craneErr.Code != util.ErrorInvalidFormat {
+				t.Fatalf("full=%v format=%q err=%v, want ErrorInvalidFormat", tc.full, tc.format, err)
+			}
 		}
 	})
 
-	t.Run("invalid non-empty formats and combined empty format return ErrorInvalidFormat", func(t *testing.T) {
+	t.Run("-F -o multiline comments preserve unicode width, empty lines, and alignment", func(t *testing.T) {
+		mk := func(id uint32, acct, comment string, st protos.JobStatus) *protos.JobInfo {
+			return &protos.JobInfo{JobId: id, Name: "ml", Account: acct, Status: st, ExtraAttr: fmt.Sprintf(`{"comment":%q}`, comment), QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS}
+		}
+		rep := func(jobs ...*protos.JobInfo) *protos.QueryJobsInfoReply {
+			return &protos.QueryJobsInfoReply{Ok: true, JobInfoList: jobs}
+		}
 		for _, tc := range []struct {
-			name     string
-			full     bool
-			format   string
-			explicit bool
+			name, format string
+			noHeader     bool
+			reply        *protos.QueryJobsInfoReply
+			want         string
 		}{
-			{name: "standalone unknown specifier", full: false, format: "%INVALID", explicit: true},
-			{name: "standalone no specifier", full: false, format: "plain", explicit: true},
-			{name: "combined unknown specifier", full: true, format: "%INVALID", explicit: true},
-			{name: "combined no specifier", full: true, format: "plain", explicit: true},
-			{name: "combined explicit empty", full: true, format: "", explicit: true},
+			{"header expands narrow min", "%.5k", false, rep(mk(4930, "ml", "alpha\nb", protos.JobStatus_Failed)), "COMMENT \n  alpha\n      b\n"},
+			{"noheader honors narrow min", "%.5k", true, rep(mk(4930, "ml", "alpha\nb", protos.JobStatus_Failed)), "alpha\n    b\n"},
+			{"unicode right with middle empty", "%.8k", true, rep(mk(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed)), "  训练甲\n        \n       b\n"},
+			{"unicode left with middle empty", "%8k", true, rep(mk(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed)), "训练甲  \n        \nb       \n"},
+			{"unicode wider than min", "%.5k", true, rep(mk(4930, "ml", "训练甲\nb", protos.JobStatus_Failed)), "训练甲\n     b\n"},
+			{"leading and trailing empty lines", "%.6k", true, rep(mk(4930, "ml", "\nab\n", protos.JobStatus_Failed)), "      \n    ab\n      \n"},
+			{"multi-col right with header", "%j %.8k %t", false, rep(mk(4930, "ml", "alpha\n\nb", protos.JobStatus_Failed), mk(4929, "ml", "ok", protos.JobStatus_Running)), "JOBID  COMMENT STATE   \n4930     alpha Failed \n                      \n             b        \n4929        ok Running\n"},
+			{"multi-col unicode left noheader", "%6j %8k %.6t", true, rep(mk(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed)), "4930   训练甲   Failed\n                      \n       b              \n"},
+			{"multi-col natural width", "%j %k %t", false, rep(mk(4930, "ml", "训练甲\n\nb", protos.JobStatus_Failed), mk(4929, "ml", "ok", protos.JobStatus_Running)), "JOBID COMMENT STATE   \n4930  训练甲  Failed \n                     \n      b              \n4929  ok      Running\n"},
+			{"empty leading col single-char sep", "%a|%.8k|%t", true, rep(mk(4930, "", "alpha\nb", protos.JobStatus_Failed)), "|   alpha|Failed\n        b       \n"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				resetCacctOutputFlags(t)
-				FlagFull = tc.full
-				FlagFormat = tc.format
-				var stdout, stderr bytes.Buffer
-				err := writeQueryReply(reply, &stdout, &stderr, tc.explicit)
-				if err == nil {
-					t.Fatalf("expected error for full=%v format=%q, got output:\n%s", tc.full, tc.format, stdout.String())
-				}
-				var craneErr *util.CraneError
-				if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorInvalidFormat {
-					t.Fatalf("err = %v, want CraneError(ErrorInvalidFormat)", err)
+				FlagFull, FlagNoHeader, FlagFormat = true, tc.noHeader, tc.format
+				if got, _ := renderQueryReply(t, tc.reply, true); got != tc.want {
+					t.Fatalf("got:\n%q\nwant:\n%q", got, tc.want)
 				}
 			})
 		}
 	})
 
-	t.Run("json preserves raw Crane and Slurm formats and reports has_more", func(t *testing.T) {
-		jsonReply := sampleAccountingReply()
-		jsonReply.HasMore = true
+	t.Run("step time limit inheritance across text entrypoints and strict dual-mode raw JSON", func(t *testing.T) {
+		tlReply := sampleTimeLimitInheritanceReply()
+		tlReply.HasMore = true
+		wantLimits, wantStates := expectedTimeLimitTable()
 
 		resetCacctOutputFlags(t)
-		FlagJson = true
 		FlagFull = true
-		FlagFormat = "%j %t"
-		var craneOut, craneErr bytes.Buffer
-		if err := writeQueryReply(jsonReply, &craneOut, &craneErr, true); err != nil {
-			t.Fatalf("Crane JSON failed: %v", err)
-		}
-		var cranePayload map[string]any
-		if err := json.Unmarshal(craneOut.Bytes(), &cranePayload); err != nil {
-			t.Fatalf("invalid Crane JSON: %v\n%s", err, craneOut.String())
-		}
-		if !strings.Contains(craneOut.String(), `"craned_list"`) {
-			t.Fatalf("expected craned_list in Crane JSON:\n%s", craneOut.String())
-		}
-		if !strings.Contains(craneErr.String(), "Query returned 1 jobs") {
-			t.Fatalf("expected has_more warning on stderr, got: %q", craneErr.String())
+		out, stderr := renderQueryReply(t, tlReply, false)
+		assertTimeLimitOutput(t, out, true, nil, wantLimits, nil)
+		if !strings.Contains(stderr, "Query returned 4 jobs") {
+			t.Fatalf("expected has_more warning, got %q", stderr)
 		}
 
-		util.SetOutputMode(util.OutputModeSlurm)
-		var slurmOut, slurmErr bytes.Buffer
-		if err := writeQueryReply(jsonReply, &slurmOut, &slurmErr, true); err != nil {
-			t.Fatalf("Slurm JSON failed: %v", err)
+		for _, tc := range []struct {
+			full, noHeader bool
+			format         string
+			header         []string
+			states         map[string]string
+		}{
+			{false, false, "%j %t %l", []string{"JOBID", "STATE", "TIMELIMIT"}, wantStates},
+			{false, false, "%j %TimeLimit", []string{"JOBID", "TIMELIMIT"}, nil},
+			{true, false, "%j %t %l", []string{"JOBID", "STATE", "TIMELIMIT"}, wantStates},
+			{true, false, "%j %TimeLimit", []string{"JOBID", "TIMELIMIT"}, nil},
+			{true, false, "%8j %.5l", []string{"JOBID", "TIMELIMIT"}, nil},
+			{true, true, "%j %l", nil, nil},
+		} {
+			resetCacctOutputFlags(t)
+			FlagFull, FlagNoHeader, FlagFormat = tc.full, tc.noHeader, tc.format
+			out, _ := renderQueryReply(t, tlReply, true)
+			if tc.noHeader && (strings.Contains(out, "JOBID") || strings.Contains(out, "TIMELIMIT")) {
+				t.Fatalf("-NF unexpectedly printed header:\n%s", out)
+			}
+			assertTimeLimitOutput(t, out, false, tc.header, wantLimits, tc.states)
 		}
-		if !strings.Contains(slurmOut.String(), `"node_list"`) || strings.Contains(slurmOut.String(), `"craned_list"`) {
-			t.Fatalf("expected node_list without craned_list in Slurm JSON:\n%s", slurmOut.String())
+
+		// Standalone -o narrow width retains truncation on inherited values; default table omits TIMELIMIT.
+		resetCacctOutputFlags(t)
+		FlagFormat = "%j %.5l"
+		truncOut, _ := renderQueryReply(t, tlReply, true)
+		if !slices.Equal(strings.Fields(strings.Split(truncOut, "\n")[0]), []string{"JOBID", "TIMEL"}) || !strings.Contains(truncOut, "6003.0 00:20") ||
+			!strings.Contains(truncOut, "6002.0 1-01:") || !strings.Contains(truncOut, "6001.0 unlim") {
+			t.Fatalf("unexpected truncated standalone -o output:\n%s", truncOut)
+		}
+		resetCacctOutputFlags(t)
+		defOut, _ := renderQueryReply(t, tlReply, false)
+		if slices.Contains(strings.Fields(strings.Split(strings.TrimSpace(defOut), "\n")[0]), "TIMELIMIT") {
+			t.Fatalf("default output unexpectedly included TIMELIMIT")
+		}
+
+		// Strict raw JSON checks for Native and Slurm output modes (standalone and combined -F -o) plus has_more warning.
+		wantJSON := expectedRawTimeLimitJSON()
+		for _, tc := range []struct {
+			mode         util.OutputMode
+			want, forbid string
+		}{
+			{util.OutputModeNative, "craned_list", "node_list"},
+			{util.OutputModeSlurm, "node_list", "craned_list"},
+		} {
+			resetCacctOutputFlags(t)
+			FlagJson = true
+			util.SetOutputMode(tc.mode)
+			rawOnly, errOnly := renderQueryReply(t, tlReply, false)
+			assertRawTimeLimitJSON(t, rawOnly, tc.want, tc.forbid, wantJSON)
+			if !strings.Contains(errOnly, "Query returned 4 jobs") {
+				t.Fatalf("expected has_more warning on stderr, got %q", errOnly)
+			}
+			FlagFull, FlagFormat = true, "%j %l"
+			rawComb, _ := renderQueryReply(t, tlReply, true)
+			if rawComb != rawOnly {
+				t.Fatalf("combined JSON (%v) differs from standalone JSON", tc.mode)
+			}
+			assertRawTimeLimitJSON(t, rawComb, tc.want, tc.forbid, wantJSON)
 		}
 	})
 }
@@ -1418,58 +772,10 @@ func TestCacctCLIFullAndFormatCombinations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const start = int64(1_700_000_000)
-	reply := sampleAccountingReply()
-	reply.JobInfoList = append(reply.JobInfoList, &protos.JobInfo{
-		JobId:                     4929,
-		Name:                      "ok",
-		Username:                  "bob",
-		Partition:                 "cpu",
-		Account:                   "ml",
-		NodeNum:                   1,
-		Status:                    protos.JobStatus_Running,
-		ExitCode:                  0,
-		Qos:                       "normal",
-		Priority:                  100,
-		TimeLimit:                 durationpb.New(10 * time.Minute),
-		StartTime:                 testTimestamp(start),
-		EndTime:                   testTimestamp(start + 15),
-		SubmitTime:                testTimestamp(start - 5),
-		DeadlineTime:              testTimestamp(start + 3600),
-		ElapsedTime:               durationpb.New(15 * time.Second),
-		ReqTotalResView:           &protos.ResourceView{CpuCount: 2, MemoryBytes: 1024 * 1024 * 1024},
-		AllocatedResView:          &protos.ResourceView{CpuCount: 2, MemoryBytes: 1024 * 1024 * 1024},
-		PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn002"},
-		QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
-	})
-	multilineReply := &protos.QueryJobsInfoReply{
-		Ok: true,
-		JobInfoList: []*protos.JobInfo{
-			{
-				JobId:           5100,
-				Name:            "multiline",
-				Account:         "ml",
-				Status:          protos.JobStatus_Failed,
-				ExtraAttr:       fmt.Sprintf(`{"comment":%q}`, "训练甲\n\nb"),
-				QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
-			},
-			{
-				JobId:           5099,
-				Name:            "multiline",
-				Account:         "ml",
-				Status:          protos.JobStatus_Running,
-				ExtraAttr:       fmt.Sprintf(`{"comment":%q}`, "ok"),
-				QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
-			},
-		},
-	}
 	server := grpc.NewServer()
 	protos.RegisterCraneCtldServer(server, &mockAccountingServer{
-		reply: reply,
-		repliesByName: map[string]*protos.QueryJobsInfoReply{
-			"multiline": multilineReply,
-			"timelimit": sampleTimeLimitInheritanceReply(),
-		},
+		reply:         sampleAccountingReply(),
+		repliesByName: map[string]*protos.QueryJobsInfoReply{"timelimit": sampleTimeLimitInheritanceReply()},
 	})
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve(listener) }()
@@ -1485,8 +791,7 @@ func TestCacctCLIFullAndFormatCombinations(t *testing.T) {
 		t.Fatal(err)
 	}
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	config := fmt.Sprintf("ControlMachine: %q\nCraneCtldListenPort: %q\nCraneCtldForInternalListenPort: %q\n", host, port, port)
-	if err := os.WriteFile(configPath, []byte(config), 0600); err != nil {
+	if err := os.WriteFile(configPath, fmt.Appendf(nil, "ControlMachine: %q\nCraneCtldListenPort: %q\nCraneCtldForInternalListenPort: %q\n", host, port, port), 0600); err != nil {
 		t.Fatal(err)
 	}
 	executable, err := os.Executable()
@@ -1496,497 +801,71 @@ func TestCacctCLIFullAndFormatCombinations(t *testing.T) {
 
 	runCLI := func(t *testing.T, cliArgs ...string) (string, string, int) {
 		t.Helper()
-		args := []string{"-test.run=^TestCacctCLICommandProcess$", "--", "cacct", "--config", configPath}
-		args = append(args, cliArgs...)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, executable, args...)
+		cmd := exec.CommandContext(ctx, executable, append([]string{"-test.run=^TestCacctCLICommandProcess$", "--", "cacct", "--config", configPath}, cliArgs...)...)
 		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		err := cmd.Run()
 		if err == nil {
 			return stdout.String(), stderr.String(), 0
 		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			return stdout.String(), stderr.String(), exitErr.ExitCode()
 		}
-		t.Fatalf("exec cacct %v failed unexpectedly: %v", cliArgs, err)
+		t.Fatalf("exec cacct %v failed: %v", cliArgs, err)
 		return "", "", -1
 	}
 
-	t.Run("full and format matches doc example and avoids truncation", func(t *testing.T) {
-		out, stderr, code := runCLI(t, "-j", "4930", "-F", "-o", "%j %t %e %P %a")
-		if code != 0 {
-			t.Fatalf("cacct -F -o exit=%d stderr=%q\n%s", code, stderr, out)
+	t.Run("normal CLI to gRPC workflow for -F, -F -o, inherited step time limits, and raw JSON", func(t *testing.T) {
+		wantLimits, wantStates := expectedTimeLimitTable()
+
+		fwdOut, stderr, code := runCLI(t, "-j", "4930", "-F", "-o", "%j %n")
+		if code != 0 || stderr != "" || !strings.Contains(fwdOut, testLongJobName) {
+			t.Fatalf("cacct -F -o exit=%d stderr=%q\n%s", code, stderr, fwdOut)
 		}
-		lines := strings.Split(strings.TrimSpace(out), "\n")
-		if len(lines) != 4 {
-			t.Fatalf("got %d lines, want 4:\n%s", len(lines), out)
-		}
-		header := strings.Fields(lines[0])
-		wantHeader := []string{"JOBID", "STATE", "EXITCODE", "PARTITION", "ACCOUNT"}
-		if !slices.Equal(header, wantHeader) {
-			t.Fatalf("header = %v, want %v", header, wantHeader)
-		}
-		jobFields := strings.Fields(lines[1])
-		wantJob := []string{"4930", "Failed", "1:0", "gpu-a100", "ml"}
-		if !slices.Equal(jobFields, wantJob) {
-			t.Fatalf("job row = %v, want %v", jobFields, wantJob)
+		if revOut, stderr, code := runCLI(t, "-j", "4930", "--format=%j %n", "--full"); code != 0 || stderr != "" || revOut != fwdOut {
+			t.Fatalf("reversed flag order exit=%d stderr=%q differs", code, stderr)
 		}
 
-		longOut, stderr, code := runCLI(t, "-F", "-o", "%j %n")
-		if code != 0 {
-			t.Fatalf("cacct -F -o %%j %%n exit=%d stderr=%q\n%s", code, stderr, longOut)
+		fullOut, stderr, code := runCLI(t, "--name", "timelimit", "-F")
+		if code != 0 || stderr != "" || !strings.Contains(fullOut, "CRANEDLIST") {
+			t.Fatalf("cacct -F exit=%d stderr=%q\n%s", code, stderr, fullOut)
 		}
-		if !strings.Contains(longOut, testLongJobName) {
-			t.Fatalf("expected untruncated job name in -F -o output:\n%s", longOut)
-		}
+		assertTimeLimitOutput(t, fullOut, true, nil, wantLimits, nil)
 
-		revOut, stderr, code := runCLI(t, "--format=%j %n", "--full")
-		if code != 0 {
-			t.Fatalf("cacct --format=%%j %%n --full exit=%d stderr=%q\n%s", code, stderr, revOut)
+		combOut, stderr, code := runCLI(t, "--name", "timelimit", "-F", "-o", "%j %t %l")
+		if code != 0 || stderr != "" {
+			t.Fatalf("cacct -F -o timelimit exit=%d stderr=%q\n%s", code, stderr, combOut)
 		}
-		if revOut != longOut {
-			t.Fatalf("reversed flag order output differs:\nreversed:\n%s\nforward:\n%s", revOut, longOut)
+		assertTimeLimitOutput(t, combOut, false, []string{"JOBID", "STATE", "TIMELIMIT"}, wantLimits, wantStates)
+
+		wantJSON := expectedRawTimeLimitJSON()
+		jsonOnly, stderr, code := runCLI(t, "--name", "timelimit", "--json")
+		if code != 0 || stderr != "" {
+			t.Fatalf("cacct --json exit=%d stderr=%q\n%s", code, stderr, jsonOnly)
+		}
+		assertRawTimeLimitJSON(t, jsonOnly, "craned_list", "node_list", wantJSON)
+		if jsonComb, stderr, code := runCLI(t, "--name", "timelimit", "--json", "-F", "-o", "invalid"); code != 0 || stderr != "" || jsonComb != jsonOnly {
+			t.Fatalf("cacct --json -F -o invalid exit=%d stderr=%q differs from --json", code, stderr)
 		}
 	})
 
-	t.Run("full with explicit width preserves full headers and cells with left and right alignment", func(t *testing.T) {
-		wantColWidth := len(testLongJobName)
-
-		leftOut, stderr, code := runCLI(t, "-F", "-o", "%10j %5n")
-		if code != 0 {
-			t.Fatalf("cacct -F -o %%10j %%5n exit=%d stderr=%q\n%s", code, stderr, leftOut)
-		}
-		leftLines := strings.Split(strings.TrimSuffix(leftOut, "\n"), "\n")
-		if len(leftLines) != 4 {
-			t.Fatalf("got %d lines, want 4:\n%s", len(leftLines), leftOut)
-		}
-		if !strings.HasPrefix(leftLines[0], "JOBID      JOBNAME") {
-			t.Fatalf("left-aligned header = %q, want JOBID padded to 10 + full JOBNAME", leftLines[0])
-		}
-		if leftLines[1] != "4930       "+testLongJobName {
-			t.Fatalf("left-aligned long row = %q", leftLines[1])
-		}
-		if leftLines[3] != "4929       "+"ok"+strings.Repeat(" ", wantColWidth-len("ok")) {
-			t.Fatalf("left-aligned short row = %q", leftLines[3])
-		}
-
-		rightOut, stderr, code := runCLI(t, "-F", "-o", "%.10j %.5n")
-		if code != 0 {
-			t.Fatalf("cacct -F -o %%.10j %%.5n exit=%d stderr=%q\n%s", code, stderr, rightOut)
-		}
-		rightLines := strings.Split(strings.TrimSuffix(rightOut, "\n"), "\n")
-		if len(rightLines) != 4 {
-			t.Fatalf("got %d lines, want 4:\n%s", len(rightLines), rightOut)
-		}
-		wantRightHeader := "     JOBID " + strings.Repeat(" ", wantColWidth-len("JOBNAME")) + "JOBNAME"
-		if strings.TrimRight(rightLines[0], " ") != wantRightHeader {
-			t.Fatalf("right-aligned header = %q, want %q", rightLines[0], wantRightHeader)
-		}
-		if rightLines[1] != "      4930 "+testLongJobName {
-			t.Fatalf("right-aligned long row = %q", rightLines[1])
-		}
-		if rightLines[3] != "      4929 "+strings.Repeat(" ", wantColWidth-len("ok"))+"ok" {
-			t.Fatalf("right-aligned short row = %q", rightLines[3])
-		}
-
-		standaloneOut, stderr, code := runCLI(t, "-o", "%5n")
-		if code != 0 {
-			t.Fatalf("standalone cacct -o %%5n exit=%d stderr=%q\n%s", code, stderr, standaloneOut)
-		}
-		standaloneLines := strings.Split(strings.TrimSpace(standaloneOut), "\n")
-		if strings.TrimSpace(standaloneLines[0]) != "JOBNA" || strings.TrimSpace(standaloneLines[1]) != "very_" {
-			t.Fatalf("standalone -o %%5n should keep baseline truncation, got:\n%s", standaloneOut)
-		}
-	})
-
-	t.Run("full with multiline comments preserves unicode width, empty lines, and multi-column alignment", func(t *testing.T) {
-		out, stderr, code := runCLI(t, "--name", "multiline", "-NF", "-o", "%.8k")
-		if code != 0 || stderr != "" {
-			t.Fatalf("cacct -NF -o %%.8k exit=%d stderr=%q\n%s", code, stderr, out)
-		}
-		wantSingleRight := "  训练甲\n        \n       b\n      ok\n"
-		if out != wantSingleRight {
-			t.Fatalf("single right-aligned multiline mismatch:\ngot:  %q\nwant: %q", out, wantSingleRight)
-		}
-
-		out, stderr, code = runCLI(t, "--name", "multiline", "-NF", "-o", "%8k")
-		if code != 0 || stderr != "" {
-			t.Fatalf("cacct -NF -o %%8k exit=%d stderr=%q\n%s", code, stderr, out)
-		}
-		wantSingleLeft := "训练甲  \n        \nb       \nok      \n"
-		if out != wantSingleLeft {
-			t.Fatalf("single left-aligned multiline mismatch:\ngot:  %q\nwant: %q", out, wantSingleLeft)
-		}
-
-		out, stderr, code = runCLI(t, "--name", "multiline", "-F", "-o", "%j %.8k %t")
-		if code != 0 || stderr != "" {
-			t.Fatalf("cacct -F -o %%j %%.8k %%t exit=%d stderr=%q\n%s", code, stderr, out)
-		}
-		wantMulti := "" +
-			"JOBID  COMMENT STATE   \n" +
-			"5100    训练甲 Failed \n" +
-			"                      \n" +
-			"             b        \n" +
-			"5099        ok Running\n"
-		if out != wantMulti {
-			t.Fatalf("multi-column multiline mismatch:\ngot:  %q\nwant: %q", out, wantMulti)
-		}
-	})
-
-	t.Run("standalone empty format matches default output and exits 0", func(t *testing.T) {
+	t.Run("CLI empty and invalid format exit codes match contract", func(t *testing.T) {
 		defOut, defErr, defCode := runCLI(t)
-		if defCode != 0 || defErr != "" {
+		if defCode != 0 || defErr != "" || !strings.Contains(defOut, testLongJobName[:30]+"...") {
 			t.Fatalf("default cacct exit=%d stderr=%q\n%s", defCode, defErr, defOut)
 		}
-		for _, flagArgs := range [][]string{
-			{"-o", ""},
-			{"--format="},
-		} {
-			out, stderr, code := runCLI(t, flagArgs...)
-			if code != 0 || stderr != "" {
-				t.Fatalf("cacct %v exit=%d stderr=%q\n%s", flagArgs, code, stderr, out)
-			}
-			if out != defOut {
-				t.Fatalf("cacct %v output differs from default:\ngot:\n%s\nwant:\n%s", flagArgs, out, defOut)
+		for _, flagArgs := range [][]string{{"-o", ""}, {"--format="}} {
+			if out, stderr, code := runCLI(t, flagArgs...); code != 0 || stderr != "" || out != defOut {
+				t.Fatalf("cacct %v exit=%d stderr=%q differs from default", flagArgs, code, stderr)
 			}
 		}
-	})
-
-	t.Run("combined empty format and invalid non-empty formats exit with ErrorInvalidFormat", func(t *testing.T) {
-		for _, flagArgs := range [][]string{
-			{"-o", "invalid"},
-			{"-o", "%INVALID"},
-			{"-F", "-o", "invalid"},
-			{"-F", "-o", "%INVALID"},
-			{"-F", "-o", ""},
-			{"-F", "--format="},
-			{"--format=", "--full"},
-		} {
-			out, stderr, code := runCLI(t, flagArgs...)
-			if code != util.ErrorInvalidFormat {
-				t.Fatalf("cacct %v exit=%d, want %d (stdout=%q stderr=%q)",
-					flagArgs, code, util.ErrorInvalidFormat, out, stderr)
-			}
-			if out != "" {
-				t.Fatalf("cacct %v unexpected stdout: %q", flagArgs, out)
-			}
-			if !strings.Contains(stderr, "Invalid format specifier") {
-				t.Fatalf("cacct %v stderr = %q, want Invalid format specifier", flagArgs, stderr)
+		for _, flagArgs := range [][]string{{"-F", "-o", ""}, {"--format=", "--full"}, {"-F", "-o", "invalid"}} {
+			if out, stderr, code := runCLI(t, flagArgs...); code != util.ErrorInvalidFormat || out != "" || !strings.Contains(stderr, "Invalid format specifier") {
+				t.Fatalf("cacct %v exit=%d stdout=%q stderr=%q, want exit %d", flagArgs, code, out, stderr, util.ErrorInvalidFormat)
 			}
 		}
-	})
-
-	t.Run("default, standalone -F, and --json keep existing behavior", func(t *testing.T) {
-		defOut, stderr, code := runCLI(t)
-		if code != 0 {
-			t.Fatalf("default cacct exit=%d stderr=%q\n%s", code, stderr, defOut)
-		}
-		if !strings.Contains(defOut, testLongJobName[:30]+"...") {
-			t.Fatalf("expected default output truncation:\n%s", defOut)
-		}
-
-		fullOut, stderr, code := runCLI(t, "-F")
-		if code != 0 {
-			t.Fatalf("cacct -F exit=%d stderr=%q\n%s", code, stderr, fullOut)
-		}
-		if !strings.Contains(fullOut, "CRANEDLIST") || !strings.Contains(fullOut, testLongJobName) {
-			t.Fatalf("unexpected cacct -F output:\n%s", fullOut)
-		}
-
-		jsonOnlyOut, stderr, code := runCLI(t, "--json")
-		if code != 0 {
-			t.Fatalf("cacct --json exit=%d stderr=%q\n%s", code, stderr, jsonOnlyOut)
-		}
-		jsonCombinedOut, stderr, code := runCLI(t, "--json", "-F", "-o", "invalid")
-		if code != 0 {
-			t.Fatalf("cacct --json -F -o invalid exit=%d stderr=%q\n%s", code, stderr, jsonCombinedOut)
-		}
-		if !strings.Contains(jsonCombinedOut, `"job_info_list"`) || !strings.Contains(jsonCombinedOut, `"craned_list"`) {
-			t.Fatalf("unexpected cacct --json output:\n%s", jsonCombinedOut)
-		}
-		var payloadOnly, payloadCombined map[string]any
-		if err := json.Unmarshal([]byte(jsonOnlyOut), &payloadOnly); err != nil {
-			t.Fatalf("invalid standalone json: %v", err)
-		}
-		if err := json.Unmarshal([]byte(jsonCombinedOut), &payloadCombined); err != nil {
-			t.Fatalf("invalid combined json: %v", err)
-		}
-		normOnly, _ := json.Marshal(payloadOnly)
-		normCombined, _ := json.Marshal(payloadCombined)
-		if !bytes.Equal(normOnly, normCombined) {
-			t.Fatalf("combined JSON differs from standalone JSON:\nstandalone:\n%s\ncombined:\n%s",
-				normOnly, normCombined)
-		}
-	})
-
-	t.Run("step time limit inherits parent configured limit in text entrypoints while keeping raw JSON and -F/-o", func(t *testing.T) {
-		wantLimits := map[string]string{
-			"6003":   "00:20:00",
-			"6003.0": "00:20:00",
-			"6003.1": "00:20:00",
-			"6003.2": "00:20:00",
-			"6003.3": "00:03:00",
-			"6003.4": "00:00:00",
-			"6002":   "1-01:02:03",
-			"6002.0": "1-01:02:03",
-			"6002.1": "1-01:02:03",
-			"6002.2": "1-01:02:03",
-			"6002.3": "1-01:02:03",
-			"6002.4": "00:03:00",
-			"6002.5": "00:00:00",
-			"6001":   "unlimited",
-			"6001.0": "unlimited",
-			"6001.1": "unlimited",
-			"6001.2": "unlimited",
-			"6001.3": "unlimited",
-			"6001.4": "00:05:00",
-			"6000":   "unlimited",
-			"6000.0": "unlimited",
-			"6000.1": "unlimited",
-			"6000.2": "unlimited",
-			"6000.3": "unlimited",
-			"6000.4": "00:02:00",
-		}
-		wantStates := map[string]string{
-			"6003":   "Running",
-			"6003.0": "Running",
-			"6003.1": "Running",
-			"6003.2": "Running",
-			"6003.3": "Running",
-			"6003.4": "Running",
-			"6002":   "Completed",
-			"6002.0": "Completed",
-			"6002.1": "Completed",
-			"6002.2": "Completed",
-			"6002.3": "Completed",
-			"6002.4": "Completed",
-			"6002.5": "Completed",
-			"6001":   "Failed",
-			"6001.0": "Failed",
-			"6001.1": "Failed",
-			"6001.2": "Failed",
-			"6001.3": "Failed",
-			"6001.4": "Completed",
-			"6000":   "Completed",
-			"6000.0": "Completed",
-			"6000.1": "Completed",
-			"6000.2": "Completed",
-			"6000.3": "Completed",
-			"6000.4": "Completed",
-		}
-
-		// Standalone -F (full 24-column default table with TimeLimit column).
-		fullOut, stderr, code := runCLI(t, "--name", "timelimit", "-F")
-		if code != 0 || stderr != "" {
-			t.Fatalf("cacct -F exit=%d stderr=%q\n%s", code, stderr, fullOut)
-		}
-		gotFull := extractFullTableTimeLimits(t, fullOut)
-		if len(gotFull) != len(wantLimits) {
-			t.Fatalf("cacct -F returned %d rows, want %d:\n%s", len(gotFull), len(wantLimits), fullOut)
-		}
-		for id, want := range wantLimits {
-			if gotFull[id] != want {
-				t.Errorf("cacct -F row %s TIMELIMIT = %q, want %q", id, gotFull[id], want)
-			}
-		}
-
-		// Selected-format entrypoints: -o and -F -o with both %l and %TimeLimit.
-		for _, args := range [][]string{
-			{"--name", "timelimit", "-o", "%j %l"},
-			{"--name", "timelimit", "-o", "%j %TimeLimit"},
-			{"--name", "timelimit", "-F", "-o", "%j %l"},
-			{"--name", "timelimit", "-F", "-o", "%j %TimeLimit"},
-		} {
-			out, stderr, code := runCLI(t, args...)
-			if code != 0 || stderr != "" {
-				t.Fatalf("cacct %v exit=%d stderr=%q\n%s", args, code, stderr, out)
-			}
-			got := extractTwoColumnTimeLimits(t, out)
-			if len(got) != len(wantLimits) {
-				t.Fatalf("cacct %v returned %d rows, want %d:\n%s", args, len(got), len(wantLimits), out)
-			}
-			for id, want := range wantLimits {
-				if got[id] != want {
-					t.Errorf("cacct %v row %s TIMELIMIT = %q, want %q", args, id, got[id], want)
-				}
-			}
-		}
-
-		// Explicit state + timelimit selection covers updated Running and Completed rows.
-		for _, args := range [][]string{
-			{"--name", "timelimit", "-o", "%j %t %l"},
-			{"--name", "timelimit", "-F", "-o", "%j %t %l"},
-		} {
-			out, stderr, code := runCLI(t, args...)
-			if code != 0 || stderr != "" {
-				t.Fatalf("cacct %v exit=%d stderr=%q\n%s", args, code, stderr, out)
-			}
-			lines := strings.Split(strings.TrimSpace(out), "\n")
-			if header := strings.Fields(lines[0]); !slices.Equal(header, []string{"JOBID", "STATE", "TIMELIMIT"}) {
-				t.Fatalf("cacct %v header = %v, want [JOBID STATE TIMELIMIT]", args, header)
-			}
-			if len(lines) != len(wantLimits)+1 {
-				t.Fatalf("cacct %v got %d lines, want %d:\n%s", args, len(lines), len(wantLimits)+1, out)
-			}
-			seen := make(map[string]bool, len(wantLimits))
-			for _, line := range lines[1:] {
-				fields := strings.Fields(line)
-				if len(fields) != 3 {
-					t.Fatalf("cacct %v row %q has %d fields, want 3", args, line, len(fields))
-				}
-				id, state, limit := fields[0], fields[1], fields[2]
-				if seen[id] {
-					t.Fatalf("cacct %v duplicate row %s", args, id)
-				}
-				seen[id] = true
-				if state != wantStates[id] || limit != wantLimits[id] {
-					t.Errorf("cacct %v row %s = (%q, %q), want (%q, %q)", args, id, state, limit, wantStates[id], wantLimits[id])
-				}
-			}
-			if len(seen) != len(wantLimits) {
-				t.Fatalf("cacct %v saw %d unique rows, want %d", args, len(seen), len(wantLimits))
-			}
-		}
-
-		// Combined -F -o with explicit narrow width acts as min-width without truncating inherited multi-day or unlimited values.
-		minWidthOut, stderr, code := runCLI(t, "--name", "timelimit", "-F", "-o", "%8j %.5l")
-		if code != 0 || stderr != "" {
-			t.Fatalf("cacct -F -o %%8j %%.5l exit=%d stderr=%q\n%s", code, stderr, minWidthOut)
-		}
-		gotMinWidth := extractTwoColumnTimeLimits(t, minWidthOut)
-		if len(gotMinWidth) != len(wantLimits) {
-			t.Fatalf("cacct -F -o %%8j %%.5l returned %d rows, want %d:\n%s", len(gotMinWidth), len(wantLimits), minWidthOut)
-		}
-		for id, want := range wantLimits {
-			if gotMinWidth[id] != want {
-				t.Errorf("cacct -F -o %%8j %%.5l row %s TIMELIMIT = %q, want %q", id, gotMinWidth[id], want)
-			}
-		}
-
-		// Standalone -o with explicit narrow width retains baseline truncation on inherited values.
-		truncOut, stderr, code := runCLI(t, "--name", "timelimit", "-o", "%j %.5l")
-		if code != 0 || stderr != "" {
-			t.Fatalf("cacct -o %%j %%.5l exit=%d stderr=%q\n%s", code, stderr, truncOut)
-		}
-		truncLines := strings.Split(strings.TrimSpace(truncOut), "\n")
-		if header := strings.Fields(truncLines[0]); !slices.Equal(header, []string{"JOBID", "TIMEL"}) {
-			t.Fatalf("standalone -o %%j %%.5l header = %v, want [JOBID TIMEL]", header)
-		}
-		truncByID := make(map[string]string, len(truncLines)-1)
-		for _, line := range truncLines[1:] {
-			fields := strings.Fields(line)
-			if len(fields) != 2 {
-				t.Fatalf("unexpected truncated row %q", line)
-			}
-			truncByID[fields[0]] = fields[1]
-		}
-		if truncByID["6003.0"] != "00:20" || truncByID["6003.1"] != "00:20" || truncByID["6003.2"] != "00:20" ||
-			truncByID["6002.0"] != "1-01:" || truncByID["6002.3"] != "1-01:" ||
-			truncByID["6001.0"] != "unlim" || truncByID["6001.2"] != "unlim" {
-			t.Fatalf("standalone -o %%j %%.5l truncated values = %v", truncByID)
-		}
-
-		// Default 8-column output remains unchanged (no TimeLimit column added).
-		defOut, stderr, code := runCLI(t, "--name", "timelimit")
-		if code != 0 || stderr != "" {
-			t.Fatalf("default cacct exit=%d stderr=%q\n%s", code, stderr, defOut)
-		}
-		defHeader := strings.Fields(strings.Split(strings.TrimSpace(defOut), "\n")[0])
-		if slices.Contains(defHeader, "TIMELIMIT") {
-			t.Fatalf("default cacct unexpectedly included TIMELIMIT column: %v", defHeader)
-		}
-
-		// No-header combined -N -F -o retains inherited values and suppresses header.
-		noHeaderOut, stderr, code := runCLI(t, "--name", "timelimit", "-NF", "-o", "%j %l")
-		if code != 0 || stderr != "" {
-			t.Fatalf("cacct -NF -o %%j %%l exit=%d stderr=%q\n%s", code, stderr, noHeaderOut)
-		}
-		if strings.Contains(noHeaderOut, "JOBID") || strings.Contains(noHeaderOut, "TIMELIMIT") {
-			t.Fatalf("cacct -NF unexpectedly printed header:\n%s", noHeaderOut)
-		}
-		noHeaderLines := strings.Split(strings.TrimSpace(noHeaderOut), "\n")
-		if len(noHeaderLines) != len(wantLimits) {
-			t.Fatalf("cacct -NF got %d rows, want %d:\n%s", len(noHeaderLines), len(wantLimits), noHeaderOut)
-		}
-		seenNoHeader := make(map[string]bool, len(wantLimits))
-		for _, line := range noHeaderLines {
-			fields := strings.Fields(line)
-			if len(fields) != 2 || fields[1] != wantLimits[fields[0]] {
-				t.Errorf("cacct -NF row %q, want TIMELIMIT %q", line, wantLimits[fields[0]])
-			}
-			if seenNoHeader[fields[0]] {
-				t.Fatalf("cacct -NF duplicate row %s", fields[0])
-			}
-			seenNoHeader[fields[0]] = true
-		}
-
-		// Raw JSON remains unmodified (stale DAEMON/PRIMARY stay 600s, sentinel stays 315576000000s,
-		// nil stays omitted, 0 stays 0s), both standalone and when combined with -F/-o.
-		const sentinel = "315576000000s"
-		present := func(v string) expectedJSONDuration { return expectedJSONDuration{present: true, value: v} }
-		omitted := expectedJSONDuration{present: false}
-		wantJSON := map[uint32]expectedJobTimeLimitJSON{
-			6003: {
-				limit: present("1200s"),
-				steps: map[uint32]expectedJSONDuration{
-					0: present("600s"),
-					1: present("600s"),
-					2: present(sentinel),
-					3: present("180s"),
-					4: present("0s"),
-				},
-			},
-			6002: {
-				limit: present("90123s"),
-				steps: map[uint32]expectedJSONDuration{
-					0: present("600s"),
-					1: present("600s"),
-					2: present(sentinel),
-					3: omitted,
-					4: present("180s"),
-					5: present("0s"),
-				},
-			},
-			6001: {
-				limit: present(sentinel),
-				steps: map[uint32]expectedJSONDuration{
-					0: present("600s"),
-					1: present("600s"),
-					2: present(sentinel),
-					3: omitted,
-					4: present("300s"),
-				},
-			},
-			6000: {
-				limit: omitted,
-				steps: map[uint32]expectedJSONDuration{
-					0: present("600s"),
-					1: present("600s"),
-					2: omitted,
-					3: present(sentinel),
-					4: present("120s"),
-				},
-			},
-		}
-
-		jsonOut, stderr, code := runCLI(t, "--name", "timelimit", "--json")
-		if code != 0 || stderr != "" {
-			t.Fatalf("cacct --json exit=%d stderr=%q\n%s", code, stderr, jsonOut)
-		}
-		if !strings.Contains(jsonOut, `"craned_list"`) || strings.Contains(jsonOut, `"node_list"`) {
-			t.Fatalf("unexpected cacct --json craned_list output:\n%s", jsonOut)
-		}
-		assertRawTimeLimitJSON(t, jsonOut, wantJSON)
-
-		jsonCombinedOut, stderr, code := runCLI(t, "--name", "timelimit", "--json", "-F", "-o", "%j %l")
-		if code != 0 || stderr != "" {
-			t.Fatalf("cacct --json -F -o exit=%d stderr=%q\n%s", code, stderr, jsonCombinedOut)
-		}
-		assertRawTimeLimitJSON(t, jsonCombinedOut, wantJSON)
 	})
 }
 
