@@ -1103,9 +1103,10 @@ void CommonStepInCtld::InitPrimaryStepFromJob(JobInCtld& job) {
 
     uint32_t remaining_tasks =
         job.ntasks - static_cast<uint32_t>(minimum_task_count);
+    ResourceV3 primary_allocated_res;
 
     for (const auto& craned_id : job.CranedIds()) {
-      ResourceInNodeV3& res_avail = job.StepResAvail().At(craned_id);
+      const ResourceInNodeV3& res_avail = job.StepResAvail().At(craned_id);
       ResourceInNodeV3 feasible_res;
       bool feasible =
           req_node_res_view.GetFeasibleResourceInNode(res_avail, &feasible_res);
@@ -1114,26 +1115,30 @@ void CommonStepInCtld::InitPrimaryStepFromJob(JobInCtld& job) {
           fmt("Primary step of job #{} cannot allocate per-node resources on "
               "craned {}",
               job.JobId(), craned_id));
-      res_avail -= feasible_res;
+      job.AllocateStepResource(craned_id, feasible_res);
+      primary_allocated_res.AddResourceInNode(craned_id, feasible_res);
 
+      const auto* affinity = job.GetAffinityManager(craned_id);
       uint32_t tasks_on_node = 0;
       for (; tasks_on_node < job.ntasks_per_node_min; ++tasks_on_node) {
-        feasible = req_task_res_view.GetFeasibleResourceInNode(res_avail,
-                                                               &feasible_res);
+        feasible = req_task_res_view.GetFeasibleResourceInNode(
+            res_avail, &feasible_res, affinity);
         CRANE_ASSERT_MSG(feasible,
                          fmt("Primary step of job #{} cannot allocate "
                              "ntasks_per_node_min tasks on craned {}",
                              job.JobId(), craned_id));
-        res_avail -= feasible_res;
+        job.AllocateStepResource(craned_id, feasible_res);
+        primary_allocated_res.AddResourceInNode(craned_id, feasible_res);
         craned_task_map[craned_id].insert(cur_task_id);
         task_res_map[cur_task_id] = feasible_res;
         ++cur_task_id;
       }
 
       while (remaining_tasks > 0 && tasks_on_node < job.ntasks_per_node_max &&
-             req_task_res_view.GetFeasibleResourceInNode(res_avail,
-                                                         &feasible_res)) {
-        res_avail -= feasible_res;
+             req_task_res_view.GetFeasibleResourceInNode(
+                 res_avail, &feasible_res, affinity)) {
+        job.AllocateStepResource(craned_id, feasible_res);
+        primary_allocated_res.AddResourceInNode(craned_id, feasible_res);
         craned_task_map[craned_id].insert(cur_task_id);
         task_res_map[cur_task_id] = feasible_res;
         ++cur_task_id;
@@ -1145,6 +1150,7 @@ void CommonStepInCtld::InitPrimaryStepFromJob(JobInCtld& job) {
                      fmt("Primary step of job #{} lacks capacity for {} tasks",
                          job.JobId(), remaining_tasks));
     CRANE_ASSERT(cur_task_id == job.ntasks);
+    SetAllocatedRes(primary_allocated_res);
   }
 
   /* Field of StepToCtld proto */
@@ -2098,7 +2104,7 @@ void JobInCtld::ResetForRequeue() {
   m_primary_step_.reset();
   m_steps_.clear();
   while (!pending_step_ids_.empty()) pending_step_ids_.pop();
-  step_res_avail_ = ResourceV3{};
+  SetStepResAvail(ResourceV3{});
 
   CranedIdsClear();
   executing_craned_ids.clear();
@@ -2206,6 +2212,7 @@ void JobInCtld::SetAllocatedRes(ResourceV3&& val) {
   *runtime_attr.mutable_allocated_res() =
       static_cast<crane::grpc::ResourceV3>(val);
   allocated_res = std::move(val);
+  m_node_affinities_.clear();
 }
 
 void JobInCtld::SetDependency(const crane::grpc::Dependencies& grpc_deps) {
@@ -2566,6 +2573,55 @@ void JobInCtld::SetFieldsOfJobInfo(crane::grpc::JobInfo* job_info) const {
   job_info->set_requeue_if_failed(requeue_if_failed);
 }
 
+void JobInCtld::InitAffinityManager(
+    const CranedId& craned_id,
+    const std::shared_ptr<const CpuNumaMap>& cpu_numa_map) {
+  if (m_node_affinities_.contains(craned_id) || !cpu_numa_map ||
+      cpu_numa_map->empty() ||
+      allocated_res.At(craned_id).GetCpuSet().core_ids.size() <= 1)
+    return;
+  m_node_affinities_.emplace(
+      craned_id,
+      std::make_unique<AffinityManager>(
+          cpu_numa_map, step_res_avail_.At(craned_id).GetCpuSet().core_ids));
+}
+
+const AffinityManager* JobInCtld::GetAffinityManager(
+    const CranedId& craned_id) const {
+  if (auto it = m_node_affinities_.find(craned_id);
+      it != m_node_affinities_.end())
+    return it->second.get();
+
+  return nullptr;
+}
+
+void JobInCtld::AllocateStepResource(const CranedId& craned_id,
+                                     const ResourceInNodeV3& res) {
+  step_res_avail_.At(craned_id) -= res;
+  if (auto it = m_node_affinities_.find(craned_id);
+      it != m_node_affinities_.end())
+    it->second->AllocateCpus(res.GetCpuSet().core_ids);
+}
+
+std::unique_ptr<CommonStepInCtld> JobInCtld::EraseStep(step_id_t step_id) {
+  if (m_steps_.contains(step_id)) {
+    auto step =
+        std::unique_ptr<CommonStepInCtld>(m_steps_.at(step_id).release());
+    if (!step->external_launcher) {
+      step_res_avail_ += step->AllocatedRes();
+      for (const auto& [craned_id, res] :
+           step->AllocatedRes().EachNodeResMap()) {
+        if (auto it = m_node_affinities_.find(craned_id);
+            it != m_node_affinities_.end())
+          it->second->ReleaseCpus(res.GetCpuSet().core_ids);
+      }
+    }
+    m_steps_.erase(step_id);
+    return step;
+  }
+  return nullptr;
+}
+
 uint32_t JobInCtld::SchedulePendingSteps(
     std::vector<CommonStepInCtld*>* scheduled_steps) {
   uint32_t popped_count = 0;
@@ -2680,20 +2736,21 @@ uint32_t JobInCtld::SchedulePendingSteps(
     task_id_t cur_task_id = 0;
     while (!candidates.empty()) {
       const auto& info = candidates.top();
-      ResourceInNodeV3& res_avail = step_res_avail_.At(*info.craned_id);
+      const ResourceInNodeV3& res_avail = step_res_avail_.At(*info.craned_id);
+      const auto* affinity = GetAffinityManager(*info.craned_id);
       ResourceInNodeV3 feasible_res;
       step->req_node_res_view.GetFeasibleResourceInNode(res_avail,
                                                         &feasible_res);
-      res_avail -= feasible_res;
+      AllocateStepResource(*info.craned_id, feasible_res);
       step_alloc_res.AddResourceInNode(*info.craned_id, feasible_res);
       uint32_t ntasks_on_node =
           step->ntasks_per_node_min +
           std::min(rest_ntasks,
                    info.ntasks_on_node - step->ntasks_per_node_min);
       for (uint32_t i = 0; i < ntasks_on_node; ++i) {
-        step->req_task_res_view.GetFeasibleResourceInNode(res_avail,
-                                                          &feasible_res);
-        res_avail -= feasible_res;
+        step->req_task_res_view.GetFeasibleResourceInNode(
+            res_avail, &feasible_res, affinity);
+        AllocateStepResource(*info.craned_id, feasible_res);
         step->craned_task_map[*info.craned_id].insert(cur_task_id);
         step->task_res_map[cur_task_id] = feasible_res;
         step_alloc_res.AddResourceInNode(*info.craned_id, feasible_res);

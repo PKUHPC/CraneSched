@@ -1316,6 +1316,11 @@ void ParseConfig(int argc, char** argv) {
   CRANE_INFO("Found this machine {} as CranedId {} in Nodes", g_config.Hostname,
              g_config.CranedIdOfThisNode);
   g_config.node_topo_info = node_topologies.at(g_config.CranedIdOfThisNode);
+  if (auto numa_nodes = util::os::GetNumaTopology(); numa_nodes) {
+    g_config.node_topo_info.numa_nodes = std::move(*numa_nodes);
+  } else {
+    CRANE_WARN("NUMA topology is unavailable: {}", numa_nodes.error());
+  }
   // get this node device info
   // Todo: Auto detect device
   {

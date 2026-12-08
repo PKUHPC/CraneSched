@@ -18,6 +18,8 @@
 
 #include "crane/PublicHeader.h"
 
+#include "crane/AffinityManager.h"
+
 // ==================== GresCount ====================
 
 GresCount& GresCount::operator+=(const GresCount& rhs) {
@@ -519,7 +521,8 @@ uint64_t ResourceView::GpuCount() const {
 }
 
 bool ResourceView::GetFeasibleResourceInNode(
-    const ResourceInNodeV3& avail_res, ResourceInNodeV3* feasible_res) const {
+    const ResourceInNodeV3& avail_res, ResourceInNodeV3* feasible_res,
+    const AffinityManager* affinity_manager) const {
   // Check CPU and memory
   if (m_cpu_count_ > avail_res.GetCpuSet().cpu_count) return false;
   if (m_memory_bytes_ > avail_res.GetMemoryBytes()) return false;
@@ -527,7 +530,6 @@ bool ResourceView::GetFeasibleResourceInNode(
 
   ResourceInNodeV3 candidate;
 
-  // TODO: Replace sequential selection with affinity-aware policy.
   auto req_int = static_cast<int64_t>(m_cpu_count_);
   bool is_integer_req = (cpu_t(req_int) == m_cpu_count_) &&
                         !avail_res.GetCpuSet().core_ids.empty();
@@ -535,13 +537,15 @@ bool ResourceView::GetFeasibleResourceInNode(
   if (is_integer_req) {
     auto n = static_cast<uint32_t>(req_int);
     if (avail_res.GetCpuSet().core_ids.size() < n) return false;
-    auto it = avail_res.GetCpuSet().core_ids.begin();
-    for (uint32_t i = 0; i < n; ++i, ++it)
-      candidate.GetCpuSet().core_ids.insert(*it);
-    candidate.GetCpuSet().cpu_count = m_cpu_count_;
-  } else {
-    candidate.GetCpuSet().cpu_count = m_cpu_count_;
+    if (affinity_manager != nullptr) {
+      candidate.GetCpuSet().core_ids = affinity_manager->SelectCpus(n);
+    } else {
+      auto it = avail_res.GetCpuSet().core_ids.begin();
+      for (uint32_t i = 0; i < n; ++i, ++it)
+        candidate.GetCpuSet().core_ids.insert(*it);
+    }
   }
+  candidate.GetCpuSet().cpu_count = m_cpu_count_;
   candidate.SetMemoryBytes(m_memory_bytes_);
   candidate.SetMemorySwBytes(m_memory_sw_bytes_);
 
@@ -780,6 +784,17 @@ void CpuSet::SetToZero() {
 }
 
 bool CpuSet::IsInteger() const { return !core_ids.empty(); }
+
+NumaNodeInfo::NumaNodeInfo(const crane::grpc::NumaNodeInfo& rhs)
+    : numa_id(rhs.numa_id()),
+      cpu_ids(rhs.cpu_ids().begin(), rhs.cpu_ids().end()) {}
+
+NumaNodeInfo::operator crane::grpc::NumaNodeInfo() const {
+  crane::grpc::NumaNodeInfo result;
+  result.set_numa_id(numa_id);
+  result.mutable_cpu_ids()->Assign(cpu_ids.begin(), cpu_ids.end());
+  return result;
+}
 
 // ==================== ResourceInNodeV3 ====================
 

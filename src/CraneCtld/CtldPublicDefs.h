@@ -24,6 +24,7 @@
 #include <limits>
 #include <memory>
 
+#include "crane/AffinityManager.h"
 #include "crane/TracerManager.h"
 #include "crane/Tracing.h"
 #include "protos/PublicDefs.pb.h"
@@ -779,7 +780,7 @@ struct StepInCtld {
   std::int32_t RequeueCount() const { return m_requeue_count_; }
 
   void SetAllocatedRes(const ResourceV3& res);
-  ResourceV3 AllocatedRes() const { return m_allocated_res_; }
+  const ResourceV3& AllocatedRes() const { return m_allocated_res_; }
 
   void SetCranedIds(const std::vector<CranedId>& craned_list);
   const std::vector<CranedId>& CranedIds() const { return m_craned_ids_; }
@@ -936,6 +937,8 @@ struct CommonStepInCtld : StepInCtld {
 };
 
 struct JobInCtld {
+  using NodeAffinityMap =
+      absl::flat_hash_map<CranedId, std::unique_ptr<AffinityManager>>;
   /* -------- [1] Fields that are set at the submission time. ------- */
   absl::Duration time_limit;
 
@@ -1063,6 +1066,7 @@ struct JobInCtld {
 
   std::queue<step_id_t> pending_step_ids_;
   ResourceV3 step_res_avail_;
+  NodeAffinityMap m_node_affinities_;
 
   // If this job is PENDING, start_time is either not set (default constructed)
   // or an estimated start time.
@@ -1317,7 +1321,8 @@ struct JobInCtld {
   void AddStep(std::unique_ptr<CommonStepInCtld>&& step) {
     CRANE_ASSERT(step->type != crane::grpc::JobType::Batch);
     step->job = this;
-    pending_step_ids_.push(step->StepId());
+    if (step->Status() == crane::grpc::Pending)
+      pending_step_ids_.push(step->StepId());
     m_steps_.emplace(step->StepId(), std::move(step));
   }
 
@@ -1330,25 +1335,27 @@ struct JobInCtld {
     }
     return nullptr;
   }
-  std::unique_ptr<CommonStepInCtld> EraseStep(step_id_t step_id) {
-    if (m_steps_.contains(step_id)) {
-      auto step =
-          std::unique_ptr<CommonStepInCtld>(m_steps_.at(step_id).release());
-      if (!step->external_launcher) {
-        step_res_avail_ += step->AllocatedRes();
-      }
-      m_steps_.erase(step_id);
-      return step;
-    }
-    return nullptr;
-  }
+  std::unique_ptr<CommonStepInCtld> EraseStep(step_id_t step_id);
   std::unordered_map<step_id_t, std::unique_ptr<CommonStepInCtld>> const&
   Steps() {
     return m_steps_;
   }
 
-  ResourceV3& StepResAvail() { return step_res_avail_; }
-  void SetStepResAvail(const ResourceV3& val) { step_res_avail_ = val; }
+  const ResourceV3& StepResAvail() const { return step_res_avail_; }
+  void SetStepResAvail(const ResourceV3& val) {
+    step_res_avail_ = val;
+    m_node_affinities_.clear();
+  }
+
+  void InitAffinityManager(
+      const CranedId& craned_id,
+      const std::shared_ptr<const CpuNumaMap>& cpu_numa_map);
+  void SetAffinityManagers(NodeAffinityMap&& affinities) {
+    m_node_affinities_ = std::move(affinities);
+  }
+  const AffinityManager* GetAffinityManager(const CranedId& craned_id) const;
+  void AllocateStepResource(const CranedId& craned_id,
+                            const ResourceInNodeV3& res);
 
   uint32_t SchedulePendingSteps(
       std::vector<CommonStepInCtld*>* scheduled_steps);

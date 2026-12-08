@@ -145,6 +145,62 @@ TEST(String, HostNameListToStr) {
 }
 
 namespace {
+class NumaTopologyTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    std::string pattern = "/tmp/crane-numa-topology-XXXXXX";
+    ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+    root_ = pattern;
+  }
+
+  void TearDown() override {
+    if (!root_.empty()) std::filesystem::remove_all(root_);
+  }
+
+  void Write(const std::string& path, const std::string& contents) {
+    std::filesystem::create_directories((root_ / path).parent_path());
+    std::ofstream file(root_ / path);
+    file << contents;
+    ASSERT_TRUE(file.good());
+  }
+
+  std::filesystem::path root_;
+};
+
+TEST_F(NumaTopologyTest, PreservesSparseIdsAndCpuLessDomains) {
+  Write("online", "0,2-3\n");
+  Write("node0/cpulist", "0-2,7,1024\n");
+  Write("node2/cpulist", "\n");
+  Write("node3/cpulist", "5\n");
+  auto result = util::os::GetNumaTopology(root_);
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->size(), 3);
+  EXPECT_EQ(result->at(0).numa_id, 0);
+  EXPECT_EQ(result->at(0).cpu_ids, (std::set<uint32_t>{0, 1, 2, 7, 1024}));
+  EXPECT_EQ(result->at(1).numa_id, 2);
+  EXPECT_TRUE(result->at(1).cpu_ids.empty());
+  EXPECT_EQ(result->at(2).numa_id, 3);
+  EXPECT_EQ(result->at(2).cpu_ids, (std::set<uint32_t>{5}));
+
+  NumaNodeInfo restored(static_cast<crane::grpc::NumaNodeInfo>(result->at(0)));
+  EXPECT_EQ(restored.numa_id, result->at(0).numa_id);
+  EXPECT_EQ(restored.cpu_ids, result->at(0).cpu_ids);
+}
+
+TEST_F(NumaTopologyTest, RejectsIncompleteAndMalformedSnapshots) {
+  EXPECT_FALSE(util::os::GetNumaTopology(root_).has_value());
+  Write("online", "0,2\n");
+  Write("node0/cpulist", "0-3\n");
+  EXPECT_FALSE(util::os::GetNumaTopology(root_).has_value());
+  for (const auto* invalid : {"", "3-1\n", "1,,2\n", "x\n", "4294967296\n"}) {
+    SCOPED_TRACE(invalid);
+    Write("node2/cpulist", invalid);
+    EXPECT_FALSE(util::os::GetNumaTopology(root_).has_value());
+  }
+  Write("online", "\n");
+  EXPECT_FALSE(util::os::GetNumaTopology(root_).has_value());
+}
+
 class FilePermissionsTest : public ::testing::Test {
  protected:
   void SetUp() override {

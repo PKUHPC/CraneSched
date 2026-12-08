@@ -161,7 +161,10 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
   }
 
   stub->SetReady();
-  g_meta_container->CranedUp(request->craned_id(), request->remote_meta());
+  auto cpu_numa_map =
+      g_meta_container->CranedUp(request->craned_id(), request->remote_meta());
+  g_job_scheduler->InitMissingJobAffinitiesAsync(request->craned_id(),
+                                                 std::move(cpu_numa_map));
   response->set_ok(true);
   return grpc::Status::OK;
 }

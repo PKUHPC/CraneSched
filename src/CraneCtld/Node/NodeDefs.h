@@ -19,6 +19,7 @@
 #pragma once
 
 #include "CtldPreCompiledHeader.h"
+#include "crane/AffinityManager.h"
 #include "protos/PublicDefs.pb.h"
 
 namespace Ctld {
@@ -68,6 +69,7 @@ struct NodeOutage {
 struct CranedMeta {
   CranedStaticMeta static_meta;
   CranedRemoteMeta remote_meta;
+  std::shared_ptr<const CpuNumaMap> cpu_numa_map;
 
   bool alive{false};
   bool has_registered{false};

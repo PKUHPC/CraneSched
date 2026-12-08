@@ -1833,6 +1833,8 @@ void JobScheduler::ScheduleThread_() {
         launch_job->SetTaskNodeList(job_in_scheduler->craned_id_to_task_num);
         launch_job->SetStepResAvail(job_in_scheduler->allocated_res);
         launch_job->SetAllocatedRes(std::move(job_in_scheduler->allocated_res));
+        launch_job->SetAffinityManagers(
+            std::move(job_in_scheduler->node_affinities));
         launch_job->SetActualLicenses(
             std::move(job_in_scheduler->actual_licenses));
         launch_job->allocated_res_view.SetToZero();
@@ -2446,6 +2448,18 @@ void JobScheduler::StepScheduleThread_() {
   while (!m_thread_stop_) {
     {
       absl::MutexLock running_lk(&m_running_job_map_mtx_);
+      JobAffinityInitQueueElem affinity_init;
+      while (m_job_affinity_init_queue_.try_dequeue(affinity_init)) {
+        const auto& [craned_id, cpu_numa_map] = affinity_init;
+        LockGuard indexes_guard(&m_job_indexes_mtx_);
+        auto it = m_node_to_jobs_map_.find(craned_id);
+        if (it == m_node_to_jobs_map_.end()) continue;
+        for (job_id_t job_id : it->second) {
+          auto job = m_running_job_map_.find(job_id);
+          if (job != m_running_job_map_.end())
+            job->second->InitAffinityManager(craned_id, cpu_numa_map);
+        }
+      }
       absl::MutexLock step_lk(&m_step_num_mutex_);
       if (!m_job_pending_step_num_map_.empty()) {
         std::vector<job_id_t> jobs_to_remove;
@@ -7664,6 +7678,12 @@ void JobScheduler::QueryRnJobOnCtldForNodeConfig(
   }
 }
 
+void JobScheduler::InitMissingJobAffinitiesAsync(
+    const CranedId& craned_id, std::shared_ptr<const CpuNumaMap> cpu_numa_map) {
+  if (!cpu_numa_map || cpu_numa_map->empty()) return;
+  m_job_affinity_init_queue_.enqueue({craned_id, std::move(cpu_numa_map)});
+}
+
 void JobScheduler::TerminateStepsOnOtherNodes(
     const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
     const CranedId& excluded_node) {
@@ -8028,11 +8048,15 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
         resources_to_release) const {
   ResourceV3 allocated_res;
   ResourceV3 resv_allocated_res;
+  JobInCtld::NodeAffinityMap node_affinities;
   for (const auto& [craned_id, planned_res] : job->planned_res) {
     const auto* node = m_node_selector_->GetNodeState(craned_id);
-    ResourceInNodeV3 available_res = node->PhysicalNode()->res_avail_v3;
+    const auto* node_state = node->PhysicalNode();
+    ResourceInNodeV3 available_res = node_state->res_avail_v3;
+    std::optional<AffinityManager> trial_affinity;
 
     if (resources_to_release != nullptr) {
+      trial_affinity.emplace(node_state->affinity_manager);
       for (const auto& released_job : *resources_to_release) {
         std::visit(
             [&](auto* released) {
@@ -8040,14 +8064,18 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
                   released->allocated_res.EachNodeResMap().find(craned_id);
               if (it != released->allocated_res.EachNodeResMap().end()) {
                 available_res += it->second;
+                trial_affinity->ReleaseCpus(it->second.GetCpuSet().core_ids);
               }
             },
             released_job);
       }
     }
 
+    const auto& affinity =
+        trial_affinity ? *trial_affinity : node_state->affinity_manager;
     ResourceInNodeV3 feasible_res;
-    if (!planned_res.GetFeasibleResourceInNode(available_res, &feasible_res)) {
+    if (!planned_res.GetFeasibleResourceInNode(available_res, &feasible_res,
+                                               &affinity)) {
       CRANE_ERROR(
           "Failed to materialize planned resources for job #{} on craned {}; "
           "resource view and concrete resource state are inconsistent",
@@ -8057,10 +8085,16 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
     allocated_res.AddResourceInNode(craned_id, feasible_res);
     if (node->part_node_state)
       resv_allocated_res.AddResourceInNode(craned_id, feasible_res);
+    const auto& cpu_numa_map = affinity.GetCpuNumaMap();
+    const auto& cpu_ids = feasible_res.GetCpuSet().core_ids;
+    if (cpu_ids.size() > 1 && cpu_numa_map && !cpu_numa_map->empty())
+      node_affinities.emplace(
+          craned_id, std::make_unique<AffinityManager>(cpu_numa_map, cpu_ids));
   }
 
   job->allocated_res = std::move(allocated_res);
   job->resv_allocated_res = std::move(resv_allocated_res);
+  job->node_affinities = std::move(node_affinities);
   return true;
 }
 
@@ -8386,6 +8420,8 @@ void SchedulerAlgo::NodeSelect(
                            NodeState(craned_id, craned_meta->res_total,
                                      craned_meta->alive && !craned_meta->drain))
                   .first;
+          it->second.affinity_manager =
+              AffinityManager(craned_meta->cpu_numa_map, {});
         }
       }
     }
@@ -8410,8 +8446,11 @@ void SchedulerAlgo::NodeSelect(
     }
   }
 
-  for (auto& [craned_id, node_state] : node_state_map)
+  for (auto& [craned_id, node_state] : node_state_map) {
     node_state.InitTimeAvailResMap(now);
+    node_state.affinity_manager.ReleaseCpus(
+        node_state.res_avail_v3.GetCpuSet().core_ids);
+  }
 
   // For nodes in reservation, res_avail on node and running jobs are
   // collected
@@ -9600,6 +9639,7 @@ CraneExpected<void> JobScheduler::HandleUnsetOptionalInStepToCtld(
 bool JobScheduler::RecoverJobSteps(
     JobInCtld& job, std::vector<crane::grpc::StepInEmbeddedDb>& records,
     std::vector<step_db_id_t>& rejected) {
+  job.SetStepResAvail(job.AllocatedRes());
   // Keep the terminal evidence for replay/archival. Only peers actually
   // admitted back into the allocation can postpone its completion.
   std::erase_if(records, [&](const auto& record) {
@@ -9637,6 +9677,35 @@ bool JobScheduler::RecoverJobSteps(
     } else {
       auto peer = std::unique_ptr<CommonStepInCtld>(
           static_cast<CommonStepInCtld*>(step.release()));
+      const bool orchestration_primary =
+          type == crane::grpc::PRIMARY &&
+          (job.IsBatch() || job.IsCalloc() ||
+           (job.IsContainer() && job.JobToCtld().has_batch_meta()));
+      if (!peer->external_launcher && !orchestration_primary) {
+        const auto& available = job.StepResAvail().EachNodeResMap();
+        for (const auto& [craned_id, res] :
+             peer->AllocatedRes().EachNodeResMap()) {
+          auto it = available.find(craned_id);
+          const auto& cpus = res.GetCpuSet();
+          if (it == available.end() || !(res <= it->second) ||
+              cpus.cpu_count < cpu_t{0} ||
+              (!cpus.core_ids.empty() &&
+               cpus.cpu_count !=
+                   cpu_t{static_cast<int64_t>(cpus.core_ids.size())}) ||
+              !std::ranges::includes(it->second.GetCpuSet().core_ids,
+                                     cpus.core_ids)) {
+            CRANE_ERROR(
+                "[Step #{}.{}] Cannot recover step: allocation on {} is "
+                "invalid or conflicts with remaining job resources",
+                job.JobId(), attr.step_id(), craned_id);
+            rejected.push_back(attr.step_db_id());
+            return true;
+          }
+        }
+        for (const auto& [craned_id, res] :
+             peer->AllocatedRes().EachNodeResMap())
+          job.AllocateStepResource(craned_id, res);
+      }
       if (type == crane::grpc::PRIMARY)
         job.SetPrimaryStep(std::move(peer));
       else

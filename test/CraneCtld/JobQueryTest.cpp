@@ -856,6 +856,36 @@ TEST_F(NodeQueryTest, ExpectedPowerDisconnectHasNoOutageEvent) {
   EXPECT_FALSE(ReadNode().has_outage());
 }
 
+TEST_F(NodeQueryTest, NumaRegistrationReplacesSharedSnapshot) {
+  crane::grpc::CranedRemoteMeta remote;
+  auto* domain = remote.mutable_node_topo_info()->add_numa_nodes();
+  domain->set_numa_id(2);
+  domain->add_cpu_ids(0);
+  domain->add_cpu_ids(1);
+  nodes_.CranedDown("n1");
+  auto first = nodes_.CranedUp("n1", remote);
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(first->at(0), 2);
+  AffinityManager affinity(first, {0, 1});
+  EXPECT_EQ(nodes_.GetCranedMetaPtr("n1")->cpu_numa_map, first);
+
+  domain->set_numa_id(7);
+  EXPECT_EQ(nodes_.CranedUp("n1", remote), first);
+  nodes_.CranedDown("n1");
+  auto second = nodes_.CranedUp("n1", remote);
+  ASSERT_NE(second, nullptr);
+  EXPECT_NE(first, second);
+  EXPECT_EQ(second->at(0), 7);
+  EXPECT_EQ(nodes_.GetCranedMetaPtr("n1")->cpu_numa_map, second);
+  EXPECT_EQ(affinity.GetCpuNumaMap(), first);
+  EXPECT_EQ(first->at(0), 2);
+
+  nodes_.CranedDown("n1");
+  EXPECT_EQ(nodes_.CranedUp("n1", {}), nullptr);
+  EXPECT_EQ(nodes_.GetCranedMetaPtr("n1")->cpu_numa_map, nullptr);
+  EXPECT_EQ(affinity.SelectCpus(2), (std::set<uint32_t>{0, 1}));
+}
+
 TEST_F(NodeQueryTest, SnapshotPreservesExactCleanupAndNativeHoldings) {
   ResourceInNodeV3 held, cleanup;
   held.GetCpuSet().cpu_count = cpu_t::from_raw_value(66);

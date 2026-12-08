@@ -810,6 +810,12 @@ message StepInfo {
   optional double cpus_per_task = 45;
 }
 
+// IDs use OS numbering; CPU membership describes topology, not an allocation.
+message NumaNodeInfo {
+  uint32 numa_id = 1;
+  repeated uint32 cpu_ids = 2;
+}
+
 // Physical CPU topology of a node or job topology constraint.
 message NodeTopoInfo {
   uint32 boards = 1;
@@ -817,6 +823,8 @@ message NodeTopoInfo {
   uint32 cores_per_socket = 3;
   uint32 threads_per_core = 4;
   uint32 total_cpus = 5;
+  // Empty when NUMA topology has not been reported.
+  repeated NumaNodeInfo numa_nodes = 6;
 }
 
 message PartitionInfo {
