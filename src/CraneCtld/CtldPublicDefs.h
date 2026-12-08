@@ -404,6 +404,20 @@ inline void OrderCranedIdListByNodeOrder(std::list<CranedId>* craned_ids) {
   });
 }
 
+inline std::pair<crane::grpc::JobStatus, uint32_t>
+TerminalResultForTerminateSource(crane::grpc::TerminateSource source) {
+  switch (source) {
+  case crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION:
+    return {crane::grpc::JobStatus::Completed, 0U};
+  case crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT:
+    return {crane::grpc::JobStatus::Failed, ExitCode::EC_TERMINATED};
+  case crane::grpc::TERMINATE_SOURCE_USER_CANCEL:
+  case crane::grpc::TERMINATE_SOURCE_PREEMPT:
+  default:
+    return {crane::grpc::JobStatus::Cancelled, ExitCode::EC_TERMINATED};
+  }
+}
+
 struct InteractiveMeta {
   InteractiveMeta() = default;
 
@@ -734,6 +748,7 @@ struct StepInCtld {
 
   bool m_held_{false};
   std::optional<crane::grpc::TerminateSource> m_terminate_source_{std::nullopt};
+  bool m_termination_persisted_{false};
 
  private:
   /* ------ duplicate of the fields [1] above just for convenience ----- */
@@ -813,6 +828,10 @@ struct StepInCtld {
   bool RequestTermination(crane::grpc::TerminateSource source =
                               crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
   bool TerminationRequested() const { return m_terminate_source_.has_value(); }
+  bool NeedsTerminationPersistence() const {
+    return m_terminate_source_.has_value() && !m_termination_persisted_;
+  }
+  void MarkTerminationPersisted() { m_termination_persisted_ = true; }
   crane::grpc::TerminateSource TerminateSource() const {
     return m_terminate_source_.value_or(
         crane::grpc::TERMINATE_SOURCE_USER_CANCEL);

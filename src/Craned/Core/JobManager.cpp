@@ -1989,7 +1989,9 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
     // Lambda to update step fields once we have the pointer.
     auto update_step = [&](StepInstance* step) {
       step->GotNewStatus(status_change.new_status);
-      if (pending_terminal) step->pending_terminal_status = *pending_terminal;
+      if (pending_terminal && !step->pending_terminal_status.has_value()) {
+        step->pending_terminal_status = *pending_terminal;
+      }
       should_forward = !step->silent_cleanup &&
                        !(IsFinishedStepStatus(status_change.new_status) &&
                          step->pending_terminal_status.has_value());
@@ -2125,16 +2127,9 @@ bool JobManager::MigrateProcToCgroupOfJob(pid_t pid, job_id_t job_id) {
 
 std::map<job_id_t, std::map<step_id_t, StepStatus>>
 JobManager::GetAllocatedJobSteps() {
-  auto job_map_ptr = m_job_map_.GetMapExclusivePtr();
   std::map<job_id_t, std::map<step_id_t, StepStatus>> job_steps;
-  for (auto& [job_id, job] : *job_map_ptr) {
-    auto job_ptr = job.GetExclusivePtr();
-    absl::MutexLock lk(job_ptr->step_map_mtx.get());
-    std::map<step_id_t, StepStatus> step_status_map;
-    for (auto& [step_id, step] : job_ptr->step_map) {
-      step_status_map[step_id] = step->status;
-    }
-    job_steps[job_id] = std::move(step_status_map);
+  for (auto& [job_id, state] : GetReportedJobStates()) {
+    job_steps.emplace(job_id, std::move(state.step_status));
   }
   return job_steps;
 }
@@ -2420,28 +2415,61 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
                  static_cast<int>(elem.terminate_source));
       bool terminate_job = elem.step_id == kDaemonStepId;
       auto map_ptr = m_job_map_.GetMapExclusivePtr();
+      auto is_step_cleaning = [this](job_id_t job_id, step_id_t step_id) {
+        absl::MutexLock free_lk(&m_free_job_step_mtx_);
+        return m_completing_step_retry_map_.contains(StepKey{job_id, step_id});
+      };
+      auto missing_step_terminal = [](crane::grpc::TerminateSource source)
+          -> std::pair<crane::grpc::JobStatus, uint32_t> {
+        switch (source) {
+        case crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION:
+          return {crane::grpc::JobStatus::Completed, 0U};
+        case crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT:
+          return {crane::grpc::JobStatus::Failed, ExitCode::EC_TERMINATED};
+        case crane::grpc::TERMINATE_SOURCE_USER_CANCEL:
+        case crane::grpc::TERMINATE_SOURCE_PREEMPT:
+        default:
+          return {crane::grpc::JobStatus::Cancelled, ExitCode::EC_TERMINATED};
+        }
+      };
       if (!map_ptr->contains(elem.job_id)) {
+        if (is_step_cleaning(elem.job_id, elem.step_id)) {
+          CRANE_DEBUG(
+              "[Step #{}.{}] Step is already cleaning up, terminate request is "
+              "idempotently complete.",
+              elem.job_id, elem.step_id);
+          continue;
+        }
         CRANE_DEBUG(
             "[Step #{}.{}] Terminating a non-existent job, sending a status "
             "change",
             elem.job_id, elem.step_id);
-        SendCompletingAndTerminal_(
-            elem.job_id, elem.step_id, crane::grpc::JobStatus::Cancelled,
-            ExitCode::EC_TERMINATED, "Terminated non-existent job.");
+        const auto [terminal_status, exit_code] =
+            missing_step_terminal(elem.terminate_source);
+        SendCompletingAndTerminal_(elem.job_id, elem.step_id, terminal_status,
+                                   exit_code, "Terminated non-existent job.");
         continue;
       }
       auto job_instance = map_ptr->at(elem.job_id).RawPtr();
 
       absl::MutexLock lk(job_instance->step_map_mtx.get());
       if (!job_instance->step_map.contains(elem.step_id)) {
+        if (is_step_cleaning(elem.job_id, elem.step_id)) {
+          CRANE_DEBUG(
+              "[Step #{}.{}] Step is already cleaning up, terminate request is "
+              "idempotently complete.",
+              elem.job_id, elem.step_id);
+          continue;
+        }
         CRANE_DEBUG(
             "[Step #{}.{}] Terminating a non-existent step, sending a status "
             "change",
             elem.job_id, elem.step_id);
 
-        SendCompletingAndTerminal_(
-            elem.job_id, elem.step_id, crane::grpc::JobStatus::Cancelled,
-            ExitCode::EC_TERMINATED, "Terminated non-existent step.");
+        const auto [terminal_status, exit_code] =
+            missing_step_terminal(elem.terminate_source);
+        SendCompletingAndTerminal_(elem.job_id, elem.step_id, terminal_status,
+                                   exit_code, "Terminated non-existent step.");
         continue;
       }
       auto& step = job_instance->step_map.at(elem.step_id);

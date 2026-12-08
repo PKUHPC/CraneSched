@@ -67,8 +67,9 @@ void CranedStub::ConfigureCraned(const CranedId &craned_id,
         "Resetting token.",
         craned_id, status.error_message());
     absl::MutexLock lock(&m_lock_);
-    m_token_.reset();
-    m_handshake_start_time_.reset();
+    if (m_token_.has_value() && m_token_.value() == token) {
+      m_token_.reset();
+    }
   }
 }
 

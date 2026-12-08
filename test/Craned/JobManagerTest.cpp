@@ -704,6 +704,25 @@ class JobManagerReportedStateTest : public ::testing::Test {
   void SetEnding(JobManager& manager, bool ending) {
     manager.m_is_ending_now_.store(ending, std::memory_order_release);
   }
+
+  void EnqueueTerminateAndDrain(JobManager& manager, job_id_t job_id,
+                                step_id_t step_id) {
+    manager.m_step_terminate_queue_.enqueue(JobManager::StepTerminateQueueElem{
+        .job_id = job_id,
+        .step_id = step_id,
+        .terminate_source = crane::grpc::TERMINATE_SOURCE_USER_CANCEL});
+    manager.EvCleanTerminateStepQueueCb_();
+  }
+
+  void EnqueueStatusAndDrain(JobManager& manager,
+                             StepStatusChangeQueueElem elem) {
+    manager.m_step_status_change_queue_.enqueue(std::move(elem));
+    manager.EvCleanStepStatusChangeQueueCb_();
+  }
+
+  size_t PendingStatusQueueApproxSize(JobManager& manager) {
+    return manager.m_step_status_change_queue_.size_approx();
+  }
 };
 
 TEST_F(JobManagerReportedStateTest,
@@ -744,10 +763,65 @@ TEST_F(JobManagerReportedStateTest,
   ASSERT_TRUE(state.step_status.contains(1));
   EXPECT_EQ(state.step_status.at(1), StepStatus::Completing);
 
+  // GetAllocatedJobSteps() must stay consistent with GetReportedJobStates()
+  // so ActionConfigure_ does not mark completing-retry steps as lost.
+  const auto allocated = manager.GetAllocatedJobSteps();
+  ASSERT_TRUE(allocated.contains(401));
+  ASSERT_TRUE(allocated.at(401).contains(kDaemonStepId));
+  EXPECT_EQ(allocated.at(401).at(kDaemonStepId), StepStatus::Running);
+  ASSERT_TRUE(allocated.at(401).contains(1));
+  EXPECT_EQ(allocated.at(401).at(1), StepStatus::Completing);
+
   EraseCompletingRetryStep(manager, StepKey{401, 1});
 
   SetEnding(manager, true);
   EXPECT_FALSE(manager.FreeJobs({401}));
+}
+
+TEST_F(JobManagerReportedStateTest,
+       LateTerminateForStepInCompletingRetryIsIdempotentAndPreservesResult) {
+  JobManager manager;
+
+  crane::grpc::JobToD job_to_d;
+  job_to_d.set_job_id(402);
+  job_to_d.set_uid(1001);
+  JobInD job(job_to_d);
+  InsertJob(manager, 402, std::move(job));
+
+  crane::grpc::StepToD completing_spec;
+  completing_spec.set_job_id(402);
+  completing_spec.set_step_id(1);
+  completing_spec.set_step_type(crane::grpc::PRIMARY);
+  completing_spec.set_type(crane::grpc::Batch);
+  auto completing_step = std::make_unique<StepInstance>(completing_spec);
+  completing_step->status = StepStatus::Completing;
+  completing_step->pending_terminal_status =
+      StepInstance::PendingTerminalStatus{.final_status = StepStatus::Completed,
+                                          .exit_code = 0U,
+                                          .reason = "normal exit"};
+  InsertCompletingRetryStep(manager, StepKey{402, 1}, completing_step.get());
+
+  // Delayed TerminateSteps retry after FreeSteps moved step 402.1 out of
+  // step_map into m_completing_step_retry_map_ must be an idempotent no-op.
+  EnqueueTerminateAndDrain(manager, 402, 1);
+  EXPECT_EQ(PendingStatusQueueApproxSize(manager), 0U);
+
+  // Even if a duplicate Completing status with Cancelled arrives later, the
+  // already-recorded Completed(0) terminal status must not be overwritten.
+  completing_step->silent_cleanup = true;
+  EnqueueStatusAndDrain(manager, StepStatusChangeQueueElem{
+                                     .job_id = 402,
+                                     .step_id = 1,
+                                     .new_status = StepStatus::Completing,
+                                     .exit_code = ExitCode::EC_TERMINATED,
+                                     .reason = "late cancel",
+                                     .final_status = StepStatus::Cancelled});
+  ASSERT_TRUE(completing_step->pending_terminal_status.has_value());
+  EXPECT_EQ(completing_step->pending_terminal_status->final_status,
+            StepStatus::Completed);
+  EXPECT_EQ(completing_step->pending_terminal_status->exit_code, 0U);
+
+  EraseCompletingRetryStep(manager, StepKey{402, 1});
 }
 
 }  // namespace Craned

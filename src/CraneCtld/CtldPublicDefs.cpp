@@ -265,6 +265,7 @@ bool StepInCtld::AllNodesCompleting() const {
 bool StepInCtld::RequestTermination(crane::grpc::TerminateSource source) {
   if (m_terminate_source_.has_value()) return false;
   m_terminate_source_ = source;
+  m_termination_persisted_ = false;
   this->m_runtime_attr_.set_terminate_source(source);
   return true;
 }
@@ -433,8 +434,10 @@ void StepInCtld::RecoverFromDb(
   SetHeld(runtime_attr.held());
   if (runtime_attr.has_terminate_source()) {
     m_terminate_source_ = runtime_attr.terminate_source();
+    m_termination_persisted_ = true;
   } else {
     m_terminate_source_.reset();
+    m_termination_persisted_ = false;
   }
 
   m_step_to_ctld_ = step_to_ctld;
@@ -1517,6 +1520,11 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
         CRANE_INFO("[Step #{}.{}] CONFIGURE_COMPLETING, entering cleanup flow.",
                    job_id, step_id);
         this->SetStatus(crane::grpc::JobStatus::Completing);
+        if (this->TerminationRequested()) {
+          const auto [pending_status, pending_exit] =
+              TerminalResultForTerminateSource(this->TerminateSource());
+          this->SetPendingFinalResultIfUnset(pending_status, pending_exit);
+        }
         this->RequestTermination();
         for (const auto& node : this->ExecutionNodes()) {
           if (!m_completing_nodes_.contains(node))
@@ -1547,8 +1555,9 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
               "Cancelling without launching step execution.",
               job_id, step_id);
           this->RequestTermination();
-          this->SetPendingFinalStatus(crane::grpc::JobStatus::Cancelled);
-          this->SetPendingFinalExitCode(ExitCode::EC_TERMINATED);
+          const auto [pending_status, pending_exit] =
+              TerminalResultForTerminateSource(this->TerminateSource());
+          this->SetPendingFinalResultIfUnset(pending_status, pending_exit);
           for (const auto& node : this->ExecutionNodes())
             context->craned_cancel_steps[node][job_id].insert(step_id);
         } else {
@@ -2673,6 +2682,7 @@ uint32_t JobInCtld::SchedulePendingSteps(
       const auto node_set = CranedIds() | std::ranges::to<std::unordered_set>();
       step->SetConfiguringNodes(node_set);
       step->SetExecutionNodes(node_set);
+      step->SetRunningNodes(node_set);
       step->SetStartTime(now);
       step->SetStatus(crane::grpc::JobStatus::Configuring);
       step->deadline_time = deadline_time;
@@ -2784,8 +2794,11 @@ uint32_t JobInCtld::SchedulePendingSteps(
     step->SetAllocatedRes(step_alloc_res);
     step->SetCranedIds(step_craned_ids);
     step->allocated_craneds_regex = util::HostNameListToStr(step->CranedIds());
-    step->SetConfiguringNodes({step_craned_ids.begin(), step_craned_ids.end()});
-    step->SetExecutionNodes({step_craned_ids.begin(), step_craned_ids.end()});
+    const std::unordered_set<CranedId> step_node_set(step_craned_ids.begin(),
+                                                     step_craned_ids.end());
+    step->SetConfiguringNodes(step_node_set);
+    step->SetExecutionNodes(step_node_set);
+    step->SetRunningNodes(step_node_set);
     step->SetStartTime(now);
     step->SetStatus(crane::grpc::JobStatus::Configuring);
 

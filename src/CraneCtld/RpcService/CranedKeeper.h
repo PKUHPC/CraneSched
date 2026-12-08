@@ -47,7 +47,11 @@ class CranedStub {
   void SetRegToken(const RegToken &token) {
     absl::MutexLock l(&m_lock_);
     m_token_ = token;
-    m_handshake_start_time_ = std::chrono::steady_clock::now();
+    // Preserve the initial handshake start time across repeated registration
+    // retries so a reject loop cannot indefinitely extend the grace window.
+    if (!m_handshake_start_time_.has_value()) {
+      m_handshake_start_time_ = std::chrono::steady_clock::now();
+    }
   }
 
   [[nodiscard]] bool IsReconfiguring(std::chrono::steady_clock::time_point now =
@@ -76,15 +80,19 @@ class CranedStub {
   CraneErrCode UpdateTraceConfig(
       const crane::grpc::RuntimeTraceConfig &trace_config);
 
-  void SetReady() {
+  [[nodiscard]] bool TrySetReady(const RegToken &expected_token) {
+    absl::MutexLock l(&m_lock_);
+    if (m_disconnected_.load(std::memory_order_acquire) ||
+        !m_token_.has_value() || m_token_.value() != expected_token) {
+      return false;
+    }
     CRANE_LOGGER_TRACE(g_runtime_status.conn_logger, "Craned {} stub ready.",
                        m_craned_id_);
     m_registered_.store(true, std::memory_order_release);
     UpdateLastActiveTime();
-
-    absl::MutexLock l(&m_lock_);
     m_token_.reset();
     m_handshake_start_time_.reset();
+    return true;
   }
 
   CraneExpected<crane::grpc::AllocJobsReply> AllocJobs(

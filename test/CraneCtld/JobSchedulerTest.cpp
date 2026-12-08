@@ -1443,6 +1443,7 @@ TEST_F(NodeReconnectReconcileTest, ReconcileRejectsStaleJobOnCraned) {
       g_job_scheduler->ReconcileAndCommitCranedRegister("node1", req, {}, [&] {
         committed = true;
         g_meta_container->CranedUp("node1", req.remote_meta());
+        return true;
       });
 
   EXPECT_FALSE(result.accepted);
@@ -1469,8 +1470,11 @@ TEST_F(NodeReconnectReconcileTest, ReconcileRejectsStaleStepFinishedOnNode) {
       crane::grpc::JobStatus::Running;
 
   bool committed = false;
-  auto result = g_job_scheduler->ReconcileAndCommitCranedRegister(
-      "node1", req, {}, [&] { committed = true; });
+  auto result =
+      g_job_scheduler->ReconcileAndCommitCranedRegister("node1", req, {}, [&] {
+        committed = true;
+        return true;
+      });
   EXPECT_FALSE(result.accepted);
   EXPECT_FALSE(committed);
 }
@@ -1490,7 +1494,10 @@ TEST_F(NodeReconnectReconcileTest,
 
   bool committed = false;
   auto reject_res = g_job_scheduler->ReconcileAndCommitCranedRegister(
-      "node1", missing_req, {}, [&] { committed = true; });
+      "node1", missing_req, {}, [&] {
+        committed = true;
+        return true;
+      });
   EXPECT_FALSE(reject_res.accepted);
   EXPECT_FALSE(committed);
 
@@ -1508,6 +1515,7 @@ TEST_F(NodeReconnectReconcileTest,
       "node1", missing_req, {}, [&] {
         committed = true;
         g_meta_container->CranedUp("node1", missing_req.remote_meta());
+        return true;
       });
   EXPECT_TRUE(accept_res.accepted);
   EXPECT_TRUE(committed);
@@ -1533,6 +1541,7 @@ TEST_F(NodeReconnectReconcileTest,
       g_job_scheduler->ReconcileAndCommitCranedRegister("node1", req, {}, [&] {
         committed = true;
         g_meta_container->CranedUp("node1", req.remote_meta());
+        return true;
       });
 
   EXPECT_TRUE(result.accepted);
@@ -1562,6 +1571,7 @@ TEST_F(NodeReconnectReconcileTest,
       "node1", legacy_req, {}, [&] {
         committed = true;
         g_meta_container->CranedUp("node1", legacy_req.remote_meta());
+        return true;
       });
   EXPECT_TRUE(result.accepted);
   EXPECT_TRUE(committed);
@@ -1583,10 +1593,127 @@ TEST_F(NodeReconnectReconcileTest,
   EXPECT_EQ(IncomingQueueSize(), 0U);
 
   ExpireStubHandshake(stub);
+  // Repeated registration token retries must not extend the grace window.
+  stub->SetRegToken(google::protobuf::util::TimeUtil::GetCurrentTime());
   EXPECT_FALSE(g_craned_keeper->IsCranedReconfiguring("node1"));
   EXPECT_TRUE(
       SynthesizeDown("node1", steps, crane::grpc::JobStatus::Completed));
   EXPECT_EQ(IncomingQueueSize(), 1U);
+}
+
+TEST_F(NodeReconnectReconcileTest,
+       ReconcileRejectsContradictoryLiveAndLostStepAndCommitFailure) {
+  AddRunningJob(801, {"node1"}, crane::grpc::JobStatus::Running,
+                crane::grpc::JobStatus::Running);
+
+  crane::grpc::CranedRegisterRequest req;
+  req.set_craned_id("node1");
+  auto* reported_job = req.mutable_reported_jobs()->add_jobs();
+  reported_job->set_job_id(801);
+  (*reported_job->mutable_step_status())[kDaemonStepId] =
+      crane::grpc::JobStatus::Running;
+  (*reported_job->mutable_step_status())[kPrimaryStepId] =
+      crane::grpc::JobStatus::Completing;
+
+  // Step 801.0 reported both live and lost -> reject without committing.
+  bool committed = false;
+  auto contradictory = g_job_scheduler->ReconcileAndCommitCranedRegister(
+      "node1", req, {{801, {kPrimaryStepId}}}, [&] {
+        committed = true;
+        return true;
+      });
+  EXPECT_FALSE(contradictory.accepted);
+  EXPECT_FALSE(committed);
+
+  // Step 801.0 reported both pending_status_change and lost -> reject.
+  crane::grpc::CranedRegisterRequest pending_and_lost_req;
+  pending_and_lost_req.set_craned_id("node1");
+  auto* pending_job = pending_and_lost_req.mutable_reported_jobs()->add_jobs();
+  pending_job->set_job_id(801);
+  (*pending_job->mutable_step_status())[kDaemonStepId] =
+      crane::grpc::JobStatus::Running;
+  (*pending_and_lost_req.mutable_reported_jobs()
+        ->mutable_pending_status_change_steps())[801]
+      .add_steps(kPrimaryStepId);
+  auto contradictory_pending =
+      g_job_scheduler->ReconcileAndCommitCranedRegister(
+          "node1", pending_and_lost_req, {{801, {kPrimaryStepId}}}, [&] {
+            committed = true;
+            return true;
+          });
+  EXPECT_FALSE(contradictory_pending.accepted);
+  EXPECT_FALSE(committed);
+
+  // Valid snapshot rejected when on_commit fails (e.g. token/disconnect race).
+  auto commit_failed = g_job_scheduler->ReconcileAndCommitCranedRegister(
+      "node1", req, {}, [&] { return false; });
+  EXPECT_FALSE(commit_failed.accepted);
+  EXPECT_FALSE(g_meta_container->CheckCranedOnline("node1"));
+}
+
+TEST_F(NodeReconnectReconcileTest,
+       CompletingStepWithEmptyRunningNodesRemainsActiveAndRetried) {
+  JobInCtld* job =
+      AddRunningJob(802, {"node1"}, crane::grpc::JobStatus::Completing,
+                    crane::grpc::JobStatus::Completing);
+  auto* primary = job->PrimaryStep();
+  ASSERT_NE(primary, nullptr);
+  // Simulate a step that entered Completing with empty RunningNodes() (e.g.
+  // terminal reported during Configuring or directly from Running).
+  primary->SetRunningNodes({});
+  primary->StepOnNodeCompleting("node1");
+  primary->RequestTermination(crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  IndexCleanupStep(802, kPrimaryStepId);
+
+  crane::grpc::ConfigureCranedRequest cfg;
+  g_job_scheduler->QueryRnJobOnCtldForNodeConfig("node1", &cfg);
+  ASSERT_TRUE(cfg.job_steps().contains(802));
+  EXPECT_TRUE(cfg.job_steps().at(802).step_status().contains(kPrimaryStepId));
+
+  // Locally terminal Craned step in Completing schedules FreeSteps, not
+  // TerminateSteps.
+  crane::grpc::CranedRegisterRequest req;
+  req.set_craned_id("node1");
+  auto* reported_job = req.mutable_reported_jobs()->add_jobs();
+  reported_job->set_job_id(802);
+  (*reported_job->mutable_step_status())[kDaemonStepId] =
+      crane::grpc::JobStatus::Completing;
+  (*reported_job->mutable_step_status())[kPrimaryStepId] =
+      crane::grpc::JobStatus::Completed;
+  auto res = g_job_scheduler->ReconcileAndCommitCranedRegister(
+      "node1", req, {}, [&] { return true; });
+  EXPECT_TRUE(res.accepted);
+  ASSERT_TRUE(res.steps_to_free.contains(802));
+  EXPECT_TRUE(res.steps_to_free.at(802).contains(kPrimaryStepId));
+  EXPECT_TRUE(res.steps_to_terminate.empty());
+
+  // RetryCompletingSteps_ persists pending termination intent and synthesizes
+  // offline cleanup for the empty-RunningNodes Completing step.
+  ASSERT_TRUE(primary->NeedsTerminationPersistence());
+  RetryCleanupSteps();
+  WaitRpcPool();
+  EXPECT_FALSE(primary->NeedsTerminationPersistence());
+  EXPECT_EQ(IncomingQueueSize(), 1U);
+}
+
+TEST_F(NodeReconnectReconcileTest,
+       OfflineFreeStepsSynthesisPreservesCancelledStatus) {
+  JobInCtld* job =
+      AddRunningJob(803, {"node1", "node2"}, crane::grpc::JobStatus::Running,
+                    crane::grpc::JobStatus::Completing);
+  auto* primary = job->PrimaryStep();
+  ASSERT_NE(primary, nullptr);
+  primary->StepOnNodeCompleting("node1");
+  primary->StepOnNodeCompleting("node2");
+  primary->RequestTermination(crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+
+  ASSERT_TRUE(SynthesizeDown("node2", {{803, {kPrimaryStepId}}},
+                             crane::grpc::JobStatus::Completed));
+  DrainIncomingStatusQueue();
+  EXPECT_EQ(primary->PendingFinalStatus(), crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(primary->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
+  EXPECT_FALSE(primary->RunningNodes().contains("node2"));
+  EXPECT_TRUE(primary->RunningNodes().contains("node1"));
 }
 
 TEST_F(NodeReconnectReconcileTest,
@@ -1625,7 +1752,8 @@ TEST_F(NodeReconnectReconcileTest,
   g_craned_keeper = std::make_unique<CranedKeeper>(2);
   g_meta_container->CranedUp("node1", {});
   auto stub2 = InstallStub("node2", /*disconnected=*/false);
-  stub2->SetRegToken(google::protobuf::util::TimeUtil::GetCurrentTime());
+  const auto token2 = google::protobuf::util::TimeUtil::GetCurrentTime();
+  stub2->SetRegToken(token2);
   ASSERT_TRUE(g_craned_keeper->IsCranedReconfiguring("node2"));
 
   JobInCtld* job =
@@ -1662,9 +1790,10 @@ TEST_F(NodeReconnectReconcileTest,
   bool committed = false;
   auto result =
       g_job_scheduler->ReconcileAndCommitCranedRegister("node2", req, {}, [&] {
+        if (!stub2->TrySetReady(token2)) return false;
         committed = true;
-        stub2->SetReady();
         g_meta_container->CranedUp("node2", req.remote_meta());
+        return true;
       });
   EXPECT_TRUE(result.accepted);
   EXPECT_TRUE(committed);
@@ -1741,12 +1870,30 @@ TEST_F(
   WaitRpcPool();
   EXPECT_EQ(IncomingQueueSize(), 0U);
 
-  // Once handshake expires, RetryCompletingSteps_ synthesizes Completing for
-  // offline node2 (and does not re-dispatch to already-completing node1).
+  // Once handshake expires, RetryCompletingSteps_ synthesizes Completing +
+  // Cancelled(EC_TERMINATED) for offline node2 (not Completed(0)), and does not
+  // re-dispatch to already-completing node1.
   ExpireStubHandshake(stub2);
   RetryCleanupSteps();
   WaitRpcPool();
-  EXPECT_EQ(IncomingQueueSize(), 1U);
+  EXPECT_EQ(IncomingQueueSize(), 2U);
+
+  DrainIncomingStatusQueue();
+  WaitRpcPool();
+  EXPECT_EQ(primary->Status(), crane::grpc::JobStatus::Completing);
+  EXPECT_EQ(primary->PendingFinalStatus(), crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(primary->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
+  EXPECT_FALSE(primary->RunningNodes().contains("node2"));
+  EXPECT_TRUE(primary->RunningNodes().contains("node1"));
+
+  // Once online node1 finishes FreeSteps cleanup with Completed(0), the step
+  // must finalize as Cancelled(EC_TERMINATED), not Completed(0).
+  StepStatusChangeContext ctx;
+  primary->StepStatusChange(
+      crane::grpc::JobStatus::Completed, 0, "CleanupDone", "node1",
+      google::protobuf::util::TimeUtil::GetCurrentTime(), &ctx);
+  EXPECT_EQ(job->PrimaryStepStatus(), crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(job->PrimaryStepExitCode(), ExitCode::EC_TERMINATED);
 }
 
 }  // namespace Ctld

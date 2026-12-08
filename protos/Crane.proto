@@ -106,15 +106,15 @@ message UpdateTraceConfigReply {
 
 message ReportedJobState {
   uint32 job_id = 1;
-  // Field 2 reserved for requeue_count.
+  reserved 2;  // Reserved for requeue_count.
   map<uint32, JobStatus> step_status = 3;
   bool has_job_cgroup = 4;
 }
 
 message ReportedJobSteps {
   repeated ReportedJobState jobs = 1;
-  // Steps whose local cleanup finished and whose terminal status is still
-  // queued in CtldClient waiting for READY to flush to Ctld.
+  // Steps with queued outbound status changes in CtldClient waiting for READY
+  // to flush to Ctld (including terminal and non-terminal reports).
   map<uint32, JobStepIds> pending_status_change_steps = 2;
 }
 

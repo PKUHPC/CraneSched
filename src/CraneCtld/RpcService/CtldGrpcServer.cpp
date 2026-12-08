@@ -66,24 +66,29 @@ grpc::Status CtldForInternalServiceImpl::CranedTriggerReverseConn(
     return grpc::Status::OK;
   }
 
-  if (!g_craned_keeper->IsCranedConnected(craned_id)) {
-    g_craned_keeper->PutNodeIntoUnavailSet(craned_id, request->token());
-  } else {
-    // Before configure, craned should be connected but not online
+  auto stub = g_craned_keeper->GetCranedStub(craned_id);
+  if (stub != nullptr) {
+    // Mark the stub as reconfiguring before taking the node offline so
+    // offline synthesis does not observe a brief unguarded down window.
+    stub->SetRegToken(request->token());
     if (g_meta_container->CheckCranedOnline(craned_id)) {
       CRANE_TRACE(
-          "Already online craned {} notify craned connected, consider it down.",
+          "Already online craned {} notify craned connected, consider it "
+          "down.",
           craned_id);
       g_meta_container->CranedDown(craned_id);
     }
-    auto stub = g_craned_keeper->GetCranedStub(craned_id);
-    if (stub != nullptr) {
-      stub->SetRegToken(request->token());
-      g_thread_pool->detach_task([stub, token = request->token(), craned_id] {
-        stub->ConfigureCraned(craned_id, token);
-      });
-    } else {
-      g_craned_keeper->PutNodeIntoUnavailSet(craned_id, request->token());
+    g_thread_pool->detach_task([stub, token = request->token(), craned_id] {
+      stub->ConfigureCraned(craned_id, token);
+    });
+  } else {
+    g_craned_keeper->PutNodeIntoUnavailSet(craned_id, request->token());
+    if (g_meta_container->CheckCranedOnline(craned_id)) {
+      CRANE_TRACE(
+          "Already online craned {} notify craned connected, consider it "
+          "down.",
+          craned_id);
+      g_meta_container->CranedDown(craned_id);
     }
   }
 
@@ -146,10 +151,18 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
 
   std::shared_ptr<const CpuNumaMap> cpu_numa_map;
   auto commit_result = g_job_scheduler->ReconcileAndCommitCranedRegister(
-      request->craned_id(), *request, orphaned_steps, [&] {
-        stub->SetReady();
+      request->craned_id(), *request, orphaned_steps, [&]() -> bool {
+        if (g_craned_keeper->GetCranedStub(request->craned_id()) != stub ||
+            !stub->TrySetReady(request->token())) {
+          CRANE_WARN(
+              "Reject register commit for node {}: connection or token changed "
+              "during reconciliation.",
+              request->craned_id());
+          return false;
+        }
         cpu_numa_map = g_meta_container->CranedUp(request->craned_id(),
                                                   request->remote_meta());
+        return true;
       });
   if (!commit_result.accepted) {
     response->set_ok(false);
