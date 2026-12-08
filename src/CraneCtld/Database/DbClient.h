@@ -208,6 +208,11 @@ class MongodbClient {
  private:
   bool CheckStepExisted(job_id_t job_id, int32_t requeue_count,
                         step_id_t step_id);
+  bool HasNewerRequeueRecord_(mongocxx::client_session& session,
+                              job_id_t job_id, int32_t requeue_count);
+  bool RunRequeueAwareWrite_(
+      int32_t requeue_count,
+      const mongocxx::client_session::with_transaction_cb& callback);
   [[nodiscard]] bool MongoVersionAtLeast_(int major, int minor) const {
     if (m_mongo_server_version_.major != major)
       return m_mongo_server_version_.major > major;
@@ -240,7 +245,7 @@ class MongodbClient {
   void SubtractPendingJobAggregationCount_(size_t job_count);
 
   // Database schema migration
-  static constexpr int kCurrentDbSchemaVersion = 1;
+  static constexpr int kCurrentDbSchemaVersion = 2;
   static constexpr const char* kV0CollectionName = "task_table";
   bool CheckAndMigrateDbSchema_();
   bool RecoverInterruptedMigration_();
@@ -251,6 +256,7 @@ class MongodbClient {
                              int from_version, int to_version);
   void CleanupMigrationTemp_();
   bool MigrateV0ToV1_();
+  bool MigrateV1ToV2_();
 
   /* ----- Method of operating the account table ----------- */
  public:
