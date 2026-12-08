@@ -91,7 +91,7 @@ func (c *UnixPeerCredentials) ServerHandshake(conn net.Conn) (net.Conn, credenti
 	if err != nil {
 		return nil, nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	ucred, err := syscall.GetsockoptUcred(int(file.Fd()), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
 	if err != nil {
@@ -431,7 +431,7 @@ func RefreshCertInterceptor(refreshCertificateFunc func() error, updateConnFunc 
 			if err != nil {
 				return err
 			}
-			cc.Close()
+			_ = cc.Close()
 			err = invoker(ctx, method, req, reply, newConn, opts...)
 			if err == nil {
 				return nil

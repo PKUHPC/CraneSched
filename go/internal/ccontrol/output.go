@@ -1052,7 +1052,7 @@ func ShowSteps(stepIds string, queryAll bool) error {
 
 	if !reply.GetOk() {
 		return util.NewCraneErr(util.ErrorBackend,
-			fmt.Sprintf("Failed to retrive the information of step %s", stepIds),
+			fmt.Sprintf("Failed to retrieve the information of step %s", stepIds),
 		)
 	}
 
@@ -1127,7 +1127,7 @@ func ShowSteps(stepIds string, queryAll bool) error {
 				cpusStr = "0"
 			}
 
-			taskStr := fmt.Sprintf("1")
+			taskStr := "1"
 
 			nameStr := formatNullStr(stepInfo.Name)
 

@@ -161,7 +161,7 @@ func RunAndHandleExit(cmd *cobra.Command) {
 				if message == "" {
 					return
 				}
-				fmt.Fprintln(os.Stderr, fmt.Sprintf("%s: error: %s", cmd.CommandPath(), message))
+				_, _ = fmt.Fprintf(os.Stderr, "%s: error: %s\n", cmd.CommandPath(), message)
 			}
 			var craneErr *CraneError
 			if errors.As(err, &craneErr) && craneErr != nil {

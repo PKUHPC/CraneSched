@@ -263,7 +263,7 @@ func (o *options) columns(diag io.Writer) ([]column, error) {
 				if o.steps {
 					kind = "job step"
 				}
-				fmt.Fprintf(diag, "squeue: error: Invalid %s format specification: %s\n", kind, name)
+				_, _ = fmt.Fprintf(diag, "squeue: error: Invalid %s format specification: %s\n", kind, name)
 				w = 0
 			}
 			cols = append(cols, column{f, w, right, suffix})
@@ -315,7 +315,7 @@ func (o *options) columns(diag io.Writer) ([]column, error) {
 					if o.steps {
 						kind = "job step"
 					}
-					fmt.Fprintf(diag, "squeue: error: Invalid %s format specification: %c\n", kind, tail[0])
+					_, _ = fmt.Fprintf(diag, "squeue: error: Invalid %s format specification: %c\n", kind, tail[0])
 					cols = append(cols, column{suffix: "%" + chunk})
 					continue
 				}

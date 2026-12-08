@@ -87,7 +87,7 @@ func DoSignAndSaveUserCertificateContext(ctx context.Context, config *Config) er
 	}
 
 	client := protos.NewCraneCtldClient(conn)
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	request := &protos.SignUserCertificateRequest{Uid: uid, CsrContent: string(csrPEM), AltNames: fmt.Sprintf("localhost, *.%s", config.TlsConfig.DomainSuffix)}
 
@@ -168,7 +168,8 @@ func saveUserCredentials(ctx context.Context, dir string, key, csr, certificate 
 		if err != nil {
 			return err
 		}
-		defer os.Remove(tmp.Name())
+		tmpName := tmp.Name()
+		defer func() { _ = os.Remove(tmpName) }()
 		staged[file.name] = tmp.Name()
 		if err = tmp.Chmod(file.mode); err == nil {
 			_, err = tmp.Write(file.data)

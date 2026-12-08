@@ -829,7 +829,9 @@ func FindAccount(value string) error {
 		}
 	}
 
-	PrintAccountList(reply.AccountList)
+	if err := PrintAccountList(reply.AccountList); err != nil {
+		return util.WrapCraneErr(util.ErrorGeneric, "Failed to print account list: %v\n", err)
+	}
 
 	if !reply.GetOk() {
 		for _, richError := range reply.RichErrorList {
@@ -1110,7 +1112,7 @@ func QueryEventInfoByNodes(nodeRegex string, maxLines int) error {
 	if err != nil {
 		return util.WrapCraneErr(util.ErrorNetwork, "Failed to connect to cplugind: %v", err)
 	}
-	defer pluginConn.Close()
+	defer func() { _ = pluginConn.Close() }()
 
 	// Get current user for authorization
 	currentUser, err := user.Current()
@@ -1197,10 +1199,10 @@ func QueryEventInfoByNodes(nodeRegex string, maxLines int) error {
 }
 
 func FormatNanoTime(ns int64) string {
-	if ns == 0 || time.Unix(0, int64(ns)).Year() == 1970 {
+	if ns == 0 || time.Unix(0, ns).Year() == 1970 {
 		return "Unknown"
 	}
-	return time.Unix(0, int64(ns)).In(time.Local).Format("2006-01-02 15:04:05")
+	return time.Unix(0, ns).In(time.Local).Format("2006-01-02 15:04:05")
 }
 
 func ResetUserCredential(value string) error {

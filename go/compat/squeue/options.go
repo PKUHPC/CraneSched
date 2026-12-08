@@ -275,7 +275,7 @@ func parse(args []string, env map[string]string, diag io.Writer) (*options, erro
 		}
 		uid, err := strconv.ParseUint(value, 10, 32)
 		if err != nil {
-			fmt.Fprintf(diag, "squeue: error: Invalid user: %s\n\n", name)
+			_, _ = fmt.Fprintf(diag, "squeue: error: Invalid user: %s\n\n", name)
 			continue
 		}
 		o.users = append(o.users, uint32(uid))
@@ -339,7 +339,7 @@ func reservationNames(raw string, diag io.Writer) []string {
 		case ']':
 			hosts, err := utils.ParseHostList(strings.TrimSpace(raw[start : i+1]))
 			if err != nil {
-				fmt.Fprintf(diag, "squeue: error: %v\n", err)
+				_, _ = fmt.Fprintf(diag, "squeue: error: %v\n", err)
 			} else {
 				names = slices.AppendSeq(names, hosts.Names())
 				start = i + 1
@@ -378,7 +378,7 @@ func (o *options) selectIDs() error {
 		// In 26.05.4 -s reads the signed decimal prefix, including zero
 		// for text such as "batch". Displayed step names are independent.
 		var index int64
-		fmt.Sscanf(step, "%d", &index)
+		_, _ = fmt.Sscanf(step, "%d", &index)
 		if int32(index) < 0 {
 			return fmt.Errorf("squeue: error: Invalid job_step id: %s", v)
 		}

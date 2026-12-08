@@ -397,7 +397,7 @@ func (c *PowerManager) getPredictedActiveNodeCount() int {
 		log.Errorf("Failed to get prediction: %v", err)
 		return -1
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -828,11 +828,11 @@ func (c *PowerManager) recordClusterState(
 		}
 		if err := writer.Write(headers); err != nil {
 			log.Warnf("Failed to write headers: %v", err)
-			file.Close()
+			_ = file.Close()
 			return
 		}
 		writer.Flush()
-		file.Close()
+		_ = file.Close()
 	}
 
 	file, err := os.OpenFile(c.config.PowerControl.ClusterStateFile, os.O_APPEND|os.O_WRONLY, 0644)
@@ -840,7 +840,7 @@ func (c *PowerManager) recordClusterState(
 		log.Warnf("Failed to open cluster state file: %v", err)
 		return
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	writer := csv.NewWriter(file)
 	defer writer.Flush()
@@ -906,7 +906,7 @@ func (c *PowerManager) recordStateChange(time time.Time, nodeID string, oldState
 			log.Errorf("Failed to create state change log: %v", err)
 			return
 		}
-		defer file.Close()
+		defer func() { _ = file.Close() }()
 
 		writer := csv.NewWriter(file)
 		if err := writer.Write([]string{"time", "node_id", "old_state", "new_state"}); err != nil {
@@ -921,7 +921,7 @@ func (c *PowerManager) recordStateChange(time time.Time, nodeID string, oldState
 		log.Errorf("Failed to open state change log: %v", err)
 		return
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	writer := csv.NewWriter(file)
 	oldStateStr := string(oldState)

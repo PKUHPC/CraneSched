@@ -113,7 +113,7 @@ func (r runner) run(ctx context.Context, argv []string, env map[string]string, s
 		reportError(stderr, err)
 		return 1
 	}
-	defer source.Close()
+	defer func() { _ = source.Close() }()
 	r.renderer.TimeFormat = utils.TimeFormatter("sinfo", env["SLURM_TIME_FORMAT"], r.now(), stderr)
 	for {
 		if ctx.Err() != nil {

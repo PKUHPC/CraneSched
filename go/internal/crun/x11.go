@@ -132,7 +132,6 @@ func (session *X11Session) StatusConnectingLocal() {
 	}
 	log.Debugf("[X11 %s:%d] X11 session connected local X11 server.", session.X11Id.CranedId, session.X11Id.LocalId)
 	session.Status = X11Forwarding
-	return
 }
 
 func (session *X11Session) StatusForwarding() {
@@ -182,25 +181,21 @@ func (session *X11Session) StatusForwarding() {
 	}()
 
 	go func() {
-	loop:
-		for {
-			select {
-			case msg := <-session.X11ToLocal:
-				if msg == nil {
-					log.Tracef("[X11 %s:%d] X11 session received eof to local, stop writing.", session.X11Id.CranedId, session.X11Id.LocalId)
-					err := session.conn.Close()
-					log.Debugf("[X11 %s:%d] X11 session closed local connection.", session.X11Id.CranedId, session.X11Id.LocalId)
-					if err != nil {
-						log.Errorf("[X11 %s:%d] Error closing x11 connection: %v", session.X11Id.CranedId, session.X11Id.LocalId, err)
-					}
-					break loop
-				}
-				log.Tracef("[X11 %s:%d] Writing to x11 fd len[%d].", session.X11Id.CranedId, session.X11Id.LocalId, len(msg))
-				_, err := session.conn.Write(msg)
+		for msg := range session.X11ToLocal {
+			if msg == nil {
+				log.Tracef("[X11 %s:%d] X11 session received eof to local, stop writing.", session.X11Id.CranedId, session.X11Id.LocalId)
+				err := session.conn.Close()
+				log.Debugf("[X11 %s:%d] X11 session closed local connection.", session.X11Id.CranedId, session.X11Id.LocalId)
 				if err != nil {
-					log.Errorf("[X11 %s:%d] Failed to write to x11 fd: %v, stop writing.", session.X11Id.CranedId, session.X11Id.LocalId, err)
-					break loop
+					log.Errorf("[X11 %s:%d] Error closing x11 connection: %v", session.X11Id.CranedId, session.X11Id.LocalId, err)
 				}
+				break
+			}
+			log.Tracef("[X11 %s:%d] Writing to x11 fd len[%d].", session.X11Id.CranedId, session.X11Id.LocalId, len(msg))
+			_, err := session.conn.Write(msg)
+			if err != nil {
+				log.Errorf("[X11 %s:%d] Failed to write to x11 fd: %v, stop writing.", session.X11Id.CranedId, session.X11Id.LocalId, err)
+				break
 			}
 		}
 		log.Tracef("[X11 %s:%d] X11 session writer ended.", session.X11Id.CranedId, session.X11Id.LocalId)

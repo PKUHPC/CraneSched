@@ -558,7 +558,7 @@ func (m *StateMachineOfCattach) StdinReaderRoutine() {
 		return
 	}
 
-	defer syscall.Close(epfd)
+	defer func() { _ = syscall.Close(epfd) }()
 	defer close(m.chanInputFromTerm)
 	events := make([]syscall.EpollEvent, 10)
 	buf := make([]byte, 4096)
@@ -769,9 +769,11 @@ writing:
 			for {
 				select {
 				case msg := <-m.chanErrOutputFromRemote:
-					writer.Write(msg)
+					if _, err := writer.Write(msg); err != nil {
+						return
+					}
 				default:
-					writer.Flush()
+					_ = writer.Flush()
 					return
 				}
 			}
