@@ -3009,6 +3009,28 @@ grpc::Status CraneCtldServiceImpl::CreateReservation(
   return grpc::Status::OK;
 }
 
+grpc::Status CraneCtldServiceImpl::UpdateReservation(
+    grpc::ServerContext* context,
+    const crane::grpc::UpdateReservationRequest* request,
+    crane::grpc::UpdateReservationReply* response) {
+  if (!g_runtime_status.srv_ready.load(std::memory_order_acquire))
+    return grpc::Status{grpc::StatusCode::UNAVAILABLE,
+                        "CraneCtld Server is not ready"};
+  if (auto msg = CheckCertAndUIDAllowed_(context, request->uid()); msg)
+    return {grpc::StatusCode::UNAUTHENTICATED, msg.value()};
+
+  if (auto result = g_account_manager->CheckUidIsAdmin(request->uid());
+      !result) {
+    response->set_reason(CraneErrStr(result.error()));
+    return grpc::Status::OK;
+  }
+
+  auto result = g_job_scheduler->UpdateResv(*request);
+  response->set_ok(result.has_value());
+  if (!result) response->set_reason(result.error().description());
+  return grpc::Status::OK;
+}
+
 grpc::Status CraneCtldServiceImpl::DeleteReservation(
     grpc::ServerContext* context,
     const crane::grpc::DeleteReservationRequest* request,

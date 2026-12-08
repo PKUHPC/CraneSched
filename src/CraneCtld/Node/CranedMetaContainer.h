@@ -59,6 +59,7 @@ class CranedMetaContainer final {
       util::ScopeConstSharedPtr<AllPartitionsMetaRawMap, util::rw_mutex>;
   using CranedMetaMapConstPtr =
       util::ScopeConstSharedPtr<CranedMetaRawMap, util::rw_mutex>;
+  using CranedMetaMapPtr = CranedMetaAtomicMap::MapSharedPtr;
 
   using PartitionMetaPtr =
       util::ManagedScopeExclusivePtr<PartitionMeta,
@@ -122,6 +123,8 @@ class CranedMetaContainer final {
 
   CranedMetaMapConstPtr GetCranedMetaMapConstPtr();
 
+  CranedMetaMapPtr GetCranedMetaMapPtr();
+
   bool CheckCranedAllowed(const std::string& hostname) {
     return craned_meta_map_.Contains(hostname);
   };
@@ -177,20 +180,28 @@ class CranedMetaContainer final {
   // 1. Craned node down/drain: resources on nodes are reduced.
   // 2. Reservation created: resources on nodes are reduced.
   // 3. Reservation deleted: resources in reservation are reduced.
-  // 4. Reservation modified (not implemented): resources in old reservation and
+  // 4. Reservation modified: resources in old reservation and
   // on nodes of new reservation are reduced.
   struct ResReduceEvent {
-    using affected_resv_t = ResvId;
-    using affected_nodes_t = std::pair<absl::Time, std::vector<CranedId>>;
-
-    std::variant<affected_resv_t, affected_nodes_t> affected_resources;
+    // Down/Drain invalidates every resource domain on the node for this cycle,
+    // even if its reservation window changes or the node recovers before
+    // commit.
+    bool node_unavailable{false};
+    // Events are discarded after each scheduling cycle, so the reservation
+    // name is sufficient; reuse can only conservatively defer a job one cycle.
+    // No reservation identifies public partition resources.
+    std::optional<ResvId> reservation;
+    absl::Time reduce_time{absl::InfiniteFuture()};
+    std::vector<CranedId> affected_nodes;
   };
 
   void LockResReduceEvents() { m_res_reduce_events_mtx_.Lock(); }
   void UnlockResReduceEvents() { m_res_reduce_events_mtx_.Unlock(); }
-  void AddResReduceEventsAndUnlock(ResReduceEvent&& event) {
+  void AddResReduceEventsAndUnlock(std::vector<ResReduceEvent>&& events) {
     if (logging_enabled) {
-      m_res_reduce_events_.emplace_back(std::move(event));
+      m_res_reduce_events_.insert(m_res_reduce_events_.end(),
+                                  std::make_move_iterator(events.begin()),
+                                  std::make_move_iterator(events.end()));
     }
     UnlockResReduceEvents();
   }

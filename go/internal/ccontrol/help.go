@@ -106,6 +106,18 @@ COMMANDS:
   update trace [--enabled true|false] [--level basic|detailed|debug] [--no-propagate]
     Update runtime tracing config on ctld and, by default, %s.
 
+  update reservationName=<name> [startTime=<time>] [endTime=<time> | duration=<duration>]
+                               [nodes=<hostlist>] [account=<accounts>] [user=<users>] [flex=<bool> | --flex]
+    Update a reservation without changing its partition or identity.
+    Nodes replaces the complete non-empty node list; NodeCnt and incremental updates are unsupported.
+    Ordinary reservations cannot remove nodes used by their allocated jobs; FLEX jobs keep running.
+    A node-only update leaves pending jobs queued even if they no longer fit the reservation.
+    StartTime can only change before the reservation starts; its duration is preserved.
+    Account/User replace the respective list; prefix names with '-' to deny access.
+    Empty Account/User clears that list; at least one access list must remain.
+    Access-list changes affect future submission checks; admitted jobs retain access.
+    Shortening a non-FLEX window or disabling FLEX is rejected if existing jobs cannot fit.
+
   hold <jobid> [timelimit=<duration>]
     Hold specified job(s).
     timelimit: Duration to hold the job (e.g., 1:00:00 for 1 hour)

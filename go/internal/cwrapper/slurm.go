@@ -787,6 +787,10 @@ func scontrol() *cobra.Command {
 		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			allArgs := normalizeScontrolArgs(args)
+			allArgs, err := normalizeScontrolReservationUpdate(allArgs)
+			if err != nil {
+				return util.NewCraneErr(util.ErrorCmdArg, err.Error())
+			}
 			ccontrol.ParseCmdArgs(allArgs)
 			return cmd.Help()
 		},
@@ -901,6 +905,52 @@ func normalizeScontrolArgs(args []string) []string {
 	}
 
 	return convertedArgs
+}
+
+func normalizeScontrolReservationUpdate(args []string) ([]string, error) {
+	update, reservation := false, false
+	for _, arg := range args {
+		if arg == "update" {
+			update = true
+		}
+		if key, _, _, ok := splitWrapperAssignment(arg); ok && (key == "reservation" || key == "reservationname") {
+			reservation = true
+		}
+	}
+	if !update || !reservation {
+		return args, nil
+	}
+	for i, arg := range args {
+		key, op, value, ok := splitWrapperAssignment(arg)
+		if !ok {
+			continue
+		}
+		switch key {
+		case "flags":
+			switch {
+			case (op == "=" || op == "+=") && strings.EqualFold(value, "FLEX"), op == "=" && strings.EqualFold(value, "+FLEX"):
+				args[i] = "flex=true"
+			case op == "=" && strings.EqualFold(value, "-FLEX"), op == "-=" && strings.EqualFold(value, "FLEX"):
+				args[i] = "flex=false"
+			default:
+				return nil, fmt.Errorf("reservation updates only support Flags=FLEX or Flags=-FLEX")
+			}
+		case "duration":
+			args[i] = key + op + cbatch.ConvertSlurmTimeFormat(value)
+		case "account", "accounts", "user", "users":
+			if len(value) >= 2 && ((value[0] == '\'' && value[len(value)-1] == '\'') ||
+				(value[0] == '"' && value[len(value)-1] == '"')) {
+				value = value[1 : len(value)-1]
+			}
+			for name := range strings.SplitSeq(value, ",") {
+				name = strings.TrimSpace(name)
+				if strings.HasPrefix(name, "+") || strings.HasPrefix(name, "-") {
+					return nil, fmt.Errorf("incremental reservation %s updates are not supported; specify the complete allowed list", key)
+				}
+			}
+		}
+	}
+	return args, nil
 }
 
 func collectScontrolJobIDs(args []string, idx int, firstValue string) (string, int, error) {

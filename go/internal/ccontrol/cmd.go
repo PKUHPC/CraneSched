@@ -21,11 +21,12 @@ package ccontrol
 import (
 	"errors"
 	"fmt"
-	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"os"
 	"strconv"
 	"strings"
 
+	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -279,6 +280,11 @@ func executeShowConfigCommand(command *CControlCommand) error {
 
 func executeUpdateCommand(command *CControlCommand) error {
 	kvParams := command.GetKVMaps()
+	for key := range kvParams {
+		if strings.EqualFold(key, "reservation") || strings.EqualFold(key, "reservationname") {
+			return executeUpdateReservationCommand(command)
+		}
+	}
 	for key := range kvParams {
 		if strings.EqualFold(key, "trace") {
 			delete(kvParams, key)
@@ -642,6 +648,85 @@ func executeCreateReservationCommand(command *CControlCommand) error {
 		return util.WrapCraneErr(util.ErrorGeneric, "%s\n", err)
 	}
 	return nil
+}
+
+func executeUpdateReservationCommand(command *CControlCommand) error {
+	req := &protos.UpdateReservationRequest{Uid: uint32(os.Getuid())}
+	seen := make(map[string]bool)
+	for _, param := range command.Command.(UpdateCommand).KeyValueParam {
+		key, value := strings.ToLower(param.Key), unquoteIfQuoted(param.Value)
+		switch key {
+		case "reservation":
+			key = "reservationname"
+		case "accounts":
+			key = "account"
+		case "users":
+			key = "user"
+		}
+		if seen[key] {
+			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("duplicate reservation attribute: %s", key))
+		}
+		seen[key] = true
+		switch key {
+		case "reservationname":
+			req.ReservationName = value
+		case "nodes":
+			if value == "" {
+				return util.NewCraneErr(util.ErrorCmdArg, "Nodes must be a non-empty host list.")
+			}
+			req.CranedRegex = new(value)
+		case "starttime", "endtime":
+			parsed, err := util.ParseTime(value)
+			if err != nil {
+				return util.NewCraneErr(util.ErrorCmdArg, err.Error())
+			}
+			seconds := parsed.Unix()
+			if key == "starttime" {
+				req.StartTimeUnixSeconds = &seconds
+			} else {
+				req.EndTimeUnixSeconds = &seconds
+			}
+		case "duration":
+			seconds, err := util.ParseDurationStrToSeconds(value)
+			if err != nil || seconds <= 0 {
+				return util.NewCraneErr(util.ErrorCmdArg, "Invalid duration specified.")
+			}
+			req.DurationSeconds = &seconds
+		case "account", "user":
+			allowed, denied, err := util.ParsePosNegList(value)
+			if err != nil {
+				return util.NewCraneErr(util.ErrorCmdArg, err.Error())
+			}
+			if len(allowed) > 0 && len(denied) > 0 {
+				return util.NewCraneErr(util.ErrorCmdArg, "Specify either allowed or denied names in each access list.")
+			}
+			list := &protos.UpdateReservationRequest_AccessList{Allowed: allowed, Denied: denied}
+			if key == "account" {
+				req.Accounts = list
+			} else {
+				req.Users = list
+			}
+		case "flex":
+			flex, err := strconv.ParseBool(value)
+			if err != nil {
+				return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("invalid flex value: %s", value))
+			}
+			req.Flex = &flex
+		default:
+			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("unknown reservation attribute to modify: %s", key))
+		}
+	}
+	if req.ReservationName == "" {
+		return util.NewCraneErr(util.ErrorCmdArg, "No reservation name specified.")
+	}
+	if req.EndTimeUnixSeconds != nil && req.DurationSeconds != nil {
+		return util.NewCraneErr(util.ErrorCmdArg, "Specify either EndTime or Duration.")
+	}
+	if req.StartTimeUnixSeconds == nil && req.EndTimeUnixSeconds == nil && req.DurationSeconds == nil &&
+		req.Accounts == nil && req.Users == nil && req.Flex == nil && req.CranedRegex == nil {
+		return util.NewCraneErr(util.ErrorCmdArg, "No reservation attributes specified.")
+	}
+	return UpdateReservation(req)
 }
 
 func executeDeleteCommand(command *CControlCommand) error {
