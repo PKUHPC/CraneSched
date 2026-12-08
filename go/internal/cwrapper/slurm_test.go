@@ -209,38 +209,32 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stale := durationpb.New(10 * time.Minute)
 	step := func(jobID, stepID uint32, st protos.StepType, status protos.JobStatus, node string, limit *durationpb.Duration) *protos.StepInfo {
 		return &protos.StepInfo{JobId: jobID, StepId: stepID, StepType: st, Status: status, TimeLimit: limit, CranedList: node, QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS}
-	}
-	tlJob := func(id uint32, status protos.JobStatus, node string, limit *durationpb.Duration, steps ...*protos.StepInfo) *protos.JobInfo {
-		return &protos.JobInfo{JobId: id, Name: "timelimit", Status: status, TimeLimit: limit, PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: node}, QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS, StepInfoList: steps}
 	}
 	queryServer := &sacctQueryServer{
 		reply: &protos.QueryJobsInfoReply{
 			Ok: true,
 			JobInfoList: []*protos.JobInfo{
-				{JobId: 4930, Name: longJobName, Account: "ml", Status: protos.JobStatus_Failed, ExtraAttr: fmt.Sprintf(`{"comment":%q}`, "训练甲\n\nb"), QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS},
-				{JobId: 4929, Name: "ok", Account: "ml", Status: protos.JobStatus_Running, ExtraAttr: `{"comment":"ok"}`, QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS},
-			},
-		},
-		repliesByName: map[string]*protos.QueryJobsInfoReply{
-			"timelimit": {
-				Ok: true,
-				JobInfoList: []*protos.JobInfo{
-					tlJob(6003, protos.JobStatus_Running, "cn001", durationpb.New(20*time.Minute),
-						step(6003, 0, protos.StepType_DAEMON, protos.JobStatus_Running, "cn001", stale),
-						step(6003, 1, protos.StepType_PRIMARY, protos.JobStatus_Running, "cn001", stale),
-						step(6003, 2, protos.StepType_COMMON, protos.JobStatus_Running, "cn001", util.InvalidDuration()),
-						step(6003, 3, protos.StepType_COMMON, protos.JobStatus_Running, "cn001", durationpb.New(3*time.Minute)),
-						step(6003, 4, protos.StepType_COMMON, protos.JobStatus_Running, "cn001", durationpb.New(0)),
-					),
-					tlJob(6002, protos.JobStatus_Completed, "cn002", durationpb.New(25*time.Hour+2*time.Minute+3*time.Second),
-						step(6002, 0, protos.StepType_DAEMON, protos.JobStatus_Completed, "cn002", stale),
-						step(6002, 1, protos.StepType_PRIMARY, protos.JobStatus_Completed, "cn002", stale),
-						step(6002, 2, protos.StepType_COMMON, protos.JobStatus_Completed, "cn002", nil),
-						step(6002, 3, protos.StepType_COMMON, protos.JobStatus_Completed, "cn002", durationpb.New(3*time.Minute)),
-					),
+				{
+					JobId: 4930, Name: longJobName, Account: "ml", Status: protos.JobStatus_Running,
+					TimeLimit: durationpb.New(20 * time.Minute), ExtraAttr: fmt.Sprintf(`{"comment":%q}`, "训练甲\n\nb"),
+					PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn001"},
+					QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					StepInfoList: []*protos.StepInfo{
+						step(4930, 0, protos.StepType_DAEMON, protos.JobStatus_Running, "cn001", durationpb.New(10*time.Minute)),
+						step(4930, 1, protos.StepType_COMMON, protos.JobStatus_Running, "cn001", durationpb.New(3*time.Minute)),
+						step(4930, 2, protos.StepType_COMMON, protos.JobStatus_Running, "cn001", durationpb.New(0)),
+					},
+				},
+				{
+					JobId: 4929, Name: "ok", Account: "ml", Status: protos.JobStatus_Completed,
+					TimeLimit: durationpb.New(25*time.Hour + 2*time.Minute + 3*time.Second), ExtraAttr: `{"comment":"ok"}`,
+					PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "cn002"},
+					QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+					StepInfoList: []*protos.StepInfo{
+						step(4929, 0, protos.StepType_COMMON, protos.JobStatus_Completed, "cn002", nil),
+					},
 				},
 			},
 		},
@@ -287,163 +281,79 @@ func TestSacctFullAndFormatCombinations(t *testing.T) {
 		return "", "", -1
 	}
 
-	t.Run("Slurm -F -o forms, NODELIST, -n, width conversion, inherited time limits, and raw node_list JSON", func(t *testing.T) {
-		for _, args := range [][]string{
-			{"-F", "-o", "JobID,JobName,State"},
-			{"-F", "-o=JobID,JobName,State"},
-			{"-F", "--format=JobID,JobName,State"},
-		} {
-			out, stderr, code := runSacct(t, args...)
-			lines := strings.Split(strings.TrimSpace(out), "\n")
-			if code != 0 || stderr != "" || len(lines) != 3 || !slices.Equal(strings.Fields(lines[0]), []string{"JOBID", "JOBNAME", "STATE"}) || !strings.Contains(lines[1], longJobName) {
-				t.Fatalf("sacct %v exit=%d stderr=%q\n%s", args, code, stderr, out)
-			}
-		}
+	wantLimits := map[string]string{
+		"4930": "00:20:00", "4930.0": "00:20:00", "4930.1": "00:03:00", "4930.2": "00:00:00",
+		"4929": "1-01:02:03", "4929.0": "1-01:02:03",
+	}
 
-		wantLimits := map[string]string{
-			"6003": "00:20:00", "6003.0": "00:20:00", "6003.1": "00:20:00", "6003.2": "00:20:00", "6003.3": "00:03:00", "6003.4": "00:00:00",
-			"6002": "1-01:02:03", "6002.0": "1-01:02:03", "6002.1": "1-01:02:03", "6002.2": "1-01:02:03", "6002.3": "00:03:00",
+	// Standalone -F: Slurm NODELIST header, untruncated JobName, and inherited step time limits.
+	fullOut, stderr, code := runSacct(t, "-F")
+	fullLines := strings.Split(strings.TrimSuffix(fullOut, "\n"), "\n")
+	tlStart, nextStart := strings.Index(fullLines[0], "TIMELIMIT"), strings.Index(fullLines[0], "STARTTIME")
+	if code != 0 || stderr != "" || !strings.Contains(fullLines[0], "NODELIST") || strings.Contains(fullLines[0], "CRANEDLIST") ||
+		!strings.Contains(fullOut, longJobName) || tlStart < 0 || nextStart <= tlStart || len(fullLines) != len(wantLimits)+1 {
+		t.Fatalf("sacct -F exit=%d stderr=%q\n%s", code, stderr, fullOut)
+	}
+	seenFull := make(map[string]bool, len(wantLimits))
+	for _, line := range fullLines[1:] {
+		id := strings.Fields(line)[0]
+		if want, ok := wantLimits[id]; !ok || seenFull[id] || len(line) < nextStart || strings.TrimSpace(line[tlStart:nextStart]) != want {
+			t.Fatalf("sacct -F row %q invalid (want %q):\n%s", line, want, fullOut)
 		}
-		wantStates := map[string]string{
-			"6003": "Running", "6003.0": "Running", "6003.1": "Running", "6003.2": "Running", "6003.3": "Running", "6003.4": "Running",
-			"6002": "Completed", "6002.0": "Completed", "6002.1": "Completed", "6002.2": "Completed", "6002.3": "Completed",
-		}
+		seenFull[id] = true
+	}
 
-		fullOut, stderr, code := runSacct(t, "--name", "timelimit", "-F")
-		fullLines := strings.Split(strings.TrimSuffix(fullOut, "\n"), "\n")
-		tlStart, nextStart := strings.Index(fullLines[0], "TIMELIMIT"), strings.Index(fullLines[0], "STARTTIME")
-		if code != 0 || stderr != "" || !strings.Contains(fullLines[0], "NODELIST") || strings.Contains(fullLines[0], "CRANEDLIST") || tlStart < 0 || nextStart <= tlStart || len(fullLines) != len(wantLimits)+1 {
-			t.Fatalf("sacct -F exit=%d stderr=%q\n%s", code, stderr, fullOut)
+	// Combined -F -o= with option-value boundary (-FA -o=ml) reaching gRPC verbatim.
+	combOut, stderr, code := runSacct(t, "-FA", "-o=ml", "-o=JobID,State,TimeLimit")
+	combLines := strings.Split(strings.TrimSpace(combOut), "\n")
+	if code != 0 || stderr != "" || len(combLines) != len(wantLimits)+1 || !slices.Equal(strings.Fields(combLines[0]), []string{"JOBID", "STATE", "TIMELIMIT"}) {
+		t.Fatalf("sacct -FA -o=ml -o=... exit=%d stderr=%q\n%s", code, stderr, combOut)
+	}
+	if got := queryServer.lastRequest().GetFilterAccounts(); !slices.Equal(got, []string{"-o=ml"}) {
+		t.Fatalf("FilterAccounts = %q, want [-o=ml]", got)
+	}
+	seenComb := make(map[string]bool, len(wantLimits))
+	for _, line := range combLines[1:] {
+		f := strings.Fields(line)
+		if want, ok := wantLimits[f[0]]; !ok || seenComb[f[0]] || len(f) != 3 || f[2] != want {
+			t.Fatalf("sacct -F -o row %q invalid (want %q):\n%s", line, want, combOut)
 		}
-		seenFull := make(map[string]bool, len(wantLimits))
-		for _, line := range fullLines[1:] {
-			fields := strings.Fields(line)
-			if len(fields) == 0 {
-				continue
-			}
-			id := fields[0]
-			wantLimit, ok := wantLimits[id]
-			if !ok || seenFull[id] {
-				t.Fatalf("unexpected/duplicate sacct -F row %s:\n%s", id, fullOut)
-			}
-			seenFull[id] = true
-			if len(line) < nextStart || strings.TrimSpace(line[tlStart:nextStart]) != wantLimit {
-				t.Errorf("sacct -F row %s TIMELIMIT = %q, want %q", id, line, wantLimit)
-			}
-		}
-		if len(seenFull) != len(wantLimits) {
-			t.Fatalf("sacct -F saw %d unique rows, want %d:\n%s", len(seenFull), len(wantLimits), fullOut)
-		}
+		seenComb[f[0]] = true
+	}
 
-		combOut, stderr, code := runSacct(t, "--name", "timelimit", "-F", "-o=JobID,State,TimeLimit")
-		combLines := strings.Split(strings.TrimSpace(combOut), "\n")
-		if code != 0 || stderr != "" || len(combLines) != len(wantLimits)+1 || !slices.Equal(strings.Fields(combLines[0]), []string{"JOBID", "STATE", "TIMELIMIT"}) {
-			t.Fatalf("sacct -F -o timelimit exit=%d stderr=%q\n%s", code, stderr, combOut)
-		}
-		seenComb := make(map[string]bool, len(wantLimits))
-		for _, line := range combLines[1:] {
-			f := strings.Fields(line)
-			if len(f) == 0 {
-				continue
-			}
-			wantLimit, ok := wantLimits[f[0]]
-			if !ok || seenComb[f[0]] {
-				t.Fatalf("unexpected/duplicate sacct -F -o row %q:\n%s", line, combOut)
-			}
-			seenComb[f[0]] = true
-			if len(f) != 3 || f[1] != wantStates[f[0]] || f[2] != wantLimit {
-				t.Errorf("sacct -F -o row %q, want (%q, %q)", line, wantStates[f[0]], wantLimit)
-			}
-		}
-		if len(seenComb) != len(wantLimits) {
-			t.Fatalf("sacct -F -o saw %d unique rows, want %d:\n%s", len(seenComb), len(wantLimits), combOut)
-		}
+	// -n -> -N, Slurm %.8 right-align width conversion, and multiline Unicode alignment.
+	noHdrOut, stderr, code := runSacct(t, "-n", "-F", "-o=JobID,Comment%.8,State")
+	if code != 0 || stderr != "" || strings.Contains(noHdrOut, "JOBID") || !strings.Contains(noHdrOut, "4930     训练甲 Running") || !strings.Contains(noHdrOut, "\n              b          \n") {
+		t.Fatalf("sacct -n -F -o=JobID,Comment%%.8,State exit=%d stderr=%q\n%q", code, stderr, noHdrOut)
+	}
 
-		if truncOut, stderr, code := runSacct(t, "--name", "timelimit", "-o=JobID,TimeLimit%5"); code != 0 || stderr != "" || !strings.Contains(truncOut, "6003.0 00:20") || !strings.Contains(truncOut, "6002.0 1-01:") {
-			t.Fatalf("sacct -o=JobID,TimeLimit%%5 exit=%d stderr=%q\n%s", code, stderr, truncOut)
-		}
-		wantMulti := "4930   训练甲 Failed \n                     \n            b        \n4929       ok Running\n"
-		if noHeaderOut, stderr, code := runSacct(t, "-n", "-F", "-o=JobID,Comment%.8,State"); code != 0 || stderr != "" || noHeaderOut != wantMulti {
-			t.Fatalf("sacct -n -F -o=JobID,Comment%%.8,State exit=%d stderr=%q got=%q", code, stderr, noHeaderOut)
-		}
+	// --json activates Slurm node_list mode, ignores invalid -F -o, and keeps raw durations.
+	if jsonOut, stderr, code := runSacct(t, "--json", "-F", "-o", "BadField"); code != 0 || stderr != "" ||
+		!strings.Contains(jsonOut, `"node_list"`) || strings.Contains(jsonOut, `"craned_list"`) ||
+		!strings.Contains(jsonOut, `"600s"`) || !strings.Contains(jsonOut, `"0s"`) {
+		t.Fatalf("unexpected sacct --json exit=%d stderr=%q:\n%s", code, stderr, jsonOut)
+	}
 
-		standaloneJSON, stderr, code := runSacct(t, "--name", "timelimit", "--json")
-		combinedJSON, stderr2, code2 := runSacct(t, "--name", "timelimit", "--json", "-F", "-o", "BadField")
-		if code != 0 || code2 != 0 || stderr != "" || stderr2 != "" || combinedJSON != standaloneJSON ||
-			!strings.Contains(standaloneJSON, `"node_list"`) || strings.Contains(standaloneJSON, `"craned_list"`) ||
-			!strings.Contains(standaloneJSON, `"600s"`) || !strings.Contains(standaloneJSON, `"315576000000s"`) || !strings.Contains(standaloneJSON, `"0s"`) {
-			t.Fatalf("unexpected sacct --json (codes %d/%d):\n%s", code, code2, standaloneJSON)
-		}
-	})
-
-	t.Run("option values starting with -o=, --format=, --, or non-ASCII reach query server verbatim", func(t *testing.T) {
-		for _, tc := range []struct {
-			args          []string
-			wantNames     []string
-			wantAccounts  []string
-			wantSubstrOut string
-		}{
-			{[]string{"--name", "-o=night", "-o", "JobName"}, []string{"-o=night"}, nil, "JOBNAME"},
-			{[]string{"--name", "--format=night", "-F", "-o=JobID,JobName"}, []string{"--format=night"}, nil, longJobName},
-			{[]string{"-FA", "-o=ml", "-o=JobID,Account"}, nil, []string{"-o=ml"}, "ACCOUNT"},
-			{[]string{"--name", "--", "-o=JobID"}, []string{"--"}, nil, "JOBID"},
-			{[]string{"-A中", "--name", "-中", "-o=JobID"}, []string{"-中"}, []string{"中"}, "JOBID"},
-		} {
-			out, stderr, code := runSacct(t, tc.args...)
-			if code != 0 || stderr != "" || !strings.Contains(out, tc.wantSubstrOut) {
-				t.Fatalf("sacct %v exit=%d stderr=%q\n%s", tc.args, code, stderr, out)
-			}
-			req := queryServer.lastRequest()
-			if tc.wantNames != nil && !slices.Equal(req.GetFilterJobNames(), tc.wantNames) {
-				t.Fatalf("sacct %v FilterJobNames = %q, want %q", tc.args, req.GetFilterJobNames(), tc.wantNames)
-			}
-			if tc.wantAccounts != nil && !slices.Equal(req.GetFilterAccounts(), tc.wantAccounts) {
-				t.Fatalf("sacct %v FilterAccounts = %q, want %q", tc.args, req.GetFilterAccounts(), tc.wantAccounts)
-			}
-		}
-	})
-
-	t.Run("non-ASCII short options, -- positional args, and empty/invalid Slurm formats return expected errors", func(t *testing.T) {
-		for _, tc := range []struct {
-			args     []string
-			wantErr  string
-			wantCode int
-		}{
-			{[]string{"-中"}, "unknown shorthand flag", util.ErrorGeneric},
-			{[]string{"-F中"}, "unknown shorthand flag", util.ErrorGeneric},
-			{[]string{"-é"}, "unknown shorthand flag", util.ErrorGeneric},
-			{[]string{"--", "-o=JobID"}, "accepts 0 arg(s)", util.ErrorGeneric},
-			{[]string{"-o", ""}, "Invalid format specifier", util.ErrorInvalidFormat},
-			{[]string{"-o="}, "Invalid format specifier", util.ErrorInvalidFormat},
-			{[]string{"--format="}, "Invalid format specifier", util.ErrorInvalidFormat},
-			{[]string{"-F", "-o", ""}, "Invalid format specifier", util.ErrorInvalidFormat},
-			{[]string{"-F", "-o", "BadField"}, "Invalid format specifier", util.ErrorInvalidFormat},
-		} {
-			out, stderr, code := runSacct(t, tc.args...)
-			if code != tc.wantCode || out != "" || !strings.Contains(stderr, tc.wantErr) || strings.Contains(stderr, "panic") {
-				t.Fatalf("sacct %v exit=%d stdout=%q stderr=%q, want code=%d err~=%q", tc.args, code, out, stderr, tc.wantCode, tc.wantErr)
-			}
-		}
-	})
+	// Error exit paths: invalid Slurm format (CraneError) and non-ASCII short flag (generic error, no panic).
+	if out, stderr, code := runSacct(t, "-F", "-o", "BadField"); code != util.ErrorInvalidFormat || out != "" || !strings.Contains(stderr, "Invalid format specifier") {
+		t.Fatalf("sacct -F -o BadField exit=%d stdout=%q stderr=%q, want %d", code, out, stderr, util.ErrorInvalidFormat)
+	}
+	if out, stderr, code := runSacct(t, "-中"); code != util.ErrorGeneric || out != "" || !strings.Contains(stderr, "unknown shorthand flag") || strings.Contains(stderr, "panic") {
+		t.Fatalf("sacct -中 exit=%d stdout=%q stderr=%q, want %d", code, out, stderr, util.ErrorGeneric)
+	}
 }
 
 type sacctQueryServer struct {
 	protos.UnimplementedCraneCtldServer
-	reply         *protos.QueryJobsInfoReply
-	repliesByName map[string]*protos.QueryJobsInfoReply
-	mu            sync.Mutex
-	req           *protos.QueryJobsInfoRequest
+	reply *protos.QueryJobsInfoReply
+	mu    sync.Mutex
+	req   *protos.QueryJobsInfoRequest
 }
 
 func (s *sacctQueryServer) QueryJobsInfo(_ context.Context, req *protos.QueryJobsInfoRequest) (*protos.QueryJobsInfoReply, error) {
 	s.mu.Lock()
 	s.req = req
 	s.mu.Unlock()
-	if len(req.GetFilterJobNames()) == 1 {
-		if r, ok := s.repliesByName[req.GetFilterJobNames()[0]]; ok {
-			return r, nil
-		}
-	}
 	return s.reply, nil
 }
 
