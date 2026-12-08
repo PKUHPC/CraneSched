@@ -17,6 +17,7 @@
 namespace {
 
 using Craned::Common::CG_V2_REQUIRED_CONTROLLERS;
+using Craned::Common::CgroupManager;
 using Craned::Common::CgroupV2CleanupMode;
 using Craned::Common::CgroupV2FsBackend;
 using Craned::Common::CgConstant::ControllerFile;
@@ -201,6 +202,101 @@ TEST(CgroupV2FsBackendTest, AsyncJanitorDrainsQueuedRmdir) {
   ASSERT_TRUE(backend.Destroy("crane/job_1"));
   EXPECT_TRUE(backend.DrainJanitor(std::chrono::seconds{2}));
   EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST(CgroupManagerHelperTest,
+     CollectCgroupTreeProcsFindsNestedContainerPidsAndSkipsSymlinks) {
+  FakeCgroupFs fs;
+  const auto job_dir = fs.Root() / "crane/job_42";
+  const auto container_dir = job_dir / "deadbeef01";
+  const auto nested_dir = container_dir / "init";
+  const auto external_dir = fs.Root() / "external";
+  std::filesystem::create_directories(nested_dir);
+  std::filesystem::create_directories(external_dir);
+  WriteText(job_dir / "cgroup.procs", "");
+  WriteText(container_dir / "cgroup.procs", "1001\n1002\n");
+  WriteText(nested_dir / "cgroup.procs", "1002\n1003\n");
+  WriteText(external_dir / "cgroup.procs", "9999\n");
+  std::filesystem::create_directory_symlink(external_dir, job_dir / "link");
+
+  std::set<pid_t> pids;
+  ASSERT_TRUE(CgroupManager::CollectCgroupTreeProcs(job_dir, &pids));
+  EXPECT_EQ(pids, (std::set<pid_t>{1001, 1002, 1003}));
+
+  // Missing root is treated as empty; existing dir missing cgroup.procs fails.
+  std::set<pid_t> missing_pids;
+  EXPECT_TRUE(CgroupManager::CollectCgroupTreeProcs(fs.Root() / "crane/job_999",
+                                                    &missing_pids));
+  EXPECT_TRUE(missing_pids.empty());
+
+  const auto broken_dir = fs.Root() / "crane/broken";
+  std::filesystem::create_directories(broken_dir);
+  EXPECT_FALSE(
+      CgroupManager::CollectCgroupTreeProcs(broken_dir, &missing_pids));
+}
+
+TEST(CgroupManagerHelperTest,
+     ParseIdsFromProcCgroupLineMatchesNativeAndContainerSubpaths) {
+  {
+    auto [job, step, subgroup, task, overflow] =
+        CgroupManager::ParseIdsFromProcCgroupLine(
+            "0::/crane/job_42/step_1/user/task_0");
+    ASSERT_TRUE(job.has_value());
+    EXPECT_EQ(*job, 42U);
+    ASSERT_TRUE(step.has_value());
+    EXPECT_EQ(*step, 1U);
+    EXPECT_EQ(subgroup, Craned::Common::StepSubgroup::User);
+    ASSERT_TRUE(task.has_value());
+    EXPECT_EQ(*task, 0U);
+    EXPECT_FALSE(overflow);
+  }
+  {
+    auto [job, step, subgroup, task, overflow] =
+        CgroupManager::ParseIdsFromProcCgroupLine(
+            "0::/crane/job_42/abc123def456");
+    ASSERT_TRUE(job.has_value());
+    EXPECT_EQ(*job, 42U);
+    EXPECT_FALSE(step.has_value());
+    EXPECT_EQ(subgroup, Craned::Common::StepSubgroup::None);
+    EXPECT_FALSE(task.has_value());
+    EXPECT_FALSE(overflow);
+  }
+  {
+    auto [job, step, subgroup, task, overflow] =
+        CgroupManager::ParseIdsFromProcCgroupLine(
+            "0::/crane/overflow/job_77/abc123def456/init");
+    ASSERT_TRUE(job.has_value());
+    EXPECT_EQ(*job, 77U);
+    EXPECT_FALSE(step.has_value());
+    EXPECT_TRUE(overflow);
+  }
+  {
+    auto [job, step, subgroup, task, overflow] =
+        CgroupManager::ParseIdsFromProcCgroupLine(
+            "0::/crane/job_42/abc123def456/job_99");
+    ASSERT_TRUE(job.has_value());
+    EXPECT_EQ(*job, 42U);
+    EXPECT_FALSE(step.has_value());
+    EXPECT_FALSE(overflow);
+  }
+  {
+    auto [job, step, subgroup, task, overflow] =
+        CgroupManager::ParseIdsFromProcCgroupLine(
+            "4:cpu,cpuacct:/crane/job_42/crio-abcdef");
+    ASSERT_TRUE(job.has_value());
+    EXPECT_EQ(*job, 42U);
+    EXPECT_FALSE(step.has_value());
+    EXPECT_FALSE(overflow);
+  }
+  for (const char* non_crane :
+       {"0::/system.slice/job_42", "0::/system.slice/job_42/foo",
+        "0::/system.slice/job_42/step_1/user/task_0",
+        "0::/system.slice/foo:/crane/job_42/abc", "0::/crane/other/job_42",
+        "0::/crane/other/job_42/abc",
+        "1:name=systemd:/system.slice/containerd"}) {
+    auto parsed = CgroupManager::ParseIdsFromProcCgroupLine(non_crane);
+    EXPECT_FALSE(std::get<0>(parsed).has_value()) << non_crane;
+  }
 }
 
 }  // namespace

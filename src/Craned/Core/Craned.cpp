@@ -1670,6 +1670,11 @@ void GlobalVariableInit() {
           runtime_version->runtime_version());
       std::exit(1);
     }
+    if (auto cg_ok = g_cri_client->CheckCgroupDriver(); !cg_ok.has_value()) {
+      CRANE_ERROR("Container runtime compatibility check failed: {}",
+                  cg_ok.error().description());
+      std::exit(1);
+    }
   }
 
   g_server = std::make_unique<Craned::CranedServer>(g_config.ListenConf);

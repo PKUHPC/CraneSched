@@ -270,6 +270,7 @@ class StepInstance {
   std::unordered_set<task_id_t> m_termination_killed_tasks_;
   bool m_has_natural_task_exit_{false};
   bool m_has_explicit_termination_{false};
+  std::string m_task_oom_reason_;
   std::atomic<StepStatus> m_status_{StepStatus::Configuring};
   crane::grpc::StepToD m_step_to_supv_;
   std::unique_ptr<cri::CriClient> m_cri_client_;
@@ -293,6 +294,9 @@ struct TaskFinalInfo {
 
   // Extra diagnostic information for status reporting.
   std::optional<std::string> reason;
+
+  // Native OOM evidence reported by the CRI runtime (reason == "OOMKilled").
+  std::optional<std::string> oom_reason;
 };
 
 class ITaskInstance {
@@ -345,6 +349,8 @@ class ITaskInstance {
 // NOTE: Pod instance is only used in daemon step.
 // Its creation and termination are DIFFERENT from other tasks.
 class PodInstance : public ITaskInstance {
+  friend class ContainerCgroupConfigTest;
+
  public:
   explicit PodInstance(StepInstance* step_spec, task_id_t task_id)
       : ITaskInstance(step_spec, task_id) {}
@@ -405,6 +411,7 @@ class PodInstance : public ITaskInstance {
 };
 
 class ContainerInstance : public ITaskInstance {
+  friend class ContainerCgroupConfigTest;
   friend class ContainerMountIdentityTest;
   friend class ContainerTerminationTest;
 

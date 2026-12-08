@@ -27,8 +27,10 @@
 #include <sys/wait.h>
 
 #include <atomic>
+#include <cmath>
 #include <iterator>
 #include <limits>
+#include <set>
 #include <variant>
 
 #include "CforedClient.h"
@@ -58,6 +60,72 @@ bool UsesKillWait_(TaskFinalizeCause cause) {
 std::chrono::seconds KillWaitDuration_(uint32_t seconds) {
   // Match Slurm's job/step termination path, including its minimum delay.
   return std::chrono::seconds{std::max(seconds, 5U)};
+}
+
+std::expected<std::string, std::string> BuildCriCgroupParent_(
+    std::string_view job_cg_str) {
+  if (job_cg_str.empty() || job_cg_str.front() == '/' ||
+      job_cg_str.back() == '/') {
+    return std::unexpected("job cgroup path must be non-empty and relative");
+  }
+  size_t pos = 0;
+  while (pos < job_cg_str.size()) {
+    const size_t slash = job_cg_str.find('/', pos);
+    const std::string_view part = slash == std::string_view::npos
+                                      ? job_cg_str.substr(pos)
+                                      : job_cg_str.substr(pos, slash - pos);
+    if (part.empty() || part == "." || part == "..") {
+      return std::unexpected("job cgroup path contains invalid segment");
+    }
+    if (slash == std::string_view::npos) break;
+    pos = slash + 1;
+  }
+  return std::format("/{}/{}", Common::CgConstant::kRootCgNamePrefix,
+                     job_cg_str);
+}
+
+std::expected<void, std::string> SetContainerResources_(
+    const crane::grpc::ResourceInNodeV3& step_res,
+    cri::api::LinuxContainerResources* resources) {
+  resources->set_cpu_period(0);
+  resources->set_cpu_quota(0);
+  resources->clear_cpuset_cpus();
+  resources->set_memory_limit_in_bytes(0);
+
+  const double cpu_count = step_res.cpu_count();
+  if (!std::isfinite(cpu_count) || cpu_count < 0.0) {
+    return std::unexpected("container CPU limit is invalid");
+  }
+  if (cpu_count > 0.0) {
+    constexpr int64_t kCpuCfsPeriodUs = 1LL << 16;
+    const double scaled =
+        std::round(static_cast<double>(kCpuCfsPeriodUs) * cpu_count);
+    if (!std::isfinite(scaled) || scaled <= 0.0 ||
+        scaled > static_cast<double>(std::numeric_limits<int64_t>::max() / 2)) {
+      return std::unexpected("container CPU limit is out of CFS quota range");
+    }
+    resources->set_cpu_period(kCpuCfsPeriodUs);
+    resources->set_cpu_quota(static_cast<int64_t>(scaled));
+  }
+
+  if (!step_res.cpu_ids().empty()) {
+    std::set<uint32_t> core_ids(step_res.cpu_ids().begin(),
+                                step_res.cpu_ids().end());
+    resources->set_cpuset_cpus(
+        Common::CgroupManager::FormatCpusetString(core_ids));
+  }
+
+  uint64_t mem_bytes = step_res.memory_bytes();
+  if (mem_bytes < Common::CgConstant::kCgMinMem) {
+    CRANE_WARN("Container memory limit {} < min_mem {}, clamping to min_mem.",
+               mem_bytes, Common::CgConstant::kCgMinMem);
+    mem_bytes = Common::CgConstant::kCgMinMem;
+  }
+  if (mem_bytes > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return std::unexpected("container memory limit exceeds int64 range");
+  }
+  resources->set_memory_limit_in_bytes(static_cast<int64_t>(mem_bytes));
+  return {};
 }
 
 template <typename SecurityContext>
@@ -747,6 +815,11 @@ void StepInstance::RecordTaskResult(StepStatus new_status, uint32_t exit_code,
   if (new_status != StepStatus::Completed)
     result.final_status_on_termination = new_status;
 
+  if (final_info.oom_reason.has_value() && !final_info.oom_reason->empty() &&
+      m_task_oom_reason_.empty()) {
+    m_task_oom_reason_ = *final_info.oom_reason;
+  }
+
   switch (final_info.cause) {
   case TaskFinalizeCause::NORMAL:
     m_has_natural_task_exit_ |= final_info.raw_exit.has_value();
@@ -772,7 +845,10 @@ void StepInstance::FinalizeOomStatus() {
 
   const auto& evidence = oom_monitor.GetEvidence();
   auto& result = final_termination_status;
-  if (!evidence.workload.empty()) {
+  if (!m_task_oom_reason_.empty()) {
+    result.final_status_on_termination = StepStatus::OutOfMemory;
+    result.final_reason_on_termination = m_task_oom_reason_;
+  } else if (!evidence.workload.empty()) {
     result.final_status_on_termination = StepStatus::OutOfMemory;
     result.final_reason_on_termination = evidence.workload;
   } else if (!evidence.ancestor.empty()) {
@@ -1801,13 +1877,14 @@ CraneErrCode PodInstance::SetPodSandboxConfig_(
   // log directory
   m_pod_config_.set_log_directory(m_log_dir_);
 
-  // FIXME: This is just a workaround. Let's use job's cgroup before resourceV3
-  // refactoring. Here set cgroup parent to <job_id>/
+  auto cgroup_parent = BuildCriCgroupParent_(g_config.JobCgStr);
+  if (!cgroup_parent) {
+    CRANE_ERROR("Invalid job cgroup '{}' for pod #{}: {}", g_config.JobCgStr,
+                job_id, cgroup_parent.error());
+    return CraneErrCode::ERR_CGROUP;
+  }
   auto* linux_config = m_pod_config_.mutable_linux();
-  linux_config->set_cgroup_parent(std::filesystem::path(g_config.SupvCgroupPath)
-                                      .parent_path()
-                                      .parent_path()
-                                      .string());
+  linux_config->set_cgroup_parent(*cgroup_parent);
 
   // security context
   auto* sec_ctx = linux_config->mutable_security_context();
@@ -2225,6 +2302,13 @@ const TaskExitInfo& ContainerInstance::HandleContainerExited(
       .is_terminated_by_signal = signaled,
       .value = signaled ? status.exit_code() - 128 : status.exit_code(),
   };
+  if (status.reason() == "OOMKilled") {
+    m_final_info_.oom_reason =
+        status.message().empty()
+            ? "Container killed by OOM (CRI reason=OOMKilled)"
+            : std::format("Container killed by OOM (CRI reason=OOMKilled): {}",
+                          status.message());
+  }
 
   return m_final_info_.raw_exit.value();
 }
@@ -2363,9 +2447,27 @@ CraneErrCode ContainerInstance::SetContainerConfig_(
   m_container_config_.set_stdin_once(ca_meta.stdin_once());
   m_container_config_.set_tty(ca_meta.tty());
 
+  // Always recompute cgroup_parent from trusted job config rather than trusting
+  // the pod config deserialized from the user-owned job working directory.
+  auto cgroup_parent = BuildCriCgroupParent_(g_config.JobCgStr);
+  if (!cgroup_parent) {
+    CRANE_ERROR("Invalid job cgroup '{}' for container #{}.{}: {}",
+                g_config.JobCgStr, job_id, step_id, cgroup_parent.error());
+    return CraneErrCode::ERR_CGROUP;
+  }
+  m_pod_config_.mutable_linux()->set_cgroup_parent(*cgroup_parent);
+
+  auto* linux_config = m_container_config_.mutable_linux();
+  if (auto res_ok = SetContainerResources_(GetParentStep().res(),
+                                           linux_config->mutable_resources());
+      !res_ok) {
+    CRANE_ERROR("Invalid container resource limits for #{}.{}: {}", job_id,
+                step_id, res_ok.error());
+    return CraneErrCode::ERR_INVALID_PARAM;
+  }
+
   // security context
-  auto* sec_ctx =
-      m_container_config_.mutable_linux()->mutable_security_context();
+  auto* sec_ctx = linux_config->mutable_security_context();
 
   if (m_parent_step_inst_->gids.empty()) {
     CRANE_ERROR("Container #{}.{} has no resolved execution groups", job_id,

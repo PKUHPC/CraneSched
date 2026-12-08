@@ -18,6 +18,7 @@ set(CRANE_UNIT_TEST_TARGETS
     dedicated_resource_test
     utilities_test
     prolog_epilog_test
+    cri_client_test
     misc_cgroup_v2_fs_test
     misc_pam_util_test
 )

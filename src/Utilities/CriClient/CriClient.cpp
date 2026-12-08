@@ -215,7 +215,12 @@ bool CriClient::IsRuntimeVersionSupported(std::string_view version) {
          (major == kCriMinRuntimeMajor && minor >= kCriMinRuntimeMinor);
 }
 
-void CriClient::RuntimeConfig() const {
+bool CriClient::IsCgroupDriverSupported(api::CgroupDriver driver) {
+  return driver == api::CgroupDriver::CGROUPFS;
+}
+
+CraneExpectedRich<std::optional<api::CgroupDriver>> CriClient::GetCgroupDriver()
+    const {
   using api::RuntimeConfigRequest;
   using api::RuntimeConfigResponse;
 
@@ -227,21 +232,72 @@ void CriClient::RuntimeConfig() const {
                        m_config_.request_timeout);
 
   auto status = m_rs_stub_->RuntimeConfig(&context, request, &response);
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+    return std::optional<api::CgroupDriver>{std::nullopt};
+  }
   if (!status.ok()) {
-    CRANE_ERROR("Failed to get CRI runtime config: {}", status.error_message());
-    return;
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CRI_GENERIC,
+        std::format("Failed to get CRI runtime config: [gRPC:{}] {}",
+                    static_cast<int>(status.error_code()),
+                    status.error_message())));
   }
 
 #ifdef linux
 #  pragma push_macro("linux")
 #  undef linux
 #endif
+  if (!response.has_linux()) {
+    return std::optional<api::CgroupDriver>{std::nullopt};
+  }
   auto cg = response.linux().cgroup_driver();
 #ifdef linux
 #  pragma pop_macro("linux")
 #endif
 
-  CRANE_TRACE("CRI replied: cgroup_driver={}", api::CgroupDriver_Name(cg));
+  return std::optional<api::CgroupDriver>{cg};
+}
+
+CraneExpectedRich<void> CriClient::CheckCgroupDriver() const {
+  auto cgroup_driver = GetCgroupDriver();
+  if (!cgroup_driver.has_value()) {
+    return std::unexpected(cgroup_driver.error());
+  }
+  if (!cgroup_driver->has_value()) {
+    CRANE_WARN(
+        "CRI runtime did not report a Linux cgroup driver; ensure it uses "
+        "cgroupfs so container jobs run under CraneSched cgroups.");
+    return {};
+  }
+  if (!IsCgroupDriverSupported(**cgroup_driver)) {
+    const std::string& driver_name = api::CgroupDriver_Name(**cgroup_driver);
+    const std::string driver_label =
+        driver_name.empty() ? std::to_string(static_cast<int>(**cgroup_driver))
+                            : driver_name;
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CRI_GENERIC,
+        std::format(
+            "Container runtime cgroup driver '{}' is unsupported; CraneSched "
+            "requires cgroupfs (SystemdCgroup = false for containerd or "
+            "cgroup_manager = \"cgroupfs\" for CRI-O).",
+            driver_label)));
+  }
+  CRANE_INFO("CRI runtime cgroup driver: {}",
+             api::CgroupDriver_Name(**cgroup_driver));
+  return {};
+}
+
+void CriClient::RuntimeConfig() const {
+  auto cg = GetCgroupDriver();
+  if (!cg.has_value()) {
+    CRANE_ERROR("{}", cg.error().description());
+    return;
+  }
+  if (!cg->has_value()) {
+    CRANE_TRACE("CRI runtime did not report a Linux cgroup driver");
+    return;
+  }
+  CRANE_TRACE("CRI replied: cgroup_driver={}", api::CgroupDriver_Name(**cg));
 }
 
 std::optional<std::string> CriClient::GetImageId(

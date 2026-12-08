@@ -24,11 +24,13 @@
 #include "CgroupManager.h"
 
 #include <fcntl.h>
+#include <unistd.h>
 
 #include <bit>
 #include <cctype>
 #include <cerrno>
 #include <cstring>
+#include <sstream>
 
 #include "CgroupV2Fs.h"
 
@@ -183,6 +185,73 @@ class CgroupOpGate {
   sem_t* sem_{SEM_FAILED};
   int64_t wait_ms_{0};
 };
+
+bool SignalCgroupPids(const std::set<pid_t>& pids, int signum,
+                      const std::string& cg_name) {
+  bool success = true;
+  for (pid_t pid : pids) {
+    if (pid <= 0) continue;
+    if (kill(pid, signum) != 0 && errno != ESRCH) {
+      CRANE_ERROR("Failed to signal process {} in cgroup {}: {}", pid, cg_name,
+                  strerror(errno));
+      success = false;
+    }
+  }
+  return success;
+}
+
+std::optional<std::filesystem::path> ResolveControllerMountPath(
+    const char* controller_str, const std::string& cg_name) {
+  char* mount_point = nullptr;
+  const int rc = cgroup_get_subsys_mount_point(controller_str, &mount_point);
+  if (rc != 0 || mount_point == nullptr) {
+    free(mount_point);
+    CRANE_ERROR(
+        "Failed to resolve mount point for controller '{}' (cgroup '{}'): {}",
+        controller_str, cg_name, cgroup_strerror(rc));
+    return std::nullopt;
+  }
+  std::filesystem::path path = std::filesystem::path(mount_point) / cg_name;
+  free(mount_point);
+  return path;
+}
+
+std::optional<std::set<std::filesystem::path>> V1ControllerPaths(
+    Cgroup& cg_info) {
+  const std::string& cg_name = cg_info.GetCgroupName();
+  auto controller_count = cgroup_get_controller_count(cg_info.NativeHandle());
+  if (controller_count == -1) {
+    CRANE_ERROR("Failed to get controller count for cgroup \"{}\"", cg_name);
+    return std::nullopt;
+  }
+
+  std::set<std::filesystem::path> paths;
+  if (controller_count == 0) {
+    auto resolved =
+        ResolveControllerMountPath(CgConstant::GetControllerStringView(
+                                       CgConstant::Controller::CPU_CONTROLLER)
+                                       .data(),
+                                   cg_name);
+    if (!resolved.has_value()) return std::nullopt;
+    paths.insert(std::move(*resolved));
+    return paths;
+  }
+
+  for (int i = 0; i < controller_count; ++i) {
+    struct cgroup_controller* controller =
+        cgroup_get_controller_by_index(cg_info.NativeHandle(), i);
+    if (controller == nullptr) {
+      CRANE_ERROR("Failed to get controller by index {} for cgroup \"{}\"", i,
+                  cg_name);
+      return std::nullopt;
+    }
+    const char* controller_str = cgroup_get_controller_name(controller);
+    auto resolved = ResolveControllerMountPath(controller_str, cg_name);
+    if (!resolved.has_value()) return std::nullopt;
+    paths.insert(std::move(*resolved));
+  }
+  return paths;
+}
 
 }  // namespace
 
@@ -603,6 +672,162 @@ CgroupStrParsedIds CgroupManager::ParseIdsFromCgroupStr_(
       cgroup_str.find(std::string(CgConstant::kOverflowCgName) + "/") !=
       std::string::npos;
   return {job_id, step_id, subgroup, task_id, is_overflow};
+}
+
+CgroupStrParsedIds CgroupManager::ParseIdsFromProcCgroupLine(
+    const std::string& line) {
+  // /proc/<pid>/cgroup lines have the format "<id>:<controllers>:<path>".
+  // Anchor on the procfs header and the /crane/ root prefix so unrelated paths
+  // (e.g. /system.slice/job_42 or paths containing ':') cannot match and nested
+  // container subpaths like /crane/job_42/<cid>/job_99 always resolve to 42.
+  static const LazyRE2 proc_header_pattern(R"(\d+:[^:]*:(/.*))");
+  std::string cg_path;
+  if (!RE2::FullMatch(line, *proc_header_pattern, &cg_path)) {
+    return {};
+  }
+
+  static const std::string root_prefix =
+      std::format("/{}/", CgConstant::kRootCgNamePrefix);
+  if (!cg_path.starts_with(root_prefix)) {
+    return {};
+  }
+  const std::string rel_path = cg_path.substr(root_prefix.size());
+
+  static const auto native_pattern_str = std::format(
+      R"((?:({})\/)?{}(\d+)(?:\/{}(\d+)(?:\/(system|user)(?:\/{}(\d+))?)?)?)",
+      CgConstant::kOverflowCgName, CgConstant::kJobCgNamePrefix,
+      CgConstant::kStepCgNamePrefix, CgConstant::kTaskCgNamePrefix);
+  static const LazyRE2 native_pattern(native_pattern_str.c_str());
+  std::optional<std::string> overflow;
+  std::optional<job_id_t> job_id;
+  std::optional<step_id_t> step_id;
+  std::optional<std::string> system_or_user;
+  std::optional<task_id_t> task_id;
+  if (RE2::FullMatch(rel_path, *native_pattern, &overflow, &job_id, &step_id,
+                     &system_or_user, &task_id)) {
+    StepSubgroup subgroup = StepSubgroup::None;
+    if (system_or_user) {
+      subgroup = *system_or_user == "system" ? StepSubgroup::System
+                                             : StepSubgroup::User;
+    }
+    return {job_id, step_id, subgroup, task_id, overflow.has_value()};
+  }
+
+  // Container processes run in runtime-created child cgroups under
+  // /crane/[overflow/]job_<id>/<container_id>[/...] rather than step/task dirs.
+  static const auto container_pattern_str =
+      std::format(R"((?:({})\/)?{}(\d+)\/[^/\s]+(?:\/.*)?)",
+                  CgConstant::kOverflowCgName, CgConstant::kJobCgNamePrefix);
+  static const LazyRE2 container_pattern(container_pattern_str.c_str());
+  overflow.reset();
+  job_id.reset();
+  if (!RE2::FullMatch(rel_path, *container_pattern, &overflow, &job_id) ||
+      !job_id.has_value()) {
+    return {};
+  }
+  return {job_id, std::nullopt, StepSubgroup::None, std::nullopt,
+          overflow.has_value()};
+}
+
+bool CgroupManager::CollectCgroupTreeProcs(const std::filesystem::path& root,
+                                           std::set<pid_t>* pids) {
+  std::error_code ec;
+  if (!std::filesystem::exists(root, ec)) {
+    return !ec;
+  }
+
+  std::vector<std::filesystem::path> stack{root};
+  while (!stack.empty()) {
+    auto dir = std::move(stack.back());
+    stack.pop_back();
+
+    const auto procs_path = dir / "cgroup.procs";
+    const int fd =
+        ::open(procs_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+      const int err = errno;
+      if (err == ENOENT || err == ENODEV) {
+        if (dir != root) continue;
+        std::error_code exists_ec;
+        if (!std::filesystem::exists(root, exists_ec) && !exists_ec) {
+          continue;
+        }
+      }
+      CRANE_ERROR("Failed to open {}: {}", procs_path.string(), strerror(err));
+      return false;
+    }
+
+    std::string content;
+    char buf[4096];
+    int read_err = 0;
+    while (true) {
+      const ssize_t n = ::read(fd, buf, sizeof(buf));
+      if (n > 0) {
+        content.append(buf, static_cast<size_t>(n));
+        continue;
+      }
+      if (n == 0) break;
+      if (errno == EINTR) continue;
+      read_err = errno;
+      break;
+    }
+    ::close(fd);
+
+    if (read_err != 0) {
+      if (read_err == ENOENT || read_err == ENODEV) {
+        if (dir != root) continue;
+        std::error_code exists_ec;
+        if (!std::filesystem::exists(root, exists_ec) && !exists_ec) {
+          continue;
+        }
+      }
+      CRANE_ERROR("Failed to read {}: {}", procs_path.string(),
+                  strerror(read_err));
+      return false;
+    }
+
+    std::istringstream iss(content);
+    pid_t pid = 0;
+    while (iss >> pid) {
+      if (pids != nullptr) pids->insert(pid);
+    }
+
+    std::error_code iter_ec;
+    std::filesystem::directory_iterator it(dir, iter_ec);
+    if (iter_ec) {
+      if (iter_ec == std::errc::no_such_file_or_directory) {
+        continue;
+      }
+      CRANE_ERROR("Failed to iterate cgroup directory {}: {}", dir.string(),
+                  iter_ec.message());
+      return false;
+    }
+
+    const std::filesystem::directory_iterator end;
+    while (it != end) {
+      std::error_code entry_ec;
+      const auto st = it->symlink_status(entry_ec);
+      if (entry_ec) {
+        if (entry_ec != std::errc::no_such_file_or_directory) {
+          CRANE_ERROR("Failed to stat cgroup entry {}: {}", it->path().string(),
+                      entry_ec.message());
+          return false;
+        }
+      } else if (std::filesystem::is_directory(st)) {
+        stack.push_back(it->path());
+      }
+      it.increment(iter_ec);
+      if (iter_ec) {
+        if (iter_ec == std::errc::no_such_file_or_directory) {
+          break;
+        }
+        CRANE_ERROR("Failed to traverse cgroup directory {}: {}", dir.string(),
+                    iter_ec.message());
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 /**
@@ -1110,7 +1335,7 @@ CraneExpected<CgroupStrParsedIds> CgroupManager::GetIdsByPid(pid_t pid) {
     // TODO: Add examples in comments below.
     std::string line;
     while (std::getline(infile, line)) {
-      auto parsed_ids = ParseIdsFromCgroupStr_(line);
+      auto parsed_ids = ParseIdsFromProcCgroupLine(line);
       auto job_id_opt = std::get<CgConstant::kParsedJobIdIdx>(parsed_ids);
 
       // if job_id found, entry is valid.
@@ -1124,7 +1349,7 @@ CraneExpected<CgroupStrParsedIds> CgroupManager::GetIdsByPid(pid_t pid) {
       return std::unexpected(CraneErrCode::ERR_SYSTEM_ERR);
     }
 
-    auto parsed_ids = ParseIdsFromCgroupStr_(line);
+    auto parsed_ids = ParseIdsFromProcCgroupLine(line);
     auto job_id_opt = std::get<CgConstant::kParsedJobIdIdx>(parsed_ids);
 
     // If job_id found, entry is valid.
@@ -1615,74 +1840,32 @@ bool CgroupV1::SetDeviceAccess(const std::unordered_set<SlotId>& devices,
 // being created during the kill operation or some processes dead before we kill
 // them.
 bool CgroupV1::KillAllProcesses(int signum) {
-  using namespace CgConstant::Internal;
-
-  const char* cg_name = m_cgroup_info_.GetCgroupName().c_str();
-  auto controller_count =
-      cgroup_get_controller_count(m_cgroup_info_.NativeHandle());
-  if (controller_count == -1) {
-    CRANE_ERROR("Failed to get controller count for cgroup \"{}\"", cg_name);
-    return false;
-  }
+  auto paths = V1ControllerPaths(m_cgroup_info_);
+  if (!paths.has_value()) return false;
 
   bool success = true;
-  for (int i = 0; i < controller_count; ++i) {
-    struct cgroup_controller* controller =
-        cgroup_get_controller_by_index(m_cgroup_info_.NativeHandle(), i);
-    if (controller == nullptr) {
-      CRANE_ERROR("Failed to get controller by index {} for cgroup \"{}\"", i,
-                  cg_name);
-      success = false;
-      continue;
-    }
-    const char* controller_str = cgroup_get_controller_name(controller);
-
-    int size, rc;
-    pid_t* pids;
-
-    rc = cgroup_get_procs(const_cast<char*>(cg_name),
-                          const_cast<char*>(controller_str), &pids, &size);
-
-    if (rc == 0) {
-      for (int j = 0; j < size; ++j) {
-        if (kill(pids[j], signum) != 0 && errno != ESRCH) {
-          CRANE_ERROR("Failed to signal process {} in cgroup {}: {}", pids[j],
-                      cg_name, strerror(errno));
-          success = false;
-        }
-      }
-      free(pids);
-    } else {
-      CRANE_ERROR("cgroup_get_procs error on cgroup \"{}\" controller {}:{}",
-                  cg_name, controller_str, cgroup_strerror(rc));
+  std::set<pid_t> pids;
+  for (const auto& cg_path : *paths) {
+    if (!CgroupManager::CollectCgroupTreeProcs(cg_path, &pids)) {
       success = false;
     }
   }
-  return success;
+  return SignalCgroupPids(pids, signum, m_cgroup_info_.GetCgroupName()) &&
+         success;
 }
 
 bool CgroupV1::Empty() {
-  using namespace CgConstant::Internal;
+  auto paths = V1ControllerPaths(m_cgroup_info_);
+  if (!paths.has_value()) return false;
 
-  const char* controller = CgConstant::GetControllerStringView(
-                               CgConstant::Controller::CPU_CONTROLLER)
-                               .data();
-
-  const char* cg_name = m_cgroup_info_.GetCgroupName().c_str();
-
-  int size, rc;
-  pid_t* pids;
-
-  rc = cgroup_get_procs(const_cast<char*>(cg_name),
-                        const_cast<char*>(controller), &pids, &size);
-  if (rc == 0) {
-    free(pids);
-    return size == 0;
+  for (const auto& cg_path : *paths) {
+    std::set<pid_t> pids;
+    if (!CgroupManager::CollectCgroupTreeProcs(cg_path, &pids) ||
+        !pids.empty()) {
+      return false;
+    }
   }
-
-  CRANE_ERROR("cgroup_get_procs error on cgroup \"{}\": {}", cg_name,
-              cgroup_strerror(rc));
-  return false;
+  return true;
 }
 
 void CgroupV1::Destroy() { CgroupInterface::Destroy(); }
@@ -1908,37 +2091,21 @@ bool CgroupV2::KillAllProcesses(int signum) {
                                               signum);
   }
 
-  using namespace CgConstant::Internal;
-
-  const char* controller = CgConstant::GetControllerStringView(
-                               CgConstant::Controller::CPU_CONTROLLER_V2)
-                               .data();
-
-  const char* cg_name = m_cgroup_info_.GetCgroupName().c_str();
-
+  const std::string& cg_name = m_cgroup_info_.GetCgroupName();
   CRANE_TRACE("Killing process with signal {} in cgroup: {}", signum, cg_name);
-  int size, rc;
-  pid_t* pids;
+  auto cg_path =
+      ResolveControllerMountPath(CgConstant::GetControllerStringView(
+                                     CgConstant::Controller::CPU_CONTROLLER_V2)
+                                     .data(),
+                                 cg_name);
+  if (!cg_path.has_value()) return false;
 
-  rc = cgroup_get_procs(const_cast<char*>(cg_name),
-                        const_cast<char*>(controller), &pids, &size);
-
-  if (rc == 0) {
-    bool success = true;
-    for (int i = 0; i < size; ++i) {
-      if (kill(pids[i], signum) != 0 && errno != ESRCH) {
-        CRANE_ERROR("Failed to signal process {} in cgroup {}: {}", pids[i],
-                    cg_name, strerror(errno));
-        success = false;
-      }
-    }
-    free(pids);
-    return success;
+  std::set<pid_t> pids;
+  if (!CgroupManager::CollectCgroupTreeProcs(*cg_path, &pids)) {
+    return false;
   }
 
-  CRANE_ERROR("cgroup_get_procs error on cgroup \"{}\": {}", cg_name,
-              cgroup_strerror(rc));
-  return false;
+  return SignalCgroupPids(pids, signum, cg_name);
 }
 
 bool CgroupV2::Empty() {
@@ -1946,28 +2113,15 @@ bool CgroupV2::Empty() {
     return m_v2_fs_backend_->Empty(m_cgroup_info_.GetCgroupName());
   }
 
-  using namespace CgConstant::Internal;
+  auto cg_path =
+      ResolveControllerMountPath(CgConstant::GetControllerStringView(
+                                     CgConstant::Controller::CPU_CONTROLLER_V2)
+                                     .data(),
+                                 m_cgroup_info_.GetCgroupName());
+  if (!cg_path.has_value()) return false;
 
-  const char* controller = CgConstant::GetControllerStringView(
-                               CgConstant::Controller::CPU_CONTROLLER_V2)
-                               .data();
-
-  const char* cg_name = m_cgroup_info_.GetCgroupName().c_str();
-
-  int size, rc;
-  pid_t* pids;
-
-  rc = cgroup_get_procs(const_cast<char*>(cg_name),
-                        const_cast<char*>(controller), &pids, &size);
-  if (rc == 0) {
-    // NOLINTNEXTLINE(hicpp-no-malloc)
-    free(pids);
-    return size == 0;
-  }
-
-  CRANE_ERROR("cgroup_get_procs error on cgroup \"{}\": {}", cg_name,
-              cgroup_strerror(rc));
-  return false;
+  std::set<pid_t> pids;
+  return CgroupManager::CollectCgroupTreeProcs(*cg_path, &pids) && pids.empty();
 }
 
 void CgroupV2::Destroy() {
@@ -2154,7 +2308,7 @@ bool CgroupManager::InitCpuPool(const std::set<uint32_t>& node_cpus) {
   m_overflow_bits_.assign(m_core_count_, false);
   for (uint32_t c : node_cpus) m_overflow_bits_[c] = true;
 
-  auto all_cpus_str = FormatCpusetString_(node_cpus);
+  auto all_cpus_str = FormatCpusetString(node_cpus);
 
   // cgroupv1 cpuset: initialize crane/ and overflow/ in the cpuset hierarchy.
   // In v1, cpuset is a separate hierarchy. Empty cpuset.cpus means "nothing
@@ -2208,7 +2362,7 @@ void CgroupManager::ReleaseJobCpuPool(
     ReleaseCoresForIntJob(cpu_set.core_ids);
     WriteOverflowCpuset();
     CRANE_DEBUG("Released INT job #{} cpus=[{}]", job_id,
-                FormatCpusetString_(cpu_set.core_ids));
+                FormatCpusetString(cpu_set.core_ids));
   } else {
     CRANE_DEBUG("Released overflow job #{}", job_id);
   }
@@ -2263,7 +2417,7 @@ std::string CgroupManager::FormatOverflowCpusetString_() {
   return result;
 }
 
-std::string CgroupManager::FormatCpusetString_(const std::set<uint32_t>& cpus) {
+std::string CgroupManager::FormatCpusetString(const std::set<uint32_t>& cpus) {
   if (cpus.empty()) return "";
 
   std::string result;
