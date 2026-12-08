@@ -270,13 +270,17 @@ CraneExpectedRich<void> CriClient::CheckCgroupDriver() const {
     return {};
   }
   if (!IsCgroupDriverSupported(**cgroup_driver)) {
+    const std::string& driver_name = api::CgroupDriver_Name(**cgroup_driver);
+    const std::string driver_label =
+        driver_name.empty() ? std::to_string(static_cast<int>(**cgroup_driver))
+                            : driver_name;
     return std::unexpected(FormatRichErr(
         CraneErrCode::ERR_CRI_GENERIC,
         std::format(
             "Container runtime cgroup driver '{}' is unsupported; CraneSched "
             "requires cgroupfs (SystemdCgroup = false for containerd or "
             "cgroup_manager = \"cgroupfs\" for CRI-O).",
-            api::CgroupDriver_Name(**cgroup_driver))));
+            driver_label)));
   }
   CRANE_INFO("CRI runtime cgroup driver: {}",
              api::CgroupDriver_Name(**cgroup_driver));

@@ -815,6 +815,11 @@ void StepInstance::RecordTaskResult(StepStatus new_status, uint32_t exit_code,
   if (new_status != StepStatus::Completed)
     result.final_status_on_termination = new_status;
 
+  if (final_info.oom_reason.has_value() && !final_info.oom_reason->empty() &&
+      m_task_oom_reason_.empty()) {
+    m_task_oom_reason_ = *final_info.oom_reason;
+  }
+
   switch (final_info.cause) {
   case TaskFinalizeCause::NORMAL:
     m_has_natural_task_exit_ |= final_info.raw_exit.has_value();
@@ -840,7 +845,10 @@ void StepInstance::FinalizeOomStatus() {
 
   const auto& evidence = oom_monitor.GetEvidence();
   auto& result = final_termination_status;
-  if (!evidence.workload.empty()) {
+  if (!m_task_oom_reason_.empty()) {
+    result.final_status_on_termination = StepStatus::OutOfMemory;
+    result.final_reason_on_termination = m_task_oom_reason_;
+  } else if (!evidence.workload.empty()) {
     result.final_status_on_termination = StepStatus::OutOfMemory;
     result.final_reason_on_termination = evidence.workload;
   } else if (!evidence.ancestor.empty()) {
@@ -2294,6 +2302,13 @@ const TaskExitInfo& ContainerInstance::HandleContainerExited(
       .is_terminated_by_signal = signaled,
       .value = signaled ? status.exit_code() - 128 : status.exit_code(),
   };
+  if (status.reason() == "OOMKilled") {
+    m_final_info_.oom_reason =
+        status.message().empty()
+            ? "Container killed by OOM (CRI reason=OOMKilled)"
+            : std::format("Container killed by OOM (CRI reason=OOMKilled): {}",
+                          status.message());
+  }
 
   return m_final_info_.raw_exit.value();
 }
@@ -2431,6 +2446,16 @@ CraneErrCode ContainerInstance::SetContainerConfig_(
   m_container_config_.set_stdin(ca_meta.stdin());
   m_container_config_.set_stdin_once(ca_meta.stdin_once());
   m_container_config_.set_tty(ca_meta.tty());
+
+  // Always recompute cgroup_parent from trusted job config rather than trusting
+  // the pod config deserialized from the user-owned job working directory.
+  auto cgroup_parent = BuildCriCgroupParent_(g_config.JobCgStr);
+  if (!cgroup_parent) {
+    CRANE_ERROR("Invalid job cgroup '{}' for container #{}.{}: {}",
+                g_config.JobCgStr, job_id, step_id, cgroup_parent.error());
+    return CraneErrCode::ERR_CGROUP;
+  }
+  m_pod_config_.mutable_linux()->set_cgroup_parent(*cgroup_parent);
 
   auto* linux_config = m_container_config_.mutable_linux();
   if (auto res_ok = SetContainerResources_(GetParentStep().res(),

@@ -79,6 +79,45 @@ RuntimeApiVersion:  v1
 
 If errors occur, enable CRI support according to the runtime configuration documentation.
 
+#### Configure Cgroup Driver
+
+On both cgroup v1 and cgroup v2 hosts, the container runtime must use the **`cgroupfs` driver** so containers run under CraneSched-managed job cgroups (`/crane/`).
+
+When `Container.Enabled = true`, `craned` queries CRI `RuntimeConfig` at startup: it refuses to start if the runtime reports the `systemd` driver, and logs a warning while continuing if `RuntimeConfig` is unimplemented (for example on containerd 1.7), in which case operators must ensure `cgroupfs` is configured manually.
+
+=== "containerd 2.x"
+
+    Ensure `SystemdCgroup = false` in `/etc/containerd/config.toml`:
+
+    ```toml
+    [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+      SystemdCgroup = false
+    ```
+
+    Restart `containerd` after updating the configuration.
+
+=== "containerd 1.7"
+
+    Ensure `SystemdCgroup = false` in `/etc/containerd/config.toml`:
+
+    ```toml
+    [plugins.'io.containerd.grpc.v1.cri'.containerd.runtimes.runc.options]
+      SystemdCgroup = false
+    ```
+
+    Restart `containerd` after updating the configuration.
+
+=== "CRI-O"
+
+    Configure `cgroup_manager` in `/etc/crio/crio.conf.d/10-cgroupfs.conf`:
+
+    ```toml
+    [crio.runtime]
+    cgroup_manager = "cgroupfs"
+    ```
+
+    Restart `crio` after updating the configuration.
+
 #### Enable Remote Connections
 
 CraneSched allows users to connect to their running container jobs from any node in the cluster. Therefore, configure the container runtime to allow remote connections from other nodes in the cluster.

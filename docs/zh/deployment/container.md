@@ -79,6 +79,45 @@ RuntimeApiVersion:  v1
 
 如果出现错误，请按容器运行时的配置文档启用 CRI 支持。
 
+#### 配置 Cgroup 驱动
+
+无论宿主机使用 cgroup v1 还是 cgroup v2，容器运行时都必须配置为 **`cgroupfs` 驱动**，以确保容器归入鹤思管理的作业 cgroup（`/crane/`）。
+
+启用 `Container.Enabled = true` 时，`craned` 会在启动阶段调用 CRI `RuntimeConfig` 检查 cgroup 驱动：若运行时报告 `systemd` 驱动，`craned` 会直接拒绝启动；若运行时未实现 `RuntimeConfig`（例如 containerd 1.7），`craned` 会打印告警并继续启动，请运维人员自行确认已配置为 `cgroupfs`。
+
+=== "containerd 2.x"
+
+    在 `/etc/containerd/config.toml` 中确认 `SystemdCgroup = false`：
+
+    ```toml
+    [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+      SystemdCgroup = false
+    ```
+
+    修改后重启 `containerd` 服务。
+
+=== "containerd 1.7"
+
+    在 `/etc/containerd/config.toml` 中确认 `SystemdCgroup = false`：
+
+    ```toml
+    [plugins.'io.containerd.grpc.v1.cri'.containerd.runtimes.runc.options]
+      SystemdCgroup = false
+    ```
+
+    修改后重启 `containerd` 服务。
+
+=== "CRI-O"
+
+    在 `/etc/crio/crio.conf.d/10-cgroupfs.conf` 中设置：
+
+    ```toml
+    [crio.runtime]
+    cgroup_manager = "cgroupfs"
+    ```
+
+    修改后重启 `crio` 服务。
+
 #### 启用远程连接
 
 鹤思系统允许用户在集群任意节点上连接到本用户正在运行的容器作业。因此，需配置容器运行时允许来自本集群其他节点的远程连接。
