@@ -37,7 +37,7 @@ func submissionDate(option, raw string, now time.Time) (time.Time, error) {
 			return invalid(0)
 		}
 		t := time.Unix(n, 0)
-		if t.Year() > 9999 {
+		if t.UTC().Year() < 1 || t.UTC().Year() > 9999 {
 			return invalid(0)
 		}
 		return t, nil
@@ -77,7 +77,7 @@ func submissionDate(option, raw string, now time.Time) (time.Time, error) {
 		default:
 			t = time.Unix(now.Unix()+n, 0).In(now.Location())
 		}
-		if t.Year() < 1 || t.Year() > 9999 {
+		if t.UTC().Year() < 1 || t.UTC().Year() > 9999 {
 			return invalid(4)
 		}
 		return t.Truncate(time.Second), nil
@@ -146,6 +146,9 @@ func submissionDate(option, raw string, now time.Time) (time.Time, error) {
 			yy, _ := strconv.Atoi(token[:4])
 			mm, _ := strconv.Atoi(token[5:7])
 			dd, _ := strconv.Atoi(token[8:])
+			if yy < 1 {
+				return invalid(pos)
+			}
 			if mm < 1 || mm > 12 {
 				return invalid(pos + 5)
 			}
@@ -204,5 +207,9 @@ func submissionDate(option, raw string, now time.Time) (time.Time, error) {
 			}
 		}
 	}
-	return time.Date(year, month, day, hour, minute, second, 0, now.Location()), nil
+	t := time.Date(year, month, day, hour, minute, second, 0, now.Location())
+	if t.UTC().Year() < 1 || t.UTC().Year() > 9999 {
+		return invalid(0)
+	}
+	return t, nil
 }

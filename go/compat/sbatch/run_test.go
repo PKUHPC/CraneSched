@@ -318,8 +318,9 @@ func TestScriptDirectivesChdirAndSignal(t *testing.T) {
 		wantCwd   string
 		wantOut   string
 	}{
-		{"dot", "#SBATCH --chdir=.\n#SBATCH -o rel.out", nil, submitDir, filepath.Join(submitDir, "rel.out")},
-		{"relative", "#SBATCH --chdir=results\n#SBATCH -o rel.out", nil, filepath.Join(submitDir, "results"), filepath.Join(submitDir, "results", "rel.out")},
+		{"dot", "#SBATCH --chdir=.\n#SBATCH -o rel.out", nil, submitDir, "rel.out"},
+		{"relative", "#SBATCH --chdir=results\n#SBATCH -o rel.out", nil, filepath.Join(submitDir, "results"), "rel.out"},
+		{"cwd_with_percent", "#SBATCH --chdir=run%j\n#SBATCH -o rel.out", nil, filepath.Join(submitDir, "run%j"), "rel.out"},
 		{"parent", "#SBATCH --chdir=../results", nil, filepath.Join(root, "results"), "slurm-%j.out"},
 		{"absolute", "#SBATCH --chdir=" + absoluteDir, nil, absoluteDir, "slurm-%j.out"},
 		{"cli_overrides_script", "#SBATCH --chdir=" + absoluteDir, []string{"-D", "results"}, filepath.Join(submitDir, "results"), "slurm-%j.out"},

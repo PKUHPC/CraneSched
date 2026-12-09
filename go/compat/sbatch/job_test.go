@@ -55,8 +55,14 @@ func TestArrayListPreservesMembership(t *testing.T) {
 
 func TestBatchPathKeepsEscapedTokens(t *testing.T) {
 	got, err := batchPath("%%S-%J-%s-%1000j-%03b-%r", "/work")
-	if err != nil || got != "/work/%%S-%j-batch-%10j-%3b-%r" {
+	if err != nil || got != "%%S-%j-batch-%10j-%3b-%r" {
 		t.Fatalf("path=%q error=%v", got, err)
+	}
+	if abs, err := batchPath("/logs/%J.out", "/work"); err != nil || abs != "/logs/%j.out" {
+		t.Fatalf("abs path=%q error=%v", abs, err)
+	}
+	if lit, err := batchPath("\\%j.out", "/work/run%j"); err != nil || lit != "/work/run%j/\\%j.out" {
+		t.Fatalf("literal path=%q error=%v", lit, err)
 	}
 	if _, err := batchPath("%S.out", "/work"); err == nil {
 		t.Fatal("expected SLUID capability diagnostic")
@@ -117,12 +123,20 @@ func TestCompatOptionsAndMappings(t *testing.T) {
 			t.Fatalf("io=%+v", j.IoMeta)
 		}
 		j2, err := buildJob(s, options{"output": "./none"}, map[string]string{}, dir, nil)
-		if err != nil || j2.IoMeta.OutputFilePattern != filepath.Join(dir, "none") {
+		if err != nil || j2.IoMeta.OutputFilePattern != "none" {
 			t.Fatalf("io=%+v err=%v", j2.IoMeta, err)
 		}
 		j3, err := buildJob(s, options{"output": "combined.log", "error": "combined.log", "open-mode": "truncate"}, map[string]string{}, dir, nil)
-		if err != nil || j3.IoMeta.OutputFilePattern != filepath.Join(dir, "combined.log") || j3.IoMeta.ErrorFilePattern != "" {
+		if err != nil || j3.IoMeta.OutputFilePattern != "combined.log" || j3.IoMeta.ErrorFilePattern != "" {
 			t.Fatalf("same-path dedup failed: io=%+v err=%v", j3.IoMeta, err)
+		}
+		j4, err := buildJob(s, options{"chdir": filepath.Join(dir, "run%j"), "input": "in.dat", "output": "out.log", "error": "err.log"}, map[string]string{}, dir, nil)
+		if err != nil || j4.Cwd != filepath.Join(dir, "run%j") || j4.IoMeta.InputFilePattern != "in.dat" || j4.IoMeta.OutputFilePattern != "out.log" || j4.IoMeta.ErrorFilePattern != "err.log" {
+			t.Fatalf("cwd token isolation failed: cwd=%q io=%+v err=%v", j4.Cwd, j4.IoMeta, err)
+		}
+		j5, err := buildJob(s, options{"chdir": filepath.Join(dir, "run%j"), "output": "out.log", "error": filepath.Join(dir, "run%j", "out.log")}, map[string]string{}, dir, nil)
+		if err != nil || j5.IoMeta.OutputFilePattern != "out.log" || j5.IoMeta.ErrorFilePattern != filepath.Join(dir, "run%j", "out.log") {
+			t.Fatalf("must not merge relative output with %%-expanding absolute error: io=%+v err=%v", j5.IoMeta, err)
 		}
 	})
 
@@ -154,6 +168,23 @@ func TestCompatOptionsAndMappings(t *testing.T) {
 		jFile, err := buildJob(s, o, map[string]string{}, dir, nil)
 		if err != nil || jFile.Nodelist != "h1,h2,h3" || jFile.NodeNumMin != 3 {
 			t.Fatalf("nodefile override failed: nodelist=%q min=%d err=%v", jFile.Nodelist, jFile.NodeNumMin, err)
+		}
+		jListFile, err := buildJob(s, options{"nodelist": "./hosts"}, map[string]string{}, dir, nil)
+		if err != nil || jListFile.Nodelist != "h1,h2,h3" || jListFile.NodeNumMin != 3 || jListFile.NodeNumMax != 3 {
+			t.Fatalf("nodelist slash-file failed: nodelist=%q min=%d max=%d err=%v", jListFile.Nodelist, jListFile.NodeNumMin, jListFile.NodeNumMax, err)
+		}
+		if _, err := buildJob(s, options{"nodelist": "./missing-hosts"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted missing nodelist hostfile")
+		}
+		emptyHosts := filepath.Join(dir, "empty-hosts")
+		if err := os.WriteFile(emptyHosts, []byte(" \n\t "), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := buildJob(s, options{"nodelist": "./empty-hosts"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted empty nodelist hostfile")
+		}
+		if _, err := buildJob(s, options{"nodefile": emptyHosts}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted empty nodefile")
 		}
 	})
 

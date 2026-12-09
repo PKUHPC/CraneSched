@@ -42,10 +42,23 @@ func TestSubmissionDate(t *testing.T) {
 	if got, err := submissionDate("begin", "02/29", beforeLeapDay); err != nil || !got.Equal(time.Date(2028, 2, 29, 0, 0, 0, 0, loc)) {
 		t.Errorf("02/29 from %v: got %v, %v; want 2028-02-29", beforeLeapDay, got, err)
 	}
-	for _, tc := range []struct{ in, want string }{{"garbage", "Invalid time specification (pos=0): garbage\nsbatch: error: Invalid --begin specification"}, {"15:60", "Invalid time specification (pos=3): 15:60\nsbatch: error: Invalid --begin specification"}} {
+	for _, tc := range []struct{ in, want string }{
+		{"garbage", "Invalid time specification (pos=0): garbage\nsbatch: error: Invalid --begin specification"},
+		{"15:60", "Invalid time specification (pos=3): 15:60\nsbatch: error: Invalid --begin specification"},
+		{"0000-01-01", "Invalid time specification (pos=0): 0000-01-01\nsbatch: error: Invalid --begin specification"},
+		{"9999-12-31T16:00", "Invalid time specification (pos=0): 9999-12-31T16:00\nsbatch: error: Invalid --begin specification"},
+		{"uts253402300800", "Invalid time specification (pos=0): uts253402300800\nsbatch: error: Invalid --begin specification"},
+	} {
 		_, err := submissionDate("begin", tc.in, now)
 		if err == nil || err.Error() != tc.want {
 			t.Errorf("%q: %v", tc.in, err)
 		}
+	}
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := submissionDate("begin", "0001-01-01", time.Date(2026, 3, 7, 12, 0, 0, 0, shanghai)); err == nil {
+		t.Error("accepted 0001-01-01 in UTC+8 whose UTC timestamp falls in year 0")
 	}
 }

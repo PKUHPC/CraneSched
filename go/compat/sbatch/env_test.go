@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 
 	pb "github.com/PKUHPC/CraneSched/go/generated/protos"
@@ -68,7 +69,17 @@ func TestExportFileModesAndFD(t *testing.T) {
 	}
 
 	t.Run("numeric_filename_not_treated_as_stdin_or_closed_fd", func(t *testing.T) {
-		for _, numName := range []string{"0", "99"} {
+		closedFD := -1
+		for candidate := 99; candidate < 1024; candidate++ {
+			if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(candidate), syscall.F_GETFL, 0); errno == syscall.EBADF {
+				closedFD = candidate
+				break
+			}
+		}
+		if closedFD < 0 {
+			t.Fatal("could not locate a closed descriptor")
+		}
+		for _, numName := range []string{"0", strconv.Itoa(closedFD)} {
 			if err := os.WriteFile(filepath.Join(dir, numName), []byte("NUM="+numName+"\x00"), 0600); err != nil {
 				t.Fatal(err)
 			}

@@ -103,11 +103,7 @@ func translateForeign(marker string, words []string, existingExport string) ([]s
 	dialect := pbsDialect
 	if marker == "#BSUB" {
 		dialect = lsfDialect
-		for i, w := range words {
-			if w == "-cwd" {
-				words[i] = "--cwd"
-			}
-		}
+		normalizeLSFCwd(words)
 	}
 	var result, exports []string
 	scanner := utils.NewOptionScanner(words, dialect.specs, true)
@@ -189,6 +185,67 @@ func translateForeign(marker string, words []string, existingExport string) ([]s
 		return nil, fmt.Errorf("Invalid argument: %s", rest[0])
 	}
 	return result, nil
+}
+
+// Rewrite LSF's single-dash -cwd only in option position, never as an
+// option's value (for example, #BSUB -J -cwd) or after "--".
+func normalizeLSFCwd(words []string) {
+	for i := 0; i < len(words); i++ {
+		w := words[i]
+		if w == "--" || w == "-" || !strings.HasPrefix(w, "-") {
+			break
+		}
+		if w == "-cwd" {
+			words[i] = "--cwd"
+			i++
+			continue
+		}
+		if strings.HasPrefix(w, "--") {
+			name, _, attached := strings.Cut(w[2:], "=")
+			if !attached && lsfLongRequiresArg(name) {
+				i++
+			}
+			continue
+		}
+		for j := 1; j < len(w); j++ {
+			arg, known := lsfShortArg(w[j])
+			if !known {
+				return
+			}
+			if arg == utils.NoArgument {
+				continue
+			}
+			if j == len(w)-1 {
+				i++
+			}
+			break
+		}
+	}
+}
+
+func lsfLongRequiresArg(name string) bool {
+	if name == "" {
+		return false
+	}
+	var matched []utils.OptionSpec
+	for _, spec := range lsfDialect.specs {
+		if spec.Name == name {
+			return spec.Argument == utils.RequiredArgument
+		}
+		if strings.HasPrefix(spec.Name, name) {
+			matched = append(matched, spec)
+		}
+	}
+	return len(matched) == 1 && matched[0].Argument == utils.RequiredArgument
+}
+
+func lsfShortArg(ch byte) (utils.Argument, bool) {
+	for _, spec := range lsfDialect.specs {
+		if spec.Short == ch {
+			return spec.Argument, true
+		}
+	}
+	return 0, false
 }
 
 func pbsResources(value string) ([]string, error) {
