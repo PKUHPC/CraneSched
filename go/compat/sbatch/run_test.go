@@ -370,4 +370,29 @@ func TestScriptDirectivesChdirAndSignal(t *testing.T) {
 			t.Fatalf("invalid script signal: code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
 		}
 	})
+
+	t.Run("pbs_export_preserves_sbatch_export", func(t *testing.T) {
+		if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\n#SBATCH --export=ALL\n#PBS -v FOO=bar\ntrue\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, diag bytes.Buffer
+		env := []string{"TOKEN=abc"}
+		if code := execute(t.Context(), cfg, []string{"sbatch", scriptPath}, env, strings.NewReader(""), &out, &diag); code != 0 || len(r.jobs) != 1 {
+			t.Fatalf("pbs export merge: code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+		}
+		j := <-r.jobs
+		if j.Env["TOKEN"] != "abc" || j.Env["FOO"] != "bar" {
+			t.Fatalf("expected TOKEN and FOO in env, got %v", j.Env)
+		}
+
+		out.Reset()
+		diag.Reset()
+		if code := execute(t.Context(), cfg, []string{"sbatch", "--export=CLI=1", scriptPath}, env, strings.NewReader(""), &out, &diag); code != 0 || len(r.jobs) != 1 {
+			t.Fatalf("cli export override: code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+		}
+		j = <-r.jobs
+		if j.Env["CLI"] != "1" || j.Env["TOKEN"] != "" || j.Env["FOO"] != "" {
+			t.Fatalf("CLI --export must override script directives, got %v", j.Env)
+		}
+	})
 }

@@ -295,18 +295,32 @@ func buildJob(s script, o options, env map[string]string, cwd string, argv []str
 		if err != nil {
 			return nil, fmt.Errorf("Invalid node list specified")
 		}
+		const maxNodelistHosts = 65536
+		limit := maxNodelistHosts
+		boundedByNodes := o.has("nodes") && uint64(j.NodeNumMax) < maxNodelistHosts
+		if boundedByNodes {
+			limit = int(j.NodeNumMax)
+		}
 		unique := map[string]struct{}{}
+		exceeded := false
 		for hostName := range hl.Names() {
 			unique[hostName] = struct{}{}
+			if len(unique) > limit {
+				exceeded = true
+				break
+			}
+		}
+		if exceeded {
+			if boundedByNodes {
+				return nil, o.allocationError("Requested node configuration is not available")
+			}
+			return nil, fmt.Errorf("Invalid node list specified")
 		}
 		if hostCount := uint32(len(unique)); hostCount > 0 {
 			if !o.has("nodes") {
 				j.NodeNumMin = hostCount
 				j.NodeNumMax = hostCount
 			} else {
-				if j.NodeNumMax < hostCount {
-					return nil, o.allocationError("Requested node configuration is not available")
-				}
 				if j.NodeNumMax > hostCount {
 					return nil, unsupported("requesting more nodes than --nodelist/--nodefile specifies")
 				}
@@ -401,6 +415,11 @@ func batchTime(s string) (*durationpb.Duration, error) {
 	if infinite || sec == 0 {
 		return util.InvalidDuration(), nil
 	}
+	// Reject finite durations whose minute-rounded value reaches Crane's
+	// MaxJobTimeLimit sentinel (which is a multiple of 60 seconds).
+	if sec > util.MaxJobTimeLimit-60 {
+		return nil, fmt.Errorf("time limit exceeds maximum supported duration")
+	}
 	return &durationpb.Duration{Seconds: (sec + 59) / 60 * 60}, nil
 }
 func licenses(v string) ([]*pb.JobToCtld_License, bool, error) {
@@ -485,6 +504,8 @@ func batchArray(value string) (*pb.ArraySpec, error) {
 		return util.ParseArrayRangeSpec(value)
 	}
 	ranges, limit, limited := strings.Cut(value, "%")
+	type arrayRange struct{ start, end, stride uint32 }
+	seenRanges := make(map[arrayRange]struct{})
 	ids := make(map[uint32]struct{})
 	for part := range strings.SplitSeq(ranges, ",") {
 		if part == "" {
@@ -494,8 +515,18 @@ func batchArray(value string) (*pb.ArraySpec, error) {
 		if err != nil {
 			return nil, err
 		}
-		stride := uint64(max(1, spec.GetStride()))
-		for id := uint64(spec.Start); id <= uint64(spec.End); id += stride {
+		stride := max(uint32(1), spec.GetStride())
+		last := spec.Start + ((spec.End-spec.Start)/stride)*stride
+		normStride := stride
+		if last == spec.Start {
+			normStride = 1
+		}
+		key := arrayRange{spec.Start, last, normStride}
+		if _, seen := seenRanges[key]; seen {
+			continue
+		}
+		seenRanges[key] = struct{}{}
+		for id := uint64(spec.Start); id <= uint64(last); id += uint64(stride) {
 			ids[uint32(id)] = struct{}{}
 			if len(ids) > util.MaxArrayTaskCount {
 				return nil, unsupported("arrays exceeding Crane's task count limit")

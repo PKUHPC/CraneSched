@@ -129,6 +129,7 @@ func directives(s script, ignorePBS bool, diag io.Writer) ([]string, error) {
 		}
 		result = append(result, words...)
 	}
+	var existingExport string
 	if !ignorePBS && len(result) > 0 {
 		scan := utils.NewOptionScanner(result, specs, true)
 		for {
@@ -136,14 +137,19 @@ func directives(s script, ignorePBS bool, diag io.Writer) ([]string, error) {
 			if err != nil {
 				break
 			}
-			if opt.Name == "ignore-pbs" {
+			switch opt.Name {
+			case "ignore-pbs":
 				ignorePBS = true
+			case "export":
+				existingExport = opt.Value
+			}
+			if ignorePBS {
 				break
 			}
 		}
 	}
 	if !ignorePBS {
-		extra, err := foreignDirectives(s.body)
+		extra, err := foreignDirectives(s.body, existingExport)
 		if err != nil {
 			return nil, err
 		}

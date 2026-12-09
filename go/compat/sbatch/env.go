@@ -147,9 +147,10 @@ func exportEnv(j *pb.JobToCtld, o options, env map[string]string) error {
 				step = parsed
 			}
 		}
+		maxTask := uint64(j.ArraySpec.Start) + (taskCount-1)*stride
 		j.Env["SLURM_ARRAY_TASK_COUNT"] = strconv.FormatUint(taskCount, 10)
 		j.Env["SLURM_ARRAY_TASK_MIN"] = strconv.FormatUint(uint64(j.ArraySpec.Start), 10)
-		j.Env["SLURM_ARRAY_TASK_MAX"] = strconv.FormatUint(uint64(j.ArraySpec.End), 10)
+		j.Env["SLURM_ARRAY_TASK_MAX"] = strconv.FormatUint(maxTask, 10)
 		j.Env["SLURM_ARRAY_TASK_STEP"] = strconv.Itoa(step)
 	}
 	return nil
@@ -160,18 +161,19 @@ func exportEnv(j *pb.JobToCtld, o options, env map[string]string) error {
 func exportList(value string) []string {
 	var items []string
 	start := 0
-	var single, double bool
+	var quote byte
 	for i := 0; i <= len(value); i++ {
 		if i < len(value) {
-			switch value[i] {
-			case 39:
-				single = !single
-				continue
-			case 34:
-				double = !double
+			switch c := value[i]; c {
+			case '\'', '"':
+				if quote == 0 {
+					quote = c
+				} else if quote == c {
+					quote = 0
+				}
 				continue
 			case ',':
-				if single || double {
+				if quote != 0 {
 					continue
 				}
 			default:
@@ -179,7 +181,7 @@ func exportList(value string) []string {
 			}
 		}
 		item := value[start:i]
-		if len(item) >= 2 && (item[0] == 39 || item[0] == 34) && item[len(item)-1] == item[0] {
+		if len(item) >= 2 && (item[0] == '\'' || item[0] == '"') && item[len(item)-1] == item[0] {
 			item = item[1 : len(item)-1]
 		}
 		items = append(items, item)

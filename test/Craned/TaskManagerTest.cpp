@@ -1563,4 +1563,83 @@ TEST_F(ContainerCgroupConfigTest, AttributesContainerCriOomKilledStatus) {
 #  pragma pop_macro("linux")
 #endif
 
+class BatchIoFdTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    original_job_id_ = g_config.JobId;
+    original_node_ = g_config.CranedIdOfThisNode;
+    g_config.JobId = 12345;
+    g_config.CranedIdOfThisNode = "node-a";
+    std::string pattern = "/tmp/crane-batch-io-XXXXXX";
+    ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+    dir_ = pattern;
+  }
+
+  void TearDown() override {
+    g_config.JobId = original_job_id_;
+    g_config.CranedIdOfThisNode = std::move(original_node_);
+    if (!dir_.empty()) std::filesystem::remove_all(dir_);
+  }
+
+  void RunChildBatchIo(const std::string& out_pattern,
+                       const std::string& err_pattern, bool append) {
+    StepToSupv spec;
+    spec.set_type(crane::grpc::Batch);
+    spec.set_step_type(crane::grpc::PRIMARY);
+    spec.set_cwd(dir_.string());
+    spec.add_nodelist(g_config.CranedIdOfThisNode);
+    spec.mutable_io_meta()->set_open_mode_append(append);
+
+    StepInstance step(spec);
+    ProcInstance proc(&step, 0);
+    auto meta = std::make_unique<BatchInstanceMeta>();
+    meta->parsed_output_file_pattern =
+        proc.ParseFilePathPattern_(out_pattern, dir_.string(), true, nullptr);
+    meta->parsed_error_file_pattern =
+        proc.ParseFilePathPattern_(err_pattern, dir_.string(), false, nullptr);
+    proc.m_meta_ = std::move(meta);
+
+    pid_t pid = fork();
+    ASSERT_NE(pid, -1);
+    if (pid == 0) {
+      if (proc.SetChildProcBatchFd_() != CraneErrCode::SUCCESS) _exit(2);
+      constexpr char kOut[] = "stdout-line\n";
+      constexpr char kErr[] = "stderr-line\n";
+      if (write(STDOUT_FILENO, kOut, sizeof(kOut) - 1) != sizeof(kOut) - 1) {
+        _exit(3);
+      }
+      if (write(STDERR_FILENO, kErr, sizeof(kErr) - 1) != sizeof(kErr) - 1) {
+        _exit(4);
+      }
+      _exit(0);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 0);
+  }
+
+  std::string ReadAll(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  }
+
+  job_id_t original_job_id_{};
+  std::string original_node_;
+  std::filesystem::path dir_;
+};
+
+TEST_F(BatchIoFdTest, ExpandedMatchingOutputAndErrorShareDescriptor) {
+  RunChildBatchIo("slurm-%05j.out", "slurm-%j.out", false);
+  EXPECT_EQ(ReadAll(dir_ / "slurm-12345.out"), "stdout-line\nstderr-line\n");
+}
+
+TEST_F(BatchIoFdTest, DistinctExpandedOutputAndErrorStaySeparate) {
+  RunChildBatchIo("slurm-%05j.out", "slurm-%j.err", false);
+  EXPECT_EQ(ReadAll(dir_ / "slurm-12345.out"), "stdout-line\n");
+  EXPECT_EQ(ReadAll(dir_ / "slurm-12345.err"), "stderr-line\n");
+}
+
 }  // namespace Craned::Supervisor

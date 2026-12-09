@@ -1513,6 +1513,16 @@ TEST(ResetForRequeueTest, IncrementsCountAndResetsState) {
 
   job.ResetForRequeue();
   EXPECT_EQ(job.RequeueCount(), 2);
+
+  SetupJobAllocation(job, {"node-a"});
+  auto requeued_daemon = MakeDaemonStep(&job, {"node-a"});
+  requeued_daemon->SetAllocatedRes(job.AllocatedRes());
+  EXPECT_EQ(requeued_daemon->GetStepToD("node-a").requeue_count(), 2);
+
+  auto requeued_primary = MakePrimaryStep(&job, {"node-a"});
+  requeued_primary->SetCranedIds(job.CranedIds());
+  requeued_primary->SetAllocatedRes(job.AllocatedRes());
+  EXPECT_EQ(requeued_primary->GetStepToD("node-a").requeue_count(), 2);
 }
 
 // --- Daemon AllNodesCompleting tests ---
