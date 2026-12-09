@@ -5,9 +5,12 @@
 package utils
 
 import (
+	"context"
+	"errors"
 	"io"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestOptionScanner(t *testing.T) {
@@ -70,5 +73,30 @@ func TestOptionScanner(t *testing.T) {
 		if _, err := scanner.Next(); err == nil || err == io.EOF {
 			t.Fatalf("missing deferred error: %v", args)
 		}
+	}
+}
+
+func TestEnvironMap(t *testing.T) {
+	got := EnvironMap([]string{"A=1", "B=x=y", "EMPTY=", "MALFORMED", "A=2"})
+	want := map[string]string{"A": "2", "B": "x=y", "EMPTY": ""}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
+}
+
+func TestSleepContext(t *testing.T) {
+	if err := SleepContext(t.Context(), 0); err != nil {
+		t.Fatalf("zero sleep failed: %v", err)
+	}
+	if err := SleepContext(t.Context(), time.Millisecond); err != nil {
+		t.Fatalf("short sleep failed: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := SleepContext(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled sleep = %v, want context.Canceled", err)
+	}
+	if err := SleepContext(ctx, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled zero sleep = %v, want context.Canceled", err)
 	}
 }

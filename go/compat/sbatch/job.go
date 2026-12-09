@@ -30,36 +30,81 @@ func absolutePath(dir, path string) string {
 	return filepath.Join(dir, path)
 }
 
+func parseNodesRange(v string) (uint32, uint32, error) {
+	lo, hi, has := strings.Cut(v, "-")
+	minNodes, err := count(lo)
+	if err != nil {
+		return 0, 0, invalidOption("%q is not a valid node count", v)
+	}
+	if !has {
+		return minNodes, minNodes, nil
+	}
+	maxNodes, err := count(hi)
+	if err != nil || maxNodes < minNodes {
+		return 0, 0, invalidOption("%q is not a valid node count", v)
+	}
+	return minNodes, maxNodes, nil
+}
+
+func parseOpenMode(v string) (bool, error) {
+	if len(v) == 0 {
+		return false, invalidOption("Invalid --open-mode specification")
+	}
+	switch strings.ToLower(v[:1]) {
+	case "a":
+		return true, nil
+	case "t":
+		return false, nil
+	default:
+		return false, invalidOption("Invalid --open-mode specification")
+	}
+}
+
+func parseExclusiveMode(v string) (bool, error) {
+	switch strings.ToLower(v) {
+	case "", "exclusive", "allocation":
+		return true, nil
+	case "oversubscribe", "user", "mcs", "topo":
+		return false, nil
+	default:
+		return false, invalidOption("Invalid --exclusive specification")
+	}
+}
+
+func parseRequeueMode(v string) (bool, error) {
+	switch strings.ToLower(v) {
+	case "", "1":
+		return true, nil
+	case "expedite":
+		return false, nil
+	default:
+		return false, invalidOption("Invalid --requeue specification")
+	}
+}
+
+func validateArrayChars(v string, testOnly bool) error {
+	if strings.IndexFunc(v, func(r rune) bool { return (r < '0' || r > '9') && !strings.ContainsRune("-:,%", r) }) >= 0 {
+		return allocationError(testOnly, "Job Array ID includes unexpected non-numeric characters")
+	}
+	return nil
+}
+
 func validateOptionSyntax(name, v string, now time.Time, testOnly bool) error {
-	switch name {
-	case "cluster":
-		name = "clusters"
-	case "tasks-per-node":
+	if name == "tasks-per-node" {
 		name = "ntasks-per-node"
 	}
 	var err error
 	switch name {
 	case "nodes":
-		lo, hi, has := strings.Cut(v, "-")
-		var minNodes, maxNodes uint32
-		minNodes, err = count(lo)
-		if err == nil && has {
-			maxNodes, err = count(hi)
-			if err == nil && maxNodes < minNodes {
-				err = fmt.Errorf("invalid node range")
-			}
-		}
-		if err != nil {
-			return invalidOption("%q is not a valid node count", v)
-		}
+		_, _, err = parseNodesRange(v)
+		return err
 	case "ntasks", "ntasks-per-node", "cpus-per-task":
 		if _, err = count(v); err != nil {
 			return fmt.Errorf("Invalid numeric value %q for --%s.", v, name)
 		}
 	case "open-mode":
-		if len(v) == 0 || (strings.ToLower(v[:1]) != "a" && strings.ToLower(v[:1]) != "t") {
-			return invalidOption("Invalid --open-mode specification")
-		}
+		_, err = parseOpenMode(v)
+		return err
 	case "time":
 		if _, err = batchTime(v); err != nil {
 			return invalidOption("Invalid --time specification")
@@ -69,25 +114,13 @@ func validateOptionSyntax(name, v string, now time.Time, testOnly bool) error {
 			return invalidOption("Invalid --%s specification", name)
 		}
 	case "exclusive":
-		switch strings.ToLower(v) {
-		case "", "exclusive", "allocation", "oversubscribe", "user", "mcs", "topo":
-		default:
-			return invalidOption("Invalid --exclusive specification")
-		}
+		_, err = parseExclusiveMode(v)
+		return err
 	case "requeue":
-		switch strings.ToLower(v) {
-		case "", "1", "expedite":
-		default:
-			return invalidOption("Invalid --requeue specification")
-		}
+		_, err = parseRequeueMode(v)
+		return err
 	case "array":
-		if strings.IndexFunc(v, func(r rune) bool { return (r < '0' || r > '9') && !strings.ContainsRune("-:,%", r) }) >= 0 {
-			o := options{}
-			if testOnly {
-				o["test-only"] = ""
-			}
-			return o.allocationError("Job Array ID includes unexpected non-numeric characters")
-		}
+		return validateArrayChars(v, testOnly)
 	case "signal":
 		if _, err = util.ParseSignalParamString(v); err != nil {
 			return fmt.Errorf("Invalid --signal specification: %w", err)
@@ -113,7 +146,10 @@ func validateOptionSyntax(name, v string, now time.Time, testOnly bool) error {
 }
 
 func buildJob(s script, o options, env map[string]string, cwd string, argv []string) (*pb.JobToCtld, error) {
-	now := time.Now().In(utils.CommandTimezone(env))
+	return buildJobAt(s, o, env, cwd, argv, time.Now().In(utils.CommandTimezone(env)))
+}
+
+func buildJobAt(s script, o options, env map[string]string, cwd string, argv []string, now time.Time) (*pb.JobToCtld, error) {
 	gids, err := util.CollectEffectiveGroups()
 	if err != nil {
 		return nil, err
@@ -141,15 +177,9 @@ func buildJob(s script, o options, env map[string]string, cwd string, argv []str
 		case "qos":
 			j.Qos = v
 		case "nodes":
-			lo, hi, has := strings.Cut(v, "-")
-			j.NodeNumMin, err = count(lo)
-			if err == nil && has {
-				j.NodeNumMax, err = count(hi)
-				if j.NodeNumMax < j.NodeNumMin {
-					err = fmt.Errorf("invalid node range")
-				}
-			} else {
-				j.NodeNumMax = j.NodeNumMin
+			j.NodeNumMin, j.NodeNumMax, err = parseNodesRange(v)
+			if err != nil {
+				return nil, err
 			}
 		case "ntasks":
 			j.Ntasks, err = count(v)
@@ -187,20 +217,14 @@ func buildJob(s script, o options, env map[string]string, cwd string, argv []str
 		case "error":
 			j.IoMeta.ErrorFilePattern = v
 		case "open-mode":
-			if len(v) == 0 {
-				return nil, invalidOption("Invalid --open-mode specification")
+			appendMode, e := parseOpenMode(v)
+			if e != nil {
+				return nil, e
 			}
-			switch strings.ToLower(v[:1]) {
-			case "a":
-				j.IoMeta.OpenModeAppend = new(true)
-			case "t":
-				j.IoMeta.OpenModeAppend = new(false)
-			default:
-				return nil, invalidOption("Invalid --open-mode specification")
-			}
+			j.IoMeta.OpenModeAppend = new(appendMode)
 		case "array":
-			if strings.IndexFunc(v, func(r rune) bool { return (r < '0' || r > '9') && !strings.ContainsRune("-:,%", r) }) >= 0 {
-				return nil, o.allocationError("Job Array ID includes unexpected non-numeric characters")
+			if e := validateArrayChars(v, o.has("test-only")); e != nil {
+				return nil, e
 			}
 			j.ArraySpec, err = batchArray(v)
 		case "time":
@@ -219,14 +243,14 @@ func buildJob(s script, o options, env map[string]string, cwd string, argv []str
 		case "gres", "gpus", "gpus-per-node":
 			// Merge after node and task counts have been resolved.
 		case "exclusive":
-			switch strings.ToLower(v) {
-			case "", "exclusive", "allocation":
-				j.Exclusive = true
-			case "oversubscribe", "user", "mcs", "topo":
-				return nil, unsupported("--exclusive=" + v)
-			default:
-				return nil, invalidOption("Invalid --exclusive specification")
+			supported, e := parseExclusiveMode(v)
+			if e != nil {
+				return nil, e
 			}
+			if !supported {
+				return nil, unsupported("--exclusive=" + v)
+			}
+			j.Exclusive = true
 		case "hold":
 			j.Hold = true
 		case "reservation":
@@ -241,14 +265,14 @@ func buildJob(s script, o options, env map[string]string, cwd string, argv []str
 		case "signal":
 			j.Signals, err = util.ParseSignalParamString(v)
 		case "requeue":
-			switch strings.ToLower(v) {
-			case "", "1":
-				j.RequeueIfFailed = true
-			case "expedite":
-				return nil, unsupported("--requeue=expedite")
-			default:
-				return nil, invalidOption("Invalid --requeue specification")
+			supported, e := parseRequeueMode(v)
+			if e != nil {
+				return nil, e
 			}
+			if !supported {
+				return nil, unsupported("--requeue=expedite")
+			}
+			j.RequeueIfFailed = true
 		case "no-requeue":
 			j.NoRequeue = true
 		case "comment":
@@ -276,8 +300,6 @@ func buildJob(s script, o options, env map[string]string, cwd string, argv []str
 			switch name {
 			case "time", "mem", "mem-per-cpu":
 				return nil, invalidOption("Invalid --%s specification", name)
-			case "nodes":
-				return nil, invalidOption("%q is not a valid node count", v)
 			case "ntasks", "ntasks-per-node", "cpus-per-task":
 				return nil, fmt.Errorf("Invalid numeric value %q for --%s.", v, name)
 			}

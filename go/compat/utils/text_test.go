@@ -97,3 +97,23 @@ func TestParseSlurmDuration(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatSlurmDuration(t *testing.T) {
+	for _, tc := range []struct {
+		sec  uint64
+		want string
+	}{
+		{0, "0:00"},
+		{5, "0:05"},
+		{60, "1:00"},
+		{3599, "59:59"},
+		{3600, "1:00:00"},
+		{7384, "2:03:04"},
+		{86400, "1-00:00:00"},
+		{93784, "1-02:03:04"},
+	} {
+		if got := FormatSlurmDuration(tc.sec); got != tc.want {
+			t.Errorf("FormatSlurmDuration(%d) = %q, want %q", tc.sec, got, tc.want)
+		}
+	}
+}

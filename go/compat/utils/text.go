@@ -336,3 +336,17 @@ func ParseSlurmDuration(s string) (int64, bool, error) {
 	}
 	return int64(sec), false, nil
 }
+
+// FormatSlurmDuration formats seconds as Slurm's M:SS, H:MM:SS, or D-HH:MM:SS.
+func FormatSlurmDuration(seconds uint64) string {
+	days, rem := seconds/86400, seconds%86400
+	hours, rem := rem/3600, rem%3600
+	minutes, secs := rem/60, rem%60
+	if days != 0 {
+		return fmt.Sprintf("%d-%02d:%02d:%02d", days, hours, minutes, secs)
+	}
+	if hours != 0 {
+		return fmt.Sprintf("%d:%02d:%02d", hours, minutes, secs)
+	}
+	return fmt.Sprintf("%d:%02d", minutes, secs)
+}

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,10 +26,18 @@ import (
 
 type recorder struct {
 	pb.UnimplementedCraneCtldServer
-	jobs    chan *pb.JobToCtld
-	replies []*pb.QueryJobsInfoReply
-	errs    []error
-	queries int
+	mu         sync.Mutex
+	jobs       chan *pb.JobToCtld
+	replies    []*pb.QueryJobsInfoReply
+	errs       []error
+	blockFirst chan struct{}
+	queries    int
+}
+
+func (r *recorder) queryCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.queries
 }
 
 func (r *recorder) SubmitBatchJob(ctx context.Context, req *pb.SubmitBatchJobRequest) (*pb.SubmitBatchJobReply, error) {
@@ -42,9 +51,16 @@ func (r *recorder) QueryJobsInfo(ctx context.Context, req *pb.QueryJobsInfoReque
 	if req.Mode != pb.QueryJobsInfoMode_QUERY_JOBS_INFO_ACCOUNTING || req.OmitSteps || !req.GetOptionIncludeCompletedJobs() || len(req.FilterJobIds) != 1 || req.FilterJobIds[0].JobId != 97 {
 		return nil, status.Error(codes.InvalidArgument, "unexpected wait query")
 	}
-	if len(r.replies) > 0 || len(r.errs) > 0 {
+	if len(r.replies) > 0 || len(r.errs) > 0 || r.blockFirst != nil {
+		r.mu.Lock()
 		idx := r.queries
 		r.queries++
+		r.mu.Unlock()
+		if idx == 0 && r.blockFirst != nil {
+			<-ctx.Done()
+			close(r.blockFirst)
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
 		if idx < len(r.errs) && r.errs[idx] != nil {
 			return nil, r.errs[idx]
 		}
@@ -172,8 +188,8 @@ func TestWaitArrayWaitsForRunningChildrenAndRejectsTruncatedResults(t *testing.T
 			{Ok: true, JobInfoList: []*pb.JobInfo{parentCancelled, childKilled}},
 		})
 		code, err := waitJob(t.Context(), session, 97, spec)
-		if err != nil || code != 1 || r.queries != 2 {
-			t.Fatalf("code=%d err=%v queries=%d, want code=1 err=nil queries=2", code, err, r.queries)
+		if err != nil || code != 1 || r.queryCount() != 2 {
+			t.Fatalf("code=%d err=%v queries=%d, want code=1 err=nil queries=2", code, err, r.queryCount())
 		}
 	})
 
@@ -201,8 +217,8 @@ func TestWaitArrayWaitsForRunningChildrenAndRejectsTruncatedResults(t *testing.T
 		}
 		t.Cleanup(func() { _ = session.Close() })
 		code, err := waitJob(t.Context(), session, 97, nil)
-		if err != nil || code != 7 || r.queries != 2 {
-			t.Fatalf("transient retry: code=%d err=%v queries=%d", code, err, r.queries)
+		if err != nil || code != 7 || r.queryCount() != 2 {
+			t.Fatalf("transient retry: code=%d err=%v queries=%d", code, err, r.queryCount())
 		}
 
 		rPerm := &recorder{errs: []error{status.Error(codes.PermissionDenied, "forbidden")}}
@@ -211,8 +227,43 @@ func TestWaitArrayWaitsForRunningChildrenAndRejectsTruncatedResults(t *testing.T
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = sessionPerm.Close() })
-		if _, err := waitJob(t.Context(), sessionPerm, 97, nil); status.Code(err) != codes.PermissionDenied || rPerm.queries != 1 {
-			t.Fatalf("permanent error: err=%v queries=%d", err, rPerm.queries)
+		if _, err := waitJob(t.Context(), sessionPerm, 97, nil); status.Code(err) != codes.PermissionDenied || rPerm.queryCount() != 1 {
+			t.Fatalf("permanent error: err=%v queries=%d", err, rPerm.queryCount())
+		}
+	})
+
+	t.Run("retries stalled query after per-poll timeout", func(t *testing.T) {
+		origPoll, origTimeout := waitPollInterval, waitQueryTimeout
+		waitPollInterval = 5 * time.Millisecond
+		waitQueryTimeout = 100 * time.Millisecond
+		t.Cleanup(func() {
+			waitPollInterval = origPoll
+			waitQueryTimeout = origTimeout
+		})
+
+		r := &recorder{
+			blockFirst: make(chan struct{}),
+			replies: []*pb.QueryJobsInfoReply{
+				nil,
+				{Ok: true, JobInfoList: []*pb.JobInfo{{JobId: 97, Status: pb.JobStatus_Completed, ExitCode: 0}}},
+			},
+		}
+		session, err := utils.OpenSession(t.Context(), serveController(t, r))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = session.Close() })
+		code, err := waitJob(t.Context(), session, 97, nil)
+		if err != nil || code != 0 {
+			t.Fatalf("stalled poll retry: code=%d err=%v", code, err)
+		}
+		select {
+		case <-r.blockFirst:
+		case <-t.Context().Done():
+			t.Fatal("timed out waiting for first stalled handler to exit")
+		}
+		if queries := r.queryCount(); queries != 2 {
+			t.Fatalf("stalled poll retry: queries=%d, want 2", queries)
 		}
 	})
 }

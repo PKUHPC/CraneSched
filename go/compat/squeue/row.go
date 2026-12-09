@@ -115,14 +115,7 @@ func duration(sec int64) string {
 	if sec < 0 {
 		return "INVALID"
 	}
-	switch {
-	case sec >= 86400:
-		return fmt.Sprintf("%d-%02d:%02d:%02d", sec/86400, sec/3600%24, sec/60%60, sec%60)
-	case sec >= 3600:
-		return fmt.Sprintf("%d:%02d:%02d", sec/3600, sec/60%60, sec%60)
-	default:
-		return fmt.Sprintf("%d:%02d", sec/60, sec%60)
-	}
+	return utils.FormatSlurmDuration(uint64(sec))
 }
 func slurmSeconds(s string) (int64, error) {
 	sec, infinite, err := utils.ParseSlurmDuration(s)

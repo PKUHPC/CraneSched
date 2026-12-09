@@ -6,6 +6,7 @@ package utils
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -56,6 +57,9 @@ func TestHostLists(t *testing.T) {
 		if _, err := ParseHostList(input); err == nil {
 			t.Errorf("accepted %q", input)
 		}
+	}
+	if got := SortUniqueHosts([]string{"", "n10", "n2", "n01", "n2", ""}); !reflect.DeepEqual(got, []string{"n2", "n01", "n10"}) {
+		t.Fatalf("SortUniqueHosts = %#v", got)
 	}
 	if got := CompressHosts([]string{"n03", "n01", "n02", "n02", "x"}); got != "n[01-03],x" {
 		t.Fatal(got)

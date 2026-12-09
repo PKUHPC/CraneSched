@@ -107,11 +107,15 @@ func applyEnvironment(o options, env map[string]string, validate func(name, valu
 	return nil
 }
 
-func (o options) allocationError(reason string) error {
-	if o.has("test-only") {
+func allocationError(testOnly bool, reason string) error {
+	if testOnly {
 		return &cliError{1, "allocation failure: " + reason}
 	}
 	return fmt.Errorf("Batch job submission failed: %s", reason)
+}
+
+func (o options) allocationError(reason string) error {
+	return allocationError(o.has("test-only"), reason)
 }
 
 func (o options) printDefined(w io.Writer, j *pb.JobToCtld) {
