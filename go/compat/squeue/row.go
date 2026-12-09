@@ -619,7 +619,6 @@ func (r row) ioPath(field string, expand bool) (string, bool) {
 	if r.step != nil && !expand {
 		return pattern, true
 	}
-	relative := !path.IsAbs(pattern)
 	if expand {
 		expanded, ok := r.expandPath(pattern)
 		if !ok {
@@ -627,7 +626,7 @@ func (r row) ioPath(field string, expand bool) (string, bool) {
 		}
 		pattern = expanded
 	}
-	if relative && cwd != "" {
+	if !path.IsAbs(pattern) && cwd != "" {
 		return strings.TrimSuffix(cwd, "/") + "/" + pattern, true
 	}
 	return pattern, true
