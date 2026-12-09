@@ -18,9 +18,14 @@
 
 #include "CranedClient.h"
 
-#include "crane/GrpcHelper.h"
+#include <grpcpp/create_channel.h>
 
 namespace {
+
+constexpr int kMaxReconnectBackoffMs = 2000;
+constexpr auto kStepStatusChangeRpcDeadline = std::chrono::seconds{5};
+constexpr absl::Duration kPendingReconnectWait = absl::Seconds(1);
+constexpr absl::Duration kRpcFailureRetryWait = absl::Milliseconds(200);
 
 int64_t NowUnixMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -40,19 +45,23 @@ int64_t ElapsedMs(std::chrono::steady_clock::time_point begin,
 namespace Craned::Supervisor {
 
 CranedClient::~CranedClient() {
+  Shutdown();
   if (m_async_send_thread_.joinable()) {
     m_async_send_thread_.join();
   }
 }
 
 void CranedClient::Shutdown() {
+  absl::MutexLock lock(&m_mutex_);
   m_thread_stop_ = true;
   m_cv_.Signal();
 }
 
 void CranedClient::InitChannelAndStub(const std::string& endpoint) {
-  m_channel_ = CreateUnixInsecureChannel(endpoint);
-  // std::unique_ptr will automatically release the dangling stub.
+  grpc::ChannelArguments args;
+  args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, kMaxReconnectBackoffMs);
+  m_channel_ = grpc::CreateCustomChannel(
+      endpoint, grpc::InsecureChannelCredentials(), args);
   m_stub_ = crane::grpc::Craned::NewStub(m_channel_);
   m_async_send_thread_ = std::thread([this] { AsyncSendThread_(); });
 }
@@ -124,10 +133,13 @@ void CranedClient::AsyncSendThread_() {
           "Reconnecting...");
       m_channel_->GetState(true);
 
-      // Interruptible sleep: wake up immediately on Shutdown()
       absl::MutexLock lock(&m_mutex_);
-      m_cv_.WaitWithTimeout(&m_mutex_, absl::Seconds(10));
-      if (m_thread_stop_) break;
+      if (m_task_status_change_queue_.empty() && m_thread_stop_) break;
+      const absl::Duration wait_duration = m_task_status_change_queue_.empty()
+                                               ? absl::Seconds(10)
+                                               : kPendingReconnectWait;
+      m_cv_.WaitWithTimeout(&m_mutex_, wait_duration);
+      if (m_task_status_change_queue_.empty() && m_thread_stop_) break;
       continue;
     }
 
@@ -143,6 +155,8 @@ void CranedClient::AsyncSendThread_() {
       while (!elems.empty()) {
         auto& elem = elems.front();
         grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() +
+                             kStepStatusChangeRpcDeadline);
         crane::grpc::StepStatusChangeRequest request;
         crane::grpc::StepStatusChangeReply reply;
         grpc::Status status;
@@ -200,17 +214,22 @@ void CranedClient::AsyncSendThread_() {
                     elem.new_status, reply.ok());
         elems.pop_front();
       }
-      m_mutex_.Lock();
-      if (!elems.empty()) {
-        m_task_status_change_queue_.splice(m_task_status_change_queue_.begin(),
-                                           std::move(elems));
+      bool rpc_failed = false;
+      {
+        absl::MutexLock lock(&m_mutex_);
+        if (!elems.empty()) {
+          rpc_failed = true;
+          m_task_status_change_queue_.splice(
+              m_task_status_change_queue_.begin(), std::move(elems));
+        }
+        if (m_task_status_change_queue_.empty() && m_thread_stop_) break;
+        if (rpc_failed) {
+          m_cv_.WaitWithTimeout(&m_mutex_, kRpcFailureRetryWait);
+        } else if (m_task_status_change_queue_.empty()) {
+          m_cv_.WaitWithTimeout(&m_mutex_, absl::Milliseconds(50));
+        }
       }
-      m_mutex_.Unlock();
     }
-
-    // Interruptible wait for new queue items
-    absl::MutexLock lock(&m_mutex_);
-    m_cv_.WaitWithTimeout(&m_mutex_, absl::Milliseconds(50));
   }
 }
 

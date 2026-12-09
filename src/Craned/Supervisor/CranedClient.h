@@ -54,7 +54,7 @@ class CranedClient {
       ABSL_GUARDED_BY(m_mutex_);
 
   std::thread m_async_send_thread_;
-  std::atomic_bool m_thread_stop_;
+  bool m_thread_stop_ ABSL_GUARDED_BY(m_mutex_){false};
   int m_finished_tasks_{0};
   std::shared_ptr<grpc::Channel> m_channel_;
   std::shared_ptr<crane::grpc::Craned::Stub> m_stub_;
