@@ -191,28 +191,6 @@ func matchSegments(segments []*hostSegment, name string) bool {
 	return match(0, 0)
 }
 
-func (h *HostList) Single() (string, bool) {
-	if h == nil || len(h.hosts) != 1 {
-		return "", false
-	}
-	var name strings.Builder
-	for _, segment := range h.hosts[0].Segments {
-		if segment.Literal != "" {
-			name.WriteString(segment.Literal)
-			continue
-		}
-		if len(segment.Ranges) != 1 {
-			return "", false
-		}
-		r := segment.Ranges[0]
-		if r.low != r.high {
-			return "", false
-		}
-		fmt.Fprintf(&name, "%0*d", r.width, r.low)
-	}
-	return name.String(), true
-}
-
 // NaturalLess compares digit runs without integer conversion. If either run
 // starts with zero, Slurm orders the digits lexically rather than by magnitude.
 func NaturalLess(a, b string) bool {
@@ -272,7 +250,8 @@ func splitName(name string) nameSuffix {
 	return nameSuffix{name[:start], digits, value, width}
 }
 
-func CompressHosts(names []string) string {
+// SortUniqueHosts returns non-empty unique host names in Slurm hostlist order.
+func SortUniqueHosts(names []string) []string {
 	unique := make(map[string]bool, len(names))
 	ordered := make([]string, 0, len(names))
 	for _, name := range names {
@@ -282,6 +261,11 @@ func CompressHosts(names []string) string {
 		}
 	}
 	sort.Slice(ordered, func(i, j int) bool { return HostLess(ordered[i], ordered[j]) })
+	return ordered
+}
+
+func CompressHosts(names []string) string {
+	ordered := SortUniqueHosts(names)
 	var output []string
 	for i := 0; i < len(ordered); {
 		first := splitName(ordered[i])

@@ -78,10 +78,29 @@ func TestReservationTextEndSecondRemainsActive(t *testing.T) {
 }
 
 func TestPartitionAndReservationDurations(t *testing.T) {
-	if got := secondsString(60); got != "1:00" {
+	if got := limitString(durationLimit{Seconds: 60}); got != "1:00" {
 		t.Errorf("partition duration = %q, want 1:00", got)
 	}
 	if got := reservationDuration(60); got != "00:01:00" {
 		t.Errorf("reservation duration = %q, want 00:01:00", got)
+	}
+}
+
+func TestNilPartitionFieldsRenderNA(t *testing.T) {
+	r := newTextRenderer()
+	entry := &row{Nodes: []*node{{Name: "n1"}}}
+	o := &plan{}
+	for _, name := range []string{
+		"Partition", "PartitionName", "Available", "Time", "DefaultTime", "Size",
+		"Groups", "AllocNodes", "OverSubscribe", "Share", "PreemptMode",
+		"PriorityJobFactor", "PriorityTier", "Root", "MaxCPUsPerNode",
+	} {
+		f := fieldByName(name)
+		if f == nil {
+			t.Fatalf("unknown field %q", name)
+		}
+		if got := r.value(entry, f, o, 0); got != "n/a" {
+			t.Errorf("field %s with nil partition = %q, want n/a", name, got)
+		}
 	}
 }

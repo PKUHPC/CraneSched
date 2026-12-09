@@ -19,21 +19,13 @@ import (
 	"golang.org/x/term"
 )
 
-const defaultConfigPath = "/etc/crane/config.yaml"
-
 // Run executes the standalone command. argv includes the invocation name;
 // environ contains KEY=value strings. Only main owns process exit.
 func Run(ctx context.Context, argv, environ []string, stdout, stderr io.Writer) int {
-	env := make(map[string]string, len(environ))
-	for _, entry := range environ {
-		if key, value, ok := strings.Cut(entry, "="); ok {
-			env[key] = value
-		}
-	}
 	r := runner{open: func(ctx context.Context) (snapshotSource, error) {
-		return openCraneSource(ctx, defaultConfigPath)
-	}, now: time.Now, wait: waitForIteration, renderer: newTextRenderer()}
-	return r.run(ctx, argv, env, stdout, stderr)
+		return openCraneSource(ctx, utils.DefaultConfigPath)
+	}, now: time.Now, wait: utils.SleepContext, renderer: newTextRenderer()}
+	return r.run(ctx, argv, utils.EnvironMap(environ), stdout, stderr)
 }
 
 type runner struct {
@@ -41,17 +33,6 @@ type runner struct {
 	now      func() time.Time
 	wait     func(context.Context, time.Duration) error
 	renderer textRenderer
-}
-
-func waitForIteration(ctx context.Context, interval time.Duration) error {
-	timer := time.NewTimer(interval)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 
 func reportError(w io.Writer, err error) {

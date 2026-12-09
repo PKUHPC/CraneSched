@@ -12,7 +12,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/PKUHPC/CraneSched/go/compat/utils"
@@ -22,7 +21,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-var waitPollInterval = time.Second
+var (
+	waitPollInterval = time.Second
+	waitQueryTimeout = 30 * time.Second
+)
 
 func unsupported(feature string) error {
 	return fmt.Errorf("%s is not supported by this version of Crane", feature)
@@ -39,17 +41,11 @@ func invalidOption(format string, args ...any) error {
 }
 
 func Run(ctx context.Context, argv, environ []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return execute(ctx, util.DefaultConfigPath, argv, environ, stdin, stdout, stderr)
+	return execute(ctx, utils.DefaultConfigPath, argv, environ, stdin, stdout, stderr)
 }
 
 func execute(ctx context.Context, config string, argv, environ []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	env := map[string]string{}
-	for _, entry := range environ {
-		k, v, ok := strings.Cut(entry, "=")
-		if ok {
-			env[k] = v
-		}
-	}
+	env := utils.EnvironMap(environ)
 	fail := func(err error) int {
 		if e, ok := errors.AsType[*cliError](err); ok {
 			fmt.Fprintln(stderr, e.message)
@@ -181,7 +177,7 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 	if memoryCount > 1 {
 		return fail(&cliError{1, "sbatch: fatal: SLURM_MEM_PER_CPU, SLURM_MEM_PER_GPU, and SLURM_MEM_PER_NODE are mutually exclusive."})
 	}
-	job, err := buildJob(s, chosen, env, cwd, argv)
+	job, err := buildJobAt(s, chosen, env, cwd, argv, now)
 	if err != nil {
 		return fail(err)
 	}
@@ -230,7 +226,7 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 
 func isTransientWaitError(err error) bool {
 	code := status.Code(err)
-	return code == codes.Unavailable || code == codes.DeadlineExceeded
+	return code == codes.Unavailable || code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded)
 }
 
 func waitJob(ctx context.Context, session *utils.Session, id uint32, array *pb.ArraySpec) (int, error) {
@@ -246,12 +242,14 @@ func waitJob(ctx context.Context, session *utils.Session, id uint32, array *pb.A
 	maxRetryDelay := 5 * waitPollInterval
 	for {
 		var reply *pb.QueryJobsInfoReply
-		err := session.Query(ctx, func(ctx context.Context, c pb.CraneCtldClient, uid uint32) error {
+		pollCtx, cancel := context.WithTimeout(ctx, waitQueryTimeout)
+		err := session.Query(pollCtx, func(ctx context.Context, c pb.CraneCtldClient, uid uint32) error {
 			req.Uid = &uid
 			var e error
 			reply, e = c.QueryJobsInfo(ctx, req)
 			return e
 		})
+		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return 0, ctx.Err()
@@ -259,12 +257,8 @@ func waitJob(ctx context.Context, session *utils.Session, id uint32, array *pb.A
 			if !isTransientWaitError(err) {
 				return 0, err
 			}
-			timer := time.NewTimer(retryDelay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return 0, ctx.Err()
-			case <-timer.C:
+			if err := utils.SleepContext(ctx, retryDelay); err != nil {
+				return 0, err
 			}
 			retryDelay = min(retryDelay*2, maxRetryDelay)
 			continue
@@ -315,12 +309,8 @@ func waitJob(ctx context.Context, session *utils.Session, id uint32, array *pb.A
 			}
 			return result, nil
 		}
-		timer := time.NewTimer(waitPollInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return 0, ctx.Err()
-		case <-timer.C:
+		if err := utils.SleepContext(ctx, waitPollInterval); err != nil {
+			return 0, err
 		}
 	}
 }
