@@ -358,11 +358,11 @@ func buildJob(s script, o options, env map[string]string, cwd string, argv []str
 			j.IoMeta.OutputFilePattern = "slurm-%A_%a.out"
 		}
 	}
-	sameIO := j.IoMeta.ErrorFilePattern == j.IoMeta.OutputFilePattern ||
-		(!strings.ContainsAny(j.Cwd, "%\\") && absolutePath(j.Cwd, j.IoMeta.ErrorFilePattern) == absolutePath(j.Cwd, j.IoMeta.OutputFilePattern))
-	if j.IoMeta.ErrorFilePattern != "" && sameIO {
+	if j.IoMeta.ErrorFilePattern != "" && j.IoMeta.ErrorFilePattern == j.IoMeta.OutputFilePattern {
 		// Reuse stdout's open file description via dup2 instead of opening a
 		// second independent descriptor that can overwrite earlier writes.
+		// Expanded path matches (such as relative vs absolute or different
+		// format specifiers) are deduplicated post-expansion by csupervisor.
 		j.IoMeta.ErrorFilePattern = ""
 	}
 	if attrs.MailType != "" && attrs.MailUser == "" {

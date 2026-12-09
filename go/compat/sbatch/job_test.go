@@ -138,6 +138,10 @@ func TestCompatOptionsAndMappings(t *testing.T) {
 		if err != nil || j5.IoMeta.OutputFilePattern != "out.log" || j5.IoMeta.ErrorFilePattern != filepath.Join(dir, "run%j", "out.log") {
 			t.Fatalf("must not merge relative output with %%-expanding absolute error: io=%+v err=%v", j5.IoMeta, err)
 		}
+		j6, err := buildJob(s, options{"job-name": "/tmp/job", "chdir": dir, "output": "%x.out", "error": filepath.Join(dir, "%x.out")}, map[string]string{}, dir, nil)
+		if err != nil || j6.IoMeta.OutputFilePattern != "%x.out" || j6.IoMeta.ErrorFilePattern != filepath.Join(dir, "%x.out") {
+			t.Fatalf("must not merge relative %%x output with absolute error before expansion: io=%+v err=%v", j6.IoMeta, err)
+		}
 	})
 
 	t.Run("nodelist_and_nodefile_defaults_and_precedence", func(t *testing.T) {
