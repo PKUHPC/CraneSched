@@ -804,6 +804,15 @@ func TestCacctCLIFullAndFormatCombinations(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, executable, append([]string{"-test.run=^TestCacctCLICommandProcess$", "--", "cacct", "--config", configPath}, cliArgs...)...)
+		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+			key, _, _ := strings.Cut(kv, "=")
+			switch strings.ToLower(key) {
+			case "http_proxy", "https_proxy", "all_proxy", "no_proxy":
+				return true
+			default:
+				return false
+			}
+		})
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		err := cmd.Run()
