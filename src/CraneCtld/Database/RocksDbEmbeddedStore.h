@@ -35,6 +35,12 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
   bool Init(std::string const& db_path) override;
   void Close();
   static bool WipeKeepingIds(const std::filesystem::path& directory);
+  bool ReadArrayResults(std::vector<ArrayChildResult>* results) override;
+  bool CommitTerminal(const TerminalBatch& change) override;
+  bool ReadOutbox(std::string_view after, size_t limit,
+                  std::vector<OutboxEntry>* entries) override;
+  std::optional<OutboxStats> GetOutboxStats() override;
+  bool ConfirmOutbox(const std::vector<std::string>& keys) override;
 
   bool ResetNextJobId(job_id_t next_job_id, db_id_t next_job_db_id) override;
   bool ResetNextStepDbId() override;
@@ -136,6 +142,10 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
   static std::string StepVarKey(step_db_id_t db_id);
   static std::string NextStepIdKey(job_id_t job_id);
 
+ protected:
+  virtual bool WriteBatch_(rocksdb::WriteBatch* batch,
+                           std::string_view op_name);
+
  private:
   bool Open_(bool create);
   bool BeginTransaction(RocksStoreKind kind, rocks_txn_id_t* txn_id);
@@ -148,6 +158,8 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
     StepVar,
     Reservation,
     Meta,
+    Outbox,
+    ArrayResults,
     Count,
   };
 
@@ -161,7 +173,6 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
   static rocksdb::WriteOptions WriteOptions_();
   static rocksdb::ReadOptions ReadOptions_();
 
-  bool WriteBatch_(rocksdb::WriteBatch* batch, std::string_view op_name);
   bool PutProto_(rocksdb::WriteBatch* batch, Cf cf, std::string const& key,
                  google::protobuf::MessageLite const& value);
   bool PutScalar_(rocksdb::WriteBatch* batch, Cf cf, std::string const& key,
@@ -180,7 +191,6 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
   bool GetScalar_(Cf cf, std::string const& key, T* value) const {
     return GetScalar_(cf, key, value, sizeof(T));
   }
-  bool KeyExists_(Cf cf, std::string const& key) const;
 
   bool StoreProto_(rocks_txn_id_t txn_id, RocksStoreKind kind,
                    std::string const& key,
