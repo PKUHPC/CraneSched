@@ -68,6 +68,7 @@ func readScript(operands []string, wrap *string, stdin io.Reader, cwd, chdir, pa
 }
 
 // resolveScriptPath matches Slurm's search_path(opt.chdir, cmd, false, R_OK, false)
+// (where test_exec=false returns the first existing file before open(2)),
 // followed by open(cmd) relative to the caller's submit directory.
 func resolveScriptPath(filename, cwd, chdir, pathEnv string) string {
 	if filepath.IsAbs(filename) || strings.HasPrefix(filename, ".") {

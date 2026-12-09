@@ -162,12 +162,21 @@ func buildJob(s script, o options, env map[string]string, cwd string, argv []str
 		case "chdir":
 			j.Cwd = absolutePath(cwd, v)
 		case "nodelist":
-			j.Nodelist = v
+			if !strings.Contains(v, "/") {
+				j.Nodelist = v
+				break
+			}
+			fallthrough
 		case "nodefile":
 			var data []byte
 			data, err = os.ReadFile(absolutePath(cwd, v))
 			if err == nil {
-				j.Nodelist = strings.Join(strings.Fields(string(data)), ",")
+				fields := strings.Fields(string(data))
+				if len(fields) == 0 {
+					err = fmt.Errorf("Invalid --%s node file: empty hostlist", name)
+				} else {
+					j.Nodelist = strings.Join(fields, ",")
+				}
 			}
 		case "exclude":
 			j.Excludes = v
@@ -349,7 +358,9 @@ func buildJob(s script, o options, env map[string]string, cwd string, argv []str
 			j.IoMeta.OutputFilePattern = "slurm-%A_%a.out"
 		}
 	}
-	if j.IoMeta.ErrorFilePattern != "" && j.IoMeta.ErrorFilePattern == absolutePath(j.Cwd, j.IoMeta.OutputFilePattern) {
+	sameIO := j.IoMeta.ErrorFilePattern == j.IoMeta.OutputFilePattern ||
+		(!strings.ContainsAny(j.Cwd, "%\\") && absolutePath(j.Cwd, j.IoMeta.ErrorFilePattern) == absolutePath(j.Cwd, j.IoMeta.OutputFilePattern))
+	if j.IoMeta.ErrorFilePattern != "" && sameIO {
 		// Reuse stdout's open file description via dup2 instead of opening a
 		// second independent descriptor that can overwrite earlier writes.
 		j.IoMeta.ErrorFilePattern = ""
@@ -604,7 +615,9 @@ func batchPath(pattern, cwd string) (string, error) {
 			out.WriteString(pattern[start:i])
 		}
 	}
-	return absolutePath(cwd, out.String()), nil
+	// Keep relative patterns relative so Craned and squeue expand tokens before
+	// joining the literal working directory (which itself may contain '%').
+	return filepath.Clean(out.String()), nil
 }
 
 // Parse entire selectors before constructing the RPC. A partially matched

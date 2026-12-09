@@ -26,15 +26,23 @@ func TestForeignDirectivePrecedence(t *testing.T) {
 		{"#SBATCH -J s --ignore-pbs\n#PBS -N p\n#BSUB -J l", false, []string{"-J", "s", "--ignore-pbs"}},
 		{"#SBATCH --export=ALL\n#PBS -v FOO=bar\n#PBS -v BAZ=qux", false, []string{"--export=ALL", "--export=ALL,FOO=bar,BAZ=qux"}},
 		{"#PBS -v FOO=bar\n#PBS -v BAZ=qux", false, []string{"--export=FOO=bar,BAZ=qux"}},
+		{"#BSUB -J -cwd -cwd /work", false, []string{"--job-name=-cwd", "--chdir=/work"}},
+		{"#BSUB -x -cwd -cwd", false, []string{"--exclusive", "--chdir=-cwd"}},
+		{"#BSUB -xJ -cwd -cwd /work", false, []string{"--exclusive", "--job-name=-cwd", "--chdir=/work"}},
+		{"#BSUB --job_name -cwd -cwd /work", false, []string{"--job-name=-cwd", "--chdir=/work"}},
 	} {
 		got, err := directives(script{body: tc.body}, tc.ignore, io.Discard)
 		if err != nil || !slices.Equal(got, tc.want) {
 			t.Errorf("got %q, %v; want %q", got, err, tc.want)
 		}
 	}
+	if _, err := directives(script{body: "#BSUB -- -cwd"}, false, io.Discard); err == nil || !strings.Contains(err.Error(), "Invalid argument: -cwd") {
+		t.Fatalf("expected literal -cwd operand after --, got err=%v", err)
+	}
 	manyPBS := strings.Repeat("#PBS -v A=1\n", 1000)
+	wantMany := "--export=" + strings.Join(slices.Repeat([]string{"A=1"}, 1000), ",")
 	got, err := directives(script{body: manyPBS}, false, io.Discard)
-	if err != nil || len(got) != 1 || !strings.HasPrefix(got[0], "--export=A=1,A=1") {
-		t.Fatalf("expected single consolidated --export option, got len=%d err=%v", len(got), err)
+	if err != nil || len(got) != 1 || got[0] != wantMany {
+		t.Fatalf("expected single consolidated --export option with all 1000 values, got len=%d err=%v", len(got), err)
 	}
 }
