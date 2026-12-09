@@ -19,6 +19,7 @@
 #pragma once
 
 #include "CtldPublicDefs.h"
+#include "Database/EmbeddedDbClient.h"
 // Precompiled header comes first!
 
 #include <absl/container/flat_hash_map.h>
@@ -97,7 +98,6 @@ class ArrayMeta {
   // Returns true if the parent start event is triggered by this call.
   bool MarkParentStarted(absl::Time start_time);
   void RecordTerminalResult(crane::grpc::JobStatus status, uint32_t exit_code);
-  void ApplyTerminalResult(absl::Time end_time);
   // Returns nullopt if another child can spawn; otherwise returns the pending
   // reason, which may be empty when no user-facing reason should be shown.
   std::optional<std::string> SpawnBlockReason(absl::Time now) const;
@@ -111,7 +111,11 @@ class ArrayMeta {
   bool has_any_materialized_{false};
   absl::flat_hash_map<array_task_id_t, job_id_t> child_job_id_by_task_id_;
   absl::flat_hash_set<job_id_t> unfinished_child_job_ids_;
+  std::unordered_map<array_task_id_t,
+                     std::pair<crane::grpc::JobStatus, uint32_t>>
+      terminal_results_;
   bool parent_start_event_triggered_{false};
+  bool parent_start_dirty_{false};
   std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
       terminal_status_override_;
 };
@@ -167,15 +171,12 @@ class ArrayManager {
     std::string pending_reason;
   };
 
-  struct FinishedParentResult {
-    bool parent_found{false};
-    std::vector<job_id_t> unfinished_child_job_ids;
-    std::vector<FinalizedArrayParent> final_parents;
-  };
-
   ArrayManager() = default;
 
   void RegisterParent(JobInCtld* parent);
+  bool RestoreArrayChildren(
+      const std::vector<EmbeddedDbClient::ArrayChildResult>& results,
+      const std::vector<JobInCtld*>& pending_children);
   CraneExpected<void> BindRecoveredRunningChildrenForParent(
       job_id_t array_job_id, const std::vector<JobInCtld*>& children);
   CraneExpected<void> TrackRecoveredTerminalChild(JobInCtld* child);
@@ -185,18 +186,12 @@ class ArrayManager {
   void RecoverAccountingForRegisteredParents();
 
   bool IsRegisteredParent(job_id_t array_job_id) const;
+  bool MatchesRegisteredParent(const JobInCtld& child) const;
   // Keep the first result and stop materialization, without changing the
   // parent's visible status/times or emitting dependency events.
   void RecordParentTerminalResult(job_id_t array_job_id,
                                   crane::grpc::JobStatus status,
                                   uint32_t exit_code);
-
-  // Sweeps all registered parents and finalizes those whose materialization
-  // and child execution have both completed. Used at recovery end to surface
-  // parents whose children all reached terminal state in the previous run
-  // (recovery uses TrackRecoveredTerminalChild, which does not fire
-  // OnChildTerminal events).
-  std::vector<FinalizedArrayParent> FinalizeAllCompletedParents();
 
   // Returns whether the parent can enter normal node selection to materialize
   // one child in this tick.
@@ -209,17 +204,6 @@ class ArrayManager {
 
   // Called after a materialized child has successfully started.
   bool OnChildStarted(JobInCtld* child);
-
-  // Called when a materialized child reaches a terminal status.
-  std::vector<FinalizedArrayParent> OnChildTerminal(
-      JobInCtld* child, const std::unordered_set<JobInCtld*>& final_jobs);
-
-  // Apply/persist the recorded result and finalize if no tracked child remains.
-  // Otherwise the last child's completion performs finalization.
-  FinishedParentResult ApplyParentTerminalResult(job_id_t parent_job_id,
-                                                 absl::Time end_time);
-  std::vector<FinalizedArrayParent> TryFinalizeParentIfComplete(
-      job_id_t parent_job_id);
 
   // Materialized children awaiting terminal processing, including requeued
   // Pending children. Requeue does not remove a child from this set.
@@ -238,7 +222,15 @@ class ArrayManager {
   JobIdSelectorResolution ResolveJobIdSelector(
       const crane::grpc::JobIdSelector& selector) const;
 
-  // Persistence / plugin hooks for final array parents.
+  // Called under the pending map lock. Stage parent settlement alongside the
+  // last child, then publish array progress and release quota after the write.
+  bool CommitTerminal(EmbeddedDbClient::TerminalBatch& batch,
+                      const std::unordered_set<JobInCtld*>& finished_jobs,
+                      const std::vector<job_id_t>& cancelled_parents,
+                      std::vector<FinalizedArrayParent>* finalized,
+                      bool recover = false);
+
+  // Plugin hooks for finalized array parents.
   static void ProcessFinalParents(
       const std::vector<FinalizedArrayParent>& parents);
 
@@ -250,20 +242,11 @@ class ArrayManager {
 
   CraneExpected<void> AdmitChildNoLock_(ArrayMeta& meta, JobInCtld& child);
 
-  void TryFinalizeParentNoLock_(
-      ArrayMeta* meta, std::vector<FinalizedArrayParent>* final_parents,
-      const std::unordered_set<JobInCtld*>& final_jobs = {});
-
   static std::pair<crane::grpc::JobStatus, uint32_t> BuildAggregateResult_(
       const ArrayMeta& meta, const std::unordered_set<JobInCtld*>& final_jobs);
 
   static crane::grpc::JobInEmbeddedDb BuildFinalParentRecord_(
       const JobInCtld& array_parent);
-  static void CallPluginHookForFinalParents_(
-      const std::vector<FinalizedArrayParent>& parents);
-  static void PersistAndTransferParentsToMongodb_(
-      const std::vector<FinalizedArrayParent>& parents);
-
   absl::flat_hash_map<job_id_t, std::unique_ptr<ArrayMeta>> m_metas_;
 };
 

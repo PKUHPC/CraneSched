@@ -353,6 +353,24 @@ TEST(CtldPublicDefs, HoldSourceSurvivesRecovery) {
   }
 }
 
+TEST(CtldPublicDefs, RestoresTerminalArrayParentsWithoutAllocatedNodes) {
+  crane::grpc::JobToCtld submission;
+  submission.set_type(crane::grpc::Batch);
+  submission.mutable_array_spec()->set_end(1);
+  for (auto status : {crane::grpc::Cancelled, crane::grpc::Deadline}) {
+    crane::grpc::RuntimeAttrOfJob saved;
+    saved.set_status(status);
+    saved.set_array_children_expanded(true);
+    Ctld::JobInCtld parent;
+    parent.SetFieldsByJobToCtld(submission);
+    parent.SetFieldsByRuntimeAttrOfJob(saved);
+    EXPECT_TRUE(parent.IsArrayParent());
+    EXPECT_EQ(parent.Status(), status);
+    EXPECT_TRUE(parent.CranedIds().empty());
+    EXPECT_TRUE(parent.executing_craned_ids.empty());
+  }
+}
+
 TEST(CtldPublicDefs, JobRecoveryRetainsNormalizedGresRequest) {
   crane::grpc::JobToCtld request;
   request.set_type(crane::grpc::Batch);
@@ -1903,13 +1921,10 @@ TEST(CtldStepStateMachineTest, RetainsDaemonCheckpointUntilLastPeerFinishes) {
   struct Case {
     int64_t daemon_end;
     int64_t peer_end;
-    bool daemon_archived;
   };
-  for (const auto& tc : {Case{100, 102, true}, Case{1090, 1080, false}}) {
+  for (const auto& tc : {Case{100, 102}, Case{1090, 1080}}) {
     SCOPED_TRACE(::testing::Message() << "daemon_end=" << tc.daemon_end
-                                      << " peer_end=" << tc.peer_end
-                                      << " first Mongo step insert succeeded="
-                                      << tc.daemon_archived);
+                                      << " peer_end=" << tc.peer_end);
     Ctld::JobInCtld job{};
     job.type = crane::grpc::Batch;
     job.SetJobId(54);
@@ -1941,7 +1956,8 @@ TEST(CtldStepStateMachineTest, RetainsDaemonCheckpointUntilLastPeerFinishes) {
       ASSERT_TRUE(batch.step_raw_ptrs.contains(daemon));
       EXPECT_GE(daemon->EndTime(), daemon->StartTime());
       EXPECT_EQ(job.LastStepEndTime(), daemon->EndTime());
-      EXPECT_TRUE(batch.FinishStepArchive(tc.daemon_archived, true).empty());
+      EXPECT_EQ(job.DaemonStep(), daemon);
+      EXPECT_TRUE(batch.step_ptrs.empty());
     }
     Ctld::StepStatusChangeContext last_batch;
     const auto result = job.GetStep(2)->StepStatusChange(
@@ -1952,15 +1968,9 @@ TEST(CtldStepStateMachineTest, RetainsDaemonCheckpointUntilLastPeerFinishes) {
     EXPECT_EQ(result->second, 7U);
     EXPECT_EQ(job.LastStepEndTime(),
               absl::FromUnixSeconds(std::max(tc.daemon_end, tc.peer_end)));
-    last_batch.job_raw_ptrs.insert(&job);
-    ASSERT_FALSE(last_batch.step_raw_ptrs.contains(daemon));
-    EXPECT_TRUE(last_batch.FinishStepArchive(true, false).empty());
-    auto ids = last_batch.FinishStepArchive(true, true);
-    std::ranges::sort(ids);
-    if (tc.daemon_archived)
-      EXPECT_EQ(ids, (std::vector<Ctld::step_db_id_t>{21, 22}));
-    else
-      EXPECT_EQ(ids, (std::vector<Ctld::step_db_id_t>{22}));
+    EXPECT_FALSE(last_batch.step_raw_ptrs.contains(daemon));
+    EXPECT_EQ(job.DaemonStep(), daemon);
+    EXPECT_EQ(last_batch.step_ptrs.size(), 1U);
   }
 }
 
