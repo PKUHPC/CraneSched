@@ -163,7 +163,7 @@ cacct
 | %K / %Wckey           | 工作负载特征键                      |
 | %k / %Comment         | 作业的备注                        |
 | %L / %NodeList        | 作业/作业步运行的节点列表                |
-| %l / %TimeLimit       | 作业/作业步的时间限制；文本输出中未设独立有限时限的作业步显示父作业配置时限 |
+| %l / %TimeLimit       | 作业/作业步的时间限制；文本输出中 `DAEMON` 和 `PRIMARY` 作业步始终显示父作业配置时限，其他作业步保留自身独立有限时限（含显式零），缺失时再回退显示父作业配置时限 |
 | %M / %ReqMemPerNode   | 每个节点请求的内存                    |
 | %m / %AllocMemPerNode | 每个节点分配的内存                    |
 | %N / %NodeNum         | 节点数量                         |

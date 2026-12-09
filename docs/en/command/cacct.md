@@ -171,7 +171,7 @@ The following format identifiers are supported (case-insensitive):
 | %K / %Wckey           | Workload characterization key                       |
 | %k / %Comment         | Comment for job                                     |
 | %L / %NodeList        | List of nodes where job/job step runs               |
-| %l / %TimeLimit       | Time limit for job/job step; steps without an independent finite limit display the parent job's configured time limit in text output |
+| %l / %TimeLimit       | Time limit for job/job step; in text output, `DAEMON` and `PRIMARY` steps always display the parent job's configured time limit, while other steps keep their own finite limit (including zero) and fall back to the parent job's limit only when they lack one |
 | %M / %ReqMemPerNode   | Memory requested per node                           |
 | %m / %AllocMemPerNode | Memory allocated per node                           |
 | %N / %NodeNum         | Number of nodes                                     |
