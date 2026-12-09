@@ -132,6 +132,14 @@ class ChildExitWatcher {
     waiters_.clear();
   }
 
+  bool Cancel(const WatchHandle& handle) noexcept {
+    if (!handle) return false;
+    auto it = waiters_.find(handle->pid);
+    if (it == waiters_.end() || it->second != handle) return false;
+    waiters_.erase(it);
+    return true;
+  }
+
   bool SignalWatched(const WatchHandle& handle, bool reaper_active, int sig,
                      bool process_group) const noexcept;
 

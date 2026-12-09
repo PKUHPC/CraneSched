@@ -80,7 +80,23 @@ struct JobInD {
   std::unique_ptr<absl::Mutex> step_map_mtx;
   absl::flat_hash_map<step_id_t, std::unique_ptr<StepInstance>> step_map;
 
-  bool is_prolog_run{false};
+  struct PrologSync {
+    enum class State : uint8_t {
+      NotStarted,
+      Running,
+      Succeeded,
+      Failed,
+    };
+    struct PendingStep {
+      step_id_t step_id;
+      std::string traceparent;
+      EnvMap job_env;
+    };
+    absl::Mutex mtx;
+    State state{State::NotStarted};
+    std::vector<PendingStep> waiters;
+  };
+  std::shared_ptr<PrologSync> prolog_sync{std::make_shared<PrologSync>()};
   bool suspended{false};
 
   EnvMap GetJobEnvMap();
@@ -189,6 +205,8 @@ class JobManager {
   bool IsEnding() { return m_is_ending_now_; }
 
  private:
+  friend class JobManagerLifecycleTest;
+
   template <class T>
   using ConcurrentQueue = moodycamel::ConcurrentQueue<T>;
   using JobMap = util::AtomicHashMap<absl::flat_hash_map, job_id_t, JobInD>;
@@ -201,8 +219,9 @@ class JobManager {
   };
 
   struct EvQueueAllocateStepElem {
-    std::unique_ptr<StepInstance> step_inst;
-    bool need_run_prolog;
+    job_id_t job_id;
+    step_id_t step_id;
+    std::string traceparent;
     EnvMap job_env;
     std::promise<CraneErrCode> ok_prom;
   };
@@ -225,6 +244,8 @@ class JobManager {
     crane::grpc::TerminateSource terminate_source{
         crane::grpc::TERMINATE_SOURCE_USER_CANCEL};
     bool mark_as_orphaned{false};
+    bool cancel_recorded{false};
+    absl::flat_hash_set<step_id_t> terminated_steps;
     std::promise<void> terminate_prom;
   };
 
@@ -252,7 +273,7 @@ class JobManager {
 
   void AttachHookWatcher_(RunPrologEpilogArgs* args);
 
-  void LaunchStepMt_(std::unique_ptr<StepInstance> step);
+  void LaunchStepMt_(job_id_t job_id, step_id_t step_id, const EnvMap& job_env);
 
   /**
    * Inform CraneCtld of the status change of a job.
@@ -267,7 +288,7 @@ class JobManager {
       job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus new_status,
       uint32_t exit_code, std::optional<std::string> reason,
       std::optional<crane::grpc::JobStatus> final_status,
-      const google::protobuf::Timestamp& timestamp);
+      const google::protobuf::Timestamp& timestamp, bool is_fallback = false);
 
   // Contains all the jobs that are running on this Craned node.
   JobMap m_job_map_;
@@ -282,6 +303,13 @@ class JobManager {
   void EvSigintCb_();
 
   void EvCleanGrpcAllocStepsQueueCb_();
+
+  void DispatchStepInitialization_(job_id_t job_id, step_id_t step_id,
+                                   std::string traceparent, EnvMap job_env);
+  void ReportPrologFailure_(job_id_t job_id, step_id_t step_id);
+  void RecordPreStartCompleting_(
+      StepInstance& step, StepInstance::PendingTerminalStatus fallback,
+      const google::protobuf::Timestamp& completing_ts);
 
   void EvCleanGrpcExecuteStepQueueCb_();
 
@@ -350,7 +378,9 @@ class JobManager {
 
   std::shared_ptr<uvw::async_handle> m_free_steps_async_handle_;
   ConcurrentQueue<FreeStepElem> m_free_steps_queue_;
+  ConcurrentQueue<StepKey> m_step_initialization_finished_queue_;
   void EvCleanFreeStepsQueueCb_();
+  void EvCleanStepInitializationFinishedQueueCb_();
 
   // The function which will be called when SIGINT is triggered.
   std::function<void()> m_sigint_cb_;
