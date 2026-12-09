@@ -14,6 +14,8 @@ Job state, resources, times, and node summaries remain public. Private details s
 
 Newly archived jobs and steps retain requested task counts and requested GRES. Older records that did not save these fields remain unknown; allocation values are not substituted for requests. JSON omits missing `ntasks` and `req_total_res_view.gres_map` fields, while a known empty GRES request retains an empty GRES map. JSON consumers should distinguish missing fields from known zero or empty values; `<restricted>` instead indicates an access restriction.
 
+Finished jobs and steps are archived asynchronously by the controller. After a job leaves the active queue, `cacct` (including `-j` lookups) may omit the finished record or some of its steps until archival completes.
+
 ## Options
 
 **-h, --help**
