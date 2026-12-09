@@ -605,6 +605,18 @@ struct StepInCtld;
 using StepInteractiveMeta = InteractiveMeta;
 
 struct StepStatusChangeContext {
+  // The scheduler publishes external effects after the RocksDB checkpoint.
+  std::vector<std::function<void()>>* deferred_effects{nullptr};
+  void AfterCommit(std::function<void()> fn) {
+    if (deferred_effects)
+      deferred_effects->push_back(std::move(fn));
+    else
+      fn();
+  }
+  template <typename F, typename Arg>
+  void Notify(F fn, Arg arg) {
+    AfterCommit([fn = std::move(fn), arg = std::move(arg)] { fn(arg); });
+  }
   /* ------------------------------ steps ------------------------------ */
 
   // Step to alloc
@@ -643,15 +655,8 @@ struct StepStatusChangeContext {
   // Trace context lookup for RPC worker threads (job_id -> traceparent)
   std::unordered_map<job_id_t, std::string> job_traceparents;
 
-  std::vector<step_db_id_t> FinishStepArchive(bool steps_archived,
-                                              bool jobs_checkpointed) const;
-
   // Jobs whose primary steps need batch AppendSteps after the main loop.
-  std::vector<JobInCtld*> pending_append_steps_jobs;
-
-  // Jobs to requeue (collected during status change, processed after lock
-  // release)
-  std::vector<std::unique_ptr<JobInCtld>> requeue_jobs;
+  std::vector<StepInCtld*> new_primaries;
 };
 
 // Abstract interface of all the steps in Ctld.
@@ -776,7 +781,10 @@ struct StepInCtld {
   void SetStepDbId(step_db_id_t id);
   step_db_id_t StepDbId() const { return m_step_db_id_; }
 
+  void SetJobDbId(job_db_id_t id) { m_runtime_attr_.set_job_db_id(id); }
   void SetRequeueCount(std::int32_t count);
+  void ApplyConfigurationReport(const crane::grpc::RuntimeAttrOfStep& next);
+  void RestoreStatusChange(const crane::grpc::RuntimeAttrOfStep& saved);
   std::int32_t RequeueCount() const { return m_requeue_count_; }
 
   void SetAllocatedRes(const ResourceV3& res);
@@ -839,6 +847,30 @@ struct StepInCtld {
     req_total_res_view = std::move(value);
     *m_runtime_attr_.mutable_requested_gres() =
         ToGrpcGresMap(req_total_res_view.GetGresMap());
+    m_runtime_attr_.set_requested_cpu_raw(
+        req_total_res_view.GetCpuCount().raw_value());
+    m_runtime_attr_.set_requested_memory_bytes(
+        req_total_res_view.GetMemoryBytes());
+  }
+
+  void RestorePersistedRequestFields(
+      const crane::grpc::RuntimeAttrOfStep& persisted) {
+    if (persisted.has_requested_cpu_raw()) {
+      req_total_res_view.SetCpuCount(
+          cpu_t::from_raw_value(persisted.requested_cpu_raw()));
+      m_runtime_attr_.set_requested_cpu_raw(persisted.requested_cpu_raw());
+    }
+    if (persisted.has_requested_memory_bytes()) {
+      req_total_res_view.SetMemoryBytes(persisted.requested_memory_bytes());
+      req_total_res_view.SetMemorySwBytes(persisted.requested_memory_bytes());
+      m_runtime_attr_.set_requested_memory_bytes(
+          persisted.requested_memory_bytes());
+    }
+    if (persisted.has_requested_gres()) {
+      req_total_res_view.GetGresMap() =
+          FromGrpcGresMap(persisted.requested_gres());
+      *m_runtime_attr_.mutable_requested_gres() = persisted.requested_gres();
+    }
   }
 
   crane::grpc::RuntimeAttrOfStep const& RuntimeAttr() const {
@@ -863,9 +895,6 @@ struct DaemonStepInCtld : StepInCtld {
   std::string partition;
   std::string account;
   std::string qos;
-
-  // An unconfirmed terminal record stays in the embedded store for replay.
-  bool archive_confirmed{false};
 
   ~DaemonStepInCtld() override = default;
 
@@ -1106,6 +1135,11 @@ struct JobInCtld {
   /* ------ duplicate of the fields [2][3] above just for convenience ----- */
   crane::grpc::RuntimeAttrOfJob runtime_attr;
 
+  // Recomputed total request from AcquireJobAttributes when a recovered active
+  // attempt preserves its persisted request. Applied at the requeue boundary so
+  // the successor schedules and persists the same request.
+  std::optional<ResourceView> next_attempt_req_total_res_view_;
+
  public:
   /* -----------
    * Fields that will not change at run time.
@@ -1142,8 +1176,6 @@ struct JobInCtld {
   // Persisted to the database via RuntimeAttr.
   absl::Time suspend_time{absl::InfinitePast()};
 
-  bool array_parent_started{false};
-
   // Helper function
  public:
   // =================== Get Attr ==================
@@ -1174,10 +1206,47 @@ struct JobInCtld {
   crane::grpc::JobToCtld const& JobToCtld() const { return job_to_ctld; }
   crane::grpc::JobToCtld* MutableJobToCtld() { return &job_to_ctld; }
 
+  void SetAccountingWckey() {
+    runtime_attr.set_resolved_wckey(wckey);
+    runtime_attr.set_using_default_wckey(using_default_wckey);
+  }
+
   void SetReqTotalResView(ResourceView value) {
+    next_attempt_req_total_res_view_.reset();
     req_total_res_view = std::move(value);
     *runtime_attr.mutable_requested_gres() =
         ToGrpcGresMap(req_total_res_view.GetGresMap());
+    runtime_attr.set_requested_cpu_raw(
+        req_total_res_view.GetCpuCount().raw_value());
+    runtime_attr.set_requested_memory_bytes(
+        req_total_res_view.GetMemoryBytes());
+  }
+
+  void RestorePersistedRequestFields(
+      const crane::grpc::RuntimeAttrOfJob& persisted) {
+    const bool has_persisted = persisted.has_requested_cpu_raw() ||
+                               persisted.has_requested_memory_bytes() ||
+                               persisted.has_requested_gres();
+    if (!has_persisted) return;
+    if (node_num != 0) {
+      next_attempt_req_total_res_view_ = req_total_res_view;
+    }
+    if (persisted.has_requested_cpu_raw()) {
+      req_total_res_view.SetCpuCount(
+          cpu_t::from_raw_value(persisted.requested_cpu_raw()));
+      runtime_attr.set_requested_cpu_raw(persisted.requested_cpu_raw());
+    }
+    if (persisted.has_requested_memory_bytes()) {
+      req_total_res_view.SetMemoryBytes(persisted.requested_memory_bytes());
+      req_total_res_view.SetMemorySwBytes(persisted.requested_memory_bytes());
+      runtime_attr.set_requested_memory_bytes(
+          persisted.requested_memory_bytes());
+    }
+    if (persisted.has_requested_gres()) {
+      req_total_res_view.GetGresMap() =
+          FromGrpcGresMap(persisted.requested_gres());
+      *runtime_attr.mutable_requested_gres() = persisted.requested_gres();
+    }
   }
 
   crane::grpc::RuntimeAttrOfJob const& RuntimeAttr() const {
@@ -1274,13 +1343,24 @@ struct JobInCtld {
       const std::vector<crane::grpc::StepInEmbeddedDb>& steps);
   bool RequeueEligible() const;
   bool ShouldRequeue() const;
-  void ResetForRequeue();
+  void ResetForRequeue(absl::Time submitted = absl::Now());
+  crane::grpc::RuntimeAttrOfJob RequeueSuccessor(
+      absl::Time submitted, bool hold_deleted_reservation = false) const;
+  std::function<void()> SaveStatusChange();
+  void ReturnDetachedStep(std::unique_ptr<StepInCtld> step);
 
   // Array job tracking accessors
   bool ArrayMaterializationComplete() const;
   void SetArrayMaterializationComplete(bool complete);
-  void SetArrayParentStarted(bool started) { array_parent_started = started; }
-  bool IsArrayParentStarted() const { return array_parent_started; }
+  void SetArrayParentStarted(bool started) {
+    runtime_attr.set_array_parent_started(started);
+  }
+  void SetArrayParentDbId(job_db_id_t id) {
+    runtime_attr.set_array_parent_db_id(id);
+  }
+  bool IsArrayParentStarted() const {
+    return runtime_attr.array_parent_started();
+  }
 
   void SetArrayTaskIdentity(job_id_t array_job_id, array_task_id_t task_id);
   [[nodiscard]] std::optional<job_id_t> ArrayJobId() const {

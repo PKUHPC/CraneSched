@@ -106,7 +106,7 @@ TEST_F(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
   auto step = MakeStep(running.get(), "running-step");
   std::vector<Ctld::StepInCtld*> steps{step.get()};
   ASSERT_TRUE(client->AppendSteps(steps));
-  EXPECT_EQ(step->StepId(), 0);
+  EXPECT_EQ(step->StepId(), Ctld::kPrimaryStepId + 1);
   EXPECT_EQ(step->StepDbId(), 1);
 
   crane::grpc::StepInEmbeddedDb step_in_db;
@@ -144,7 +144,7 @@ TEST_F(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
 
   auto recovered_step = MakeStep(running.get(), "recovered-running-step");
   ASSERT_TRUE(recovered_client->AppendSteps({recovered_step.get()}));
-  EXPECT_EQ(recovered_step->StepId(), 1);
+  EXPECT_EQ(recovered_step->StepId(), Ctld::kPrimaryStepId + 2);
   EXPECT_EQ(recovered_step->StepDbId(), 2);
 
   ASSERT_TRUE(recovered_client->PurgeEndedSteps(
@@ -170,8 +170,8 @@ TEST_F(EmbeddedDbClientTest, RocksDbStepCountersArePerJob) {
   auto reset_job_step = MakeStep(reset_job.get(), "reset-job-step");
   ASSERT_TRUE(
       client->AppendSteps({purged_job_step.get(), reset_job_step.get()}));
-  EXPECT_EQ(purged_job_step->StepId(), 0);
-  EXPECT_EQ(reset_job_step->StepId(), 0);
+  EXPECT_EQ(purged_job_step->StepId(), Ctld::kPrimaryStepId + 1);
+  EXPECT_EQ(reset_job_step->StepId(), Ctld::kPrimaryStepId + 1);
   EXPECT_EQ(purged_job_step->StepDbId(), 1);
   EXPECT_EQ(reset_job_step->StepDbId(), 2);
 
@@ -185,8 +185,8 @@ TEST_F(EmbeddedDbClientTest, RocksDbStepCountersArePerJob) {
       MakeStep(reset_job.get(), "reset-job-step-after-reset");
   ASSERT_TRUE(client->AppendSteps(
       {purged_job_step_after_purge.get(), reset_job_step_after_reset.get()}));
-  EXPECT_EQ(purged_job_step_after_purge->StepId(), 0);
-  EXPECT_EQ(reset_job_step_after_reset->StepId(), 0);
+  EXPECT_EQ(purged_job_step_after_purge->StepId(), Ctld::kPrimaryStepId + 1);
+  EXPECT_EQ(reset_job_step_after_reset->StepId(), Ctld::kPrimaryStepId + 1);
   EXPECT_EQ(purged_job_step_after_purge->StepDbId(), 3);
   EXPECT_EQ(reset_job_step_after_reset->StepDbId(), 4);
 
@@ -202,8 +202,8 @@ TEST_F(EmbeddedDbClientTest, RocksDbStepCountersArePerJob) {
       MakeStep(reset_job.get(), "reset-job-step-after-restart");
   ASSERT_TRUE(client->AppendSteps({purged_job_step_after_restart.get(),
                                    reset_job_step_after_restart.get()}));
-  EXPECT_EQ(purged_job_step_after_restart->StepId(), 1);
-  EXPECT_EQ(reset_job_step_after_restart->StepId(), 1);
+  EXPECT_EQ(purged_job_step_after_restart->StepId(), Ctld::kPrimaryStepId + 2);
+  EXPECT_EQ(reset_job_step_after_restart->StepId(), Ctld::kPrimaryStepId + 2);
   EXPECT_EQ(purged_job_step_after_restart->StepDbId(), 5);
   EXPECT_EQ(reset_job_step_after_restart->StepDbId(), 6);
 
@@ -311,6 +311,16 @@ TEST_F(EmbeddedDbClientTest, OfflineWipeKeepsOnlyGlobalIdentifiers) {
   auto step = MakeStep(old_job.get(), "old-step");
   ASSERT_TRUE(client->AppendSteps({step.get()}));
   ASSERT_TRUE(client->UpdateReservationInfo(0, "old-reservation", {}));
+  auto array_child = MakeJob("array-child", crane::grpc::Running);
+  array_child->SetArrayTaskIdentity(old_job->JobId(), 0);
+  array_child->SetArrayParentDbId(old_job->JobDbId());
+  ASSERT_TRUE(client->AppendJobsToPendingAndAdvanceJobIds({array_child.get()}));
+  array_child->SetStatus(crane::grpc::Completed);
+  Ctld::EmbeddedDbClient::TerminalBatch batch;
+  auto& archived = batch.jobs.emplace_back();
+  *archived.mutable_job_to_ctld() = array_child->JobToCtld();
+  *archived.mutable_runtime_attr() = array_child->RuntimeAttr();
+  ASSERT_TRUE(client->CommitTerminal(batch));
   client.reset();
 
   const auto path = db_path_ + ".rocksdb";
@@ -326,10 +336,16 @@ TEST_F(EmbeddedDbClientTest, OfflineWipeKeepsOnlyGlobalIdentifiers) {
       reservations;
   ASSERT_TRUE(client->RetrieveReservationInfo(&reservations));
   EXPECT_TRUE(reservations.empty());
+  std::vector<Ctld::EmbeddedDbClient::OutboxEntry> outbox;
+  ASSERT_TRUE(client->ReadOutbox("", 16, &outbox));
+  EXPECT_TRUE(outbox.empty());
+  std::vector<Ctld::EmbeddedDbClient::ArrayChildResult> results;
+  ASSERT_TRUE(client->ReadArrayResults(&results));
+  EXPECT_TRUE(results.empty());
   auto next = MakeJob("after-wipe", crane::grpc::Running);
   ASSERT_TRUE(client->AppendJobsToPendingAndAdvanceJobIds({next.get()}));
-  EXPECT_EQ(next->JobId(), 18);
-  EXPECT_EQ(next->JobDbId(), 82);
+  EXPECT_EQ(next->JobId(), array_child->JobId() + 1);
+  EXPECT_EQ(next->JobDbId(), array_child->JobDbId() + 1);
   auto next_step = MakeStep(next.get(), "new-step");
   ASSERT_TRUE(client->AppendSteps({next_step.get()}));
   EXPECT_EQ(next_step->StepDbId(), step->StepDbId() + 1);
@@ -371,6 +387,267 @@ TEST_F(EmbeddedDbClientTest,
   crane::grpc::JobInEmbeddedDb saved;
   ASSERT_TRUE(client->FetchJobDataInDb(0, job->JobDbId(), &saved));
   EXPECT_EQ(saved.job_to_ctld().name(), "survivor");
+}
+
+TEST_F(EmbeddedDbClientTest, RequeueAndArchiveSurviveRestart) {
+  using namespace crane::grpc;
+  auto db = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(db->Init(db_path_));
+  auto job = MakeJob("retry", Running);
+  ASSERT_TRUE(db->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+  auto step = MakeStep(job.get(), "attempt-zero");
+  step->SetJobDbId(job->JobDbId());
+  ASSERT_TRUE(db->AppendSteps({step.get()}));
+  job->SetStatus(Failed);
+  job->SetExitCode(17);
+  step->SetStatus(Failed);
+  step->SetExitCode(17);
+  Ctld::EmbeddedDbClient::TerminalBatch batch;
+  auto& prev = batch.jobs.emplace_back();
+  *prev.mutable_job_to_ctld() = job->JobToCtld();
+  *prev.mutable_runtime_attr() = job->RuntimeAttr();
+  auto& prev_step = batch.steps.emplace_back();
+  *prev_step.mutable_step_to_ctld() = step->StepToCtld();
+  *prev_step.mutable_runtime_attr() = step->RuntimeAttr();
+  job->ResetForRequeue();
+  batch.successors.emplace(job->JobDbId(), job->RuntimeAttr());
+  ASSERT_TRUE(db->CommitTerminal(batch));
+  db.reset();
+  db = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(db->Init(db_path_));
+  std::vector<Ctld::EmbeddedDbClient::OutboxEntry> entries;
+  ASSERT_TRUE(db->ReadOutbox("", 1, &entries));
+  ASSERT_EQ(entries.size(), 1U);
+  JobInEmbeddedDb archived;
+  ASSERT_TRUE(archived.ParseFromString(entries[0].value));
+  EXPECT_EQ(archived.runtime_attr().exit_code(), 17U);
+  EXPECT_EQ(archived.runtime_attr().requeue_count(), 0);
+  const auto job_key = entries[0].key;
+  ASSERT_TRUE(db->ReadOutbox(job_key, 10, &entries));
+  ASSERT_EQ(entries.size(), 1U);
+  StepInEmbeddedDb archived_step;
+  ASSERT_TRUE(archived_step.ParseFromString(entries[0].value));
+  EXPECT_EQ(archived_step.runtime_attr().job_db_id(), job->JobDbId());
+  EXPECT_EQ(archived_step.runtime_attr().step_id(), Ctld::kPrimaryStepId + 1);
+  ASSERT_TRUE(db->ConfirmOutbox({job_key, entries[0].key}));
+  ASSERT_TRUE(db->ReadOutbox("", 10, &entries));
+  EXPECT_TRUE(entries.empty());
+  JobInEmbeddedDb active;
+  ASSERT_TRUE(db->FetchJobDataInDb(0, job->JobDbId(), &active));
+  EXPECT_EQ(active.runtime_attr().status(), Pending);
+  EXPECT_EQ(active.runtime_attr().requeue_count(), 1);
+  auto next = MakeStep(job.get(), "attempt-one");
+  ASSERT_TRUE(db->AppendSteps({next.get()}));
+  EXPECT_EQ(next->StepId(), Ctld::kPrimaryStepId + 1);
+  db.reset();
+}
+
+TEST_F(EmbeddedDbClientTest, OfflineWipeSupportsPreOutboxColumnFamilies) {
+  auto db = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(db->Init(db_path_));
+  ASSERT_TRUE(db->ResetNextJobId(40, 120));
+  auto old_job = MakeJob("pre-outbox-job", crane::grpc::Pending);
+  ASSERT_TRUE(db->AppendJobsToPendingAndAdvanceJobIds({old_job.get()}));
+  auto old_step = MakeStep(old_job.get(), "pre-outbox-step");
+  ASSERT_TRUE(db->AppendSteps({old_step.get()}));
+  db.reset();
+
+  const auto directory = db_path_ + ".rocksdb";
+  rocksdb::Options options;
+  std::vector<std::string> families;
+  ASSERT_TRUE(
+      rocksdb::DB::ListColumnFamilies(options, directory, &families).ok());
+  std::vector<rocksdb::ColumnFamilyDescriptor> descriptors;
+  for (const auto& name : families) descriptors.emplace_back(name, options);
+  std::vector<rocksdb::ColumnFamilyHandle*> handles;
+  std::unique_ptr<rocksdb::DB> raw;
+  ASSERT_TRUE(
+      rocksdb::DB::Open(options, directory, descriptors, &handles, &raw).ok());
+  for (auto* handle : handles) {
+    if (handle->GetName() == "outbox" || handle->GetName() == "array_results") {
+      ASSERT_TRUE(raw->DropColumnFamily(handle).ok());
+    }
+    ASSERT_TRUE(raw->DestroyColumnFamilyHandle(handle).ok());
+  }
+  raw.reset();
+
+  ASSERT_TRUE(Ctld::RocksDbEmbeddedStore::WipeKeepingIds(directory));
+  db = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(db->Init(db_path_));
+  crane::grpc::JobInEmbeddedDb old;
+  EXPECT_FALSE(db->FetchJobDataInDb(0, old_job->JobDbId(), &old));
+  auto next = MakeJob("post-wipe-job", crane::grpc::Pending);
+  ASSERT_TRUE(db->AppendJobsToPendingAndAdvanceJobIds({next.get()}));
+  EXPECT_EQ(next->JobId(), old_job->JobId() + 1);
+  EXPECT_EQ(next->JobDbId(), old_job->JobDbId() + 1);
+  auto next_step = MakeStep(next.get(), "post-wipe-step");
+  ASSERT_TRUE(db->AppendSteps({next_step.get()}));
+  EXPECT_EQ(next_step->StepDbId(), old_step->StepDbId() + 1);
+}
+
+TEST_F(EmbeddedDbClientTest,
+       CommitTerminalCanSkipArrayResultsForOrphanedChild) {
+  auto db = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(db->Init(db_path_));
+  auto child = MakeJob("orphan-child", crane::grpc::Running);
+  child->SetArrayTaskIdentity(999, 0);
+  child->SetArrayParentDbId(888);
+  ASSERT_TRUE(db->AppendJobsToPendingAndAdvanceJobIds({child.get()}));
+  child->SetStatus(crane::grpc::Failed);
+  Ctld::EmbeddedDbClient::TerminalBatch batch;
+  batch.record_array_results = false;
+  auto& archived = batch.jobs.emplace_back();
+  *archived.mutable_job_to_ctld() = child->JobToCtld();
+  *archived.mutable_runtime_attr() = child->RuntimeAttr();
+  ASSERT_TRUE(db->CommitTerminal(batch));
+
+  crane::grpc::JobInEmbeddedDb active;
+  EXPECT_FALSE(db->FetchJobDataInDb(0, child->JobDbId(), &active));
+  std::vector<Ctld::EmbeddedDbClient::OutboxEntry> outbox;
+  ASSERT_TRUE(db->ReadOutbox("", 16, &outbox));
+  EXPECT_EQ(outbox.size(), 1U);
+  std::vector<Ctld::EmbeddedDbClient::ArrayChildResult> results;
+  ASSERT_TRUE(db->ReadArrayResults(&results));
+  EXPECT_TRUE(results.empty());
+}
+
+TEST_F(EmbeddedDbClientTest, CommonStepIdsReserveDaemonAndPrimary) {
+  auto db = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(db->Init(db_path_));
+  auto job = MakeJob("configuring-job", crane::grpc::Configuring);
+  ASSERT_TRUE(db->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+
+  auto daemon = MakeStep(job.get(), "daemon");
+  daemon->SetStepType(crane::grpc::DAEMON);
+  daemon->SetJobDbId(job->JobDbId());
+  ASSERT_TRUE(db->AppendSteps({daemon.get()}));
+  EXPECT_EQ(daemon->StepId(), kDaemonStepId);
+
+  // A common step submitted before primary creation must skip primary ID 1.
+  auto early_common = MakeStep(job.get(), "early-common");
+  early_common->SetJobDbId(job->JobDbId());
+  ASSERT_TRUE(db->AppendSteps({early_common.get()}));
+  EXPECT_EQ(early_common->StepId(), Ctld::kPrimaryStepId + 1);
+
+  auto primary = MakeStep(job.get(), "primary");
+  primary->SetStepType(crane::grpc::PRIMARY);
+  primary->SetStepId(Ctld::kPrimaryStepId);
+  primary->SetJobDbId(job->JobDbId());
+  primary->SetStatus(crane::grpc::Running);
+  Ctld::EmbeddedDbClient::TerminalBatch primary_batch;
+  primary_batch.new_primaries.push_back(primary.get());
+  ASSERT_TRUE(db->CommitTerminal(primary_batch));
+  EXPECT_EQ(primary->StepId(), Ctld::kPrimaryStepId);
+  EXPECT_GT(primary->StepDbId(), 0);
+
+  auto late_common = MakeStep(job.get(), "late-common");
+  late_common->SetJobDbId(job->JobDbId());
+  ASSERT_TRUE(db->AppendSteps({late_common.get()}));
+  EXPECT_EQ(late_common->StepId(), Ctld::kPrimaryStepId + 2);
+}
+
+TEST_F(EmbeddedDbClientTest, FailedAppendStepsDoesNotPublishStepIds) {
+  class FaultyStore final : public Ctld::RocksDbEmbeddedStore {
+   public:
+    bool fail_next_write{false};
+
+   protected:
+    bool WriteBatch_(rocksdb::WriteBatch* batch,
+                     std::string_view op_name) override {
+      if (fail_next_write) {
+        fail_next_write = false;
+        return false;
+      }
+      return Ctld::RocksDbEmbeddedStore::WriteBatch_(batch, op_name);
+    }
+  };
+
+  FaultyStore db;
+  ASSERT_TRUE(db.Init(db_path_));
+  auto rejected_job = MakeJob("failed-job-append", crane::grpc::Pending);
+  db.fail_next_write = true;
+  EXPECT_FALSE(
+      db.AppendJobsToPendingAndAdvanceJobIds({rejected_job.get()}, {}));
+  EXPECT_EQ(rejected_job->JobId(), 0U);
+  EXPECT_EQ(rejected_job->JobDbId(), 0);
+  EXPECT_EQ(rejected_job->RuntimeAttr().job_id(), 0U);
+  EXPECT_EQ(rejected_job->RuntimeAttr().job_db_id(), 0);
+
+  auto failed_job = MakeJob("failed-alloc", crane::grpc::Configuring);
+  auto live_job = MakeJob("live-job", crane::grpc::Running);
+  ASSERT_TRUE(db.AppendJobsToPendingAndAdvanceJobIds(
+      {failed_job.get(), live_job.get()}, {}));
+  EXPECT_EQ(failed_job->JobId(), 1U);
+  EXPECT_EQ(failed_job->JobDbId(), 1);
+  EXPECT_EQ(live_job->JobId(), 2U);
+  EXPECT_EQ(live_job->JobDbId(), 2);
+
+  auto failed_daemon = MakeStep(failed_job.get(), "failed-daemon");
+  failed_daemon->SetStepType(crane::grpc::DAEMON);
+  failed_daemon->SetJobDbId(failed_job->JobDbId());
+  db.fail_next_write = true;
+  EXPECT_FALSE(db.AppendSteps({failed_daemon.get()}));
+  EXPECT_EQ(failed_daemon->StepDbId(), 0);
+  EXPECT_EQ(failed_daemon->RuntimeAttr().step_db_id(), 0);
+
+  auto live_daemon = MakeStep(live_job.get(), "live-daemon");
+  live_daemon->SetStepType(crane::grpc::DAEMON);
+  live_daemon->SetJobDbId(live_job->JobDbId());
+  ASSERT_TRUE(db.AppendSteps({live_daemon.get()}));
+  EXPECT_EQ(live_daemon->StepDbId(), 1);
+  EXPECT_EQ(failed_daemon->StepDbId(), 0);
+
+  crane::grpc::StepInEmbeddedDb saved;
+  ASSERT_TRUE(db.FetchStepDataInDb(0, live_daemon->StepDbId(), &saved));
+  EXPECT_EQ(saved.step_to_ctld().job_id(), live_job->JobId());
+}
+
+TEST_F(EmbeddedDbClientTest, RetrieveStepInfoIgnoresStaleAttemptSteps) {
+  using namespace crane::grpc;
+  auto db = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(db->Init(db_path_));
+  auto job = MakeJob("requeued-job", Running);
+  ASSERT_TRUE(db->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+
+  auto daemon = MakeStep(job.get(), "daemon-0");
+  daemon->SetStepType(DAEMON);
+  daemon->SetJobDbId(job->JobDbId());
+  auto common1 = MakeStep(job.get(), "common-0a");
+  common1->SetJobDbId(job->JobDbId());
+  auto common2 = MakeStep(job.get(), "common-0b");
+  common2->SetJobDbId(job->JobDbId());
+  ASSERT_TRUE(db->AppendSteps({daemon.get(), common1.get(), common2.get()}));
+  EXPECT_EQ(common2->StepId(), Ctld::kPrimaryStepId + 2);
+
+  // Requeue job to attempt 1 (deletes NextStepIdKey) while leaving attempt-0
+  // steps behind, simulating a crash before old-step cleanup.
+  job->SetStatus(Failed);
+  Ctld::EmbeddedDbClient::TerminalBatch requeue_batch;
+  auto& archived = requeue_batch.jobs.emplace_back();
+  *archived.mutable_job_to_ctld() = job->JobToCtld();
+  *archived.mutable_runtime_attr() = job->RuntimeAttr();
+  job->ResetForRequeue();
+  requeue_batch.successors.emplace(job->JobDbId(), job->RuntimeAttr());
+  ASSERT_TRUE(db->CommitTerminal(requeue_batch));
+  db.reset();
+
+  // Reopen and scan steps: stale attempt-0 steps must not rebuild the counter.
+  db = Ctld::MakeEmbeddedDbClient();
+  ASSERT_TRUE(db->Init(db_path_));
+  Ctld::EmbeddedDbClient::StepDbSnapshot step_snapshot;
+  ASSERT_TRUE(db->RetrieveStepInfo(&step_snapshot));
+  ASSERT_TRUE(step_snapshot.steps.contains(job->JobId()));
+
+  auto next_daemon = MakeStep(job.get(), "daemon-1");
+  next_daemon->SetStepType(DAEMON);
+  next_daemon->SetJobDbId(job->JobDbId());
+  next_daemon->SetRequeueCount(1);
+  auto next_common = MakeStep(job.get(), "common-1");
+  next_common->SetJobDbId(job->JobDbId());
+  next_common->SetRequeueCount(1);
+  ASSERT_TRUE(db->AppendSteps({next_daemon.get(), next_common.get()}));
+  EXPECT_EQ(next_daemon->StepId(), kDaemonStepId);
+  EXPECT_EQ(next_common->StepId(), Ctld::kPrimaryStepId + 1);
 }
 
 }  // namespace

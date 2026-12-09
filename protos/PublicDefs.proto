@@ -292,6 +292,7 @@ message JobToCtld {
 message JobInEmbeddedDb {
   RuntimeAttrOfJob runtime_attr = 1;
   JobToCtld job_to_ctld = 2;
+  int64 archived_at_unix_seconds = 3;
 }
 
 message RuntimeAttrOfJob {
@@ -338,10 +339,16 @@ message RuntimeAttrOfJob {
   bool held_by_admin = 31;
   // POSIX wait status aggregated over completed application steps.
   optional uint32 max_step_wait_status = 32;
-  uint64 reservation_creation_order = 35;
   string hold_reason = 33;
   // When present, overrides the submitted reservation, including an empty name.
   optional string reservation = 34;
+  uint64 reservation_creation_order = 35;
+  int64 array_parent_db_id = 36;
+  bool array_parent_started = 37;
+  optional int64 requested_cpu_raw = 38;
+  optional uint64 requested_memory_bytes = 39;
+  optional string resolved_wckey = 40;
+  bool using_default_wckey = 41;
 }
 
 message StepToCtld {
@@ -403,6 +410,7 @@ message RuntimeAttrOfStep {
   uint32 step_id = 1;
   int64 step_db_id = 2;
   StepType step_type = 3;
+  int64 job_db_id = 4;
 
   // Fields that will change after this step is accepted.
   int32 requeue_count = 11;
@@ -427,6 +435,8 @@ message RuntimeAttrOfStep {
 
   // Normalized query request, retained for recovery archival.
   GresMap requested_gres = 36;
+  optional int64 requested_cpu_raw = 37;
+  optional uint64 requested_memory_bytes = 38;
 }
 
 message StepNextIdInEmbeddedDb {
@@ -436,6 +446,7 @@ message StepNextIdInEmbeddedDb {
 message StepInEmbeddedDb {
   RuntimeAttrOfStep runtime_attr = 1;
   StepToCtld step_to_ctld = 2;
+  int64 archived_at_unix_seconds = 3;
 }
 
 message JobToD {

@@ -5,16 +5,27 @@
 #include <absl/cleanup/cleanup.h>
 #include <gtest/gtest.h>
 
+#include <bsoncxx/builder/basic/array.hpp>
+#include <bsoncxx/builder/basic/document.hpp>
+#include <bsoncxx/exception/error_code.hpp>
+#include <bsoncxx/exception/exception.hpp>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <list>
+#include <mongocxx/exception/bulk_write_exception.hpp>
+#include <mongocxx/exception/error_code.hpp>
+#include <mongocxx/exception/logic_error.hpp>
+#include <mongocxx/exception/operation_exception.hpp>
+#include <mongocxx/exception/server_error_code.hpp>
 #include <set>
 #include <string>
 
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
 #include "Database/RocksDbEmbeddedStore.h"
+#include "Lua/LuaJobHandler.h"
 // Test the production helpers without exporting them or replacing dependencies.
 #include "RpcService/CtldGrpcServer.cpp"
 #include "google/protobuf/util/message_differencer.h"
@@ -177,6 +188,9 @@ TEST_F(ArrayChildQueryTest,
 
   Ctld::JobInCtld parent;
   parent.SetFieldsByJobToCtld(submission);
+  parent.wckey = "default-team-wckey";
+  parent.using_default_wckey = true;
+  parent.SetAccountingWckey();
   parent.SetStatus(crane::grpc::Pending);
   ASSERT_TRUE(
       g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({&parent}));
@@ -207,6 +221,10 @@ TEST_F(ArrayChildQueryTest,
     EXPECT_FALSE(stored.runtime_attr().held());
     EXPECT_FALSE(stored.job_to_ctld().hold());
     EXPECT_FALSE(stored.job_to_ctld().has_array_spec());
+    const auto doc = Ctld::MongodbClient::JobInEmbeddedDbToDocument(stored);
+    EXPECT_EQ(std::string(doc.view()["wckey"].get_string().value),
+              "default-team-wckey");
+    EXPECT_TRUE(doc.view()["using_default_wckey"].get_bool().value);
     Ctld::JobInCtld recovered;
     recovered.SetFieldsByJobToCtld(stored.job_to_ctld());
     recovered.SetFieldsByRuntimeAttrOfJob(stored.runtime_attr());
@@ -1141,12 +1159,14 @@ class CforedStreamTest : public ::testing::Test {
   class FaultStore : public RocksDbEmbeddedStore {
    public:
     bool fail_write{false};
+    bool fail_next_checkpoint{false};
+    size_t checkpoint_attempts{};
     std::function<void()> before_store;
-    bool UpdateRuntimeAttrOfStep(
-        txn_id_t txn, db_id_t id,
-        const crane::grpc::RuntimeAttrOfStep& attr) override {
+    bool CommitTerminal(const TerminalBatch& batch) override {
+      ++checkpoint_attempts;
       if (auto hook = std::exchange(before_store, {})) hook();
-      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfStep(txn, id, attr);
+      if (std::exchange(fail_next_checkpoint, false)) return false;
+      return RocksDbEmbeddedStore::CommitTerminal(batch);
     }
     bool UpdateRuntimeAttrOfStepIfExists(
         txn_id_t txn, db_id_t id,
@@ -1203,6 +1223,14 @@ class CforedStreamTest : public ::testing::Test {
     scheduler.CleanJobStatusChangeQueueCb_();
   }
 
+  void RetryStatus(bool interval_elapsed) {
+    if (interval_elapsed) g_job_scheduler->m_status_retry_after_ = {};
+    g_job_scheduler->CleanJobStatusChangeQueueCb_();
+  }
+  size_t QueuedStatusCount() const {
+    return g_job_scheduler->m_job_status_change_queue_size_.load();
+  }
+
   bool JobMapsAvailable() {
     auto& scheduler = *g_job_scheduler;
     if (!scheduler.m_pending_job_map_mtx_.TryLock()) return false;
@@ -1218,6 +1246,30 @@ class CforedStreamTest : public ::testing::Test {
   std::unique_ptr<grpc::Server> server_;
   std::unique_ptr<crane::grpc::CraneCtldForInternal::Stub> stub_;
 };
+
+TEST_F(CforedStreamTest, FailedPartialReportRetriesWithoutNodeResend) {
+  auto* step = InstallConfiguringStep();
+  const auto before = step->RuntimeAttr().SerializeAsString();
+  auto* store = InjectFault();
+  store->before_store = [&] {
+    EXPECT_EQ(step->RuntimeAttr().SerializeAsString(), before);
+  };
+  store->fail_next_checkpoint = true;
+  PersistPartialStatus();
+  EXPECT_EQ(step->RuntimeAttr().SerializeAsString(), before);
+  EXPECT_EQ(QueuedStatusCount(), 1U);
+  RetryStatus(false);
+  EXPECT_EQ(store->checkpoint_attempts, 1U);
+  RetryStatus(true);
+  EXPECT_EQ(store->checkpoint_attempts, 2U);
+  EXPECT_EQ(QueuedStatusCount(), 0U);
+  crane::grpc::StepInEmbeddedDb stored;
+  ASSERT_TRUE(store->FetchStepDataInDb(0, step->StepDbId(), &stored));
+  ASSERT_EQ(stored.runtime_attr().configuring_nodes_size(), 1);
+  EXPECT_EQ(stored.runtime_attr().configuring_nodes(0), "b");
+  ASSERT_EQ(step->RuntimeAttr().completing_nodes_size(), 1);
+  EXPECT_EQ(step->RuntimeAttr().completing_nodes(0), "a");
+}
 
 TEST_F(CforedStreamTest, CompletionWaitsForOlderStatusWrite) {
   auto* step = InstallConfiguringStep();
@@ -1686,5 +1738,205 @@ INSTANTIATE_TEST_SUITE_P(FrontendExit, InteractiveStepCompletionTest,
                            return info.param ? "ServerCancelled"
                                              : "ShellExited";
                          });
+
+TEST(OutboxArchivalTest,
+     IsRejectedRecordDistinguishesServerClientAndTransientErrors) {
+  using bsoncxx::builder::basic::kvp;
+  using bsoncxx::builder::basic::make_array;
+  using bsoncxx::builder::basic::make_document;
+
+  EXPECT_TRUE(
+      MongodbClient::IsRejectedRecord(std::invalid_argument("bad proto")));
+  EXPECT_TRUE(MongodbClient::IsRejectedRecord(bsoncxx::exception(
+      bsoncxx::make_error_code(
+          bsoncxx::error_code::k_cannot_append_key_in_sub_array),
+      "bad bson")));
+  EXPECT_TRUE(MongodbClient::IsRejectedRecord(mongocxx::logic_error(
+      mongocxx::make_error_code(mongocxx::error_code::k_invalid_parameter),
+      "invalid bulk append")));
+
+  for (int code : {2, 121, 10334, 17419}) {
+    auto reply = make_document(
+        kvp("writeErrors",
+            make_array(make_document(kvp("index", 0), kvp("code", code)))));
+    mongocxx::bulk_write_exception ex({code, mongocxx::server_error_category()},
+                                      std::move(reply),
+                                      "server write rejection");
+    EXPECT_TRUE(MongodbClient::IsRejectedRecord(ex)) << "code=" << code;
+  }
+
+  {
+    auto reply = make_document(
+        kvp("writeConcernErrors", make_array(make_document(kvp("code", 64)))));
+    mongocxx::bulk_write_exception ex({64, mongocxx::server_error_category()},
+                                      std::move(reply), "wtimeout");
+    EXPECT_FALSE(MongodbClient::IsRejectedRecord(ex));
+  }
+
+  {
+    // Client-side MONGOC_ERROR_STREAM_INVALID_STATE shares code 2 with server
+    // BadValue, but carries no server error payload.
+    mongocxx::operation_exception stream_err(
+        {2, mongocxx::server_error_category()}, "stream invalid state");
+    EXPECT_FALSE(MongodbClient::IsRejectedRecord(stream_err));
+  }
+
+  {
+    // Client-side MONGOC_ERROR_BSON_INVALID (18) for oversized documents has an
+    // empty writeErrors array and no errorReplies.
+    auto reply = make_document(kvp("writeErrors", make_array()));
+    mongocxx::bulk_write_exception oversized(
+        {18, mongocxx::server_error_category()}, std::move(reply),
+        "Document 0 is too large");
+    EXPECT_TRUE(MongodbClient::IsRejectedRecord(oversized));
+  }
+
+  {
+    // Server AuthenticationFailed also uses code 18, carried in errorReplies.
+    auto reply = make_document(
+        kvp("errorReplies",
+            make_array(make_document(kvp("ok", 0), kvp("code", 18)))));
+    mongocxx::bulk_write_exception auth_err(
+        {18, mongocxx::server_error_category()}, std::move(reply),
+        "auth failed");
+    EXPECT_FALSE(MongodbClient::IsRejectedRecord(auth_err));
+  }
+}
+
+TEST(OutboxArchivalTest,
+     JobDocumentPreservesResolvedDefaultsPodMetaAndLuaEdits) {
+  auto old_default_part = std::exchange(g_config.DefaultPartition, "cpu-def");
+  absl::Cleanup restore = [&] {
+    g_config.DefaultPartition = std::move(old_default_part);
+  };
+
+  JobInCtld job;
+  crane::grpc::JobToCtld req;
+  req.set_type(crane::grpc::Batch);
+  req.set_account("orig-acct");
+  job.SetFieldsByJobToCtld(req);
+  EXPECT_EQ(job.JobToCtld().partition_name(), "cpu-def");
+
+  crane::grpc::JobInEmbeddedDb record;
+  *record.mutable_job_to_ctld() = job.JobToCtld();
+  *record.mutable_runtime_attr() = job.RuntimeAttr();
+  auto doc = MongodbClient::JobInEmbeddedDbToDocument(record);
+  EXPECT_EQ(std::string(doc.view()["partition_name"].get_string().value),
+            "cpu-def");
+
+  crane::grpc::JobInEmbeddedDb pod_only;
+  pod_only.mutable_job_to_ctld()->set_type(crane::grpc::Container);
+  pod_only.mutable_job_to_ctld()->mutable_pod_meta()->set_name("pod-only");
+  auto pod_doc = MongodbClient::JobInEmbeddedDbToDocument(pod_only);
+  EXPECT_EQ(pod_doc.view()["meta_pod"].type(), bsoncxx::type::k_document);
+  EXPECT_EQ(pod_doc.view()["meta_container"].type(), bsoncxx::type::k_null);
+
+#ifdef HAVE_LUA
+  char dir_tmpl[] = "/tmp/crane-lua-archival-XXXXXX";
+  ASSERT_NE(::mkdtemp(dir_tmpl), nullptr);
+  std::filesystem::path dir(dir_tmpl);
+  absl::Cleanup cleanup_dir = [&] { std::filesystem::remove_all(dir); };
+  const auto script_path = dir / "job_submit.lua";
+  {
+    std::ofstream out(script_path);
+    out << R"(
+function crane_job_submit(job_desc, part_list, submit_uid)
+  job_desc.partition_id = "gpu-hook"
+  job_desc.account = "hook-acct"
+  job_desc.env = { HOOK_KEY = "HOOK_VAL" }
+  crane.set_job_env_field("FIELD_KEY", "FIELD_VAL", job_desc)
+  return 0
+end
+function crane_job_modify(job_desc, job_rec, part_list, modify_uid)
+  return 0
+end
+)";
+  }
+
+  auto err = LuaJobHandler::JobSubmit(script_path.string(), &job);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.description();
+  EXPECT_EQ(job.JobToCtld().env().at("FIELD_KEY"), "FIELD_VAL");
+
+  crane::grpc::JobInEmbeddedDb hook_record;
+  *hook_record.mutable_job_to_ctld() = job.JobToCtld();
+  *hook_record.mutable_runtime_attr() = job.RuntimeAttr();
+  auto hook_doc = MongodbClient::JobInEmbeddedDbToDocument(hook_record);
+  EXPECT_EQ(std::string(hook_doc.view()["partition_name"].get_string().value),
+            "gpu-hook");
+  EXPECT_EQ(std::string(hook_doc.view()["account"].get_string().value),
+            "hook-acct");
+  const std::string env_json(hook_doc.view()["env"].get_string().value);
+  EXPECT_NE(env_json.find("HOOK_KEY"), std::string::npos);
+  EXPECT_NE(env_json.find("FIELD_KEY"), std::string::npos);
+  EXPECT_NE(env_json.find("FIELD_VAL"), std::string::npos);
+#endif
+}
+
+TEST(OutboxArchivalTest,
+     MergeOutboxDependencyHistoryPrefersNewerAttemptAndRejectsConflicts) {
+  char dir_tmpl[] = "/tmp/crane-outbox-dep-merge-XXXXXX";
+  ASSERT_NE(::mkdtemp(dir_tmpl), nullptr);
+  std::filesystem::path dir(dir_tmpl);
+  absl::Cleanup cleanup_dir = [&] { std::filesystem::remove_all(dir); };
+
+  RocksDbEmbeddedStore store;
+  ASSERT_TRUE(store.Init((dir / "jobs").string()));
+
+  auto commit_job = [&](job_id_t id, job_db_id_t db_id, int32_t attempt,
+                        crane::grpc::JobStatus status, uint32_t exit_code,
+                        int64_t start_sec, int64_t end_sec) {
+    EmbeddedDbClient::TerminalBatch batch;
+    auto& rec = batch.jobs.emplace_back();
+    rec.mutable_job_to_ctld()->set_type(crane::grpc::Batch);
+    auto* attr = rec.mutable_runtime_attr();
+    attr->set_job_id(id);
+    attr->set_job_db_id(db_id);
+    attr->set_requeue_count(attempt);
+    attr->set_status(status);
+    attr->set_exit_code(exit_code);
+    attr->mutable_start_time()->set_seconds(start_sec);
+    attr->mutable_end_time()->set_seconds(end_sec);
+    ASSERT_TRUE(store.CommitTerminal(batch));
+  };
+
+  // Outbox holds a newer attempt (10), an older attempt (11), an identical
+  // record (12), and a step entry that must be ignored.
+  commit_job(10, 100, 1, crane::grpc::Completed, 0, 200, 210);
+  commit_job(11, 101, 0, crane::grpc::Failed, 17, 100, 110);
+  commit_job(12, 102, 0, crane::grpc::Completed, 0, 300, 310);
+  {
+    EmbeddedDbClient::TerminalBatch step_batch;
+    auto& step = step_batch.steps.emplace_back();
+    step.mutable_step_to_ctld()->set_job_id(10);
+    auto* attr = step.mutable_runtime_attr();
+    attr->set_job_db_id(100);
+    attr->set_step_db_id(500);
+    attr->set_step_id(0);
+    attr->set_requeue_count(1);
+    attr->set_status(crane::grpc::Completed);
+    ASSERT_TRUE(store.CommitTerminal(step_batch));
+  }
+
+  MongodbClient::JobStatusMap merged{
+      {10, {100, 0, crane::grpc::Failed, 9, 120, 100}},
+      {11, {101, 1, crane::grpc::Completed, 0, 220, 200}},
+      {12, {102, 0, crane::grpc::Completed, 0, 310, 300}},
+  };
+  ASSERT_TRUE(
+      MongodbClient::MergeOutboxJobStatus(store, {10, 11, 12}, &merged));
+  EXPECT_EQ(merged.at(10), (MongodbClient::HistoricalJobStatus{
+                               100, 1, crane::grpc::Completed, 0, 210, 200}));
+  EXPECT_EQ(merged.at(11), (MongodbClient::HistoricalJobStatus{
+                               101, 1, crane::grpc::Completed, 0, 220, 200}));
+  EXPECT_EQ(merged.at(12), (MongodbClient::HistoricalJobStatus{
+                               102, 0, crane::grpc::Completed, 0, 310, 300}));
+
+  // Same (job_db_id, requeue_count) with conflicting status fails closed.
+  commit_job(13, 103, 0, crane::grpc::Failed, 17, 400, 410);
+  MongodbClient::JobStatusMap conflicting{
+      {13, {103, 0, crane::grpc::Completed, 0, 410, 400}},
+  };
+  EXPECT_FALSE(MongodbClient::MergeOutboxJobStatus(store, {13}, &conflicting));
+}
 
 }  // namespace Ctld

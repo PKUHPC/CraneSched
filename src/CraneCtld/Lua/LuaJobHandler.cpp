@@ -21,6 +21,7 @@
 #include "Account/AccountManager.h"
 #include "JobScheduler.h"
 #include "Node/CranedMetaContainer.h"
+#include "crane/String.h"
 
 namespace Ctld {
 
@@ -180,7 +181,9 @@ void LuaJobHandler::RegisterGlobalFunctions_(
   lua_env.GetCraneTable().set_function(
       "set_job_env_field",
       [](const std::string& name, const std::string& value, JobInCtld* job) {
+        if (job == nullptr) return;
         job->env.insert_or_assign(name, value);
+        (*job->MutableJobToCtld()->mutable_env())[name] = value;
       });
 
   lua_env.GetCraneTable().set_function(
@@ -219,7 +222,12 @@ void LuaJobHandler::RegisterTypes_(const crane::LuaEnvironment& lua_env) {
     }, [](JobInCtld& t, int64_t time_limit) {
       t.SetTimeLimit(absl::Seconds(time_limit));
     }),
-    "partition_id", &JobInCtld::partition_id,
+    "partition_id", sol::property(
+      [](const JobInCtld& t) { return t.partition_id; },
+      [](JobInCtld& t, std::string partition_id) {
+        t.MutableJobToCtld()->set_partition_name(partition_id);
+        t.partition_id = std::move(partition_id);
+      }),
     "req_node_res_view", &JobInCtld::req_node_res_view,
     "req_task_res_view", &JobInCtld::req_task_res_view,
     "req_total_res_view", &JobInCtld::req_total_res_view,
@@ -233,38 +241,127 @@ void LuaJobHandler::RegisterTypes_(const crane::LuaEnvironment& lua_env) {
           return LuaJobHandler::GresMapToLuaTable_(
               lua_env, t.req_node_res_view.GetGresMap());
         }),
-    "type", &JobInCtld::type, "uid", &JobInCtld::uid,
-    "gid", &JobInCtld::gid, "account", &JobInCtld::account,
-    "name", &JobInCtld::name,
+    "type", sol::property(
+      [](const JobInCtld& t) { return t.type; },
+      [](JobInCtld& t, crane::grpc::JobType type) {
+        t.type = type;
+        t.MutableJobToCtld()->set_type(type);
+      }),
+    "uid", sol::property(
+      [](const JobInCtld& t) { return t.uid; },
+      [](JobInCtld& t, uid_t uid) {
+        t.uid = uid;
+        t.MutableJobToCtld()->set_uid(uid);
+      }),
+    "gid", sol::property(
+      [](const JobInCtld& t) { return t.gid; },
+      [](JobInCtld& t, gid_t gid) {
+        t.gid = gid;
+        if (t.gids.empty()) {
+          t.gids.push_back(gid);
+        } else {
+          t.gids.front() = gid;
+        }
+        if (t.MutableJobToCtld()->gids_size() == 0) {
+          t.MutableJobToCtld()->add_gids(gid);
+        } else {
+          t.MutableJobToCtld()->set_gids(0, gid);
+        }
+      }),
+    "account", sol::property(
+      [](const JobInCtld& t) { return t.account; },
+      [](JobInCtld& t, std::string account) {
+        t.MutableJobToCtld()->set_account(account);
+        t.account = std::move(account);
+      }),
+    "name", sol::property([](const JobInCtld& job) { return job.name; },
+                          [](JobInCtld& job, std::string name) {
+                            job.MutableJobToCtld()->set_name(name);
+                            job.name = std::move(name);
+                          }),
     "qos", sol::property([](const JobInCtld& t) { return t.qos; },
                          [](JobInCtld& t, std::string qos) {
                            t.SetQos(std::move(qos));
                          }),
     "node_num", sol::property([](const JobInCtld& t) { return t.node_num; }),
-    "node_num_min", &JobInCtld::node_num_min,
-    "node_num_max", &JobInCtld::node_num_max,
+    "node_num_min", sol::property(
+      [](const JobInCtld& t) { return t.node_num_min; },
+      [](JobInCtld& t, uint32_t node_num_min) {
+        t.node_num_min = node_num_min;
+        t.MutableJobToCtld()->set_node_num_min(node_num_min);
+      }),
+    "node_num_max", sol::property(
+      [](const JobInCtld& t) { return t.node_num_max; },
+      [](JobInCtld& t, uint32_t node_num_max) {
+        t.node_num_max = node_num_max;
+        t.MutableJobToCtld()->set_node_num_max(node_num_max);
+      }),
     // TODO: expose ntasks_per_node_min to Lua
     "ntasks_per_node_min", &JobInCtld::ntasks_per_node_min,
-    "ntasks_per_node_max", &JobInCtld::ntasks_per_node_max,
+    "ntasks_per_node_max", sol::property(
+      [](const JobInCtld& t) { return t.ntasks_per_node_max; },
+      [](JobInCtld& t, uint32_t ntasks_per_node_max) {
+        t.ntasks_per_node_max = ntasks_per_node_max;
+        t.MutableJobToCtld()->set_ntasks_per_node(ntasks_per_node_max);
+      }),
     "included_nodes", sol::property(
           [](const JobInCtld& t) {
             return t.included_nodes | std::ranges::to<std::vector>();
           },
-          [](JobInCtld& t, const std::vector<std::string>& nodes) {
+          [](JobInCtld& t, const sol::object& obj) {
             t.included_nodes.clear();
-            t.included_nodes.insert(nodes.begin(), nodes.end());
+            if (obj.get_type() == sol::type::table) {
+              for (const auto& [_, value] : obj.as<sol::table>()) {
+                t.included_nodes.insert(value.as<std::string>());
+              }
+            } else if (obj.is<std::vector<std::string>>()) {
+              const auto& nodes = obj.as<const std::vector<std::string>&>();
+              t.included_nodes.insert(nodes.begin(), nodes.end());
+            } else {
+              throw sol::error(
+                  "included_nodes expects a Lua table or string list");
+            }
+            t.MutableJobToCtld()->set_nodelist(
+                util::HostNameListToStr(t.included_nodes));
           }),
       "excluded_nodes", sol::property(
           [](const JobInCtld& t) {
             return t.excluded_nodes | std::ranges::to<std::vector>();
           },
-          [](JobInCtld& t, const std::vector<std::string>& nodes) {
+          [](JobInCtld& t, const sol::object& obj) {
             t.excluded_nodes.clear();
-            t.excluded_nodes.insert(nodes.begin(), nodes.end());
+            if (obj.get_type() == sol::type::table) {
+              for (const auto& [_, value] : obj.as<sol::table>()) {
+                t.excluded_nodes.insert(value.as<std::string>());
+              }
+            } else if (obj.is<std::vector<std::string>>()) {
+              const auto& nodes = obj.as<const std::vector<std::string>&>();
+              t.excluded_nodes.insert(nodes.begin(), nodes.end());
+            } else {
+              throw sol::error(
+                  "excluded_nodes expects a Lua table or string list");
+            }
+            t.MutableJobToCtld()->set_excludes(
+                util::HostNameListToStr(t.excluded_nodes));
           }),
-      "requeue_if_failed", &JobInCtld::requeue_if_failed,
-      "get_user_env", &JobInCtld::get_user_env,
-      "cmd_line", &JobInCtld::cmd_line,
+      "requeue_if_failed", sol::property(
+          [](const JobInCtld& t) { return t.requeue_if_failed; },
+          [](JobInCtld& t, bool requeue_if_failed) {
+            t.requeue_if_failed = requeue_if_failed;
+            t.MutableJobToCtld()->set_requeue_if_failed(requeue_if_failed);
+          }),
+      "get_user_env", sol::property(
+          [](const JobInCtld& t) { return t.get_user_env; },
+          [](JobInCtld& t, bool get_user_env) {
+            t.get_user_env = get_user_env;
+            t.MutableJobToCtld()->set_get_user_env(get_user_env);
+          }),
+      "cmd_line", sol::property(
+          [](const JobInCtld& t) { return t.cmd_line; },
+          [](JobInCtld& t, std::string cmd_line) {
+            t.MutableJobToCtld()->set_cmd_line(cmd_line);
+            t.cmd_line = std::move(cmd_line);
+          }),
       "env", sol::property(
           [&](const JobInCtld& t) {
             sol::table tbl = lua_env.GetLuaState().create_table();
@@ -273,24 +370,54 @@ void LuaJobHandler::RegisterTypes_(const crane::LuaEnvironment& lua_env) {
           },
           [](JobInCtld& t, const sol::table& tbl) {
             t.env.clear();
+            auto* proto_env = t.MutableJobToCtld()->mutable_env();
+            proto_env->clear();
             for (const auto& [name, value] : tbl) {
-              t.env[name.as<std::string>()] = value.as<std::string>();
+              auto key = name.as<std::string>();
+              auto val = value.as<std::string>();
+              (*proto_env)[key] = val;
+              t.env[std::move(key)] = std::move(val);
             }
           }),
-      "cwd", &JobInCtld::cwd, "extra_attr", &JobInCtld::extra_attr,
-      "reservation", &JobInCtld::reservation,
+      "cwd", sol::property(
+          [](const JobInCtld& t) { return t.cwd; },
+          [](JobInCtld& t, std::string cwd) {
+            t.MutableJobToCtld()->set_cwd(cwd);
+            t.cwd = std::move(cwd);
+          }),
+      "extra_attr", sol::property(
+          [](const JobInCtld& t) { return t.extra_attr; },
+          [](JobInCtld& t, std::string extra_attr) {
+            t.MutableJobToCtld()->set_extra_attr(extra_attr);
+            t.extra_attr = std::move(extra_attr);
+          }),
+      "reservation", sol::property(
+          [](const JobInCtld& t) { return t.reservation; },
+          [](JobInCtld& t, std::string reservation) {
+            t.MutableJobToCtld()->set_reservation(reservation);
+            t.reservation = std::move(reservation);
+          }),
       "begin_time", sol::property(
         [](const JobInCtld& t) -> int64_t {
           if (t.begin_time == absl::InfinitePast()) return 0;
           return absl::ToUnixSeconds(t.begin_time);
         },
       [](JobInCtld& t, int64_t unix_seconds) {
-          if (unix_seconds == 0)
+          if (unix_seconds == 0) {
             t.begin_time = absl::InfinitePast();
-          else
+            t.MutableJobToCtld()->clear_begin_time();
+          } else {
             t.begin_time = absl::FromUnixSeconds(unix_seconds);
+            t.MutableJobToCtld()->mutable_begin_time()->set_seconds(
+                unix_seconds);
+          }
         }),
-      "exclusive", &JobInCtld::exclusive,
+      "exclusive", sol::property(
+          [](const JobInCtld& t) { return t.exclusive; },
+          [](JobInCtld& t, bool exclusive) {
+            t.exclusive = exclusive;
+            t.MutableJobToCtld()->set_exclusive(exclusive);
+          }),
       "licenses_count", sol::property(
           [&](const JobInCtld& t) {
             sol::table tbl = lua_env.GetLuaState().create_table();
@@ -301,9 +428,14 @@ void LuaJobHandler::RegisterTypes_(const crane::LuaEnvironment& lua_env) {
           },
           [](JobInCtld& t, const sol::table& tbl) {
             t.licenses_count.clear();
+            t.MutableJobToCtld()->clear_licenses_count();
             for (const auto& [name, value] : tbl) {
-              t.licenses_count.insert_or_assign(name.as<std::string>(),
-                                       value.as<uint32_t>());
+              auto key = name.as<std::string>();
+              auto count = value.as<uint32_t>();
+              auto* entry = t.MutableJobToCtld()->add_licenses_count();
+              entry->set_key(key);
+              entry->set_count(count);
+              t.licenses_count.insert_or_assign(std::move(key), count);
             }
         }));
 
@@ -533,6 +665,7 @@ void LuaJobHandler::RegisterGlobalVariables_(
 void LuaJobHandler::PushPartitionList_(
     const std::string& user_name, const std::string& account,
     std::vector<crane::grpc::PartitionInfo>* part_list) {
+  if (!g_account_manager || !g_meta_container) return;
   auto user = g_account_manager->GetExistedUserInfo(user_name);
   if (!user) {
     CRANE_ERROR("user {} is null", user_name);
