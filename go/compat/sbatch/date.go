@@ -186,13 +186,23 @@ func submissionDate(option, raw string, now time.Time) (time.Time, error) {
 	if !hasTime && !hasDate {
 		return invalid(0)
 	}
-	t := time.Date(year, month, day, hour, minute, second, 0, now.Location())
-	if !explicitYear && !t.Truncate(time.Minute).After(now.Truncate(time.Minute)) {
-		if hasDate {
-			t = t.AddDate(1, 0, 0)
+	if !explicitYear {
+		nowYear, nowMonth, nowDay := now.Date()
+		nowHour, nowMinute, _ := now.Clock()
+		if !hasDate {
+			if hour < nowHour || (hour == nowHour && minute <= nowMinute) {
+				year, month, day = now.AddDate(0, 0, 1).Date()
+			}
 		} else {
-			t = t.AddDate(0, 0, 1)
+			afterNow := month > nowMonth ||
+				(month == nowMonth && day > nowDay) ||
+				(month == nowMonth && day == nowDay && hour > nowHour) ||
+				(month == nowMonth && day == nowDay && hour == nowHour && minute > nowMinute)
+			year = nowYear
+			if !afterNow {
+				year = nowYear + 1
+			}
 		}
 	}
-	return t, nil
+	return time.Date(year, month, day, hour, minute, second, 0, now.Location()), nil
 }

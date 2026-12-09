@@ -22,6 +22,13 @@ func TestExportOrder(t *testing.T) {
 			t.Errorf("export %q: %v, %v", tc.list, j.Env, err)
 		}
 	}
+	j := &pb.JobToCtld{}
+	if err := exportEnv(j, options{"export": `A="O'Brien, Inc",B=ok,C='say "hi, there"',D=done`}, source); err != nil {
+		t.Fatal(err)
+	}
+	if j.Env["A"] != `"O'Brien, Inc"` || j.Env["B"] != "ok" || j.Env["C"] != `'say "hi, there"'` || j.Env["D"] != "done" {
+		t.Fatalf("nested quote split failed: %v", j.Env)
+	}
 }
 
 func TestExportFileModesAndFD(t *testing.T) {
@@ -105,6 +112,7 @@ func TestExportFileModesAndFD(t *testing.T) {
 		}{
 			{"11,1,11%1", &pb.ArraySpec{Start: 1, End: 11, Stride: new(uint32(10))}, "2", "1", "11", "1"},
 			{"1-5:2", &pb.ArraySpec{Start: 1, End: 5, Stride: new(uint32(2))}, "3", "1", "5", "2"},
+			{"1-6:2", &pb.ArraySpec{Start: 1, End: 6, Stride: new(uint32(2))}, "3", "1", "5", "2"},
 		} {
 			j := &pb.JobToCtld{SubmitDir: dir, ArraySpec: tc.spec}
 			if err := exportEnv(j, options{"array": tc.raw, "export": "NONE"}, nil); err != nil {

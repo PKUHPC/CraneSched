@@ -7,6 +7,7 @@ package sbatch
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	pb "github.com/PKUHPC/CraneSched/go/generated/protos"
@@ -45,6 +46,10 @@ func TestArrayListPreservesMembership(t *testing.T) {
 		if _, err := batchArray(v); err == nil {
 			t.Errorf("accepted %q", v)
 		}
+	}
+	repeated := strings.Repeat("1-10000,", 2000) + "1-10000"
+	if a, err := batchArray(repeated); err != nil || a.GetStart() != 1 || a.GetEnd() != 10000 || a.GetStride() != 0 {
+		t.Fatalf("repeated ranges gave %v, %v", a, err)
 	}
 }
 
@@ -132,6 +137,13 @@ func TestCompatOptionsAndMappings(t *testing.T) {
 		if _, err := buildJob(s, options{"nodelist": "n1,n2", "nodes": "1"}, map[string]string{}, dir, nil); err == nil {
 			t.Fatal("accepted -w n1,n2 -N 1")
 		}
+		huge := "rack[000-999]node[000-999]slot[000-999]"
+		if _, err := buildJob(s, options{"nodelist": huge, "nodes": "1"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted oversized cartesian hostlist with -N 1")
+		}
+		if _, err := buildJob(s, options{"nodelist": huge}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted oversized cartesian hostlist without --nodes")
+		}
 		hostFile := filepath.Join(dir, "hosts")
 		if err := os.WriteFile(hostFile, []byte("h1 h2 h3\n"), 0600); err != nil {
 			t.Fatal(err)
@@ -151,6 +163,12 @@ func TestCompatOptionsAndMappings(t *testing.T) {
 		}
 		if _, err := buildJob(s, options{"time": "200000-00:00:00", "deadline": "now+5minutes"}, map[string]string{}, dir, nil); err == nil {
 			t.Fatal("accepted >292y time exceeding deadline window")
+		}
+		if _, err := buildJob(s, options{"time": "4000000-00:00:00", "deadline": "now+5minutes"}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted finite time >= MaxJobTimeLimit")
+		}
+		if _, err := batchTime("4000000-00:00:00"); err == nil {
+			t.Fatal("batchTime accepted finite duration >= MaxJobTimeLimit")
 		}
 		if _, err := buildJob(s, options{"begin": "now+10minutes", "deadline": "now+5minutes"}, map[string]string{}, dir, nil); err == nil {
 			t.Fatal("accepted deadline < begin")

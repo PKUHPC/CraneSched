@@ -1475,10 +1475,11 @@ CraneErrCode ProcInstance::SetChildProcBatchFd_() {
   fmt::println(stderr, "[Task #{}] Subprocess stdout: {}", task_id,
                stdout_file_path);
 
-  if (stderr_file_path.empty()) {
+  if (stderr_file_path.empty() || stderr_file_path == stdout_file_path) {
     fmt::println(stderr, "[Task #{}] Subprocess stderr: {}", task_id,
                  stdout_file_path);
-    // if stderr file is not set, redirect stderr to stdout
+    // if stderr file is not set or resolves to the same path as stdout,
+    // redirect stderr to stdout so both share one open file description.
     if (dup2(stdout_fd, STDERR_FILENO) == -1) {
       fmt::println(stderr,
                    "[Task #{}] Subprocess error: dup2 stderr using stdout. {}",

@@ -69,7 +69,7 @@ var (
 
 // Foreign directives are parsed after #SBATCH directives. Slurm selects one
 // dialect, preferring LSF, and scans up to 100 non-comment lines for it.
-func foreignDirectives(body string) ([]string, error) {
+func foreignDirectives(body, existingExport string) ([]string, error) {
 	for _, marker := range []string{"#BSUB", "#PBS"} {
 		var words []string
 		found := false
@@ -93,13 +93,13 @@ func foreignDirectives(body string) ([]string, error) {
 			words = append(words, args...)
 		}
 		if found {
-			return translateForeign(marker, words)
+			return translateForeign(marker, words, existingExport)
 		}
 	}
 	return nil, nil
 }
 
-func translateForeign(marker string, words []string) ([]string, error) {
+func translateForeign(marker string, words []string, existingExport string) ([]string, error) {
 	dialect := pbsDialect
 	if marker == "#BSUB" {
 		dialect = lsfDialect
@@ -174,9 +174,16 @@ func translateForeign(marker string, words []string) ([]string, error) {
 			}
 		case "export":
 			exports = append(exports, val)
-			val = strings.Join(exports, ",")
+			continue
 		}
 		result = append(result, "--"+key+"="+val)
+	}
+	if len(exports) > 0 {
+		if existingExport != "" {
+			result = append(result, "--export="+existingExport+","+strings.Join(exports, ","))
+		} else {
+			result = append(result, "--export="+strings.Join(exports, ","))
+		}
 	}
 	if rest := scanner.Operands(); len(rest) > 0 {
 		return nil, fmt.Errorf("Invalid argument: %s", rest[0])
