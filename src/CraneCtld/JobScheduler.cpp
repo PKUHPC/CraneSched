@@ -152,14 +152,18 @@ bool SuspendJobOnNodes_(const std::vector<CranedId>& craned_ids,
   return !suspend_failed;
 }
 
-absl::Time EffectiveJobEndTimeAfterTimeConstraintChange_(
-    const JobInCtld& job, absl::Duration time_limit, absl::Time deadline_time) {
+absl::Duration SuspendedDurationForTimeConstraintChange_(const JobInCtld& job) {
   absl::Duration suspended_duration =
       job.EndTime() - (job.StartTime() + job.time_limit);
   if (suspended_duration < absl::ZeroDuration())
     suspended_duration = absl::ZeroDuration();
+  return suspended_duration;
+}
 
-  absl::Time end_time = job.StartTime() + time_limit + suspended_duration;
+absl::Time EffectiveJobEndTimeAfterTimeConstraintChange_(
+    const JobInCtld& job, absl::Duration time_limit, absl::Time deadline_time) {
+  absl::Time end_time = job.StartTime() + time_limit +
+                        SuspendedDurationForTimeConstraintChange_(job);
   if (deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec))
     end_time = std::min(end_time, deadline_time);
 
@@ -2759,8 +2763,8 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
       !CheckIfTimeLimitSecIsValid(time_limit_seconds.value()))
     return FormatRichErr(CraneErrCode::ERR_INVALID_PARAM, "");
 
-  std::vector<std::tuple<job_id_t, std::vector<CranedId>, int64_t,
-                         std::optional<int64_t>>>
+  std::vector<std::tuple<job_id_t, std::vector<CranedId>,
+                         std::optional<int64_t>, std::optional<int64_t>>>
       running_jobs_craneds;
 
   {
@@ -2867,6 +2871,8 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
       pending_updates.emplace_back(target, std::move(job_to_ctld));
 
       if (target->Status() != crane::grpc::Pending) {
+        const absl::Duration suspended_duration =
+            SuspendedDurationForTimeConstraintChange_(*target);
         absl::Time new_end_time = EffectiveJobEndTimeAfterTimeConstraintChange_(
             *target, new_time_limit, new_deadline);
         if (auto err = g_meta_container->CheckReservationEndTime(
@@ -2875,10 +2881,14 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
             err.code() != CraneErrCode::SUCCESS)
           return err;
         end_time_updates.emplace_back(target, new_end_time);
+        std::optional<int64_t> node_time_limit_seconds;
+        if (time_limit_seconds) {
+          node_time_limit_seconds =
+              absl::ToInt64Seconds(new_time_limit + suspended_duration);
+        }
         running_jobs_craneds.emplace_back(
             target->JobId(), target->executing_craned_ids,
-            absl::ToInt64Seconds(new_end_time - target->StartTime()),
-            deadline_time);
+            node_time_limit_seconds, deadline_time);
       }
     }
 
@@ -3356,10 +3366,14 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
       // IMPORTANT: When deadline is set, the effective end_time should be
       // min(start_time + time_limit + suspended_time, deadline).
       // This ensures the job respects both time_limit and deadline constraints.
+      absl::Duration effective_time_limit =
+          std::max(prev_end_time, job->StartTime() + job->time_limit) -
+          job->StartTime();
       if (job->SuspendTime() != absl::InfinitePast()) {
         absl::Duration suspended_duration = absl::Now() - job->SuspendTime();
         if (suspended_duration > absl::ZeroDuration()) {
-          absl::Time new_end_time = job->EndTime() + suspended_duration;
+          effective_time_limit += suspended_duration;
+          absl::Time new_end_time = job->StartTime() + effective_time_limit;
 
           // If deadline is set, take the minimum of extended end_time and
           // deadline
@@ -3405,11 +3419,9 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
 
       resume_prep_applied = true;
 
-      // Effective time limit for craned = end_time - start_time
-      // (includes original time_limit + total suspended time, capped by
-      // deadline if set).
-      new_time_limit_secs =
-          absl::ToInt64Seconds(job->EndTime() - job->StartTime());
+      // Keep time_limit (including accumulated suspended duration) and
+      // deadline independent so craned/csupervisor select the true cause.
+      new_time_limit_secs = absl::ToInt64Seconds(effective_time_limit);
 
       // Also send deadline to craned if it's set
       if (job->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec)) {

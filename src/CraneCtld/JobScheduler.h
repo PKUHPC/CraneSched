@@ -1620,6 +1620,7 @@ class JobScheduler {
   friend class InteractiveStepCompletionTest;
   friend class CforedStreamTest;
   friend class ArrayRequeueCancellationTest;
+  friend class RunningDeadlineUpdateTest;
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
   void HandleFailToRecoverRngJob_(job_id_t job_id);
