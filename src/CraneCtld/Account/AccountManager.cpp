@@ -2847,6 +2847,7 @@ CraneExpectedRich<void> AccountManager::CheckQosIsAllowedNoLock_(
 }
 
 void AccountManager::InitDataMap_() {
+  if (g_db_client == nullptr) return;
   util::write_lock_guard user_guard(m_rw_user_mutex_);
   util::write_lock_guard account_guard(m_rw_account_mutex_);
   util::write_lock_guard qos_guard(m_rw_qos_mutex_);

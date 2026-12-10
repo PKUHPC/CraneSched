@@ -1248,9 +1248,27 @@ std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
     if (!job->pod_meta)
       return std::unexpected("container job requires Pod metadata");
     const auto& pod = *job->pod_meta;
+    if (pod.userns &&
+        pod.namespace_option.network == crane::grpc::PodJobAdditionalMeta::NODE)
+      return std::unexpected(
+          "host network mode cannot be used with user namespaces enabled; "
+          "pass --userns=false (or --pod-userns=false) to disable user "
+          "namespaces");
     auto valid = util::os::ValidateContainerIdentity(
         job->uid, job->gids, pod.userns, pod.run_as_user, pod.run_as_group);
     if (!valid) return valid;
+
+    if (!job->JobToCtld().has_batch_meta()) {
+      const uint32_t requested_ntasks_per_node =
+          job->JobToCtld().ntasks_per_node();
+      if (requested_ntasks_per_node > 1 ||
+          (job->node_num_min > 0 && job->ntasks > job->node_num_min) ||
+          (job->node_num_min == 0 && job->ntasks > 1)) {
+        return std::unexpected(
+            "container jobs support at most 1 task per node; use --nodes (-N) "
+            "to run across multiple nodes");
+      }
+    }
   }
 
 #ifndef HAVE_PMIX
@@ -1268,6 +1286,15 @@ std::expected<void, std::string> JobScheduler::PreStepSubmitCheck(
   if (step->gids.empty()) return std::unexpected("GID list must not be empty");
   if (step->gids.size() > kMaxExecutionGroups)
     return std::unexpected("GID list exceeds maximum size");
+  if (step->type == crane::grpc::JobType::Container) {
+    if (step->StepToCtld().ntasks_per_node() > 1 ||
+        step->ntasks_per_node_min > 1 || step->ntasks_per_node_max > 1 ||
+        step->ntasks > step->node_num) {
+      return std::unexpected(
+          "container steps support at most 1 task per node (ntasks must not "
+          "exceed node count)");
+    }
+  }
 
 #ifndef HAVE_PMIX
   if (step->IsPmix()) {
@@ -4845,33 +4872,11 @@ crane::grpc::ExecInContainerStepReply JobScheduler::ExecInContainerStep(
       return response;
     }
 
-    const auto& container_meta = step->container_meta.value();
-
     if (step->Status() != crane::grpc::JobStatus::Running &&
         step->Status() != crane::grpc::JobStatus::Starting) {
       auto* err = response.mutable_status();
       err->set_code(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
       err->set_description("Step is not running.");
-      response.set_ok(false);
-      return response;
-    }
-
-    // If tty is requested, tty must be enabled when creating the container
-    if (request.tty() && !container_meta.tty) {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_INVALID_PARAM);
-      err->set_description(
-          "TTY not enabled when creating this container step.");
-      response.set_ok(false);
-      return response;
-    }
-
-    // If stdin is requested, stdin must be enabled when creating the container
-    if (request.stdin() && !container_meta.stdin) {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_INVALID_PARAM);
-      err->set_description(
-          "STDIN not opened when creating this container step.");
       response.set_ok(false);
       return response;
     }
@@ -4893,7 +4898,7 @@ crane::grpc::ExecInContainerStepReply JobScheduler::ExecInContainerStep(
         auto* err = response.mutable_status();
         err->set_code(CraneErrCode::ERR_CRI_MULTIPLE_NODES);
         err->set_description(
-            "Cannot attach to container running on multiple nodes without "
+            "Cannot exec in container running on multiple nodes without "
             "target node name.");
         response.set_ok(false);
         return response;
@@ -10021,6 +10026,24 @@ CraneExpected<void> JobScheduler::CheckStepValidity(StepInCtld* step) {
 
   if (job->uid != step->uid) {
     return std::unexpected{CraneErrCode::ERR_PERMISSION_DENIED};
+  }
+
+  // Only container-execution steps (carrying container_meta) are limited to one
+  // task per node; DAEMON and cbatch --pod orchestration PRIMARY steps inherit
+  // the parent job's multi-task pool and must remain valid during recovery.
+  if (step->type == crane::grpc::JobType::Container &&
+      step->container_meta.has_value()) {
+    if (step->StepToCtld().ntasks_per_node() > 1 ||
+        step->ntasks_per_node_min > 1 || step->ntasks_per_node_max > 1 ||
+        step->ntasks > step->node_num) {
+      CRANE_ERROR(
+          "Container step #{}.{} violates 1-task-per-node limit "
+          "(ntasks={}, node_num={}, ntasks_per_node_min={}, "
+          "ntasks_per_node_max={})",
+          step->job_id, step->StepId(), step->ntasks, step->node_num,
+          step->ntasks_per_node_min, step->ntasks_per_node_max);
+      return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
+    }
   }
 
   // Check the full parent allocation. Temporarily occupied resources are

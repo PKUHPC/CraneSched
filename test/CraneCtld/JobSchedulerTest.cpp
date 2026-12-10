@@ -2,6 +2,7 @@
 // Changsha Institute for Computing and Digital Economy
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#include <absl/cleanup/cleanup.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "Account/AccountManager.h"
 #include "Accounting/AccountMetaContainer.h"
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
@@ -829,6 +831,121 @@ TEST_F(JobSchedulerTest, ChecksCapacityWithinNodeFilters) {
   }
 }
 
+TEST_F(JobSchedulerTest,
+       PreJobSubmitCheckRejectsHostNetworkWithUsernsAndMultiTaskContainers) {
+  auto make_container_job =
+      [](bool batch_pod, bool userns,
+         crane::grpc::PodJobAdditionalMeta::NamespaceMode net_mode,
+         uint32_t nodes, uint32_t ntasks, uint32_t ntasks_per_node) {
+        crane::grpc::JobToCtld req;
+        req.set_type(crane::grpc::JobType::Container);
+        req.set_uid(1000);
+        req.add_gids(1000);
+        req.set_node_num_min(nodes);
+        req.set_node_num_max(nodes);
+        req.set_ntasks(ntasks);
+        req.set_ntasks_per_node(ntasks_per_node);
+        req.mutable_time_limit()->set_seconds(60);
+        auto* pod = req.mutable_pod_meta();
+        pod->set_userns(userns);
+        pod->set_run_as_user(userns ? 0 : 1000);
+        pod->set_run_as_group(userns ? 0 : 1000);
+        pod->mutable_namespace_()->set_network(net_mode);
+        if (batch_pod) {
+          req.mutable_batch_meta();
+        } else {
+          req.mutable_container_meta()->mutable_image()->set_image(
+              "example.invalid/test:1");
+        }
+        auto job = std::make_unique<Ctld::JobInCtld>();
+        job->SetFieldsByJobToCtld(req);
+        return job;
+      };
+
+  // Host network + userns is rejected for both standalone and batch Pod jobs.
+  for (bool batch_pod : {false, true}) {
+    auto bad = make_container_job(
+        batch_pod, true, crane::grpc::PodJobAdditionalMeta::NODE, 1, 1, 1);
+    auto res = Ctld::JobScheduler::PreJobSubmitCheck(bad.get());
+    ASSERT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("host network"), std::string::npos);
+
+    auto ok = make_container_job(
+        batch_pod, false, crane::grpc::PodJobAdditionalMeta::NODE, 1, 1, 1);
+    EXPECT_TRUE(Ctld::JobScheduler::PreJobSubmitCheck(ok.get()).has_value());
+  }
+
+  // Standalone container jobs enforce <= 1 task per node.
+  auto multi_node_ok = make_container_job(
+      false, false, crane::grpc::PodJobAdditionalMeta::POD, 3, 3, 1);
+  EXPECT_TRUE(
+      Ctld::JobScheduler::PreJobSubmitCheck(multi_node_ok.get()).has_value());
+
+  auto too_many_tasks = make_container_job(
+      false, false, crane::grpc::PodJobAdditionalMeta::POD, 1, 2, 0);
+  EXPECT_FALSE(
+      Ctld::JobScheduler::PreJobSubmitCheck(too_many_tasks.get()).has_value());
+
+  auto too_many_per_node = make_container_job(
+      false, false, crane::grpc::PodJobAdditionalMeta::POD, 2, 2, 2);
+  EXPECT_FALSE(Ctld::JobScheduler::PreJobSubmitCheck(too_many_per_node.get())
+                   .has_value());
+
+  // Batch Pod jobs may still allocate multiple tasks per node for the job pool.
+  auto batch_pod_multi = make_container_job(
+      true, false, crane::grpc::PodJobAdditionalMeta::POD, 3, 6, 2);
+  EXPECT_TRUE(
+      Ctld::JobScheduler::PreJobSubmitCheck(batch_pod_multi.get()).has_value());
+}
+
+TEST_F(JobSchedulerTest, CheckStepValidityEnforcesSingleContainerPerNode) {
+  SetJobAllocation(3);
+  job_.type = crane::grpc::JobType::Container;
+  crane::grpc::PodJobAdditionalMeta pod_proto;
+  pod_proto.set_userns(false);
+  pod_proto.set_run_as_user(job_.uid);
+  pod_proto.set_run_as_group(1001);
+  job_.pod_meta = Ctld::PodMetaInJob(pod_proto);
+
+  auto make_container_step = [&](uint32_t nodes, uint32_t ntasks,
+                                 uint32_t ntasks_per_node) {
+    auto request = Request(ntasks, nodes);
+    request.set_type(crane::grpc::JobType::Container);
+    request.clear_interactive_meta();
+    request.mutable_container_meta()->mutable_image()->set_image(
+        "example.invalid/test:1");
+    request.set_ntasks_per_node(ntasks_per_node);
+    return MakeStep(request);
+  };
+
+  auto valid = make_container_step(3, 3, 1);
+  EXPECT_TRUE(Ctld::JobScheduler::PreStepSubmitCheck(valid.get()).has_value());
+  EXPECT_TRUE(Admit(valid.get()).has_value());
+
+  auto too_many_tasks = make_container_step(1, 2, 0);
+  EXPECT_FALSE(
+      Ctld::JobScheduler::PreStepSubmitCheck(too_many_tasks.get()).has_value());
+  auto res_tasks = Admit(too_many_tasks.get());
+  ASSERT_FALSE(res_tasks.has_value());
+  EXPECT_EQ(res_tasks.error(), CraneErrCode::ERR_INVALID_PARAM);
+
+  auto too_many_per_node = make_container_step(2, 2, 2);
+  EXPECT_FALSE(Ctld::JobScheduler::PreStepSubmitCheck(too_many_per_node.get())
+                   .has_value());
+  auto res_per_node = Admit(too_many_per_node.get());
+  ASSERT_FALSE(res_per_node.has_value());
+  EXPECT_EQ(res_per_node.error(), CraneErrCode::ERR_INVALID_PARAM);
+
+  // Recovered DAEMON and cbatch --pod orchestration PRIMARY steps carry
+  // JobType::Container without container_meta and inherit the parent job's
+  // multi-task pool (e.g. -N 3 -n 6 --ntasks-per-node=2).
+  auto batch_pod_primary = make_container_step(3, 6, 2);
+  batch_pod_primary->SetStepType(crane::grpc::StepType::PRIMARY);
+  batch_pod_primary->container_meta.reset();
+  batch_pod_primary->MutableStepToCtld()->clear_container_meta();
+  EXPECT_TRUE(Admit(batch_pod_primary.get()).has_value());
+}
+
 }  // namespace
 
 namespace Ctld {
@@ -1508,5 +1625,65 @@ TEST_F(AccountMetaWallTimeTest,
   EXPECT_EQ(after_requeue->wall_time, absl::ZeroDuration());
   EXPECT_EQ(after_requeue->jobs_count, 0u);
   EXPECT_EQ(after_requeue->submit_jobs_count, 2u);
+}
+
+TEST_F(AccountMetaWallTimeTest,
+       ExecInContainerStepAllowsStdinAndTtyOnDetachedContainer) {
+  auto old_account_mgr = std::move(g_account_manager);
+  g_account_manager = std::make_unique<AccountManager>();
+  absl::Cleanup restore = [&] {
+    g_account_manager = std::move(old_account_mgr);
+  };
+
+  auto job = MakeJob(10, absl::Hours(1), cpu_t{2}, 1024);
+  job->type = crane::grpc::JobType::Container;
+  job->SetStatus(crane::grpc::Running);
+
+  auto step = std::make_unique<CommonStepInCtld>();
+  step->SetStepId(1);
+  step->job = job.get();
+  step->job_id = 10;
+  step->type = crane::grpc::JobType::Container;
+  step->SetStatus(crane::grpc::Running);
+  step->SetExecutionNodes({"node0"});
+  auto* ca = step->MutableStepToCtld()->mutable_container_meta();
+  ca->set_detached(true);
+  ca->set_stdin(false);
+  ca->set_tty(false);
+  step->container_meta = ContainerMetaInJob(*ca);
+  job->SetPrimaryStep(std::move(step));
+
+  InsertRunningJob(10, std::move(job));
+
+  // Attach still rejects stdin/tty when the main container was created without
+  // them.
+  crane::grpc::AttachContainerStepRequest attach_req;
+  attach_req.set_uid(1000);
+  attach_req.set_job_id(10);
+  attach_req.set_step_id(1);
+  attach_req.set_stdin(true);
+  attach_req.set_tty(true);
+  auto attach_reply = g_job_scheduler->AttachContainerStep(attach_req);
+  EXPECT_FALSE(attach_reply.ok());
+  EXPECT_EQ(attach_reply.status().code(), CraneErrCode::ERR_INVALID_PARAM);
+  EXPECT_NE(attach_reply.status().description().find("TTY not enabled"),
+            std::string::npos);
+
+  // Exec must NOT reject stdin/tty based on main container creation flags; it
+  // should proceed past IO validation to permission checking.
+  crane::grpc::ExecInContainerStepRequest exec_req;
+  exec_req.set_uid(1000);
+  exec_req.set_job_id(10);
+  exec_req.set_step_id(1);
+  exec_req.add_command("sh");
+  exec_req.add_command("-c");
+  exec_req.add_command("echo ok");
+  exec_req.set_stdin(true);
+  exec_req.set_tty(true);
+  exec_req.set_stdout(true);
+  exec_req.set_stderr(false);
+  auto exec_reply = g_job_scheduler->ExecInContainerStep(exec_req);
+  EXPECT_FALSE(exec_reply.ok());
+  EXPECT_EQ(exec_reply.status().code(), CraneErrCode::ERR_PERMISSION_USER);
 }
 }  // namespace Ctld

@@ -476,6 +476,7 @@ class ContainerInstance : public ITaskInstance {
   std::string m_container_id_;
   bool m_container_stopped_{false};
   bool m_container_removed_{false};
+  bool m_has_cri_exit_status_{false};
 
   cri::api::PodSandboxConfig m_pod_config_;
   cri::api::ContainerConfig m_container_config_;
@@ -616,6 +617,7 @@ class ProcInstance : public ITaskInstance {
 };
 
 class TaskManager {
+  friend class ContainerTerminationTest;
   friend class SuspendTimerTest;
 
  public:

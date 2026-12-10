@@ -1164,6 +1164,58 @@ class ContainerTerminationTest : public ::testing::Test {
     return container;
   }
 
+  StepInstance::TerminationStatus RunCriExitForNonZeroTaskId(
+      task_id_t node_task_id, const std::string& container_id,
+      int32_t exit_code) {
+    const auto old_spec = g_config.StepSpec;
+    const auto old_hooks = g_config.JobLifecycleHook;
+    absl::Cleanup restore = [&] {
+      g_config.StepSpec = old_spec;
+      g_config.JobLifecycleHook = old_hooks;
+    };
+    g_config.JobLifecycleHook.TaskEpilogs.clear();
+    g_config.StepSpec.Clear();
+    g_config.StepSpec.set_type(crane::grpc::Container);
+    g_config.StepSpec.set_step_type(crane::grpc::PRIMARY);
+    g_config.StepSpec.mutable_container_meta();
+
+    auto manager = std::make_unique<TaskManager>();
+    manager->m_step_.GotNewStatus(StepStatus::Starting);
+    manager->m_step_.GotNewStatus(StepStatus::Running);
+    EXPECT_EQ(manager->m_step_.InitCriClient(), CraneErrCode::SUCCESS);
+
+    auto container =
+        std::make_unique<ContainerInstance>(&manager->m_step_, node_task_id);
+    container->m_container_id_ = container_id;
+    manager->m_step_.AddTaskInstance(node_task_id, std::move(container));
+    manager->m_exec_id_task_id_map_[container_id] = node_task_id;
+
+    // Keep a sentinel task in m_step_ so ResolveFinishedTask_ records the
+    // non-zero task result without triggering craned shutdown RPCs.
+    constexpr task_id_t kSentinelTaskId = 99;
+    auto sentinel =
+        std::make_unique<ContainerInstance>(&manager->m_step_, kSentinelTaskId);
+    manager->m_step_.AddTaskInstance(kSentinelTaskId, std::move(sentinel));
+
+    cri::api::ContainerStatus exit_status;
+    exit_status.set_id(container_id);
+    exit_status.set_state(cri::api::ContainerState::CONTAINER_EXITED);
+    exit_status.set_exit_code(exit_code);
+    manager->HandleCriEvents({exit_status});
+
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (manager->GetFinalTerminationStatus().max_exit_code !=
+               static_cast<uint32_t>(exit_code) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(10ms);
+    }
+
+    auto final_status = manager->GetFinalTerminationStatus();
+    manager->Shutdown();
+    manager.reset();
+    return final_status;
+  }
+
   decltype(g_config.Container) original_container_;
   uint32_t original_kill_wait_{};
   std::filesystem::path directory_;
@@ -1221,6 +1273,50 @@ TEST_F(ContainerTerminationTest, TerminationPollRetriesFailedCriStop) {
   EXPECT_EQ(service_.remove_calls, 3);
   EXPECT_FALSE(step_->IsWaitingForTermination());
   EXPECT_EQ(task.GetFinalInfo()->cause, TaskFinalizeCause::DEADLINE);
+}
+
+TEST_F(ContainerTerminationTest,
+       KillPopulatesFallbackExitAndRealCriExitSupersedesFallback) {
+  auto container = MakeContainer(TaskFinalizeCause::CANCELLED_BY_USER);
+  auto& task = *container;
+  step_->AddTaskInstance(2, std::move(container));
+  ASSERT_TRUE(task.HasLiveProcesses());
+
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(
+      step_->BeginTermination(TaskFinalizeCause::CANCELLED_BY_USER, 30, start));
+  EXPECT_FALSE(step_->IsWaitingForTermination());
+  EXPECT_FALSE(task.HasLiveProcesses());
+  ASSERT_TRUE(task.GetFinalInfo()->raw_exit.has_value());
+  EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
+  EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGTERM);
+
+  // If a real CRI exit event arrives before finalization, it supersedes the
+  // synthetic Kill() fallback, while a duplicate follow-up event does not.
+  cri::api::ContainerStatus real_status;
+  real_status.set_id("container-id");
+  real_status.set_exit_code(137);
+  real_status.set_reason("OOMKilled");
+  real_status.set_message("memory limit");
+  task.HandleContainerExited(real_status);
+  ASSERT_TRUE(task.GetFinalInfo()->raw_exit.has_value());
+  EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
+  EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGKILL);
+  ASSERT_TRUE(task.GetFinalInfo()->oom_reason.has_value());
+
+  cri::api::ContainerStatus dup_status;
+  dup_status.set_id("container-id");
+  dup_status.set_exit_code(0);
+  task.HandleContainerExited(dup_status);
+  EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
+  EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGKILL);
+}
+
+TEST_F(ContainerTerminationTest,
+       CriExitEventResolvesNonZeroTaskIdByContainerId) {
+  const auto final_status = RunCriExitForNonZeroTaskId(2, "ctr-node-2", 42);
+  EXPECT_EQ(final_status.max_exit_code, 42u);
+  EXPECT_EQ(final_status.final_status_on_termination, StepStatus::Failed);
 }
 
 class SuspendTimerTest : public ::testing::Test {
@@ -1558,6 +1654,28 @@ TEST_F(ContainerCgroupConfigTest, AttributesContainerCriOomKilledStatus) {
                   "cgroup memory limit"),
               std::string::npos);
   }
+}
+
+TEST_F(ContainerCgroupConfigTest, RejectsHostNetworkWithUserNamespace) {
+  g_config.JobId = 43;
+  g_config.StepId = 0;
+  g_config.JobCgStr = "job_43";
+  auto step = MakeStep(43, 0, 1.0, {0}, Common::CgConstant::kCgMinMem);
+
+  pod_meta_.mutable_namespace_()->set_network(
+      crane::grpc::PodJobAdditionalMeta::NODE);
+  pod_meta_.set_userns(true);
+  pod_meta_.set_run_as_user(0);
+  pod_meta_.set_run_as_group(0);
+  cri::api::PodSandboxConfig pod_cfg;
+  EXPECT_EQ(BuildPod(*step, &pod_cfg), CraneErrCode::ERR_INVALID_PARAM);
+
+  pod_meta_.set_userns(false);
+  pod_meta_.set_run_as_user(step->pwd.Uid());
+  pod_meta_.set_run_as_group(step->pwd.Gid());
+  EXPECT_EQ(BuildPod(*step, &pod_cfg), CraneErrCode::SUCCESS);
+  EXPECT_EQ(pod_cfg.linux().security_context().namespace_options().network(),
+            cri::api::NamespaceMode::NODE);
 }
 #ifdef linux
 #  pragma pop_macro("linux")
