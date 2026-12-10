@@ -19,6 +19,7 @@
 #include "TaskManager.h"
 
 #include <absl/cleanup/cleanup.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <google/protobuf/util/delimited_message_util.h>
 #include <grp.h>
@@ -170,7 +171,8 @@ std::expected<std::optional<std::string>, std::string> ReadPrivatePodStateFile_(
     int dir_fd, const std::filesystem::path& dir_path, const char* file_name,
     size_t max_bytes) {
   const auto target_path = dir_path / file_name;
-  int fd = openat(dir_fd, file_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  int fd =
+      openat(dir_fd, file_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) {
     const int err = errno;
     if (err == ENOENT) {
@@ -221,6 +223,15 @@ std::expected<std::optional<std::string>, std::string> ReadPrivatePodStateFile_(
   return std::optional<std::string>{std::move(content)};
 }
 
+bool IsPodStateTempFileName_(std::string_view name) {
+  auto matches_prefix = [](std::string_view entry, std::string_view base) {
+    return entry.size() > base.size() + 1 && entry.starts_with(base) &&
+           entry[base.size()] == '.';
+  };
+  return matches_prefix(name, kPodConfigFileName) ||
+         matches_prefix(name, kPodIdLockFileName);
+}
+
 bool RemovePodJobStateDir_(const std::filesystem::path& crane_base_dir,
                            job_id_t job_id) {
   const auto root_dir = PodStateRootDir_(crane_base_dir);
@@ -253,8 +264,37 @@ bool RemovePodJobStateDir_(const std::filesystem::path& crane_base_dir,
   {
     const int job_fd = *job_fd_res;
     absl::Cleanup close_job = [job_fd] { close(job_fd); };
-    for (const char* file_name : {kPodConfigFileName, kPodIdLockFileName}) {
-      if (unlinkat(job_fd, file_name, 0) != 0 && errno != ENOENT) {
+
+    std::vector<std::string> files_to_remove{kPodConfigFileName,
+                                             kPodIdLockFileName};
+    const int dup_fd = dup(job_fd);
+    if (dup_fd < 0) {
+      CRANE_WARN("Failed to scan pod state directory {} for job #{}: {}",
+                 root_dir / job_name, job_id, std::strerror(errno));
+      ok = false;
+    } else if (DIR* dir = fdopendir(dup_fd); dir == nullptr) {
+      const int err = errno;
+      close(dup_fd);
+      CRANE_WARN("Failed to open pod state directory stream {} for job #{}: {}",
+                 root_dir / job_name, job_id, std::strerror(err));
+      ok = false;
+    } else {
+      absl::Cleanup close_dir = [dir] { closedir(dir); };
+      errno = 0;
+      while (const dirent* ent = readdir(dir)) {
+        if (IsPodStateTempFileName_(ent->d_name)) {
+          files_to_remove.emplace_back(ent->d_name);
+        }
+      }
+      if (errno != 0) {
+        CRANE_WARN("Failed to read pod state directory {} for job #{}: {}",
+                   root_dir / job_name, job_id, std::strerror(errno));
+        ok = false;
+      }
+    }
+
+    for (const auto& file_name : files_to_remove) {
+      if (unlinkat(job_fd, file_name.c_str(), 0) != 0 && errno != ENOENT) {
         CRANE_WARN("Failed to remove pod state file {} for job #{}: {}",
                    root_dir / job_name / file_name, job_id,
                    std::strerror(errno));
@@ -2309,7 +2349,9 @@ CraneErrCode PodInstance::Prepare() {
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
+  m_pod_id_.clear();
   m_state_persisted_ = false;
+  m_sandbox_removal_pending_ = false;
 
   // Keep user-visible container logs in <cwd>/<job_id>.out/ for `ccon logs`.
   m_log_dir_ = std::filesystem::path(step_to_supv.cwd()) /
@@ -2343,6 +2385,7 @@ CraneErrCode PodInstance::Spawn() {
   }
 
   m_pod_id_ = std::move(pod_id_expt.value());
+  m_sandbox_removal_pending_ = true;
   CRANE_DEBUG("Pod {} created for job #{}", m_pod_id_, g_config.JobId);
 
   if (auto err = PersistPodSandboxState_(g_config.CraneBaseDir, g_config.JobId,
@@ -2352,6 +2395,7 @@ CraneErrCode PodInstance::Spawn() {
                 g_config.JobId);
     if (StopAndRemovePodSandbox_("after persist error") ==
         CraneErrCode::SUCCESS) {
+      m_sandbox_removal_pending_ = false;
       m_pod_id_.clear();
     }
 
@@ -2365,23 +2409,38 @@ CraneErrCode PodInstance::Spawn() {
 }
 
 CraneErrCode PodInstance::Kill(int /*signum*/) {
-  if (auto err = StopAndRemovePodSandbox_("during stop request");
-      err != CraneErrCode::SUCCESS)
-    return err;
+  if (m_sandbox_removal_pending_ && !m_pod_id_.empty()) {
+    if (auto err = StopAndRemovePodSandbox_("during stop request");
+        err != CraneErrCode::SUCCESS)
+      return err;
+    m_sandbox_removal_pending_ = false;
+    CRANE_DEBUG("Pod {} stopped for job #{}", m_pod_id_, g_config.JobId);
+  }
 
-  CRANE_DEBUG("Pod {} stopped for job #{}", m_pod_id_, g_config.JobId);
   HandlePodExited();
 
   return CraneErrCode::SUCCESS;
 }
 
 CraneErrCode PodInstance::Cleanup() {
-  if (!m_state_persisted_) return CraneErrCode::SUCCESS;
-  if (!RemovePodJobStateDir_(g_config.CraneBaseDir, g_config.JobId)) {
-    return CraneErrCode::ERR_SYSTEM_ERR;
+  CraneErrCode err = CraneErrCode::SUCCESS;
+  if (m_sandbox_removal_pending_ && !m_pod_id_.empty()) {
+    auto remove_err = StopAndRemovePodSandbox_("during cleanup");
+    if (remove_err == CraneErrCode::SUCCESS) {
+      m_sandbox_removal_pending_ = false;
+      m_pod_id_.clear();
+    } else {
+      err = remove_err;
+    }
   }
-  m_state_persisted_ = false;
-  return CraneErrCode::SUCCESS;
+  if (m_state_persisted_) {
+    if (RemovePodJobStateDir_(g_config.CraneBaseDir, g_config.JobId)) {
+      m_state_persisted_ = false;
+    } else if (err == CraneErrCode::SUCCESS) {
+      err = CraneErrCode::ERR_SYSTEM_ERR;
+    }
+  }
+  return err;
 }
 
 const TaskExitInfo& PodInstance::HandlePodExited() {
@@ -2649,6 +2708,17 @@ CraneErrCode BuildContainerConfig_(
   return CraneErrCode::SUCCESS;
 }
 
+std::expected<std::filesystem::path, std::string> ResolveContainerLogFile_(
+    const cri::api::PodSandboxConfig& pod_config, step_id_t step_id,
+    std::string_view craned_id) {
+  if (pod_config.log_directory().empty()) {
+    return std::unexpected("pod config is missing log_directory");
+  }
+  return std::filesystem::path(pod_config.log_directory()) /
+         std::format(ContainerInstance::kContainerLogFilePattern, step_id,
+                     craned_id);
+}
+
 }  // namespace
 
 void ContainerInstance::InitEnvMap() {
@@ -2675,13 +2745,22 @@ CraneErrCode ContainerInstance::Prepare() {
     return CraneErrCode::ERR_INVALID_PARAM;
   }
 
-  // Generate log pathes
-  // NOTE：These should be consistent with ccon CLI.
-  m_log_dir_ = std::filesystem::path(step_to_supv.cwd()) /
-               std::format(PodInstance::kPodLogDirPattern, g_config.JobId);
-  m_log_file_ =
-      m_log_dir_ / std::format(kContainerLogFilePattern, g_config.StepId,
-                               g_config.CranedIdOfThisNode);
+  if (auto err = LoadPodSandboxInfo_(pod_meta); err != CraneErrCode::SUCCESS)
+    return err;
+
+  // Derive container log path from PodSandboxConfig.log_directory because CRI
+  // resolves ContainerConfig.log_path relative to the Pod log directory, even
+  // when a COMMON step is submitted from another cwd.
+  // NOTE: Keep consistent with ccon CLI.
+  auto log_file_expt = ResolveContainerLogFile_(m_pod_config_, g_config.StepId,
+                                                g_config.CranedIdOfThisNode);
+  if (!log_file_expt) {
+    CRANE_ERROR("Failed to resolve log path for container #{}.{}: {}",
+                g_config.JobId, g_config.StepId, log_file_expt.error());
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  m_log_file_ = std::move(*log_file_expt);
+  m_log_dir_ = m_log_file_.parent_path();
 
   // Create private directory for container job
   if (!util::os::CreateFoldersForFileEx(m_log_file_,
@@ -2704,9 +2783,6 @@ CraneErrCode ContainerInstance::Prepare() {
     CRANE_ERROR("Failed to chown log file {}", m_log_file_);
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
-
-  if (auto err = LoadPodSandboxInfo_(pod_meta); err != CraneErrCode::SUCCESS)
-    return err;
 
   // Pull image according to pull policy
   auto image_id_opt = cri_client->PullImage(

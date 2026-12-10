@@ -2162,6 +2162,24 @@ TEST_F(StepLifecycleTest,
     job.SetDaemonStep(MakeDaemonStep(&job, nodes));
     auto* pending_step = queue_step(job, crane::grpc::Container);
     auto* native = queue_step(job, crane::grpc::Interactive);
+    int cancel_callbacks = 0;
+    int complete_callbacks = 0;
+    step_id_t cancelled_step_id = 0;
+    step_id_t completed_step_id = 0;
+    bool sent_completion_ack = false;
+    std::string completed_cfored;
+    native->ia_meta.emplace();
+    native->ia_meta->cfored_name = "login-a";
+    native->ia_meta->cb_step_cancel = [&](const auto& args) {
+      ++cancel_callbacks;
+      cancelled_step_id = args.step_id;
+    };
+    native->ia_meta->cb_step_completed = [&](const auto& args) {
+      ++complete_callbacks;
+      completed_step_id = args.step_id;
+      sent_completion_ack = args.send_completion_ack;
+      completed_cfored = args.cfored_name;
+    };
     std::vector<Ctld::CommonStepInCtld*> scheduled;
     EXPECT_EQ(job.SchedulePendingSteps(&scheduled), 0U);
     EXPECT_TRUE(scheduled.empty());
@@ -2182,6 +2200,12 @@ TEST_F(StepLifecycleTest,
       EXPECT_TRUE(ctx.step_raw_ptrs.contains(step));
       EXPECT_EQ(step->Status(), crane::grpc::JobStatus::Cancelled);
     }
+    EXPECT_EQ(cancel_callbacks, 1);
+    EXPECT_EQ(cancelled_step_id, native->StepId());
+    EXPECT_EQ(complete_callbacks, 1);
+    EXPECT_EQ(completed_step_id, native->StepId());
+    EXPECT_TRUE(sent_completion_ack);
+    EXPECT_EQ(completed_cfored, "login-a");
 
     EXPECT_EQ(job.SchedulePendingSteps(&scheduled), 2U);
     EXPECT_TRUE(scheduled.empty());
