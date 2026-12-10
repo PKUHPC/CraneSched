@@ -8,6 +8,7 @@
 #include <grpcpp/server_builder.h>
 #include <gtest/gtest.h>
 #include <poll.h>
+#include <spdlog/sinks/null_sink.h>
 
 // Exercise the same polling path as JobManager without starting its event
 // loop or requiring a controller, root privileges, or a writable cgroup.
@@ -399,6 +400,10 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
     saved_hook_ = g_config.JobLifecycleHook;
     saved_port_ = g_config.CraneCtldForInternalListenPort;
     saved_id_ = g_config.CranedIdOfThisNode;
+    saved_res_ = g_config.CranedRes;
+    saved_timeout_ = g_config.CranedConf.CtldTimeoutSec;
+    saved_logger_ = g_runtime_status.conn_logger;
+    state_saved_ = true;
     std::string pattern = "/tmp/crane-epilog-jm-XXXXXX";
     ASSERT_NE(mkdtemp(pattern.data()), nullptr);
     dir_ = pattern;
@@ -414,13 +419,19 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
 
     g_config.CraneCtldForInternalListenPort = std::to_string(port);
     g_config.CranedIdOfThisNode = "crnd-test";
+    g_config.CranedRes["crnd-test"] = std::make_shared<ResourceInNodeV3>();
+    g_config.CranedConf.CtldTimeoutSec = 30;
     g_config.JobLifecycleHook.PrologFlags = 0;
     g_config.JobLifecycleHook.EpilogTimeout = 5;
     g_config.JobLifecycleHook.PrologEpilogTimeout = 0;
     g_config.JobLifecycleHook.MaxOutputSize = 4096;
+    log_pool_ = std::make_shared<spdlog::details::thread_pool>(32, 1);
+    g_runtime_status.conn_logger = std::make_shared<spdlog::async_logger>(
+        "epilog-cleanup-test", std::make_shared<spdlog::sinks::null_sink_mt>(),
+        log_pool_);
 
+    g_ctld_client_sm = std::make_unique<CtldClientStateMachine>();
     g_ctld_client = std::make_unique<CtldClient>();
-    g_ctld_client->SetCranedId("crnd-test");
     g_ctld_client->InitGrpcChannel("127.0.0.1", "127.0.0.1");
     manager_ = std::make_unique<JobManager>();
     manager_->Start([] {});
@@ -433,11 +444,18 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
       g_ctld_client->StartGrpcCtldConnection();
     }
     g_ctld_client.reset();
+    g_ctld_client_sm.reset();
     if (server_) server_->Shutdown();
-    if (!dir_.empty()) {
+    if (state_saved_) {
+      g_runtime_status.conn_logger = saved_logger_;
+      log_pool_.reset();
+      g_config.CranedConf.CtldTimeoutSec = saved_timeout_;
+      g_config.CranedRes = std::move(saved_res_);
       g_config.JobLifecycleHook = saved_hook_;
       g_config.CraneCtldForInternalListenPort = saved_port_;
       g_config.CranedIdOfThisNode = saved_id_;
+    }
+    if (!dir_.empty()) {
       std::error_code ec;
       std::filesystem::remove_all(dir_, ec);
     }
@@ -512,6 +530,11 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
   decltype(g_config.JobLifecycleHook) saved_hook_{};
   std::string saved_port_;
   std::string saved_id_;
+  decltype(g_config.CranedRes) saved_res_;
+  uint32_t saved_timeout_{};
+  std::shared_ptr<spdlog::details::thread_pool> log_pool_;
+  std::shared_ptr<spdlog::async_logger> saved_logger_;
+  bool state_saved_{false};
 };
 
 TEST_F(EpilogCleanupIntegrationTest,

@@ -30,6 +30,10 @@ class CtldClientShutdownTest : public ::testing::Test {
     previous_timeout_ = g_config.CranedConf.CtldTimeoutSec;
     previous_ping_interval_ = g_config.CranedConf.PingIntervalSec;
     previous_craned_unix_socket_path_ = g_config.CranedUnixSockPath;
+    previous_craned_id_ = g_config.CranedIdOfThisNode;
+    previous_craned_res_ = g_config.CranedRes;
+    g_config.CranedIdOfThisNode = "crnd-test";
+    g_config.CranedRes["crnd-test"] = std::make_shared<ResourceInNodeV3>();
     g_config.CranedConf.CtldTimeoutSec = 30;
     g_config.CranedConf.PingIntervalSec = 3600;
     log_pool_ = std::make_shared<spdlog::details::thread_pool>(32, 1);
@@ -53,6 +57,8 @@ class CtldClientShutdownTest : public ::testing::Test {
     g_config.CranedConf.CtldTimeoutSec = previous_timeout_;
     g_config.CranedConf.PingIntervalSec = previous_ping_interval_;
     g_config.CranedUnixSockPath = previous_craned_unix_socket_path_;
+    g_config.CranedIdOfThisNode = previous_craned_id_;
+    g_config.CranedRes = std::move(previous_craned_res_);
     if (!socket_dir_.empty()) {
       std::error_code error;
       std::filesystem::remove_all(socket_dir_, error);
@@ -157,6 +163,8 @@ class CtldClientShutdownTest : public ::testing::Test {
   std::shared_ptr<spdlog::async_logger> previous_logger_;
   uint32_t previous_ping_interval_{};
   std::filesystem::path previous_craned_unix_socket_path_;
+  std::string previous_craned_id_;
+  decltype(g_config.CranedRes) previous_craned_res_;
   std::filesystem::path socket_dir_;
   uint32_t previous_timeout_{};
 };
@@ -314,6 +322,7 @@ TEST_F(CtldClientShutdownTest,
 }
 
 TEST_F(CtldClientShutdownTest, IgnoresLateEventsInEachHandshakeState) {
+  ASSERT_NO_FATAL_FAILURE(StartRegistrationClient());
   enum Phase { RequestingConfig, Configuring, Registering };
   for (auto phase : {RequestingConfig, Configuring, Registering}) {
     SCOPED_TRACE(phase);
