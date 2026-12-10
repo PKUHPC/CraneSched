@@ -102,7 +102,7 @@ cacct
 **-F, --full**
 
 :   **适用于：** `作业`, `作业步`  
-显示完整信息，不截断字段。默认情况下，每个单元格仅显示30个字符。
+显示完整信息，不截断字段。默认情况下，每个单元格仅显示30个字符。与 `-o/--format` 同时使用时，保留不截断语义并按 `-o/--format` 指定的列和格式输出。
 
 **-N, --noheader**
 
@@ -124,8 +124,7 @@ cacct
 **-o, --format=&lt;format_string&gt;**
 
 :   **适用于：** `作业`, `作业步`  
-使用格式说明符自定义输出格式。字段由百分号(%)后跟字符或字符串标识。格式规范语法：`%[.]<size><type>`。不带大小：字段使用自然宽度。仅带大小（
-`%5j`）：最小宽度，左对齐。带点和大小（`%.5j`）：最小宽度，右对齐。可用的格式标识符请参见下面的格式说明符部分。
+使用格式说明符自定义输出格式。字段由百分号(%)后跟字符或字符串标识。格式规范语法：`%[.]<size><type>`。不带大小：字段使用自然宽度。仅带大小（`%5j`）：左对齐；带点和大小（`%.5j`）：右对齐。单独使用 `-o/--format` 时按指定宽度截断表头和字段值；与 `-F/--full` 同时使用时，指定宽度作为最小宽度且不截断。可用的格式标识符请参见下面的格式说明符部分。
 
 ## 默认输出字段
 
@@ -163,7 +162,7 @@ cacct
 | %K / %Wckey           | 工作负载特征键                      |
 | %k / %Comment         | 作业的备注                        |
 | %L / %NodeList        | 作业/作业步运行的节点列表                |
-| %l / %TimeLimit       | 作业/作业步的时间限制                  |
+| %l / %TimeLimit       | 作业/作业步的时间限制；文本输出中 `DAEMON` 和 `PRIMARY` 作业步始终显示父作业配置时限，其他作业步保留自身独立有限时限（含显式零），缺失时再回退显示父作业配置时限 |
 | %M / %ReqMemPerNode   | 每个节点请求的内存                    |
 | %m / %AllocMemPerNode | 每个节点分配的内存                    |
 | %N / %NodeNum         | 节点数量                         |
@@ -229,8 +228,8 @@ Flags:
                              Fields are identified by a percent sign (%) followed by a character or string.
                              Format specification: %[[.]size]type
                                - Without size: field uses natural width
-                               - With size only (%5j): field uses minimum width, left-aligned (padding on right)
-                               - With dot and size (%.5j): field uses minimum width, right-aligned (padding on left)
+                               - With size only (%5j): field uses fixed width (min width with -F), left-aligned (padding on right)
+                               - With dot and size (%.5j): field uses fixed width (min width with -F), right-aligned (padding on left)
                              
                              Supported format identifiers or string, string case insensitive:
                                 %a/%Account           - Display the account associated with the job.
@@ -270,13 +269,13 @@ Flags:
                              
                              Examples:
                                --format "%j %n %t"              # Natural width for all fields
-                               --format "%5j %20n %t"           # Left-aligned: JobID (min 5), JobName (min 20), State
-                               --format "%.5j %.20n %t"         # Right-aligned: JobID (min 5), JobName (min 20), State
+                               --format "%5j %20n %t"           # Left-aligned: JobID (width 5), JobName (width 20), State
+                               --format "%.5j %.20n %t"         # Right-aligned: JobID (width 5), JobName (width 20), State
                                --format "ID:%8j | Name:%.15n"   # Mixed: left-aligned JobID, right-aligned JobName with prefix
                              
                              Note: If the format is invalid or unrecognized, the program will terminate with an error message.
                              
-  -F, --full                 Display full information (If not set, only display 30 characters per cell)
+  -F, --full                 Display full information without 30-character cell truncation (with -o/--format, uses the specified format)
   -h, --help                 help for cacct
   -j, --job string           Select job ids to view (comma separated list), default is all
       --json                 Output in JSON format
@@ -644,16 +643,16 @@ JOBID   JOBNAME     PARTITION ACCOUNT STATE
 cacct --format "%j %n %t"
 ```
 
-**左对齐，带最小宽度：**
+**左对齐，带最小宽度（`-F`）：**
 
 ```bash
-cacct --format "%5j %20n %t"
+cacct -F --format "%5j %20n %t"
 ```
 
-**右对齐，带最小宽度：**
+**右对齐，带最小宽度（`-F`）：**
 
 ```bash
-cacct --format "%.5j %.20n %t"
+cacct -F --format "%.5j %.20n %t"
 ```
 
 **带标签的混合格式：**

@@ -103,7 +103,7 @@ Specify task types to view (comma-separated list). Valid values: 'Interactive', 
 **-F, --full**
 
 :   **Applies to:** `Job`, `Step`  
-Display full information without truncating fields. By default, each cell displays only 30 characters.
+Display full information without truncating fields. By default, each cell displays only 30 characters. When combined with `-o/--format`, output remains untruncated and uses the columns and format specified by `-o/--format`.
 
 **-N, --noheader**
 
@@ -125,7 +125,7 @@ Output command execution results in JSON format instead of table format.
 **-o, --format=&lt;format_string&gt;**
 
 :   **Applies to:** `Job`, `Step`  
-Customize output format using format specifiers. Fields are identified by a percent sign (%) followed by a character or string. Format specification syntax: `%[.]<size><type>`. Without size: field uses natural width. With size only (`%5j`): minimum width, left-aligned. With dot and size (`%.5j`): minimum width, right-aligned. See the Format Specifiers section below for available format identifiers.
+Customize output format using format specifiers. Fields are identified by a percent sign (%) followed by a character or string. Format specification syntax: `%[.]<size><type>`. Without size: field uses natural width. With size only (`%5j`): left-aligned; with dot and size (`%.5j`): right-aligned. Standalone `-o/--format` truncates headers and values to the specified width; combined with `-F/--full`, the specified width acts as a minimum width without truncation. See the Format Specifiers section below for available format identifiers.
 
 ## Default Output Fields
 
@@ -171,7 +171,7 @@ The following format identifiers are supported (case-insensitive):
 | %K / %Wckey           | Workload characterization key                       |
 | %k / %Comment         | Comment for job                                     |
 | %L / %NodeList        | List of nodes where job/job step runs               |
-| %l / %TimeLimit       | Time limit for job/job step                         |
+| %l / %TimeLimit       | Time limit for job/job step; in text output, `DAEMON` and `PRIMARY` steps always display the parent job's configured time limit, while other steps keep their own finite limit (including zero) and fall back to the parent job's limit only when they lack one |
 | %M / %ReqMemPerNode   | Memory requested per node                           |
 | %m / %AllocMemPerNode | Memory allocated per node                           |
 | %N / %NodeNum         | Number of nodes                                     |
@@ -236,8 +236,8 @@ Flags:
                              Fields are identified by a percent sign (%) followed by a character or string.
                              Format specification: %[[.]size]type
                                - Without size: field uses natural width
-                               - With size only (%5j): field uses minimum width, left-aligned (padding on right)
-                               - With dot and size (%.5j): field uses minimum width, right-aligned (padding on left)
+                               - With size only (%5j): field uses fixed width (min width with -F), left-aligned (padding on right)
+                               - With dot and size (%.5j): field uses fixed width (min width with -F), right-aligned (padding on left)
                              
                              Supported format identifiers or string, string case insensitive:
                                 %a/%Account           - Display the account associated with the job.
@@ -277,13 +277,13 @@ Flags:
                              
                              Examples:
                                --format "%j %n %t"              # Natural width for all fields
-                               --format "%5j %20n %t"           # Left-aligned: JobID (min 5), JobName (min 20), State
-                               --format "%.5j %.20n %t"         # Right-aligned: JobID (min 5), JobName (min 20), State
+                               --format "%5j %20n %t"           # Left-aligned: JobID (width 5), JobName (width 20), State
+                               --format "%.5j %.20n %t"         # Right-aligned: JobID (width 5), JobName (width 20), State
                                --format "ID:%8j | Name:%.15n"   # Mixed: left-aligned JobID, right-aligned JobName with prefix
                              
                              Note: If the format is invalid or unrecognized, the program will terminate with an error message.
                              
-  -F, --full                 Display full information (If not set, only display 30 characters per cell)
+  -F, --full                 Display full information without 30-character cell truncation (with -o/--format, uses the specified format)
   -h, --help                 help for cacct
   -j, --job string           Select job ids to view (comma separated list), default is all
       --json                 Output in JSON format
@@ -662,16 +662,16 @@ JOBID   JOBNAME     PARTITION ACCOUNT STATE
 cacct --format "%j %n %t"
 ```
 
-**Left-aligned with minimum width:**
+**Left-aligned with minimum width (`-F`):**
 
 ```bash
-cacct --format "%5j %20n %t"
+cacct -F --format "%5j %20n %t"
 ```
 
-**Right-aligned with minimum width:**
+**Right-aligned with minimum width (`-F`):**
 
 ```bash
-cacct --format "%.5j %.20n %t"
+cacct -F --format "%.5j %.20n %t"
 ```
 
 **Mixed format with labels:**

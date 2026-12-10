@@ -24,8 +24,8 @@
 #include <limits>
 #include <memory>
 
-#include "crane/AffinityManager.h"
 #include "Node/NodeDefs.h"
+#include "crane/AffinityManager.h"
 #include "crane/Lock.h"
 #include "crane/TracerManager.h"
 #include "crane/Tracing.h"

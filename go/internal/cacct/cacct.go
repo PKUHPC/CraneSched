@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	"io"
 	"os"
 	"regexp"
 	"sort"
@@ -155,22 +156,25 @@ func QueryJob() error {
 		return util.NewCraneErrFromGrpc(util.ErrorNetwork, err, "Failed to show jobs")
 	}
 
+	return writeQueryReply(reply, os.Stdout, os.Stderr, flagFormatExplicit)
+}
+
+func writeQueryReply(reply *protos.QueryJobsInfoReply, stdout, stderr io.Writer, formatExplicit bool) error {
 	if FlagJson {
 		if util.IsSlurmOutputMode() {
 			output, err := util.FormatSlurmJobsJSON(reply)
 			if err != nil {
 				return util.WrapCraneErr(util.ErrorInvalidFormat, "%v", err)
 			}
-			fmt.Println(output)
+			fmt.Fprintln(stdout, output)
 		} else {
-			fmt.Println(util.FmtJson.FormatReply(reply))
+			fmt.Fprintln(stdout, util.FmtJson.FormatReply(reply))
 		}
 		if reply.GetOk() {
-			printIncompleteQueryWarning(reply.GetHasMore(), len(reply.GetJobInfoList()))
+			writeIncompleteQueryWarning(stderr, reply.GetHasMore(), len(reply.GetJobInfoList()))
 			return nil
-		} else {
-			return &util.CraneError{Code: util.ErrorBackend}
 		}
+		return &util.CraneError{Code: util.ErrorBackend}
 	}
 	items := make([]*JobOrStep, 0)
 	for _, job := range reply.JobInfoList {
@@ -195,11 +199,20 @@ func QueryJob() error {
 		return stepId1 < stepId2
 	})
 
-	table := tablewriter.NewWriter(os.Stdout)
+	table := tablewriter.NewWriter(stdout)
 	util.SetBorderlessTable(table)
 	var header []string
-	tableData := make([][]string, len(items))
-	if FlagFull {
+	var tableData [][]string
+	var err error
+	useCustomFormat := FlagFormat != "" || (FlagFull && formatExplicit)
+	if useCustomFormat {
+		header, tableData, err = FormatData(items)
+		if err != nil {
+			return err
+		}
+		table.SetTablePadding("")
+		table.SetAutoFormatHeaders(false)
+	} else if FlagFull {
 		nodeListHeader := "CranedList"
 		if util.IsSlurmOutputMode() {
 			nodeListHeader = "NodeList"
@@ -207,6 +220,7 @@ func QueryJob() error {
 		header = []string{"JobId", "ArrayJobId", "JobName", "UserName", "Partition",
 			"NodeNum", "Account", "ReqCPUs", "ReqMemPerNode", "AllocCPUs", "AllocMemPerNode", "State", "TimeLimit",
 			"StartTime", "EndTime", "SubmitTime", "Qos", "Exclusive", "Held", "Priority", nodeListHeader, "ExitCode", "wckey", "Deadline"}
+		tableData = make([][]string, len(items))
 		for i, jobOrStep := range items {
 			tableData[i] = []string{
 				ProcessJobID(jobOrStep),
@@ -237,9 +251,8 @@ func QueryJob() error {
 		}
 	} else {
 		header = []string{"JobId", "ArrayJobId", "JobName", "Partition", "Account", "AllocCPUs", "State", "ExitCode"}
-
+		tableData = make([][]string, len(items))
 		for i, jobOrStep := range items {
-
 			tableData[i] = []string{
 				ProcessJobID(jobOrStep),
 				ProcessArrayJobID(jobOrStep),
@@ -251,42 +264,31 @@ func QueryJob() error {
 				ProcessExitCode(jobOrStep)}
 		}
 
-		if FlagFormat != "" {
-			header, tableData, err = FormatData(items)
-			if err != nil {
-				return err
+		if FlagFilterStartTime != "" {
+			header = append(header, "StartTime")
+			for i := 0; i < len(tableData); i++ {
+				tableData[i] = append(tableData[i], ProcessStartTime(items[i]))
 			}
-			table.SetTablePadding("")
-			table.SetAutoFormatHeaders(false)
 		}
 
-		if FlagFormat == "" {
-			if FlagFilterStartTime != "" {
-				header = append(header, "StartTime")
-				for i := 0; i < len(tableData); i++ {
-					tableData[i] = append(tableData[i], ProcessStartTime(items[i]))
-				}
+		if FlagFilterEndTime != "" {
+			header = append(header, "EndTime")
+			for i := 0; i < len(tableData); i++ {
+				tableData[i] = append(tableData[i], ProcessEndTime(items[i]))
 			}
+		}
 
-			if FlagFilterEndTime != "" {
-				header = append(header, "EndTime")
-				for i := 0; i < len(tableData); i++ {
-					tableData[i] = append(tableData[i], ProcessEndTime(items[i]))
-				}
+		if FlagFilterSubmitTime != "" {
+			header = append(header, "SubmitTime")
+			for i := 0; i < len(tableData); i++ {
+				tableData[i] = append(tableData[i], ProcessSubmitTime(items[i]))
 			}
+		}
 
-			if FlagFilterSubmitTime != "" {
-				header = append(header, "SubmitTime")
-				for i := 0; i < len(tableData); i++ {
-					tableData[i] = append(tableData[i], ProcessSubmitTime(items[i]))
-				}
-			}
-
-			if FlagDeadlineTime {
-				header = append(header, "Deadline")
-				for i := 0; i < len(tableData); i++ {
-					tableData[i] = append(tableData[i], ProcessDeadline(items[i]))
-				}
+		if FlagDeadlineTime {
+			header = append(header, "Deadline")
+			for i := 0; i < len(tableData); i++ {
+				tableData[i] = append(tableData[i], ProcessDeadline(items[i]))
 			}
 		}
 	}
@@ -295,22 +297,22 @@ func QueryJob() error {
 		table.SetHeader(header)
 	}
 
-	if !FlagFull && FlagFormat == "" {
+	if !FlagFull && !useCustomFormat {
 		util.TrimTable(&tableData)
 	}
 
 	table.AppendBulk(tableData)
 	table.Render()
-	printIncompleteQueryWarning(reply.GetHasMore(), len(reply.GetJobInfoList()))
+	writeIncompleteQueryWarning(stderr, reply.GetHasMore(), len(reply.GetJobInfoList()))
 	return nil
 }
 
-func printIncompleteQueryWarning(hasMore bool, returnedJobs int) {
+func writeIncompleteQueryWarning(stderr io.Writer, hasMore bool, returnedJobs int) {
 	if !hasMore {
 		return
 	}
 
-	fmt.Fprintf(os.Stderr,
+	fmt.Fprintf(stderr,
 		"Query returned %d jobs, and more matching jobs exist. Use -m to adjust the number of jobs returned.\n",
 		returnedJobs)
 }
@@ -564,19 +566,42 @@ func ProcessNodeList(item *JobOrStep) string {
 	return item.job.GetCranedList()
 }
 
+func finiteTimeLimitSeconds(limit *durationpb.Duration) (int64, bool) {
+	seconds, ok := util.ValidDurationSeconds(limit)
+	if !ok || seconds >= util.InvalidDuration().Seconds {
+		return 0, false
+	}
+	return seconds, true
+}
+
+func stepInheritsParentTimeLimit(step *protos.StepInfo) bool {
+	if step == nil {
+		return false
+	}
+	switch step.StepType {
+	case protos.StepType_DAEMON, protos.StepType_PRIMARY:
+		return true
+	default:
+		return false
+	}
+}
+
 // TimeLimit (l)
 func ProcessTimeLimit(item *JobOrStep) string {
-	var seconds int64
-	if item.isStep {
-		seconds = item.stepInfo.TimeLimit.Seconds
-	} else {
-		seconds = item.job.TimeLimit.Seconds
-	}
-
-	if seconds >= util.InvalidDuration().Seconds {
+	if item == nil {
 		return "unlimited"
 	}
-	return util.SecondTimeFormat(seconds)
+	if item.isStep && item.stepInfo != nil && !stepInheritsParentTimeLimit(item.stepInfo) {
+		if seconds, ok := finiteTimeLimitSeconds(item.stepInfo.TimeLimit); ok {
+			return util.SecondTimeFormat(seconds)
+		}
+	}
+	if item.job != nil {
+		if seconds, ok := finiteTimeLimitSeconds(item.job.TimeLimit); ok {
+			return util.SecondTimeFormat(seconds)
+		}
+	}
+	return "unlimited"
 }
 
 // ReqMemPerNode (M)
@@ -887,10 +912,10 @@ var fieldProcessors = map[string]FieldProcessor{
 // Format: %[[.]size]type[suffix]
 // Examples:
 //   - %j      : JobID without width constraint, left-aligned
-//   - %5j     : JobID with minimum width 5, left-aligned (pad right)
-//   - %.5j    : JobID with minimum width 5, right-aligned (pad left)
-//   - %10t    : State with minimum width 10, left-aligned
-//   - %.10t   : State with minimum width 10, right-aligned
+//   - %5j     : JobID with width 5 (min width with -F), left-aligned (pad right)
+//   - %.5j    : JobID with width 5 (min width with -F), right-aligned (pad left)
+//   - %10t    : State with width 10 (min width with -F), left-aligned
+//   - %.10t   : State with width 10 (min width with -F), right-aligned
 func FormatData(items []*JobOrStep) (header []string, tableData [][]string, err error) {
 	re := regexp.MustCompile(`%(\.)?(\d+)?([a-zA-Z]+)`)
 	specifiers := re.FindAllStringSubmatchIndex(FlagFormat, -1)
@@ -976,6 +1001,105 @@ func FormatData(items []*JobOrStep) (header []string, tableData [][]string, err 
 			tableOutputCell[j] = append(tableOutputCell[j], suffix)
 		}
 	}
-	header, tableData = util.FormatTable(tableOutputWidth, tableOutputHeader, tableOutputCell, tableOutputRightAlign)
+	if FlagFull {
+		header, tableData = formatTableMinWidth(tableOutputWidth, tableOutputHeader, tableOutputCell, !FlagNoHeader, tableOutputRightAlign)
+	} else {
+		header, tableData = util.FormatTable(tableOutputWidth, tableOutputHeader, tableOutputCell, tableOutputRightAlign)
+	}
 	return header, tableData, nil
+}
+
+// maxLineDisplayWidth returns the widest line's terminal display width in s,
+// matching tablewriter's newline splitting when auto-wrap is disabled.
+func maxLineDisplayWidth(s string) int {
+	maxWidth := 0
+	for _, line := range strings.Split(s, "\n") {
+		if w := tablewriter.DisplayWidth(line); w > maxWidth {
+			maxWidth = w
+		}
+	}
+	return maxWidth
+}
+
+// formatTableMinWidth pads columns with explicit widths without truncating
+// headers or cells. Each explicit width acts as a minimum column width,
+// expanding to fit the widest visible line in that column while preserving
+// left or right alignment on every line and keeping multi-line rows aligned
+// across columns.
+func formatTableMinWidth(tableOutputWidth []int, tableHeader []string,
+	tableData [][]string, includeHeader bool, rightAlign []bool) ([]string, [][]string) {
+	colWidth := make([]int, len(tableOutputWidth))
+	copy(colWidth, tableOutputWidth)
+
+	for j, minWidth := range colWidth {
+		if minWidth == -1 {
+			continue
+		}
+		width := minWidth
+		if includeHeader && j < len(tableHeader) {
+			if w := maxLineDisplayWidth(tableHeader[j]); w > width {
+				width = w
+			}
+		}
+		for _, row := range tableData {
+			if j < len(row) {
+				if w := maxLineDisplayWidth(row[j]); w > width {
+					width = w
+				}
+			}
+		}
+		colWidth[j] = width
+	}
+
+	padLine := func(line string, width int, right bool) string {
+		padLength := width - tablewriter.DisplayWidth(line)
+		if padLength <= 0 {
+			return line
+		}
+		if right {
+			return strings.Repeat(" ", padLength) + line
+		}
+		return line + strings.Repeat(" ", padLength)
+	}
+
+	padCell := func(s string, width int, right bool) string {
+		if !strings.Contains(s, "\n") {
+			return padLine(s, width, right)
+		}
+		lines := strings.Split(s, "\n")
+		for idx, line := range lines {
+			lines[idx] = padLine(line, width, right)
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	if includeHeader {
+		for j, h := range tableHeader {
+			if j < len(colWidth) && colWidth[j] != -1 {
+				right := j < len(rightAlign) && rightAlign[j]
+				tableHeader[j] = padCell(h, colWidth[j], right)
+			}
+		}
+	}
+	for i, row := range tableData {
+		maxLines := 1
+		for _, cell := range row {
+			if lineCount := strings.Count(cell, "\n") + 1; lineCount > maxLines {
+				maxLines = lineCount
+			}
+		}
+		for j, cell := range row {
+			if maxLines > 1 {
+				if missing := maxLines - (strings.Count(cell, "\n") + 1); missing > 0 {
+					cell += strings.Repeat("\n", missing)
+				}
+			}
+			if j < len(colWidth) && colWidth[j] != -1 {
+				right := j < len(rightAlign) && rightAlign[j]
+				cell = padCell(cell, colWidth[j], right)
+			}
+			tableData[i][j] = cell
+		}
+	}
+	return tableHeader, tableData
 }

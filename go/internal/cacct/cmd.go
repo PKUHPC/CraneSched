@@ -44,6 +44,7 @@ var (
 	FlagFull             bool
 	FlagJson             bool
 	FlagDeadlineTime     bool
+	flagFormatExplicit   bool
 
 	RootCmd = &cobra.Command{
 		Use:           "cacct [flags]",
@@ -64,6 +65,11 @@ var (
 					return util.NewCraneErr(util.ErrorCmdArg, "Output line number limit must be greater than 0.")
 				}
 			}
+
+			flagFormatExplicit = cmd.Flags().Changed("format")
+			defer func() {
+				flagFormatExplicit = false
+			}()
 
 			return QueryJob()
 		},
@@ -118,8 +124,8 @@ func init() {
 Fields are identified by a percent sign (%) followed by a character or string.
 Format specification: %[[.]size]type
   - Without size: field uses natural width
-  - With size only (%5j): field uses minimum width, left-aligned (padding on right)
-  - With dot and size (%.5j): field uses minimum width, right-aligned (padding on left)
+  - With size only (%5j): field uses fixed width (min width with -F), left-aligned (padding on right)
+  - With dot and size (%.5j): field uses fixed width (min width with -F), right-aligned (padding on left)
 
 Supported format identifiers or string, string case insensitive:
 	%a/%Account           - Display the account associated with the job.
@@ -160,13 +166,14 @@ Supported format identifiers or string, string case insensitive:
 
 Examples:
   --format "%j %n %t"              # Natural width for all fields
-  --format "%5j %20n %t"           # Left-aligned: JobID (min 5), JobName (min 20), State
-  --format "%.5j %.20n %t"         # Right-aligned: JobID (min 5), JobName (min 20), State
+  --format "%5j %20n %t"           # Left-aligned: JobID (width 5), JobName (width 20), State
+  --format "%.5j %.20n %t"         # Right-aligned: JobID (width 5), JobName (width 20), State
   --format "ID:%8j | Name:%.15n"   # Mixed: left-aligned JobID, right-aligned JobName with prefix
 
 Note: If the format is invalid or unrecognized, the program will terminate with an error message.
 `)
-	RootCmd.Flags().BoolVarP(&FlagFull, "full", "F", false, "Display full information (If not set, only display 30 characters per cell)")
+	RootCmd.Flags().BoolVarP(&FlagFull, "full", "F", false,
+		"Display full information without 30-character cell truncation (with -o/--format, uses the specified format)")
 	RootCmd.Flags().Uint32VarP(&FlagNumLimit, "max-lines", "m", util.DefaultCacctMaxLines,
 		"Limit the number of jobs returned")
 	RootCmd.Flags().BoolVar(&FlagJson, "json", false, "Output in JSON format")
