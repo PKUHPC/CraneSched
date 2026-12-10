@@ -145,6 +145,7 @@ inline const char* const kDefaultContainerClusterDomain = "cluster.local";
 
 inline const char* const kDefaultSupervisorPath = "/usr/libexec/csupervisor";
 inline const char* const kDefaultSupervisorUnixSockDir = "craned/supervisor";
+inline const char* const kDefaultPodStateDir = "craned/pod";
 
 inline const char* const kDefaultPlugindUnixSockPath = "cplugind/cplugind.sock";
 

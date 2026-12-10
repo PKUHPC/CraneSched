@@ -349,8 +349,6 @@ class ITaskInstance {
 // NOTE: Pod instance is only used in daemon step.
 // Its creation and termination are DIFFERENT from other tasks.
 class PodInstance : public ITaskInstance {
-  friend class ContainerCgroupConfigTest;
-
  public:
   explicit PodInstance(StepInstance* step_spec, task_id_t task_id)
       : ITaskInstance(step_spec, task_id) {}
@@ -374,50 +372,26 @@ class PodInstance : public ITaskInstance {
 
   const TaskExitInfo& HandlePodExited();
 
-  // NOTE: These are public constants and will be used ContainerInstance.
-  // We use this to get a consistent data dir for pod/containers.
+  // NOTE: This is a public constant and will be used by ContainerInstance.
+  // We use this to get a consistent user-visible log dir for pod/containers.
   static constexpr std::string_view kPodLogDirPattern = "{}.out";
-  // NOTE: Should be consistent with ContainerInstance.
-  // We get PodSandboxConfig from this file in another common steps.
-  static constexpr std::string_view kPodConfigFilePattern = ".{}.bin";
-  static constexpr std::string_view kPodIdLockFilePattern = ".{}.lock";
 
  private:
-  static constexpr size_t kCriDnsMaxLabelLen = 63;  // DNS-1123 len limit
-
-  static std::string MakeHashId_(job_id_t job_id, const std::string& job_name,
-                                 const std::string& node_name);
-  static CraneErrCode ResolveUserNsMapping_(
-      const PasswordEntry& pwd, cri::api::LinuxSandboxSecurityContext* sec_ctx);
-
-  void SetPodLabels_(const crane::grpc::PodJobAdditionalMeta& pod_meta,
-                     uid_t uid, job_id_t job_id, const std::string& job_name);
-  void SetPodAnnotations_(const crane::grpc::PodJobAdditionalMeta& pod_meta,
-                          uid_t uid, job_id_t job_id,
-                          const std::string& job_name,
-                          const std::string& hostname);
-
-  CraneErrCode SetPodSandboxConfig_(
-      const crane::grpc::PodJobAdditionalMeta& pod_meta);
-  CraneErrCode PersistPodSandboxInfo_();
   CraneErrCode StopAndRemovePodSandbox_(std::string_view context);
 
   cri::api::PodSandboxConfig m_pod_config_;
   std::string m_pod_id_;
 
   std::filesystem::path m_log_dir_;
-  std::filesystem::path m_config_file_;
-  std::filesystem::path m_lock_file_;
+  bool m_state_persisted_{false};
 };
 
 class ContainerInstance : public ITaskInstance {
-  friend class ContainerCgroupConfigTest;
-  friend class ContainerMountIdentityTest;
-  friend class ContainerTerminationTest;
-
  public:
-  explicit ContainerInstance(StepInstance* step_spec, task_id_t task_id)
-      : ITaskInstance(step_spec, task_id) {}
+  explicit ContainerInstance(StepInstance* step_spec, task_id_t task_id,
+                             std::string container_id = {})
+      : ITaskInstance(step_spec, task_id),
+        m_container_id_(std::move(container_id)) {}
   ~ContainerInstance() override = default;
 
   ContainerInstance(const ContainerInstance&) = delete;
@@ -445,30 +419,7 @@ class ContainerInstance : public ITaskInstance {
   // Container related constants (step_id.node_id.log)
   static constexpr std::string_view kContainerLogFilePattern = "{}.{}.log";
 
-  // This is wrapper for SetupIdMappedMounts_ and SetupIdMappedBindFs_.
-  // NOTE: Must be called only after userns, run_as_* fields are set in config.
-  CraneErrCode ApplyIdMappedMounts_(const PasswordEntry& pwd, gid_t egid,
-                                    cri::api::ContainerConfig* config,
-                                    bool use_bindfs);
-
-  // Setup id-mapped mounts in rootless containers.
-  // NOTE: Called only after userns, run_as_* fields are set in config.
-  CraneErrCode SetupIdMappedMounts_(const PasswordEntry& pwd, gid_t egid,
-                                    cri::api::ContainerConfig* config);
-
-  // Setup id-mapped bindfs for a mount (workaround for no idmap fs).
-  // NOTE: Called only after userns, run_as_* fields are set in config.
-  CraneErrCode SetupIdMappedBindFs_(const PasswordEntry& pwd, gid_t egid,
-                                    cri::api::ContainerConfig* config);
-
-  void SetContainerLabels_(uid_t uid, job_id_t job_id, step_id_t step_id,
-                           const std::string& job_name,
-                           const std::string& step_name);
-
   CraneErrCode LoadPodSandboxInfo_(
-      const crane::grpc::PodJobAdditionalMeta* pod_meta);
-  CraneErrCode SetContainerConfig_(
-      const crane::grpc::ContainerJobAdditionalMeta& ca_meta,
       const crane::grpc::PodJobAdditionalMeta* pod_meta);
 
   std::string m_image_id_;
