@@ -85,8 +85,10 @@ struct CriClientConfig {
   }
 };
 
-inline constexpr uint32_t kCriMinRuntimeMajor = 1;
-inline constexpr uint32_t kCriMinRuntimeMinor = 7;
+inline constexpr uint32_t kCriMinContainerdMajor = 2;
+inline constexpr uint32_t kCriMinContainerdMinor = 0;
+inline constexpr uint32_t kCriMinCrioMajor = 1;
+inline constexpr uint32_t kCriMinCrioMinor = 30;
 
 using ContainerEventCallback =
     std::function<void(const api::ContainerEventResponse&)>;
@@ -109,15 +111,14 @@ class CriClient {
   // ==== Runtime Service ====
   CraneExpectedRich<api::VersionResponse> GetVersion() const;
   void Version() const;
-  // Returns std::nullopt when RuntimeConfig is UNIMPLEMENTED (e.g. containerd
-  // 1.7) or omits Linux runtime configuration.
-  CraneExpectedRich<std::optional<api::CgroupDriver>> GetCgroupDriver() const;
+  CraneExpectedRich<api::CgroupDriver> GetCgroupDriver() const;
   CraneExpectedRich<void> CheckCgroupDriver() const;
   void RuntimeConfig() const;
 
   static std::optional<std::pair<uint32_t, uint32_t>>
   ParseRuntimeVersionMajorMinor(std::string_view version);
-  static bool IsRuntimeVersionSupported(std::string_view version);
+  static CraneExpectedRich<void> CheckRuntimeVersion(
+      std::string_view runtime_name, std::string_view version);
   static bool IsCgroupDriverSupported(api::CgroupDriver driver);
 
   // Pod
@@ -210,9 +211,9 @@ class CriClient {
     requires requires(const char* first, const char* last, T& value) {
       { std::from_chars(first, last, value) };
     }
-  static bool ParseAndCompareLabel(const api::ContainerStatus& status,
-                                   const std::string& key, const T& value) {
-    const auto& labels = status.labels();
+  static bool ParseAndCompareLabel(
+      const google::protobuf::Map<std::string, std::string>& labels,
+      const std::string& key, const T& value) {
     auto it = labels.find(key);
     if (it == labels.end()) return false;
 
@@ -233,27 +234,36 @@ class CriClient {
   // Parse and compare string labels (direct comparison)
   template <typename T>
     requires std::convertible_to<T, std::string_view>
-  bool ParseAndCompareLabel(const api::ContainerStatus& status,
-                            const std::string& key, const T& value) const {
-    const auto& labels = status.labels();
+  static bool ParseAndCompareLabel(
+      const google::protobuf::Map<std::string, std::string>& labels,
+      const std::string& key, const T& value) {
     auto it = labels.find(key);
     if (it == labels.end()) return false;
+    return it->second == std::string_view(value);
+  }
 
-    // Convert value to string_view for comparison
-    std::string_view value_view = value;
-    return it->second == value_view;
+  template <typename Status, typename T>
+    requires requires(const Status& status) {
+      {
+        status.labels()
+      } -> std::convertible_to<
+          const google::protobuf::Map<std::string, std::string>&>;
+    }
+  static bool ParseAndCompareLabel(const Status& status, const std::string& key,
+                                   const T& value) {
+    return ParseAndCompareLabel(status.labels(), key, value);
   }
 
  private:
   // Inject labels and metadata for future selection
   static void InjectConfig_(api::PodSandboxConfig* config) {
     config->mutable_metadata()->set_namespace_(kCriDefaultPodNamespace);
-    config->mutable_labels()->emplace(kCriDefaultLabel,
-                                      "true");  // Default label for CRI
+    (*config->mutable_labels())[std::string(kCriDefaultLabel)] =
+        "true";  // Default label for CRI
   }
   static void InjectConfig_(api::ContainerConfig* config) {
-    config->mutable_labels()->emplace(kCriDefaultLabel,
-                                      "true");  // Default label for CRI
+    (*config->mutable_labels())[std::string(kCriDefaultLabel)] =
+        "true";  // Default label for CRI
   }
 
   // Container Event Stream Management

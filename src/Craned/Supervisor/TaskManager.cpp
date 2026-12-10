@@ -19,15 +19,22 @@
 #include "TaskManager.h"
 
 #include <absl/cleanup/cleanup.h>
+#include <fcntl.h>
 #include <google/protobuf/util/delimited_message_util.h>
 #include <grp.h>
 #include <pty.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <set>
@@ -50,6 +57,255 @@
 
 namespace Craned::Supervisor {
 namespace {
+
+constexpr size_t kMaxPodConfigBytes = 16 * 1024 * 1024;
+constexpr size_t kMaxPodIdBytes = 4096;
+constexpr const char* kPodConfigFileName = "pod.bin";
+constexpr const char* kPodIdLockFileName = "pod.lock";
+
+std::filesystem::path PodStateRootDir_(
+    const std::filesystem::path& crane_base_dir) {
+  if (crane_base_dir.empty()) return {};
+  return (crane_base_dir / kDefaultPodStateDir).lexically_normal();
+}
+
+std::filesystem::path PodJobStateDir_(
+    const std::filesystem::path& crane_base_dir, job_id_t job_id) {
+  auto root = PodStateRootDir_(crane_base_dir);
+  if (root.empty()) return {};
+  return root / std::to_string(job_id);
+}
+
+std::expected<int, std::error_code> OpenVerifiedDirFd_(
+    int parent_fd, const char* path, bool require_private_mode) {
+  int fd =
+      openat(parent_fd, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    return std::unexpected(std::error_code(errno, std::generic_category()));
+  }
+  struct stat st{};
+  if (fstat(fd, &st) != 0) {
+    const int err = errno;
+    close(fd);
+    return std::unexpected(std::error_code(err, std::generic_category()));
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+      (require_private_mode && (st.st_mode & 0077) != 0)) {
+    close(fd);
+    return std::unexpected(std::make_error_code(std::errc::permission_denied));
+  }
+  return fd;
+}
+
+std::expected<int, std::error_code> OpenVerifiedPodJobDir_(
+    const std::filesystem::path& crane_base_dir, job_id_t job_id,
+    bool require_private_mode) {
+  const auto root_dir = PodStateRootDir_(crane_base_dir);
+  if (root_dir.empty()) {
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+  }
+  auto root_fd_res =
+      OpenVerifiedDirFd_(AT_FDCWD, root_dir.c_str(), require_private_mode);
+  if (!root_fd_res) return std::unexpected(root_fd_res.error());
+  const int root_fd = *root_fd_res;
+  absl::Cleanup close_root = [root_fd] { close(root_fd); };
+  const std::string job_name = std::to_string(job_id);
+  return OpenVerifiedDirFd_(root_fd, job_name.c_str(), require_private_mode);
+}
+
+std::expected<void, std::string> WritePrivatePodStateFile_(
+    int dir_fd, const std::filesystem::path& dir_path, const char* file_name,
+    std::string_view content) {
+  const auto target_path = dir_path / file_name;
+  std::string tmp_path =
+      (dir_path / (std::string(file_name) + ".XXXXXX")).string();
+  int fd = mkostemp(tmp_path.data(), O_CLOEXEC);
+  if (fd < 0) {
+    return std::unexpected(
+        std::format("failed to create temporary pod state file for {}: {}",
+                    target_path.string(), std::strerror(errno)));
+  }
+  std::string tmp_name = std::filesystem::path(tmp_path).filename().string();
+  absl::Cleanup cleanup_tmp = [&] {
+    if (fd >= 0) close(fd);
+    if (!tmp_name.empty()) unlinkat(dir_fd, tmp_name.c_str(), 0);
+  };
+
+  std::string_view remaining = content;
+  while (!remaining.empty()) {
+    ssize_t written = write(fd, remaining.data(), remaining.size());
+    if (written < 0 && errno == EINTR) continue;
+    if (written <= 0) {
+      return std::unexpected(
+          std::format("failed to write pod state file {}: {}",
+                      target_path.string(), std::strerror(errno)));
+    }
+    remaining.remove_prefix(static_cast<size_t>(written));
+  }
+
+  if (fchmod(fd, 0600) != 0) {
+    return std::unexpected(
+        std::format("failed to set permissions on pod state file {}: {}",
+                    target_path.string(), std::strerror(errno)));
+  }
+
+  const int close_rc = close(fd);
+  fd = -1;
+  if (close_rc != 0) {
+    return std::unexpected(std::format("failed to close pod state file {}: {}",
+                                       target_path.string(),
+                                       std::strerror(errno)));
+  }
+
+  if (renameat(dir_fd, tmp_name.c_str(), dir_fd, file_name) != 0) {
+    return std::unexpected(
+        std::format("failed to publish pod state file {}: {}",
+                    target_path.string(), std::strerror(errno)));
+  }
+  tmp_name.clear();
+  return {};
+}
+
+std::expected<std::optional<std::string>, std::string> ReadPrivatePodStateFile_(
+    int dir_fd, const std::filesystem::path& dir_path, const char* file_name,
+    size_t max_bytes) {
+  const auto target_path = dir_path / file_name;
+  int fd = openat(dir_fd, file_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    const int err = errno;
+    if (err == ENOENT) {
+      return std::optional<std::string>{std::nullopt};
+    }
+    return std::unexpected(std::format("failed to open pod state file {}: {}",
+                                       target_path.string(),
+                                       std::strerror(err)));
+  }
+  absl::Cleanup close_fd = [fd] { close(fd); };
+
+  struct stat st{};
+  if (fstat(fd, &st) != 0) {
+    return std::unexpected(std::format("failed to stat pod state file {}: {}",
+                                       target_path.string(),
+                                       std::strerror(errno)));
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return std::unexpected(std::format(
+        "pod state path {} is not a regular file", target_path.string()));
+  }
+  if (st.st_uid != geteuid() || (st.st_mode & 0077) != 0) {
+    return std::unexpected(
+        std::format("pod state file {} has unexpected ownership or permissions",
+                    target_path.string()));
+  }
+
+  std::string content;
+  std::array<char, 4096> buf{};
+  while (true) {
+    const ssize_t n = read(fd, buf.data(), buf.size());
+    if (n > 0) {
+      if (content.size() + static_cast<size_t>(n) > max_bytes) {
+        return std::unexpected(
+            std::format("pod state file {} exceeds maximum size ({} bytes)",
+                        target_path.string(), max_bytes));
+      }
+      content.append(buf.data(), static_cast<size_t>(n));
+      continue;
+    }
+    if (n == 0) break;
+    if (errno == EINTR) continue;
+    return std::unexpected(std::format("failed to read pod state file {}: {}",
+                                       target_path.string(),
+                                       std::strerror(errno)));
+  }
+
+  return std::optional<std::string>{std::move(content)};
+}
+
+bool RemovePodJobStateDir_(const std::filesystem::path& crane_base_dir,
+                           job_id_t job_id) {
+  const auto root_dir = PodStateRootDir_(crane_base_dir);
+  if (root_dir.empty()) return true;
+
+  auto root_fd_res = OpenVerifiedDirFd_(AT_FDCWD, root_dir.c_str(), false);
+  if (!root_fd_res) {
+    if (root_fd_res.error() == std::errc::no_such_file_or_directory) {
+      return true;
+    }
+    CRANE_WARN("Failed to open pod state root {} for job #{} cleanup: {}",
+               root_dir, job_id, root_fd_res.error().message());
+    return false;
+  }
+  const int root_fd = *root_fd_res;
+  absl::Cleanup close_root = [root_fd] { close(root_fd); };
+
+  const std::string job_name = std::to_string(job_id);
+  auto job_fd_res = OpenVerifiedDirFd_(root_fd, job_name.c_str(), false);
+  if (!job_fd_res) {
+    if (job_fd_res.error() == std::errc::no_such_file_or_directory) {
+      return true;
+    }
+    CRANE_WARN("Failed to open pod state directory {} for job #{} cleanup: {}",
+               root_dir / job_name, job_id, job_fd_res.error().message());
+    return false;
+  }
+
+  bool ok = true;
+  {
+    const int job_fd = *job_fd_res;
+    absl::Cleanup close_job = [job_fd] { close(job_fd); };
+    for (const char* file_name : {kPodConfigFileName, kPodIdLockFileName}) {
+      if (unlinkat(job_fd, file_name, 0) != 0 && errno != ENOENT) {
+        CRANE_WARN("Failed to remove pod state file {} for job #{}: {}",
+                   root_dir / job_name / file_name, job_id,
+                   std::strerror(errno));
+        ok = false;
+      }
+    }
+  }
+
+  if (unlinkat(root_fd, job_name.c_str(), AT_REMOVEDIR) != 0 &&
+      errno != ENOENT) {
+    CRANE_WARN("Failed to remove pod state directory {} for job #{}: {}",
+               root_dir / job_name, job_id, std::strerror(errno));
+    ok = false;
+  }
+  return ok;
+}
+
+std::expected<std::string, std::string> ParsePodIdLockContent_(
+    std::string_view content) {
+  const std::string_view trimmed = absl::StripAsciiWhitespace(content);
+  if (trimmed.empty()) return std::string{};
+  if (trimmed.find_first_of(" \t\r\n\v\f") != std::string_view::npos) {
+    return std::unexpected("pod id file contains invalid whitespace");
+  }
+  return std::string(trimmed);
+}
+
+std::expected<void, std::string> ValidatePodSandboxStatus_(
+    const cri::api::PodSandboxStatus& status, job_id_t job_id, uid_t uid) {
+  if (status.state() != cri::api::PodSandboxState::SANDBOX_READY) {
+    return std::unexpected(
+        std::format("state is {} (expected READY)",
+                    cri::api::PodSandboxState_Name(status.state())));
+  }
+  if (status.metadata().namespace_() != cri::kCriDefaultPodNamespace) {
+    return std::unexpected(std::format(
+        "namespace '{}' does not match expected namespace '{}'",
+        status.metadata().namespace_(), cri::kCriDefaultPodNamespace));
+  }
+  if (!cri::CriClient::ParseAndCompareLabel(
+          status, std::string(cri::kCriDefaultLabel), "true") ||
+      !cri::CriClient::ParseAndCompareLabel(
+          status, std::string(cri::kCriJobIdKey), job_id) ||
+      !cri::CriClient::ParseAndCompareLabel(
+          status, std::string(cri::kCriUidKey), uid)) {
+    return std::unexpected(
+        std::format("ownership labels do not match expected job #{} / uid {}",
+                    job_id, uid));
+  }
+  return {};
+}
 
 bool UsesKillWait_(TaskFinalizeCause cause) {
   return cause == TaskFinalizeCause::CANCELLED_BY_USER ||
@@ -1617,9 +1873,12 @@ std::vector<std::string> ProcInstance::GetChildProcExecArgv_() const {
   return argv;
 }
 
-std::string PodInstance::MakeHashId_(job_id_t job_id,
-                                     const std::string& job_name,
-                                     const std::string& node_name) {
+namespace {
+
+constexpr size_t kCriDnsMaxLabelLen = 63;  // DNS-1123 len limit
+
+std::string MakePodHashId_(job_id_t job_id, const std::string& job_name,
+                           const std::string& node_name) {
   std::string h_msg =
       std::format("{}\x1f{}\x1f{}", job_id, node_name, job_name);
   uint64_t h64 =
@@ -1628,7 +1887,7 @@ std::string PodInstance::MakeHashId_(job_id_t job_id,
   return std::format("{:016x}", h64);  // 16 hex chars, lowercase
 }
 
-CraneErrCode PodInstance::ResolveUserNsMapping_(
+CraneErrCode ResolveUserNsMapping_(
     const PasswordEntry& pwd, cri::api::LinuxSandboxSecurityContext* sec_ctx) {
   using cri::CriClient;
 
@@ -1798,20 +2057,22 @@ CraneErrCode PodInstance::ResolveUserNsMapping_(
   return CraneErrCode::SUCCESS;
 }
 
-void PodInstance::SetPodLabels_(
-    const crane::grpc::PodJobAdditionalMeta& pod_meta, uid_t uid,
-    job_id_t job_id, const std::string& job_name) {
-  m_pod_config_.mutable_labels()->insert(
-      {{std::string(cri::kCriUidKey), std::to_string(uid)},
+void SetPodLabels_(const crane::grpc::PodJobAdditionalMeta& pod_meta, uid_t uid,
+                   job_id_t job_id, const std::string& job_name,
+                   cri::api::PodSandboxConfig* pod_config) {
+  pod_config->mutable_labels()->insert(
+      {{std::string(cri::kCriDefaultLabel), "true"},
+       {std::string(cri::kCriUidKey), std::to_string(uid)},
        {std::string(cri::kCriJobIdKey), std::to_string(job_id)},
        {std::string(cri::kCriJobNameKey), job_name}});
-  m_pod_config_.mutable_labels()->insert(pod_meta.labels().begin(),
-                                         pod_meta.labels().end());
+  pod_config->mutable_labels()->insert(pod_meta.labels().begin(),
+                                       pod_meta.labels().end());
 }
 
-void PodInstance::SetPodAnnotations_(
-    const crane::grpc::PodJobAdditionalMeta& pod_meta, uid_t uid,
-    job_id_t job_id, const std::string& job_name, const std::string& hostname) {
+void SetPodAnnotations_(const crane::grpc::PodJobAdditionalMeta& pod_meta,
+                        uid_t uid, job_id_t job_id, const std::string& job_name,
+                        const std::string& hostname,
+                        cri::api::PodSandboxConfig* pod_config) {
   auto prefix = [](std::string_view key) -> std::string {
     return std::string(cri::kCriAnnotationPrefix) + std::string(key);
   };
@@ -1819,45 +2080,47 @@ void PodInstance::SetPodAnnotations_(
   std::string fqdn =
       std::format("{}.{}", hostname, g_config.Container.Dns.ClusterDomain);
 
-  m_pod_config_.mutable_annotations()->insert(
+  pod_config->mutable_annotations()->insert(
       {{prefix(cri::kCriUidKey), std::to_string(uid)},
        {prefix(cri::kCriJobIdKey), std::to_string(job_id)},
        {prefix(cri::kCriJobNameKey), job_name},
        {prefix(cri::kCriHostnameKey), hostname},
        {prefix(cri::kCriFQDNKey), std::move(fqdn)}});
-  m_pod_config_.mutable_annotations()->insert(pod_meta.annotations().begin(),
-                                              pod_meta.annotations().end());
+  pod_config->mutable_annotations()->insert(pod_meta.annotations().begin(),
+                                            pod_meta.annotations().end());
 }
 
-CraneErrCode PodInstance::SetPodSandboxConfig_(
-    const crane::grpc::PodJobAdditionalMeta& pod_meta) {
+CraneErrCode BuildPodSandboxConfig_(
+    const StepInstance& step, const std::filesystem::path& log_dir,
+    const crane::grpc::PodJobAdditionalMeta& pod_meta,
+    cri::api::PodSandboxConfig* pod_config) {
   // All steps in a job share the same pod.
   job_id_t job_id = g_config.JobId;
 
   const std::string& job_name = g_config.JobName;
   const std::string& node_name = g_config.CranedIdOfThisNode;
 
-  uid_t uid = m_parent_step_inst_->pwd.Uid();
+  uid_t uid = step.pwd.Uid();
 
   // Generate hash for pod name and uid.
-  std::string h16 = MakeHashId_(job_id, job_name, node_name);
+  std::string h16 = MakePodHashId_(job_id, job_name, node_name);
   // Hostname: job-<job_id>-<node_name>, might not be used if network is `node`.
   std::string hostname = util::SlugDns1123(
       std::format("job-{}-{}", job_id, node_name), kCriDnsMaxLabelLen);
 
   // metadata
-  auto* metadata = m_pod_config_.mutable_metadata();
+  auto* metadata = pod_config->mutable_metadata();
   // pod name：same as hostname; pod uid: <h16>
   metadata->set_name(hostname);
   metadata->set_uid(std::move(h16));
 
   // labels
-  SetPodLabels_(pod_meta, uid, job_id, job_name);
+  SetPodLabels_(pod_meta, uid, job_id, job_name, pod_config);
 
   // annotations
-  SetPodAnnotations_(pod_meta, uid, job_id, job_name, hostname);
+  SetPodAnnotations_(pod_meta, uid, job_id, job_name, hostname, pod_config);
 
-  auto* dns_config = m_pod_config_.mutable_dns_config();
+  auto* dns_config = pod_config->mutable_dns_config();
   dns_config->clear_servers();
   dns_config->clear_searches();
   dns_config->clear_options();
@@ -1876,7 +2139,7 @@ CraneErrCode PodInstance::SetPodSandboxConfig_(
     dns_config->add_options(s);
 
   // log directory
-  m_pod_config_.set_log_directory(m_log_dir_);
+  pod_config->set_log_directory(log_dir);
 
   auto cgroup_parent = BuildCriCgroupParent_(g_config.JobCgStr);
   if (!cgroup_parent) {
@@ -1884,12 +2147,12 @@ CraneErrCode PodInstance::SetPodSandboxConfig_(
                 job_id, cgroup_parent.error());
     return CraneErrCode::ERR_CGROUP;
   }
-  auto* linux_config = m_pod_config_.mutable_linux();
+  auto* linux_config = pod_config->mutable_linux();
   linux_config->set_cgroup_parent(*cgroup_parent);
 
   // security context
   auto* sec_ctx = linux_config->mutable_security_context();
-  if (m_parent_step_inst_->gids.empty()) {
+  if (step.gids.empty()) {
     CRANE_ERROR("Container job #{} has no resolved execution groups", job_id);
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
@@ -1904,9 +2167,9 @@ CraneErrCode PodInstance::SetPodSandboxConfig_(
 
   // If network is not host mode, set hostname and port mappings
   if (ns_options->network() != cri::api::NamespaceMode::NODE) {
-    m_pod_config_.set_hostname(std::move(hostname));
+    pod_config->set_hostname(std::move(hostname));
     for (const auto& ports : pod_meta.ports()) {
-      auto* p = m_pod_config_.add_port_mappings();
+      auto* p = pod_config->add_port_mappings();
       p->set_protocol(static_cast<cri::api::Protocol>(ports.protocol()));
       p->set_host_port(ports.host_port());
       p->set_container_port(ports.container_port());
@@ -1916,15 +2179,13 @@ CraneErrCode PodInstance::SetPodSandboxConfig_(
 
   // Resolve mappings before checking the requested container identity.
   if (pod_meta.userns()) {
-    if (ResolveUserNsMapping_(m_parent_step_inst_->pwd, sec_ctx) !=
-        CraneErrCode::SUCCESS) {
+    if (ResolveUserNsMapping_(step.pwd, sec_ctx) != CraneErrCode::SUCCESS) {
       CRANE_ERROR("Failed to setup userns config for pod of job #{}", job_id);
       return CraneErrCode::ERR_SYSTEM_ERR;
     }
   }
 
-  auto identity =
-      SetContainerIdentity_(uid, m_parent_step_inst_->gids, pod_meta, sec_ctx);
+  auto identity = SetContainerIdentity_(uid, step.gids, pod_meta, sec_ctx);
   if (!identity) {
     CRANE_ERROR("Invalid container identity for pod #{}: {}", job_id,
                 identity.error());
@@ -1934,36 +2195,71 @@ CraneErrCode PodInstance::SetPodSandboxConfig_(
   return CraneErrCode::SUCCESS;
 }
 
-CraneErrCode PodInstance::PersistPodSandboxInfo_() {
-  std::ofstream output(m_config_file_,
-                       std::ios::out | std::ios::trunc | std::ios::binary);
-  if (!output) {
-    CRANE_ERROR("Failed to open config file {}: {}", m_config_file_,
-                strerror(errno));
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-  if (!m_pod_config_.SerializeToOstream(&output)) {
-    CRANE_ERROR("Failed to write config to file {}: {}", m_config_file_,
-                strerror(errno));
+CraneErrCode PersistPodSandboxState_(
+    const std::filesystem::path& crane_base_dir, job_id_t job_id,
+    std::string_view pod_id, const cri::api::PodSandboxConfig& pod_config) {
+  std::string serialized_config;
+  if (!pod_config.SerializeToString(&serialized_config)) {
+    CRANE_ERROR("Failed to serialize pod config for job #{}", job_id);
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
-  m_lock_file_ = m_log_dir_ / std::format(kPodIdLockFilePattern,
-                                          g_config.CranedIdOfThisNode);
-  std::ofstream pid_output(m_lock_file_, std::ios::out | std::ios::trunc);
-  if (!pid_output) {
-    CRANE_WARN("Failed to open pod id file {}: {}", m_lock_file_,
-               strerror(errno));
-    // Not a critical error; container path can still fall back to label query.
-  } else {
-    pid_output << m_pod_id_;
+  const auto root_dir = PodStateRootDir_(crane_base_dir);
+  const auto job_dir = PodJobStateDir_(crane_base_dir, job_id);
+  if (auto root_res = util::os::EnsureServiceDirectory(root_dir, 0700);
+      !root_res) {
+    CRANE_ERROR("Failed to secure pod state root {} for job #{}: {}", root_dir,
+                job_id, root_res.error().message());
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  if (auto dir_res = util::os::EnsureServiceDirectory(job_dir, 0700);
+      !dir_res) {
+    CRANE_ERROR("Failed to secure pod state directory {} for job #{}: {}",
+                job_dir, job_id, dir_res.error().message());
+    return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
-  CRANE_DEBUG("Pod config saved to {}, id saved to {}", m_config_file_,
-              m_lock_file_);
+  auto dir_fd_res = OpenVerifiedPodJobDir_(crane_base_dir, job_id, true);
+  if (!dir_fd_res) {
+    CRANE_ERROR("Pod state directory {} is unavailable or insecure: {}",
+                job_dir, dir_fd_res.error().message());
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
 
+  const auto lock_file = job_dir / kPodIdLockFileName;
+  const auto config_file = job_dir / kPodConfigFileName;
+  bool persisted_ok = false;
+  {
+    const int dir_fd = *dir_fd_res;
+    absl::Cleanup close_dir = [dir_fd] { close(dir_fd); };
+
+    if (auto lock_res = WritePrivatePodStateFile_(dir_fd, job_dir,
+                                                  kPodIdLockFileName, pod_id);
+        !lock_res) {
+      CRANE_ERROR("Failed to write pod id file {}: {}", lock_file,
+                  lock_res.error());
+    } else if (auto cfg_res = WritePrivatePodStateFile_(
+                   dir_fd, job_dir, kPodConfigFileName, serialized_config);
+               !cfg_res) {
+      CRANE_ERROR("Failed to write pod config file {}: {}", config_file,
+                  cfg_res.error());
+    } else {
+      persisted_ok = true;
+    }
+  }
+  if (!persisted_ok) {
+    if (!RemovePodJobStateDir_(crane_base_dir, job_id)) {
+      CRANE_WARN("Failed to roll back pod state directory {} for job #{}",
+                 job_dir, job_id);
+    }
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+
+  CRANE_DEBUG("Pod config saved to {}, id saved to {}", config_file, lock_file);
   return CraneErrCode::SUCCESS;
 }
+
+}  // namespace
 
 CraneErrCode PodInstance::StopAndRemovePodSandbox_(std::string_view context) {
   auto* cri_client = m_parent_step_inst_->GetCriClient();
@@ -1996,14 +2292,29 @@ CraneErrCode PodInstance::Prepare() {
     return CraneErrCode::ERR_INVALID_PARAM;
   }
 
-  // Generate log pathes
+  if (g_config.CraneBaseDir.empty()) {
+    CRANE_ERROR("CraneBaseDir is empty for container job #{}", g_config.JobId);
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+
+  // Secure the node-local service-private parent directory for per-job pod
+  // state (<CraneBaseDir>/craned/pod/<job_id>/), separate from user logs.
+  const auto state_root = PodStateRootDir_(g_config.CraneBaseDir);
+  if (auto state_dir_res = util::os::EnsureServiceDirectory(state_root, 0700);
+      !state_dir_res) {
+    CRANE_ERROR(
+        "Failed to secure pod state directory {} for container #{}.{}: {}",
+        state_root, g_config.JobId, g_config.StepId,
+        state_dir_res.error().message());
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+
+  m_state_persisted_ = false;
+
+  // Keep user-visible container logs in <cwd>/<job_id>.out/ for `ccon logs`.
   m_log_dir_ = std::filesystem::path(step_to_supv.cwd()) /
                std::format(kPodLogDirPattern, g_config.JobId);
-  m_config_file_ = m_log_dir_ / std::format(kPodConfigFilePattern,
-                                            g_config.CranedIdOfThisNode);
-
-  // Create private directory for container job
-  if (!util::os::CreateFoldersForFileEx(m_config_file_,
+  if (!util::os::CreateFoldersForFileEx(m_log_dir_ / ".keep",
                                         m_parent_step_inst_->pwd.Uid(),
                                         m_parent_step_inst_->pwd.Gid(), 0700)) {
     CRANE_ERROR("Failed to create log directory {} for container #{}.{}",
@@ -2011,15 +2322,10 @@ CraneErrCode PodInstance::Prepare() {
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
-  // If already exists, launch failed.
-  if (std::filesystem::exists(m_config_file_)) {
-    CRANE_ERROR("Pod config file {} already exists for container #{}.{}",
-                m_config_file_, g_config.JobId, g_config.StepId);
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-
   // Pod is solely associated with job, not step.
-  if (auto err = SetPodSandboxConfig_(*pod_meta); err != CraneErrCode::SUCCESS)
+  if (auto err = BuildPodSandboxConfig_(*m_parent_step_inst_, m_log_dir_,
+                                        *pod_meta, &m_pod_config_);
+      err != CraneErrCode::SUCCESS)
     return err;
 
   return CraneErrCode::SUCCESS;
@@ -2039,7 +2345,9 @@ CraneErrCode PodInstance::Spawn() {
   m_pod_id_ = std::move(pod_id_expt.value());
   CRANE_DEBUG("Pod {} created for job #{}", m_pod_id_, g_config.JobId);
 
-  if (auto err = PersistPodSandboxInfo_(); err != CraneErrCode::SUCCESS) {
+  if (auto err = PersistPodSandboxState_(g_config.CraneBaseDir, g_config.JobId,
+                                         m_pod_id_, m_pod_config_);
+      err != CraneErrCode::SUCCESS) {
     CRANE_ERROR("Failed to persist pod sandbox config for job #{}",
                 g_config.JobId);
     if (StopAndRemovePodSandbox_("after persist error") ==
@@ -2049,6 +2357,7 @@ CraneErrCode PodInstance::Spawn() {
 
     return err;
   }
+  m_state_persisted_ = true;
 
   // TODO: Add monitoring for pod status, preferably in Craned, not here.
 
@@ -2067,31 +2376,11 @@ CraneErrCode PodInstance::Kill(int /*signum*/) {
 }
 
 CraneErrCode PodInstance::Cleanup() {
-  g_thread_pool->detach_task([cfg = m_config_file_, lock = m_lock_file_]() {
-    auto remove_if_exists = [](const std::filesystem::path& path,
-                               std::string_view label) {
-      if (path.empty()) {
-        CRANE_TRACE("Pod {} file was never created; skipping cleanup.", label);
-        return;
-      }
-
-      std::error_code ec;
-      bool removed = std::filesystem::remove(path, ec);
-      if (removed) return;
-
-      if (ec) {
-        CRANE_ERROR("Failed to remove pod {} file {}: {}", label, path,
-                    ec.message());
-      } else {
-        CRANE_TRACE("Pod {} file {} already absent during cleanup.", label,
-                    path);
-      }
-    };
-
-    remove_if_exists(cfg, "config");
-    remove_if_exists(lock, "lock");
-  });
-
+  if (!m_state_persisted_) return CraneErrCode::SUCCESS;
+  if (!RemovePodJobStateDir_(g_config.CraneBaseDir, g_config.JobId)) {
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  m_state_persisted_ = false;
   return CraneErrCode::SUCCESS;
 }
 
@@ -2108,6 +2397,259 @@ const TaskExitInfo& PodInstance::HandlePodExited() {
 
   return m_final_info_.raw_exit.value();
 }
+
+namespace {
+
+CraneErrCode SetupIdMappedMounts_(const PasswordEntry& pwd, gid_t egid,
+                                  cri::api::ContainerConfig* config) {
+  using cri::CriClient;
+
+  const auto& sec_ctx = config->mutable_linux()->mutable_security_context();
+  uid_t run_as_user = sec_ctx->run_as_user().value();
+  gid_t run_as_group = sec_ctx->run_as_group().value();
+
+  const auto& uid_mapping =
+      sec_ctx->mutable_namespace_options()->mutable_userns_options()->uids(0);
+  const auto& gid_mapping =
+      sec_ctx->mutable_namespace_options()->mutable_userns_options()->gids(0);
+
+  // Use idmapped mounts for user ns.
+  // Code below could be unintuitive. Check vfsuid for details.
+  auto kuid = run_as_user + uid_mapping.host_id();
+  auto kgid = run_as_group + gid_mapping.host_id();
+
+  auto mount_uid_mapping = CriClient::MakeIdMapping(kuid, pwd.Uid(), 1);
+  auto mount_gid_mapping = CriClient::MakeIdMapping(kgid, egid, 1);
+
+  // modify mounts, see comments regarding *mapping members
+  for (auto& mount : *config->mutable_mounts()) {
+    mount.mutable_uidmappings()->Add()->CopyFrom(mount_uid_mapping);
+    mount.mutable_gidmappings()->Add()->CopyFrom(mount_gid_mapping);
+  }
+
+  return CraneErrCode::SUCCESS;
+}
+
+CraneErrCode SetupIdMappedBindFs_(
+    const PasswordEntry& pwd, gid_t egid, cri::api::ContainerConfig* config,
+    std::vector<std::unique_ptr<bindfs::IdMappedBindFs>>* out_mounts) {
+  const auto& sec_ctx = config->mutable_linux()->mutable_security_context();
+  uid_t run_as_user = sec_ctx->run_as_user().value();
+  gid_t run_as_group = sec_ctx->run_as_group().value();
+
+  const auto& uid_mapping =
+      sec_ctx->mutable_namespace_options()->mutable_userns_options()->uids(0);
+  const auto& gid_mapping =
+      sec_ctx->mutable_namespace_options()->mutable_userns_options()->gids(0);
+
+  // For example, leo has UID 1000 on the host and SubUID range
+  // [101000, 102000). To run as UID 10 inside the container:
+  //   uid_offset = 101000 - 1000 + 10 = 100010
+  // The user namespace maps container UID 10 to kernel UID 101010.
+  // bindfs presents a source file owned by UID 1000 as UID 101010:
+  //   1000(source) + 100010(offset) = 101010(bindfs)
+  // That ownership is shown as UID 10 inside the container; the source
+  // file remains owned by UID 1000.
+  // GIDs use the same calculation with the submitter's effective GID.
+  uid_t uid_offset = uid_mapping.host_id() - pwd.Uid() + run_as_user;
+  gid_t gid_offset = gid_mapping.host_id() - egid + run_as_group;
+
+  std::vector<std::unique_ptr<bindfs::IdMappedBindFs>> bindfs_mounts;
+  bindfs_mounts.reserve(config->mounts().size());
+  out_mounts->clear();
+
+  try {
+    for (auto& m : *config->mutable_mounts()) {
+      auto mount = std::make_unique<bindfs::IdMappedBindFs>(
+          m.host_path(), pwd, pwd.Uid(), egid, uid_offset, gid_offset,
+          g_config.Container.BindFs.BindfsBinary,
+          g_config.Container.BindFs.FusermountBinary,
+          g_config.Container.BindFs.MountBaseDir);
+
+      m.set_host_path(mount->GetMountedPath());
+      bindfs_mounts.emplace_back(std::move(mount));
+    }
+  } catch (const std::exception& e) {
+    CRANE_ERROR("Failed to setup bindfs: {}", e.what());
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+
+  *out_mounts = std::move(bindfs_mounts);
+  return CraneErrCode::SUCCESS;
+}
+
+void SetContainerLabels_(uid_t uid, job_id_t job_id, step_id_t step_id,
+                         const std::string& job_name,
+                         const std::string& step_name,
+                         cri::api::ContainerConfig* container_config) {
+  container_config->mutable_labels()->insert({
+      {std::string(cri::kCriUidKey), std::to_string(uid)},
+      {std::string(cri::kCriJobIdKey), std::to_string(job_id)},
+      {std::string(cri::kCriStepIdKey), std::to_string(step_id)},
+      {std::string(cri::kCriJobNameKey), job_name},
+      {std::string(cri::kCriStepNameKey), step_name},
+  });
+}
+
+CraneErrCode BuildContainerConfig_(
+    const StepInstance& step, const EnvMap& env, const std::string& image_id,
+    const std::filesystem::path& log_file,
+    const crane::grpc::ContainerJobAdditionalMeta& ca_meta,
+    const crane::grpc::PodJobAdditionalMeta* pod_meta,
+    cri::api::PodSandboxConfig* pod_config,
+    cri::api::ContainerConfig* container_config,
+    std::vector<std::unique_ptr<bindfs::IdMappedBindFs>>* bindfs_mounts) {
+  // There is only one container in a step. So we use step_id and job_id here.
+  job_id_t job_id = g_config.JobId;
+  step_id_t step_id = g_config.StepId;
+
+  const std::string& job_name = g_config.JobName;
+  const std::string& step_name = step.GetStep().name();
+
+  uid_t uid = step.pwd.Uid();
+
+  // Using job_id/step_id to generate unique name in container metadata
+  container_config->mutable_metadata()->set_name(
+      std::format("job-{}-{}", job_id, step_id));
+
+  // labels
+  SetContainerLabels_(uid, job_id, step_id, job_name, step_name,
+                      container_config);
+
+  // log_path (a relative path to pod log dir)
+  container_config->set_log_path(log_file.filename());
+
+  // image already checked and pulled.
+  container_config->mutable_image()->set_image(image_id);
+
+  // interactive options
+  container_config->set_stdin(ca_meta.stdin());
+  container_config->set_stdin_once(ca_meta.stdin_once());
+  container_config->set_tty(ca_meta.tty());
+
+  // Always recompute cgroup_parent from trusted job config as defense-in-depth
+  // in addition to storing PodSandboxConfig in the service-private directory.
+  auto cgroup_parent = BuildCriCgroupParent_(g_config.JobCgStr);
+  if (!cgroup_parent) {
+    CRANE_ERROR("Invalid job cgroup '{}' for container #{}.{}: {}",
+                g_config.JobCgStr, job_id, step_id, cgroup_parent.error());
+    return CraneErrCode::ERR_CGROUP;
+  }
+  pod_config->mutable_linux()->set_cgroup_parent(*cgroup_parent);
+
+  auto* linux_config = container_config->mutable_linux();
+  if (auto res_ok = SetContainerResources_(step.GetStep().res(),
+                                           linux_config->mutable_resources());
+      !res_ok) {
+    CRANE_ERROR("Invalid container resource limits for #{}.{}: {}", job_id,
+                step_id, res_ok.error());
+    return CraneErrCode::ERR_INVALID_PARAM;
+  }
+
+  // security context
+  auto* sec_ctx = linux_config->mutable_security_context();
+
+  if (step.gids.empty()) {
+    CRANE_ERROR("Container #{}.{} has no resolved execution groups", job_id,
+                step_id);
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  // Currently we don't support setting namespace mode per container.
+  sec_ctx->mutable_namespace_options()->CopyFrom(
+      pod_config->mutable_linux()
+          ->mutable_security_context()
+          ->namespace_options());
+
+  auto identity = SetContainerIdentity_(uid, step.gids, *pod_meta, sec_ctx);
+  if (!identity) {
+    CRANE_ERROR("Invalid container identity for container #{}.{}: {}", job_id,
+                step_id, identity.error());
+    return CraneErrCode::ERR_INVALID_PARAM;
+  }
+
+  bool use_bindfs = pod_meta->userns() && g_config.Container.BindFs.Enabled &&
+                    !ca_meta.mounts().empty();
+  if (use_bindfs)
+    CRANE_TRACE("Using bindfs for container mounts of #{}.{}", job_id, step_id);
+
+  // mounts
+  for (const auto& mount : ca_meta.mounts()) {
+    auto* m = container_config->add_mounts();
+
+    // If relative path is given, handle it with cwd.
+    std::filesystem::path host_path(mount.first);
+    if (host_path.is_relative()) host_path = step.GetStep().cwd() / host_path;
+    if (!std::filesystem::exists(host_path)) {
+      CRANE_ERROR("Mount host path {} does not exist for #{}.{}", host_path,
+                  job_id, step_id);
+      return CraneErrCode::ERR_INVALID_PARAM;
+    }
+
+    // Check file permissions
+    if (!util::os::CheckUserHasPermission(uid, step.gids.front(), host_path)) {
+      CRANE_ERROR("User {} does not have permission to access mount path {}",
+                  uid, host_path);
+      return CraneErrCode::ERR_INVALID_PARAM;
+    }
+
+    // Pre check for bindfs
+    if (use_bindfs) {
+      if (!std::filesystem::is_directory(host_path)) {
+        CRANE_ERROR(
+            "Bindfs only supports directory mounts. Host path {} is invalid "
+            "for #{}.{}",
+            host_path, job_id, step_id);
+        return CraneErrCode::ERR_INVALID_PARAM;
+      }
+    }
+
+    m->set_host_path(std::move(host_path));
+    m->set_container_path(mount.second);
+    m->set_propagation(cri::api::MountPropagation::PROPAGATION_PRIVATE);
+  }
+
+  // Setup idmapped mounts if using userns.
+  if (pod_meta->userns()) {
+    auto mount_err = use_bindfs
+                         ? SetupIdMappedBindFs_(step.pwd, step.gids.front(),
+                                                container_config, bindfs_mounts)
+                         : SetupIdMappedMounts_(step.pwd, step.gids.front(),
+                                                container_config);
+    if (mount_err != CraneErrCode::SUCCESS) {
+      CRANE_ERROR("Failed to apply idmapped mounts for #{}.{}", job_id,
+                  step_id);
+      return CraneErrCode::ERR_SYSTEM_ERR;
+    }
+  }
+
+  // workdir
+  if (!ca_meta.workdir().empty())
+    container_config->set_working_dir(ca_meta.workdir());
+
+  // command and args
+  if (!ca_meta.command().empty())
+    container_config->mutable_command()->Add()->assign(ca_meta.command());
+  container_config->mutable_args()->CopyFrom(ca_meta.args());
+
+  // envs
+  for (const auto& [name, value] : env) {
+    auto* e = container_config->add_envs();
+    e->set_key(name);
+    e->set_value(value);
+  }
+
+  // CDI devices injection — read from container_meta populated by craned.
+  if (ca_meta.cdi_devices_size() > 0) {
+    for (const auto& cdi_name : ca_meta.cdi_devices())
+      container_config->add_cdi_devices()->set_name(cdi_name);
+    CRANE_INFO("Injected {} CDI devices into container config for #{}.{}",
+               ca_meta.cdi_devices_size(), job_id, step_id);
+  }
+
+  return CraneErrCode::SUCCESS;
+}
+
+}  // namespace
 
 void ContainerInstance::InitEnvMap() {
   ITaskInstance::InitEnvMap();
@@ -2183,7 +2725,9 @@ CraneErrCode ContainerInstance::Prepare() {
   InitEnvMap();
 
   // Create the container but not start here
-  if (auto err = SetContainerConfig_(*ca_meta, pod_meta);
+  if (auto err = BuildContainerConfig_(
+          *m_parent_step_inst_, m_env_, m_image_id_, m_log_file_, *ca_meta,
+          pod_meta, &m_pod_config_, &m_container_config_, &m_bindfs_mounts_);
       err != CraneErrCode::SUCCESS)
     return err;
   auto container_id_expt = cri_client->CreateContainer(m_pod_id_, m_pod_config_,
@@ -2321,41 +2865,68 @@ CraneErrCode ContainerInstance::LoadPodSandboxInfo_(
   using cri::kCriJobNameKey;
   using cri::kCriUidKey;
 
+  if (g_config.CraneBaseDir.empty()) {
+    CRANE_ERROR("CraneBaseDir is empty for container #{}.{}", g_config.JobId,
+                g_config.StepId);
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+
   auto* cri_client = m_parent_step_inst_->GetCriClient();
-  auto pod_config_file =
-      m_log_dir_ / std::format(PodInstance::kPodConfigFilePattern,
-                               g_config.CranedIdOfThisNode);
-  if (!std::filesystem::exists(pod_config_file)) {
+  const auto job_dir = PodJobStateDir_(g_config.CraneBaseDir, g_config.JobId);
+  auto dir_fd_res =
+      OpenVerifiedPodJobDir_(g_config.CraneBaseDir, g_config.JobId, true);
+  if (!dir_fd_res) {
+    CRANE_ERROR(
+        "Pod state directory {} is unavailable or insecure for container "
+        "#{}.{}: {}",
+        job_dir, g_config.JobId, g_config.StepId, dir_fd_res.error().message());
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  const int dir_fd = *dir_fd_res;
+  absl::Cleanup close_dir = [dir_fd] { close(dir_fd); };
+
+  const auto pod_config_file = job_dir / kPodConfigFileName;
+  auto config_bytes_expt = ReadPrivatePodStateFile_(
+      dir_fd, job_dir, kPodConfigFileName, kMaxPodConfigBytes);
+  if (!config_bytes_expt.has_value()) {
+    CRANE_ERROR("Failed to read pod config file {} for container #{}.{}: {}",
+                pod_config_file, g_config.JobId, g_config.StepId,
+                config_bytes_expt.error());
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  if (!config_bytes_expt->has_value()) {
     CRANE_ERROR("Pod config file {} does not exist for container #{}.{}",
                 pod_config_file, g_config.JobId, g_config.StepId);
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
-
-  std::ifstream input(pod_config_file, std::ios::in | std::ios::binary);
-  if (!input) {
-    CRANE_ERROR("Failed to open pod config file {}: {}", pod_config_file,
-                strerror(errno));
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-  if (!m_pod_config_.ParseFromIstream(&input)) {
+  if (!m_pod_config_.ParseFromString(**config_bytes_expt)) {
     CRANE_ERROR("Failed to parse pod config from file {}", pod_config_file);
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
-  auto lock_file = m_log_dir_ / std::format(PodInstance::kPodIdLockFilePattern,
-                                            g_config.CranedIdOfThisNode);
+  const auto lock_file = job_dir / kPodIdLockFileName;
+  auto lock_bytes_expt = ReadPrivatePodStateFile_(
+      dir_fd, job_dir, kPodIdLockFileName, kMaxPodIdBytes);
+  if (!lock_bytes_expt.has_value()) {
+    CRANE_ERROR("Failed to read pod id file {} for container #{}.{}: {}",
+                lock_file, g_config.JobId, g_config.StepId,
+                lock_bytes_expt.error());
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
 
   std::string pod_id;
-  if (std::filesystem::exists(lock_file)) {
-    std::ifstream pid_input(lock_file);
-    if (!pid_input) {
-      CRANE_WARN("Failed to open pod id file {}: {}", lock_file,
-                 strerror(errno));
-    } else if (!(pid_input >> pod_id)) {
+  if (lock_bytes_expt->has_value()) {
+    auto parsed_id = ParsePodIdLockContent_(**lock_bytes_expt);
+    if (!parsed_id) {
+      CRANE_ERROR("Invalid pod id file {} for container #{}.{}: {}", lock_file,
+                  g_config.JobId, g_config.StepId, parsed_id.error());
+      return CraneErrCode::ERR_SYSTEM_ERR;
+    }
+    if (parsed_id->empty()) {
       CRANE_WARN("Pod id file {} is empty for container #{}.{}", lock_file,
                  g_config.JobId, g_config.StepId);
-      pod_id.clear();
     } else {
+      pod_id = std::move(*parsed_id);
       CRANE_DEBUG("Read pod id {} from lock file {}", pod_id, lock_file);
     }
   }
@@ -2394,265 +2965,15 @@ CraneErrCode ContainerInstance::LoadPodSandboxInfo_(
     return rich_err.code();
   }
 
-  const auto& status = status_expt.value();
-  if (status.state() != cri::api::PodSandboxState::SANDBOX_READY) {
-    CRANE_ERROR("Pod {} state is {} (expected READY)", pod_id,
-                cri::api::PodSandboxState_Name(status.state()));
+  if (auto valid = ValidatePodSandboxStatus_(
+          status_expt.value(), g_config.JobId, m_parent_step_inst_->pwd.Uid());
+      !valid) {
+    CRANE_ERROR("Pod {} validation failed for container #{}.{}: {}", pod_id,
+                g_config.JobId, g_config.StepId, valid.error());
     return CraneErrCode::ERR_CRI_GENERIC;
   }
 
   m_pod_id_ = std::move(pod_id);
-  return CraneErrCode::SUCCESS;
-}
-
-void ContainerInstance::SetContainerLabels_(uid_t uid, job_id_t job_id,
-                                            step_id_t step_id,
-                                            const std::string& job_name,
-                                            const std::string& step_name) {
-  m_container_config_.mutable_labels()->insert({
-      {std::string(cri::kCriUidKey), std::to_string(uid)},
-      {std::string(cri::kCriJobIdKey), std::to_string(job_id)},
-      {std::string(cri::kCriStepIdKey), std::to_string(step_id)},
-      {std::string(cri::kCriJobNameKey), job_name},
-      {std::string(cri::kCriStepNameKey), step_name},
-  });
-}
-
-CraneErrCode ContainerInstance::SetContainerConfig_(
-    const crane::grpc::ContainerJobAdditionalMeta& ca_meta,
-    const crane::grpc::PodJobAdditionalMeta* pod_meta) {
-  // There is only one container in a step. So we use step_id and job_id here.
-  job_id_t job_id = g_config.JobId;
-  step_id_t step_id = g_config.StepId;
-
-  const std::string& job_name = g_config.JobName;
-  const std::string& step_name = GetParentStep().name();
-
-  uid_t uid = m_parent_step_inst_->pwd.Uid();
-
-  // Using job_id/step_id to generate unique name in container metadata
-  m_container_config_.mutable_metadata()->set_name(
-      std::format("job-{}-{}", job_id, step_id));
-
-  // labels
-  SetContainerLabels_(uid, job_id, step_id, job_name, step_name);
-
-  // log_path (a relative path to pod log dir)
-  m_container_config_.set_log_path(m_log_file_.filename());
-
-  // image already checked and pulled.
-  m_container_config_.mutable_image()->set_image(m_image_id_);
-
-  // interactive options
-  m_container_config_.set_stdin(ca_meta.stdin());
-  m_container_config_.set_stdin_once(ca_meta.stdin_once());
-  m_container_config_.set_tty(ca_meta.tty());
-
-  // Always recompute cgroup_parent from trusted job config rather than trusting
-  // the pod config deserialized from the user-owned job working directory.
-  auto cgroup_parent = BuildCriCgroupParent_(g_config.JobCgStr);
-  if (!cgroup_parent) {
-    CRANE_ERROR("Invalid job cgroup '{}' for container #{}.{}: {}",
-                g_config.JobCgStr, job_id, step_id, cgroup_parent.error());
-    return CraneErrCode::ERR_CGROUP;
-  }
-  m_pod_config_.mutable_linux()->set_cgroup_parent(*cgroup_parent);
-
-  auto* linux_config = m_container_config_.mutable_linux();
-  if (auto res_ok = SetContainerResources_(GetParentStep().res(),
-                                           linux_config->mutable_resources());
-      !res_ok) {
-    CRANE_ERROR("Invalid container resource limits for #{}.{}: {}", job_id,
-                step_id, res_ok.error());
-    return CraneErrCode::ERR_INVALID_PARAM;
-  }
-
-  // security context
-  auto* sec_ctx = linux_config->mutable_security_context();
-
-  if (m_parent_step_inst_->gids.empty()) {
-    CRANE_ERROR("Container #{}.{} has no resolved execution groups", job_id,
-                step_id);
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-  // Currently we don't support setting namespace mode per container.
-  sec_ctx->mutable_namespace_options()->CopyFrom(
-      m_pod_config_.mutable_linux()
-          ->mutable_security_context()
-          ->namespace_options());
-
-  auto identity =
-      SetContainerIdentity_(uid, m_parent_step_inst_->gids, *pod_meta, sec_ctx);
-  if (!identity) {
-    CRANE_ERROR("Invalid container identity for container #{}.{}: {}", job_id,
-                step_id, identity.error());
-    return CraneErrCode::ERR_INVALID_PARAM;
-  }
-
-  bool use_bindfs = pod_meta->userns() && g_config.Container.BindFs.Enabled &&
-                    !ca_meta.mounts().empty();
-  if (use_bindfs)
-    CRANE_TRACE("Using bindfs for container mounts of #{}.{}", job_id, step_id);
-
-  // mounts
-  for (const auto& mount : ca_meta.mounts()) {
-    auto* m = m_container_config_.add_mounts();
-
-    // If relative path is given, handle it with cwd.
-    std::filesystem::path host_path(mount.first);
-    if (host_path.is_relative()) host_path = GetParentStep().cwd() / host_path;
-    if (!std::filesystem::exists(host_path)) {
-      CRANE_ERROR("Mount host path {} does not exist for #{}.{}", host_path,
-                  job_id, step_id);
-      return CraneErrCode::ERR_INVALID_PARAM;
-    }
-
-    // Check file permissions
-    if (!util::os::CheckUserHasPermission(
-            uid, m_parent_step_inst_->gids.front(), host_path)) {
-      CRANE_ERROR("User {} does not have permission to access mount path {}",
-                  uid, host_path);
-      return CraneErrCode::ERR_INVALID_PARAM;
-    }
-
-    // Pre check for bindfs
-    if (use_bindfs) {
-      if (!std::filesystem::is_directory(host_path)) {
-        CRANE_ERROR(
-            "Bindfs only supports directory mounts. Host path {} is invalid "
-            "for #{}.{}",
-            host_path, job_id, step_id);
-        return CraneErrCode::ERR_INVALID_PARAM;
-      }
-    }
-
-    m->set_host_path(std::move(host_path));
-    m->set_container_path(mount.second);
-    m->set_propagation(cri::api::MountPropagation::PROPAGATION_PRIVATE);
-  }
-
-  // Setup idmapped mounts if using userns.
-  if (pod_meta->userns() &&
-      ApplyIdMappedMounts_(
-          m_parent_step_inst_->pwd, m_parent_step_inst_->gids.front(),
-          &m_container_config_, use_bindfs) != CraneErrCode::SUCCESS) {
-    CRANE_ERROR("Failed to apply idmapped mounts for #{}.{}", job_id, step_id);
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-
-  // workdir
-  if (!ca_meta.workdir().empty())
-    m_container_config_.set_working_dir(ca_meta.workdir());
-
-  // command and args
-  if (!ca_meta.command().empty())
-    m_container_config_.mutable_command()->Add()->assign(ca_meta.command());
-  m_container_config_.mutable_args()->CopyFrom(ca_meta.args());
-
-  // envs
-  for (const auto& [name, value] : m_env_) {
-    auto* env = m_container_config_.add_envs();
-    env->set_key(name);
-    env->set_value(value);
-  }
-
-  // CDI devices injection — read from container_meta populated by craned.
-  if (ca_meta.cdi_devices_size() > 0) {
-    for (const auto& cdi_name : ca_meta.cdi_devices())
-      m_container_config_.add_cdi_devices()->set_name(cdi_name);
-    CRANE_INFO("Injected {} CDI devices into container config for #{}.{}",
-               ca_meta.cdi_devices_size(), job_id, step_id);
-  }
-
-  return CraneErrCode::SUCCESS;
-}
-
-CraneErrCode ContainerInstance::ApplyIdMappedMounts_(
-    const PasswordEntry& pwd, gid_t egid, cri::api::ContainerConfig* config,
-    bool use_bindfs) {
-  if (use_bindfs) {
-    // If idmapped mounts not supported by FS/kernel,
-    // use bindfs as a workaround.
-    return SetupIdMappedBindFs_(pwd, egid, config);
-  }
-  // Use standard linux idmapped mounts
-  return SetupIdMappedMounts_(pwd, egid, config);
-}
-
-CraneErrCode ContainerInstance::SetupIdMappedBindFs_(
-    const PasswordEntry& pwd, gid_t egid, cri::api::ContainerConfig* config) {
-  const auto& sec_ctx = config->mutable_linux()->mutable_security_context();
-  uid_t run_as_user = sec_ctx->run_as_user().value();
-  gid_t run_as_group = sec_ctx->run_as_group().value();
-
-  const auto& uid_mapping =
-      sec_ctx->mutable_namespace_options()->mutable_userns_options()->uids(0);
-  const auto& gid_mapping =
-      sec_ctx->mutable_namespace_options()->mutable_userns_options()->gids(0);
-
-  // For example, leo has UID 1000 on the host and SubUID range
-  // [101000, 102000). To run as UID 10 inside the container:
-  //   uid_offset = 101000 - 1000 + 10 = 100010
-  // The user namespace maps container UID 10 to kernel UID 101010.
-  // bindfs presents a source file owned by UID 1000 as UID 101010:
-  //   1000(source) + 100010(offset) = 101010(bindfs)
-  // That ownership is shown as UID 10 inside the container; the source
-  // file remains owned by UID 1000.
-  // GIDs use the same calculation with the submitter's effective GID.
-  uid_t uid_offset = uid_mapping.host_id() - pwd.Uid() + run_as_user;
-  gid_t gid_offset = gid_mapping.host_id() - egid + run_as_group;
-
-  std::vector<std::unique_ptr<bindfs::IdMappedBindFs>> bindfs_mounts;
-  bindfs_mounts.reserve(config->mounts().size());
-  m_bindfs_mounts_.clear();
-
-  try {
-    for (auto& m : *config->mutable_mounts()) {
-      auto mount = std::make_unique<bindfs::IdMappedBindFs>(
-          m.host_path(), pwd, pwd.Uid(), egid, uid_offset, gid_offset,
-          g_config.Container.BindFs.BindfsBinary,
-          g_config.Container.BindFs.FusermountBinary,
-          g_config.Container.BindFs.MountBaseDir);
-
-      m.set_host_path(mount->GetMountedPath());
-      bindfs_mounts.emplace_back(std::move(mount));
-    }
-  } catch (const std::exception& e) {
-    CRANE_ERROR("Failed to setup bindfs: {}", e.what());
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-
-  m_bindfs_mounts_ = std::move(bindfs_mounts);
-  return CraneErrCode::SUCCESS;
-}
-
-CraneErrCode ContainerInstance::SetupIdMappedMounts_(
-    const PasswordEntry& pwd, gid_t egid, cri::api::ContainerConfig* config) {
-  using cri::CriClient;
-
-  const auto& sec_ctx = config->mutable_linux()->mutable_security_context();
-  uid_t run_as_user = sec_ctx->run_as_user().value();
-  gid_t run_as_group = sec_ctx->run_as_group().value();
-
-  const auto& uid_mapping =
-      sec_ctx->mutable_namespace_options()->mutable_userns_options()->uids(0);
-  const auto& gid_mapping =
-      sec_ctx->mutable_namespace_options()->mutable_userns_options()->gids(0);
-
-  // Use idmapped mounts for user ns.
-  // Code below could be unintuitive. Check vfsuid for details.
-  auto kuid = run_as_user + uid_mapping.host_id();
-  auto kgid = run_as_group + gid_mapping.host_id();
-
-  auto mount_uid_mapping = CriClient::MakeIdMapping(kuid, pwd.Uid(), 1);
-  auto mount_gid_mapping = CriClient::MakeIdMapping(kgid, egid, 1);
-
-  // modify mounts, see comments regarding *mapping members
-  for (auto& mount : *config->mutable_mounts()) {
-    mount.mutable_uidmappings()->Add()->CopyFrom(mount_uid_mapping);
-    mount.mutable_gidmappings()->Add()->CopyFrom(mount_gid_mapping);
-  }
-
   return CraneErrCode::SUCCESS;
 }
 

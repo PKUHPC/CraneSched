@@ -1485,6 +1485,56 @@ void CreateRequiredDirectories() {
 
   ok = util::os::CreateFoldersForFile(g_config.CranedLogFile);
   if (!ok) std::exit(1);
+
+  if (g_config.Container.Enabled) {
+    const auto pod_dir = g_config.CraneBaseDir / kDefaultPodStateDir;
+    result = util::os::EnsureServiceDirectory(pod_dir, 0700);
+    if (!result) {
+      CRANE_ERROR("Failed to secure pod state directory {}: {}", pod_dir,
+                  result.error().message());
+      std::exit(1);
+    }
+  }
+}
+
+CraneExpectedRich<void> ValidateContainerHostPrerequisites() {
+  if (CgroupManager::GetCgroupVersion() !=
+      CgConstant::CgroupVersion::CGROUP_V2) {
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CGROUP,
+        "Container feature requires host cgroup v2 (unified hierarchy); "
+        "cgroup v1 and hybrid modes are unsupported when Container.Enabled is "
+        "true."));
+  }
+  return {};
+}
+
+CraneExpectedRich<void> ValidateContainerRuntimeCompatibility(
+    const cri::CriClient& client) {
+  auto runtime_version = client.GetVersion();
+  if (!runtime_version.has_value()) {
+    return std::unexpected(runtime_version.error());
+  }
+
+  CRANE_INFO("CRI runtime detected: name={}, version={}, api_version={}",
+             runtime_version->runtime_name(),
+             runtime_version->runtime_version(),
+             runtime_version->runtime_api_version());
+  if (auto ver_ok = cri::CriClient::CheckRuntimeVersion(
+          runtime_version->runtime_name(), runtime_version->runtime_version());
+      !ver_ok.has_value()) {
+    return std::unexpected(ver_ok.error());
+  }
+  if (absl::AsciiStrToLower(absl::StripAsciiWhitespace(
+          runtime_version->runtime_name())) == "cri-o") {
+    CRANE_WARN(
+        "CRI-O support is experimental; ensure cgroup_manager = \"cgroupfs\" "
+        "and conmon_cgroup = \"pod\" are configured.");
+  }
+  if (auto cg_ok = client.CheckCgroupDriver(); !cg_ok.has_value()) {
+    return std::unexpected(cg_ok.error());
+  }
+  return {};
 }
 
 void Recover(const crane::grpc::ConfigureCranedRequest& config_from_ctld) {
@@ -1624,6 +1674,14 @@ void GlobalVariableInit() {
   CgroupManager::Init(StrToLogLevel(g_config.CranedDebugLevel).value());
   CgroupManager::ConfigureCgroupOpConcurrency(
       g_config.CranedConf.CgroupOpConcurrency);
+  if (g_config.Container.Enabled) {
+    if (auto host_ok = ValidateContainerHostPrerequisites();
+        !host_ok.has_value()) {
+      CRANE_ERROR("Container host prerequisite check failed: {}",
+                  host_ok.error().description());
+      std::exit(1);
+    }
+  }
   if (CgroupManager::GetCgroupVersion() ==
           CgConstant::CgroupVersion::CGROUP_V1 &&
       (!CgroupManager::IsMounted(Controller::CPU_CONTROLLER) ||
@@ -1659,7 +1717,7 @@ void GlobalVariableInit() {
     }
   }
 
-  // If Container is enabled, connect to CRI runtime.
+  // If Container is enabled, verify CRI runtime compatibility.
   if (g_config.Container.Enabled) {
     g_cri_client = std::make_unique<cri::CriClient>();
     g_cri_client->InitChannelAndStub(
@@ -1667,28 +1725,10 @@ void GlobalVariableInit() {
         {.request_timeout = g_config.Container.CriRequestTimeout,
          .image_pulling_timeout = g_config.Container.ImagePullingTimeout});
 
-    auto runtime_version = g_cri_client->GetVersion();
-    if (!runtime_version.has_value()) {
+    if (auto runtime_ok = ValidateContainerRuntimeCompatibility(*g_cri_client);
+        !runtime_ok.has_value()) {
       CRANE_ERROR("Container runtime compatibility check failed: {}",
-                  runtime_version.error().description());
-      std::exit(1);
-    }
-
-    CRANE_INFO("CRI runtime detected: name={}, version={}, api_version={}",
-               runtime_version->runtime_name(),
-               runtime_version->runtime_version(),
-               runtime_version->runtime_api_version());
-    if (!cri::CriClient::IsRuntimeVersionSupported(
-            runtime_version->runtime_version())) {
-      CRANE_ERROR(
-          "Container runtime version '{}' is unsupported; container jobs "
-          "require containerd 1.7.0 or newer.",
-          runtime_version->runtime_version());
-      std::exit(1);
-    }
-    if (auto cg_ok = g_cri_client->CheckCgroupDriver(); !cg_ok.has_value()) {
-      CRANE_ERROR("Container runtime compatibility check failed: {}",
-                  cg_ok.error().description());
+                  runtime_ok.error().description());
       std::exit(1);
     }
   }

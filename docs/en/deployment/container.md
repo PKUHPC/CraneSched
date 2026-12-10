@@ -6,16 +6,18 @@ This guide explains how to enable and configure the container feature in CraneSc
 
 ### Container Runtime
 
-CraneSched interacts with container runtimes via the CRI interface, supporting CRI-compatible runtimes like **containerd** and **CRI-O**.
+CraneSched interacts with container runtimes via the CRI interface. **containerd** is the primary supported runtime; **CRI-O** is available as secondary/experimental support.
 
-!!! warning "Version and Cgroup Driver Requirements"
-    The container runtime must support **CRI v1 API** and use the **cgroupfs** cgroup driver (`SystemdCgroup = false` in containerd or `cgroup_manager = "cgroupfs"` in CRI-O) so containers run under CraneSched job cgroups (`/crane/`). For containerd, version **≥ 1.7** is required (2.0+ recommended).
+!!! warning "Host Cgroup, Runtime Version, and Cgroup Driver Requirements"
+    - **Host cgroup**: **cgroup v2 (unified hierarchy) only**. Container jobs are not supported on cgroup v1 or hybrid hosts, and `craned` refuses to start when `Container.Enabled = true` on a non-v2 host.
+    - **CRI API and cgroup driver**: The container runtime must support **CRI v1 API** and report the **`cgroupfs`** cgroup driver via CRI `RuntimeConfig` (`SystemdCgroup = false` in containerd; `cgroup_manager = "cgroupfs"` and `conmon_cgroup = "pod"` in CRI-O) so containers run under CraneSched job cgroups (`/crane/`).
+    - **Runtime versions**: **containerd >= 2.0.0** is required (**2.3+ LTS** recommended; 1.7 is EOL and unsupported). Experimental **CRI-O** support requires **>= 1.30.0** (1.32+ recommended). Other CRI runtimes are rejected at startup.
 
 #### Install Container Runtime
 
 === "containerd (Recommended)"
 
-    We recommend referring to the [containerd official installation guide](https://github.com/containerd/containerd/blob/main/docs/getting-started.md) for the latest steps.
+    We recommend referring to the [containerd official installation guide](https://github.com/containerd/containerd/blob/main/docs/getting-started.md) for the latest steps (install containerd **2.3+ LTS**, minimum **2.0.0**).
 
     Some Linux distributions can install containerd via package managers, but the versions may be older. The following commands are for reference only:
 
@@ -29,9 +31,9 @@ CraneSched interacts with container runtimes via the CRI interface, supporting C
     systemctl enable --now containerd
     ```
 
-=== "CRI-O"
+=== "CRI-O (Experimental)"
 
-    We recommend referring to the [CRI-O official installation guide](https://github.com/cri-o/cri-o/blob/main/install.md) for the latest steps.
+    We recommend referring to the [CRI-O official installation guide](https://github.com/cri-o/cri-o/blob/main/install.md) for the latest steps (minimum **1.30.0**, **1.32+** recommended).
 
     Some Linux distributions can install CRI-O via package managers, but the versions may be older. The following commands are for reference only:
 
@@ -49,10 +51,10 @@ CraneSched interacts with container runtimes via the CRI interface, supporting C
 
 Container runtimes expose their interface through UNIX sockets. Most runtimes enable the CRI service by default:
 
-| Runtime | Default Socket Path |
-|:-------|:-------------------|
-| containerd | `/run/containerd/containerd.sock` |
-| CRI-O | `/run/crio/crio.sock` |
+| Runtime | Support Tier | Minimum / Recommended | Default Socket Path |
+|:--------|:-------------|:----------------------|:--------------------|
+| containerd | Primary (Recommended) | `>= 2.0.0` / `2.3+ LTS` | `/run/containerd/containerd.sock` |
+| CRI-O | Secondary (Experimental) | `>= 1.30.0` / `1.32+` | `/run/crio/crio.sock` |
 
 Use the `crictl` tool to check the CRI interface status:
 
@@ -62,7 +64,7 @@ Use the `crictl` tool to check the CRI interface status:
     crictl --runtime-endpoint unix:///run/containerd/containerd.sock version
     ```
 
-=== "CRI-O"
+=== "CRI-O (Experimental)"
 
     ```bash
     crictl --runtime-endpoint unix:///run/crio/crio.sock version
@@ -73,7 +75,7 @@ Expected output (containerd example):
 ```
 Version:  0.1.0
 RuntimeName:  containerd
-RuntimeVersion:  2.0.7
+RuntimeVersion:  2.3.2
 RuntimeApiVersion:  v1
 ```
 
@@ -81,39 +83,35 @@ If errors occur, enable CRI support according to the runtime configuration docum
 
 #### Configure Cgroup Driver
 
-On both cgroup v1 and cgroup v2 hosts, the container runtime must use the **`cgroupfs` driver** so containers run under CraneSched-managed job cgroups (`/crane/`).
+Compute nodes running container jobs must use **host cgroup v2**, and the container runtime must use the **`cgroupfs` driver** so containers run under CraneSched-managed job cgroups (`/crane/`).
 
-When `Container.Enabled = true`, `craned` queries CRI `RuntimeConfig` at startup: it refuses to start if the runtime reports the `systemd` driver, and logs a warning while continuing if `RuntimeConfig` is unimplemented (for example on containerd 1.7), in which case operators must ensure `cgroupfs` is configured manually.
+When `Container.Enabled = true`, `craned` validates all three prerequisites at startup and refuses to start if any check fails:
+
+1. Host cgroup version must be **cgroup v2** (`CGROUP_V2`).
+2. Runtime name and version must be supported (`containerd >= 2.0.0`, or experimental `cri-o >= 1.30.0`).
+3. CRI `RuntimeConfig` must be implemented and explicitly report **`CGROUPFS`** (reporting `systemd`, omitting Linux config, or returning `UNIMPLEMENTED` all fail startup).
 
 === "containerd 2.x"
 
-    Ensure `SystemdCgroup = false` in `/etc/containerd/config.toml`:
+    Use containerd `config.toml` `version = 3` and ensure `SystemdCgroup = false` in `/etc/containerd/config.toml`:
 
     ```toml
+    version = 3
+
     [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
       SystemdCgroup = false
     ```
 
     Restart `containerd` after updating the configuration.
 
-=== "containerd 1.7"
+=== "CRI-O (Experimental)"
 
-    Ensure `SystemdCgroup = false` in `/etc/containerd/config.toml`:
-
-    ```toml
-    [plugins.'io.containerd.grpc.v1.cri'.containerd.runtimes.runc.options]
-      SystemdCgroup = false
-    ```
-
-    Restart `containerd` after updating the configuration.
-
-=== "CRI-O"
-
-    Configure `cgroup_manager` in `/etc/crio/crio.conf.d/10-cgroupfs.conf`:
+    Configure both `cgroup_manager` and `conmon_cgroup` in `/etc/crio/crio.conf.d/10-cgroupfs.conf`:
 
     ```toml
     [crio.runtime]
     cgroup_manager = "cgroupfs"
+    conmon_cgroup = "pod"
     ```
 
     Restart `crio` after updating the configuration.
@@ -125,32 +123,34 @@ CraneSched allows users to connect to their running container jobs from any node
 !!! warning
     Enabling remote connections may introduce security risks. Use firewalls and TLS certificates to restrict access.
 
-=== "containerd"
-    Generate the default containerd configuration (if none exists):
+=== "containerd 2.x"
+    Generate the default containerd 2.x (`version = 3`) configuration (if none exists):
 
     ```bash
     containerd config default
     ```
 
-    Find the following section in `/etc/containerd/config.toml`:
+    Find or update the following section in `/etc/containerd/config.toml` (in containerd 2.x `version = 3`, runtime and CDI settings use `io.containerd.cri.v1.runtime`, while streaming server and TLS settings remain under `io.containerd.grpc.v1.cri`):
 
     ```toml
+    version = 3
+
     [plugins.'io.containerd.grpc.v1.cri']
       disable_tcp_service = false       # Enable TCP service
       stream_server_address = '0.0.0.0' # Change to an address reachable within the cluster
       enable_tls_streaming = false      # Enable TLS if needed
 
-    # Configure TLS certificate paths as needed
-    [plugins.'io.containerd.grpc.v1.cri'.x509_key_pair_streaming]
-      tls_cert_file = ''
-      tls_key_file = ''
+      # Configure TLS certificate paths as needed
+      [plugins.'io.containerd.grpc.v1.cri'.x509_key_pair_streaming]
+        tls_cert_file = ''
+        tls_key_file = ''
     ```
 
     After configuration, restart the containerd service.
 
     Refer to the [containerd configuration guide](https://github.com/containerd/containerd/blob/main/docs/cri/config.md) for more details.
 
-=== "CRI-O"
+=== "CRI-O (Experimental)"
     This section is TBD.
 
 #### Enable GPU Support
@@ -190,12 +190,14 @@ The container runtime reads CDI Specs when creating containers and automatically
 
 #### Enable CDI Support
 
-=== "containerd"
+=== "containerd 2.x"
 
-    Edit `/etc/containerd/config.toml` to enable CDI and configure CDI Spec directories:
+    Edit `/etc/containerd/config.toml` (`version = 3`) to enable CDI and configure CDI Spec directories:
 
     ```toml
-    [plugins.'io.containerd.grpc.v1.cri']
+    version = 3
+
+    [plugins.'io.containerd.cri.v1.runtime']
       enable_cdi = true
       cdi_spec_dirs = ["/etc/cdi", "/var/run/cdi"]
     ```
@@ -206,7 +208,7 @@ The container runtime reads CDI Specs when creating containers and automatically
     systemctl restart containerd
     ```
 
-=== "CRI-O"
+=== "CRI-O (Experimental)"
 
     CRI-O enables CDI support by default since v1.23. No additional configuration is needed. CDI Specs are searched in `/etc/cdi` and `/var/run/cdi` by default.
 
@@ -544,6 +546,13 @@ BindFs implements user ID mapping mounts from host directories to containers, re
 | `BindfsBinary` | string | `bindfs` | Path to the bindfs executable |
 | `FusermountBinary` | string | `fusermount3` | Path to the fusermount executable (used to unmount FUSE filesystems) |
 | `MountBaseDir` | string | `/mnt/crane` | Base directory for BindFs mount points. Can be an absolute path or relative to `CraneBaseDir` |
+
+### Pod State Directory and Upgrade Notes
+
+- **Node-local private state directory**: Internal Pod state files (`pod.bin` and `pod.lock`) are stored in per-job directories under `<CraneBaseDir>/craned/pod/<job_id>/` (`0700` parent and per-job directories, `0600` files, owned by the `craned` service account). `craned` creates and secures the `<CraneBaseDir>/craned/pod/` parent directory on startup, and each job's `DAEMON` `csupervisor` exclusively manages creating, writing, and removing its `<job_id>/` directory. Keep `<CraneBaseDir>` (or at minimum `<CraneBaseDir>/craned/pod`) on a **node-local filesystem**—never on a cluster-shared filesystem—because paths are keyed only by `job_id` and multi-node container jobs would collide across nodes. Ensure every ancestor directory of `<CraneBaseDir>/craned/pod` is writable only by the `craned` service account or system administrators.
+- **Crash leftovers and `JobId` reuse**: Normal `DAEMON` Pod teardown removes `<CraneBaseDir>/craned/pod/<job_id>/` and its `pod.{bin,lock}` files. If `csupervisor` crashes or is `SIGKILL`ed before cleanup, leftover files may remain in `<CraneBaseDir>/craned/pod/<job_id>/`—the node continues operating and records the job failure, and `craned` does not perform automatic startup directory sweeps. Node admission rejects new allocations while an earlier execution of the same `JobId` is still active or cleaning; once a new execution passes node admission on that node, its `DAEMON` `csupervisor` verifies directory permissions and atomically replaces any leftover `pod.{bin,lock}` files (already-running containers do not depend on these files).
+- **User container logs unchanged**: User-visible container logs remain under `<cwd>/<job_id>.out/<step_id>.<node>.log` (owned by the job user) and remain readable through `ccon logs`.
+- **Upgrading**: Follow the general upgrade policy in [Cluster Configuration](./configuration/config.md#killwait): drain running container jobs before upgrading, and deploy `craned` and `csupervisor` from the same release (mixed versions are unsupported). There is no fallback reader for legacy `<cwd>/<job_id>.out/.<node>.bin` or `.<node>.lock` files from pre-release builds; any leftover dotfiles in user working directories are safely ignored.
 
 ## Image Management
 

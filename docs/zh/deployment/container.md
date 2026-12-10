@@ -6,16 +6,18 @@
 
 ### 容器运行时
 
-鹤思通过 CRI 接口与容器运行时交互，支持 **containerd** 和 **CRI-O** 等兼容 CRI 的运行时。
+鹤思通过 CRI 接口与容器运行时交互，以 **containerd** 为主推支持运行时，同时提供 **CRI-O** 的次选/实验支持。
 
-!!! warning "版本与 Cgroup 驱动要求"
-    容器运行时必须支持 **CRI v1 API** 并使用 **cgroupfs** 驱动（containerd 配置 `SystemdCgroup = false`，CRI-O 配置 `cgroup_manager = "cgroupfs"`），以确保容器归入鹤思管理的作业 cgroup（`/crane/`）。对于 containerd，要求版本 **≥ 1.7**（推荐 2.0+）。
+!!! warning "宿主机 Cgroup、运行时版本与 Cgroup 驱动要求"
+    - **宿主机 cgroup**：**仅支持 cgroup v2（统一层级）**。容器功能不支持 cgroup v1 或混合模式宿主机；启用 `Container.Enabled = true` 时，`craned` 在非 cgroup v2 节点上会直接拒绝启动。
+    - **CRI API 与 cgroup 驱动**：容器运行时必须支持 **CRI v1 API**，并在 CRI `RuntimeConfig` 中明确报告 **`cgroupfs`** 驱动（containerd 配置 `SystemdCgroup = false`；CRI-O 配置 `cgroup_manager = "cgroupfs"` 与 `conmon_cgroup = "pod"`），以确保容器归入鹤思管理的作业 cgroup（`/crane/`）。
+    - **运行时版本**：**containerd 要求 ≥ 2.0.0**（推荐 **2.3+ LTS**；1.7 已 EOL 且不再支持）；实验支持的 **CRI-O 要求 ≥ 1.30.0**（推荐 1.32+）。其他未声明支持的 CRI 运行时会在启动阶段被拒绝。
 
 #### 安装容器运行时
 
 === "containerd（推荐）"
 
-    我们推荐您参阅 [containerd 官方安装指南](https://github.com/containerd/containerd/blob/main/docs/getting-started.md) 以获取最新的安装步骤。
+    我们推荐您参阅 [containerd 官方安装指南](https://github.com/containerd/containerd/blob/main/docs/getting-started.md) 以获取最新的安装步骤（推荐安装 **2.3+ LTS**，最低要求 **2.0.0**）。
 
     部分 Linux 发行版可通过包管理器直接安装 containerd，但可能版本较旧，以下命令仅供参考：
 
@@ -29,9 +31,9 @@
     systemctl enable --now containerd
     ```
 
-=== "CRI-O"
+=== "CRI-O（实验支持）"
 
-    我们推荐您参阅 [CRI-O 官方安装指南](https://github.com/cri-o/cri-o/blob/main/install.md) 以获取最新的安装步骤。
+    我们推荐您参阅 [CRI-O 官方安装指南](https://github.com/cri-o/cri-o/blob/main/install.md) 以获取最新的安装步骤（最低要求 **1.30.0**，推荐 **1.32+**）。
 
     部分 Linux 发行版可通过包管理器直接安装 CRI-O，但可能版本较旧，以下命令仅供参考：
 
@@ -49,10 +51,10 @@
 
 容器运行时通过 UNIX 套接字暴露接口，大部分容器运行时在默认配置下已经启用 CRI 服务：
 
-| 运行时 | 默认套接字路径 |
-|:-------|:---------------|
-| containerd | `/run/containerd/containerd.sock` |
-| CRI-O | `/run/crio/crio.sock` |
+| 运行时 | 支持等级 | 最低 / 推荐版本 | 默认套接字路径 |
+|:-------|:---------|:----------------|:---------------|
+| containerd | 主推支持（推荐） | `≥ 2.0.0` / `2.3+ LTS` | `/run/containerd/containerd.sock` |
+| CRI-O | 次选（实验支持） | `≥ 1.30.0` / `1.32+` | `/run/crio/crio.sock` |
 
 使用 crictl 工具检查 CRI 接口状态：
 
@@ -62,7 +64,7 @@
     crictl --runtime-endpoint unix:///run/containerd/containerd.sock version
     ```
 
-=== "CRI-O"
+=== "CRI-O（实验支持）"
 
     ```bash
     crictl --runtime-endpoint unix:///run/crio/crio.sock version
@@ -73,7 +75,7 @@
 ```
 Version:  0.1.0
 RuntimeName:  containerd
-RuntimeVersion:  2.0.7
+RuntimeVersion:  2.3.2
 RuntimeApiVersion:  v1
 ```
 
@@ -81,39 +83,35 @@ RuntimeApiVersion:  v1
 
 #### 配置 Cgroup 驱动
 
-无论宿主机使用 cgroup v1 还是 cgroup v2，容器运行时都必须配置为 **`cgroupfs` 驱动**，以确保容器归入鹤思管理的作业 cgroup（`/crane/`）。
+运行容器作业的计算节点必须启用**宿主机 cgroup v2**，且容器运行时必须配置为 **`cgroupfs` 驱动**，以确保容器归入鹤思管理的作业 cgroup（`/crane/`）。
 
-启用 `Container.Enabled = true` 时，`craned` 会在启动阶段调用 CRI `RuntimeConfig` 检查 cgroup 驱动：若运行时报告 `systemd` 驱动，`craned` 会直接拒绝启动；若运行时未实现 `RuntimeConfig`（例如 containerd 1.7），`craned` 会打印告警并继续启动，请运维人员自行确认已配置为 `cgroupfs`。
+启用 `Container.Enabled = true` 时，`craned` 会在启动阶段强制校验以下三项，任一项不满足都会拒绝启动：
+
+1. 宿主机 cgroup 版本必须为 **cgroup v2**（`CGROUP_V2`）。
+2. 运行时名称与版本满足要求（`containerd ≥ 2.0.0`，或实验支持的 `cri-o ≥ 1.30.0`）。
+3. 运行时必须实现 CRI `RuntimeConfig` 并明确返回 **`CGROUPFS`**（返回 `systemd`、省略 Linux 配置或返回 `UNIMPLEMENTED` 均会启动失败）。
 
 === "containerd 2.x"
 
-    在 `/etc/containerd/config.toml` 中确认 `SystemdCgroup = false`：
+    使用 containerd `config.toml` 的 `version = 3` 格式，在 `/etc/containerd/config.toml` 中确认 `SystemdCgroup = false`：
 
     ```toml
+    version = 3
+
     [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
       SystemdCgroup = false
     ```
 
     修改后重启 `containerd` 服务。
 
-=== "containerd 1.7"
+=== "CRI-O（实验支持）"
 
-    在 `/etc/containerd/config.toml` 中确认 `SystemdCgroup = false`：
-
-    ```toml
-    [plugins.'io.containerd.grpc.v1.cri'.containerd.runtimes.runc.options]
-      SystemdCgroup = false
-    ```
-
-    修改后重启 `containerd` 服务。
-
-=== "CRI-O"
-
-    在 `/etc/crio/crio.conf.d/10-cgroupfs.conf` 中设置：
+    在 `/etc/crio/crio.conf.d/10-cgroupfs.conf` 中同时设置 `cgroup_manager` 与 `conmon_cgroup`：
 
     ```toml
     [crio.runtime]
     cgroup_manager = "cgroupfs"
+    conmon_cgroup = "pod"
     ```
 
     修改后重启 `crio` 服务。
@@ -125,32 +123,34 @@ RuntimeApiVersion:  v1
 !!! warning
     启用远程连接可能带来安全风险。建议通过防火墙和 TLS 证书限制访问。
 
-=== "containerd"
-    生成 Containerd 默认配置（如当前无配置）：
-   
+=== "containerd 2.x"
+    生成 containerd 2.x（`version = 3`）默认配置（如当前无配置）：
+
     ```bash
     containerd config default
     ```
 
-    找到 `/etc/containerd/config.toml` 中的以下部分：
-    
+    在 `/etc/containerd/config.toml` 中找到或修改以下部分（containerd 2.x 的 `version = 3` 配置中，runtime 与 CDI 选项位于 `io.containerd.cri.v1.runtime`，而 streaming 服务与 TLS 证书选项仍位于 `io.containerd.grpc.v1.cri`）：
+
     ```toml
+    version = 3
+
     [plugins.'io.containerd.grpc.v1.cri']
       disable_tcp_service = false       # 启用 TCP 服务
       stream_server_address = '0.0.0.0' # 修改为集群内可访问的地址
       enable_tls_streaming = false      # 根据需要启用 TLS
 
-    # 根据情况配置 TLS 证书路径
-    [plugins.'io.containerd.grpc.v1.cri'.x509_key_pair_streaming]
-      tls_cert_file = ''
-      tls_key_file = ''
+      # 根据情况配置 TLS 证书路径
+      [plugins.'io.containerd.grpc.v1.cri'.x509_key_pair_streaming]
+        tls_cert_file = ''
+        tls_key_file = ''
     ```
 
     配置完毕后，请重启 containerd 服务。
-    
+
     请参考 [Containerd 配置指南](https://github.com/containerd/containerd/blob/main/docs/cri/config.md) 获取更多细节。
 
-=== "CRI-O"
+=== "CRI-O（实验支持）"
     此部分内容待补充。
 
 
@@ -294,12 +294,14 @@ RuntimeApiVersion:  v1
 
 #### 启用 CDI 支持
 
-=== "containerd"
+=== "containerd 2.x"
 
-    编辑 `/etc/containerd/config.toml`，启用 CDI 并配置 CDI Spec 目录：
+    编辑 `/etc/containerd/config.toml`（`version = 3`），启用 CDI 并配置 CDI Spec 目录：
 
     ```toml
-    [plugins.'io.containerd.grpc.v1.cri']
+    version = 3
+
+    [plugins.'io.containerd.cri.v1.runtime']
       enable_cdi = true
       cdi_spec_dirs = ["/etc/cdi", "/var/run/cdi"]
     ```
@@ -310,7 +312,7 @@ RuntimeApiVersion:  v1
     systemctl restart containerd
     ```
 
-=== "CRI-O"
+=== "CRI-O（实验支持）"
 
     CRI-O 自 v1.23 起默认启用 CDI 支持，无需额外配置。CDI Spec 默认搜索 `/etc/cdi` 和 `/var/run/cdi` 目录。
 
@@ -542,6 +544,13 @@ BindFs 用于实现宿主机目录到容器内的用户 ID 映射挂载，解决
 | `BindfsBinary` | string | `bindfs` | bindfs 可执行文件路径 |
 | `FusermountBinary` | string | `fusermount3` | fusermount 可执行文件路径（用于卸载 FUSE 文件系统） |
 | `MountBaseDir` | string | `/mnt/crane` | BindFs 挂载点的基础目录。可以是绝对路径，或相对于 `CraneBaseDir` 的相对路径 |
+
+### Pod 状态目录与升级说明
+
+- **节点本地私有状态目录**：Pod 内部状态文件（`pod.bin` 与 `pod.lock`）按作业保存在 `<CraneBaseDir>/craned/pod/<job_id>/`（父目录与作业子目录权限均为 `0700`、文件权限 `0600`，归 `craned` 服务账号所有）。`craned` 仅在启动时预创建并加固 `<CraneBaseDir>/craned/pod/` 父目录，各作业 `<job_id>/` 目录的创建、写入与清理均由该作业的 `DAEMON` `csupervisor` 独占管理。`<CraneBaseDir>`（至少 `<CraneBaseDir>/craned/pod`）必须位于各计算节点的**本地可信文件系统**，切勿放在跨节点共享文件系统上——路径仅包含 `job_id`，共享目录会导致多节点容器作业在不同节点间互相冲突。同时须确保其上级路径仅允许服务账号或系统管理员修改。
+- **崩溃残留与 `JobId` 复用边界**：正常 `DAEMON` Pod 退出会删除 `<CraneBaseDir>/craned/pod/<job_id>/` 及其中 `pod.{bin,lock}` 文件。若 `csupervisor` 异常崩溃或被强杀，状态目录或文件可能残留在 `<CraneBaseDir>/craned/pod/<job_id>/` 中；节点会继续正常运行并登记作业失败，`craned` 不执行启动期全目录清扫。同节点存在活跃或正在清理的同 `JobId` 分配时，节点准入会直接拒绝重复分配；新执行通过节点准入后，新 `DAEMON` `csupervisor` 会核验目录权限并原子替换前次异常遗留的 `pod.{bin,lock}`（已运行的容器不依赖这两个文件）。
+- **用户日志保持不变**：用户可见的容器日志仍位于 `<cwd>/<job_id>.out/<step_id>.<node>.log`（归作业用户所有），可继续通过 `ccon logs` 查看。
+- **升级要求**：遵循[集群配置](./configuration/config.md#killwait)中的通用升级约定：升级前应排空正在运行的容器作业，并保持 `craned` 与 `csupervisor` 使用同一版本部署（不支持新旧版本混用）。新版本不再回退读取早期开发版本遗留在用户工作目录 `<cwd>/<job_id>.out/` 中的旧 `.<node>.bin` / `.<node>.lock` 文件，残留点文件会被忽略。
 
 ## 镜像管理
 
