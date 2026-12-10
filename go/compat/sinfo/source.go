@@ -158,6 +158,9 @@ func adaptSnapshot(reply *protos.QueryClusterInfoReply, q query) (*snapshot, err
 		}
 		n.State = nodeState{Base: "idle", NoRespond: !detail.Responding, Drain: detail.ControlState == protos.CranedControlState_CRANE_DRAIN}
 		switch {
+		case detail.ResourceState == protos.CranedResourceState_CRANE_FUTURE:
+			// An unmapped FUTURE node has no daemon that could respond.
+			n.State.Base, n.State.NoRespond = "future", false
 		case !detail.Responding && !detail.HasRegistered:
 			n.State.Base = "unknown"
 		case !detail.Responding:

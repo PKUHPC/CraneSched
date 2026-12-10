@@ -34,6 +34,7 @@ namespace Craned {
 inline constexpr uint64_t kEvSigChldResendMs = 500;
 constexpr uint64_t kCtldClientTimeoutSec = 30;
 constexpr int64_t kCranedRpcTimeoutSeconds = 5;
+constexpr uint64_t kFutureConfigRetryIntervalSec = 2;
 
 using ::Craned::Common::CgroupInterface;
 using ::Craned::Common::CgroupManager;
@@ -66,6 +67,7 @@ struct StepStatusChangeQueueElem {
   std::chrono::steady_clock::time_point enqueue_steady_time{};
   int64_t enqueue_ts_ms{};
   int64_t queue_len_at_enqueue{};
+  CranedId craned_id;
 };
 
 struct JobInfoOfUid {
@@ -206,10 +208,14 @@ struct Config {
   CranedId CranedIdOfThisNode;
   uint32_t CpuAffinityMaskBytes{};
 
+  // Set by -F/--future: this craned registers as a FUTURE node whose
+  // identity and resources are assigned by CraneCtld through Configure.
+  bool FutureMode{false};
+  std::string FutureFeature;
+
   std::set<CranedId> NodeList;
   std::unordered_map<std::string, CranedId> NodeHostnameToCranedId;
   std::unordered_map<CranedId, std::string> CranedIdToNodeHostname;
-  std::unordered_map<CranedId, std::string> CranedIdToNodeAddr;
 
   struct CranedMeta {
     SystemRelInfo SysInfo;

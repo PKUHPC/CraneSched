@@ -169,7 +169,7 @@ TEST_F(CtldClientShutdownTest, IgnoresConnectionAndHeartbeatEventsAfterStop) {
   machine.StopRegistration();
 
   machine.EvGrpcConnected();
-  machine.EvPingFailed();
+  machine.EvPingReply(false, "stopped-session");
   g_thread_pool->wait();
 
   EXPECT_EQ(configuration_requests, 0);
@@ -193,6 +193,7 @@ TEST_P(CtldClientReconnectTest, ReconnectsAfterLateHeartbeatFailure) {
   CtldClientStateMachine machine;
   machine.SetActionRequestConfigCb(
       [&](const RegToken& token) { requests.push_back(token); });
+  const std::string old_session_id = "first-session";
 
   // Deliver the old heartbeat once during the second connection. Each
   // registration must finish with the token the controller first received.
@@ -200,7 +201,7 @@ TEST_P(CtldClientReconnectTest, ReconnectsAfterLateHeartbeatFailure) {
                                    std::optional<LatePingAt> late_ping) {
     auto deliver_late_ping = [&](LatePingAt phase) {
       if (late_ping == phase) {
-        machine.EvPingFailed();
+        machine.EvPingReply(false, old_session_id);
         g_thread_pool->wait();
       }
     };
@@ -208,17 +209,19 @@ TEST_P(CtldClientReconnectTest, ReconnectsAfterLateHeartbeatFailure) {
     crane::grpc::ConfigureCranedRequest configuration;
     configuration.set_ok(true);
     *configuration.mutable_token() = token;
+    configuration.set_session_id(requests.size() == 1 ? old_session_id
+                                                      : "second-session");
     ASSERT_TRUE(machine.EvRecvConfigFromCtld(configuration));
 
     deliver_late_ping(LatePingAt::Configuring);
     ASSERT_TRUE(machine.EvConfigurationDone(
-        token, std::set<job_id_t>{},
+        token, configuration.session_id(), std::set<job_id_t>{},
         std::unordered_map<job_id_t, std::set<step_id_t>>{}));
 
     deliver_late_ping(LatePingAt::Registering);
     crane::grpc::CranedRegisterReply reply;
     reply.set_ok(true);
-    ASSERT_TRUE(machine.EvGetRegisterReply(reply, token));
+    ASSERT_TRUE(machine.EvGetRegisterReply(reply, machine.GetSession()));
     ASSERT_TRUE(machine.IsReadyNow());
   };
 
@@ -230,7 +233,8 @@ TEST_P(CtldClientReconnectTest, ReconnectsAfterLateHeartbeatFailure) {
 
   g_ctld_client->StopPingCtld();
   machine.EvGrpcConnectionFailed();
-  if (GetParam() == LatePingAt::Disconnected) machine.EvPingFailed();
+  if (GetParam() == LatePingAt::Disconnected)
+    machine.EvPingReply(false, old_session_id);
   g_thread_pool->wait();
   ASSERT_EQ(requests.size(), 1);
 
@@ -242,7 +246,7 @@ TEST_P(CtldClientReconnectTest, ReconnectsAfterLateHeartbeatFailure) {
   ASSERT_EQ(requests.size(), 2);
 
   // A heartbeat failure for the current, registered node starts recovery.
-  machine.EvPingFailed();
+  machine.EvPingReply(false, machine.GetSession().session_id);
   g_thread_pool->wait();
   EXPECT_FALSE(machine.IsReadyNow());
   EXPECT_EQ(requests.size(), 3);
@@ -263,22 +267,27 @@ TEST_F(CtldClientShutdownTest,
   ASSERT_NO_FATAL_FAILURE(StartRegistrationClient());
   CtldClientStateMachine machine;
   RegToken token;
+  uint32_t session_number = 0;
+  std::string session_id;
   machine.SetActionRequestConfigCb([&](const RegToken& t) { token = t; });
   auto begin_registration = [&] {
     machine.EvGrpcConnected();
     g_thread_pool->wait();
+    session_id = fmt::format("session-{}", ++session_number);
     crane::grpc::ConfigureCranedRequest configuration;
     configuration.set_ok(true);
     *configuration.mutable_token() = token;
+    configuration.set_session_id(session_id);
     return machine.EvRecvConfigFromCtld(configuration) &&
            machine.EvConfigurationDone(
-               token, std::set<job_id_t>{},
+               token, session_id, std::set<job_id_t>{},
                std::unordered_map<job_id_t, std::set<step_id_t>>{});
   };
   crane::grpc::CranedRegisterReply reply;
   reply.set_ok(true);
   ASSERT_TRUE(begin_registration());
-  ASSERT_TRUE(machine.EvGetRegisterReply(reply, token));
+  const std::string old_session_id = session_id;
+  ASSERT_TRUE(machine.EvGetRegisterReply(reply, machine.GetSession()));
 
   // An old RPC is already in flight. Schedule the registration reply after
   // its failure event releases the state-machine lock but before it returns
@@ -288,8 +297,8 @@ TEST_F(CtldClientShutdownTest,
     g_ctld_client->StopPingCtld();
     machine.EvGrpcConnectionFailed();
     EXPECT_TRUE(begin_registration());
-    machine.EvPingFailed();
-    registered_again = machine.EvGetRegisterReply(reply, token);
+    machine.EvPingReply(false, old_session_id);
+    registered_again = machine.EvGetRegisterReply(reply, machine.GetSession());
     return false;
   });
   ASSERT_TRUE(registered_again);
@@ -330,22 +339,26 @@ TEST_F(CtldClientShutdownTest, IgnoresLateEventsInEachHandshakeState) {
     crane::grpc::ConfigureCranedRequest configuration;
     configuration.set_ok(true);
     *configuration.mutable_token() = token;
+    configuration.set_session_id("handshake-session");
     std::set<job_id_t> lost_jobs;
     std::unordered_map<job_id_t, std::set<step_id_t>> lost_steps;
     if (phase >= Configuring)
       ASSERT_TRUE(machine.EvRecvConfigFromCtld(configuration));
+    const auto session = machine.GetSession();
     if (phase == Registering) {
-      ASSERT_TRUE(machine.EvConfigurationDone(token, lost_jobs, lost_steps));
+      ASSERT_TRUE(machine.EvConfigurationDone(token, session.session_id,
+                                              lost_jobs, lost_steps));
     }
     g_thread_pool->wait();
 
     machine.StopRegistration();
     TriggerExpiredTimeout(machine);
     EXPECT_FALSE(machine.EvRecvConfigFromCtld(configuration));
-    EXPECT_FALSE(machine.EvConfigurationDone(token, lost_jobs, lost_steps));
+    EXPECT_FALSE(machine.EvConfigurationDone(token, session.session_id,
+                                             lost_jobs, lost_steps));
     crane::grpc::CranedRegisterReply reply;
     reply.set_ok(true);
-    EXPECT_FALSE(machine.EvGetRegisterReply(reply, token));
+    EXPECT_FALSE(machine.EvGetRegisterReply(reply, session));
     g_thread_pool->wait();
 
     EXPECT_EQ(configuration_requests, 1);

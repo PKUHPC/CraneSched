@@ -52,6 +52,7 @@ Reason=Priority
 | `License` | 许可证不足 | 作业请求的许可证资源当前数量不足 |
 | `Resource` | 资源不足 | 集群当前没有足够的资源（CPU、内存、GPU等）满足作业需求 |
 | `Resource Reserved` | 资源已被预留 | 作业需要的资源在未来时间段已被其他预留占用 |
+| `Node Future` | 等待节点映射 | 作业需要的 FUTURE 占位节点尚未映射实机，节点接入后自动调度 |
 | `Priority` | 优先级不足 | 作业优先级低于其他排队作业，或达到并发作业数限制 |
 
 对于 `ReservationDeleted`，可通过 `ccontrol release <job_id>` 让作业使用普通分区资源参与调度。所有者或管理员可以解除 hold；如果此前已有管理员 hold，则仍需管理员解除。在 hold 被修改或解除前，原因保持为 `ReservationDeleted`，此前设置的限时 hold 不会自动解除它。

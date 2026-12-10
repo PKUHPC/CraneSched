@@ -400,6 +400,8 @@ class SchedulerAlgo {
     const CranedId craned_id;
     const ResourceView res_total;
     const bool available;
+    // An unmapped FUTURE node becomes available once a machine joins it.
+    const bool unmapped_future;
     ResourceView res_avail;
     ResourceInNodeV3 res_avail_v3;
     AffinityManager affinity_manager;
@@ -435,10 +437,11 @@ class SchedulerAlgo {
         qos_job_map;
 
     NodeState(const CranedId& craned_id, const ResourceInNodeV3& res_total,
-              bool available)
+              bool available, bool unmapped_future = false)
         : craned_id(craned_id),
           res_total(res_total.ToResourceView()),
           available(available),
+          unmapped_future(unmapped_future),
           res_avail(res_total.ToResourceView()),
           res_avail_v3(res_total) {}
 
@@ -1321,6 +1324,8 @@ class JobScheduler {
 
   bool Init();
 
+  void Shutdown();
+
   /// \return The future is set to an error code if job submission failed.
   /// Otherwise, it is set to newly allocated job id.
   std::future<CraneExpected<job_id_t>> SubmitJobAsync(
@@ -1413,6 +1418,9 @@ class JobScheduler {
   void InitMissingJobAffinitiesAsync(
       const CranedId& craned_id,
       std::shared_ptr<const CpuNumaMap> cpu_numa_map);
+
+  // Nodes required by the nodelist of pending jobs.
+  std::unordered_set<CranedId> GetPendingJobIncludedNodes();
 
   void TerminateStepsOnOtherNodes(
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
@@ -1558,7 +1566,8 @@ class JobScheduler {
   }
 
   static CraneExpected<void> HandleUnsetOptionalInJobToCtld(JobInCtld* job);
-  static CraneExpectedRich<void> AcquireJobAttributes(JobInCtld* job);
+  static CraneExpectedRich<void> AcquireJobAttributes(JobInCtld* job,
+                                                      bool is_recovery = false);
   static CraneExpectedRich<void> CheckJobValidity(JobInCtld* job,
                                                   bool recovering = false);
 
@@ -1566,7 +1575,8 @@ class JobScheduler {
   static bool RecoverJobSteps(
       JobInCtld& job, std::vector<crane::grpc::StepInEmbeddedDb>& records,
       std::vector<step_db_id_t>& rejected);
-  static CraneExpected<void> AcquireStepAttributes(StepInCtld* step);
+  static CraneExpected<void> AcquireStepAttributes(StepInCtld* step,
+                                                   bool is_recovery = false);
   static CraneExpected<void> CheckStepValidity(StepInCtld* step);
 
   // Pre-submit checks (compile-time capability, feature flags, etc.).
@@ -1684,7 +1694,7 @@ class JobScheduler {
   CraneErrCode SetHoldForJobInRamAndDb_(job_id_t job_id, bool hold,
                                         bool by_admin, bool from_timer = false);
 
-  std::expected<void, std::string> CreateResv_(
+  CraneExpectedRich<void> CreateResv_(
       const crane::grpc::CreateReservationRequest& request);
 
   CraneExpectedRich<void> DeleteResvMeta_(

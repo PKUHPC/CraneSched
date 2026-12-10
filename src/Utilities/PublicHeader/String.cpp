@@ -24,7 +24,7 @@
 #include <pthread.h>
 
 #include <cstddef>
-#include <regex>
+#include <limits>
 
 #include "crane/Logger.h"
 namespace util {
@@ -63,20 +63,40 @@ std::string ReadableMemory(uint64_t memory_bytes) {
 }
 
 CraneExpected<uint64_t> ParseMemory(const std::string &mem) {
-  std::regex mem_regex(R"((\d+)([KMBG]))");
-  std::smatch mem_group;
-  if (!std::regex_search(mem, mem_group, mem_regex)) {
+  static const LazyRE2 mem_regex = {R"((\d+)([KMBGT]))"};
+  std::string num_str, unit;
+  // Search rather than full-match, as this parser always did, so that forms
+  // like "1GB" keep their meaning.
+  if (!RE2::PartialMatch(mem, *mem_regex, &num_str, &unit))
     return std::unexpected{CraneErrCode::ERR_INVALID_MEM_FORMAT};
-  }
-  uint64_t memory_bytes = std::stoul(mem_group[1]);
-  if (mem_group[2] == "K")
-    memory_bytes *= 1024;
-  else if (mem_group[2] == "M")
-    memory_bytes *= 1024 * 1024;
-  else if (mem_group[2] == "G")
-    memory_bytes *= 1024 * 1024 * 1024;
 
-  return memory_bytes;
+  uint64_t size = 0;
+  std::from_chars_result parsed =
+      std::from_chars(num_str.data(), num_str.data() + num_str.size(), size);
+  if (parsed.ec != std::errc())
+    return std::unexpected{CraneErrCode::ERR_INVALID_MEM_FORMAT};
+
+  uint64_t multiplier = 1;
+  switch (unit[0]) {
+  case 'K':
+    multiplier = 1024;
+    break;
+  case 'M':
+    multiplier = 1024 * 1024;
+    break;
+  case 'G':
+    multiplier = 1024 * 1024 * 1024;
+    break;
+  case 'T':
+    multiplier = 1024ULL * 1024 * 1024 * 1024;
+    break;
+  }
+
+  // Reject values that do not fit instead of wrapping around.
+  if (size > std::numeric_limits<uint64_t>::max() / multiplier)
+    return std::unexpected{CraneErrCode::ERR_INVALID_MEM_FORMAT};
+
+  return size * multiplier;
 }
 
 std::optional<uint64_t> ParseMemStringAsByte(const std::string &mem) {
@@ -197,6 +217,14 @@ bool ParseNodeList(const std::string &node_str,
 std::string ShortHostname(const std::string &hostname) {
   const auto dot_pos = hostname.find('.');
   return dot_pos == std::string::npos ? hostname : hostname.substr(0, dot_pos);
+}
+
+std::string TlsHostname(const std::string &hostname,
+                        const std::string &domain_suffix) {
+  if (!hostname.empty() && hostname.find('.') == std::string::npos &&
+      !domain_suffix.empty())
+    return fmt::format("{}.{}", hostname, domain_suffix);
+  return hostname;
 }
 
 bool ParseHostList(const std::string &host_str,
@@ -333,7 +361,11 @@ bool HostNameListToStr_(std::list<std::string> &host_list,
         first_str = last_str = num_str;
         continue;
       }
-      if (num == last + 1) {  // update the tail
+      // A range is expanded with the width of its head, so a zero-padded
+      // number of a different width must not be merged into it.
+      if (num == last + 1 &&
+          (num_str.front() != '0' ||
+           num_str.length() == first_str.length())) {  // update the tail
         last++;
         last_str = num_str;
       } else {

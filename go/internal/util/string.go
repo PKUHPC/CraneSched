@@ -128,7 +128,7 @@ func ParsePluginConfig(configFilePath string) (*PluginConfig, error) {
 }
 
 func ParseMemStringAsByte(mem string) (uint64, error) {
-	re := regexp.MustCompile(`^([0-9]+(\.?[0-9]*))([MmGgKkB]?)$`)
+	re := regexp.MustCompile(`^([0-9]+(\.?[0-9]*))([MmGgTtKkB]?)$`)
 	result := re.FindAllStringSubmatch(mem, -1)
 	if result == nil || len(result) != 1 {
 		return 0, fmt.Errorf("invalid memory format")
@@ -142,6 +142,8 @@ func ParseMemStringAsByte(mem string) (uint64, error) {
 		return uint64(1024 * 1024 * sz), nil
 	case "G", "g":
 		return uint64(1024 * 1024 * 1024 * sz), nil
+	case "T", "t":
+		return uint64(1024 * 1024 * 1024 * 1024 * sz), nil
 	case "K", "k":
 		return uint64(1024 * sz), nil
 	case "B":
@@ -1326,7 +1328,9 @@ func HostNameListToStr_(hostList []string) ([]string, bool) {
 			if first == -1 {
 				first, last = num, num
 				firstStr, lastStr = numStr, numStr
-			} else if num == last+1 {
+			} else if num == last+1 && (numStr[0] != '0' || len(numStr) == len(firstStr)) {
+				// A range is expanded with the width of its head, so a zero-padded
+				// number of a different width must not be merged into it.
 				last = num
 				lastStr = numStr
 			} else {
@@ -1413,10 +1417,11 @@ func RemoveBracketsWithoutDashOrComma(input string) string {
 		} else {
 			leftBracketPos = rightBracketPos + 1
 		}
-		leftBracketPos = strings.Index(output[leftBracketPos:], "[")
-		if leftBracketPos != -1 {
-			leftBracketPos += leftBracketPos
+		nextBracketPos := strings.Index(output[leftBracketPos:], "[")
+		if nextBracketPos == -1 {
+			break
 		}
+		leftBracketPos += nextBracketPos
 	}
 	return output
 }
