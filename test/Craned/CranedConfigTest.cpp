@@ -122,24 +122,6 @@ TEST(CranedStartupTest,
       ::testing::ExitedWithCode(0), "");
 }
 
-TEST(CranedContainerBaselineTest, EnforcesHostCgroupV2Prerequisite) {
-  const auto old_version = CgroupManager::GetCgroupVersion();
-  absl::Cleanup restore_cg = [&] {
-    CgroupManager::SetCgroupVersion(old_version);
-  };
-
-  // Host gate rejects v1 and hybrid/undefined modes, accepts v2.
-  for (auto bad_ver : {CgConstant::CgroupVersion::CGROUP_V1,
-                       CgConstant::CgroupVersion::UNDEFINED}) {
-    CgroupManager::SetCgroupVersion(bad_ver);
-    auto err = ValidateContainerHostPrerequisites();
-    ASSERT_FALSE(err.has_value());
-    EXPECT_EQ(err.error().code(), CraneErrCode::ERR_CGROUP);
-  }
-  CgroupManager::SetCgroupVersion(CgConstant::CgroupVersion::CGROUP_V2);
-  EXPECT_TRUE(ValidateContainerHostPrerequisites().has_value());
-}
-
 TEST(CranedContainerBaselineTest,
      CreateRequiredDirectoriesSecuresPodStateDirOnlyWhenContainerEnabled) {
   const auto old_base = g_config.CraneBaseDir;

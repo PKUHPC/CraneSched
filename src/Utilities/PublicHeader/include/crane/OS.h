@@ -199,6 +199,29 @@ bool CreateFolders(std::string const& p);
 std::expected<void, std::error_code> EnsureServiceDirectory(
     const std::filesystem::path& path, mode_t permissions);
 
+// Open a directory relative to parent_fd without following symlinks and verify
+// it is owned by the current effective UID (and has no group/other mode bits
+// when require_private_mode is true). Caller owns the returned fd.
+std::expected<int, std::error_code> OpenServiceDirectoryFd(
+    int parent_fd, const char* path, bool require_private_mode = true);
+
+// Atomically publish a 0600 regular file inside an already-verified directory
+// fd via openat(O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC) + fchmod + renameat.
+// file_name must be a single path component; dir_path is used only for
+// diagnostics.
+std::expected<void, std::string> WritePrivateFileAt(
+    int dir_fd, const std::filesystem::path& dir_path, const char* file_name,
+    std::string_view content);
+
+// Read a regular file inside an already-verified directory fd without blocking
+// on non-regular entries or following symlinks, verifying ownership (geteuid),
+// private permissions (mode & 0077 == 0), and maximum byte size. Returns
+// std::nullopt when the entry does not exist. file_name must be a single path
+// component; dir_path is used only for diagnostics.
+std::expected<std::optional<std::string>, std::string> ReadPrivateFileAt(
+    int dir_fd, const std::filesystem::path& dir_path, const char* file_name,
+    size_t max_bytes);
+
 bool CreateFoldersForFile(std::string const& p);
 
 bool CreateFoldersForFileEx(const std::filesystem::path& file_path, uid_t owner,

@@ -330,6 +330,30 @@ CraneExpectedRich<void> CriClient::CheckCgroupDriver() const {
   return {};
 }
 
+CraneExpectedRich<void> CriClient::CheckRuntimeCompatibility() const {
+  auto runtime_version = GetVersion();
+  if (!runtime_version.has_value()) {
+    return std::unexpected(runtime_version.error());
+  }
+
+  CRANE_INFO("CRI runtime detected: name={}, version={}, api_version={}",
+             runtime_version->runtime_name(),
+             runtime_version->runtime_version(),
+             runtime_version->runtime_api_version());
+  if (auto ver_ok = CheckRuntimeVersion(runtime_version->runtime_name(),
+                                        runtime_version->runtime_version());
+      !ver_ok.has_value()) {
+    return std::unexpected(ver_ok.error());
+  }
+  if (absl::AsciiStrToLower(absl::StripAsciiWhitespace(
+          runtime_version->runtime_name())) == "cri-o") {
+    CRANE_WARN(
+        "CRI-O support is experimental; ensure cgroup_manager = \"cgroupfs\" "
+        "and conmon_cgroup = \"pod\" are configured.");
+  }
+  return CheckCgroupDriver();
+}
+
 void CriClient::RuntimeConfig() const {
   auto cg = GetCgroupDriver();
   if (!cg.has_value()) {

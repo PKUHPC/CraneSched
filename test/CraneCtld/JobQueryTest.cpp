@@ -1553,6 +1553,9 @@ class InteractiveStepCompletionTest : public ::testing::Test {
     auto loop = uvw::loop::create();
     auto& scheduler = *g_job_scheduler;
     scheduler.m_submit_step_async_handle_ = loop->resource<uvw::async_handle>();
+    absl::Cleanup reset_async_handle = [&] {
+      scheduler.m_submit_step_async_handle_.reset();
+    };
     scheduler.m_submit_step_async_handle_->on<uvw::async_event>(
         [&](const auto&, auto&) { scheduler.CleanStepSubmitQueueCb_(); });
     auto stop = loop->resource<uvw::async_handle>();
