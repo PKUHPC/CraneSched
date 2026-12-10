@@ -1604,24 +1604,23 @@ CraneErrCode ProcInstance::SetChildProcEnv_() const {
 std::vector<std::string> ProcInstance::GetChildProcExecArgv_() const {
   std::vector<std::string> argv;
   argv.emplace_back("/bin/bash");
-  if (GetParentStep().get_user_env()) {
+  const auto& step = GetParentStep();
+  if (step.get_user_env()) {
     // Use --login to load user's shell settings
     argv.emplace_back("--login");
   }
   argv.emplace_back("-c");
-
-  const auto& step = GetParentStep();
-  if (step.has_batch_meta() && !step.batch_meta().arguments().empty()) {
-    // Let the kernel interpret the original shebang. Positional arguments stay
-    // separate even when the login shell is required to load the environment.
-    argv.emplace_back("exec \"$@\"");
-    argv.emplace_back("bash");
-    argv.emplace_back(m_parent_step_inst_->script_path.value().string());
-    for (const auto& arg : step.batch_meta().arguments()) argv.push_back(arg);
-  } else {
-    argv.push_back(m_executable_);
+  // Let the kernel interpret the original shebang (with bash falling back for
+  // shebang-less scripts) while passing the script path and positional
+  // arguments verbatim even when --login is required.
+  argv.emplace_back("\"$@\"");
+  argv.emplace_back("/bin/bash");
+  argv.emplace_back(m_parent_step_inst_->script_path.value().string());
+  if (step.has_batch_meta()) {
+    for (const auto& arg : step.batch_meta().arguments()) {
+      argv.push_back(arg);
+    }
   }
-
   return argv;
 }
 
@@ -2799,15 +2798,6 @@ CraneErrCode ProcInstance::Prepare() {
     m_meta_->parsed_input_file_pattern =
         ParseFilePathPattern_(GetParentStep().io_meta().input_file_pattern(),
                               GetParentStep().cwd(), false, nullptr);
-  }
-
-  // If interpreter is not set, let system decide.
-  m_executable_ = m_parent_step_inst_->script_path.value().string();
-  if (m_parent_step_inst_->IsBatch() &&
-      !GetParentStep().batch_meta().interpreter().empty()) {
-    m_executable_ =
-        fmt::format("{} {}", GetParentStep().batch_meta().interpreter(),
-                    m_parent_step_inst_->script_path.value().string());
   }
 
   return CraneErrCode::SUCCESS;
