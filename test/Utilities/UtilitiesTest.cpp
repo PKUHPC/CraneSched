@@ -22,8 +22,11 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
+#include <atomic>
+#include <barrier>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -503,5 +506,163 @@ TEST_F(FilePermissionsTest, TrailingSlashDoesNotFollowLinkedDirectory) {
   auto result = util::os::EnsureServiceDirectory(link.string() + "/", 0700);
   ASSERT_FALSE(result);
   Check(target, 0777);
+}
+
+class CreateFoldersForFileExTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    old_umask_ = umask(0);
+    std::string pattern = "/tmp/crane-create-folders-XXXXXX";
+    ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+    root_ = pattern;
+    ASSERT_EQ(chmod(root_.c_str(), 0755), 0);
+  }
+
+  void TearDown() override {
+    umask(old_umask_);
+    if (!root_.empty()) {
+      std::error_code ec;
+      for (const auto& entry :
+           std::filesystem::recursive_directory_iterator(root_, ec)) {
+        if (entry.is_directory(ec)) {
+          chmod(entry.path().c_str(), 0755);
+        }
+      }
+      chmod(root_.c_str(), 0755);
+      std::filesystem::remove_all(root_, ec);
+    }
+  }
+
+  void CheckDir(const std::filesystem::path& path, mode_t permissions,
+                uid_t owner, gid_t group) {
+    struct stat st{};
+    ASSERT_EQ(lstat(path.c_str(), &st), 0) << path;
+    EXPECT_TRUE(S_ISDIR(st.st_mode)) << path;
+    EXPECT_EQ(st.st_mode & 07777, permissions) << path;
+    EXPECT_EQ(st.st_uid, owner) << path;
+    EXPECT_EQ(st.st_gid, group) << path;
+  }
+
+  std::filesystem::path root_;
+
+ private:
+  mode_t old_umask_{};
+};
+
+TEST_F(CreateFoldersForFileExTest,
+       CreatesNestedDirectoriesWithOwnerAndIsIdempotent) {
+  const uid_t owner = geteuid() == 0 ? 65534 : geteuid();
+  const gid_t group = geteuid() == 0 ? 65534 : getegid();
+  const auto target_file = root_ / "nested" / "1.out" / "pod_config.pb";
+
+  ASSERT_TRUE(
+      util::os::CreateFoldersForFileEx(target_file, owner, group, 0700));
+  CheckDir(root_, 0755, geteuid(), getegid());
+  CheckDir(root_ / "nested", 0700, owner, group);
+  CheckDir(root_ / "nested" / "1.out", 0700, owner, group);
+
+  // Calling again on the same path succeeds without altering existing dirs.
+  ASSERT_TRUE(util::os::CreateFoldersForFileEx(target_file, geteuid(),
+                                               getegid(), 0755));
+  CheckDir(root_ / "nested" / "1.out", 0700, owner, group);
+}
+
+TEST_F(CreateFoldersForFileExTest,
+       ToleratesConcurrentCreationOfSharedDirectory) {
+  constexpr int kThreads = 8;
+  constexpr int kIterations = 50;
+  const uid_t owner = geteuid() == 0 ? 65534 : geteuid();
+  const gid_t group = geteuid() == 0 ? 65534 : getegid();
+
+  std::barrier start_gate(kThreads);
+  std::barrier end_gate(kThreads);
+  std::atomic<int> failures{0};
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+
+  for (int tid = 0; tid < kThreads; ++tid) {
+    workers.emplace_back([&, tid]() {
+      for (int iter = 0; iter < kIterations; ++iter) {
+        const auto file_path = root_ / ("iter_" + std::to_string(iter)) /
+                               "1.out" /
+                               ("node_" + std::to_string(tid) + ".pb");
+        start_gate.arrive_and_wait();
+        if (!util::os::CreateFoldersForFileEx(file_path, owner, group, 0700)) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+        end_gate.arrive_and_wait();
+      }
+    });
+  }
+
+  for (auto& worker : workers) {
+    worker.join();
+  }
+
+  EXPECT_EQ(failures.load(), 0);
+  for (int iter = 0; iter < kIterations; ++iter) {
+    CheckDir(root_ / ("iter_" + std::to_string(iter)) / "1.out", 0700, owner,
+             group);
+  }
+}
+
+TEST_F(CreateFoldersForFileExTest,
+       RejectsExistingNonDirectoryAndDanglingSymlink) {
+  const uid_t owner = geteuid();
+  const gid_t group = getegid();
+
+  const auto regular_file = root_ / "not_a_dir";
+  std::ofstream(regular_file) << "content";
+  EXPECT_FALSE(util::os::CreateFoldersForFileEx(regular_file / "child", owner,
+                                                group, 0700));
+
+  const auto dangling_link = root_ / "dangling";
+  std::filesystem::create_symlink(root_ / "missing_target", dangling_link);
+  EXPECT_FALSE(util::os::CreateFoldersForFileEx(dangling_link / "child", owner,
+                                                group, 0700));
+}
+
+TEST_F(CreateFoldersForFileExTest,
+       AllowsExistingSymlinkedAndReadOnlyAncestors) {
+  const uid_t owner = geteuid();
+  const gid_t group = getegid();
+
+  const auto real_parent = root_ / "real_parent";
+  ASSERT_TRUE(std::filesystem::create_directory(real_parent));
+  const auto linked_parent = root_ / "linked_parent";
+  std::filesystem::create_directory_symlink(real_parent, linked_parent);
+  ASSERT_TRUE(util::os::CreateFoldersForFileEx(
+      linked_parent / "1.out" / "pod_config.pb", owner, group, 0700));
+  CheckDir(real_parent / "1.out", 0700, owner, group);
+
+  // Verify an existing writable workspace under a read-only ancestor succeeds
+  // even when mkdir on the read-only ancestor returns EEXIST/EACCES.
+  const auto ro_parent = root_ / "ro_parent";
+  const auto work_dir = ro_parent / "work";
+  ASSERT_TRUE(std::filesystem::create_directories(work_dir));
+  ASSERT_EQ(chmod(work_dir.c_str(), 0755), 0);
+  ASSERT_EQ(chmod(ro_parent.c_str(), 0555), 0);
+  if (geteuid() == 0) {
+    ASSERT_EQ(chown(work_dir.c_str(), 65534, 65534), 0);
+    EXPECT_EXIT(
+        {
+          if (setgroups(0, nullptr) != 0 || setgid(65534) != 0 ||
+              setuid(65534) != 0)
+            _exit(2);
+          bool ok_inside = util::os::CreateFoldersForFileEx(
+              work_dir / "1.out" / "pod_config.pb", 65534, 65534, 0700);
+          bool fail_in_ro = util::os::CreateFoldersForFileEx(
+              ro_parent / "new_dir" / "file", 65534, 65534, 0700);
+          _exit(ok_inside && !fail_in_ro ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+    CheckDir(work_dir / "1.out", 0700, 65534, 65534);
+  } else {
+    EXPECT_TRUE(util::os::CreateFoldersForFileEx(
+        work_dir / "1.out" / "pod_config.pb", owner, group, 0700));
+    CheckDir(work_dir / "1.out", 0700, owner, group);
+    EXPECT_FALSE(util::os::CreateFoldersForFileEx(
+        ro_parent / "new_dir" / "file", owner, group, 0700));
+  }
 }
 }  // namespace
