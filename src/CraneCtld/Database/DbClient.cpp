@@ -3370,6 +3370,8 @@ void MongodbClient::ViewToUser_(const bsoncxx::document::view& user_view,
     }
 
     user->cert_number = ViewValueOr_(user_view["cert_number"], std::string{""});
+    user->cert_confirmed =
+        ViewValueOr_(user_view["cert_confirmed"], !user->cert_number.empty());
 
     user->default_wckey =
         ViewValueOr_(user_view["default_wckey"], std::string{""});
@@ -3380,17 +3382,18 @@ void MongodbClient::ViewToUser_(const bsoncxx::document::view& user_view,
 
 bsoncxx::builder::basic::document MongodbClient::UserToDocument_(
     const Ctld::User& user) {
-  std::array<std::string, 9> fields{"deleted",
-                                    "uid",
-                                    "default_account",
-                                    "name",
-                                    "admin_level",
-                                    "account_to_attrs_map",
-                                    "coordinator_accounts",
-                                    "cert_number",
-                                    "default_wckey"};
+  std::array<std::string, 10> fields{"deleted",
+                                     "uid",
+                                     "default_account",
+                                     "name",
+                                     "admin_level",
+                                     "account_to_attrs_map",
+                                     "coordinator_accounts",
+                                     "cert_number",
+                                     "cert_confirmed",
+                                     "default_wckey"};
   std::tuple<bool, int64_t, std::string, std::string, int32_t,
-             User::AccountToAttrsMap, std::list<std::string>, std::string,
+             User::AccountToAttrsMap, std::list<std::string>, std::string, bool,
              std::string>
       values{user.deleted,
              user.uid,
@@ -3400,6 +3403,7 @@ bsoncxx::builder::basic::document MongodbClient::UserToDocument_(
              user.account_to_attrs_map,
              user.coordinator_accounts,
              user.cert_number,
+             user.cert_confirmed,
              user.default_wckey};
   return DocumentConstructor_(fields, values);
 }

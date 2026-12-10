@@ -2007,6 +2007,13 @@ CraneExpectedRich<void> AccountManager::CheckIfUidHasPermOnUser(
                                          read_only_priv);
 }
 
+AccountManager::CertIssueDecision AccountManager::DecideUserCertificateIssuance(
+    const User& user) {
+  if (user.cert_number.empty()) return CertIssueDecision::kIssueFresh;
+  if (!user.cert_confirmed) return CertIssueDecision::kReplaceUnconfirmed;
+  return CertIssueDecision::kRejectDuplicate;
+}
+
 CraneExpected<std::string> AccountManager::SignUserCertificate(
     uint32_t uid, const std::string& csr_content,
     const std::string& alt_names) {
@@ -2016,9 +2023,16 @@ CraneExpected<std::string> AccountManager::SignUserCertificate(
   if (!user_result) return std::unexpected(user_result.error().code());
   const User* op_user = user_result.value();
 
-  // Verify whether the serial number already exists in the user database.
-  if (!op_user->cert_number.empty())
+  // Only reject as duplicate once the issued certificate has been confirmed by
+  // the client. An unconfirmed serial indicates a previous local save or
+  // delivery failure and may be safely replaced and revoked.
+  const auto decision = DecideUserCertificateIssuance(*op_user);
+  if (decision == CertIssueDecision::kRejectDuplicate) {
     return std::unexpected(CraneErrCode::ERR_DUPLICATE_CERTIFICATE);
+  }
+  const std::string previous_unconfirmed_serial =
+      decision == CertIssueDecision::kReplaceUnconfirmed ? op_user->cert_number
+                                                         : std::string{};
 
   std::string common_name =
       g_config.ListenConf.TlsConfig.DomainSuffix.empty()
@@ -2030,24 +2044,107 @@ CraneExpected<std::string> AccountManager::SignUserCertificate(
   if (!sign_response)
     return std::unexpected(CraneErrCode::ERR_SIGN_CERTIFICATE);
 
-  // Save the serial number in the database.
+  User updated_user = *op_user;
+  updated_user.cert_number = sign_response->serial_number;
+  updated_user.cert_confirmed = false;
+
+  bool updated = false;
   mongocxx::client_session::with_transaction_cb callback =
       [&](mongocxx::client_session* session) {
-        g_db_client->UpdateEntityOne(MongodbClient::EntityType::USER, "$set",
-                                     op_user->name, "cert_number",
-                                     sign_response->serial_number);
+        updated = g_db_client->UpdateUser(updated_user);
       };
 
   // Update to database
-  if (!g_db_client->CommitTransaction(callback)) {
+  if (!g_db_client->CommitTransaction(callback) || !updated) {
+    if (!g_vault_client->RevokeCert(sign_response->serial_number)) {
+      CRANE_WARN(
+          "Failed to revoke uncommitted certificate {} for user {} after "
+          "database update failure.",
+          sign_response->serial_number, op_user->name);
+    }
     return std::unexpected(CraneErrCode::ERR_UPDATE_DATABASE);
   }
 
   m_user_map_[op_user->name]->cert_number = sign_response->serial_number;
+  m_user_map_[op_user->name]->cert_confirmed = false;
 
-  CRANE_INFO("The user {} successfully signed the certificate.", op_user->name);
+  if (!previous_unconfirmed_serial.empty() &&
+      previous_unconfirmed_serial != sign_response->serial_number) {
+    if (!g_vault_client->RevokeCert(previous_unconfirmed_serial)) {
+      CRANE_WARN(
+          "Failed to revoke superseded unconfirmed certificate {} for user {}.",
+          previous_unconfirmed_serial, op_user->name);
+    } else {
+      CRANE_INFO("Replaced unconfirmed certificate {} for user {} with {}.",
+                 previous_unconfirmed_serial, op_user->name,
+                 sign_response->serial_number);
+    }
+  } else {
+    CRANE_INFO("The user {} successfully signed the pending certificate {}.",
+               op_user->name, sign_response->serial_number);
+  }
 
   return sign_response->certificate;
+}
+
+CraneExpected<void> AccountManager::ConfirmUserCertificate(
+    uint32_t uid, const std::string& serial_number) {
+  {
+    util::read_lock_guard user_guard(m_rw_user_mutex_);
+    auto user_result = GetUserInfoByUidNoLock_(uid);
+    if (!user_result) return std::unexpected(user_result.error().code());
+    const User* op_user = user_result.value();
+    if (op_user->cert_number.empty() || op_user->cert_number != serial_number) {
+      return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
+    }
+    if (op_user->cert_confirmed) return {};
+  }
+
+  util::write_lock_guard user_guard(m_rw_user_mutex_);
+  auto user_result = GetUserInfoByUidNoLock_(uid);
+  if (!user_result) return std::unexpected(user_result.error().code());
+  const User* op_user = user_result.value();
+  if (op_user->cert_number.empty() || op_user->cert_number != serial_number) {
+    return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
+  }
+  if (op_user->cert_confirmed) return {};
+
+  User updated_user = *op_user;
+  updated_user.cert_confirmed = true;
+
+  bool updated = false;
+  mongocxx::client_session::with_transaction_cb callback =
+      [&](mongocxx::client_session* session) {
+        updated = g_db_client->UpdateUser(updated_user);
+      };
+  if (!g_db_client->CommitTransaction(callback) || !updated) {
+    return std::unexpected(CraneErrCode::ERR_UPDATE_DATABASE);
+  }
+
+  m_user_map_[op_user->name]->cert_confirmed = true;
+  CRANE_INFO("Confirmed certificate {} for user {}.", serial_number,
+             op_user->name);
+  return {};
+}
+
+void AccountManager::ConfirmUserCertificateIfPending(
+    uint32_t uid, const std::string& serial_number) {
+  {
+    util::read_lock_guard user_guard(m_rw_user_mutex_);
+    auto user_result = GetUserInfoByUidNoLock_(uid);
+    if (!user_result) return;
+    const User* op_user = user_result.value();
+    if (op_user->cert_confirmed || op_user->cert_number.empty() ||
+        op_user->cert_number != serial_number) {
+      return;
+    }
+  }
+
+  auto result = ConfirmUserCertificate(uid, serial_number);
+  if (!result) {
+    CRANE_WARN("Failed to confirm pending certificate {} for uid {}: {}",
+               serial_number, uid, static_cast<int>(result.error()));
+  }
 }
 
 CraneExpected<void> AccountManager::CheckModifyPartitionAcl(
@@ -2096,22 +2193,27 @@ CraneExpectedRich<void> AccountManager::ResetUserCertificate(
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_REVOKE_CERTIFICATE, username));
 
-  // Save the serial number in the database.
+  User updated_user = *p_target_user;
+  updated_user.cert_number.clear();
+  updated_user.cert_confirmed = false;
+
+  // Clear the certificate serial and confirmation state in the database.
+  bool updated = false;
   mongocxx::client_session::with_transaction_cb callback =
       [&](mongocxx::client_session* session) {
-        g_db_client->UpdateEntityOne(MongodbClient::EntityType::USER, "$set",
-                                     p_target_user->name, "cert_number", "");
+        updated = g_db_client->UpdateUser(updated_user);
       };
 
   // Update to database
-  if (!g_db_client->CommitTransaction(callback))
+  if (!g_db_client->CommitTransaction(callback) || !updated)
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_UPDATE_DATABASE, ""));
 
   CRANE_DEBUG("Reset User {} Certificate {}", p_target_user->name,
               p_target_user->cert_number);
 
-  m_user_map_[p_target_user->name]->cert_number = "";
+  m_user_map_[p_target_user->name]->cert_number.clear();
+  m_user_map_[p_target_user->name]->cert_confirmed = false;
 
   return {};
 }
@@ -3295,6 +3397,10 @@ CraneExpectedRich<void> AccountManager::DeleteUser_(
         !g_vault_client->RevokeCert(res_user.cert_number))
       return std::unexpected{
           FormatRichErr(CraneErrCode::ERR_REVOKE_CERTIFICATE, user.name)};
+  }
+  if (res_user.deleted) {
+    res_user.cert_number.clear();
+    res_user.cert_confirmed = false;
   }
 
   mongocxx::client_session::with_transaction_cb callback =

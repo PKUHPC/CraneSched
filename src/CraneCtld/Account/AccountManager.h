@@ -168,9 +168,23 @@ class AccountManager {
       uint32_t uid, const std::string& partition_name,
       const std::unordered_set<std::string>& accounts);
 
+  enum class CertIssueDecision {
+    kIssueFresh,
+    kReplaceUnconfirmed,
+    kRejectDuplicate,
+  };
+
+  static CertIssueDecision DecideUserCertificateIssuance(const User& user);
+
   CraneExpected<std::string> SignUserCertificate(uint32_t uid,
                                                  const std::string& csr_content,
                                                  const std::string& alt_names);
+
+  CraneExpected<void> ConfirmUserCertificate(uint32_t uid,
+                                             const std::string& serial_number);
+
+  void ConfirmUserCertificateIfPending(uint32_t uid,
+                                       const std::string& serial_number);
 
   CraneExpectedRich<void> ResetUserCertificate(uint32_t uid,
                                                const std::string& username);
