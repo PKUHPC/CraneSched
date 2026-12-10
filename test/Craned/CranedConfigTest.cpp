@@ -7,6 +7,7 @@
 
 #include <absl/cleanup/cleanup.h>
 #include <gtest/gtest.h>
+#include <sys/stat.h>
 
 #include <fstream>
 
@@ -119,6 +120,44 @@ TEST(CranedStartupTest,
         _exit(0);
       },
       ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CranedContainerBaselineTest,
+     CreateRequiredDirectoriesSecuresPodStateDirOnlyWhenContainerEnabled) {
+  const auto old_base = g_config.CraneBaseDir;
+  const auto old_script = g_config.CranedScriptDir;
+  const auto old_supv_log = g_config.Supervisor.LogDir;
+  const auto old_craned_log = g_config.CranedLogFile;
+  const bool old_container_enabled = g_config.Container.Enabled;
+  absl::Cleanup restore = [&] {
+    g_config.CraneBaseDir = old_base;
+    g_config.CranedScriptDir = old_script;
+    g_config.Supervisor.LogDir = old_supv_log;
+    g_config.CranedLogFile = old_craned_log;
+    g_config.Container.Enabled = old_container_enabled;
+  };
+
+  std::string pattern = "/tmp/crane-pod-state-dir-XXXXXX";
+  ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+  const std::filesystem::path root(pattern);
+  absl::Cleanup dir_cleanup = [&] { std::filesystem::remove_all(root); };
+
+  g_config.CraneBaseDir = root / "state";
+  g_config.CranedScriptDir = g_config.CraneBaseDir / kDefaultCranedScriptDir;
+  g_config.Supervisor.LogDir = g_config.CraneBaseDir / "supervisor";
+  g_config.CranedLogFile = g_config.CraneBaseDir / kDefaultCranedLogPath;
+
+  const auto pod_dir = g_config.CraneBaseDir / kDefaultPodStateDir;
+  g_config.Container.Enabled = false;
+  CreateRequiredDirectories();
+  EXPECT_FALSE(std::filesystem::exists(pod_dir));
+
+  g_config.Container.Enabled = true;
+  CreateRequiredDirectories();
+  struct stat st{};
+  ASSERT_EQ(stat(pod_dir.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 07777, 0700);
+  EXPECT_EQ(st.st_uid, geteuid());
 }
 
 }  // namespace

@@ -24,8 +24,36 @@
 #include "crane/AccountingTime.h"
 
 namespace Ctld {
-
 namespace {
+
+void CancelPendingSteps_(JobInCtld* job, absl::Time cancel_time,
+                         StepStatusChangeContext* context) {
+  std::vector<step_id_t> pending_step_ids;
+  for (const auto& [step_id, comm_step] : job->Steps()) {
+    if (comm_step->Status() != crane::grpc::JobStatus::Pending) continue;
+    comm_step->SetStatus(crane::grpc::Cancelled);
+    comm_step->SetStartTime(cancel_time);
+    comm_step->SetEndTime(cancel_time);
+    if (comm_step->ia_meta.has_value()) {
+      auto& meta = comm_step->ia_meta.value();
+      if (!meta.has_been_cancelled_on_front_end) {
+        meta.has_been_cancelled_on_front_end = true;
+        meta.cb_step_cancel(
+            {.job_id = comm_step->job_id, .step_id = comm_step->StepId()});
+      }
+      meta.cb_step_completed({.job_id = comm_step->job_id,
+                              .step_id = comm_step->StepId(),
+                              .send_completion_ack = true,
+                              .cfored_name = meta.cfored_name});
+    }
+    pending_step_ids.push_back(step_id);
+  }
+  for (step_id_t step_id : pending_step_ids) {
+    auto pd_step = job->EraseStep(step_id);
+    context->step_raw_ptrs.insert(pd_step.get());
+    context->step_ptrs.insert(std::move(pd_step));
+  }
+}
 
 void SetStepToDNodelist(const std::vector<CranedId>& craned_ids,
                         crane::grpc::StepToD* step_to_d) {
@@ -903,8 +931,10 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
   case DaemonStepAction::StartCleanup: {
     if (cleanup_reason == DaemonCleanupReason::ConfiguringFinished) {
-      this->SetEndTime(absl::FromUnixSeconds(timestamp.seconds()) +
-                       absl::Nanoseconds(timestamp.nanos()));
+      const absl::Time end_time = absl::FromUnixSeconds(timestamp.seconds()) +
+                                  absl::Nanoseconds(timestamp.nanos());
+      this->SetEndTime(end_time);
+      CancelPendingSteps_(job, end_time, context);
       CRANE_INFO(
           "[Step #{}.{}] Configuring failed with status {}, triggering "
           "daemon cleanup.",
@@ -950,9 +980,10 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     return std::nullopt;
   }
 
-  case DaemonStepAction::ReleaseAndReturnFinalStatus:
-    this->SetEndTime(absl::FromUnixSeconds(timestamp.seconds()) +
-                     absl::Nanoseconds(timestamp.nanos()));
+  case DaemonStepAction::ReleaseAndReturnFinalStatus: {
+    const absl::Time end_time = absl::FromUnixSeconds(timestamp.seconds()) +
+                                absl::Nanoseconds(timestamp.nanos());
+    this->SetEndTime(end_time);
 
     context->step_raw_ptrs.insert(this);
 
@@ -967,6 +998,7 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
     CRANE_INFO("[Step #{}.{}] finished with status {}.", job_id, this->StepId(),
                this->Status());
+    CancelPendingSteps_(job, end_time, context);
     // Keep the terminal daemon on the allocation while another step still
     // owns cleanup work. Its checkpoint must survive a controller restart.
     if (IsFinishedStepStatus(job->PrimaryStepStatus()) &&
@@ -976,6 +1008,7 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     if (!IsFinishedStepStatus(job->PrimaryStepStatus()))
       return std::pair{Status(), ExitCode()};
     return std::pair{job->PrimaryStepStatus(), job->PrimaryStepExitCode()};
+  }
   }
 
   return std::nullopt;
@@ -1658,44 +1691,21 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
     // Primary step: also cancel other running common steps
     if (this->IsPrimaryStep()) {
-      std::unordered_set<step_id_t> pd_steps;
       CRANE_DEBUG("[Job #{}] primary step completing, terminating other steps.",
                   job_id);
       const absl::Time cancel_time =
           absl::FromUnixSeconds(timestamp.seconds()) +
           absl::Nanoseconds(timestamp.nanos());
+      CancelPendingSteps_(job, cancel_time, context);
       for (const auto& comm_step : job->Steps() | std::views::values) {
-        if (comm_step->Status() == crane::grpc::JobStatus::Pending) {
-          comm_step->SetStatus(crane::grpc::Cancelled);
-          comm_step->SetStartTime(cancel_time);
-          comm_step->SetEndTime(cancel_time);
-          if (comm_step->ia_meta.has_value()) {
-            auto& meta = comm_step->ia_meta.value();
-            if (!meta.has_been_cancelled_on_front_end) {
-              meta.has_been_cancelled_on_front_end = true;
-              meta.cb_step_cancel({.job_id = comm_step->job_id,
-                                   .step_id = comm_step->StepId()});
-            }
-            meta.cb_step_completed({.job_id = comm_step->job_id,
-                                    .step_id = comm_step->StepId(),
-                                    .send_completion_ack = true,
-                                    .cfored_name = meta.cfored_name});
-          }
-          pd_steps.insert(comm_step->StepId());
-        } else if (IsFinishedStepStatus(comm_step->Status()) ||
-                   comm_step->Status() == crane::grpc::JobStatus::Completing) {
+        if (IsFinishedStepStatus(comm_step->Status()) ||
+            comm_step->Status() == crane::grpc::JobStatus::Completing) {
           continue;
-        } else {
-          for (const auto& node : comm_step->ExecutionNodes()) {
-            context->craned_cancel_steps[node][comm_step->job_id].emplace(
-                comm_step->StepId());
-          }
         }
-      }
-      for (const auto& pd_step_id : pd_steps) {
-        auto pd_step = job->EraseStep(pd_step_id);
-        context->step_raw_ptrs.insert(pd_step.get());
-        context->step_ptrs.insert(std::move(pd_step));
+        for (const auto& node : comm_step->ExecutionNodes()) {
+          context->craned_cancel_steps[node][comm_step->job_id].emplace(
+              comm_step->StepId());
+        }
       }
     }
     context->rn_step_raw_ptrs.insert(this);
@@ -1739,6 +1749,9 @@ CommonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       context->step_ptrs.emplace(job->ReleasePrimaryStep());
     } else {
       context->step_ptrs.insert(job->EraseStep(step_id));
+    }
+    if (IsFinishedStepStatus(job->PrimaryStepStatus())) {
+      CancelPendingSteps_(job, this->EndTime(), context);
     }
 
     if (this->IsPmix()) {
@@ -2644,6 +2657,9 @@ uint32_t JobInCtld::SchedulePendingSteps(
     std::vector<CommonStepInCtld*>* scheduled_steps) {
   uint32_t popped_count = 0;
   auto now = absl::Now();
+  const bool daemon_ready =
+      m_daemon_step_ != nullptr &&
+      m_daemon_step_->Status() == crane::grpc::JobStatus::Running;
   while (!pending_step_ids_.empty()) {
     const step_id_t& step_id = pending_step_ids_.front();
     const auto& step = GetStep(step_id);
@@ -2652,6 +2668,12 @@ uint32_t JobInCtld::SchedulePendingSteps(
       ++popped_count;
       pending_step_ids_.pop();
       continue;
+    }
+
+    // Hold all COMMON steps until DAEMON finishes Configuring (node/controller
+    // prologs and pod setup) and enters Running.
+    if (!daemon_ready) {
+      break;
     }
 
     if (step->external_launcher) {

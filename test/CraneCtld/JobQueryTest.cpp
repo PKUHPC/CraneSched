@@ -1513,10 +1513,11 @@ INSTANTIATE_TEST_SUITE_P(RestoredStep, InteractiveStepRecoveryTest,
 
 namespace Ctld {
 
-class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
+class InteractiveStepCompletionTest : public ::testing::Test {
  protected:
   void SetUp() override {
     g_config.PriorityConfig.Type = Config::Priority::Basic;
+    g_meta_container = std::make_unique<CranedMetaContainer>();
     g_job_scheduler = std::make_unique<JobScheduler>();
     char path[] = "/tmp/crane-interactive-completion-XXXXXX";
     ASSERT_NE(::mkdtemp(path), nullptr);
@@ -1525,6 +1526,7 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
   }
   void TearDown() override {
     g_job_scheduler.reset();
+    g_meta_container.reset();
     g_embedded_db_client.reset();
     std::filesystem::remove_all(db_dir_);
   }
@@ -1536,7 +1538,45 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
 
   std::filesystem::path db_dir_;
 
-  void CheckCompletionDuringConfiguration() {
+  void InstallJob(std::unique_ptr<JobInCtld> job) {
+    g_job_scheduler->m_running_job_map_.emplace(job->JobId(), std::move(job));
+  }
+
+  crane::grpc::SubmitContainerStepReply SubmitContainerStep(
+      const crane::grpc::SubmitContainerStepRequest& request) {
+    const bool enabled = std::exchange(g_config.Container.Enabled, true);
+    const bool ready = g_runtime_status.srv_ready.exchange(true);
+    absl::Cleanup restore = [&] {
+      g_config.Container.Enabled = enabled;
+      g_runtime_status.srv_ready.store(ready);
+    };
+    auto loop = uvw::loop::create();
+    auto& scheduler = *g_job_scheduler;
+    scheduler.m_submit_step_async_handle_ = loop->resource<uvw::async_handle>();
+    absl::Cleanup reset_async_handle = [&] {
+      scheduler.m_submit_step_async_handle_.reset();
+    };
+    scheduler.m_submit_step_async_handle_->on<uvw::async_event>(
+        [&](const auto&, auto&) { scheduler.CleanStepSubmitQueueCb_(); });
+    auto stop = loop->resource<uvw::async_handle>();
+    stop->on<uvw::async_event>([&](const auto&, auto& handle) {
+      scheduler.m_submit_step_async_handle_->close();
+      handle.close();
+    });
+    crane::grpc::SubmitContainerStepReply reply;
+    auto call = std::async(std::launch::async, [&] {
+      absl::Cleanup finish = [&] { stop->send(); };
+      CtldServer server;
+      CraneCtldServiceImpl service(&server);
+      ::grpc::ServerContext context;
+      return service.SubmitContainerStep(&context, &request, &reply);
+    });
+    loop->run();
+    EXPECT_TRUE(call.get().ok());
+    return reply;
+  }
+
+  void CheckCompletionDuringConfiguration(bool cancelled_on_frontend) {
     auto job = std::make_unique<JobInCtld>();
     job->SetJobId(42);
     job->type = crane::grpc::Batch;
@@ -1563,7 +1603,7 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
     ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStep(
         0, step->StepDbId(), step->RuntimeAttr()));
     step->ia_meta.emplace();
-    step->ia_meta->has_been_cancelled_on_front_end = GetParam();
+    step->ia_meta->has_been_cancelled_on_front_end = cancelled_on_frontend;
     bool acknowledged = false;
     step->ia_meta->cb_step_cancel = [](auto) {
       FAIL() << "Frontend already completed";
@@ -1573,17 +1613,19 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
     };
     job->AddStep(std::move(step));
     auto& scheduler = *g_job_scheduler;
-    scheduler.m_running_job_map_.emplace(42, std::move(job));
+    InstallJob(std::move(job));
     ASSERT_EQ(scheduler.TerminatePendingOrRunningIaStep(42, 2),
               CraneErrCode::SUCCESS);
     EXPECT_FALSE(acknowledged);
-    EXPECT_EQ(current->PendingFinalStatus(),
-              GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed);
+    EXPECT_EQ(current->PendingFinalStatus(), cancelled_on_frontend
+                                                 ? crane::grpc::Cancelled
+                                                 : crane::grpc::Completed);
     // A duplicate request must preserve the first completion result.
     ASSERT_EQ(scheduler.TerminatePendingOrRunningIaStep(42, 2),
               CraneErrCode::SUCCESS);
-    EXPECT_EQ(current->PendingFinalStatus(),
-              GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed);
+    EXPECT_EQ(current->PendingFinalStatus(), cancelled_on_frontend
+                                                 ? crane::grpc::Cancelled
+                                                 : crane::grpc::Completed);
 
     // Reopen the real store before readiness, then reconstruct from only
     // persisted fields. Completion intent must still prevent execution.
@@ -1593,7 +1635,8 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
     ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, current->StepDbId(),
                                                         &persisted));
     EXPECT_EQ(persisted.runtime_attr().pending_final_status(),
-              GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed);
+              cancelled_on_frontend ? crane::grpc::Cancelled
+                                    : crane::grpc::Completed);
     CommonStepInCtld recovered;
     recovered.RecoverFromDb(*scheduler.m_running_job_map_.at(42), persisted);
     google::protobuf::Timestamp now;
@@ -1619,14 +1662,16 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
     StepStatusChangeContext finished;
     current->StepStatusChange(crane::grpc::Cancelled, ExitCode::EC_TERMINATED,
                               "", "node", now, &finished);
-    EXPECT_EQ(current->Status(),
-              GetParam() ? crane::grpc::Cancelled : crane::grpc::Completed);
-    EXPECT_EQ(current->ExitCode(), GetParam() ? ExitCode::EC_TERMINATED : 0U);
+    EXPECT_EQ(current->Status(), cancelled_on_frontend
+                                     ? crane::grpc::Cancelled
+                                     : crane::grpc::Completed);
+    EXPECT_EQ(current->ExitCode(),
+              cancelled_on_frontend ? ExitCode::EC_TERMINATED : 0U);
     EXPECT_EQ(scheduler.m_running_job_map_.at(42)->GetStep(2), nullptr);
     EXPECT_EQ(finished.step_ptrs.size(), 1);
   }
 
-  void CheckDisconnectSkipsStaleSteps() {
+  void CheckDisconnectSkipsStaleSteps(bool stale_job) {
     auto& scheduler = *g_job_scheduler;
     auto loop = uvw::loop::create();
     scheduler.m_cancel_job_async_handle_ = loop->resource<uvw::async_handle>();
@@ -1645,11 +1690,11 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
     step->SetStatus(crane::grpc::Running);
     step->ia_meta.emplace();
     job->AddStep(std::move(step));
-    scheduler.m_running_job_map_.emplace(42, std::move(job));
+    InstallJob(std::move(job));
     // A stale snapshot can contain either a removed job or a removed sibling.
     std::unordered_map<job_id_t, std::unordered_set<step_id_t>> snapshot{
         {42, {2}}};
-    if (GetParam())
+    if (stale_job)
       snapshot[99].insert(2);
     else
       snapshot[42].insert(99);
@@ -1674,15 +1719,104 @@ class InteractiveStepCompletionTest : public ::testing::TestWithParam<bool> {
   }
 };
 
-TEST_P(InteractiveStepCompletionTest, DisconnectSkipsStaleSteps) {
-  CheckDisconnectSkipsStaleSteps();
+TEST_F(InteractiveStepCompletionTest,
+       ConfiguringPodKeepsCommonReceiptAndPrimaryRpcIds) {
+  using namespace crane::grpc;
+  JobToCtld request;
+  request.set_type(Container);
+  request.mutable_batch_meta();
+  request.mutable_pod_meta()->set_userns(true);
+  request.add_gids(::getgid());
+  request.set_uid(::getuid());
+  request.set_node_num_min(1);
+  request.set_node_num_max(1);
+  request.set_ntasks(1);
+  request.set_cpus_per_task(1);
+  request.set_mem_per_node(1024);
+  request.mutable_time_limit()->set_seconds(3600);
+  auto allocation = std::make_unique<JobInCtld>();
+  auto& job = *allocation;
+  job.SetFieldsByJobToCtld(request);
+  job.SetJobId(42);
+  job.SetStatus(Configuring);
+  job.SetPrimaryStepStatus(Invalid);
+  job.SetCranedIds({"node"});
+  job.executing_craned_ids = {"node"};
+  job.SetReqTotalResView(job.req_node_res_view + job.req_task_res_view);
+  ::ResourceInNodeV3 capacity;
+  capacity.GetCpuSet().cpu_count = cpu_t{1};
+  capacity.SetMemoryBytes(1024);
+  capacity.SetMemorySwBytes(1024);
+  ::ResourceV3 resources;
+  resources.AddResourceInNode("node", capacity);
+  job.SetStepResAvail(resources);
+  job.SetAllocatedRes(std::move(resources));
+  auto daemon = std::make_unique<DaemonStepInCtld>();
+  daemon->InitFromJob(job);
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({daemon.get()}));
+  ASSERT_EQ(daemon->StepId(), kDaemonStepId);
+  job.SetDaemonStep(std::move(daemon));
+  InstallJob(std::move(allocation));
+
+  SubmitContainerStepRequest submission;
+  *submission.mutable_step() = job.DaemonStep()->StepToCtld();
+  submission.mutable_step()
+      ->mutable_container_meta()
+      ->mutable_image()
+      ->set_image("worker");
+  const auto receipt = SubmitContainerStep(submission);
+  ASSERT_TRUE(receipt.ok()) << receipt.code();
+  EXPECT_EQ(receipt.job_id(), job.JobId());
+  ASSERT_GT(receipt.step_id(), kPrimaryStepId);
+  auto* common = job.GetStep(receipt.step_id());
+  ASSERT_NE(common, nullptr);
+  std::vector<CommonStepInCtld*> scheduled;
+  EXPECT_EQ(job.SchedulePendingSteps(&scheduled), 0U);
+  EXPECT_TRUE(scheduled.empty());
+  EXPECT_EQ(common->Status(), Pending);
+
+  StepStatusChangeContext ready;
+  job.DaemonStep()->StepStatusChange(Running, 0, "", "node", {}, &ready);
+  ASSERT_EQ(ready.pending_append_steps_jobs, (std::vector<JobInCtld*>{&job}));
+  ASSERT_NE(job.PrimaryStep(), nullptr);
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({job.PrimaryStep()}));
+  ASSERT_EQ(ready.craned_step_alloc_map.at("node").size(), 1U);
+  const auto& primary_rpc = ready.craned_step_alloc_map.at("node").front();
+  EXPECT_EQ(primary_rpc.step_type(), PRIMARY);
+  EXPECT_EQ(primary_rpc.step_id(), kPrimaryStepId);
+  EXPECT_EQ(job.GetStep(primary_rpc.step_id()), job.PrimaryStep());
+
+  ASSERT_EQ(job.SchedulePendingSteps(&scheduled), 1U);
+  ASSERT_EQ(scheduled, (std::vector<CommonStepInCtld*>{common}));
+  const auto common_rpc = common->GetStepToD("node");
+  EXPECT_EQ(common_rpc.step_type(), COMMON);
+  EXPECT_EQ(common_rpc.step_id(), receipt.step_id());
+  EXPECT_EQ(job.GetStep(common_rpc.step_id()), common);
+  for (const auto& rpc : {primary_rpc, common_rpc}) {
+    const auto* step = job.GetStep(rpc.step_id());
+    ASSERT_NE(step, nullptr);
+    StepInEmbeddedDb stored;
+    ASSERT_TRUE(
+        g_embedded_db_client->FetchStepDataInDb(0, step->StepDbId(), &stored));
+    EXPECT_EQ(stored.step_to_ctld().job_id(), rpc.job_id());
+    EXPECT_EQ(stored.runtime_attr().step_type(), rpc.step_type());
+    EXPECT_EQ(stored.runtime_attr().step_id(), rpc.step_id());
+  }
 }
 
-TEST_P(InteractiveStepCompletionTest, ReleasesBeforeSupervisorReady) {
-  CheckCompletionDuringConfiguration();
+class InteractiveStepFrontendExitTest
+    : public InteractiveStepCompletionTest,
+      public ::testing::WithParamInterface<bool> {};
+
+TEST_P(InteractiveStepFrontendExitTest, DisconnectSkipsStaleSteps) {
+  CheckDisconnectSkipsStaleSteps(GetParam());
 }
 
-INSTANTIATE_TEST_SUITE_P(FrontendExit, InteractiveStepCompletionTest,
+TEST_P(InteractiveStepFrontendExitTest, ReleasesBeforeSupervisorReady) {
+  CheckCompletionDuringConfiguration(GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(FrontendExit, InteractiveStepFrontendExitTest,
                          ::testing::Bool(), [](const auto& info) {
                            return info.param ? "ServerCancelled"
                                              : "ShellExited";

@@ -1,0 +1,177 @@
+// Copyright (c) 2026 Peking University and Peking University
+// Changsha Institute for Computing and Digital Economy
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+#include "crane/CriClient.h"
+// CRI signal enums must be included before system signal macros.
+
+#include <absl/cleanup/cleanup.h>
+#include <grpcpp/server_builder.h>
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <string>
+
+namespace {
+
+TEST(CriClientTest, CheckRuntimeVersion) {
+  for (const auto& [name, ver] :
+       std::initializer_list<std::pair<const char*, const char*>>{
+           {"containerd", "2.0.0"},
+           {" Containerd ", "v2.3.2-k3s2"},
+           {"cri-o", "1.30.0"},
+           {"CRI-O", "1.30.1+build.1"},
+           {"CRI-O", "v1.32.1"},
+       }) {
+    EXPECT_TRUE(cri::CriClient::CheckRuntimeVersion(name, ver).has_value())
+        << name << " " << ver;
+  }
+
+  for (const auto& [name, ver, substr] :
+       std::initializer_list<std::tuple<const char*, const char*, const char*>>{
+           {"containerd", "1.7.27", "2.0.0"},
+           {"containerd", "2.0.0-rc1", "2.0.0"},
+           {"containerd", "v2.0.0+bad/meta", "2.0.0"},
+           {"cri-o", "1.29.5", "1.30.0"},
+           {"cri-o", "1.30", "1.30.0"},
+           {"", "9.9.9", "unsupported"},
+           {"docker", "9.9.9", "unsupported"},
+       }) {
+    auto err = cri::CriClient::CheckRuntimeVersion(name, ver);
+    ASSERT_FALSE(err.has_value()) << name << " " << ver;
+    EXPECT_NE(err.error().description().find(substr), std::string::npos)
+        << name << " " << ver;
+  }
+}
+
+TEST(CriClientTest, IsCgroupDriverSupported) {
+  EXPECT_TRUE(cri::CriClient::IsCgroupDriverSupported(
+      cri::api::CgroupDriver::CGROUPFS));
+  EXPECT_FALSE(
+      cri::CriClient::IsCgroupDriverSupported(cri::api::CgroupDriver::SYSTEMD));
+  EXPECT_FALSE(cri::CriClient::IsCgroupDriverSupported(
+      static_cast<cri::api::CgroupDriver>(99)));
+}
+
+TEST(CriClientTest, EnforcesCgroupDriverAndTrustedLabels) {
+  class MockCriRuntimeService final : public cri::api::RuntimeService::Service {
+   public:
+    grpc::Status Version(grpc::ServerContext*, const cri::api::VersionRequest*,
+                         cri::api::VersionResponse* resp) override {
+      if (!version_status.ok()) return version_status;
+      resp->set_runtime_name(runtime_name);
+      resp->set_runtime_version(runtime_version);
+      resp->set_runtime_api_version("v1");
+      return grpc::Status::OK;
+    }
+
+    grpc::Status RuntimeConfig(grpc::ServerContext*,
+                               const cri::api::RuntimeConfigRequest*,
+                               cri::api::RuntimeConfigResponse* resp) override {
+      if (!status.ok()) return status;
+      if (include_linux) resp->mutable_linux()->set_cgroup_driver(driver);
+      return grpc::Status::OK;
+    }
+
+    grpc::Status RunPodSandbox(grpc::ServerContext*,
+                               const cri::api::RunPodSandboxRequest* req,
+                               cri::api::RunPodSandboxResponse* resp) override {
+      last_pod_config = req->config();
+      resp->set_pod_sandbox_id("pod-123");
+      return grpc::Status::OK;
+    }
+
+    grpc::Status CreateContainer(
+        grpc::ServerContext*, const cri::api::CreateContainerRequest* req,
+        cri::api::CreateContainerResponse* resp) override {
+      last_container_config = req->config();
+      resp->set_container_id("ctr-123");
+      return grpc::Status::OK;
+    }
+
+    grpc::Status version_status{grpc::Status::OK};
+    std::string runtime_name{"containerd"};
+    std::string runtime_version{"2.3.2"};
+    grpc::Status status{grpc::Status::OK};
+    bool include_linux{true};
+    cri::api::CgroupDriver driver{cri::api::CgroupDriver::CGROUPFS};
+    cri::api::PodSandboxConfig last_pod_config;
+    cri::api::ContainerConfig last_container_config;
+  };
+
+  std::string pattern = "/tmp/crane-cri-compat-XXXXXX";
+  ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+  const std::filesystem::path dir(pattern);
+  absl::Cleanup dir_cleanup = [&] { std::filesystem::remove_all(dir); };
+  const auto endpoint = "unix://" + (dir / "cri.sock").string();
+  MockCriRuntimeService service;
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials());
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+  absl::Cleanup server_cleanup = [&] { server->Shutdown(); };
+
+  cri::CriClient client;
+  client.InitChannelAndStub(endpoint, endpoint);
+
+  EXPECT_TRUE(client.CheckRuntimeCompatibility().has_value());
+  service.runtime_name = "cri-o";
+  service.runtime_version = "1.30.0";
+  EXPECT_TRUE(client.CheckRuntimeCompatibility().has_value());
+  service.runtime_name = "containerd";
+  service.runtime_version = "1.7.27";
+  EXPECT_FALSE(client.CheckRuntimeCompatibility().has_value());
+  service.runtime_version = "2.3.2";
+
+  EXPECT_TRUE(client.CheckCgroupDriver().has_value());
+
+  service.driver = cri::api::CgroupDriver::SYSTEMD;
+  auto err = client.CheckRuntimeCompatibility();
+  ASSERT_FALSE(err.has_value());
+  EXPECT_NE(err.error().description().find("SYSTEMD"), std::string::npos);
+
+  service.driver = static_cast<cri::api::CgroupDriver>(99);
+  auto unknown_err = client.CheckCgroupDriver();
+  ASSERT_FALSE(unknown_err.has_value());
+  EXPECT_NE(unknown_err.error().description().find("'99'"), std::string::npos);
+
+  service.include_linux = false;
+  auto omitted_err = client.CheckCgroupDriver();
+  ASSERT_FALSE(omitted_err.has_value());
+  EXPECT_NE(omitted_err.error().description().find("omitted Linux"),
+            std::string::npos);
+
+  service.status = grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "unsupported");
+  auto unimpl_err = client.CheckCgroupDriver();
+  ASSERT_FALSE(unimpl_err.has_value());
+  EXPECT_NE(unimpl_err.error().description().find("RuntimeConfig"),
+            std::string::npos);
+
+  service.status =
+      grpc::Status(grpc::StatusCode::UNAVAILABLE, "runtime unavailable");
+  auto rpc_err = client.CheckCgroupDriver();
+  ASSERT_FALSE(rpc_err.has_value());
+  EXPECT_NE(rpc_err.error().description().find("runtime unavailable"),
+            std::string::npos);
+
+  // InjectConfig_ must overwrite any caller-supplied cranesched label.
+  cri::api::PodSandboxConfig pod_cfg;
+  (*pod_cfg.mutable_labels())[std::string(cri::kCriDefaultLabel)] = "false";
+  pod_cfg.mutable_metadata()->set_namespace_("evil");
+  ASSERT_TRUE(client.RunPodSandbox(&pod_cfg).has_value());
+  EXPECT_EQ(service.last_pod_config.metadata().namespace_(),
+            cri::kCriDefaultPodNamespace);
+  EXPECT_EQ(
+      service.last_pod_config.labels().at(std::string(cri::kCriDefaultLabel)),
+      "true");
+
+  cri::api::ContainerConfig ctr_cfg;
+  (*ctr_cfg.mutable_labels())[std::string(cri::kCriDefaultLabel)] = "false";
+  ASSERT_TRUE(client.CreateContainer("pod-123", pod_cfg, &ctr_cfg).has_value());
+  EXPECT_EQ(service.last_container_config.labels().at(
+                std::string(cri::kCriDefaultLabel)),
+            "true");
+}
+
+}  // namespace

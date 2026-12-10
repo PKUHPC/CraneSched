@@ -104,9 +104,10 @@ TEST_F(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
   EXPECT_EQ(job_in_db.runtime_attr().status(), crane::grpc::Completed);
 
   auto step = MakeStep(running.get(), "running-step");
+  step->SetStepType(crane::grpc::DAEMON);
   std::vector<Ctld::StepInCtld*> steps{step.get()};
   ASSERT_TRUE(client->AppendSteps(steps));
-  EXPECT_EQ(step->StepId(), 0);
+  EXPECT_EQ(step->StepId(), kDaemonStepId);
   EXPECT_EQ(step->StepDbId(), 1);
 
   crane::grpc::StepInEmbeddedDb step_in_db;
@@ -120,6 +121,9 @@ TEST_F(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
   job_in_db.Clear();
   EXPECT_FALSE(client->FetchJobDataInDb(0, pending->JobDbId(), &job_in_db));
 
+  // Recovery rebuilds a missing counter from the DAEMON record as 1, the
+  // same next ID stored by older versions before PRIMARY was appended.
+  ASSERT_TRUE(client->ResetJobStepIdCounter(running->JobId()));
   client.reset();
 
   auto recovered_client = Ctld::MakeEmbeddedDbClient();
@@ -144,7 +148,7 @@ TEST_F(EmbeddedDbClientTest, RocksDbCurrentApiSmoke) {
 
   auto recovered_step = MakeStep(running.get(), "recovered-running-step");
   ASSERT_TRUE(recovered_client->AppendSteps({recovered_step.get()}));
-  EXPECT_EQ(recovered_step->StepId(), 1);
+  EXPECT_EQ(recovered_step->StepId(), 2);
   EXPECT_EQ(recovered_step->StepDbId(), 2);
 
   ASSERT_TRUE(recovered_client->PurgeEndedSteps(
@@ -170,8 +174,8 @@ TEST_F(EmbeddedDbClientTest, RocksDbStepCountersArePerJob) {
   auto reset_job_step = MakeStep(reset_job.get(), "reset-job-step");
   ASSERT_TRUE(
       client->AppendSteps({purged_job_step.get(), reset_job_step.get()}));
-  EXPECT_EQ(purged_job_step->StepId(), 0);
-  EXPECT_EQ(reset_job_step->StepId(), 0);
+  EXPECT_EQ(purged_job_step->StepId(), 2);
+  EXPECT_EQ(reset_job_step->StepId(), 2);
   EXPECT_EQ(purged_job_step->StepDbId(), 1);
   EXPECT_EQ(reset_job_step->StepDbId(), 2);
 
@@ -185,8 +189,8 @@ TEST_F(EmbeddedDbClientTest, RocksDbStepCountersArePerJob) {
       MakeStep(reset_job.get(), "reset-job-step-after-reset");
   ASSERT_TRUE(client->AppendSteps(
       {purged_job_step_after_purge.get(), reset_job_step_after_reset.get()}));
-  EXPECT_EQ(purged_job_step_after_purge->StepId(), 0);
-  EXPECT_EQ(reset_job_step_after_reset->StepId(), 0);
+  EXPECT_EQ(purged_job_step_after_purge->StepId(), purged_job_step->StepId());
+  EXPECT_EQ(reset_job_step_after_reset->StepId(), reset_job_step->StepId());
   EXPECT_EQ(purged_job_step_after_purge->StepDbId(), 3);
   EXPECT_EQ(reset_job_step_after_reset->StepDbId(), 4);
 
@@ -202,8 +206,10 @@ TEST_F(EmbeddedDbClientTest, RocksDbStepCountersArePerJob) {
       MakeStep(reset_job.get(), "reset-job-step-after-restart");
   ASSERT_TRUE(client->AppendSteps({purged_job_step_after_restart.get(),
                                    reset_job_step_after_restart.get()}));
-  EXPECT_EQ(purged_job_step_after_restart->StepId(), 1);
-  EXPECT_EQ(reset_job_step_after_restart->StepId(), 1);
+  EXPECT_EQ(purged_job_step_after_restart->StepId(),
+            purged_job_step_after_purge->StepId() + 1);
+  EXPECT_EQ(reset_job_step_after_restart->StepId(),
+            reset_job_step_after_reset->StepId() + 1);
   EXPECT_EQ(purged_job_step_after_restart->StepDbId(), 5);
   EXPECT_EQ(reset_job_step_after_restart->StepDbId(), 6);
 

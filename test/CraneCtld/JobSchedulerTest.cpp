@@ -159,9 +159,16 @@ class JobSchedulerTest : public ::testing::Test {
     // Node filters are validated against the runtime node metadata.
     g_meta_container = std::make_unique<Ctld::CranedMetaContainer>();
     g_meta_container->InitFromConfig(g_config);
+    job_.node_num = nodes;
     job_.SetCranedIds(std::move(craned_ids));
     job_.SetStepResAvail(allocation);
     job_.SetAllocatedRes(std::move(allocation));
+    auto daemon = std::make_unique<Ctld::DaemonStepInCtld>();
+    daemon->InitFromJob(job_);
+    daemon->SetStepId(kDaemonStepId);
+    daemon->SetStatus(crane::grpc::Running);
+    job_.ReleaseDaemonStep();
+    job_.SetDaemonStep(std::move(daemon));
   }
 
   crane::grpc::StepToCtld Request(uint32_t ntasks = 1, uint32_t nodes = 1,
@@ -435,7 +442,8 @@ TEST_F(JobSchedulerTest, RecoveryRetainsResourcesUntilTheStepIsReleased) {
     conflicting.mutable_runtime_attr()->set_step_id(3);
     conflicting.mutable_runtime_attr()->set_step_db_id(43);
     std::vector<crane::grpc::StepInEmbeddedDb> records{
-        SaveStep(*scheduled.front()), conflicting};
+        SaveStep(*job_.DaemonStep()), SaveStep(*scheduled.front()),
+        conflicting};
     Ctld::JobInCtld recovered;
     recovered.SetFieldsByJobToCtld(job_.JobToCtld());
     recovered.SetFieldsByRuntimeAttrOfJob(job_.RuntimeAttr());
