@@ -30,6 +30,52 @@ std::unexpected<CraneRichError> SubmitError(CraneErrCode code) {
   return std::unexpected(FormatRichErr(code, "{}", CraneErrStr(code)));
 }
 
+void SubtractResourceViewClamped(ResourceView& cur, const ResourceView& need) {
+  if (need <= cur) {
+    cur -= need;
+    return;
+  }
+  cur.SetCpuCount(need.GetCpuCount() <= cur.GetCpuCount()
+                      ? cur.GetCpuCount() - need.GetCpuCount()
+                      : cpu_t{0});
+  cur.SetMemoryBytes(need.GetMemoryBytes() <= cur.GetMemoryBytes()
+                         ? cur.GetMemoryBytes() - need.GetMemoryBytes()
+                         : 0);
+  cur.SetMemorySwBytes(need.GetMemorySwBytes() <= cur.GetMemorySwBytes()
+                           ? cur.GetMemorySwBytes() - need.GetMemorySwBytes()
+                           : 0);
+  auto& cur_gres = cur.GetGresMap();
+  for (const auto& [name, need_gc] : need.GetGresMap()) {
+    auto it = cur_gres.find(name);
+    if (it == cur_gres.end()) continue;
+    auto& cur_gc = it->second;
+    cur_gc.total =
+        need_gc.total <= cur_gc.total ? cur_gc.total - need_gc.total : 0;
+    for (const auto& [type, need_cnt] : need_gc.specified) {
+      auto sit = cur_gc.specified.find(type);
+      if (sit == cur_gc.specified.end()) continue;
+      if (need_cnt < sit->second) {
+        sit->second -= need_cnt;
+      } else {
+        cur_gc.specified.erase(sit);
+      }
+    }
+    if (cur_gc.IsZero()) cur_gres.erase(it);
+  }
+}
+
+void SubtractMetaResourceClamped(MetaResource& cur, const MetaResource& need) {
+  cur.submit_jobs_count = need.submit_jobs_count <= cur.submit_jobs_count
+                              ? cur.submit_jobs_count - need.submit_jobs_count
+                              : 0;
+  cur.jobs_count =
+      need.jobs_count <= cur.jobs_count ? cur.jobs_count - need.jobs_count : 0;
+  cur.wall_time = need.wall_time <= cur.wall_time
+                      ? cur.wall_time - need.wall_time
+                      : absl::ZeroDuration();
+  SubtractResourceViewClamped(cur.resource, need.resource);
+}
+
 }  // namespace
 
 /* ---------------------------------------------------------------------------
@@ -253,6 +299,10 @@ void AccountMetaContainer::FreeMetaSubmitResource(const JobInCtld& job,
       "count={}.",
       job.JobId(), job.Username(), job.account, count);
 
+  std::scoped_lock user_lock(m_user_stripes_[StripeForKey_(job.Username())]);
+  auto account_locks = LockAccountStripes_(job.account_chain);
+  std::scoped_lock qos_lock(m_qos_stripes_[StripeForKey_(job.qos)]);
+
   MetaResource meta_resource{.resource = ResourceView{},
                              .jobs_count = 0,
                              .submit_jobs_count = count,
@@ -265,6 +315,10 @@ void AccountMetaContainer::FreeMetaSubmitResource(const JobInCtld& job,
 void AccountMetaContainer::FreeMetaResource(const JobInCtld& job) {
   CRANE_DEBUG("Free meta resource for job {} of user {} and account {}.",
               job.JobId(), job.Username(), job.account);
+
+  std::scoped_lock user_lock(m_user_stripes_[StripeForKey_(job.Username())]);
+  auto account_locks = LockAccountStripes_(job.account_chain);
+  std::scoped_lock qos_lock(m_qos_stripes_[StripeForKey_(job.qos)]);
 
   MetaResource meta_resource{.resource = job.allocated_res_view,
                              .jobs_count = 1,
@@ -281,6 +335,10 @@ void AccountMetaContainer::FreeMetaRunningResource(const JobInCtld& job) {
       "account {}.",
       job.JobId(), job.Username(), job.account);
 
+  std::scoped_lock user_lock(m_user_stripes_[StripeForKey_(job.Username())]);
+  auto account_locks = LockAccountStripes_(job.account_chain);
+  std::scoped_lock qos_lock(m_qos_stripes_[StripeForKey_(job.qos)]);
+
   MetaResource meta_resource{.resource = job.allocated_res_view,
                              .jobs_count = 1,
                              .submit_jobs_count = 0,
@@ -294,6 +352,10 @@ void AccountMetaContainer::FreeMetaResource(const PdJobInScheduler& job) {
   CRANE_DEBUG("Free meta resource for job {} of user {} and account {}.",
               job.job_id, job.username, job.account);
 
+  std::scoped_lock user_lock(m_user_stripes_[StripeForKey_(job.username)]);
+  auto account_locks = LockAccountStripes_(job.account_chain);
+  std::scoped_lock qos_lock(m_qos_stripes_[StripeForKey_(job.qos)]);
+
   MetaResource meta_resource{.resource = job.allocated_res.View(),
                              .jobs_count = 1,
                              .submit_jobs_count = 0,
@@ -301,6 +363,26 @@ void AccountMetaContainer::FreeMetaResource(const PdJobInScheduler& job) {
 
   DoFreeResource_(job.job_id, job.username, job.account_chain, job.qos,
                   job.partition_id, meta_resource);
+}
+
+void AccountMetaContainer::UpdateRunningWallTime(
+    const JobInCtld& job, absl::Duration old_time_limit,
+    absl::Duration new_time_limit) {
+  if (new_time_limit == old_time_limit) return;
+
+  std::scoped_lock user_lock(m_user_stripes_[StripeForKey_(job.Username())]);
+  auto account_locks = LockAccountStripes_(job.account_chain);
+  std::scoped_lock qos_lock(m_qos_stripes_[StripeForKey_(job.qos)]);
+
+  if (new_time_limit > old_time_limit) {
+    MetaResource delta{.wall_time = new_time_limit - old_time_limit};
+    DoMallocResource_(job.JobId(), job.Username(), job.account_chain, job.qos,
+                      job.partition_id, delta);
+  } else {
+    MetaResource delta{.wall_time = old_time_limit - new_time_limit};
+    DoFreeResource_(job.JobId(), job.Username(), job.account_chain, job.qos,
+                    job.partition_id, delta, false);
+  }
 }
 
 void AccountMetaContainer::UserAddJob(const std::string& username,
@@ -1170,7 +1252,6 @@ void AccountMetaContainer::DoFreeResource_(
       job_id, username, account_chain.front(), qos, partition_id,
       meta_resource.DebugString());
 
-  // Helper: safely subtract meta_resource from map[key], zeroing on underflow.
   auto safe_sub = [&](auto& map, const std::string& key,
                       const std::string& entity_type,
                       const std::string& entity_name) {
@@ -1190,7 +1271,7 @@ void AccountMetaContainer::DoFreeResource_(
           "cur: {}, need: {}.",
           job_id, entity_type, entity_name, val.DebugString(),
           meta_resource.DebugString());
-      val.SetToZero();
+      SubtractMetaResourceClamped(val, meta_resource);
     }
     if (val.IsZero()) map.erase(it);
   };
@@ -1233,7 +1314,7 @@ void AccountMetaContainer::DoFreeResource_(
               "Trying to free more resource than allocated for job {} of qos "
               "{}, cur: {}, need: {}.",
               job_id, qos, val.DebugString(), meta_resource.DebugString());
-          val.SetToZero();
+          SubtractMetaResourceClamped(val, meta_resource);
         }
       });
 

@@ -151,6 +151,10 @@ class AccountMetaContainer final {
    */
   void FreeMetaResource(const PdJobInScheduler& job);
 
+  void UpdateRunningWallTime(const JobInCtld& job,
+                             absl::Duration old_time_limit,
+                             absl::Duration new_time_limit);
+
   /*
    * Remove all cached meta entries for a deleted user/account/qos object.
    * IN: username/account/qos - name of the deleted entity
@@ -173,6 +177,7 @@ class AccountMetaContainer final {
 
  private:
   friend class ArrayRequeueCancellationTest;
+  friend class AccountMetaWallTimeTest;
 
   const static int kNumStripes = 128;
   using AccountRawMap =
