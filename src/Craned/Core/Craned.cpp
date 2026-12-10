@@ -1497,46 +1497,6 @@ void CreateRequiredDirectories() {
   }
 }
 
-CraneExpectedRich<void> ValidateContainerHostPrerequisites() {
-  if (CgroupManager::GetCgroupVersion() !=
-      CgConstant::CgroupVersion::CGROUP_V2) {
-    return std::unexpected(FormatRichErr(
-        CraneErrCode::ERR_CGROUP,
-        "Container feature requires host cgroup v2 (unified hierarchy); "
-        "cgroup v1 and hybrid modes are unsupported when Container.Enabled is "
-        "true."));
-  }
-  return {};
-}
-
-CraneExpectedRich<void> ValidateContainerRuntimeCompatibility(
-    const cri::CriClient& client) {
-  auto runtime_version = client.GetVersion();
-  if (!runtime_version.has_value()) {
-    return std::unexpected(runtime_version.error());
-  }
-
-  CRANE_INFO("CRI runtime detected: name={}, version={}, api_version={}",
-             runtime_version->runtime_name(),
-             runtime_version->runtime_version(),
-             runtime_version->runtime_api_version());
-  if (auto ver_ok = cri::CriClient::CheckRuntimeVersion(
-          runtime_version->runtime_name(), runtime_version->runtime_version());
-      !ver_ok.has_value()) {
-    return std::unexpected(ver_ok.error());
-  }
-  if (absl::AsciiStrToLower(absl::StripAsciiWhitespace(
-          runtime_version->runtime_name())) == "cri-o") {
-    CRANE_WARN(
-        "CRI-O support is experimental; ensure cgroup_manager = \"cgroupfs\" "
-        "and conmon_cgroup = \"pod\" are configured.");
-  }
-  if (auto cg_ok = client.CheckCgroupDriver(); !cg_ok.has_value()) {
-    return std::unexpected(cg_ok.error());
-  }
-  return {};
-}
-
 void Recover(const crane::grpc::ConfigureCranedRequest& config_from_ctld) {
   // FIXME: Ctld cancel job after Configure Request sent, will keep invalid jobs
   // FIXME: Add API InitAndRetryToRecoverJobs(Expected Job List) -> Result
@@ -1674,13 +1634,13 @@ void GlobalVariableInit() {
   CgroupManager::Init(StrToLogLevel(g_config.CranedDebugLevel).value());
   CgroupManager::ConfigureCgroupOpConcurrency(
       g_config.CranedConf.CgroupOpConcurrency);
-  if (g_config.Container.Enabled) {
-    if (auto host_ok = ValidateContainerHostPrerequisites();
-        !host_ok.has_value()) {
-      CRANE_ERROR("Container host prerequisite check failed: {}",
-                  host_ok.error().description());
-      std::exit(1);
-    }
+  if (g_config.Container.Enabled && CgroupManager::GetCgroupVersion() !=
+                                        CgConstant::CgroupVersion::CGROUP_V2) {
+    CRANE_ERROR(
+        "Container host prerequisite check failed: container feature requires "
+        "host cgroup v2 (unified hierarchy); cgroup v1 and hybrid modes are "
+        "unsupported when Container.Enabled is true.");
+    std::exit(1);
   }
   if (CgroupManager::GetCgroupVersion() ==
           CgConstant::CgroupVersion::CGROUP_V1 &&
@@ -1725,7 +1685,7 @@ void GlobalVariableInit() {
         {.request_timeout = g_config.Container.CriRequestTimeout,
          .image_pulling_timeout = g_config.Container.ImagePullingTimeout});
 
-    if (auto runtime_ok = ValidateContainerRuntimeCompatibility(*g_cri_client);
+    if (auto runtime_ok = g_cri_client->CheckRuntimeCompatibility();
         !runtime_ok.has_value()) {
       CRANE_ERROR("Container runtime compatibility check failed: {}",
                   runtime_ok.error().description());

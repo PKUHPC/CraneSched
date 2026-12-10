@@ -113,6 +113,7 @@ class CriClient {
   void Version() const;
   CraneExpectedRich<api::CgroupDriver> GetCgroupDriver() const;
   CraneExpectedRich<void> CheckCgroupDriver() const;
+  CraneExpectedRich<void> CheckRuntimeCompatibility() const;
   void RuntimeConfig() const;
 
   static std::optional<std::pair<uint32_t, uint32_t>>

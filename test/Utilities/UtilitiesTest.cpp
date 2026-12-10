@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/strings/str_join.h>
 #include <grp.h>
 #include <gtest/gtest.h>
@@ -503,5 +504,84 @@ TEST_F(FilePermissionsTest, TrailingSlashDoesNotFollowLinkedDirectory) {
   auto result = util::os::EnsureServiceDirectory(link.string() + "/", 0700);
   ASSERT_FALSE(result);
   Check(target, 0777);
+}
+
+TEST_F(FilePermissionsTest,
+       ServicePrivateDirAndFilePrimitivesEnforceModesTypesAndAtomicReplace) {
+  auto dir = root_ / "private-state";
+  ASSERT_TRUE(util::os::EnsureServiceDirectory(dir, 0700).has_value());
+  {
+    auto dir_fd = util::os::OpenServiceDirectoryFd(AT_FDCWD, dir.c_str(), true);
+    ASSERT_TRUE(dir_fd.has_value()) << dir_fd.error().message();
+    absl::Cleanup close_dir_fd = [fd = *dir_fd] { close(fd); };
+
+    // Missing entry returns std::nullopt rather than an error.
+    auto missing = util::os::ReadPrivateFileAt(*dir_fd, dir, "state.bin", 1024);
+    ASSERT_TRUE(missing.has_value());
+    EXPECT_FALSE(missing->has_value());
+
+    // Atomic publish operates strictly via dir_fd (dir_path is diagnostic
+    // only), creates a 0600 file, and replaces cleanly without temp leftovers.
+    const auto diagnostic_path = root_ / "nonexistent-diagnostic-path";
+    ASSERT_TRUE(util::os::WritePrivateFileAt(*dir_fd, diagnostic_path,
+                                             "state.bin", "v1")
+                    .has_value());
+    Check(dir / "state.bin", 0600);
+    ASSERT_TRUE(util::os::WritePrivateFileAt(*dir_fd, diagnostic_path,
+                                             "state.bin", "v2")
+                    .has_value());
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(dir),
+                            std::filesystem::directory_iterator{}),
+              1);
+    auto content = util::os::ReadPrivateFileAt(*dir_fd, dir, "state.bin", 1024);
+    ASSERT_TRUE(content.has_value() && content->has_value());
+    EXPECT_EQ(**content, "v2");
+
+    // Multi-component or traversal file names are rejected.
+    EXPECT_FALSE(util::os::WritePrivateFileAt(*dir_fd, dir, "sub/state", "x")
+                     .has_value());
+    EXPECT_FALSE(
+        util::os::WritePrivateFileAt(*dir_fd, dir, "..", "x").has_value());
+    EXPECT_FALSE(util::os::ReadPrivateFileAt(*dir_fd, dir, "sub/state", 1024)
+                     .has_value());
+    EXPECT_FALSE(
+        util::os::ReadPrivateFileAt(*dir_fd, dir, "", 1024).has_value());
+
+    // Oversize, permissive (0644), symlinked, and non-regular (FIFO) files are
+    // rejected without blocking.
+    EXPECT_FALSE(
+        util::os::ReadPrivateFileAt(*dir_fd, dir, "state.bin", 1).has_value());
+    ASSERT_EQ(chmod((dir / "state.bin").c_str(), 0644), 0);
+    EXPECT_FALSE(util::os::ReadPrivateFileAt(*dir_fd, dir, "state.bin", 1024)
+                     .has_value());
+    ASSERT_EQ(chmod((dir / "state.bin").c_str(), 0600), 0);
+
+    std::filesystem::create_symlink(dir / "state.bin", dir / "state.link");
+    EXPECT_FALSE(util::os::ReadPrivateFileAt(*dir_fd, dir, "state.link", 1024)
+                     .has_value());
+
+    const auto fifo = dir / "state.fifo";
+    ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0);
+    EXPECT_FALSE(util::os::ReadPrivateFileAt(*dir_fd, dir, "state.fifo", 1024)
+                     .has_value());
+  }
+
+  // Permissive (0755) and symlinked directories (including trailing slash) fail
+  // OpenServiceDirectoryFd.
+  ASSERT_EQ(chmod(dir.c_str(), 0755), 0);
+  EXPECT_FALSE(util::os::OpenServiceDirectoryFd(AT_FDCWD, dir.c_str(), true)
+                   .has_value());
+  ASSERT_EQ(chmod(dir.c_str(), 0700), 0);
+  auto link = root_ / "private-link";
+  std::filesystem::create_directory_symlink(dir, link);
+  EXPECT_FALSE(util::os::OpenServiceDirectoryFd(AT_FDCWD, link.c_str(), true)
+                   .has_value());
+  EXPECT_FALSE(util::os::OpenServiceDirectoryFd(
+                   AT_FDCWD, (link.string() + "/").c_str(), true)
+                   .has_value());
+  EXPECT_FALSE(
+      util::os::OpenServiceDirectoryFd(AT_FDCWD, "", true).has_value());
+  EXPECT_FALSE(
+      util::os::OpenServiceDirectoryFd(AT_FDCWD, nullptr, true).has_value());
 }
 }  // namespace

@@ -56,6 +56,15 @@ TEST(CriClientTest, IsCgroupDriverSupported) {
 TEST(CriClientTest, EnforcesCgroupDriverAndTrustedLabels) {
   class MockCriRuntimeService final : public cri::api::RuntimeService::Service {
    public:
+    grpc::Status Version(grpc::ServerContext*, const cri::api::VersionRequest*,
+                         cri::api::VersionResponse* resp) override {
+      if (!version_status.ok()) return version_status;
+      resp->set_runtime_name(runtime_name);
+      resp->set_runtime_version(runtime_version);
+      resp->set_runtime_api_version("v1");
+      return grpc::Status::OK;
+    }
+
     grpc::Status RuntimeConfig(grpc::ServerContext*,
                                const cri::api::RuntimeConfigRequest*,
                                cri::api::RuntimeConfigResponse* resp) override {
@@ -80,6 +89,9 @@ TEST(CriClientTest, EnforcesCgroupDriverAndTrustedLabels) {
       return grpc::Status::OK;
     }
 
+    grpc::Status version_status{grpc::Status::OK};
+    std::string runtime_name{"containerd"};
+    std::string runtime_version{"2.3.2"};
     grpc::Status status{grpc::Status::OK};
     bool include_linux{true};
     cri::api::CgroupDriver driver{cri::api::CgroupDriver::CGROUPFS};
@@ -103,10 +115,19 @@ TEST(CriClientTest, EnforcesCgroupDriverAndTrustedLabels) {
   cri::CriClient client;
   client.InitChannelAndStub(endpoint, endpoint);
 
+  EXPECT_TRUE(client.CheckRuntimeCompatibility().has_value());
+  service.runtime_name = "cri-o";
+  service.runtime_version = "1.30.0";
+  EXPECT_TRUE(client.CheckRuntimeCompatibility().has_value());
+  service.runtime_name = "containerd";
+  service.runtime_version = "1.7.27";
+  EXPECT_FALSE(client.CheckRuntimeCompatibility().has_value());
+  service.runtime_version = "2.3.2";
+
   EXPECT_TRUE(client.CheckCgroupDriver().has_value());
 
   service.driver = cri::api::CgroupDriver::SYSTEMD;
-  auto err = client.CheckCgroupDriver();
+  auto err = client.CheckRuntimeCompatibility();
   ASSERT_FALSE(err.has_value());
   EXPECT_NE(err.error().description().find("SYSTEMD"), std::string::npos);
 

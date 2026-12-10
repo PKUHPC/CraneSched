@@ -36,6 +36,7 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -358,6 +359,180 @@ std::expected<void, std::error_code> EnsureServiceDirectory(
     }
   }
   return {};
+}
+
+namespace {
+
+bool IsSinglePathComponent(const char* name) {
+  if (name == nullptr) return false;
+  const std::string_view view{name};
+  return !view.empty() && view != "." && view != ".." &&
+         view.find('/') == std::string_view::npos;
+}
+
+}  // namespace
+
+std::expected<int, std::error_code> OpenServiceDirectoryFd(
+    int parent_fd, const char* path, bool require_private_mode) {
+  if (path == nullptr) {
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+  }
+  std::string normalized_path{path};
+  while (normalized_path.size() > 1 && normalized_path.back() == '/') {
+    normalized_path.pop_back();
+  }
+  if (normalized_path.empty()) {
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+  }
+  int fd = openat(parent_fd, normalized_path.c_str(),
+                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    return std::unexpected(std::error_code(errno, std::generic_category()));
+  }
+  struct stat st{};
+  if (fstat(fd, &st) != 0) {
+    const int err = errno;
+    close(fd);
+    return std::unexpected(std::error_code(err, std::generic_category()));
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+      (require_private_mode && (st.st_mode & 0077) != 0)) {
+    close(fd);
+    return std::unexpected(std::make_error_code(std::errc::permission_denied));
+  }
+  return fd;
+}
+
+std::expected<void, std::string> WritePrivateFileAt(
+    int dir_fd, const std::filesystem::path& dir_path, const char* file_name,
+    std::string_view content) {
+  if (!IsSinglePathComponent(file_name)) {
+    return std::unexpected("invalid private file name");
+  }
+  const auto target_path = dir_path / file_name;
+
+  thread_local std::mt19937_64 rng{std::random_device{}()};
+  int fd = -1;
+  std::string tmp_name;
+  constexpr int kMaxAttempts = 64;
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    tmp_name = std::format("{}.{:012x}", file_name, rng() & 0xffffffffffffULL);
+    fd = openat(dir_fd, tmp_name.c_str(),
+                O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) break;
+    if (errno != EEXIST) {
+      return std::unexpected(
+          std::format("failed to create temporary private file for {}: {}",
+                      target_path.string(), std::strerror(errno)));
+    }
+  }
+  if (fd < 0) {
+    return std::unexpected(
+        std::format("failed to create unique temporary private file for {}",
+                    target_path.string()));
+  }
+  absl::Cleanup cleanup_tmp = [&] {
+    if (fd >= 0) close(fd);
+    if (!tmp_name.empty()) unlinkat(dir_fd, tmp_name.c_str(), 0);
+  };
+
+  std::string_view remaining = content;
+  while (!remaining.empty()) {
+    ssize_t written = write(fd, remaining.data(), remaining.size());
+    if (written < 0) {
+      if (errno == EINTR) continue;
+      return std::unexpected(std::format("failed to write private file {}: {}",
+                                         target_path.string(),
+                                         std::strerror(errno)));
+    }
+    if (written == 0) {
+      return std::unexpected(
+          std::format("failed to write private file {}: short write",
+                      target_path.string()));
+    }
+    remaining.remove_prefix(static_cast<size_t>(written));
+  }
+
+  if (fchmod(fd, 0600) != 0) {
+    return std::unexpected(
+        std::format("failed to set permissions on private file {}: {}",
+                    target_path.string(), std::strerror(errno)));
+  }
+
+  const int close_rc = close(fd);
+  fd = -1;
+  if (close_rc != 0) {
+    return std::unexpected(std::format("failed to close private file {}: {}",
+                                       target_path.string(),
+                                       std::strerror(errno)));
+  }
+
+  if (renameat(dir_fd, tmp_name.c_str(), dir_fd, file_name) != 0) {
+    return std::unexpected(std::format("failed to publish private file {}: {}",
+                                       target_path.string(),
+                                       std::strerror(errno)));
+  }
+  tmp_name.clear();
+  return {};
+}
+
+std::expected<std::optional<std::string>, std::string> ReadPrivateFileAt(
+    int dir_fd, const std::filesystem::path& dir_path, const char* file_name,
+    size_t max_bytes) {
+  if (!IsSinglePathComponent(file_name)) {
+    return std::unexpected("invalid private file name");
+  }
+  const auto target_path = dir_path / file_name;
+  int fd =
+      openat(dir_fd, file_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
+    const int err = errno;
+    if (err == ENOENT) {
+      return std::optional<std::string>{std::nullopt};
+    }
+    return std::unexpected(std::format("failed to open private file {}: {}",
+                                       target_path.string(),
+                                       std::strerror(err)));
+  }
+  absl::Cleanup close_fd = [fd] { close(fd); };
+
+  struct stat st{};
+  if (fstat(fd, &st) != 0) {
+    return std::unexpected(std::format("failed to stat private file {}: {}",
+                                       target_path.string(),
+                                       std::strerror(errno)));
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return std::unexpected(std::format("private file path {} is not regular",
+                                       target_path.string()));
+  }
+  if (st.st_uid != geteuid() || (st.st_mode & 0077) != 0) {
+    return std::unexpected(
+        std::format("private file {} has unexpected ownership or permissions",
+                    target_path.string()));
+  }
+
+  std::string content;
+  std::array<char, 4096> buf{};
+  while (true) {
+    const ssize_t n = read(fd, buf.data(), buf.size());
+    if (n > 0) {
+      if (static_cast<size_t>(n) > max_bytes - content.size()) {
+        return std::unexpected(
+            std::format("private file {} exceeds maximum size ({} bytes)",
+                        target_path.string(), max_bytes));
+      }
+      content.append(buf.data(), static_cast<size_t>(n));
+      continue;
+    }
+    if (n == 0) break;
+    if (errno == EINTR) continue;
+    return std::unexpected(std::format("failed to read private file {}: {}",
+                                       target_path.string(),
+                                       std::strerror(errno)));
+  }
+
+  return std::optional<std::string>{std::move(content)};
 }
 
 bool CreateFoldersForFile(std::string const& p) {
