@@ -912,10 +912,10 @@ var fieldProcessors = map[string]FieldProcessor{
 // Format: %[[.]size]type[suffix]
 // Examples:
 //   - %j      : JobID without width constraint, left-aligned
-//   - %5j     : JobID with minimum width 5, left-aligned (pad right)
-//   - %.5j    : JobID with minimum width 5, right-aligned (pad left)
-//   - %10t    : State with minimum width 10, left-aligned
-//   - %.10t   : State with minimum width 10, right-aligned
+//   - %5j     : JobID with width 5 (min width with -F), left-aligned (pad right)
+//   - %.5j    : JobID with width 5 (min width with -F), right-aligned (pad left)
+//   - %10t    : State with width 10 (min width with -F), left-aligned
+//   - %.10t   : State with width 10 (min width with -F), right-aligned
 func FormatData(items []*JobOrStep) (header []string, tableData [][]string, err error) {
 	re := regexp.MustCompile(`%(\.)?(\d+)?([a-zA-Z]+)`)
 	specifiers := re.FindAllStringSubmatchIndex(FlagFormat, -1)

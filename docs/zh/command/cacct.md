@@ -228,8 +228,8 @@ Flags:
                              Fields are identified by a percent sign (%) followed by a character or string.
                              Format specification: %[[.]size]type
                                - Without size: field uses natural width
-                               - With size only (%5j): field uses minimum width, left-aligned (padding on right)
-                               - With dot and size (%.5j): field uses minimum width, right-aligned (padding on left)
+                               - With size only (%5j): field uses fixed width (min width with -F), left-aligned (padding on right)
+                               - With dot and size (%.5j): field uses fixed width (min width with -F), right-aligned (padding on left)
                              
                              Supported format identifiers or string, string case insensitive:
                                 %a/%Account           - Display the account associated with the job.
@@ -269,8 +269,8 @@ Flags:
                              
                              Examples:
                                --format "%j %n %t"              # Natural width for all fields
-                               --format "%5j %20n %t"           # Left-aligned: JobID (min 5), JobName (min 20), State
-                               --format "%.5j %.20n %t"         # Right-aligned: JobID (min 5), JobName (min 20), State
+                               --format "%5j %20n %t"           # Left-aligned: JobID (width 5), JobName (width 20), State
+                               --format "%.5j %.20n %t"         # Right-aligned: JobID (width 5), JobName (width 20), State
                                --format "ID:%8j | Name:%.15n"   # Mixed: left-aligned JobID, right-aligned JobName with prefix
                              
                              Note: If the format is invalid or unrecognized, the program will terminate with an error message.
@@ -643,16 +643,16 @@ JOBID   JOBNAME     PARTITION ACCOUNT STATE
 cacct --format "%j %n %t"
 ```
 
-**左对齐，带最小宽度：**
+**左对齐，带最小宽度（`-F`）：**
 
 ```bash
-cacct --format "%5j %20n %t"
+cacct -F --format "%5j %20n %t"
 ```
 
-**右对齐，带最小宽度：**
+**右对齐，带最小宽度（`-F`）：**
 
 ```bash
-cacct --format "%.5j %.20n %t"
+cacct -F --format "%.5j %.20n %t"
 ```
 
 **带标签的混合格式：**
