@@ -20,6 +20,7 @@ package ccon
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
@@ -94,10 +95,9 @@ func logExecute(cmd *cobra.Command, args []string) error {
 		return util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("step %d.%d is not a container", jobID, stepID))
 	}
 
-	cwd := targetStep.Cwd
-	if cwd == "" {
-		cwd = job.Cwd
-	}
+	// CRI resolves ContainerConfig.log_path relative to PodSandboxConfig.log_directory
+	// (rooted at the Pod job's cwd), even when a COMMON step was submitted elsewhere.
+	cwd := resolveLogCwd(job, targetStep)
 
 	var nodeName string
 	if targetStep.Status == protos.JobStatus_Running {
@@ -166,6 +166,10 @@ func logExecute(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+func resolveLogCwd(job *protos.JobInfo, step *protos.StepInfo) string {
+	return cmp.Or(job.GetCwd(), step.GetCwd())
 }
 
 func buildLogPath(cwd, nodeName string, jobId, stepId uint32) (string, error) {

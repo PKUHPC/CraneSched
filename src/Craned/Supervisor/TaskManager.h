@@ -372,8 +372,8 @@ class PodInstance : public ITaskInstance {
 
   const TaskExitInfo& HandlePodExited();
 
-  // NOTE: This is a public constant and will be used by ContainerInstance.
-  // We use this to get a consistent user-visible log dir for pod/containers.
+  // Consistent user-visible log dir pattern for pod/container logs
+  // (<cwd>/<job_id>.out).
   static constexpr std::string_view kPodLogDirPattern = "{}.out";
 
  private:
@@ -384,6 +384,7 @@ class PodInstance : public ITaskInstance {
 
   std::filesystem::path m_log_dir_;
   bool m_state_persisted_{false};
+  bool m_sandbox_removal_pending_{false};
 };
 
 class ContainerInstance : public ITaskInstance {
@@ -415,10 +416,10 @@ class ContainerInstance : public ITaskInstance {
   const TaskExitInfo& HandleContainerExited(
       const cri::api::ContainerStatus& status);
 
- private:
-  // Container related constants (step_id.node_id.log)
+  // Container log file name relative to PodSandboxConfig.log_directory.
   static constexpr std::string_view kContainerLogFilePattern = "{}.{}.log";
 
+ private:
   CraneErrCode LoadPodSandboxInfo_(
       const crane::grpc::PodJobAdditionalMeta* pod_meta);
 

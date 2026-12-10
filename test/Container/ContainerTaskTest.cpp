@@ -282,11 +282,35 @@ class ContainerTerminationTest : public ::testing::Test {
                  ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "remove failed")
                  : grpc::Status::OK;
     }
+    grpc::Status RunPodSandbox(
+        grpc::ServerContext*, const cri::api::RunPodSandboxRequest*,
+        cri::api::RunPodSandboxResponse* response) override {
+      response->set_pod_sandbox_id(std::format("pod-{}", ++run_pod_calls));
+      return grpc::Status::OK;
+    }
+    grpc::Status StopPodSandbox(grpc::ServerContext*,
+                                const cri::api::StopPodSandboxRequest*,
+                                cri::api::StopPodSandboxResponse*) override {
+      ++pod_stop_calls;
+      return grpc::Status::OK;
+    }
+    grpc::Status RemovePodSandbox(
+        grpc::ServerContext*, const cri::api::RemovePodSandboxRequest*,
+        cri::api::RemovePodSandboxResponse*) override {
+      ++pod_remove_calls;
+      return fail_pod_remove ? grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                                            "pod remove failed")
+                             : grpc::Status::OK;
+    }
     std::vector<int64_t> timeouts;
     std::chrono::system_clock::duration rpc_budget{};
     int remove_calls{0};
+    int run_pod_calls{0};
+    int pod_stop_calls{0};
+    int pod_remove_calls{0};
     bool fail_stop{false};
     bool fail_remove{false};
+    bool fail_pod_remove{false};
   } service_;
 
   void SetUp() override {
@@ -383,6 +407,86 @@ TEST_F(ContainerTerminationTest, TerminationPollRetriesFailedCriStop) {
   EXPECT_EQ(service_.remove_calls, 3);
   EXPECT_FALSE(step_->IsWaitingForTermination());
   EXPECT_EQ(task.GetFinalInfo()->cause, TaskFinalizeCause::DEADLINE);
+}
+
+TEST_F(ContainerTerminationTest,
+       PodCleanupRetriesFailedRollbackRemoveAndStaysIdempotentAfterKill) {
+  auto old_cfg =
+      std::make_tuple(g_config.CraneBaseDir, g_config.JobId, g_config.StepId,
+                      g_config.CranedIdOfThisNode, g_config.JobCgStr,
+                      g_config.JobName, g_config.SupvCgroupPath);
+  absl::Cleanup restore_cfg = [&] {
+    std::tie(g_config.CraneBaseDir, g_config.JobId, g_config.StepId,
+             g_config.CranedIdOfThisNode, g_config.JobCgStr, g_config.JobName,
+             g_config.SupvCgroupPath) = std::move(old_cfg);
+  };
+
+  const auto state_base = directory_ / "var_crane";
+  const auto cwd = directory_ / "cwd";
+  ASSERT_TRUE(std::filesystem::create_directories(state_base));
+  ASSERT_TRUE(std::filesystem::create_directories(cwd));
+
+  g_config.CraneBaseDir = state_base;
+  g_config.JobId = 42;
+  g_config.StepId = 0;
+  g_config.CranedIdOfThisNode = "node0";
+  g_config.JobCgStr = "crane/job_42";
+  g_config.JobName = "pod-rollback-job";
+  g_config.SupvCgroupPath = "/sys/fs/cgroup/crane/job_42/step_0/system";
+
+  StepToSupv spec;
+  spec.set_job_id(42);
+  spec.set_step_id(0);
+  spec.set_type(crane::grpc::Container);
+  spec.set_step_type(crane::grpc::DAEMON);
+  spec.set_cwd(cwd.string());
+  const PasswordEntry pwd(getuid());
+  ASSERT_TRUE(pwd.Valid());
+  spec.set_uid(pwd.Uid());
+  spec.add_gids(pwd.Gid());
+  spec.mutable_pod_meta()->set_name("pod-rollback");
+  spec.mutable_pod_meta()->set_userns(false);
+  spec.mutable_pod_meta()->set_run_as_user(pwd.Uid());
+  spec.mutable_pod_meta()->set_run_as_group(pwd.Gid());
+
+  auto daemon_step = std::make_unique<StepInstance>(spec);
+  daemon_step->pwd = pwd;
+  daemon_step->gids = {pwd.Gid()};
+  ASSERT_EQ(daemon_step->InitCriClient(), CraneErrCode::SUCCESS);
+
+  PodInstance pod(daemon_step.get(), 0);
+  ASSERT_EQ(pod.Prepare(), CraneErrCode::SUCCESS);
+
+  // Block pod.bin publish while making the initial rollback RemovePodSandbox
+  // fail.
+  const auto job_dir = state_base / kDefaultPodStateDir / "42";
+  ASSERT_TRUE(std::filesystem::create_directories(job_dir / "pod.bin" / "blk"));
+  service_.fail_pod_remove = true;
+  EXPECT_EQ(pod.Spawn(), CraneErrCode::ERR_SYSTEM_ERR);
+  EXPECT_EQ(service_.pod_remove_calls, 1);
+  ASSERT_TRUE(pod.GetExecId().has_value());
+
+  // Failed-start finalization calls Cleanup(), which must retry CRI removal
+  // once.
+  service_.fail_pod_remove = false;
+  EXPECT_EQ(pod.Cleanup(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(service_.pod_remove_calls, 2);
+  EXPECT_FALSE(pod.GetExecId().has_value());
+  EXPECT_EQ(pod.Cleanup(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(service_.pod_remove_calls, 2);
+
+  // Normal lifecycle: Kill() removes the sandbox once; Cleanup() only deletes
+  // the local state directory without calling RemovePodSandbox again.
+  std::filesystem::remove_all(job_dir);
+  ASSERT_EQ(pod.Prepare(), CraneErrCode::SUCCESS);
+  ASSERT_EQ(pod.Spawn(), CraneErrCode::SUCCESS);
+  ASSERT_TRUE(std::filesystem::exists(job_dir / "pod.bin"));
+  ASSERT_EQ(pod.Kill(SIGTERM), CraneErrCode::SUCCESS);
+  EXPECT_EQ(service_.pod_remove_calls, 3);
+  EXPECT_TRUE(pod.GetExecId().has_value());
+  ASSERT_EQ(pod.Cleanup(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(service_.pod_remove_calls, 3);
+  EXPECT_FALSE(std::filesystem::exists(job_dir));
 }
 
 #ifdef linux
@@ -787,6 +891,31 @@ TEST_F(PodStateUnitTest,
   EXPECT_FALSE(read_pod_state(&loaded_cfg, &loaded_id));
   ASSERT_EQ(chmod(cfg_path.c_str(), 0600), 0);
 
+  // Non-regular state entries (such as a FIFO with no writer) must fail
+  // immediately without blocking in openat().
+  const auto fifo_path = job_dir / "pod.fifo";
+  ASSERT_EQ(mkfifo(fifo_path.c_str(), 0600), 0);
+  {
+    auto dir_fd_res = OpenVerifiedPodJobDir_(state_base_, 42, true);
+    ASSERT_TRUE(dir_fd_res.has_value());
+    const int dir_fd = *dir_fd_res;
+    absl::Cleanup close_dir = [dir_fd] { close(dir_fd); };
+    EXPECT_FALSE(ReadPrivatePodStateFile_(dir_fd, job_dir, "pod.fifo",
+                                          kMaxPodConfigBytes)
+                     .has_value());
+  }
+  ASSERT_EQ(unlink(fifo_path.c_str()), 0);
+
+  // ResolveContainerLogFile_ derives the log file from PodSandboxConfig's
+  // log_directory rather than a COMMON step's own cwd, and rejects empty
+  // values.
+  auto resolved_log = ResolveContainerLogFile_(loaded_cfg, 2, "node0");
+  ASSERT_TRUE(resolved_log.has_value());
+  EXPECT_EQ(*resolved_log, user_log_dir / "2.node0.log");
+  cri::api::PodSandboxConfig missing_log_dir;
+  EXPECT_FALSE(
+      ResolveContainerLogFile_(missing_log_dir, 2, "node0").has_value());
+
   ASSERT_EQ(chmod(job_dir.c_str(), 0755), 0);
   EXPECT_FALSE(OpenVerifiedPodJobDir_(state_base_, 42, true).has_value());
   ASSERT_EQ(chmod(job_dir.c_str(), 0700), 0);
@@ -796,11 +925,14 @@ TEST_F(PodStateUnitTest,
   ASSERT_EQ(chmod(pod_root.c_str(), 0700), 0);
 
   // Unpersisted PodInstance::Cleanup is a no-op; RemovePodJobStateDir_ removes
-  // both state files and the per-job directory while preserving pod root.
+  // both state files, any abandoned mkostemp temp files, and the per-job
+  // directory while preserving pod root.
   EXPECT_EQ(pod.Cleanup(), CraneErrCode::SUCCESS);
   EXPECT_TRUE(std::filesystem::exists(cfg_path));
   EXPECT_TRUE(std::filesystem::exists(lock_path));
 
+  std::ofstream(job_dir / "pod.bin.craneX").close();
+  std::ofstream(job_dir / "pod.lock.craneY").close();
   EXPECT_TRUE(RemovePodJobStateDir_(state_base_, 42));
   EXPECT_FALSE(std::filesystem::exists(job_dir));
   EXPECT_TRUE(std::filesystem::is_directory(pod_root));
