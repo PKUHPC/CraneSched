@@ -1738,7 +1738,8 @@ void JobScheduler::ScheduleThread_() {
         }
         if (job->reservation != job_in_scheduler->reservation ||
             job->ReservationCreationOrder() !=
-                job_in_scheduler->reservation_creation_order)
+                job_in_scheduler->reservation_creation_order ||
+            job->time_limit != job_in_scheduler->time_limit)
           continue;
         job->SetCachedPriority(job_in_scheduler->priority);
         if (!job_in_scheduler->materializes_array_child ||
@@ -2924,7 +2925,15 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
 
     for (JobInCtld* target : jobs_to_update) {
       if (time_limit_seconds) {
-        target->SetTimeLimit(absl::Seconds(time_limit_seconds.value()));
+        const absl::Duration old_time_limit = target->time_limit;
+        const absl::Duration new_time_limit =
+            absl::Seconds(time_limit_seconds.value());
+        target->SetTimeLimit(new_time_limit);
+        if (target->Status() != crane::grpc::Pending &&
+            new_time_limit != old_time_limit) {
+          g_account_meta_container->UpdateRunningWallTime(
+              *target, old_time_limit, new_time_limit);
+        }
       }
       if (absl_deadline_time) {
         target->deadline_time = absl_deadline_time.value();

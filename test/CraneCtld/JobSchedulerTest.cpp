@@ -1246,4 +1246,267 @@ TEST_F(ArrayRequeueCancellationTest,
        ParentDeadlineKeepsResultAfterLaterCancel) {
   ExerciseDeadlineBeforeCancel();
 }
+
+class AccountMetaWallTimeTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    char path[] = "/tmp/crane-meta-wall-time-XXXXXX";
+    ASSERT_NE(::mkdtemp(path), nullptr);
+    db_dir_ = path;
+    g_embedded_db_client = std::make_unique<RocksDbEmbeddedStore>();
+    ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
+    g_meta_container = std::make_unique<CranedMetaContainer>();
+    g_account_meta_container = std::make_unique<AccountMetaContainer>();
+    g_job_scheduler = std::make_unique<JobScheduler>();
+  }
+
+  void TearDown() override {
+    g_job_scheduler.reset();
+    g_account_meta_container.reset();
+    g_meta_container.reset();
+    g_embedded_db_client.reset();
+    if (!db_dir_.empty()) std::filesystem::remove_all(db_dir_);
+  }
+
+  static std::unique_ptr<JobInCtld> MakeJob(job_id_t id,
+                                            absl::Duration time_limit,
+                                            cpu_t cpus, uint64_t mem_bytes) {
+    auto job = std::make_unique<JobInCtld>();
+    job->SetJobId(id);
+    job->SetUsername("u1");
+    job->account = "acct1";
+    job->account_chain = {"acct1", "root"};
+    job->qos = "normal";
+    job->partition_id = "p1";
+    job->SetTimeLimit(time_limit);
+    job->allocated_res_view.SetCpuCount(cpus);
+    job->allocated_res_view.SetMemoryBytes(mem_bytes);
+    job->allocated_res_view.SetMemorySwBytes(mem_bytes);
+    return job;
+  }
+
+  static void ReserveRunning(const JobInCtld& job) {
+    MetaResource running{.resource = job.allocated_res_view,
+                         .jobs_count = 1,
+                         .submit_jobs_count = 0,
+                         .wall_time = job.time_limit};
+    g_account_meta_container->DoMallocResource_(job.JobId(), job.Username(),
+                                                job.account_chain, job.qos,
+                                                job.partition_id, running);
+  }
+
+  static std::optional<MetaResource> UserQosMeta(const std::string& user,
+                                                 const std::string& qos) {
+    std::optional<MetaResource> out;
+    g_account_meta_container->m_user_meta_map_.if_contains(
+        user, [&](const std::pair<const std::string, MetaResourceStat>& pair) {
+          auto it = pair.second.qos_to_resource_map.find(qos);
+          if (it != pair.second.qos_to_resource_map.end()) out = it->second;
+        });
+    return out;
+  }
+
+  static std::optional<MetaResource> UserPartitionMeta(
+      const std::string& user, const std::string& account,
+      const std::string& partition) {
+    std::optional<MetaResource> out;
+    g_account_meta_container->m_user_meta_map_.if_contains(
+        user, [&](const std::pair<const std::string, MetaResourceStat>& pair) {
+          auto ait =
+              pair.second.account_to_partition_to_resource_map.find(account);
+          if (ait == pair.second.account_to_partition_to_resource_map.end())
+            return;
+          auto pit = ait->second.find(partition);
+          if (pit != ait->second.end()) out = pit->second;
+        });
+    return out;
+  }
+
+  static std::optional<MetaResource> AccountQosMeta(const std::string& account,
+                                                    const std::string& qos) {
+    std::optional<MetaResource> out;
+    g_account_meta_container->m_account_meta_map_.if_contains(
+        account,
+        [&](const std::pair<const std::string, MetaResourceStat>& pair) {
+          auto it = pair.second.qos_to_resource_map.find(qos);
+          if (it != pair.second.qos_to_resource_map.end()) out = it->second;
+        });
+    return out;
+  }
+
+  static std::optional<MetaResource> GlobalQosMeta(const std::string& qos) {
+    std::optional<MetaResource> out;
+    g_account_meta_container->m_qos_meta_map_.if_contains(
+        qos, [&](const std::pair<const std::string, MetaResource>& pair) {
+          out = pair.second;
+        });
+    return out;
+  }
+
+  static void PersistJob(JobInCtld* job, crane::grpc::JobStatus status) {
+    job->SetStatus(crane::grpc::Pending);
+    std::vector<JobInCtld*> batch{job};
+    ASSERT_TRUE(
+        g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(batch));
+    if (status != crane::grpc::Pending) {
+      job->SetStatus(status);
+      job->SetStartTime(absl::Now());
+      job->SetEndTime(job->StartTime() + job->time_limit);
+      ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+          0, job->JobDbId(), job->RuntimeAttr()));
+    }
+  }
+
+  static void InsertRunningJob(job_id_t id, std::unique_ptr<JobInCtld> job) {
+    g_job_scheduler->m_running_job_map_.emplace(id, std::move(job));
+  }
+
+  static void InsertPendingJob(job_id_t id, std::unique_ptr<JobInCtld> job) {
+    g_job_scheduler->m_pending_job_map_.emplace(id, std::move(job));
+  }
+
+  static JobInCtld& RunningJob(job_id_t id) {
+    return *g_job_scheduler->m_running_job_map_.at(id);
+  }
+
+  std::filesystem::path db_dir_;
+};
+
+TEST_F(AccountMetaWallTimeTest,
+       UpdateRunningWallTimeTracksIncreaseDecreaseAndRequeue) {
+  auto job1 = MakeJob(1, absl::Hours(24 * 5), cpu_t{32}, 1024);
+  auto job2 = MakeJob(2, absl::Hours(24 * 5), cpu_t{32}, 1024);
+
+  g_account_meta_container->MallocMetaSubmitResource(*job1, 1);
+  g_account_meta_container->UserAddJob(job1->Username(), 1);
+  g_account_meta_container->MallocMetaSubmitResource(*job2, 1);
+  g_account_meta_container->UserAddJob(job2->Username(), 1);
+  ReserveRunning(*job1);
+
+  g_account_meta_container->UpdateRunningWallTime(*job1, absl::Hours(24 * 5),
+                                                  absl::Hours(24 * 10));
+  job1->SetTimeLimit(absl::Hours(24 * 10));
+
+  for (const auto& entry :
+       {UserQosMeta("u1", "normal"), UserPartitionMeta("u1", "acct1", "p1"),
+        AccountQosMeta("acct1", "normal"), AccountQosMeta("root", "normal"),
+        GlobalQosMeta("normal")}) {
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry->wall_time, absl::Hours(24 * 10));
+    EXPECT_EQ(entry->submit_jobs_count, 2u);
+    EXPECT_EQ(entry->jobs_count, 1u);
+  }
+
+  g_account_meta_container->UpdateRunningWallTime(*job1, absl::Hours(24 * 10),
+                                                  absl::Hours(24 * 7));
+  job1->SetTimeLimit(absl::Hours(24 * 7));
+
+  auto updated = UserQosMeta("u1", "normal");
+  ASSERT_TRUE(updated.has_value());
+  EXPECT_EQ(updated->wall_time, absl::Hours(24 * 7));
+
+  g_account_meta_container->FreeMetaRunningResource(*job1);
+  auto after_requeue = UserQosMeta("u1", "normal");
+  ASSERT_TRUE(after_requeue.has_value());
+  EXPECT_EQ(after_requeue->wall_time, absl::ZeroDuration());
+  EXPECT_EQ(after_requeue->jobs_count, 0u);
+  EXPECT_EQ(after_requeue->submit_jobs_count, 2u);
+  EXPECT_TRUE(after_requeue->resource.IsZero());
+
+  g_account_meta_container->FreeMetaSubmitResource(*job1, 1);
+  g_account_meta_container->FreeMetaSubmitResource(*job2, 1);
+  EXPECT_FALSE(UserQosMeta("u1", "normal").has_value());
+  EXPECT_FALSE(UserPartitionMeta("u1", "acct1", "p1").has_value());
+  EXPECT_FALSE(AccountQosMeta("acct1", "normal").has_value());
+  auto global_after = GlobalQosMeta("normal");
+  ASSERT_TRUE(global_after.has_value());
+  EXPECT_TRUE(global_after->IsZero());
+}
+
+TEST_F(AccountMetaWallTimeTest,
+       UnderflowClampsOnlyOffendingFieldAndPreservesPendingEntries) {
+  auto job1 = MakeJob(1, absl::Hours(24 * 5), cpu_t{32}, 1024);
+  job1->allocated_res_view.GetGresMap()["gpu"] = GresCount{2, {{"tesla", 2}}};
+  auto job2 = MakeJob(2, absl::Hours(24 * 5), cpu_t{16}, 2048);
+  job2->allocated_res_view.GetGresMap()["gpu"] = GresCount{1, {{"tesla", 1}}};
+  auto job3 = MakeJob(3, absl::Hours(24 * 5), cpu_t{8}, 512);
+
+  for (const JobInCtld* job : {job1.get(), job2.get(), job3.get()}) {
+    g_account_meta_container->MallocMetaSubmitResource(*job, 1);
+    g_account_meta_container->UserAddJob(job->Username(), 1);
+  }
+  ReserveRunning(*job1);
+  ReserveRunning(*job2);
+
+  job1->SetTimeLimit(absl::Hours(24 * 12));
+  g_account_meta_container->FreeMetaRunningResource(*job1);
+
+  auto after_wall_underflow = UserQosMeta("u1", "normal");
+  ASSERT_TRUE(after_wall_underflow.has_value());
+  EXPECT_EQ(after_wall_underflow->submit_jobs_count, 3u);
+  EXPECT_EQ(after_wall_underflow->jobs_count, 1u);
+  EXPECT_EQ(after_wall_underflow->wall_time, absl::ZeroDuration());
+  EXPECT_EQ(after_wall_underflow->resource.GetCpuCount(), cpu_t{16});
+  EXPECT_EQ(after_wall_underflow->resource.GetMemoryBytes(), 2048u);
+  EXPECT_EQ(after_wall_underflow->resource.GpuCount(), 1u);
+  ASSERT_TRUE(UserPartitionMeta("u1", "acct1", "p1").has_value());
+  ASSERT_TRUE(AccountQosMeta("acct1", "normal").has_value());
+
+  job2->allocated_res_view.SetCpuCount(cpu_t{64});
+  job2->allocated_res_view.SetMemoryBytes(1024);
+  job2->allocated_res_view.SetMemorySwBytes(1024);
+  g_account_meta_container->FreeMetaResource(*job2);
+
+  auto after_cpu_underflow = UserQosMeta("u1", "normal");
+  ASSERT_TRUE(after_cpu_underflow.has_value());
+  EXPECT_EQ(after_cpu_underflow->submit_jobs_count, 2u);
+  EXPECT_EQ(after_cpu_underflow->jobs_count, 0u);
+  EXPECT_EQ(after_cpu_underflow->wall_time, absl::ZeroDuration());
+  EXPECT_EQ(after_cpu_underflow->resource.GetCpuCount(), cpu_t{0});
+  EXPECT_EQ(after_cpu_underflow->resource.GetMemoryBytes(), 1024u);
+  EXPECT_EQ(after_cpu_underflow->resource.GpuCount(), 0u);
+}
+
+TEST_F(AccountMetaWallTimeTest,
+       ChangeJobTimeConstraintUpdatesOnlyRunningJobsWallTime) {
+  auto running_job = MakeJob(0, absl::Hours(24 * 5), cpu_t{32}, 1024);
+  auto pending_job = MakeJob(0, absl::Hours(24 * 5), cpu_t{32}, 1024);
+  PersistJob(running_job.get(), crane::grpc::Running);
+  PersistJob(pending_job.get(), crane::grpc::Pending);
+
+  const job_id_t running_id = running_job->JobId();
+  const job_id_t pending_id = pending_job->JobId();
+
+  g_account_meta_container->MallocMetaSubmitResource(*running_job, 1);
+  g_account_meta_container->UserAddJob(running_job->Username(), 1);
+  g_account_meta_container->MallocMetaSubmitResource(*pending_job, 1);
+  g_account_meta_container->UserAddJob(pending_job->Username(), 1);
+  ReserveRunning(*running_job);
+
+  InsertRunningJob(running_id, std::move(running_job));
+  InsertPendingJob(pending_id, std::move(pending_job));
+
+  auto err = g_job_scheduler->ChangeJobTimeConstraint(
+      running_id, absl::ToInt64Seconds(absl::Hours(24 * 10)), std::nullopt);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS);
+
+  auto after_running_mod = UserQosMeta("u1", "normal");
+  ASSERT_TRUE(after_running_mod.has_value());
+  EXPECT_EQ(after_running_mod->wall_time, absl::Hours(24 * 10));
+
+  err = g_job_scheduler->ChangeJobTimeConstraint(
+      pending_id, absl::ToInt64Seconds(absl::Hours(24 * 10)), std::nullopt);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS);
+
+  auto after_pending_mod = UserQosMeta("u1", "normal");
+  ASSERT_TRUE(after_pending_mod.has_value());
+  EXPECT_EQ(after_pending_mod->wall_time, absl::Hours(24 * 10));
+
+  g_account_meta_container->FreeMetaRunningResource(RunningJob(running_id));
+  auto after_requeue = UserQosMeta("u1", "normal");
+  ASSERT_TRUE(after_requeue.has_value());
+  EXPECT_EQ(after_requeue->wall_time, absl::ZeroDuration());
+  EXPECT_EQ(after_requeue->jobs_count, 0u);
+  EXPECT_EQ(after_requeue->submit_jobs_count, 2u);
+}
 }  // namespace Ctld
