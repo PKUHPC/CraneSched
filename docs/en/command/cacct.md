@@ -125,7 +125,7 @@ Output command execution results in JSON format instead of table format.
 **-o, --format=&lt;format_string&gt;**
 
 :   **Applies to:** `Job`, `Step`  
-Customize output format using format specifiers. Fields are identified by a percent sign (%) followed by a character or string. Format specification syntax: `%[.]<size><type>`. Without size: field uses natural width. With size only (`%5j`): minimum width, left-aligned. With dot and size (`%.5j`): minimum width, right-aligned. See the Format Specifiers section below for available format identifiers.
+Customize output format using format specifiers. Fields are identified by a percent sign (%) followed by a character or string. Format specification syntax: `%[.]<size><type>`. Without size: field uses natural width. With size only (`%5j`): left-aligned; with dot and size (`%.5j`): right-aligned. Standalone `-o/--format` truncates headers and values to the specified width; combined with `-F/--full`, the specified width acts as a minimum width without truncation. See the Format Specifiers section below for available format identifiers.
 
 ## Default Output Fields
 
