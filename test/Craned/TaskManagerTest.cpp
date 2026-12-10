@@ -1642,4 +1642,44 @@ TEST_F(BatchIoFdTest, DistinctExpandedOutputAndErrorStaySeparate) {
   EXPECT_EQ(ReadAll(dir_ / "slurm-12345.err"), "stderr-line\n");
 }
 
+class ProcExecArgvTest : public ::testing::Test {
+ protected:
+  static std::vector<std::string> BuildArgv(
+      const StepToSupv& spec, const std::filesystem::path& script_path) {
+    StepInstance step(spec);
+    step.script_path = script_path;
+    ProcInstance proc(&step, 0);
+    return proc.GetChildProcExecArgv_();
+  }
+};
+
+TEST_F(ProcExecArgvTest, UnifiesBatchAndCrunInvocationAndPreservesArguments) {
+  StepToSupv batch_no_args;
+  batch_no_args.set_type(crane::grpc::Batch);
+  batch_no_args.set_step_type(crane::grpc::PRIMARY);
+  EXPECT_EQ(BuildArgv(batch_no_args, "/tmp/Crane-1.0.sh"),
+            (std::vector<std::string>{"/bin/bash", "-c", "\"$@\"", "/bin/bash",
+                                      "/tmp/Crane-1.0.sh"}));
+
+  StepToSupv batch_with_args;
+  batch_with_args.set_type(crane::grpc::Batch);
+  batch_with_args.set_step_type(crane::grpc::PRIMARY);
+  batch_with_args.set_get_user_env(true);
+  batch_with_args.mutable_batch_meta()->add_arguments("");
+  batch_with_args.mutable_batch_meta()->add_arguments("two words");
+  batch_with_args.mutable_batch_meta()->add_arguments("--flag");
+  EXPECT_EQ(
+      BuildArgv(batch_with_args, "/tmp/dir with space/Crane-2.0.sh"),
+      (std::vector<std::string>{"/bin/bash", "--login", "-c", "\"$@\"",
+                                "/bin/bash", "/tmp/dir with space/Crane-2.0.sh",
+                                "", "two words", "--flag"}));
+
+  StepToSupv crun_step;
+  crun_step.set_type(crane::grpc::Interactive);
+  crun_step.set_step_type(crane::grpc::COMMON);
+  EXPECT_EQ(BuildArgv(crun_step, "/tmp/Crane-3.1.sh"),
+            (std::vector<std::string>{"/bin/bash", "-c", "\"$@\"", "/bin/bash",
+                                      "/tmp/Crane-3.1.sh"}));
+}
+
 }  // namespace Craned::Supervisor

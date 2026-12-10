@@ -263,9 +263,6 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 	if cmd.Flags().Changed("error") {
 		job.GetIoMeta().ErrorFilePattern = FlagStderrPath
 	}
-	if cmd.Flags().Changed("interpreter") {
-		job.GetBatchMeta().Interpreter = FlagInterpreter
-	}
 
 	if FlagExtraAttr != "" {
 		structExtraFromCli.ExtraAttr = FlagExtraAttr
@@ -488,8 +485,6 @@ func applyScriptArgs(cmd *cobra.Command, cbatchArgs []CbatchArg, job *protos.Job
 			job.GetIoMeta().OutputFilePattern = arg.val
 		case "-e", "--error":
 			job.GetIoMeta().ErrorFilePattern = arg.val
-		case "--interpreter":
-			job.GetBatchMeta().Interpreter = arg.val
 		case "--extra-attr":
 			extraFromScript.ExtraAttr = arg.val
 		case "--mail-type":
@@ -692,16 +687,6 @@ func ParseCbatchScript(path string, args *[]CbatchArg, sh *[]string) error {
 
 	for scanner.Scan() {
 		num++
-
-		// Shebang
-		if num == 1 && strings.HasPrefix(scanner.Text(), "#!") {
-			*args = append(*args, CbatchArg{
-				name: "--interpreter",
-				val:  strings.TrimPrefix(scanner.Text(), "#!"),
-			})
-			*sh = append(*sh, scanner.Text())
-			continue
-		}
 
 		// Arguments
 		var processor LineProcessor

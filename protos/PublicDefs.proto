@@ -564,7 +564,7 @@ message IoMeta {
 }
 
 message BatchJobAdditionalMeta {
-  string interpreter = 1;
+  reserved 1;
   // Empty for --wrap; absent on submissions predating this field.
   optional string script_path = 2;
   // Positional arguments passed to the batch script in invocation order.
