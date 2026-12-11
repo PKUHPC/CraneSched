@@ -34,6 +34,7 @@ type iluvatarSample struct {
 type IluvatarManager struct {
 	mu        sync.Mutex
 	samples   map[int]iluvatarSample
+	err       error
 	sampledAt time.Time
 }
 
@@ -115,18 +116,15 @@ func (m *IluvatarManager) snapshot() (map[int]iluvatarSample, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.samples != nil && time.Since(m.sampledAt) < ixsmiCacheTTL {
-		return m.samples, nil
+	if !m.sampledAt.IsZero() && time.Since(m.sampledAt) < ixsmiCacheTTL {
+		return m.samples, m.err
 	}
 
-	samples, err := runIxsmiQuery()
-	if err != nil {
-		return nil, err
-	}
-
-	m.samples = samples
+	// A failure is cached like a success: a wedged ixsmi costs one timeout per
+	// collection cycle instead of one per device, while the next cycle retries.
+	m.samples, m.err = runIxsmiQuery()
 	m.sampledAt = time.Now()
-	return m.samples, nil
+	return m.samples, m.err
 }
 
 func (m *IluvatarManager) sample(index int) (iluvatarSample, error) {
@@ -155,15 +153,28 @@ func (m *IluvatarManager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.samples = nil
+	m.err = nil
+	m.sampledAt = time.Time{}
 	return nil
 }
 
+// GetDeviceCount spans the highest index ixsmi reported rather than counting
+// rows: callers enumerate 0..count-1 and map those onto /dev/iluvatar<N>, so a
+// row dropped mid-snapshot must not hide the physical devices behind it. The
+// gap itself surfaces as a per-device error that the next snapshot clears.
 func (m *IluvatarManager) GetDeviceCount() (int, error) {
 	samples, err := m.snapshot()
 	if err != nil {
 		return 0, err
 	}
-	return len(samples), nil
+
+	highest := -1
+	for index := range samples {
+		if index > highest {
+			highest = index
+		}
+	}
+	return highest + 1, nil
 }
 
 func (m *IluvatarManager) GetDevice(index int) (GPUDevice, error) {

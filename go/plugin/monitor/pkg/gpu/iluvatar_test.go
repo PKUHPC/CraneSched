@@ -1,6 +1,10 @@
 package gpu
 
-import "testing"
+import (
+	"errors"
+	"testing"
+	"time"
+)
 
 func TestParseIxsmiOutput(t *testing.T) {
 	// Captured from `ixsmi --query-gpu=... --format=csv,noheader,nounits`
@@ -71,5 +75,50 @@ func TestParseIxsmiOutputSkipsMalformedRow(t *testing.T) {
 	}
 	if len(samples) != 1 {
 		t.Fatalf("expected the malformed row to be skipped, got %d devices", len(samples))
+	}
+}
+
+func TestGetDeviceCountSpansHighestIndex(t *testing.T) {
+	// Device 1 dropped out of the snapshot: devices 0 and 2 must both stay
+	// reachable, so the count has to be 3 rather than the two rows parsed.
+	m := &IluvatarManager{
+		samples: map[int]iluvatarSample{
+			0: {uuid: "GPU-0"},
+			2: {uuid: "GPU-2"},
+		},
+		sampledAt: time.Now(),
+	}
+
+	count, err := m.GetDeviceCount()
+	if err != nil {
+		t.Fatalf("GetDeviceCount returned error: %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("count = %d, want 3", count)
+	}
+
+	if _, err := m.GetDevice(2); err != nil {
+		t.Errorf("device 2 unreachable: %v", err)
+	}
+	if _, err := m.GetDevice(1); err == nil {
+		t.Error("expected the missing device to report an error")
+	}
+}
+
+func TestSnapshotCachesFailure(t *testing.T) {
+	// ixsmi is not invoked here: the cached failure must be reused, otherwise
+	// every device in a collection cycle pays its own query timeout.
+	want := errors.New("ixsmi query failed")
+	m := &IluvatarManager{err: want, sampledAt: time.Now()}
+
+	if _, err := m.snapshot(); !errors.Is(err, want) {
+		t.Fatalf("snapshot err = %v, want the cached %v", err, want)
+	}
+
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+	if !m.sampledAt.IsZero() || m.err != nil {
+		t.Error("Close must clear the cached failure so the manager can be reused")
 	}
 }
