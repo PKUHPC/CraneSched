@@ -283,6 +283,11 @@ func unsupported(entry, feature string) error {
 	return optionError(fmt.Sprintf("%s: current Crane version does not support %s", entry, feature))
 }
 
+var sortCapabilityFields = map[rune]string{
+	'b': "features_act", 'd': "Disk", 'f': "Features", 'g': "Groups",
+	'h': "OverSubscribe", 'p': "PriorityTier", 'r': "Root", 's': "Size", 'w': "Weight",
+}
+
 // Check only effective requests. In particular -T has its own report and does
 // not consume fields, states, node filters, sorting or a structured serializer.
 func validateCapabilities(o *plan) error {
@@ -308,8 +313,7 @@ func validateCapabilities(o *plan) error {
 	}
 	// Sorting by an unexposed feature is still a request for that feature.
 	for _, key := range o.Sort {
-		name := map[rune]string{'b': "features_act", 'd': "Disk", 'f': "Features", 'g': "Groups", 'h': "OverSubscribe", 'O': "CPUsLoad", 'e': "FreeMem", 'p': "PriorityTier", 'r': "Root", 's': "Size", 'w': "Weight"}[key]
-		if f := fieldByName(name); f != nil && f.Capability != "" {
+		if f := fieldByName(sortCapabilityFields[key]); f != nil && f.Capability != "" {
 			return unsupported(fmt.Sprintf("sort key %c", key), f.Capability)
 		}
 	}

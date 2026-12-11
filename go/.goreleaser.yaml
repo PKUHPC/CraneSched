@@ -165,13 +165,17 @@ nfpms:
     maintainer: "CraneSched <service@csjstt.com>"
     description: |
       CraneSched standalone Slurm-compatible commands, connected to Crane.
-      sinfo and squeue target the Slurm 26.05.4 command interface. Package versions
-      identify the actual CraneSched build.
+      sinfo and squeue target Slurm 26.05.4; sbatch targets Slurm 26.11.0.
+      Package versions identify the actual CraneSched build.
     license: "AGPL-3.0"
     formats:
       - rpm
       - deb
     contents:
+      - src: build/bin/sbatch
+        dst: /usr/bin/sbatch
+        file_info:
+          mode: 0755
       - src: build/bin/squeue
         dst: /usr/bin/squeue
         file_info:

@@ -530,6 +530,9 @@ struct CrunInstanceMeta final : ProcInstanceMeta {
 };
 
 class ProcInstance : public ITaskInstance {
+  friend class BatchIoFdTest;
+  friend class ProcExecArgvTest;
+
  public:
   explicit ProcInstance(StepInstance* step_spec, task_id_t task_id)
       : ITaskInstance(step_spec, task_id) {}
@@ -610,9 +613,6 @@ class ProcInstance : public ITaskInstance {
   std::unique_ptr<ProcInstanceMeta> m_meta_;
   pid_t m_pid_{0};  // forked pid
   std::optional<CpuAffinityState> m_cpu_affinity_;
-
-  std::string m_executable_;  // bash -c "m_executable_ [m_arguments_...]"
-  std::vector<std::string> m_arguments_;  // NOTE: Not used currently.
 };
 
 class TaskManager {

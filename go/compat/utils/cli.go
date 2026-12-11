@@ -7,9 +7,11 @@
 package utils
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strings"
+	"time"
 )
 
 // Argument specifies how a GNU-style option consumes its value.
@@ -178,4 +180,33 @@ func CompleteOptions(specs []OptionSpec, query string) string {
 		output.WriteByte('\n')
 	}
 	return output.String()
+}
+
+// EnvironMap parses KEY=VALUE environment entries into a map.
+func EnvironMap(environ []string) map[string]string {
+	env := make(map[string]string, len(environ))
+	for _, entry := range environ {
+		if key, value, ok := strings.Cut(entry, "="); ok {
+			env[key] = value
+		}
+	}
+	return env
+}
+
+// SleepContext waits for d or returns ctx.Err() if ctx is canceled first.
+func SleepContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

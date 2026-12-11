@@ -24,11 +24,11 @@ func TestBuildCbatchJobSignalOptions(t *testing.T) {
 		{name: "omitted"},
 		{name: "empty flag", flags: []string{"--signal="}, wantError: "--signal: empty signal"},
 		{name: "empty CBATCH option", directive: "#CBATCH --signal=", wantError: "--signal in script: empty signal"},
-		{name: "missing SBATCH value", directive: "#SBATCH --signal", wantError: "--signal in script: empty signal"},
+		{name: "missing CBATCH value", directive: "#CBATCH --signal", wantError: "--signal in script: empty signal"},
 		{name: "invalid CBATCH short option", directive: "#CBATCH -s 999@3", wantError: "-s in script: invalid signal number"},
-		{name: "invalid SBATCH time", directive: "#SBATCH --signal=R:USR1@65536", wantError: "--signal in script: invalid signal time"},
+		{name: "invalid CBATCH time", directive: "#CBATCH --signal=R:USR1@65536", wantError: "--signal in script: invalid signal time"},
 		{name: "invalid script with valid flag", directive: "#CBATCH --signal=", flags: []string{"--signal=USR1"}, wantError: "--signal in script: empty signal"},
-		{name: "script and flag combine", directive: "#SBATCH --signal=B:USR1@0", flags: []string{"--signal=R:64@65535"}, wantTimes: []uint32{0, 65535}},
+		{name: "script and flag combine", directive: "#CBATCH --signal=B:USR1@0", flags: []string{"--signal=R:64@65535"}, wantTimes: []uint32{0, 65535}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cmd := &cobra.Command{}
@@ -80,14 +80,13 @@ func TestBuildCbatchJobResolvesWorkingDirectory(t *testing.T) {
 		want      string
 	}{
 		{name: "default", want: submitDir},
-		{name: "SBATCH dot", directive: "#SBATCH --chdir=.", want: submitDir},
-		{name: "SBATCH relative", directive: "#SBATCH --chdir=results", want: filepath.Join(submitDir, "results")},
-		{name: "SBATCH parent", directive: "#SBATCH --chdir=../results", want: filepath.Join(filepath.Dir(submitDir), "results")},
-		{name: "SBATCH absolute", directive: "#SBATCH --chdir=" + absoluteDir, want: absoluteDir},
 		{name: "CBATCH dot", directive: "#CBATCH --chdir=.", want: submitDir},
+		{name: "CBATCH relative", directive: "#CBATCH --chdir=results", want: filepath.Join(submitDir, "results")},
+		{name: "CBATCH parent", directive: "#CBATCH --chdir=../results", want: filepath.Join(filepath.Dir(submitDir), "results")},
+		{name: "CBATCH absolute", directive: "#CBATCH --chdir=" + absoluteDir, want: absoluteDir},
 		{name: "CLI dot", args: []string{"--chdir=."}, want: submitDir},
-		{name: "CLI relative overrides script", directive: "#SBATCH --chdir=" + absoluteDir, args: []string{"-D", "results"}, want: filepath.Join(submitDir, "results")},
-		{name: "CLI absolute overrides script", directive: "#SBATCH --chdir=.", args: []string{"--chdir=" + absoluteDir}, want: absoluteDir},
+		{name: "CLI relative overrides script", directive: "#CBATCH --chdir=" + absoluteDir, args: []string{"-D", "results"}, want: filepath.Join(submitDir, "results")},
+		{name: "CLI absolute overrides script", directive: "#CBATCH --chdir=.", args: []string{"--chdir=" + absoluteDir}, want: absoluteDir},
 		{name: "wrapped script", args: []string{"-D", "."}, wrap: "pwd", want: submitDir},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

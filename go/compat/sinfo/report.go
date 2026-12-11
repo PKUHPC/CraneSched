@@ -9,7 +9,6 @@ import (
 	"io"
 	"math"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -21,26 +20,13 @@ func reportLimit(l durationLimit) v45.Number[v45.Int32] {
 	return v45.Numeric[v45.Int32](l.Seconds/60, l.Unset, l.Infinite)
 }
 
-func orderedNames(names []string) []string {
-	unique := make(map[string]bool)
-	result := make([]string, 0, len(names))
-	for _, name := range names {
-		if name != "" && !unique[name] {
-			result = append(result, name)
-			unique[name] = true
-		}
-	}
-	sort.Slice(result, func(i, j int) bool { return utils.HostLess(result[i], result[j]) })
-	return result
-}
-
 func structuredRow(r *row, o *plan, userName func(uint32) (string, bool)) v45.SinfoRecord {
 	nodes, cpus := r.counts()
 	result := v45.SinfoRecord{
 		Nodes: v45.SinfoNodes{
 			Allocated: v45.Int32(nodes.Alloc), Idle: v45.Int32(nodes.Idle),
 			Other: v45.Int32(nodes.Other), Total: v45.Int32(nodes.Total),
-			Nodes: orderedNames(r.names("")),
+			Nodes: utils.SortUniqueHosts(r.names("")),
 		},
 		CPUs:      v45.SinfoCPUs{Total: v45.Int32(cpus.Total)},
 		Cluster:   r.Cluster,
@@ -69,9 +55,9 @@ func structuredRow(r *row, o *plan, userName func(uint32) (string, bool)) v45.Si
 		}
 		switch field.Field.Group {
 		case "address":
-			result.Nodes.Addresses = orderedNames(r.names("address"))
+			result.Nodes.Addresses = utils.SortUniqueHosts(r.names("address"))
 		case "hostname":
-			result.Nodes.Hostnames = orderedNames(r.names("hostname"))
+			result.Nodes.Hostnames = utils.SortUniqueHosts(r.names("hostname"))
 		}
 	}
 	if !n.ReasonTime.IsZero() {

@@ -510,6 +510,8 @@ EnvMap StepInstance::GetStepProcessEnv() const {
     env_map.insert_or_assign("SLURM_STEP_NUM_TASKS",
                              std::to_string(step_task_count));
     env_map.insert_or_assign("SLURM_GTIDS", task_ids);
+    env_map.insert_or_assign("SLURM_RESTART_COUNT",
+                             std::to_string(m_step_to_supv_.requeue_count()));
 
     if (!IsDaemon() && !batch_like_primary) {
       env_map.insert_or_assign("SLURM_NNODES", std::to_string(step_node_count));
@@ -995,20 +997,21 @@ std::string ProcInstance::ParseFilePathPattern_(const std::string& pattern,
   // NO_VAL (UINT32_MAX - 1) so filenames stay compatible with Slurm tooling.
   constexpr uint32_t kNoArrayTaskIdSentinel =
       std::numeric_limits<uint32_t>::max() - 1;
+  const auto& step = GetParentStep();
+  const uint32_t array_task_id = step.has_array_task()
+                                     ? step.array_task().task_id()
+                                     : kNoArrayTaskIdSentinel;
   //clang-format off
   std::unordered_map<char, std::string> replacement_map{
       {'%', "%"},
       // Job array's master job allocation number.
-      {'A',
-       m_parent_step_inst_->GetStep().has_array_task()
-           ? std::to_string(
-                 m_parent_step_inst_->GetStep().array_task().array_job_id())
-           : std::to_string(g_config.JobId)},
+      {'A', step.has_array_task()
+                ? std::to_string(step.array_task().array_job_id())
+                : std::to_string(g_config.JobId)},
       // Job array ID (index) number.
-      {'a', m_parent_step_inst_->GetStep().has_array_task()
-                ? std::to_string(
-                      m_parent_step_inst_->GetStep().array_task().task_id())
-                : std::to_string(kNoArrayTaskIdSentinel)},
+      {'a', std::to_string(array_task_id)},
+      {'b', std::to_string(array_task_id % 10)},
+      {'r', std::to_string(step.requeue_count())},
       // jobid.stepid of the running job (e.g. "128.0")
       {'J', fmt::format("{}.{}", g_config.JobId, g_config.StepId)},
       // job id
@@ -1025,11 +1028,11 @@ std::string ProcInstance::ParseFilePathPattern_(const std::string& pattern,
       // User name
       {'u', m_parent_step_inst_->pwd.Username()},
       // Job name
-      {'x', m_parent_step_inst_->GetStep().name()},
+      {'x', step.name()},
   };
   //clang-format on
 
-  static constexpr re2::LazyRE2 kPatternRe = {"%%|%(\\d*)([AajJsNntuUx])"};
+  static constexpr re2::LazyRE2 kPatternRe = {"%%|%(\\d*)([AabjJrsNntuUx])"};
   std::string result;
   result.reserve(path_to_parse.size() + 128);
 
@@ -1472,10 +1475,11 @@ CraneErrCode ProcInstance::SetChildProcBatchFd_() {
   fmt::println(stderr, "[Task #{}] Subprocess stdout: {}", task_id,
                stdout_file_path);
 
-  if (stderr_file_path.empty()) {
+  if (stderr_file_path.empty() || stderr_file_path == stdout_file_path) {
     fmt::println(stderr, "[Task #{}] Subprocess stderr: {}", task_id,
                  stdout_file_path);
-    // if stderr file is not set, redirect stderr to stdout
+    // if stderr file is not set or resolves to the same path as stdout,
+    // redirect stderr to stdout so both share one open file description.
     if (dup2(stdout_fd, STDERR_FILENO) == -1) {
       fmt::println(stderr,
                    "[Task #{}] Subprocess error: dup2 stderr using stdout. {}",
@@ -1598,22 +1602,25 @@ CraneErrCode ProcInstance::SetChildProcEnv_() const {
 }
 
 std::vector<std::string> ProcInstance::GetChildProcExecArgv_() const {
-  // "bash (--login) -c 'm_executable_ [m_arguments_...]'"
   std::vector<std::string> argv;
   argv.emplace_back("/bin/bash");
-  if (GetParentStep().get_user_env()) {
+  const auto& step = GetParentStep();
+  if (step.get_user_env()) {
     // Use --login to load user's shell settings
     argv.emplace_back("--login");
   }
   argv.emplace_back("-c");
-
-  // Build the command string as: "m_executable_ [m_arguments_...]"
-  std::string cmd = m_executable_;
-  for (const auto& arg : m_arguments_) {
-    cmd += " " + arg;
+  // Let the kernel interpret the original shebang (with bash falling back for
+  // shebang-less scripts) while passing the script path and positional
+  // arguments verbatim even when --login is required.
+  argv.emplace_back("\"$@\"");
+  argv.emplace_back("/bin/bash");
+  argv.emplace_back(m_parent_step_inst_->script_path.value().string());
+  if (step.has_batch_meta()) {
+    for (const auto& arg : step.batch_meta().arguments()) {
+      argv.push_back(arg);
+    }
   }
-  argv.emplace_back(std::move(cmd));
-
   return argv;
 }
 
@@ -2792,17 +2799,6 @@ CraneErrCode ProcInstance::Prepare() {
         ParseFilePathPattern_(GetParentStep().io_meta().input_file_pattern(),
                               GetParentStep().cwd(), false, nullptr);
   }
-
-  // If interpreter is not set, let system decide.
-  m_executable_ = m_parent_step_inst_->script_path.value().string();
-  if (m_parent_step_inst_->IsBatch() &&
-      !GetParentStep().batch_meta().interpreter().empty()) {
-    m_executable_ =
-        fmt::format("{} {}", GetParentStep().batch_meta().interpreter(),
-                    m_parent_step_inst_->script_path.value().string());
-  }
-  // TODO: Currently we don't support arguments in scripts.
-  // m_arguments_ = std::list<std::string>{};
 
   return CraneErrCode::SUCCESS;
 }

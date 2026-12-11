@@ -24,17 +24,11 @@ import (
 )
 
 func Run(ctx context.Context, argv, environ []string, out, diag io.Writer) int {
-	return execute(ctx, "/etc/crane/config.yaml", argv, environ, out, diag)
+	return execute(ctx, utils.DefaultConfigPath, argv, environ, out, diag)
 }
 
 func execute(ctx context.Context, config string, argv, environ []string, out, diag io.Writer) int {
-	env := map[string]string{}
-	for _, e := range environ {
-		k, v, ok := strings.Cut(e, "=")
-		if ok {
-			env[k] = v
-		}
-	}
+	env := utils.EnvironMap(environ)
 	if err := run(ctx, config, argv, env, out, diag); err != nil {
 		fmt.Fprintln(diag, err)
 		if _, ok := err.(*operandError); ok {
@@ -105,7 +99,7 @@ func run(ctx context.Context, config string, argv []string, env map[string]strin
 	req := o.queueRequest()
 	for {
 		if !o.noHeader && (o.long || o.iterate > 0 || o.verbose > 0) {
-			if _, err = fmt.Fprintln(out, time.Now().In(utils.CommandTimezone(env)).Format(time.ANSIC)); err != nil {
+			if _, err = fmt.Fprintln(out, time.Now().In(o.location).Format(time.ANSIC)); err != nil {
 				return err
 			}
 		}
@@ -124,10 +118,8 @@ func run(ctx context.Context, config string, argv []string, env map[string]strin
 		if _, err := fmt.Fprintln(out); err != nil {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(o.iterate) * time.Second):
+		if err := utils.SleepContext(ctx, time.Duration(o.iterate)*time.Second); err != nil {
+			return err
 		}
 	}
 }
@@ -586,9 +578,6 @@ func (o *options) sortRows(rows []row) error {
 		case '-':
 			desc = true
 			order = order[1:]
-			if len(order) == 0 {
-				break
-			}
 		}
 		if len(order) == 0 {
 			break

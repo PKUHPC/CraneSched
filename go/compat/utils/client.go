@@ -22,6 +22,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// DefaultConfigPath is the default Crane client configuration file path.
+const DefaultConfigPath = util.DefaultConfigPath
+
 // Session owns configuration, caller identity and its connection, including
 // certificate renewal. It is used sequentially and must be closed by its owner.
 type Session struct {
@@ -86,31 +89,46 @@ func (s *Session) connect(ctx context.Context) error {
 func (s *Session) Query(ctx context.Context, call func(context.Context, protos.CraneCtldClient, uint32) error) error {
 	return retryQuery(ctx, s.config.TlsConfig.Enabled, func() error {
 		return call(ctx, protos.NewCraneCtldClient(s.conn), s.uid)
-	}, func(ctx context.Context) error {
-		if err := util.DoSignAndSaveUserCertificateContext(ctx, s.config); err != nil {
-			return err
-		}
-		return s.connect(ctx)
-	})
+	}, s.renew)
+}
+
+func (s *Session) renew(ctx context.Context) error {
+	if err := util.DoSignAndSaveUserCertificateContext(ctx, s.config); err != nil {
+		return err
+	}
+	return s.connect(ctx)
+}
+
+func retryOnce[T any](ctx context.Context, tls bool, shouldRetry func(error) bool, call func() (T, error), refresh func(context.Context) error) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	result, err := call()
+	if err == nil || !tls || !shouldRetry(err) {
+		return result, err
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if err := refresh(ctx); err != nil {
+		return zero, err
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	return call()
+}
+
+func isQueryCertError(err error) bool {
+	code := status.Code(err)
+	return code == codes.Unauthenticated || code == codes.Unavailable && strings.Contains(status.Convert(err).Message(), "certificate")
 }
 
 func retryQuery(ctx context.Context, tls bool, call func() error, refresh func(context.Context) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	err := call()
-	if err != nil && tls && (status.Code(err) == codes.Unauthenticated || status.Code(err) == codes.Unavailable && strings.Contains(status.Convert(err).Message(), "certificate")) {
-		if cancelErr := ctx.Err(); cancelErr != nil {
-			return cancelErr
-		}
-		if err = refresh(ctx); err != nil {
-			return err
-		}
-		if err = ctx.Err(); err != nil {
-			return err
-		}
-		return call()
-	}
+	_, err := retryOnce(ctx, tls, isQueryCertError, func() (struct{}, error) {
+		return struct{}{}, call()
+	}, refresh)
 	return err
 }
 
@@ -119,4 +137,26 @@ func (s *Session) Close() error {
 		return s.conn.Close()
 	}
 	return nil
+}
+
+// SubmitBatchJob retries only an explicit rejection from the controller's
+// pre-admission certificate check. Transport errors have an unknown outcome.
+func (s *Session) SubmitBatchJob(ctx context.Context, job *protos.JobToCtld) (*protos.SubmitBatchJobReply, error) {
+	req := &protos.SubmitBatchJobRequest{Job: job}
+	return retrySubmitBatchJob(ctx, s.config.TlsConfig.Enabled, func() (*protos.SubmitBatchJobReply, error) {
+		return protos.NewCraneCtldClient(s.conn).SubmitBatchJob(ctx, req)
+	}, s.renew)
+}
+
+func isExpiredSubmitCertError(err error) bool {
+	return status.Code(err) == codes.Unauthenticated && status.Convert(err).Message() == "Certificate has expired"
+}
+
+func retrySubmitBatchJob(ctx context.Context, tls bool, call func() (*protos.SubmitBatchJobReply, error), refresh func(context.Context) error) (*protos.SubmitBatchJobReply, error) {
+	return retryOnce(ctx, tls, isExpiredSubmitCertError, call, func(ctx context.Context) error {
+		if err := refresh(ctx); err != nil {
+			return fmt.Errorf("renew rejected submission credential: %w", err)
+		}
+		return nil
+	})
 }

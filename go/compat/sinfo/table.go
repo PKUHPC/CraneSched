@@ -104,14 +104,14 @@ func (r textRenderer) value(entry *row, field *fieldSpec, o *plan, width int) st
 		}
 		return s
 	}
-	if _, isPartition := p.groupValue(field.Group); isPartition && p == nil {
-		return "n/a"
+	if p == nil {
+		switch field.Name {
+		case "Partition", "PartitionName", "Available", "Time", "DefaultTime", "Size", "Groups", "AllocNodes", "OverSubscribe", "Share", "PreemptMode", "PriorityJobFactor", "PriorityTier", "Root", "MaxCPUsPerNode":
+			return "n/a"
+		}
 	}
 	switch field.Name {
 	case "Partition", "PartitionName":
-		if p == nil {
-			return "n/a"
-		}
 		name := p.Name
 		if field.Name == "Partition" && p.Default {
 			if width > 0 && len(name) >= width {
@@ -310,23 +310,12 @@ func limitString(limit durationLimit) string {
 	if limit.Infinite {
 		return "infinite"
 	}
-	return secondsString(limit.Seconds)
-}
-
-func secondsString(seconds uint64) string {
-	days, hours, minutes, secs := seconds/86400, (seconds/3600)%24, (seconds/60)%60, seconds%60
-	if days != 0 {
-		return fmt.Sprintf("%d-%02d:%02d:%02d", days, hours, minutes, secs)
-	}
-	if hours != 0 {
-		return fmt.Sprintf("%d:%02d:%02d", hours, minutes, secs)
-	}
-	return fmt.Sprintf("%d:%02d", minutes, secs)
+	return utils.FormatSlurmDuration(limit.Seconds)
 }
 
 func reservationDuration(seconds uint64) string {
 	if seconds >= 86400 {
-		return secondsString(seconds)
+		return utils.FormatSlurmDuration(seconds)
 	}
 	return fmt.Sprintf("%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
 }

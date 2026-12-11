@@ -314,15 +314,6 @@ func yamlScalar(value any, noTag bool) (string, error) {
 		tag, text = "!!bool", fmt.Sprint(v)
 	case float64:
 		tag, text = "!!float", fmt.Sprintf("%f", v)
-	case json.Number:
-		text, tag = v.String(), "!!int"
-		if strings.ContainsAny(text, ".eE") {
-			f, err := v.Float64()
-			if err != nil {
-				return "", err
-			}
-			tag, text = "!!float", fmt.Sprintf("%f", f)
-		}
 	default:
 		tag, text = "!!int", fmt.Sprint(v)
 	}
