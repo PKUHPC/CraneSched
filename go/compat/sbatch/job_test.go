@@ -190,6 +190,39 @@ func TestCompatOptionsAndMappings(t *testing.T) {
 		if _, err := buildJob(s, options{"nodefile": emptyHosts}, map[string]string{}, dir, nil); err == nil {
 			t.Fatal("accepted empty nodefile")
 		}
+		annotatedHosts := filepath.Join(dir, "annotated-hosts")
+		if err := os.WriteFile(annotatedHosts, []byte("# full-line comment\r\n  # indented comment\nh1*4 # inline comment *0\nh2*2,h1*1\nnode[1,3]*2,node[5-6]\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		jAnnotated, err := buildJob(s, options{"nodefile": annotatedHosts}, map[string]string{}, dir, nil)
+		if err != nil || jAnnotated.Nodelist != "h1,h2,h1,node1,node3,node5,node6" || jAnnotated.NodeNumMin != 6 || jAnnotated.NodeNumMax != 6 {
+			t.Fatalf("annotated hostfile failed: nodelist=%q min=%d max=%d err=%v", jAnnotated.Nodelist, jAnnotated.NodeNumMin, jAnnotated.NodeNumMax, err)
+		}
+		jNodelistAnnotated, err := buildJob(s, options{"nodelist": "./annotated-hosts"}, map[string]string{}, dir, nil)
+		if err != nil || jNodelistAnnotated.Nodelist != jAnnotated.Nodelist || jNodelistAnnotated.NodeNumMin != 6 {
+			t.Fatalf("annotated nodelist file failed: nodelist=%q min=%d err=%v", jNodelistAnnotated.Nodelist, jNodelistAnnotated.NodeNumMin, err)
+		}
+		if got := stripHostfileComment(`h1\#a # trailing`); got != "h1#a " {
+			t.Fatalf("stripHostfileComment escaped hash = %q, want %q", got, "h1#a ")
+		}
+		for _, tc := range []struct {
+			name, content string
+		}{
+			{"comments_only", "# just a comment\n  # second comment\n"},
+			{"zero_repeat", "h1*0\n"},
+			{"negative_repeat", "h1*-2\n"},
+			{"non_numeric_repeat", "h1*abc\n"},
+			{"missing_host", "*4\n"},
+			{"non_alnum_line", "-bad\n"},
+		} {
+			p := filepath.Join(dir, tc.name)
+			if err := os.WriteFile(p, []byte(tc.content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := buildJob(s, options{"nodefile": p}, map[string]string{}, dir, nil); err == nil {
+				t.Fatalf("accepted invalid hostfile %s (%q)", tc.name, tc.content)
+			}
+		}
 	})
 
 	t.Run("deadline_impossible_window_rejected", func(t *testing.T) {
