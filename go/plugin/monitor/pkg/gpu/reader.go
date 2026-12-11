@@ -15,9 +15,10 @@ var log = logrus.WithField("component", "GPU")
 type GPUType string
 
 const (
-	NVIDIA GPUType = "nvidia"
-	AMD    GPUType = "amd"
-	ASCEND GPUType = "ascend"
+	NVIDIA   GPUType = "nvidia"
+	AMD      GPUType = "amd"
+	ASCEND   GPUType = "ascend"
+	ILUVATAR GPUType = "iluvatar"
 )
 
 type deviceState struct {
@@ -44,6 +45,9 @@ func NewGPUReader(gpuType string) *Reader {
 		} else {
 			log.Info("Using NVIDIA GPU with NVML")
 		}
+	case ILUVATAR:
+		manager = &IluvatarManager{}
+		log.Info("Using Iluvatar CoreX GPU with ixsmi")
 	default:
 		log.Warnf("Unsupported GPU type: %s, falling back to nvidia", gpuType)
 		manager = &NVMLManager{}
