@@ -896,6 +896,33 @@ TEST_F(JobSchedulerTest,
       true, false, crane::grpc::PodJobAdditionalMeta::POD, 3, 6, 2);
   EXPECT_TRUE(
       Ctld::JobScheduler::PreJobSubmitCheck(batch_pod_multi.get()).has_value());
+
+  // Malformed direct gRPC payloads carrying both batch_meta and container_meta
+  // must be rejected rather than bypassing the single-container-per-node limit.
+  crane::grpc::JobToCtld hybrid_req;
+  hybrid_req.set_type(crane::grpc::JobType::Container);
+  hybrid_req.set_uid(1000);
+  hybrid_req.add_gids(1000);
+  hybrid_req.set_node_num_min(1);
+  hybrid_req.set_node_num_max(1);
+  hybrid_req.set_ntasks(2);
+  hybrid_req.set_ntasks_per_node(2);
+  hybrid_req.mutable_time_limit()->set_seconds(60);
+  auto* hybrid_pod = hybrid_req.mutable_pod_meta();
+  hybrid_pod->set_userns(false);
+  hybrid_pod->set_run_as_user(1000);
+  hybrid_pod->set_run_as_group(1000);
+  hybrid_pod->mutable_namespace_()->set_network(
+      crane::grpc::PodJobAdditionalMeta::POD);
+  hybrid_req.mutable_batch_meta();
+  hybrid_req.mutable_container_meta()->mutable_image()->set_image(
+      "example.invalid/test:1");
+  auto hybrid_job = std::make_unique<Ctld::JobInCtld>();
+  hybrid_job->SetFieldsByJobToCtld(hybrid_req);
+  auto hybrid_res = Ctld::JobScheduler::PreJobSubmitCheck(hybrid_job.get());
+  ASSERT_FALSE(hybrid_res.has_value());
+  EXPECT_NE(hybrid_res.error().find("both batch metadata and container"),
+            std::string::npos);
 }
 
 TEST_F(JobSchedulerTest, CheckStepValidityEnforcesSingleContainerPerNode) {
