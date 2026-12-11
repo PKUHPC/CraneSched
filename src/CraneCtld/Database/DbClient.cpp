@@ -498,21 +498,44 @@ bool MongodbClient::CheckDefaultRootAccountUserAndInit_() {
   return true;
 }
 
-bool MongodbClient::InsertRecoveredJob(
-    const crane::grpc::JobInEmbeddedDb& job_in_embedded_db) {
-  document job_doc = JobInEmbeddedDbToDocument_(job_in_embedded_db);
+static void AppendDemoteOlderAttemptsBulkOp_(mongocxx::bulk_write& bulk,
+                                             job_id_t job_id,
+                                             int32_t requeue_count) {
+  using bsoncxx::builder::basic::kvp;
+  using bsoncxx::builder::basic::make_document;
 
-  document filter;
-  filter.append(kvp("job_id", static_cast<int32_t>(
-                                  job_in_embedded_db.runtime_attr().job_id())));
+  if (requeue_count <= 0) return;
+  auto clear_filter = make_document(
+      kvp("job_id", static_cast<int32_t>(job_id)), kvp("is_latest", true),
+      kvp("requeue_count", make_document(kvp("$lt", requeue_count))));
+  auto clear_update =
+      make_document(kvp("$set", make_document(kvp("is_latest", false))));
+  bulk.append(
+      mongocxx::model::update_many{clear_filter.view(), clear_update.view()});
+}
 
-  filter.append(
-      kvp("requeue_count", job_in_embedded_db.runtime_attr().requeue_count()));
+static void AppendUpsertJobBulkOps_(mongocxx::bulk_write& bulk, job_id_t job_id,
+                                    int32_t requeue_count,
+                                    bsoncxx::document::view job_doc) {
+  using bsoncxx::builder::basic::kvp;
+  using bsoncxx::builder::basic::sub_document;
 
-  // Use $set to update job fields, and $setOnInsert for steps array
-  document update_doc;
+  const bool is_latest = job_doc["is_latest"] &&
+                         job_doc["is_latest"].type() == bsoncxx::type::k_bool &&
+                         job_doc["is_latest"].get_bool().value;
+  if (is_latest) {
+    // Demote strictly older attempts for this job_id before upserting the
+    // requeued attempt (no-op when requeue_count <= 0).
+    AppendDemoteOlderAttemptsBulkOp_(bulk, job_id, requeue_count);
+  }
+
+  bsoncxx::builder::basic::document filter;
+  filter.append(kvp("job_id", static_cast<int32_t>(job_id)));
+  filter.append(kvp("requeue_count", requeue_count));
+
+  bsoncxx::builder::basic::document update_doc;
   update_doc.append(kvp("$set", job_doc));
-  if (!job_doc.view()["deadline"]) {
+  if (!job_doc["deadline"]) {
     update_doc.append(kvp("$unset", [](sub_document unset) {
       unset.append(kvp("deadline", ""));
     }));
@@ -521,13 +544,57 @@ bool MongodbClient::InsertRecoveredJob(
     set_on_insert.append(kvp("steps", bsoncxx::types::b_array{}));
   }));
 
-  try {
-    bsoncxx::stdx::optional<mongocxx::result::update> ret =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].update_one(
-            *GetSession_(), filter.view(), update_doc.view(),
-            mongocxx::options::update{}.upsert(true));
+  mongocxx::model::update_one upsert_op{filter.view(), update_doc.view()};
+  upsert_op.upsert(true);
+  bulk.append(upsert_op);
+}
 
-    if (ret != bsoncxx::stdx::nullopt) {
+bool MongodbClient::HasNewerRequeueRecord_(mongocxx::client_session& session,
+                                           job_id_t job_id,
+                                           int32_t requeue_count) {
+  using bsoncxx::builder::basic::make_document;
+  mongocxx::options::find opts;
+  opts.projection(make_document(kvp("_id", 0), kvp("job_id", 1)));
+  auto filter = make_document(
+      kvp("job_id", static_cast<int32_t>(job_id)),
+      kvp("requeue_count", make_document(kvp("$gt", requeue_count))));
+  return static_cast<bool>(
+      (*GetClient_())[m_db_name_][m_job_collection_name_].find_one(
+          session, filter.view(), opts));
+}
+
+bool MongodbClient::InsertRecoveredJob(
+    const crane::grpc::JobInEmbeddedDb& job_in_embedded_db) {
+  const auto& attr = job_in_embedded_db.runtime_attr();
+  const job_id_t job_id = attr.job_id();
+  const int32_t requeue_count = attr.requeue_count();
+
+  try {
+    mongocxx::options::bulk_write bulk_options;
+    auto exec_upsert = [&](mongocxx::client_session* session) {
+      const bool is_latest =
+          !HasNewerRequeueRecord_(*session, job_id, requeue_count);
+      document job_doc = JobInEmbeddedDbToDocument_(job_in_embedded_db);
+      job_doc.append(kvp("is_latest", is_latest));
+      auto bulk =
+          (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
+              *session, bulk_options);
+      AppendUpsertJobBulkOps_(bulk, job_id, requeue_count, job_doc.view());
+      if (!bulk.execute()) {
+        throw std::runtime_error(
+            "InsertRecoveredJob bulk write returned empty result");
+      }
+    };
+
+    bool ok = false;
+    if (requeue_count <= 0) {
+      exec_upsert(GetSession_());
+      ok = true;
+    } else {
+      ok = CommitTransaction(exec_upsert);
+    }
+
+    if (ok) {
       if (m_job_summary_enabled_) NotifyJobAggregationWorker_(1);
       return true;
     }
@@ -549,32 +616,32 @@ bool MongodbClient::InsertJob(JobInCtld* job) {
                 job->EndTime());
     return false;
   }
+  const int32_t requeue_count = static_cast<int32_t>(job->RequeueCount());
   document job_doc = JobInCtldToDocument_(job);
-
-  // Create filter by (job_id, requeue_count) composite key
-  document filter;
-  filter.append(kvp("job_id", static_cast<int32_t>(job->JobId())));
-  filter.append(
-      kvp("requeue_count", static_cast<int32_t>(job->RequeueCount())));
-  // Use $set to update job fields, and $setOnInsert for steps array
-  document update_doc;
-  update_doc.append(kvp("$set", job_doc));
-  if (!job_doc.view()["deadline"]) {
-    update_doc.append(kvp("$unset", [](sub_document unset) {
-      unset.append(kvp("deadline", ""));
-    }));
-  }
-  update_doc.append(kvp("$setOnInsert", [](sub_document set_on_insert) {
-    set_on_insert.append(kvp("steps", bsoncxx::types::b_array{}));
-  }));
+  job_doc.append(kvp("is_latest", true));
 
   try {
-    bsoncxx::stdx::optional<mongocxx::result::update> ret =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].update_one(
-            *GetSession_(), filter.view(), update_doc.view(),
-            mongocxx::options::update{}.upsert(true));
+    mongocxx::options::bulk_write bulk_options;
+    auto exec_upsert = [&](mongocxx::client_session* session) {
+      auto bulk =
+          (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
+              *session, bulk_options);
+      AppendUpsertJobBulkOps_(bulk, job->JobId(), requeue_count,
+                              job_doc.view());
+      if (!bulk.execute()) {
+        throw std::runtime_error("InsertJob bulk write returned empty result");
+      }
+    };
 
-    if (ret != bsoncxx::stdx::nullopt) {
+    bool ok = false;
+    if (requeue_count <= 0) {
+      exec_upsert(GetSession_());
+      ok = true;
+    } else {
+      ok = CommitTransaction(exec_upsert);
+    }
+
+    if (ok) {
       if (m_job_summary_enabled_) NotifyJobAggregationWorker_(1);
       return true;
     }
@@ -588,48 +655,88 @@ bool MongodbClient::InsertJob(JobInCtld* job) {
 
 bool MongodbClient::InsertJobs(const std::unordered_set<JobInCtld*>& jobs) {
   if (jobs.empty()) return false;
+  size_t inserted_count = 0;
   try {
-    mongocxx::options::bulk_write bulk_options;
-    auto bulk =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
-            *GetSession_(), bulk_options);
-
-    for (const auto& job : jobs) {
-      document job_doc = JobInCtldToDocument_(job);
-
-      // Create filter by (job_id, requeue_count) composite key
-      document filter;
-      filter.append(kvp("job_id", static_cast<int32_t>(job->JobId())));
-      filter.append(
-          kvp("requeue_count", static_cast<int32_t>(job->RequeueCount())));
-
-      // Use $set to update job fields, and $setOnInsert for steps array
-      // This ensures job fields are always updated, but steps array is only
-      // created if document doesn't exist
-      document update_doc;
-      update_doc.append(kvp("$set", job_doc));
-      if (!job_doc.view()["deadline"]) {
-        update_doc.append(kvp("$unset", [](sub_document unset) {
-          unset.append(kvp("deadline", ""));
-        }));
+    std::vector<JobInCtld*> fresh_jobs;
+    std::vector<std::tuple<job_id_t, int32_t, document>> requeue_docs;
+    fresh_jobs.reserve(jobs.size());
+    for (JobInCtld* job : jobs) {
+      const int32_t requeue_count = static_cast<int32_t>(job->RequeueCount());
+      if (requeue_count <= 0) {
+        fresh_jobs.push_back(job);
+      } else {
+        document job_doc = JobInCtldToDocument_(job);
+        job_doc.append(kvp("is_latest", true));
+        requeue_docs.emplace_back(job->JobId(), requeue_count,
+                                  std::move(job_doc));
       }
-      update_doc.append(kvp("$setOnInsert", [](sub_document set_on_insert) {
-        set_on_insert.append(kvp("steps", bsoncxx::types::b_array{}));
-      }));
-
-      mongocxx::model::update_one update_op{filter.view(), update_doc.view()};
-      update_op.upsert(true);
-
-      bulk.append(update_op);
     }
 
-    auto result = bulk.execute();
-    if (result) {
-      if (m_job_summary_enabled_) NotifyJobAggregationWorker_(jobs.size());
-      return true;
+    mongocxx::options::bulk_write bulk_options;
+    if (!fresh_jobs.empty()) {
+      auto bulk =
+          (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
+              *GetSession_(), bulk_options);
+      for (JobInCtld* job : fresh_jobs) {
+        document job_doc = JobInCtldToDocument_(job);
+        job_doc.append(kvp("is_latest", true));
+        AppendUpsertJobBulkOps_(bulk, job->JobId(), 0, job_doc.view());
+      }
+      if (!bulk.execute()) {
+        CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory JobInCtld.");
+        return false;
+      }
+      inserted_count += fresh_jobs.size();
     }
+
+    // Chunk transactional requeue writes by count and payload size to stay
+    // well below MongoDB 4.0's 16 MiB single-transaction oplog limit.
+    constexpr size_t kRequeueTxnChunkSize = 50;
+    constexpr size_t kRequeueTxnMaxBytes = 8 * 1024 * 1024;
+    for (size_t offset = 0; offset < requeue_docs.size();) {
+      size_t end = offset;
+      size_t chunk_bytes = 0;
+      while (end < requeue_docs.size() &&
+             (end - offset) < kRequeueTxnChunkSize) {
+        const size_t doc_bytes = std::get<2>(requeue_docs[end]).view().length();
+        if (end > offset && chunk_bytes + doc_bytes > kRequeueTxnMaxBytes) {
+          break;
+        }
+        chunk_bytes += doc_bytes;
+        ++end;
+      }
+      const bool txn_ok =
+          CommitTransaction([&](mongocxx::client_session* session) {
+            auto bulk = (*GetClient_())[m_db_name_][m_job_collection_name_]
+                            .create_bulk_write(*session, bulk_options);
+            for (size_t i = offset; i < end; ++i) {
+              const auto& [job_id, requeue_count, job_doc] = requeue_docs[i];
+              AppendUpsertJobBulkOps_(bulk, job_id, requeue_count,
+                                      job_doc.view());
+            }
+            if (!bulk.execute()) {
+              throw std::runtime_error(
+                  "InsertJobs requeue bulk write returned empty result");
+            }
+          });
+      if (!txn_ok) {
+        if (m_job_summary_enabled_ && inserted_count > 0) {
+          NotifyJobAggregationWorker_(inserted_count);
+        }
+        CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory JobInCtld.");
+        return false;
+      }
+      inserted_count += (end - offset);
+      offset = end;
+    }
+
+    if (m_job_summary_enabled_) NotifyJobAggregationWorker_(inserted_count);
+    return true;
   } catch (const std::exception& e) {
     CRANE_LOGGER_ERROR(m_logger_, e.what());
+    if (m_job_summary_enabled_ && inserted_count > 0) {
+      NotifyJobAggregationWorker_(inserted_count);
+    }
   }
 
   CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory JobInCtld.");
@@ -749,48 +856,17 @@ static bool HasStepInfo_(const crane::grpc::JobInfo& job_info,
   return false;
 }
 
-// Select the latest job_db_id per job through a covering index, then fetch
-// only that submission's latest requeue attempt.
-static void AppendLatestJobDocumentStages_(mongocxx::pipeline& pipeline,
-                                           const std::string& collection_name) {
-  using bsoncxx::builder::basic::make_array;
-  using bsoncxx::builder::basic::make_document;
-
-  pipeline.sort(make_document(kvp("job_id", 1), kvp("job_db_id", 1)));
-  pipeline.group(make_document(
-      kvp("_id", "$job_id"),
-      kvp("job_db_id", make_document(kvp("$last", "$job_db_id")))));
-  pipeline.sort(make_document(kvp("job_db_id", -1)));
-
-  auto lookup_expr = make_document(kvp(
-      "$and",
-      make_array(
-          make_document(kvp("$eq", make_array("$job_id", "$$latest_job_id"))),
-          make_document(
-              kvp("$eq", make_array("$job_db_id", "$$latest_job_db_id"))))));
-  auto lookup_match = make_document(
-      kvp("$match", make_document(kvp("$expr", lookup_expr.view()))));
-  pipeline.lookup(make_document(
-      kvp("from", collection_name),
-      kvp("let", make_document(kvp("latest_job_id", "$_id"),
-                               kvp("latest_job_db_id", "$job_db_id"))),
-      kvp("pipeline",
-          make_array(lookup_match.view(),
-                     make_document(
-                         kvp("$sort", make_document(kvp("requeue_count", -1)))),
-                     make_document(kvp("$limit", 1)))),
-      kvp("as", "latest_job")));
-  pipeline.unwind("$latest_job");
-  pipeline.replace_root(make_document(kvp("newRoot", "$latest_job")));
-}
-
 bool MongodbClient::FetchJobRecords(
     const crane::grpc::QueryJobsInfoRequest* request,
     std::unordered_map<job_id_t, crane::grpc::JobInfo>* job_info_map,
     size_t limit) {
-  using bsoncxx::builder::basic::make_array;
   using bsoncxx::builder::basic::make_document;
+  if (limit == 0) return true;
   document filter;
+  filter.append(kvp("is_latest", true), kvp("has_job_info", true));
+  if (!request->filter_job_ids().empty()) {
+    AppendJobIdSelectorClause_(request, filter);
+  }
   auto req_step_map = BuildRequestedStepMap_(request);
 
   bool has_submit_time_interval = request->has_filter_submit_time_interval();
@@ -921,27 +997,10 @@ bool MongodbClient::FetchJobRecords(
     }));
   }
 
-  mongocxx::pipeline pipeline;
-  if (request->filter_job_ids().empty()) {
-    AppendLatestJobDocumentStages_(pipeline, m_job_collection_name_);
-  } else {
-    document job_id_filter;
-    AppendJobIdSelectorClause_(request, job_id_filter);
-    pipeline.match(job_id_filter.view());
-    AppendLatestJobDocumentStages_(pipeline, m_job_collection_name_);
-  }
-  pipeline.match(filter.view());
-  pipeline.sort(
-      make_document(kvp("state", 1), kvp("priority", -1), kvp("job_id", -1)));
   const size_t mongo_limit =
       std::min(limit, static_cast<size_t>(std::numeric_limits<int32_t>::max()));
-  pipeline.limit(static_cast<int32_t>(mongo_limit));
-
-  mongocxx::options::aggregate aggregate_options;
-  aggregate_options.allow_disk_use(true);
-  mongocxx::cursor cursor =
-      (*GetClient_())[m_db_name_][m_job_collection_name_].aggregate(
-          pipeline, aggregate_options);
+  auto sort_doc =
+      make_document(kvp("state", 1), kvp("priority", -1), kvp("job_id", -1));
 
   // 0  job_id        job_db_id      mod_time       deleted       account
   // 5  cpus_req      mem_req        job_name       env           id_user
@@ -956,6 +1015,26 @@ bool MongodbClient::FetchJobRecords(
   // 50 array_job_id  array_task_id  array_start  array_end      array_stride
   // 55 array_max_concurrent requeue_count
   try {
+    auto coll = (*GetClient_())[m_db_name_][m_job_collection_name_];
+    mongocxx::cursor cursor = [&]() {
+      if (MongoVersionAtLeast_(4, 4)) {
+        mongocxx::options::find find_options;
+        find_options.sort(sort_doc.view());
+        find_options.limit(static_cast<int64_t>(mongo_limit));
+        find_options.allow_disk_use(true);
+        return coll.find(filter.view(), find_options);
+      }
+      // allowDiskUse on find() was introduced in MongoDB 4.4. On 4.0/4.2, use
+      // a 3-stage aggregate pipeline so unindexed sorts can still spill to
+      // disk without hitting the 32 MiB blocking-sort limit.
+      mongocxx::pipeline pipeline;
+      pipeline.match(filter.view());
+      pipeline.sort(sort_doc.view());
+      pipeline.limit(static_cast<std::int32_t>(mongo_limit));
+      mongocxx::options::aggregate agg_options;
+      agg_options.allow_disk_use(true);
+      return coll.aggregate(pipeline, agg_options);
+    }();
     for (auto view : cursor) {
       job_id_t job_id = view["job_id"].get_int32().value;
       int64_t array_job_id = ViewValueOr_(view["array_job_id"], int64_t{-1});
@@ -963,11 +1042,7 @@ bool MongodbClient::FetchJobRecords(
       crane::grpc::JobInfo* job_info_ptr = nullptr;
       auto in_mem_job_it = job_info_map->find(job_id);
       bool has_in_mem_job_info = in_mem_job_it != job_info_map->end();
-      bool has_db_job_info = ViewValueOr_(view["has_job_info"], false);
       if (!has_in_mem_job_info) {
-        // Only got step info in db, no such jobinfo in db or memory, this is an
-        // incomplete record, skip.
-        if (!has_db_job_info) continue;
         crane::grpc::JobInfo job_info;
         job_info.set_type(
             static_cast<crane::grpc::JobType>(view["type"].get_int32().value));
@@ -1119,10 +1194,18 @@ bool MongodbClient::FetchJobRecords(
       } else {
         job_info_ptr = &in_mem_job_it->second;
       }
+      if (request->omit_steps()) continue;
       // TODO: Support fetch duplicate job records
       int32_t db_requeue_count =
           ViewGetArithmeticValue_<int32_t>(view["requeue_count"]);
-      if (db_requeue_count < job_info_ptr->requeue_count()) continue;
+      if (db_requeue_count != job_info_ptr->requeue_count()) continue;
+      if (has_in_mem_job_info && job_info_ptr->has_submit_time()) {
+        if (auto submit_elem = view["time_submit"];
+            submit_elem && ViewValueOr_(submit_elem, int64_t{-1}) !=
+                               job_info_ptr->submit_time().seconds()) {
+          continue;
+        }
+      }
       auto steps_elem = view["steps"];
       if (!steps_elem || steps_elem.type() != bsoncxx::type::k_array) continue;
       auto req_steps = RequestedStepsForJob_(job_id, array_job_id,
@@ -1143,6 +1226,7 @@ bool MongodbClient::FetchJobRecords(
     }
   } catch (const std::exception& e) {
     CRANE_LOGGER_ERROR(m_logger_, e.what());
+    return false;
   }
 
   return true;
@@ -1152,215 +1236,107 @@ bool MongodbClient::FetchJobStepRecords(
     const crane::grpc::QueryJobsInfoRequest* request,
     std::unordered_map<job_id_t, crane::grpc::JobInfo>* job_info_map) {
   using bsoncxx::builder::basic::make_document;
-  if (job_info_map->empty()) return true;
-  document filter;
+  if (job_info_map->empty() || request->omit_steps()) return true;
   auto req_step_map = BuildRequestedStepMap_(request);
 
-  bool has_submit_time_interval = request->has_filter_submit_time_interval();
-  if (has_submit_time_interval) {
-    const auto& interval = request->filter_submit_time_interval();
-    filter.append(kvp("time_submit", [&interval](sub_document time_submit_doc) {
-      if (interval.has_lower_bound()) {
-        time_submit_doc.append(kvp("$gte", interval.lower_bound().seconds()));
-      }
-      if (interval.has_upper_bound()) {
-        time_submit_doc.append(kvp("$lte", interval.upper_bound().seconds()));
-      }
-    }));
+  // Group live jobs by requeue_count so each chunk executes a single indexed
+  // {job_id: {$in: ...}, requeue_count: R} IXSCAN on job_id_1_requeue_count_1
+  // instead of a multi-hundred-branch $or plan.
+  absl::flat_hash_map<int32_t, std::vector<job_id_t>> ids_by_requeue;
+  for (const auto& [job_id, job_info] : *job_info_map) {
+    ids_by_requeue[job_info.requeue_count()].push_back(job_id);
   }
 
-  bool has_start_time_interval = request->has_filter_start_time_interval();
-  if (has_start_time_interval) {
-    const auto& interval = request->filter_start_time_interval();
-    filter.append(kvp("time_start", [&interval](sub_document time_start_doc) {
-      if (interval.has_lower_bound()) {
-        time_start_doc.append(kvp("$gte", interval.lower_bound().seconds()));
-      }
-      if (interval.has_upper_bound()) {
-        time_start_doc.append(kvp("$lte", interval.upper_bound().seconds()));
-      }
-    }));
-  }
+  mongocxx::options::find find_options;
+  find_options.projection(make_document(kvp("env", 0), kvp("script", 0),
+                                        kvp("steps.env", 0),
+                                        kvp("steps.script", 0)));
 
-  bool has_end_time_interval = request->has_filter_end_time_interval();
-  if (has_end_time_interval) {
-    const auto& interval = request->filter_end_time_interval();
-    filter.append(kvp("time_end", [&interval](sub_document time_end_doc) {
-      if (interval.has_lower_bound()) {
-        time_end_doc.append(kvp("$gte", interval.lower_bound().seconds()));
-      }
-      if (interval.has_upper_bound()) {
-        time_end_doc.append(kvp("$lte", interval.upper_bound().seconds()));
-      }
-    }));
-  }
-
-  bool has_accounts_constraint = !request->filter_accounts().empty();
-  if (has_accounts_constraint) {
-    filter.append(kvp("account", [&request](sub_document account_doc) {
-      array account_array;
-      for (const auto& account : request->filter_accounts()) {
-        account_array.append(account);
-      }
-      account_doc.append(kvp("$in", account_array));
-    }));
-  }
-
-  bool has_users_constraint = !request->filter_users().empty();
-  if (has_users_constraint) {
-    filter.append(kvp("username", [&request](sub_document user_doc) {
-      array user_array;
-      for (const auto& user : request->filter_users()) {
-        user_array.append(user);
-      }
-      user_doc.append(kvp("$in", user_array));
-    }));
-  }
-
-  bool has_job_names_constraint = !request->filter_job_names().empty();
-  if (has_job_names_constraint) {
-    filter.append(kvp("job_name", [&request](sub_document job_name_doc) {
-      array job_name_array;
-      for (const auto& job_name : request->filter_job_names()) {
-        job_name_array.append(job_name);
-      }
-      job_name_doc.append(kvp("$in", job_name_array));
-    }));
-  }
-
-  bool has_qos_constraint = !request->filter_qos().empty();
-  if (has_qos_constraint) {
-    filter.append(kvp("qos", [&request](sub_document qos_doc) {
-      array qos_array;
-      for (const auto& qos : request->filter_qos()) {
-        qos_array.append(qos);
-      }
-      qos_doc.append(kvp("$in", qos_array));
-    }));
-  }
-
-  bool has_partitions_constraint = !request->filter_partitions().empty();
-  if (has_partitions_constraint) {
-    filter.append(kvp("partition_name", [&request](sub_document partition_doc) {
-      array partition_array;
-      for (const auto& partition : request->filter_partitions()) {
-        partition_array.append(partition);
-      }
-      partition_doc.append(kvp("$in", partition_array));
-    }));
-  }
-
-  document latest_job_filter;
-  latest_job_filter.append(
-      kvp("job_id", [&job_info_map](sub_document job_id_doc) {
-        array job_id_array;
-        for (const auto job_id : *job_info_map | std::views::keys) {
-          job_id_array.append(static_cast<std::int32_t>(job_id));
-        }
-        job_id_doc.append(kvp("$in", job_id_array));
-      }));
-
-  bool has_job_status_constraint = !request->filter_states().empty();
-  if (has_job_status_constraint) {
-    filter.append(kvp("state", [&request](sub_document state_doc) {
-      array state_array;
-      for (const auto& state : request->filter_states()) {
-        state_array.append(state);
-      }
-      state_doc.append(kvp("$in", state_array));
-    }));
-  }
-
-  bool has_job_types_constraint = !request->filter_job_types().empty();
-  if (has_job_types_constraint) {
-    filter.append(kvp("type", [&request](sub_document type_doc) {
-      array type_array;
-      for (const auto& type : request->filter_job_types()) {
-        type_array.append(static_cast<std::int32_t>(type));
-      }
-      type_doc.append(kvp("$in", type_array));
-    }));
-  }
-
-  mongocxx::pipeline pipeline;
-  pipeline.match(latest_job_filter.view());
-  AppendLatestJobDocumentStages_(pipeline, m_job_collection_name_);
-  pipeline.match(filter.view());
-
-  mongocxx::options::aggregate aggregate_options;
-  aggregate_options.allow_disk_use(true);
-  mongocxx::cursor cursor =
-      (*GetClient_())[m_db_name_][m_job_collection_name_].aggregate(
-          pipeline, aggregate_options);
-
-  // 0  job_id        job_db_id      mod_time       deleted       account
-  // 5  cpus_req      mem_req        job_name       env           id_user
-  // 10 id_group      nodelist       nodes_alloc    node_inx      partition_name
-  // 15 priority      time_eligible  time_start     time_end      time_suspended
-  // 20 script        state          timelimit      time_submit   work_dir
-  // 25 submit_line   exit_code      username       qos           get_user_env
-  // 30 type          extra_attr     reservation    exclusive     cpus_alloc
-  // 35 mem_alloc     device_map     meta_pod       meta_container has_job_info
-  // 40 licenses_alloc nodename_list wckey          using_default_wckey cluster
-  // 45 submit_hostname req_nodes    exclude_nodes execution_nodes deadline
-  // 50 requeue_count
-
+  constexpr size_t kChunkSize = 500;
   try {
-    for (auto view : cursor) {
-      job_id_t job_id = view["job_id"].get_int32().value;
-      int64_t array_job_id = ViewValueOr_(view["array_job_id"], int64_t{-1});
-      int64_t array_task_id = ViewValueOr_(view["array_task_id"], int64_t{-1});
-      auto in_mem_job_it = job_info_map->find(job_id);
-      bool has_in_mem_job_info = in_mem_job_it != job_info_map->end();
-      if (!has_in_mem_job_info) {
-        CRANE_ERROR(
-            "Trying to fetch step records for non-existing job #{} in mem.",
-            job_id);
-        continue;
-      }
-      auto* job_info_ptr = &in_mem_job_it->second;
-
-      int32_t db_requeue_count =
-          ViewGetArithmeticValue_<int32_t>(view["requeue_count"]);
-      if (db_requeue_count < job_info_ptr->requeue_count()) continue;
-
-      auto steps_elem = view["steps"];
-      if (!steps_elem || steps_elem.type() != bsoncxx::type::k_array) continue;
-      auto req_steps = RequestedStepsForJob_(job_id, array_job_id,
-                                             array_task_id, req_step_map);
-      for (const auto& elem : steps_elem.get_array().value) {
-        auto step_doc = elem.get_document().value;
-        int64_t step_id = ViewValueOr_(step_doc["step_id"], int64_t{-1});
-        if (!ShouldAppendStep_(req_steps, step_id)) continue;
-        if (HasStepInfo_(*job_info_ptr, step_id)) continue;
-        auto* step_info = job_info_ptr->add_step_info_list();
-        ViewToStepInfo_(step_doc, step_info);
-        step_info->set_job_id(job_id);
-        if (job_info_ptr->has_deadline_time()) {
-          step_info->mutable_deadline_time()->CopyFrom(
-              job_info_ptr->deadline_time());
+    auto collection = (*GetClient_())[m_db_name_][m_job_collection_name_];
+    for (const auto& [requeue_count, job_ids] : ids_by_requeue) {
+      for (size_t offset = 0; offset < job_ids.size(); offset += kChunkSize) {
+        const size_t end = std::min(offset + kChunkSize, job_ids.size());
+        array id_array;
+        for (size_t i = offset; i < end; ++i) {
+          id_array.append(static_cast<std::int32_t>(job_ids[i]));
         }
-      }
+        auto filter =
+            make_document(kvp("job_id", make_document(kvp("$in", id_array))),
+                          kvp("requeue_count", requeue_count));
 
-      auto* mutable_licenses = job_info_ptr->mutable_licenses_count();
-      for (auto&& elem :
-           ViewValueOr_(view["licenses_alloc"],
-                        bsoncxx::builder::basic::make_document().view())) {
-        auto license_count = ViewValueOr_(elem, int64_t{0});
-        if (license_count < 0) continue;
-        mutable_licenses->emplace(std::string(elem.key()),
-                                  static_cast<uint32_t>(license_count));
-      }
+        mongocxx::cursor cursor = collection.find(filter.view(), find_options);
+        for (auto view : cursor) {
+          job_id_t job_id = view["job_id"].get_int32().value;
+          auto in_mem_job_it = job_info_map->find(job_id);
+          if (in_mem_job_it == job_info_map->end()) continue;
+          auto* job_info_ptr = &in_mem_job_it->second;
 
-      if (view["wckey"]) {
-        std::string wckey_info;
-        if (ViewValueOr_(view["using_default_wckey"], false)) wckey_info += "*";
-        wckey_info += ViewValueOr_(view["wckey"], std::string(""));
-        job_info_ptr->set_wckey(wckey_info);
+          const bool has_db_job_info =
+              ViewValueOr_(view["has_job_info"], false);
+          if (has_db_job_info && job_info_ptr->has_submit_time()) {
+            if (auto submit_elem = view["time_submit"];
+                submit_elem && ViewValueOr_(submit_elem, int64_t{-1}) !=
+                                   job_info_ptr->submit_time().seconds()) {
+              continue;
+            }
+          }
+
+          int64_t array_job_id =
+              job_info_ptr->has_array_task()
+                  ? static_cast<int64_t>(
+                        job_info_ptr->array_task().array_job_id())
+                  : ViewValueOr_(view["array_job_id"], int64_t{-1});
+          int64_t array_task_id =
+              job_info_ptr->has_array_task()
+                  ? static_cast<int64_t>(job_info_ptr->array_task().task_id())
+                  : ViewValueOr_(view["array_task_id"], int64_t{-1});
+
+          auto steps_elem = view["steps"];
+          if (steps_elem && steps_elem.type() == bsoncxx::type::k_array) {
+            auto req_steps = RequestedStepsForJob_(job_id, array_job_id,
+                                                   array_task_id, req_step_map);
+            for (const auto& elem : steps_elem.get_array().value) {
+              auto step_doc = elem.get_document().value;
+              int64_t step_id = ViewValueOr_(step_doc["step_id"], int64_t{-1});
+              if (!ShouldAppendStep_(req_steps, step_id)) continue;
+              if (HasStepInfo_(*job_info_ptr, step_id)) continue;
+              auto* step_info = job_info_ptr->add_step_info_list();
+              ViewToStepInfo_(step_doc, step_info);
+              step_info->set_job_id(job_id);
+              if (job_info_ptr->has_deadline_time()) {
+                step_info->mutable_deadline_time()->CopyFrom(
+                    job_info_ptr->deadline_time());
+              }
+            }
+          }
+
+          if (has_db_job_info) {
+            auto* mutable_licenses = job_info_ptr->mutable_licenses_count();
+            for (auto&& elem : ViewValueOr_(
+                     view["licenses_alloc"],
+                     bsoncxx::builder::basic::make_document().view())) {
+              auto license_count = ViewValueOr_(elem, int64_t{0});
+              if (license_count < 0) continue;
+              mutable_licenses->emplace(std::string(elem.key()),
+                                        static_cast<uint32_t>(license_count));
+            }
+
+            if (view["wckey"]) {
+              std::string wckey_info;
+              if (ViewValueOr_(view["using_default_wckey"], false))
+                wckey_info += "*";
+              wckey_info += ViewValueOr_(view["wckey"], std::string(""));
+              job_info_ptr->set_wckey(wckey_info);
+            }
+          }
+        }
       }
     }
   } catch (const std::exception& e) {
     CRANE_LOGGER_ERROR(m_logger_, e.what());
+    return false;
   }
 
   return true;
@@ -1399,6 +1375,7 @@ MongodbClient::FetchJobStatus(const std::unordered_set<job_id_t>& job_ids) {
 
   try {
     document filter;
+    filter.append(kvp("is_latest", true), kvp("has_job_info", true));
     filter.append(kvp("job_id", [&job_ids](sub_document job_id_doc) {
       array job_id_array;
       for (const auto& job_id : job_ids) {
@@ -1407,23 +1384,18 @@ MongodbClient::FetchJobStatus(const std::unordered_set<job_id_t>& job_ids) {
       job_id_doc.append(kvp("$in", job_id_array));
     }));
 
-    mongocxx::pipeline pipeline;
-    pipeline.match(filter.view());
-    AppendLatestJobDocumentStages_(pipeline, m_job_collection_name_);
-
+    mongocxx::options::find options;
     document projection;
     projection.append(kvp("job_id", 1));
     projection.append(kvp("state", 1));
     projection.append(kvp("exit_code", 1));
     projection.append(kvp("time_end", 1));
     projection.append(kvp("time_start", 1));
-    pipeline.project(projection.view());
+    options.projection(projection.view());
 
-    mongocxx::options::aggregate options;
-    options.allow_disk_use(true);
     mongocxx::cursor cursor =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].aggregate(pipeline,
-                                                                      options);
+        (*GetClient_())[m_db_name_][m_job_collection_name_].find(filter.view(),
+                                                                 options);
 
     for (auto view : cursor) {
       job_id_t fetched_job_id = view["job_id"].get_int32().value;
@@ -1449,7 +1421,8 @@ MongodbClient::FetchArrayTaskAggregateInfo(job_id_t array_job_id) {
 
   try {
     document filter;
-    filter.append(kvp("array_job_id", static_cast<std::int32_t>(array_job_id)));
+    filter.append(kvp("is_latest", true), kvp("has_job_info", true),
+                  kvp("array_job_id", static_cast<std::int32_t>(array_job_id)));
 
     mongocxx::options::find options;
     document projection;
@@ -1499,31 +1472,58 @@ bool MongodbClient::InsertRecoveredStep(
     crane::grpc::StepInEmbeddedDb const& step_in_embedded_db) {
   const auto job_id = step_in_embedded_db.step_to_ctld().job_id();
   const auto& attr = step_in_embedded_db.runtime_attr();
-  if (CheckStepExisted(job_id, attr.requeue_count(), attr.step_id()))
-    return true;
+  const int32_t requeue_count = attr.requeue_count();
+  if (CheckStepExisted(job_id, requeue_count, attr.step_id())) return true;
 
   document step_doc = StepInEmbeddedDbToDocument_(step_in_embedded_db);
   document filter;
   filter.append(kvp("job_id", static_cast<int32_t>(job_id)),
-                kvp("requeue_count", attr.requeue_count()));
+                kvp("requeue_count", requeue_count));
 
-  // Use $push to append step, and $setOnInsert to create minimal document if
-  // needed
-  document update_doc;
-  update_doc.append(kvp("$push", [&step_doc](sub_document push_doc) {
-    push_doc.append(kvp("steps", step_doc));
-  }));
-  update_doc.append(kvp("$setOnInsert", [&job_id](sub_document set_on_insert) {
-    set_on_insert.append(kvp("job_id", static_cast<int32_t>(job_id)));
-  }));
+  // Build step upsert: $setOnInsert sets is_latest only when creating a new
+  // placeholder document so a delayed or replayed step write never resurrects
+  // an already-demoted document.
+  auto make_step_update = [&](bool is_latest) {
+    document update_doc;
+    update_doc.append(kvp("$push", [&step_doc](sub_document push_doc) {
+      push_doc.append(kvp("steps", step_doc));
+    }));
+    update_doc.append(kvp("$setOnInsert", [&job_id, requeue_count, is_latest](
+                                              sub_document set_on_insert) {
+      set_on_insert.append(kvp("job_id", static_cast<int32_t>(job_id)),
+                           kvp("requeue_count", requeue_count),
+                           kvp("has_job_info", false),
+                           kvp("is_latest", is_latest));
+    }));
+    return update_doc;
+  };
 
   try {
-    bsoncxx::stdx::optional<mongocxx::result::update> ret =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].update_one(
-            *GetSession_(), filter.view(), update_doc.view(),
-            mongocxx::options::update{}.upsert(true));
+    mongocxx::options::bulk_write bulk_options;
+    auto exec_upsert = [&](mongocxx::client_session* session) {
+      const bool is_latest =
+          !HasNewerRequeueRecord_(*session, job_id, requeue_count);
+      document update_doc = make_step_update(is_latest);
+      auto bulk =
+          (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
+              *session, bulk_options);
+      if (is_latest) {
+        AppendDemoteOlderAttemptsBulkOp_(bulk, job_id, requeue_count);
+      }
+      mongocxx::model::update_one upsert_op{filter.view(), update_doc.view()};
+      upsert_op.upsert(true);
+      bulk.append(upsert_op);
+      if (!bulk.execute()) {
+        throw std::runtime_error(
+            "InsertRecoveredStep bulk write returned empty result");
+      }
+    };
 
-    if (ret != bsoncxx::stdx::nullopt) return true;
+    if (requeue_count <= 0) {
+      exec_upsert(GetSession_());
+      return true;
+    }
+    if (CommitTransaction(exec_upsert)) return true;
   } catch (const std::exception& e) {
     CRANE_LOGGER_ERROR(m_logger_, e.what());
   }
@@ -1532,66 +1532,176 @@ bool MongodbClient::InsertRecoveredStep(
 }
 
 bool MongodbClient::InsertSteps(const std::unordered_set<StepInCtld*>& steps) {
+  using bsoncxx::builder::basic::make_document;
   if (steps.empty()) return false;
 
-  // Group steps by (job_id, requeue_count) composite key
+  // Group steps by (job_id, requeue_count) composite key; requeue entries are
+  // processed in ascending (job_id, requeue_count) order so any newer attempt
+  // wins is_latest deterministically.
   using JobRequeueKey = std::pair<job_id_t, int32_t>;
 
   absl::flat_hash_map<JobRequeueKey, std::vector<StepInCtld*>> steps_by_job;
   for (const auto& step : steps) {
     steps_by_job[{step->job_id, step->RequeueCount()}].push_back(step);
   }
+  std::vector<JobRequeueKey> fresh_keys;
+  std::vector<JobRequeueKey> requeue_keys;
+  for (const auto& [key, _] : steps_by_job) {
+    if (key.second <= 0) {
+      fresh_keys.push_back(key);
+    } else {
+      requeue_keys.push_back(key);
+    }
+  }
+  std::sort(requeue_keys.begin(), requeue_keys.end());
+
+  auto append_step_upsert = [](mongocxx::bulk_write& bulk, job_id_t job_id,
+                               int32_t requeue_count,
+                               bsoncxx::array::view steps_array,
+                               bool is_latest) {
+    // - $push: append steps to existing document, sorted by step_id
+    // - $setOnInsert: create minimal placeholder document if it doesn't exist
+    //   (setting is_latest only on insert prevents a delayed cancel-thread step
+    //   write from resurrecting an already-demoted prior attempt)
+    document filter;
+    filter.append(kvp("job_id", static_cast<int32_t>(job_id)),
+                  kvp("requeue_count", requeue_count));
+    document update_doc;
+    update_doc.append(kvp("$push", [steps_array](sub_document push_doc) {
+      push_doc.append(kvp("steps", [steps_array](sub_document each_doc) {
+        each_doc.append(kvp("$each", steps_array));
+        each_doc.append(kvp("$sort", [](sub_document sort_doc) {
+          sort_doc.append(kvp("step_id", 1));
+        }));
+      }));
+    }));
+    update_doc.append(kvp("$setOnInsert", [job_id, requeue_count, is_latest](
+                                              sub_document set_on_insert) {
+      set_on_insert.append(kvp("job_id", static_cast<int32_t>(job_id)),
+                           kvp("requeue_count", requeue_count),
+                           kvp("has_job_info", false),
+                           kvp("is_latest", is_latest));
+    }));
+    mongocxx::model::update_one update_op{filter.view(), update_doc.view()};
+    update_op.upsert(true);
+    bulk.append(update_op);
+  };
 
   mongocxx::options::bulk_write bulk_options;
 
   try {
-    auto bulk =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
-            *GetSession_(), bulk_options);
+    if (!fresh_keys.empty()) {
+      auto bulk =
+          (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
+              *GetSession_(), bulk_options);
+      for (const auto& key : fresh_keys) {
+        array steps_array;
+        for (const auto& step : steps_by_job[key]) {
+          steps_array.append(StepInCtldToDocument_(step));
+        }
+        append_step_upsert(bulk, key.first, key.second, steps_array.view(),
+                           true);
+      }
+      if (!bulk.execute()) {
+        CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory StepInCtld.");
+        return false;
+      }
+    }
 
-    for (const auto& [key, job_steps] : steps_by_job) {
-      auto [job_id, requeue_count] = key;
-      // Build array of step documents
+    // Pre-serialize requeue step arrays once so transaction retries do not
+    // rebuild BSON and chunks can be bounded by both count and payload size
+    // (staying well below MongoDB 4.0's 16 MiB single-transaction oplog limit).
+    struct RequeueStepEntry {
+      job_id_t job_id;
+      int32_t requeue_count;
+      bsoncxx::array::value steps_array;
+    };
+    std::vector<RequeueStepEntry> requeue_entries;
+    requeue_entries.reserve(requeue_keys.size());
+    for (const auto& key : requeue_keys) {
       array steps_array;
-      for (const auto& step : job_steps) {
-        document step_doc = StepInCtldToDocument_(step);
-        steps_array.append(step_doc);
+      for (const auto& step : steps_by_job[key]) {
+        steps_array.append(StepInCtldToDocument_(step));
+      }
+      requeue_entries.push_back(
+          RequeueStepEntry{key.first, key.second, steps_array.extract()});
+    }
+
+    // Chunk transactional requeue step writes and probe existing max
+    // requeue_count once per chunk via covered index scan.
+    constexpr size_t kRequeueTxnChunkSize = 50;
+    constexpr size_t kRequeueTxnMaxBytes = 8 * 1024 * 1024;
+    for (size_t offset = 0; offset < requeue_entries.size();) {
+      size_t end = offset;
+      size_t chunk_bytes = 0;
+      while (end < requeue_entries.size() &&
+             (end - offset) < kRequeueTxnChunkSize) {
+        const size_t entry_bytes =
+            requeue_entries[end].steps_array.view().length();
+        if (end > offset && chunk_bytes + entry_bytes > kRequeueTxnMaxBytes) {
+          break;
+        }
+        chunk_bytes += entry_bytes;
+        ++end;
       }
 
-      // Filter by (job_id, requeue_count) composite key
-      document filter;
-      filter.append(kvp("job_id", static_cast<int32_t>(job_id)));
-      filter.append(kvp("requeue_count", static_cast<int32_t>(requeue_count)));
+      const bool txn_ok =
+          CommitTransaction([&](mongocxx::client_session* session) {
+            auto collection =
+                (*GetClient_())[m_db_name_][m_job_collection_name_];
+            array chunk_job_ids;
+            for (size_t i = offset; i < end; ++i) {
+              if (i == offset ||
+                  requeue_entries[i].job_id != requeue_entries[i - 1].job_id) {
+                chunk_job_ids.append(
+                    static_cast<int32_t>(requeue_entries[i].job_id));
+              }
+            }
 
-      // Combine $push and $setOnInsert
-      // $push: append steps to existing document, sorted by step_id
-      // $setOnInsert: create minimal document if it doesn't exist
-      document update_doc;
-      update_doc.append(kvp("$push", [&steps_array](sub_document push_doc) {
-        push_doc.append(kvp("steps", [&steps_array](sub_document each_doc) {
-          each_doc.append(kvp("$each", steps_array));
-          each_doc.append(kvp("$sort", [](sub_document sort_doc) {
-            sort_doc.append(kvp("step_id", 1));
-          }));
-        }));
-      }));
-      update_doc.append(kvp("$setOnInsert", [&job_id, &requeue_count](
-                                                sub_document set_on_insert) {
-        set_on_insert.append(kvp("job_id", static_cast<int32_t>(job_id)));
-        set_on_insert.append(
-            kvp("requeue_count", static_cast<int32_t>(requeue_count)));
-      }));
+            absl::flat_hash_map<job_id_t, int32_t> latest_requeue_by_job;
+            mongocxx::options::find probe_opts;
+            probe_opts.projection(make_document(kvp("_id", 0), kvp("job_id", 1),
+                                                kvp("requeue_count", 1)));
+            auto probe_filter = make_document(
+                kvp("job_id", make_document(kvp("$in", chunk_job_ids))));
+            for (auto view :
+                 collection.find(*session, probe_filter.view(), probe_opts)) {
+              if (!view["job_id"]) continue;
+              const job_id_t jid = static_cast<job_id_t>(
+                  ViewGetArithmeticValue_<int32_t>(view["job_id"]));
+              const int32_t rc =
+                  ViewValueOr_(view["requeue_count"], int32_t{-1});
+              auto [it, inserted] = latest_requeue_by_job.emplace(jid, rc);
+              if (!inserted && rc > it->second) it->second = rc;
+            }
 
-      mongocxx::model::update_one update_op{filter.view(), update_doc.view()};
-      update_op.upsert(true);
-
-      bulk.append(update_op);
+            auto bulk = collection.create_bulk_write(*session, bulk_options);
+            for (size_t i = offset; i < end; ++i) {
+              const auto& entry = requeue_entries[i];
+              auto it = latest_requeue_by_job.find(entry.job_id);
+              const bool is_latest = (it == latest_requeue_by_job.end() ||
+                                      it->second <= entry.requeue_count);
+              if (is_latest) {
+                AppendDemoteOlderAttemptsBulkOp_(bulk, entry.job_id,
+                                                 entry.requeue_count);
+                latest_requeue_by_job[entry.job_id] = entry.requeue_count;
+              }
+              append_step_upsert(bulk, entry.job_id, entry.requeue_count,
+                                 entry.steps_array.view(), is_latest);
+            }
+            if (!bulk.execute()) {
+              throw std::runtime_error(
+                  "InsertSteps requeue bulk write returned empty result");
+            }
+          });
+      if (!txn_ok) {
+        CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory StepInCtld.");
+        return false;
+      }
+      offset = end;
     }
 
-    auto result = bulk.execute();
-    if (result) {
-      return true;
-    }
+    return true;
   } catch (const std::exception& e) {
     CRANE_LOGGER_ERROR(m_logger_, e.what());
   }
@@ -2913,7 +3023,7 @@ bool MongodbClient::CommitTransaction(
     opts.read_concern(m_rc_local_);
     opts.read_preference(m_rp_primary_);
     GetSession_()->with_transaction(callback, opts);
-  } catch (const mongocxx::exception& e) {
+  } catch (const std::exception& e) {
     CRANE_ERROR("Database transaction failed: {}", e.what());
     return false;
   }
@@ -4814,52 +4924,116 @@ void MongodbClient::ViewToStepInfo_(const bsoncxx::document::view& view,
     }
 }
 
+static void CreateCollectionIndexWithOptions_(
+    mongocxx::collection& coll,
+    const std::vector<std::pair<std::string, int>>& fields,
+    const std::string& name, bool unique,
+    std::optional<bsoncxx::document::view> partial_filter = std::nullopt) {
+  bsoncxx::builder::basic::document index_builder;
+  for (const auto& [field, order] : fields) {
+    index_builder.append(bsoncxx::builder::basic::kvp(field, order));
+  }
+
+  mongocxx::options::index index_options;
+  index_options.name(name);
+  index_options.unique(unique);
+  if (partial_filter.has_value()) {
+    index_options.partial_filter_expression(*partial_filter);
+  }
+  coll.create_index(index_builder.view(), index_options);
+}
+
 void MongodbClient::CreateCollectionIndex(
     mongocxx::collection& coll, const std::vector<std::string>& fields,
     bool unique) {
-  document index_builder;
-
+  std::vector<std::pair<std::string, int>> ordered_fields;
+  ordered_fields.reserve(fields.size());
   for (const auto& field : fields) {
-    index_builder.append(kvp(field, 1));  // 1 for ascending order
+    ordered_fields.emplace_back(field, 1);  // 1 for ascending order
   }
-
   auto fields_view = fields | std::views::transform([](const std::string& str) {
                        return str + "_1";
                      });
   std::string idx_name = fmt::to_string(fmt::join(fields_view, "_"));
-  mongocxx::options::index index_options;
-  index_options.name(idx_name);
-  index_options.unique(unique);
-  coll.create_index(index_builder.view(), index_options);
+  CreateCollectionIndexWithOptions_(coll, ordered_fields, idx_name, unique);
 }
 
 bool MongodbClient::InitTableIndexes() {
+  using bsoncxx::builder::basic::make_document;
   try {
     CRANE_LOGGER_DEBUG(m_logger_, "Initializing database indexes...");
 
     // Create indexes for the raw job table
     CRANE_LOGGER_DEBUG(m_logger_, "Creating indexes for job_table...");
     auto client = m_connect_pool_->acquire();
-    auto raw_table = client[m_db_name_][m_job_collection_name_];
-    CreateCollectionIndex(raw_table, {"job_id"}, false);
+    auto db = client[m_db_name_];
+    auto raw_table = db[m_job_collection_name_];
+
+    std::unordered_set<std::string> existing_indexes;
+    auto coll_cursor =
+        db.list_collections(make_document(kvp("name", m_job_collection_name_)));
+    if (coll_cursor.begin() != coll_cursor.end()) {
+      for (const auto& idx : raw_table.indexes().list()) {
+        if (auto name_elem = idx["name"];
+            name_elem && name_elem.type() == bsoncxx::type::k_string) {
+          existing_indexes.emplace(name_elem.get_string().value);
+        }
+      }
+    }
+
+    // Drop redundant/superseded indexes before creating partial indexes with
+    // identical key specs (MongoDB rejects duplicate key specs even when
+    // partialFilterExpression differs).
+    for (const char* obsolete_index :
+         {"job_id_1", "job_id_1_job_db_id_1_requeue_count_1",
+          "array_job_id_1_array_task_id_1_job_id_1_job_db_id_1",
+          "time_start_1_time_end_1"}) {
+      if (existing_indexes.contains(obsolete_index)) {
+        CRANE_LOGGER_INFO(m_logger_,
+                          "Dropping obsolete index '{}' on job_table.",
+                          obsolete_index);
+        raw_table.indexes().drop_one(obsolete_index);
+      }
+    }
+
+    // Non-partial indexes for write upserts, recovery, step lookups,
+    // jobsize summaries, and async usage aggregation.
     CreateCollectionIndex(raw_table, {"job_id", "requeue_count"}, false);
-    // Covers latest submission/requeue selection and the subsequent lookup.
-    CreateCollectionIndex(raw_table, {"job_id", "job_db_id", "requeue_count"},
-                          false);
-    CreateCollectionIndex(
-        raw_table, {"array_job_id", "array_task_id", "job_id", "job_db_id"},
-        false);
-    CreateCollectionIndex(raw_table, {"time_start", "time_end"}, false);
-    // Indexes for jobsize queries (direct job_table scan)
+    CreateCollectionIndex(raw_table, {"job_db_id", "requeue_count"}, false);
     CreateCollectionIndex(
         raw_table, {"time_start", "time_end", "account", "username"}, false);
     CreateCollectionIndex(raw_table, {"time_start", "time_end", "cpus_alloc"},
                           false);
-    // job_table: add index for aggregated/state recovery optimization
     CRANE_LOGGER_DEBUG(m_logger_,
                        "Creating aggregation recovery index on job_table...");
     CreateCollectionIndex(raw_table,
                           {"aggregated", "state", "time_end", "job_id"}, false);
+
+    // Partial indexes covering only the latest complete record per job_id.
+    // Trailing job_db_id: -1 keys are included up front to support newest-first
+    // accounting queries without a second index rebuild.
+    const auto latest_partial_filter =
+        make_document(kvp("is_latest", true), kvp("has_job_info", true));
+    const std::vector<std::vector<std::pair<std::string, int>>>
+        latest_partial_indexes = {
+            {{"job_db_id", -1}},
+            {{"job_id", 1}},
+            {{"array_job_id", 1}, {"array_task_id", 1}, {"job_db_id", -1}},
+            {{"username", 1}, {"time_submit", -1}, {"job_db_id", -1}},
+            {{"username", 1}, {"job_db_id", -1}},
+            {{"time_submit", -1}, {"job_db_id", -1}},
+            {{"time_end", -1}, {"job_db_id", -1}},
+            {{"account", 1}, {"time_submit", -1}, {"job_db_id", -1}},
+            {{"partition_name", 1}, {"job_db_id", -1}},
+        };
+    for (const auto& fields : latest_partial_indexes) {
+      std::string name = "latest";
+      for (const auto& [field, order] : fields) {
+        name += fmt::format("_{}_{}", field, order);
+      }
+      CreateCollectionIndexWithOptions_(raw_table, fields, name, false,
+                                        latest_partial_filter.view());
+    }
 
     auto acc_hour_coll = client[m_db_name_][m_acc_usage_hour_collection_name_];
     CreateCollectionIndex(acc_hour_coll,
@@ -5076,11 +5250,15 @@ bool MongodbClient::SwapMigratedJobTable_(const std::string& source_collection,
       std::string target_ns =
           fmt::format("{}.{}", m_db_name_, m_job_collection_name_);
 
-      // Check if the target collection already exists (e.g. a previous
-      // cranectld version already created it with v1 schema).
-      auto target_cursor = (*client)[m_db_name_].list_collections(
-          make_document(kvp("name", m_job_collection_name_)));
-      bool target_exists = target_cursor.begin() != target_cursor.end();
+      // Check if a different target collection already exists (e.g. a previous
+      // cranectld version already created job_table while migrating from
+      // task_table).
+      bool target_exists = false;
+      if (source_collection != m_job_collection_name_) {
+        auto target_cursor = (*client)[m_db_name_].list_collections(
+            make_document(kvp("name", m_job_collection_name_)));
+        target_exists = target_cursor.begin() != target_cursor.end();
+      }
 
       admin_db.run_command(
           make_document(kvp("renameCollection", src_ns), kvp("to", backup_ns)));
@@ -5407,13 +5585,214 @@ bool MongodbClient::MigrateV0ToV1_() {
   }
 }
 
-// Detect and recover from interrupted migration on startup.
+bool MongodbClient::MigrateV1ToV2_() {
+  using bsoncxx::builder::basic::make_array;
+  using bsoncxx::builder::basic::make_document;
+
+  CRANE_LOGGER_INFO(
+      m_logger_,
+      "Migrating schema v1 -> v2 on '{}': backfilling is_latest flags...",
+      m_job_collection_name_);
+
+  try {
+    auto client = GetClient_();
+    auto collection = (*client)[m_db_name_][m_job_collection_name_];
+
+    // Step 1: Find integer job_ids that have multiple documents (requeues or
+    // active step placeholders alongside prior attempts). Filter non-integer /
+    // missing job_ids so malformed documents do not crash migration or merge
+    // heterogeneous BSON types in $group.
+    mongocxx::pipeline dup_pipeline;
+    dup_pipeline.match(make_document(
+        kvp("job_id", make_document(kvp("$type", make_array("int", "long"))))));
+    dup_pipeline.group(make_document(
+        kvp("_id", "$job_id"), kvp("count", make_document(kvp("$sum", 1)))));
+    dup_pipeline.match(
+        make_document(kvp("count", make_document(kvp("$gt", 1)))));
+
+    mongocxx::options::aggregate agg_opts;
+    agg_opts.allow_disk_use(true);
+    std::vector<int32_t> duplicate_job_ids;
+    for (const auto& doc : collection.aggregate(dup_pipeline, agg_opts)) {
+      auto id_elem = doc["_id"];
+      if (!id_elem || (id_elem.type() != bsoncxx::type::k_int32 &&
+                       id_elem.type() != bsoncxx::type::k_int64)) {
+        continue;
+      }
+      duplicate_job_ids.push_back(ViewGetArithmeticValue_<int32_t>(id_elem));
+    }
+
+    // Step 2: Validate and compute stale documents BEFORE mutating is_latest.
+    // Duplicate (job_id, requeue_count) rows violate the composite key
+    // invariant and abort migration cleanly before any documents are modified.
+    std::vector<bsoncxx::types::bson_value::value> stale_object_ids;
+    if (!duplicate_job_ids.empty()) {
+      // Ensure {job_id: 1, requeue_count: 1} exists so chunked lookups stay
+      // indexed even on v0 -> v1 -> v2 upgrades where InitTableIndexes has not
+      // run yet (no-op on existing v1 databases).
+      CreateCollectionIndex(collection, {"job_id", "requeue_count"}, false);
+
+      constexpr size_t kJobIdChunkSize = 500;
+      mongocxx::options::find find_opts;
+      find_opts.projection(
+          make_document(kvp("_id", 1), kvp("job_id", 1), kvp("job_db_id", 1),
+                        kvp("requeue_count", 1), kvp("has_job_info", 1)));
+
+      for (size_t offset = 0; offset < duplicate_job_ids.size();
+           offset += kJobIdChunkSize) {
+        const size_t end =
+            std::min(offset + kJobIdChunkSize, duplicate_job_ids.size());
+        array chunk_ids;
+        for (size_t i = offset; i < end; ++i) {
+          chunk_ids.append(duplicate_job_ids[i]);
+        }
+
+        struct CandidateDoc {
+          bsoncxx::types::bson_value::value id;
+          int64_t job_db_id;
+          int32_t requeue_count;
+          bool has_job_info;
+        };
+        std::unordered_map<int32_t, std::vector<CandidateDoc>> grouped;
+        for (const auto& doc : collection.find(
+                 make_document(
+                     kvp("job_id", make_document(kvp("$in", chunk_ids)))),
+                 find_opts)) {
+          auto id_elem = doc["_id"];
+          auto job_id_elem = doc["job_id"];
+          if (!id_elem || !job_id_elem ||
+              (job_id_elem.type() != bsoncxx::type::k_int32 &&
+               job_id_elem.type() != bsoncxx::type::k_int64)) {
+            continue;
+          }
+          const int32_t jid = ViewGetArithmeticValue_<int32_t>(job_id_elem);
+          grouped[jid].push_back(CandidateDoc{
+              bsoncxx::types::bson_value::value{id_elem.get_value()},
+              ViewValueOr_(doc["job_db_id"], int64_t{-1}),
+              ViewValueOr_(doc["requeue_count"], int32_t{-1}),
+              ViewValueOr_(doc["has_job_info"], false)});
+        }
+
+        for (auto& [jid, candidates] : grouped) {
+          if (candidates.size() <= 1) continue;
+          std::unordered_set<int32_t> seen_requeue_counts;
+          seen_requeue_counts.reserve(candidates.size());
+          auto best_complete_it = candidates.end();
+          auto best_placeholder_it = candidates.end();
+          for (auto it = candidates.begin(); it != candidates.end(); ++it) {
+            if (!seen_requeue_counts.insert(it->requeue_count).second) {
+              CRANE_LOGGER_ERROR(
+                  m_logger_,
+                  "Schema migration v1 -> v2 aborted: duplicate "
+                  "(job_id={}, requeue_count={}) documents detected in '{}'. "
+                  "Deduplicate the collection before restarting CraneCtld.",
+                  jid, it->requeue_count, m_job_collection_name_);
+              return false;
+            }
+            if (it->has_job_info) {
+              if (best_complete_it == candidates.end() ||
+                  std::tie(best_complete_it->job_db_id,
+                           best_complete_it->requeue_count) <
+                      std::tie(it->job_db_id, it->requeue_count)) {
+                best_complete_it = it;
+              }
+            } else {
+              if (best_placeholder_it == candidates.end() ||
+                  best_placeholder_it->requeue_count < it->requeue_count) {
+                best_placeholder_it = it;
+              }
+            }
+          }
+
+          auto best_it = best_complete_it;
+          if (best_placeholder_it != candidates.end() &&
+              (best_complete_it == candidates.end() ||
+               best_placeholder_it->requeue_count >
+                   best_complete_it->requeue_count)) {
+            best_it = best_placeholder_it;
+          }
+
+          for (auto it = candidates.begin(); it != candidates.end(); ++it) {
+            if (it == best_it) continue;
+            stale_object_ids.push_back(std::move(it->id));
+          }
+        }
+      }
+    }
+
+    // Step 3: Optimistically mark remaining documents as is_latest = true in
+    // _id-ordered batches so large collections avoid client socket timeouts
+    // and oversized oplog bursts (covers single-document job_ids, including
+    // standalone step placeholders).
+    constexpr int64_t kMarkLatestBatchSize = 5000;
+    std::optional<bsoncxx::types::bson_value::value> last_id;
+    mongocxx::options::find mark_find_opts;
+    mark_find_opts.projection(make_document(kvp("_id", 1)));
+    mark_find_opts.sort(make_document(kvp("_id", 1)));
+    mark_find_opts.limit(kMarkLatestBatchSize);
+    while (true) {
+      document batch_filter;
+      batch_filter.append(kvp("is_latest", make_document(kvp("$ne", true))));
+      if (last_id.has_value()) {
+        batch_filter.append(
+            kvp("_id", make_document(kvp("$gt", last_id->view()))));
+      }
+      array batch_ids;
+      size_t batch_count = 0;
+      for (const auto& doc :
+           collection.find(batch_filter.view(), mark_find_opts)) {
+        auto id_elem = doc["_id"];
+        if (!id_elem) continue;
+        batch_ids.append(id_elem.get_value());
+        last_id.emplace(id_elem.get_value());
+        ++batch_count;
+      }
+      if (batch_count == 0) break;
+      collection.update_many(
+          make_document(kvp("_id", make_document(kvp("$in", batch_ids)))),
+          make_document(kvp("$set", make_document(kvp("is_latest", true)))));
+      if (batch_count < static_cast<size_t>(kMarkLatestBatchSize)) break;
+    }
+
+    // Step 4: Demote all non-winning documents of duplicate job_ids to
+    // is_latest = false in batches.
+    constexpr size_t kUpdateBatchSize = 1000;
+    size_t demoted_docs = 0;
+    for (size_t offset = 0; offset < stale_object_ids.size();
+         offset += kUpdateBatchSize) {
+      const size_t end =
+          std::min(offset + kUpdateBatchSize, stale_object_ids.size());
+      array id_array;
+      for (size_t i = offset; i < end; ++i) {
+        id_array.append(stale_object_ids[i].view());
+      }
+      collection.update_many(
+          make_document(kvp("_id", make_document(kvp("$in", id_array)))),
+          make_document(kvp("$set", make_document(kvp("is_latest", false)))));
+      demoted_docs += (end - offset);
+    }
+
+    CRANE_LOGGER_INFO(
+        m_logger_,
+        "Schema migration v1 -> v2 completed: duplicate_job_ids={}, "
+        "demoted_docs={}.",
+        duplicate_job_ids.size(), demoted_docs);
+    return true;
+  } catch (const std::exception& e) {
+    CRANE_LOGGER_ERROR(m_logger_, "Schema migration v1 -> v2 failed: {}",
+                       e.what());
+    return false;
+  }
+}
+
+// Detect and recover from interrupted copy-migrate-swap migration on startup.
 //
 // SwapMigratedJobTable_ performs two non-atomic renameCollection calls:
 //   Step 1: source_collection -> source_collection_backup_v{N}
 //   Step 2: job_table_migrating -> job_table
 //
-// Two failure scenarios can leave the database in an inconsistent state:
+// Two failure scenarios can leave the database in an inconsistent state when
+// recorded schema_version <= latest_backup_version:
 //
 //   Scenario A (swap interrupted): Step 1 succeeded but step 2 failed
 //   and rollback also failed (or the process crashed between the two
@@ -5424,17 +5803,25 @@ bool MongodbClient::MigrateV0ToV1_() {
 //   Scenario B (version not persisted): Both renames succeeded but
 //   SetDbSchemaVersion_ failed. Result: job_table has migrated data,
 //   backup_v{N} still exists, version is stale.
-//   Recovery: set version to kCurrentDbSchemaVersion directly — the
-//   data is already migrated, no need to redo the migration.
+//   Recovery: advance version to min(latest_backup_version + 1,
+//   kCurrentDbSchemaVersion) so any subsequent migrations still run.
 //
-// This function uses list_collections with a regex to find backup
-// collections, so it does not depend on the (potentially stale) schema
-// version stored in the metadata table.
+// Historical backups from already-persisted migrations
+// (current_version > latest_backup_version) are ignored.
 bool MongodbClient::RecoverInterruptedMigration_() {
   using bsoncxx::builder::basic::kvp;
   using bsoncxx::builder::basic::make_document;
 
   try {
+    auto version_opt = GetDbSchemaVersion_();
+    if (!version_opt) {
+      CRANE_LOGGER_ERROR(
+          m_logger_,
+          "Cannot read database schema version during migration recovery.");
+      return false;
+    }
+    const int current_version = *version_opt;
+
     auto client = GetClient_();
     auto db = (*client)[m_db_name_];
 
@@ -5443,49 +5830,74 @@ bool MongodbClient::RecoverInterruptedMigration_() {
         db.list_collections(make_document(kvp("name", m_job_collection_name_)));
     bool job_table_exists = job_cursor.begin() != job_cursor.end();
 
-    // Find any backup collection from either old or new naming scheme
+    // Find all backup collections from either old or new naming scheme.
     auto backup_cursor = db.list_collections(make_document(
         kvp("name", make_document(kvp(
                         "$regex", "^(task_table|job_table)_backup_v\\d+$")))));
-    std::string backup_name;
-    auto it = backup_cursor.begin();
-    if (it != backup_cursor.end()) {
-      backup_name = std::string{(*it)["name"].get_string().value};
+    std::string latest_backup_name;
+    int latest_backup_version = -1;
+    for (const auto& coll_doc : backup_cursor) {
+      std::string name{coll_doc["name"].get_string().value};
+      auto pos = name.find("_backup_v");
+      if (pos == std::string::npos) continue;
+      int backup_ver = -1;
+      try {
+        backup_ver = std::stoi(name.substr(pos + 9));
+      } catch (const std::exception&) {
+        continue;
+      }
+      if (backup_ver >= latest_backup_version) {
+        latest_backup_version = backup_ver;
+        latest_backup_name = std::move(name);
+      }
     }
 
     // No backup collection found — clean state. Nothing to recover.
-    if (backup_name.empty()) return true;
+    if (latest_backup_name.empty()) return true;
+
+    // Historical backups from already-persisted migrations (e.g.
+    // task_table_backup_v0 on a v1/v2 database) must neither advance the
+    // schema version nor trigger a restore over a newer schema.
+    if (current_version > latest_backup_version) {
+      return true;
+    }
 
     if (job_table_exists) {
-      // Scenario B: swap completed but version was not persisted.
+      // Scenario B: swap completed for latest_backup_version -> next version,
+      // but version was not persisted. Advance only to latest_backup_version +
+      // 1 so any later migrations still run.
+      const int recovered_version =
+          std::min(latest_backup_version + 1, kCurrentDbSchemaVersion);
       CRANE_LOGGER_WARN(
           m_logger_,
           "Detected completed migration with unpersisted version. "
-          "Backup '{}' exists alongside '{}'. "
+          "Backup '{}' exists alongside '{}' (recorded version={}). "
           "Setting schema version to {}.",
-          backup_name, m_job_collection_name_, kCurrentDbSchemaVersion);
+          latest_backup_name, m_job_collection_name_, current_version,
+          recovered_version);
       CleanupMigrationTemp_();
-      return SetDbSchemaVersion_(kCurrentDbSchemaVersion);
+      return SetDbSchemaVersion_(recovered_version);
     }
 
     // Scenario A: swap was interrupted. Derive restore target from
     // backup name prefix (e.g. "task_table_backup_v0" -> "task_table").
-    auto pos = backup_name.find("_backup_v");
+    auto pos = latest_backup_name.find("_backup_v");
     std::string restore_target = (pos != std::string::npos)
-                                     ? backup_name.substr(0, pos)
+                                     ? latest_backup_name.substr(0, pos)
                                      : std::string(m_job_collection_name_);
 
     CRANE_LOGGER_WARN(m_logger_,
                       "Detected interrupted migration: restoring "
                       "'{}' from '{}'.",
-                      restore_target, backup_name);
+                      restore_target, latest_backup_name);
     auto admin_db = (*client)["admin"];
-    std::string backup_ns = fmt::format("{}.{}", m_db_name_, backup_name);
+    std::string backup_ns =
+        fmt::format("{}.{}", m_db_name_, latest_backup_name);
     std::string target_ns = fmt::format("{}.{}", m_db_name_, restore_target);
     admin_db.run_command(make_document(kvp("renameCollection", backup_ns),
                                        kvp("to", target_ns)));
     CRANE_LOGGER_INFO(m_logger_, "Restored '{}' from '{}'.", restore_target,
-                      backup_name);
+                      latest_backup_name);
     CleanupMigrationTemp_();
     return true;
   } catch (const std::exception& e) {
@@ -5497,125 +5909,131 @@ bool MongodbClient::RecoverInterruptedMigration_() {
 }
 
 bool MongodbClient::CheckAndMigrateDbSchema_() {
-  // Recover from any interrupted migration before reading the version,
-  // because the version may be stale if a previous swap completed but
-  // the version was not persisted.
-  if (!RecoverInterruptedMigration_()) {
-    CRANE_LOGGER_ERROR(m_logger_,
-                       "Failed to recover from interrupted migration.");
-    return false;
-  }
+  try {
+    // Recover from any interrupted migration before reading the version,
+    // because the version may be stale if a previous swap completed but
+    // the version was not persisted.
+    if (!RecoverInterruptedMigration_()) {
+      CRANE_LOGGER_ERROR(m_logger_,
+                         "Failed to recover from interrupted migration.");
+      return false;
+    }
 
-  auto version_opt = GetDbSchemaVersion_();
-  if (!version_opt) {
-    CRANE_LOGGER_ERROR(
-        m_logger_,
-        "Cannot read database schema version. Aborting initialization.");
-    return false;
-  }
-  int current = *version_opt;
+    auto version_opt = GetDbSchemaVersion_();
+    if (!version_opt) {
+      CRANE_LOGGER_ERROR(
+          m_logger_,
+          "Cannot read database schema version. Aborting initialization.");
+      return false;
+    }
+    int current = *version_opt;
 
-  if (current == kCurrentDbSchemaVersion) {
-    CRANE_LOGGER_DEBUG(m_logger_, "Database schema version {} is up to date.",
-                       current);
-    return true;
-  }
-
-  if (current > kCurrentDbSchemaVersion) {
-    CRANE_LOGGER_ERROR(m_logger_,
-                       "Database schema version {} is newer than the supported "
-                       "version {}. Please upgrade CraneCtld.",
-                       current, kCurrentDbSchemaVersion);
-    return false;
-  }
-
-  if (current < 0) {
-    CRANE_LOGGER_ERROR(
-        m_logger_,
-        "Database schema version {} is too old. Earliest supported version is "
-        "0. Please migrate manually.",
-        current);
-    return false;
-  }
-
-  CRANE_LOGGER_INFO(m_logger_,
-                    "Database schema version {} detected, "
-                    "migrating to version {}...",
-                    current, kCurrentDbSchemaVersion);
-
-  // Determine the source collection name based on the current version.
-  // v0 databases use the old "task_table" name; v1+ use "job_table".
-  std::string source_collection = (current == 0)
-                                      ? std::string(kV0CollectionName)
-                                      : std::string(m_job_collection_name_);
-
-  // If source collection is empty, skip the copy-migrate-swap process.
-  // MongoDB's $out does not create the target collection when the source
-  // has zero documents, which would cause the swap step to fail.
-  {
-    auto client = GetClient_();
-    if (!(*client)[m_db_name_][source_collection].find_one({})) {
-      CRANE_LOGGER_INFO(m_logger_,
-                        "'{}' is empty, skipping migration "
-                        "and setting schema version to {}.",
-                        source_collection, kCurrentDbSchemaVersion);
-      if (!SetDbSchemaVersion_(kCurrentDbSchemaVersion)) return false;
+    if (current == kCurrentDbSchemaVersion) {
+      CRANE_LOGGER_DEBUG(m_logger_, "Database schema version {} is up to date.",
+                         current);
       return true;
     }
-  }
 
-  // Copy-migrate-swap strategy:
-  // 1. Copy source collection to temp collection (once)
-  // 2. Run all migration steps on temp collection
-  // 3. Swap temp into the target collection + persist version (once)
-  // Original data is never modified until swap succeeds.
-
-  // Step 1: Copy source collection to temp collection
-  if (!CopyJobTableForMigration_(source_collection)) {
-    CRANE_LOGGER_ERROR(m_logger_,
-                       "Failed to copy '{}' for migration. Aborting.",
-                       source_collection);
-    return false;
-  }
-
-  // Step 2: Run all migration steps on temp collection
-  for (int v = current; v < kCurrentDbSchemaVersion; ++v) {
-    bool ok = false;
-    switch (v) {
-    case 0:
-      ok = MigrateV0ToV1_();
-      break;
-    default:
-      CRANE_LOGGER_ERROR(m_logger_, "No migration path from v{} to v{}.", v,
-                         v + 1);
-      CleanupMigrationTemp_();
+    if (current > kCurrentDbSchemaVersion) {
+      CRANE_LOGGER_ERROR(
+          m_logger_,
+          "Database schema version {} is newer than the supported "
+          "version {}. Please upgrade CraneCtld.",
+          current, kCurrentDbSchemaVersion);
       return false;
     }
 
-    if (!ok) {
-      CRANE_LOGGER_ERROR(m_logger_,
-                         "Migration v{} -> v{} failed. "
-                         "Original data is unchanged.",
-                         v, v + 1);
-      CleanupMigrationTemp_();
+    if (current < 0) {
+      CRANE_LOGGER_ERROR(
+          m_logger_,
+          "Database schema version {} is too old. Earliest supported version "
+          "is 0. Please migrate manually.",
+          current);
       return false;
     }
-  }
 
-  // Step 3: Swap temp collection into target collection + persist version
-  if (!SwapMigratedJobTable_(source_collection, current,
-                             kCurrentDbSchemaVersion)) {
-    CRANE_LOGGER_ERROR(m_logger_,
-                       "Failed to swap migrated data for "
-                       "v{} -> v{}. Original data is unchanged.",
-                       current, kCurrentDbSchemaVersion);
-    CleanupMigrationTemp_();
+    CRANE_LOGGER_INFO(m_logger_,
+                      "Database schema version {} detected, "
+                      "migrating to version {}...",
+                      current, kCurrentDbSchemaVersion);
+
+    // Step 1: v0 -> v1 uses copy-migrate-swap from legacy "task_table" to
+    // "job_table".
+    if (current == 0) {
+      auto client = GetClient_();
+      const bool has_v0_data = static_cast<bool>(
+          (*client)[m_db_name_][kV0CollectionName].find_one({}));
+      if (!has_v0_data) {
+        const bool has_job_table_data = static_cast<bool>(
+            (*client)[m_db_name_][m_job_collection_name_].find_one({}));
+        if (!has_job_table_data) {
+          CRANE_LOGGER_INFO(m_logger_,
+                            "'{}' and '{}' are empty, skipping migration and "
+                            "setting schema version to {}.",
+                            kV0CollectionName, m_job_collection_name_,
+                            kCurrentDbSchemaVersion);
+          return SetDbSchemaVersion_(kCurrentDbSchemaVersion);
+        }
+        CRANE_LOGGER_INFO(m_logger_,
+                          "'{}' is empty while '{}' already contains data; "
+                          "continuing from schema v1.",
+                          kV0CollectionName, m_job_collection_name_);
+        current = 1;
+      } else {
+        if (!CopyJobTableForMigration_(kV0CollectionName)) {
+          CRANE_LOGGER_ERROR(m_logger_,
+                             "Failed to copy '{}' for migration. Aborting.",
+                             kV0CollectionName);
+          return false;
+        }
+        if (!MigrateV0ToV1_()) {
+          CRANE_LOGGER_ERROR(m_logger_,
+                             "Migration v0 -> v1 failed. "
+                             "Original data is unchanged.");
+          CleanupMigrationTemp_();
+          return false;
+        }
+        if (!SwapMigratedJobTable_(kV0CollectionName, 0, 1)) {
+          CRANE_LOGGER_ERROR(m_logger_,
+                             "Failed to swap migrated data for v0 -> v1. "
+                             "Original data is unchanged.");
+          CleanupMigrationTemp_();
+          return false;
+        }
+        CRANE_LOGGER_INFO(m_logger_, "Migrated db schema v0 -> v1.");
+        current = 1;
+      }
+    }
+
+    // Step 2: v1 -> v2 runs an additive, idempotent in-place backfill of
+    // is_latest directly on job_table (avoids full collection duplication and
+    // preserves existing indexes during migration).
+    if (current == 1) {
+      auto client = GetClient_();
+      if ((*client)[m_db_name_][m_job_collection_name_].find_one({})) {
+        if (!MigrateV1ToV2_()) {
+          CRANE_LOGGER_ERROR(m_logger_, "Migration v1 -> v2 failed.");
+          return false;
+        }
+      } else {
+        CRANE_LOGGER_INFO(m_logger_,
+                          "'{}' is empty, skipping v1 -> v2 backfill.",
+                          m_job_collection_name_);
+      }
+      if (!SetDbSchemaVersion_(2)) {
+        CRANE_LOGGER_ERROR(m_logger_, "Failed to persist schema version 2.");
+        return false;
+      }
+      CRANE_LOGGER_INFO(m_logger_, "Migrated db schema v1 -> v2.");
+      current = 2;
+    }
+
+    return current == kCurrentDbSchemaVersion;
+  } catch (const std::exception& e) {
+    CRANE_LOGGER_ERROR(m_logger_, "Database schema migration check failed: {}",
+                       e.what());
     return false;
   }
-
-  CRANE_LOGGER_INFO(m_logger_, "Migrated db schema v{} -> v{}.", current,
-                    kCurrentDbSchemaVersion);
-  return true;
 }
 
 }  // namespace Ctld
