@@ -1258,6 +1258,13 @@ std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
         job->uid, job->gids, pod.userns, pod.run_as_user, pod.run_as_group);
     if (!valid) return valid;
 
+    if (job->JobToCtld().has_batch_meta() &&
+        job->JobToCtld().has_container_meta()) {
+      return std::unexpected(
+          "container job cannot specify both batch metadata and container "
+          "metadata");
+    }
+
     if (!job->JobToCtld().has_batch_meta()) {
       const uint32_t requested_ntasks_per_node =
           job->JobToCtld().ntasks_per_node();
