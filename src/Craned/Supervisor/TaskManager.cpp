@@ -2322,7 +2322,9 @@ const TaskExitInfo& ContainerInstance::HandleContainerExited(
   if (m_has_cri_exit_status_ && m_final_info_.raw_exit.has_value()) {
     return m_final_info_.raw_exit.value();
   }
-  m_has_cri_exit_status_ = true;
+  if (status.state() == cri::api::ContainerState::CONTAINER_EXITED) {
+    m_has_cri_exit_status_ = true;
+  }
   bool signaled = status.exit_code() > 128;
   m_final_info_.raw_exit = TaskExitInfo{
       .is_terminated_by_signal = signaled,

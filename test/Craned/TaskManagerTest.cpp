@@ -1203,15 +1203,18 @@ class ContainerTerminationTest : public ::testing::Test {
     exit_status.set_exit_code(exit_code);
     manager->HandleCriEvents({exit_status});
 
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (manager->GetFinalTerminationStatus().max_exit_code !=
-               static_cast<uint32_t>(exit_code) &&
-           std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::sleep_for(10ms);
+    // Three event-loop round-trips guarantee that HandleCriEvents ->
+    // EvCleanCriEventQueueCb_ -> FinalizeTaskAsync ->
+    // EvCleanFinalizingTaskQueueCb_ have all completed on the manager thread,
+    // and Shutdown() + Wait() joins the thread before reading the result.
+    for (int turn = 0; turn < 3; ++turn) {
+      crane::grpc::supervisor::CheckStatusReply reply;
+      manager->CheckStatusAsync(&reply);
     }
 
-    auto final_status = manager->GetFinalTerminationStatus();
     manager->Shutdown();
+    manager->Wait();
+    auto final_status = manager->GetFinalTerminationStatus();
     manager.reset();
     return final_status;
   }
@@ -1291,10 +1294,18 @@ TEST_F(ContainerTerminationTest,
   EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
   EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGTERM);
 
-  // If a real CRI exit event arrives before finalization, it supersedes the
-  // synthetic Kill() fallback, while a duplicate follow-up event does not.
+  // A placeholder CONTAINER_UNKNOWN status must not lock the exit result; a
+  // subsequent CONTAINER_EXITED status must replace it and lock against
+  // duplicate follow-up events.
+  cri::api::ContainerStatus unknown_status;
+  unknown_status.set_id("container-id");
+  unknown_status.set_state(cri::api::ContainerState::CONTAINER_UNKNOWN);
+  unknown_status.set_exit_code(255);
+  task.HandleContainerExited(unknown_status);
+
   cri::api::ContainerStatus real_status;
   real_status.set_id("container-id");
+  real_status.set_state(cri::api::ContainerState::CONTAINER_EXITED);
   real_status.set_exit_code(137);
   real_status.set_reason("OOMKilled");
   real_status.set_message("memory limit");
@@ -1306,8 +1317,13 @@ TEST_F(ContainerTerminationTest,
 
   cri::api::ContainerStatus dup_status;
   dup_status.set_id("container-id");
+  dup_status.set_state(cri::api::ContainerState::CONTAINER_EXITED);
   dup_status.set_exit_code(0);
   task.HandleContainerExited(dup_status);
+  EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
+  EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGKILL);
+
+  task.HandleContainerExited(unknown_status);
   EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
   EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGKILL);
 }
