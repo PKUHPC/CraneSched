@@ -315,8 +315,7 @@ func PrintJobInfo(jobInfo *protos.JobInfo, records []*ResourceUsageRecord) error
 	// Calculate running time
 	runTime, runTimeStr := CalculateRunTime(jobInfo, cpuTotal)
 
-	cPUUtilizedStr := "0-0:0:0"
-	cPUUtilizedStr = FormatDuration(time.Duration(totalCPUUseS) * time.Second)
+	cPUUtilizedStr := FormatDuration(time.Duration(totalCPUUseS) * time.Second)
 
 	cPUEfficiency := 0.0
 	if runTime != 0 {
@@ -397,8 +396,7 @@ func PrintJobInfoInJson(jobInfo *protos.JobInfo, records []*ResourceUsageRecord)
 	runTime, runTimeStr := CalculateRunTime(jobInfo, cpuTotal)
 
 	// Filter job records
-	cPUUtilizedStr := "0-0:0:0"
-	cPUUtilizedStr = FormatDuration(time.Duration(totalCPUUseS) * time.Second)
+	cPUUtilizedStr := FormatDuration(time.Duration(totalCPUUseS) * time.Second)
 
 	cPUEfficiency := 0.0
 	if runTime != 0 {

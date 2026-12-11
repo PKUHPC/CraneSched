@@ -106,7 +106,7 @@ else
 endif
 
 # Targets
-.PHONY: all build test protos clean install plugin plugin-monitor plugin-trace plugin-other tool service format package check-goreleaser
+.PHONY: all build test lint protos clean install plugin plugin-monitor plugin-trace plugin-other tool service format package check-goreleaser
 
 all: build plugin service
 
@@ -123,6 +123,14 @@ protos:
 test: protos
 	@echo "- Running Go tests..."
 	@$(GO) test -count=1 ./...
+
+lint: protos
+	@echo "- Running golangci-lint..."
+	@command -v golangci-lint >/dev/null 2>&1 || { \
+		echo "  - ERROR: golangci-lint not found. Install golangci-lint v2 to run lint."; \
+		exit 1; \
+	}
+	@golangci-lint run ./...
 
 build: protos
 	@echo "- Building executables with $(GO_VERSION)..."

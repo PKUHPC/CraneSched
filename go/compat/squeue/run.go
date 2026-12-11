@@ -38,7 +38,7 @@ func execute(ctx context.Context, config string, argv, environ []string, out, di
 	if err := run(ctx, config, argv, env, out, diag); err != nil {
 		fmt.Fprintln(diag, err)
 		if _, ok := err.(*operandError); ok {
-			io.WriteString(out, usage)
+			_, _ = io.WriteString(out, usage)
 		}
 		return 1
 	}
@@ -95,7 +95,7 @@ func run(ctx context.Context, config string, argv []string, env map[string]strin
 	if err != nil {
 		return fmt.Errorf("squeue: error: %w", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	if o.nodes != nil {
 		if err := o.loadInventory(ctx, session, true); err != nil {
 			return err
@@ -586,9 +586,6 @@ func (o *options) sortRows(rows []row) error {
 		case '-':
 			desc = true
 			order = order[1:]
-			if len(order) == 0 {
-				break
-			}
 		}
 		if len(order) == 0 {
 			break

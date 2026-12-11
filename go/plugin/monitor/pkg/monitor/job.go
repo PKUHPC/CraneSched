@@ -312,8 +312,12 @@ func (m *JobMonitor) GetJobMetrics() *types.JobMetrics {
 
 	cpuCores := float64(runtime.NumCPU())
 	var memInfo syscall.Sysinfo_t
-	syscall.Sysinfo(&memInfo)
-	totalMemoryBytes := float64(memInfo.Totalram * uint64(memInfo.Unit))
+	var totalMemoryBytes float64
+	if err := syscall.Sysinfo(&memInfo); err != nil {
+		log.Warnf("Failed to get system memory info: %v", err)
+	} else {
+		totalMemoryBytes = float64(memInfo.Totalram * uint64(memInfo.Unit))
+	}
 
 	m.mutex.RLock()
 	metrics.JobCount = len(m.jobs)
@@ -328,7 +332,9 @@ func (m *JobMonitor) GetJobMetrics() *types.JobMetrics {
 	if metrics.JobCount > 0 {
 		metrics.ReqCPURate = totalCPURequest / cpuCores
 		metrics.AvgReqCPUPerJob = totalCPURequest / float64(metrics.JobCount)
-		metrics.ReqMemoryRate = totalMemoryRequest / totalMemoryBytes
+		if totalMemoryBytes > 0 {
+			metrics.ReqMemoryRate = totalMemoryRequest / totalMemoryBytes
+		}
 		metrics.AvgReqMemoryGBPerJob = (totalMemoryRequest / float64(metrics.JobCount)) / (1024 * 1024 * 1024)
 		metrics.AvgJobRuntime = totalRuntime / float64(metrics.JobCount)
 	}

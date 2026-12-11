@@ -101,9 +101,13 @@ func StartPredictorService(config *Config, configPath string) error {
 		select {
 		case <-ticker.C:
 			resp, err := http.Get(predictorURL)
-			if err == nil && resp.StatusCode == http.StatusOK {
-				log.Info("Predictor service started successfully")
-				return nil
+			if err == nil {
+				status := resp.StatusCode
+				resp.Body.Close()
+				if status == http.StatusOK {
+					log.Info("Predictor service started successfully")
+					return nil
+				}
 			}
 		case <-timeout:
 			return fmt.Errorf("timed out waiting for predictor service to start")

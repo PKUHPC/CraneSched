@@ -117,7 +117,6 @@ type StateMachineOfCrun struct {
 	savedStdinFlags    int
 	terminalConfigured bool
 	stdinFd            int
-	stdinFlagsSaved    bool
 
 	cforedReplyReceiver *CforedReplyReceiver
 
@@ -1036,9 +1035,11 @@ writing:
 			for {
 				select {
 				case msg := <-m.chanOutputFromRemote:
-					writer.Write(msg)
+					if _, err := writer.Write(msg); err != nil {
+						return
+					}
 				default:
-					writer.Flush()
+					_ = writer.Flush()
 					return
 				}
 			}
@@ -1067,9 +1068,11 @@ writing:
 			for {
 				select {
 				case msg := <-m.chanErrOutputFromRemote:
-					writer.Write(msg)
+					if _, err := writer.Write(msg); err != nil {
+						return
+					}
 				default:
-					writer.Flush()
+					_ = writer.Flush()
 					return
 				}
 			}
@@ -1178,22 +1181,6 @@ func (m *StateMachineOfCrun) StderrFileWriterRoutine(filePattern string) {
 	}
 	log.Debugf("Writing stderr to file %s", parsedFilePath)
 	m.FileWriterRoutine(parsedFilePath, m.chanErrOutputFromRemote)
-}
-
-func setFileNonblocking(fd int) (int, error) {
-	originalFlags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
-	if err != nil {
-		return 0, err
-	}
-	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFL, originalFlags|unix.O_NONBLOCK); err != nil {
-		return 0, err
-	}
-	return originalFlags, nil
-}
-
-func restoreFileStatusFlags(fd int, flags int) error {
-	_, err := unix.FcntlInt(uintptr(fd), unix.F_SETFL, flags)
-	return err
 }
 
 func (m *StateMachineOfCrun) startStdinReader() {
@@ -1863,7 +1850,7 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		if jobMode {
 			job.PartitionName = FlagPartition
 		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --partition is not supported in step."))
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --partition is not supported in step.")
 		}
 	}
 
@@ -1871,7 +1858,7 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		if jobMode {
 			job.Name = FlagJob
 		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --job is not supported in step."))
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --job is not supported in step.")
 
 		}
 	}
@@ -1880,7 +1867,7 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		if jobMode {
 			job.Qos = FlagQos
 		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --qos is not supported in step."))
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --qos is not supported in step.")
 
 		}
 	}
@@ -1896,7 +1883,7 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		if jobMode {
 			job.Account = FlagAccount
 		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --account is not supported in step."))
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --account is not supported in step.")
 		}
 
 	}
@@ -1933,7 +1920,7 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		if jobMode {
 			job.Reservation = FlagReservation
 		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --reservation is not supported in step."))
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --reservation is not supported in step.")
 		}
 	}
 
@@ -1953,7 +1940,7 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		if jobMode {
 			job.Exclusive = true
 		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --exclusive is not supported in step."))
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --exclusive is not supported in step.")
 
 		}
 	}
@@ -1961,7 +1948,7 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		if jobMode {
 			job.Hold = true
 		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --hold is not supported in step."))
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --hold is not supported in step.")
 		}
 
 	}
