@@ -201,12 +201,7 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 			var data []byte
 			data, err = os.ReadFile(absolutePath(cwd, v))
 			if err == nil {
-				fields := strings.Fields(string(data))
-				if len(fields) == 0 {
-					err = fmt.Errorf("Invalid --%s node file: empty hostlist", name)
-				} else {
-					j.Nodelist = strings.Join(fields, ",")
-				}
+				j.Nodelist, err = parseHostfile(data, name)
 			}
 		case "exclude":
 			j.Excludes = v
@@ -716,4 +711,92 @@ func (o options) dependencies(value string) (*pb.Dependencies, error) {
 		}
 	}
 	return result, nil
+}
+
+func stripHostfileComment(line string) string {
+	line = strings.TrimSuffix(line, "\r")
+	if !strings.ContainsRune(line, '#') {
+		return line
+	}
+	out := make([]byte, 0, len(line))
+	for i := 0; i < len(line); i++ {
+		if line[i] == '#' {
+			if i > 0 && line[i-1] == '\\' {
+				out[len(out)-1] = '#'
+				continue
+			}
+			break
+		}
+		out = append(out, line[i])
+	}
+	return string(out)
+}
+
+func splitHostfileTokens(line string) []string {
+	var tokens []string
+	depth := 0
+	start := -1
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '[':
+			if start < 0 {
+				start = i
+			}
+			depth++
+		case ']':
+			if start < 0 {
+				start = i
+			}
+			if depth > 0 {
+				depth--
+			}
+		case ',', ' ', '\t', '\v', '\f':
+			if depth == 0 && start >= 0 {
+				tokens = append(tokens, line[start:i])
+				start = -1
+			}
+		default:
+			if start < 0 {
+				start = i
+			}
+		}
+	}
+	if start >= 0 {
+		tokens = append(tokens, line[start:])
+	}
+	return tokens
+}
+
+func isASCIIAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+func parseHostfile(data []byte, flagName string) (string, error) {
+	var hosts []string
+	for raw := range strings.SplitSeq(string(data), "\n") {
+		line := strings.TrimSpace(stripHostfileComment(raw))
+		if line == "" {
+			continue
+		}
+		if !isASCIIAlnum(line[0]) {
+			return "", fmt.Errorf("Invalid --%s node file: invalid hostlist entry %q", flagName, line)
+		}
+		for _, tok := range splitHostfileTokens(line) {
+			if base, countStr, hasStar := strings.Cut(tok, "*"); hasStar {
+				n, err := strconv.Atoi(countStr)
+				if base == "" || err != nil || n <= 0 {
+					return "", fmt.Errorf("Invalid --%s node file: invalid hostlist entry %q", flagName, tok)
+				}
+				tok = base
+			}
+			if !isASCIIAlnum(tok[0]) {
+				return "", fmt.Errorf("Invalid --%s node file: invalid hostlist entry %q", flagName, tok)
+			}
+			hosts = append(hosts, tok)
+		}
+	}
+	if len(hosts) == 0 {
+		return "", fmt.Errorf("Invalid --%s node file: empty hostlist", flagName)
+	}
+	return strings.Join(hosts, ","), nil
 }
