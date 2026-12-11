@@ -13,7 +13,9 @@
 #include <sys/wait.h>
 
 #include <array>
+#include <condition_variable>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <utility>
 
@@ -1115,11 +1117,23 @@ class ContainerTerminationTest : public ::testing::Test {
     grpc::Status RemoveContainer(grpc::ServerContext*,
                                  const cri::api::RemoveContainerRequest*,
                                  cri::api::RemoveContainerResponse*) override {
-      ++remove_calls;
-      return fail_remove
-                 ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "remove failed")
-                 : grpc::Status::OK;
+      bool fail = false;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++remove_calls;
+        fail = fail_remove;
+      }
+      cv_.notify_all();
+      return fail ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "remove failed")
+                  : grpc::Status::OK;
     }
+    bool WaitForRemoveCalls(int target, std::chrono::milliseconds timeout) {
+      std::unique_lock<std::mutex> lock(mu_);
+      return cv_.wait_for(lock, timeout,
+                          [&] { return remove_calls >= target; });
+    }
+    std::mutex mu_;
+    std::condition_variable cv_;
     std::vector<int64_t> timeouts;
     std::chrono::system_clock::duration rpc_budget{};
     int remove_calls{0};
@@ -1203,14 +1217,13 @@ class ContainerTerminationTest : public ::testing::Test {
     exit_status.set_exit_code(exit_code);
     manager->HandleCriEvents({exit_status});
 
-    // Three event-loop round-trips guarantee that HandleCriEvents ->
-    // EvCleanCriEventQueueCb_ -> FinalizeTaskAsync ->
-    // EvCleanFinalizingTaskQueueCb_ have all completed on the manager thread,
-    // and Shutdown() + Wait() joins the thread before reading the result.
-    for (int turn = 0; turn < 3; ++turn) {
-      crane::grpc::supervisor::CheckStatusReply reply;
-      manager->CheckStatusAsync(&reply);
-    }
+    // Wait until ResolveFinishedTask_ invokes ContainerInstance::Cleanup() ->
+    // RemoveContainer() on the manager thread, then perform one event-loop
+    // round-trip so RecordTaskResult() and EvCleanFinalizingTaskQueueCb_()
+    // have definitely returned before Shutdown() + Wait() joins the thread.
+    EXPECT_TRUE(service_.WaitForRemoveCalls(1, 2s));
+    crane::grpc::supervisor::CheckStatusReply reply;
+    manager->CheckStatusAsync(&reply);
 
     manager->Shutdown();
     manager->Wait();
