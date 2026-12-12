@@ -28,6 +28,21 @@ import (
 )
 
 func TestExecCommandDoesNotSwallowCommandFlags(t *testing.T) {
+	// Verify the production ExecCmd instance itself has non-interspersed parsing
+	// wired via InitializeCommandFlags().
+	{
+		f := GetFlags()
+		oldExec := f.Exec
+		t.Cleanup(func() { f.Exec = oldExec })
+		f.Exec = ExecFlags{Transport: "spdy"}
+		if err := ExecCmd.Flags().Parse([]string{"12.1", "sh", "-c", "echo ok"}); err != nil {
+			t.Fatalf("ExecCmd.Flags().Parse failed: %v", err)
+		}
+		if got := ExecCmd.Flags().Args(); !reflect.DeepEqual(got, []string{"12.1", "sh", "-c", "echo ok"}) {
+			t.Fatalf("ExecCmd.Flags().Args() = %v, want [12.1 sh -c echo ok]", got)
+		}
+	}
+
 	tests := []struct {
 		name        string
 		argv        []string
@@ -76,6 +91,18 @@ func TestExecCommandDoesNotSwallowCommandFlags(t *testing.T) {
 			wantI:       true,
 		},
 		{
+			name:        "both separators preserve literal dash-dash after leading separator",
+			argv:        []string{"--", "12.1", "--", "sh", "-c", "echo ok"},
+			wantArgs:    []string{"12.1", "--", "sh", "-c", "echo ok"},
+			wantCommand: []string{"--", "sh", "-c", "echo ok"},
+		},
+		{
+			name:     "leading separator without command is rejected",
+			argv:     []string{"--", "12.1"},
+			wantArgs: []string{"12.1"},
+			wantErr:  true,
+		},
+		{
 			name:     "bare trailing separator without command is rejected",
 			argv:     []string{"12.1", "--"},
 			wantArgs: []string{"12.1", "--"},
@@ -90,11 +117,11 @@ func TestExecCommandDoesNotSwallowCommandFlags(t *testing.T) {
 			t.Cleanup(func() { f.Exec = oldExec })
 			f.Exec = ExecFlags{Transport: "spdy"}
 
-			// Use a fresh command per subtest so pflag's ArgsLenAtDash resets cleanly
-			// just like a standalone CLI invocation.
+			// Use a fresh command wired with the production flag configurator so
+			// pflag's ArgsLenAtDash resets per subtest while exercising the real
+			// SetInterspersed policy.
 			cmd := &cobra.Command{Use: ExecCmd.Use}
-			cmd.Flags().AddFlagSet(ExecCmd.Flags())
-			cmd.Flags().SetInterspersed(false)
+			configureExecFlags(cmd.Flags(), &f.Exec)
 
 			if err := cmd.Flags().Parse(tt.argv); err != nil {
 				t.Fatalf("cmd.Flags().Parse(%v) unexpected error: %v", tt.argv, err)

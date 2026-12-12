@@ -24,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <mutex>
 
 #include "Account/AccountDefs.h"
@@ -1621,6 +1622,10 @@ class JobScheduler {
   friend class CforedStreamTest;
   friend class ArrayRequeueCancellationTest;
   friend class AccountMetaWallTimeTest;
+
+  CraneExpectedRich<CranedId> ResolveExecInContainerStepTarget_(
+      const crane::grpc::ExecInContainerStepRequest& request,
+      const std::function<bool(uint32_t, const std::string&)>& has_perm);
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
   void HandleFailToRecoverRngJob_(job_id_t job_id);

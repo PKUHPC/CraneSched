@@ -85,7 +85,7 @@ These options control job resource allocation and scheduling behavior:
 
 **--ntasks-per-node=&lt;ntasks&gt;**
 
-:   Number of tasks to invoke on each node. Default: 1.
+:   Number of tasks to invoke on each node (at most 1 for container jobs/steps). Default: 1.
 
 **--mem=&lt;size&gt;**
 

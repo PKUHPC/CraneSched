@@ -85,7 +85,7 @@ ccon [Crane 选项] run [Run 选项] IMAGE [COMMAND] [ARG...]
 
 **--ntasks-per-node=&lt;ntasks&gt;**
 
-:   每个节点要调用的任务数量。默认值：1。
+:   每个节点要调用的任务数量（容器作业/步骤每节点最多 1 个）。默认值：1。
 
 **--mem=&lt;size&gt;**
 

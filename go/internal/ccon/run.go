@@ -644,8 +644,8 @@ func buildPodMeta(_ *cobra.Command, f *Flags, job *protos.JobToCtld) (*protos.Po
 		return nil, err
 	}
 
-	if podMeta.Userns && networkMode == protos.PodJobAdditionalMeta_NODE {
-		return nil, fmt.Errorf("host network mode (--network host) cannot be used with user namespaces enabled; pass --userns=false to disable user namespaces")
+	if err := validatePodHostNetworkUserns(podMeta); err != nil {
+		return nil, err
 	}
 
 	if networkMode == protos.PodJobAdditionalMeta_NODE && len(f.Run.Ports) != 0 {
@@ -762,6 +762,13 @@ func buildContainerStep(cmd *cobra.Command, f *Flags, jobId uint32, image string
 	return step, nil
 }
 
+func validatePodHostNetworkUserns(podMeta *protos.PodJobAdditionalMeta) error {
+	if podMeta.Userns && podMeta.GetNamespace().GetNetwork() == protos.PodJobAdditionalMeta_NODE {
+		return fmt.Errorf("host network mode (--network host) cannot be used with user namespaces enabled; pass --userns=false to disable user namespaces")
+	}
+	return nil
+}
+
 // validateContainerJob validates container-specific parameters
 func validateContainerJob(job *protos.JobToCtld) error {
 	containerMeta := job.ContainerMeta
@@ -779,8 +786,8 @@ func validateContainerJob(job *protos.JobToCtld) error {
 		return err
 	}
 
-	if job.PodMeta.Userns && job.PodMeta.GetNamespace().GetNetwork() == protos.PodJobAdditionalMeta_NODE {
-		return fmt.Errorf("host network mode (--network host) cannot be used with user namespaces enabled; pass --userns=false to disable user namespaces")
+	if err := validatePodHostNetworkUserns(job.PodMeta); err != nil {
+		return err
 	}
 
 	if job.NtasksPerNode > 1 || job.Ntasks > job.NodeNumMin {
