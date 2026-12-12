@@ -29,10 +29,30 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// extractExecCommand resolves the container command from positional args,
+// stripping one optional "--" separator placed immediately after CONTAINER.
+func extractExecCommand(cmd *cobra.Command, args []string) ([]string, error) {
+	if len(args) < 2 {
+		return nil, util.NewCraneErr(util.ErrorCmdArg, "exec requires at least two arguments: CONTAINER (JOBID.STEPID) COMMAND [ARG...]")
+	}
+	command := args[1:]
+	// With SetInterspersed(false), pflag stops parsing at args[0] (CONTAINER),
+	// leaving a legacy separator after CONTAINER (e.g. "ccon exec 12.1 -- sh -c ...")
+	// in command[0] when no "--" appeared before CONTAINER.
+	if cmd.ArgsLenAtDash() == -1 && command[0] == "--" {
+		command = command[1:]
+		if len(command) == 0 {
+			return nil, util.NewCraneErr(util.ErrorCmdArg, "exec requires at least two arguments: CONTAINER (JOBID.STEPID) COMMAND [ARG...]")
+		}
+	}
+	return command, nil
+}
+
 // execExecute handles the exec command execution
 func execExecute(cmd *cobra.Command, args []string) error {
-	if len(args) < 2 {
-		return util.NewCraneErr(util.ErrorCmdArg, "exec requires at least two arguments: CONTAINER (JOBID.STEPID) COMMAND [ARG...]")
+	command, err := extractExecCommand(cmd, args)
+	if err != nil {
+		return err
 	}
 
 	jobID, stepID, err := util.ParseJobIdStepIdStrict(args[0])
@@ -42,8 +62,6 @@ func execExecute(cmd *cobra.Command, args []string) error {
 	if stepID == 0 {
 		return util.NewCraneErr(util.ErrorCmdArg, "step 0 is reserved for pods, please specify a container step ID")
 	}
-
-	command := args[1:]
 
 	// Get flags
 	f := GetFlags()

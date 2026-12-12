@@ -29,31 +29,57 @@ import (
 
 func TestExecCommandDoesNotSwallowCommandFlags(t *testing.T) {
 	tests := []struct {
-		name     string
-		argv     []string
-		wantArgs []string
-		wantI    bool
-		wantT    bool
-		wantNode string
+		name        string
+		argv        []string
+		wantArgs    []string
+		wantCommand []string
+		wantErr     bool
+		wantI       bool
+		wantT       bool
+		wantNode    string
 	}{
 		{
-			name:     "bare exec with sh -c",
-			argv:     []string{"12.1", "sh", "-c", "echo ok"},
-			wantArgs: []string{"12.1", "sh", "-c", "echo ok"},
+			name:        "bare exec with sh -c",
+			argv:        []string{"12.1", "sh", "-c", "echo ok"},
+			wantArgs:    []string{"12.1", "sh", "-c", "echo ok"},
+			wantCommand: []string{"sh", "-c", "echo ok"},
 		},
 		{
-			name:     "interactive tty exec with sh -c and target node",
-			argv:     []string{"-it", "-n", "crnd2", "12.1", "sh", "-c", "echo ok"},
-			wantArgs: []string{"12.1", "sh", "-c", "echo ok"},
-			wantI:    true,
-			wantT:    true,
-			wantNode: "crnd2",
+			name:        "interactive tty exec with sh -c and target node",
+			argv:        []string{"-it", "-n", "crnd2", "12.1", "sh", "-c", "echo ok"},
+			wantArgs:    []string{"12.1", "sh", "-c", "echo ok"},
+			wantCommand: []string{"sh", "-c", "echo ok"},
+			wantI:       true,
+			wantT:       true,
+			wantNode:    "crnd2",
 		},
 		{
-			name:     "exec command containing boolean literal arguments",
-			argv:     []string{"-i", "12.1", "mycmd", "true", "false"},
-			wantArgs: []string{"12.1", "mycmd", "true", "false"},
-			wantI:    true,
+			name:        "exec command containing boolean literal arguments",
+			argv:        []string{"-i", "12.1", "mycmd", "true", "false"},
+			wantArgs:    []string{"12.1", "mycmd", "true", "false"},
+			wantCommand: []string{"mycmd", "true", "false"},
+			wantI:       true,
+		},
+		{
+			name:        "legacy separator after container target is stripped",
+			argv:        []string{"-it", "12.1", "--", "sh", "-c", "echo ok"},
+			wantArgs:    []string{"12.1", "--", "sh", "-c", "echo ok"},
+			wantCommand: []string{"sh", "-c", "echo ok"},
+			wantI:       true,
+			wantT:       true,
+		},
+		{
+			name:        "separator before container target is consumed by pflag",
+			argv:        []string{"-i", "--", "12.1", "sh", "-c", "echo ok"},
+			wantArgs:    []string{"12.1", "sh", "-c", "echo ok"},
+			wantCommand: []string{"sh", "-c", "echo ok"},
+			wantI:       true,
+		},
+		{
+			name:     "bare trailing separator without command is rejected",
+			argv:     []string{"12.1", "--"},
+			wantArgs: []string{"12.1", "--"},
+			wantErr:  true,
 		},
 	}
 
@@ -64,10 +90,16 @@ func TestExecCommandDoesNotSwallowCommandFlags(t *testing.T) {
 			t.Cleanup(func() { f.Exec = oldExec })
 			f.Exec = ExecFlags{Transport: "spdy"}
 
-			if err := ExecCmd.Flags().Parse(tt.argv); err != nil {
-				t.Fatalf("ExecCmd.Flags().Parse(%v) unexpected error: %v", tt.argv, err)
+			// Use a fresh command per subtest so pflag's ArgsLenAtDash resets cleanly
+			// just like a standalone CLI invocation.
+			cmd := &cobra.Command{Use: ExecCmd.Use}
+			cmd.Flags().AddFlagSet(ExecCmd.Flags())
+			cmd.Flags().SetInterspersed(false)
+
+			if err := cmd.Flags().Parse(tt.argv); err != nil {
+				t.Fatalf("cmd.Flags().Parse(%v) unexpected error: %v", tt.argv, err)
 			}
-			gotArgs := ExecCmd.Flags().Args()
+			gotArgs := cmd.Flags().Args()
 			if !reflect.DeepEqual(gotArgs, tt.wantArgs) {
 				t.Fatalf("ExecCmd positional args = %v, want %v", gotArgs, tt.wantArgs)
 			}
@@ -76,6 +108,19 @@ func TestExecCommandDoesNotSwallowCommandFlags(t *testing.T) {
 			}
 			if err := RootCmd.PersistentPreRunE(ExecCmd, gotArgs); err != nil {
 				t.Fatalf("PersistentPreRunE(ExecCmd, %v) unexpected error: %v", gotArgs, err)
+			}
+			gotCmd, err := extractExecCommand(cmd, gotArgs)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("extractExecCommand(%v) succeeded with %v, want error", gotArgs, gotCmd)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("extractExecCommand(%v) unexpected error: %v", gotArgs, err)
+			}
+			if !reflect.DeepEqual(gotCmd, tt.wantCommand) {
+				t.Fatalf("extractExecCommand(%v) = %v, want %v", gotArgs, gotCmd, tt.wantCommand)
 			}
 		})
 	}
