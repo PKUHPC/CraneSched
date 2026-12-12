@@ -1307,15 +1307,19 @@ TEST_F(ContainerTerminationTest,
   EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
   EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGTERM);
 
-  // A placeholder CONTAINER_UNKNOWN status must not lock the exit result; a
-  // subsequent CONTAINER_EXITED status must replace it and lock against
-  // duplicate follow-up events.
+  // A placeholder CONTAINER_UNKNOWN status must NOT overwrite an existing
+  // Kill() cancellation fallback (nor lock out a real CONTAINER_EXITED).
   cri::api::ContainerStatus unknown_status;
   unknown_status.set_id("container-id");
   unknown_status.set_state(cri::api::ContainerState::CONTAINER_UNKNOWN);
   unknown_status.set_exit_code(255);
   task.HandleContainerExited(unknown_status);
+  ASSERT_TRUE(task.GetFinalInfo()->raw_exit.has_value());
+  EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
+  EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGTERM);
 
+  // A subsequent real CONTAINER_EXITED status must replace the fallback and
+  // lock against duplicate or late follow-up events.
   cri::api::ContainerStatus real_status;
   real_status.set_id("container-id");
   real_status.set_state(cri::api::ContainerState::CONTAINER_EXITED);

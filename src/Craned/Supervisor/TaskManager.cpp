@@ -2319,10 +2319,13 @@ CraneErrCode ContainerInstance::Cleanup() {
 
 const TaskExitInfo& ContainerInstance::HandleContainerExited(
     const cri::api::ContainerStatus& status) {
-  if (m_has_cri_exit_status_ && m_final_info_.raw_exit.has_value()) {
+  const bool is_exited =
+      status.state() == cri::api::ContainerState::CONTAINER_EXITED;
+  if (m_final_info_.raw_exit.has_value() &&
+      (m_has_cri_exit_status_ || !is_exited)) {
     return m_final_info_.raw_exit.value();
   }
-  if (status.state() == cri::api::ContainerState::CONTAINER_EXITED) {
+  if (is_exited) {
     m_has_cri_exit_status_ = true;
   }
   bool signaled = status.exit_code() > 128;
