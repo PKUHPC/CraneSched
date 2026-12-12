@@ -6040,7 +6040,7 @@ void JobScheduler::CleanStepSubmitQueueCb_() {
     uint32_t pos = elems.size() - 1 - i;
     auto& step = elems[pos].first;
     auto it = m_running_job_map_.find(step->job_id);
-    if (it != m_running_job_map_.end()) {
+    if (it != m_running_job_map_.end() && it->second->IsAcceptingNewSteps()) {
       step->job = it->second.get();
       step->SetRequeueCount(it->second->RequeueCount());
       step->SetSubmitTime(now);

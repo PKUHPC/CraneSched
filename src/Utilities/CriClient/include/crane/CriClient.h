@@ -114,13 +114,11 @@ class CriClient {
   CraneExpectedRich<api::CgroupDriver> GetCgroupDriver() const;
   CraneExpectedRich<void> CheckCgroupDriver() const;
   CraneExpectedRich<void> CheckRuntimeCompatibility() const;
-  void RuntimeConfig() const;
 
   static std::optional<std::pair<uint32_t, uint32_t>>
   ParseRuntimeVersionMajorMinor(std::string_view version);
   static CraneExpectedRich<void> CheckRuntimeVersion(
       std::string_view runtime_name, std::string_view version);
-  static bool IsCgroupDriverSupported(api::CgroupDriver driver);
 
   // Pod
   CraneExpectedRich<std::string> RunPodSandbox(
@@ -241,18 +239,6 @@ class CriClient {
     auto it = labels.find(key);
     if (it == labels.end()) return false;
     return it->second == std::string_view(value);
-  }
-
-  template <typename Status, typename T>
-    requires requires(const Status& status) {
-      {
-        status.labels()
-      } -> std::convertible_to<
-          const google::protobuf::Map<std::string, std::string>&>;
-    }
-  static bool ParseAndCompareLabel(const Status& status, const std::string& key,
-                                   const T& value) {
-    return ParseAndCompareLabel(status.labels(), key, value);
   }
 
  private:

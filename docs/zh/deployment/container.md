@@ -11,13 +11,13 @@
 !!! warning "宿主机 Cgroup、运行时版本与 Cgroup 驱动要求"
     - **宿主机 cgroup**：**仅支持 cgroup v2（统一层级）**。容器功能不支持 cgroup v1 或混合模式宿主机；启用 `Container.Enabled = true` 时，`craned` 在非 cgroup v2 节点上会直接拒绝启动。
     - **CRI API 与 cgroup 驱动**：容器运行时必须支持 **CRI v1 API**，并在 CRI `RuntimeConfig` 中明确报告 **`cgroupfs`** 驱动（containerd 配置 `SystemdCgroup = false`；CRI-O 配置 `cgroup_manager = "cgroupfs"` 与 `conmon_cgroup = "pod"`），以确保容器归入鹤思管理的作业 cgroup（`/crane/`）。
-    - **运行时版本**：**containerd 要求 ≥ 2.0.0**（推荐 **2.3+ LTS**；1.7 已 EOL 且不再支持）；实验支持的 **CRI-O 要求 ≥ 1.30.0**（推荐 1.32+）。其他未声明支持的 CRI 运行时会在启动阶段被拒绝。
+    - **运行时版本**：**containerd 要求 ≥ 2.0.0**（推荐 **2.3 LTS** 或更新的 LTS 系列；1.7 已 EOL 且不再支持）；实验支持的 **CRI-O 要求 ≥ 1.30.0**（推荐 1.32+）。其他未声明支持的 CRI 运行时会在启动阶段被拒绝。
 
 #### 安装容器运行时
 
 === "containerd（推荐）"
 
-    我们推荐您参阅 [containerd 官方安装指南](https://github.com/containerd/containerd/blob/main/docs/getting-started.md) 以获取最新的安装步骤（推荐安装 **2.3+ LTS**，最低要求 **2.0.0**）。
+    我们推荐您参阅 [containerd 官方安装指南](https://github.com/containerd/containerd/blob/main/docs/getting-started.md) 以获取最新的安装步骤（推荐安装 **2.3 LTS** 或更新的 LTS 系列，最低要求 **2.0.0**）。
 
     部分 Linux 发行版可通过包管理器直接安装 containerd，但可能版本较旧，以下命令仅供参考：
 
@@ -53,7 +53,7 @@
 
 | 运行时 | 支持等级 | 最低 / 推荐版本 | 默认套接字路径 |
 |:-------|:---------|:----------------|:---------------|
-| containerd | 主推支持（推荐） | `≥ 2.0.0` / `2.3+ LTS` | `/run/containerd/containerd.sock` |
+| containerd | 主推支持（推荐） | `≥ 2.0.0` / `2.3 LTS`（或更新 LTS） | `/run/containerd/containerd.sock` |
 | CRI-O | 次选（实验支持） | `≥ 1.30.0` / `1.32+` | `/run/crio/crio.sock` |
 
 使用 crictl 工具检查 CRI 接口状态：
@@ -136,7 +136,6 @@ RuntimeApiVersion:  v1
     version = 3
 
     [plugins.'io.containerd.grpc.v1.cri']
-      disable_tcp_service = false       # 启用 TCP 服务
       stream_server_address = '0.0.0.0' # 修改为集群内可访问的地址
       enable_tls_streaming = false      # 根据需要启用 TLS
 
@@ -548,9 +547,9 @@ BindFs 用于实现宿主机目录到容器内的用户 ID 映射挂载，解决
 ### Pod 状态目录与升级说明
 
 - **节点本地私有状态目录**：Pod 内部状态文件（`pod.bin` 与 `pod.lock`）按作业保存在 `<CraneBaseDir>/craned/pod/<job_id>/`（父目录与作业子目录权限均为 `0700`、文件权限 `0600`，归 `craned` 服务账号所有）。`craned` 仅在启动时预创建并加固 `<CraneBaseDir>/craned/pod/` 父目录，各作业 `<job_id>/` 目录的创建、写入与清理均由该作业的 `DAEMON` `csupervisor` 独占管理。`<CraneBaseDir>`（至少 `<CraneBaseDir>/craned/pod`）必须位于各计算节点的**本地可信文件系统**，切勿放在跨节点共享文件系统上——路径仅包含 `job_id`，共享目录会导致多节点容器作业在不同节点间互相冲突。同时须确保其上级路径仅允许服务账号或系统管理员修改。
-- **崩溃残留与 `JobId` 复用边界**：正常 `DAEMON` Pod 退出会删除 `<CraneBaseDir>/craned/pod/<job_id>/` 及其中 `pod.{bin,lock}` 文件。若 `csupervisor` 异常崩溃或被强杀，状态目录或文件可能残留在 `<CraneBaseDir>/craned/pod/<job_id>/` 中；节点会继续正常运行并登记作业失败，`craned` 不执行启动期全目录清扫。同节点存在活跃或正在清理的同 `JobId` 分配时，节点准入会直接拒绝重复分配；新执行通过节点准入后，新 `DAEMON` `csupervisor` 会核验目录权限并原子替换前次异常遗留的 `pod.{bin,lock}`（已运行的容器不依赖这两个文件）。
-- **用户日志保持不变**：用户可见的容器日志仍位于 `<cwd>/<job_id>.out/<step_id>.<node>.log`（归作业用户所有），可继续通过 `ccon logs` 查看。
-- **升级要求**：遵循[集群配置](./configuration/config.md#killwait)中的通用升级约定：升级前应排空正在运行的容器作业，并保持 `craned` 与 `csupervisor` 使用同一版本部署（不支持新旧版本混用）。新版本不再回退读取早期开发版本遗留在用户工作目录 `<cwd>/<job_id>.out/` 中的旧 `.<node>.bin` / `.<node>.lock` 文件，残留点文件会被忽略。
+- **崩溃残留与 `JobId` 复用边界**：正常 `DAEMON` Pod 退出会删除 `<CraneBaseDir>/craned/pod/<job_id>/` 及其中 `pod.{bin,lock}` 文件（若本地目录删除失败，例如磁盘只读，会记录告警并可能留下文件，但不会改写已完成作业的既有结果）。若 `csupervisor` 异常崩溃或被强杀，状态目录或文件可能残留在 `<CraneBaseDir>/craned/pod/<job_id>/` 中；节点会继续正常运行并按既有异常退出流程上报，且 `craned` 不执行启动期全目录清扫。同节点存在活跃或正在清理的同 `JobId` 分配时，节点准入会直接拒绝重复分配；新执行通过节点准入后，新 `DAEMON` `csupervisor` 会核验目录权限并原子替换前次异常遗留的 `pod.{bin,lock}`（已运行的容器不依赖这两个文件）。
+- **用户日志保持不变**：用户可见的容器日志仍位于 `<job.cwd>/<job_id>.out/<step_id>.<node>.log`（归作业用户所有，即使 `COMMON` 步骤在其他目录提交也归入 Pod 作业工作目录），可继续通过 `ccon logs` 查看。
+- **升级要求**：遵循[集群配置](./configuration/config.md#killwait)中的通用升级约定（升级前应等待已有作业结束，包括排空所有运行中的容器作业），并保持 `craned` 与 `csupervisor` 使用同一版本部署（不支持新旧版本混用）。新版本不再回退读取早期开发版本遗留在用户工作目录 `<job.cwd>/<job_id>.out/` 中的旧 `.<node>.bin` / `.<node>.lock` 文件，残留点文件会被忽略。
 
 ## 镜像管理
 

@@ -206,10 +206,17 @@ CriClient::ParseRuntimeVersionMajorMinor(std::string_view version) {
   return std::pair{major, minor};
 }
 
+namespace {
+
+std::string NormalizeRuntimeName(std::string_view runtime_name) {
+  return absl::AsciiStrToLower(absl::StripAsciiWhitespace(runtime_name));
+}
+
+}  // namespace
+
 CraneExpectedRich<void> CriClient::CheckRuntimeVersion(
     std::string_view runtime_name, std::string_view version) {
-  const std::string normalized_name =
-      absl::AsciiStrToLower(absl::StripAsciiWhitespace(runtime_name));
+  const std::string normalized_name = NormalizeRuntimeName(runtime_name);
 
   uint32_t min_major = 0;
   uint32_t min_minor = 0;
@@ -217,7 +224,8 @@ CraneExpectedRich<void> CriClient::CheckRuntimeVersion(
   if (normalized_name == "containerd") {
     min_major = kCriMinContainerdMajor;
     min_minor = kCriMinContainerdMinor;
-    requirement_desc = "containerd 2.0.0 or newer (2.3+ LTS recommended)";
+    requirement_desc =
+        "containerd 2.0.0 or newer (2.3 LTS or newer LTS recommended)";
   } else if (normalized_name == "cri-o") {
     min_major = kCriMinCrioMajor;
     min_minor = kCriMinCrioMinor;
@@ -254,10 +262,6 @@ CraneExpectedRich<void> CriClient::CheckRuntimeVersion(
   }
 
   return {};
-}
-
-bool CriClient::IsCgroupDriverSupported(api::CgroupDriver driver) {
-  return driver == api::CgroupDriver::CGROUPFS;
 }
 
 CraneExpectedRich<api::CgroupDriver> CriClient::GetCgroupDriver() const {
@@ -311,7 +315,7 @@ CraneExpectedRich<void> CriClient::CheckCgroupDriver() const {
   if (!cgroup_driver.has_value()) {
     return std::unexpected(cgroup_driver.error());
   }
-  if (!IsCgroupDriverSupported(*cgroup_driver)) {
+  if (*cgroup_driver != api::CgroupDriver::CGROUPFS) {
     const std::string& driver_name = api::CgroupDriver_Name(*cgroup_driver);
     const std::string driver_label =
         driver_name.empty() ? std::to_string(static_cast<int>(*cgroup_driver))
@@ -345,22 +349,12 @@ CraneExpectedRich<void> CriClient::CheckRuntimeCompatibility() const {
       !ver_ok.has_value()) {
     return std::unexpected(ver_ok.error());
   }
-  if (absl::AsciiStrToLower(absl::StripAsciiWhitespace(
-          runtime_version->runtime_name())) == "cri-o") {
+  if (NormalizeRuntimeName(runtime_version->runtime_name()) == "cri-o") {
     CRANE_WARN(
         "CRI-O support is experimental; ensure cgroup_manager = \"cgroupfs\" "
         "and conmon_cgroup = \"pod\" are configured.");
   }
   return CheckCgroupDriver();
-}
-
-void CriClient::RuntimeConfig() const {
-  auto cg = GetCgroupDriver();
-  if (!cg.has_value()) {
-    CRANE_ERROR("{}", cg.error().description());
-    return;
-  }
-  CRANE_TRACE("CRI replied: cgroup_driver={}", api::CgroupDriver_Name(*cg));
 }
 
 std::optional<std::string> CriClient::GetImageId(
@@ -510,6 +504,14 @@ CraneExpectedRich<std::string> CriClient::RunPodSandbox(
     std::string error_msg = std::format(
         "Failed to run pod sandbox: [gRPC:{}] {}",
         static_cast<int>(status.error_code()), status.error_message());
+    CRANE_ERROR("{}", error_msg);
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+  }
+
+  if (response.pod_sandbox_id().empty()) {
+    const std::string error_msg =
+        "CRI RunPodSandbox succeeded with an empty pod_sandbox_id";
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));

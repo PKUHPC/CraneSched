@@ -815,6 +815,7 @@ struct StepInCtld {
 
   void StepOnNodeCompleting(const CranedId& node);
   bool AllNodesCompleting() const;
+  bool HasCompletingNodes() const { return !m_completing_nodes_.empty(); }
 
   void SetSubmitTime(absl::Time submit_time);
   absl::Time SubmitTime() const { return m_submit_time_; }
@@ -1318,6 +1319,13 @@ struct JobInCtld {
   }
   CommonStepInCtld* PrimaryStep() const { return m_primary_step_.get(); }
   CommonStepInCtld* ReleasePrimaryStep() { return m_primary_step_.release(); }
+
+  // True once allocation teardown has started (PRIMARY or DAEMON completing,
+  // or PRIMARY already terminal). Caller must hold the running-job lock.
+  bool IsAllocationCleaningUp() const;
+  // False once allocation teardown or any DAEMON node completion/exit has
+  // started. Caller must hold the running-job lock.
+  bool IsAcceptingNewSteps() const;
 
   // Absent while the allocation is active; otherwise nodes still owning
   // unfinished cleanup work. Caller must hold the running-job lock.

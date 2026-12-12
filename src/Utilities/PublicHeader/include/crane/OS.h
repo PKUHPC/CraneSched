@@ -199,9 +199,11 @@ bool CreateFolders(std::string const& p);
 std::expected<void, std::error_code> EnsureServiceDirectory(
     const std::filesystem::path& path, mode_t permissions);
 
-// Open a directory relative to parent_fd without following symlinks and verify
-// it is owned by the current effective UID (and has no group/other mode bits
-// when require_private_mode is true). Caller owns the returned fd.
+// Open a directory relative to parent_fd and verify st_uid == geteuid() (and
+// (st_mode & 0077) == 0 when require_private_mode is true; owner bits are not
+// constrained to exact 0700). Ancestors of multi-component paths must be
+// trusted; trailing slashes are stripped and O_NOFOLLOW constrains the final
+// component. Caller owns the returned fd.
 std::expected<int, std::error_code> OpenServiceDirectoryFd(
     int parent_fd, const char* path, bool require_private_mode = true);
 
@@ -214,10 +216,11 @@ std::expected<void, std::string> WritePrivateFileAt(
     std::string_view content);
 
 // Read a regular file inside an already-verified directory fd without blocking
-// on non-regular entries or following symlinks, verifying ownership (geteuid),
-// private permissions (mode & 0077 == 0), and maximum byte size. Returns
-// std::nullopt when the entry does not exist. file_name must be a single path
-// component; dir_path is used only for diagnostics.
+// on non-regular entries or following symlinks, verifying st_uid == geteuid(),
+// (st_mode & 0077) == 0 (owner bits are not constrained to exact 0600), and
+// maximum byte size. Returns std::nullopt when the entry does not exist.
+// file_name must be a single path component; dir_path is used only for
+// diagnostics.
 std::expected<std::optional<std::string>, std::string> ReadPrivateFileAt(
     int dir_fd, const std::filesystem::path& dir_path, const char* file_name,
     size_t max_bytes);

@@ -931,11 +931,10 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     return std::nullopt;
 
   case DaemonStepAction::StartCleanup: {
+    const absl::Time cleanup_time = absl::FromUnixSeconds(timestamp.seconds()) +
+                                    absl::Nanoseconds(timestamp.nanos());
     if (cleanup_reason == DaemonCleanupReason::ConfiguringFinished) {
-      const absl::Time end_time = absl::FromUnixSeconds(timestamp.seconds()) +
-                                  absl::Nanoseconds(timestamp.nanos());
-      this->SetEndTime(end_time);
-      CancelPendingSteps_(job, end_time, context);
+      this->SetEndTime(cleanup_time);
       CRANE_INFO(
           "[Step #{}.{}] Configuring failed with status {}, triggering "
           "daemon cleanup.",
@@ -947,6 +946,7 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
           "daemon cleanup.",
           job_id, this->StepId());
     }
+    CancelPendingSteps_(job, cleanup_time, context);
 
     this->SetStatus(crane::grpc::JobStatus::Completing);
     for (const auto& node_id : this->ExecutionNodes()) {
@@ -1797,14 +1797,24 @@ void CommonStepInCtld::SetFieldsOfStepInfo(
       static_cast<crane::grpc::ResourceView>(m_allocated_res_.View());
 }
 
-std::optional<std::unordered_set<CranedId>> JobInCtld::AllocationCleanupNodes()
-    const {
+bool JobInCtld::IsAllocationCleaningUp() const {
   const auto completing = [](const StepInCtld* step) {
     return step && step->Status() == crane::grpc::Completing;
   };
-  if (!completing(PrimaryStep()) && !completing(DaemonStep()) &&
-      !IsFinishedStepStatus(PrimaryStepStatus()))
-    return std::nullopt;
+  return completing(PrimaryStep()) || completing(DaemonStep()) ||
+         IsFinishedStepStatus(PrimaryStepStatus());
+}
+
+bool JobInCtld::IsAcceptingNewSteps() const {
+  if (IsAllocationCleaningUp()) return false;
+  const auto* daemon = DaemonStep();
+  return daemon == nullptr || (!daemon->HasCompletingNodes() &&
+                               !IsFinishedStepStatus(daemon->Status()));
+}
+
+std::optional<std::unordered_set<CranedId>> JobInCtld::AllocationCleanupNodes()
+    const {
+  if (!IsAllocationCleaningUp()) return std::nullopt;
 
   std::unordered_set<CranedId> nodes;
   const auto append = [&nodes](const StepInCtld* step) {
@@ -2659,8 +2669,8 @@ uint32_t JobInCtld::SchedulePendingSteps(
     std::vector<CommonStepInCtld*>* scheduled_steps) {
   uint32_t popped_count = 0;
   auto now = absl::Now();
-  const bool daemon_ready =
-      m_daemon_step_ != nullptr &&
+  const bool can_schedule =
+      IsAcceptingNewSteps() && m_daemon_step_ != nullptr &&
       m_daemon_step_->Status() == crane::grpc::JobStatus::Running;
   while (!pending_step_ids_.empty()) {
     const step_id_t& step_id = pending_step_ids_.front();
@@ -2673,8 +2683,9 @@ uint32_t JobInCtld::SchedulePendingSteps(
     }
 
     // Hold all COMMON steps until DAEMON finishes Configuring (node/controller
-    // prologs and pod setup) and enters Running.
-    if (!daemon_ready) {
+    // prologs and pod setup) and enters Running, and stop dispatching once
+    // allocation teardown or any DAEMON node completion begins.
+    if (!can_schedule) {
       break;
     }
 

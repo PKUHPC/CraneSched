@@ -521,23 +521,44 @@ TEST_F(FilePermissionsTest,
     EXPECT_FALSE(missing->has_value());
 
     // Atomic publish operates strictly via dir_fd (dir_path is diagnostic
-    // only), creates a 0600 file, and replaces cleanly without temp leftovers.
+    // only), creates a 0600 file, and replaces the inode without mutating an
+    // already-open reader or leaving temp files.
     const auto diagnostic_path = root_ / "nonexistent-diagnostic-path";
     ASSERT_TRUE(util::os::WritePrivateFileAt(*dir_fd, diagnostic_path,
                                              "state.bin", "v1")
                     .has_value());
     Check(dir / "state.bin", 0600);
+    const int old_fd =
+        openat(*dir_fd, "state.bin", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    ASSERT_GE(old_fd, 0);
+    absl::Cleanup close_old_fd = [old_fd] { close(old_fd); };
+
     ASSERT_TRUE(util::os::WritePrivateFileAt(*dir_fd, diagnostic_path,
                                              "state.bin", "v2")
                     .has_value());
     EXPECT_EQ(std::distance(std::filesystem::directory_iterator(dir),
                             std::filesystem::directory_iterator{}),
               1);
+    std::array<char, 8> old_buf{};
+    const ssize_t old_n = pread(old_fd, old_buf.data(), old_buf.size(), 0);
+    ASSERT_EQ(old_n, 2);
+    EXPECT_EQ(std::string_view(old_buf.data(), static_cast<size_t>(old_n)),
+              "v1");
     auto content = util::os::ReadPrivateFileAt(*dir_fd, dir, "state.bin", 1024);
     ASSERT_TRUE(content.has_value() && content->has_value());
     EXPECT_EQ(**content, "v2");
 
-    // Multi-component or traversal file names are rejected.
+    // Multi-component or traversal file names are rejected even when the
+    // nested parent directory and file exist, leaving them untouched.
+    const auto sub_dir = dir / "sub";
+    ASSERT_TRUE(std::filesystem::create_directory(sub_dir));
+    const auto sub_file = sub_dir / "state";
+    {
+      std::ofstream out(sub_file);
+      out << "existing";
+      ASSERT_TRUE(out.good());
+    }
+    ASSERT_EQ(chmod(sub_file.c_str(), 0600), 0);
     EXPECT_FALSE(util::os::WritePrivateFileAt(*dir_fd, dir, "sub/state", "x")
                      .has_value());
     EXPECT_FALSE(
@@ -546,6 +567,12 @@ TEST_F(FilePermissionsTest,
                      .has_value());
     EXPECT_FALSE(
         util::os::ReadPrivateFileAt(*dir_fd, dir, "", 1024).has_value());
+    {
+      std::ifstream in(sub_file);
+      std::string kept;
+      ASSERT_TRUE(static_cast<bool>(in >> kept));
+      EXPECT_EQ(kept, "existing");
+    }
 
     // Oversize, permissive (0644), symlinked, and non-regular (FIFO) files are
     // rejected without blocking.

@@ -21,38 +21,32 @@ package ccon
 import (
 	"path/filepath"
 	"testing"
-
-	"github.com/PKUHPC/CraneSched/go/generated/protos"
 )
 
-func TestResolveLogCwdAndBuildLogPath(t *testing.T) {
+func TestBuildLogPathPrefersPodJobCwd(t *testing.T) {
 	tests := []struct {
 		name     string
-		job      *protos.JobInfo
-		step     *protos.StepInfo
+		jobCwd   string
+		stepCwd  string
 		wantPath string
 	}{
 		{
 			name:     "prefers pod job cwd over different common step cwd",
-			job:      &protos.JobInfo{Cwd: "/work/pod-dir"},
-			step:     &protos.StepInfo{Cwd: "/work/step-dir"},
+			jobCwd:   "/work/pod-dir",
+			stepCwd:  "/work/step-dir",
 			wantPath: filepath.Join("/work/pod-dir", "42.out", "2.node0.log"),
 		},
 		{
 			name:     "falls back to step cwd when job cwd is empty",
-			job:      &protos.JobInfo{},
-			step:     &protos.StepInfo{Cwd: "/work/step-dir"},
+			jobCwd:   "",
+			stepCwd:  "/work/step-dir",
 			wantPath: filepath.Join("/work/step-dir", "42.out", "2.node0.log"),
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cwd := resolveLogCwd(tc.job, tc.step)
-			got, err := buildLogPath(cwd, "node0", 42, 2)
-			if err != nil {
-				t.Fatalf("buildLogPath() unexpected error: %v", err)
-			}
+			got := buildLogPath(tc.jobCwd, tc.stepCwd, "node0", 42, 2)
 			if got != tc.wantPath {
 				t.Fatalf("buildLogPath() = %q, want %q", got, tc.wantPath)
 			}

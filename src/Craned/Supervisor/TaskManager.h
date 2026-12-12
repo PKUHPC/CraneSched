@@ -48,6 +48,8 @@ enum class TaskFinalizeCause : uint8_t {
   CANCELLED_BY_USER,
   CFORED_DISCONNECTED,
   DAEMON_POD_SHUTDOWN_REQUESTED,
+  DAEMON_POD_SHUTDOWN_FAILED,
+  DAEMON_PROLOG_FAILED,
   INTERACTIVE_NO_PROCESS,
   TIMEOUT,
   DEADLINE
@@ -408,10 +410,8 @@ class PodInstance : public ITaskInstance {
 
 class ContainerInstance : public ITaskInstance {
  public:
-  explicit ContainerInstance(StepInstance* step_spec, task_id_t task_id,
-                             std::string container_id = {})
-      : ITaskInstance(step_spec, task_id),
-        m_container_id_(std::move(container_id)) {}
+  explicit ContainerInstance(StepInstance* step_spec, task_id_t task_id)
+      : ITaskInstance(step_spec, task_id) {}
   ~ContainerInstance() override = default;
 
   ContainerInstance(const ContainerInstance&) = delete;
@@ -469,7 +469,6 @@ class ContainerInstance : public ITaskInstance {
   cri::api::PodSandboxConfig m_pod_config_;
   cri::api::ContainerConfig m_container_config_;
 
-  std::filesystem::path m_log_dir_;
   std::filesystem::path m_log_file_;
   std::vector<std::unique_ptr<bindfs::IdMappedBindFs>> m_bindfs_mounts_;
 };
@@ -716,6 +715,9 @@ class TaskManager {
 
   // A dedicated termination path for pod in daemon step.
   void TerminatePodInDaemonStepAsync();
+  // Route daemon init failures (e.g. node Prolog failure or disabled container
+  // support) through Completing + Failed, cleaning up any started Pod first.
+  void FailDaemonInitAsync(uint32_t exit_code, std::string reason);
 
   void CheckStatusAsync(crane::grpc::supervisor::CheckStatusReply* response);
 
@@ -737,7 +739,11 @@ class TaskManager {
     TaskFinalizeCause cause{TaskFinalizeCause::NORMAL};
   };
 
-  struct DaemonPodTerminateQueueElem {};
+  struct DaemonPodTerminateQueueElem {
+    bool init_failure{false};
+    uint32_t exit_code{0};
+    std::string reason;
+  };
 
   struct ChangeStepTimeConstraintQueueElem {
     std::promise<CraneErrCode> ok_prom;
@@ -801,6 +807,7 @@ class TaskManager {
 
   // Create pod for daemon step of container job.
   std::shared_ptr<uvw::async_handle> m_execute_daemon_pod_async_handle_;
+  bool m_daemon_pod_executed_{false};
 
   // Actively shutdown a running daemon pod.
   std::shared_ptr<uvw::async_handle> m_terminate_daemon_pod_async_handle_;

@@ -1572,7 +1572,11 @@ class InteractiveStepCompletionTest : public ::testing::Test {
       return service.SubmitContainerStep(&context, &request, &reply);
     });
     loop->run();
-    EXPECT_TRUE(call.get().ok());
+    const auto call_status = call.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(call_status, std::future_status::ready);
+    if (call_status == std::future_status::ready) {
+      EXPECT_TRUE(call.get().ok());
+    }
     return reply;
   }
 
@@ -1802,6 +1806,17 @@ TEST_F(InteractiveStepCompletionTest,
     EXPECT_EQ(stored.runtime_attr().step_type(), rpc.step_type());
     EXPECT_EQ(stored.runtime_attr().step_id(), rpc.step_id());
   }
+
+  // Once PRIMARY enters Completing (while DAEMON is still Running), late
+  // SubmitContainerStep requests must be rejected without allocating a StepId.
+  job.PrimaryStep()->SetStatus(Completing);
+  EXPECT_EQ(job.DaemonStep()->Status(), Running);
+  const size_t steps_before_reject = job.Steps().size();
+  const auto late_reply = SubmitContainerStep(submission);
+  EXPECT_FALSE(late_reply.ok());
+  EXPECT_EQ(late_reply.code(), CraneErrCode::ERR_INVALID_JOB_ID);
+  EXPECT_EQ(late_reply.step_id(), 0U);
+  EXPECT_EQ(job.Steps().size(), steps_before_reject);
 }
 
 class InteractiveStepFrontendExitTest

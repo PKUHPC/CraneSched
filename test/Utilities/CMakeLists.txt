@@ -20,7 +20,7 @@ target_link_libraries(utilities_test
 
         Utility_PublicHeader
         )
-gtest_discover_tests(utilities_test)
+gtest_discover_tests(utilities_test PROPERTIES TIMEOUT 15)
 
 if (CRANE_ENABLE_PMIX)
     add_executable(pmix_test PmixTest.cpp)

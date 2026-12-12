@@ -11,13 +11,13 @@ CraneSched interacts with container runtimes via the CRI interface. **containerd
 !!! warning "Host Cgroup, Runtime Version, and Cgroup Driver Requirements"
     - **Host cgroup**: **cgroup v2 (unified hierarchy) only**. Container jobs are not supported on cgroup v1 or hybrid hosts, and `craned` refuses to start when `Container.Enabled = true` on a non-v2 host.
     - **CRI API and cgroup driver**: The container runtime must support **CRI v1 API** and report the **`cgroupfs`** cgroup driver via CRI `RuntimeConfig` (`SystemdCgroup = false` in containerd; `cgroup_manager = "cgroupfs"` and `conmon_cgroup = "pod"` in CRI-O) so containers run under CraneSched job cgroups (`/crane/`).
-    - **Runtime versions**: **containerd >= 2.0.0** is required (**2.3+ LTS** recommended; 1.7 is EOL and unsupported). Experimental **CRI-O** support requires **>= 1.30.0** (1.32+ recommended). Other CRI runtimes are rejected at startup.
+    - **Runtime versions**: **containerd >= 2.0.0** is required (**2.3 LTS** or a newer LTS series recommended; 1.7 is EOL and unsupported). Experimental **CRI-O** support requires **>= 1.30.0** (1.32+ recommended). Other CRI runtimes are rejected at startup.
 
 #### Install Container Runtime
 
 === "containerd (Recommended)"
 
-    We recommend referring to the [containerd official installation guide](https://github.com/containerd/containerd/blob/main/docs/getting-started.md) for the latest steps (install containerd **2.3+ LTS**, minimum **2.0.0**).
+    We recommend referring to the [containerd official installation guide](https://github.com/containerd/containerd/blob/main/docs/getting-started.md) for the latest steps (install containerd **2.3 LTS** or a newer LTS series, minimum **2.0.0**).
 
     Some Linux distributions can install containerd via package managers, but the versions may be older. The following commands are for reference only:
 
@@ -53,7 +53,7 @@ Container runtimes expose their interface through UNIX sockets. Most runtimes en
 
 | Runtime | Support Tier | Minimum / Recommended | Default Socket Path |
 |:--------|:-------------|:----------------------|:--------------------|
-| containerd | Primary (Recommended) | `>= 2.0.0` / `2.3+ LTS` | `/run/containerd/containerd.sock` |
+| containerd | Primary (Recommended) | `>= 2.0.0` / `2.3 LTS` (or newer LTS) | `/run/containerd/containerd.sock` |
 | CRI-O | Secondary (Experimental) | `>= 1.30.0` / `1.32+` | `/run/crio/crio.sock` |
 
 Use the `crictl` tool to check the CRI interface status:
@@ -136,7 +136,6 @@ CraneSched allows users to connect to their running container jobs from any node
     version = 3
 
     [plugins.'io.containerd.grpc.v1.cri']
-      disable_tcp_service = false       # Enable TCP service
       stream_server_address = '0.0.0.0' # Change to an address reachable within the cluster
       enable_tls_streaming = false      # Enable TLS if needed
 
@@ -550,9 +549,9 @@ BindFs implements user ID mapping mounts from host directories to containers, re
 ### Pod State Directory and Upgrade Notes
 
 - **Node-local private state directory**: Internal Pod state files (`pod.bin` and `pod.lock`) are stored in per-job directories under `<CraneBaseDir>/craned/pod/<job_id>/` (`0700` parent and per-job directories, `0600` files, owned by the `craned` service account). `craned` creates and secures the `<CraneBaseDir>/craned/pod/` parent directory on startup, and each job's `DAEMON` `csupervisor` exclusively manages creating, writing, and removing its `<job_id>/` directory. Keep `<CraneBaseDir>` (or at minimum `<CraneBaseDir>/craned/pod`) on a **node-local filesystem**—never on a cluster-shared filesystem—because paths are keyed only by `job_id` and multi-node container jobs would collide across nodes. Ensure every ancestor directory of `<CraneBaseDir>/craned/pod` is writable only by the `craned` service account or system administrators.
-- **Crash leftovers and `JobId` reuse**: Normal `DAEMON` Pod teardown removes `<CraneBaseDir>/craned/pod/<job_id>/` and its `pod.{bin,lock}` files. If `csupervisor` crashes or is `SIGKILL`ed before cleanup, leftover files may remain in `<CraneBaseDir>/craned/pod/<job_id>/`—the node continues operating and records the job failure, and `craned` does not perform automatic startup directory sweeps. Node admission rejects new allocations while an earlier execution of the same `JobId` is still active or cleaning; once a new execution passes node admission on that node, its `DAEMON` `csupervisor` verifies directory permissions and atomically replaces any leftover `pod.{bin,lock}` files (already-running containers do not depend on these files).
-- **User container logs unchanged**: User-visible container logs remain under `<cwd>/<job_id>.out/<step_id>.<node>.log` (owned by the job user) and remain readable through `ccon logs`.
-- **Upgrading**: Follow the general upgrade policy in [Cluster Configuration](./configuration/config.md#killwait): drain running container jobs before upgrading, and deploy `craned` and `csupervisor` from the same release (mixed versions are unsupported). There is no fallback reader for legacy `<cwd>/<job_id>.out/.<node>.bin` or `.<node>.lock` files from pre-release builds; any leftover dotfiles in user working directories are safely ignored.
+- **Crash leftovers and `JobId` reuse**: Normal `DAEMON` Pod teardown removes `<CraneBaseDir>/craned/pod/<job_id>/` and its `pod.{bin,lock}` files (if local directory removal fails—for example, on a read-only filesystem—a warning is logged and files may remain without changing an already-completed job's outcome). If `csupervisor` crashes or is `SIGKILL`ed before cleanup, leftover files may remain in `<CraneBaseDir>/craned/pod/<job_id>/`—the node continues operating and handles the abnormal supervisor exit through the existing failure-reporting path, and `craned` does not perform automatic startup directory sweeps. Node admission rejects new allocations while an earlier execution of the same `JobId` is still active or cleaning; once a new execution passes node admission on that node, its `DAEMON` `csupervisor` verifies directory permissions and atomically replaces any leftover `pod.{bin,lock}` files (already-running containers do not depend on these files).
+- **User container logs unchanged**: User-visible container logs remain under `<job.cwd>/<job_id>.out/<step_id>.<node>.log` (owned by the job user, rooted at the Pod job's working directory even when a `COMMON` step is submitted from another directory) and remain readable through `ccon logs`.
+- **Upgrading**: Follow the general upgrade policy in [Cluster Configuration](./configuration/config.md#killwait) (wait for existing jobs to finish before upgrading, including all running container jobs), and deploy `craned` and `csupervisor` from the same release (mixed versions are unsupported). There is no fallback reader for legacy `<job.cwd>/<job_id>.out/.<node>.bin` or `.<node>.lock` files from pre-release builds; any leftover dotfiles in user working directories are safely ignored.
 
 ## Image Management
 

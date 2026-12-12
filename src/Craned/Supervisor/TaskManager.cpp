@@ -78,20 +78,18 @@ std::filesystem::path PodJobStateDir_(
 }
 
 std::expected<int, std::error_code> OpenPodJobStateDir_(
-    const std::filesystem::path& crane_base_dir, job_id_t job_id,
-    bool require_private_mode) {
+    const std::filesystem::path& crane_base_dir, job_id_t job_id) {
   const auto root_dir = PodStateRootDir_(crane_base_dir);
   if (root_dir.empty()) {
     return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
-  auto root_fd_res = util::os::OpenServiceDirectoryFd(
-      AT_FDCWD, root_dir.c_str(), require_private_mode);
+  auto root_fd_res =
+      util::os::OpenServiceDirectoryFd(AT_FDCWD, root_dir.c_str());
   if (!root_fd_res) return std::unexpected(root_fd_res.error());
   const int root_fd = *root_fd_res;
   absl::Cleanup close_root = [root_fd] { close(root_fd); };
   const std::string job_name = std::to_string(job_id);
-  return util::os::OpenServiceDirectoryFd(root_fd, job_name.c_str(),
-                                          require_private_mode);
+  return util::os::OpenServiceDirectoryFd(root_fd, job_name.c_str());
 }
 
 bool IsPodStateTempFileName_(std::string_view name) {
@@ -126,11 +124,11 @@ std::expected<void, std::string> ValidatePodSandboxStatus_(
         status.metadata().namespace_(), cri::kCriDefaultPodNamespace));
   }
   if (!cri::CriClient::ParseAndCompareLabel(
-          status, std::string(cri::kCriDefaultLabel), "true") ||
+          status.labels(), std::string(cri::kCriDefaultLabel), "true") ||
       !cri::CriClient::ParseAndCompareLabel(
-          status, std::string(cri::kCriJobIdKey), job_id) ||
+          status.labels(), std::string(cri::kCriJobIdKey), job_id) ||
       !cri::CriClient::ParseAndCompareLabel(
-          status, std::string(cri::kCriUidKey), uid)) {
+          status.labels(), std::string(cri::kCriUidKey), uid)) {
     return std::unexpected(
         std::format("ownership labels do not match expected job #{} / uid {}",
                     job_id, uid));
@@ -764,9 +762,13 @@ void StepInstance::GotNewStatus(StepStatus new_status) {
   }
 
   case StepStatus::Completing: {
+    if (m_status_ == StepStatus::Completing) break;
     // Starting -> Completing is used when a termination request reaches the
     // supervisor before ExecuteStep gets a chance to launch tasks.
-    if (m_status_ != StepStatus::Running && m_status_ != StepStatus::Starting)
+    // Configuring -> Completing is used when a daemon step fails during
+    // initialization (pod setup or node prolog).
+    if (m_status_ != StepStatus::Running && m_status_ != StepStatus::Starting &&
+        !(this->IsDaemon() && m_status_ == StepStatus::Configuring))
       CRANE_WARN(
           "[Step {}.{}] Step status is not 'Running/Starting' when receiving "
           "new status 'Completing', current status: {}.",
@@ -1932,8 +1934,7 @@ void PodInstance::SetPodLabels_(
     const crane::grpc::PodJobAdditionalMeta& pod_meta, uid_t uid,
     job_id_t job_id, const std::string& job_name) {
   m_pod_config_.mutable_labels()->insert(
-      {{std::string(cri::kCriDefaultLabel), "true"},
-       {std::string(cri::kCriUidKey), std::to_string(uid)},
+      {{std::string(cri::kCriUidKey), std::to_string(uid)},
        {std::string(cri::kCriJobIdKey), std::to_string(job_id)},
        {std::string(cri::kCriJobNameKey), job_name}});
   m_pod_config_.mutable_labels()->insert(pod_meta.labels().begin(),
@@ -2174,7 +2175,7 @@ CraneErrCode PodInstance::PersistPodSandboxInfo_() {
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
 
-  auto dir_fd_res = OpenPodJobStateDir_(crane_base_dir, job_id, true);
+  auto dir_fd_res = OpenPodJobStateDir_(crane_base_dir, job_id);
   if (!dir_fd_res) {
     CRANE_ERROR("Pod state directory {} is unavailable or insecure: {}",
                 job_dir, dir_fd_res.error().message());
@@ -2353,10 +2354,6 @@ CraneErrCode PodInstance::Cleanup() {
 }
 
 const TaskExitInfo& PodInstance::HandlePodExited() {
-  // m_exit_info_.is_terminated_by_signal = status.exit_code() > 128;
-  // m_exit_info_.value = m_exit_info_.is_terminated_by_signal
-  //                          ? status.exit_code() - 128
-  //                          : status.exit_code();
   // TODO: See PodInstance::Spawn() TODO.
   m_final_info_.raw_exit = TaskExitInfo{
       .is_terminated_by_signal = false,
@@ -2393,10 +2390,8 @@ CraneErrCode ContainerInstance::Prepare() {
   if (auto err = LoadPodSandboxInfo_(pod_meta); err != CraneErrCode::SUCCESS)
     return err;
 
-  // Derive container log path from PodSandboxConfig.log_directory because CRI
-  // resolves ContainerConfig.log_path relative to the Pod log directory, even
-  // when a COMMON step is submitted from another cwd.
-  // NOTE: Keep consistent with ccon CLI.
+  // CRI resolves ContainerConfig.log_path relative to
+  // PodSandboxConfig.log_directory.
   auto log_file_expt = ResolveContainerLogFile_(m_pod_config_, g_config.StepId,
                                                 g_config.CranedIdOfThisNode);
   if (!log_file_expt) {
@@ -2405,7 +2400,6 @@ CraneErrCode ContainerInstance::Prepare() {
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
   m_log_file_ = std::move(*log_file_expt);
-  m_log_dir_ = m_log_file_.parent_path();
 
   // Create private directory for container job
   if (!util::os::CreateFoldersForFileEx(m_log_file_,
@@ -2492,9 +2486,10 @@ CraneErrCode ContainerInstance::Spawn() {
               ev.containers_statuses() |
               std::views::filter([](const auto& status) {
                 return cri::CriClient::ParseAndCompareLabel(
-                           status, std::string(kCriJobIdKey), g_config.JobId) &&
+                           status.labels(), std::string(kCriJobIdKey),
+                           g_config.JobId) &&
                        cri::CriClient::ParseAndCompareLabel(
-                           status, std::string(kCriStepIdKey),
+                           status.labels(), std::string(kCriStepIdKey),
                            g_config.StepId) &&
                        (status.state() ==
                             cri::api::ContainerState::CONTAINER_EXITED ||
@@ -2592,8 +2587,7 @@ CraneErrCode ContainerInstance::LoadPodSandboxInfo_(
 
   auto* cri_client = m_parent_step_inst_->GetCriClient();
   const auto job_dir = PodJobStateDir_(g_config.CraneBaseDir, g_config.JobId);
-  auto dir_fd_res =
-      OpenPodJobStateDir_(g_config.CraneBaseDir, g_config.JobId, true);
+  auto dir_fd_res = OpenPodJobStateDir_(g_config.CraneBaseDir, g_config.JobId);
   if (!dir_fd_res) {
     CRANE_ERROR(
         "Pod state directory {} is unavailable or insecure for container "
@@ -2655,8 +2649,11 @@ CraneErrCode ContainerInstance::LoadPodSandboxInfo_(
         {std::string(kCriDefaultLabel), "true"},
         {std::string(kCriJobIdKey), std::to_string(g_config.JobId)},
         {std::string(kCriUidKey),
-         std::to_string(m_parent_step_inst_->pwd.Uid())},
-        {std::string(kCriJobNameKey), g_config.JobName}};
+         std::to_string(m_parent_step_inst_->pwd.Uid())}};
+    if (auto it = m_pod_config_.labels().find(std::string(kCriJobNameKey));
+        it != m_pod_config_.labels().end() && !it->second.empty()) {
+      label_selector.emplace(std::string(kCriJobNameKey), it->second);
+    }
 
     if (pod_meta != nullptr) {
       label_selector.insert(pod_meta->labels().begin(),
@@ -3831,18 +3828,17 @@ void TaskManager::EvExecuteDaemonPodCb_() {
 
   ExecuteStepElem ev;
   auto err = CraneErrCode::SUCCESS;
-  static bool requested = false;
 
   while (m_grpc_execute_step_queue_.try_dequeue(ev)) {
     // This should never happen.
-    if (requested) {
+    if (m_daemon_pod_executed_) {
       CRANE_ERROR(
           "Pod step should only execute once, but got another execute "
           "request. Ignoring this request.");
       ev.ok_prom.set_value(CraneErrCode::ERR_SYSTEM_ERR);
       continue;
     }
-    requested = true;
+    m_daemon_pod_executed_ = true;
 
     // CRI-managed steps only have one task whose id is fixed to kCriStepTaskId.
     task_id_t task_id = kCriStepTaskId;
@@ -3942,6 +3938,19 @@ void TaskManager::TerminatePodInDaemonStepAsync() {
   m_terminate_daemon_pod_async_handle_->send();
 }
 
+void TaskManager::FailDaemonInitAsync(uint32_t exit_code, std::string reason) {
+  SetAllowDaemonShutdown();
+  if (m_step_.IsPod()) {
+    m_daemon_pod_terminate_queue_.enqueue(
+        DaemonPodTerminateQueueElem{.init_failure = true,
+                                    .exit_code = exit_code,
+                                    .reason = std::move(reason)});
+    m_terminate_daemon_pod_async_handle_->send();
+    return;
+  }
+  ShutdownSupervisorAsync(StepStatus::Failed, exit_code, std::move(reason));
+}
+
 void TaskManager::CheckStatusAsync(
     crane::grpc::supervisor::CheckStatusReply* response) {
   std::promise<std::pair<StepStatus, bool>> status_promise;
@@ -3981,7 +3990,7 @@ void TaskManager::EvShutdownSupervisorCb_() {
     }
 
     auto& [status, exit_code, reason] = final_status;
-    if (m_step_.IsDaemon()) {
+    if (m_step_.IsDaemon() && m_step_.GetStatus() != StepStatus::Completing) {
       m_step_.GotNewStatus(StepStatus::Completing);
       CRANE_DEBUG("Sending Completing as daemon step (final: {}).", status);
       g_craned_client->StepStatusChangeAsync(StepStatus::Completing, exit_code,
@@ -3992,7 +4001,7 @@ void TaskManager::EvShutdownSupervisorCb_() {
     m_step_.CleanUp();
 
     g_craned_client->Shutdown();
-    g_server->Shutdown();
+    if (g_server) g_server->Shutdown();
     this->Shutdown();
   } while (!got_final_status);
 }
@@ -4255,6 +4264,14 @@ void TaskManager::EvCleanFinalizingTaskQueueCb_() {
       ResolveFinishedTask_(task_id, crane::grpc::JobStatus::Completed, 0,
                            fi->reason);
       continue;
+    case TaskFinalizeCause::DAEMON_POD_SHUTDOWN_FAILED:
+      ResolveFinishedTask_(task_id, crane::grpc::JobStatus::Failed,
+                           ExitCode::EC_RPC_ERR, fi->reason);
+      continue;
+    case TaskFinalizeCause::DAEMON_PROLOG_FAILED:
+      ResolveFinishedTask_(task_id, crane::grpc::JobStatus::Failed,
+                           ExitCode::EC_PROLOG_ERR, fi->reason);
+      continue;
     case TaskFinalizeCause::INTERACTIVE_NO_PROCESS:
       // Releasing an allocation without a local process is a normal completion.
       ResolveFinishedTask_(task_id, crane::grpc::JobStatus::Completed, 0,
@@ -4315,6 +4332,30 @@ void TaskManager::EvCleanTerminateDaemonPodQueueCb_() {
     }
 
     auto status = m_step_.GetStatus();
+    if (elem.init_failure) {
+      if (status == StepStatus::Completing || IsFinishedStepStatus(status)) {
+        continue;
+      }
+      auto* task = m_step_.GetTaskInstance(kCriStepTaskId);
+      if (task == nullptr) {
+        ShutdownSupervisorAsync(StepStatus::Failed, elem.exit_code,
+                                elem.reason);
+        continue;
+      }
+      auto* final_info = task->GetFinalInfo();
+      final_info->cause = TaskFinalizeCause::DAEMON_PROLOG_FAILED;
+      final_info->reason = elem.reason;
+      if (auto err = task->Kill(SIGTERM); err != CraneErrCode::SUCCESS) {
+        CRANE_ERROR(
+            "Failed to stop/remove daemon pod #{}.{} after init failure: {} "
+            "({})",
+            g_config.JobId, g_config.StepId, CraneErrStr(err),
+            static_cast<int>(err));
+      }
+      FinalizeTaskAsync(kCriStepTaskId);
+      continue;
+    }
+
     if (status != StepStatus::Running) {
       CRANE_DEBUG(
           "Daemon pod step #{}.{} is no longer running (status: {}), "
@@ -4334,41 +4375,28 @@ void TaskManager::EvCleanTerminateDaemonPodQueueCb_() {
       continue;
     }
 
-    auto shutdown = [&]() -> CraneExpectedRich<void> {
-      auto* task = m_step_.GetTaskInstance(kCriStepTaskId);
-      if (task == nullptr) {
-        CraneRichError rich_err;
-        rich_err.set_code(CraneErrCode::ERR_NON_EXISTENT);
-        rich_err.set_description("Daemon pod task missing during shutdown");
-        return std::unexpected(std::move(rich_err));
-      }
-
-      auto* final_info = task->GetFinalInfo();
-      final_info->cause = TaskFinalizeCause::DAEMON_POD_SHUTDOWN_REQUESTED;
-      final_info->reason = "Daemon pod shutdown requested";
-
-      auto err = task->Kill(SIGTERM);
-      if (err != CraneErrCode::SUCCESS) {
-        CraneRichError rich_err;
-        rich_err.set_code(err);
-        rich_err.set_description(
-            std::format("Failed to stop/remove daemon pod: {} ({})",
-                        CraneErrStr(err), static_cast<int>(err)));
-        return std::unexpected(std::move(rich_err));
-      }
-
-      FinalizeTaskAsync(kCriStepTaskId);
-      return {};
-    };
-
-    auto ret = shutdown();
-    if (!ret.has_value()) {
-      const auto& rich_err = ret.error();
+    auto* task = m_step_.GetTaskInstance(kCriStepTaskId);
+    if (task == nullptr) {
+      const std::string desc = "Daemon pod task missing during shutdown";
       CRANE_ERROR("Failed to shutdown daemon pod #{}.{}: {}", g_config.JobId,
-                  g_config.StepId, rich_err.description());
-      ShutdownSupervisorAsync(StepStatus::Failed, ExitCode::EC_RPC_ERR,
-                              rich_err.description());
+                  g_config.StepId, desc);
+      ShutdownSupervisorAsync(StepStatus::Failed, ExitCode::EC_RPC_ERR, desc);
+      continue;
     }
+
+    auto* final_info = task->GetFinalInfo();
+    final_info->cause = TaskFinalizeCause::DAEMON_POD_SHUTDOWN_REQUESTED;
+    final_info->reason = "Daemon pod shutdown requested";
+
+    if (auto err = task->Kill(SIGTERM); err != CraneErrCode::SUCCESS) {
+      final_info->cause = TaskFinalizeCause::DAEMON_POD_SHUTDOWN_FAILED;
+      final_info->reason =
+          std::format("Failed to stop/remove daemon pod: {} ({})",
+                      CraneErrStr(err), static_cast<int>(err));
+      CRANE_ERROR("Failed to shutdown daemon pod #{}.{}: {}", g_config.JobId,
+                  g_config.StepId, *final_info->reason);
+    }
+    FinalizeTaskAsync(kCriStepTaskId);
   }
 }
 

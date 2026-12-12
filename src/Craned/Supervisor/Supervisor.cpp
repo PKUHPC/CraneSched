@@ -475,15 +475,18 @@ void StartServer(int grpc_output_fd) {
   CRANE_INFO("Supervisor started for step type: {}.",
              static_cast<int>(g_config.StepSpec.step_type()));
 
-  StepStatus status{StepStatus::Invalid};
   if (g_config.StepSpec.step_type() == StepType::DAEMON) {
     // For container jobs, the daemon step need to setup a pod per node,
     // then the following common steps will launch containers inside the pod.
     bool ready = true;
+    bool pod_launch_failed = false;
+    uint32_t init_fail_code = ExitCode::EC_EXEC_ERR;
+    std::string init_fail_reason;
     if (g_config.StepSpec.has_pod_meta()) {
       if (!g_config.Container.Enabled) {
-        CRANE_ERROR(
-            "Container config is required for daemon step with pod spec.");
+        init_fail_reason =
+            "Container config is required for daemon step with pod spec.";
+        CRANE_ERROR("{}", init_fail_reason);
         ready = false;
       } else {
         // Just wait here for pod setup. if pod failed, daemon step failed.
@@ -492,11 +495,12 @@ void StartServer(int grpc_output_fd) {
           CRANE_ERROR("Failed to start daemon step, code: {}",
                       static_cast<int>(err));
           ready = false;
+          pod_launch_failed = true;
         }
       }
     }
 
-    if (!g_config.JobLifecycleHook.Prologs.empty()) {
+    if (ready && !g_config.JobLifecycleHook.Prologs.empty()) {
       CRANE_TRACE("Running Prologs...");
       RunPrologEpilogArgs run_prolog_args{
           .scripts = g_config.JobLifecycleHook.Prologs,
@@ -511,23 +515,34 @@ void StartServer(int grpc_output_fd) {
 
       auto result = util::os::RunPrologOrEpiLog(run_prolog_args);
       if (!result) {
-        auto status = result.error();
-        CRANE_DEBUG("Prolog failed status={}:{}", status.exit_code,
-                    status.signal_num);
+        auto prolog_status = result.error();
+        CRANE_DEBUG("Prolog failed status={}:{}", prolog_status.exit_code,
+                    prolog_status.signal_num);
         ready = false;
+        init_fail_code = ExitCode::EC_PROLOG_ERR;
+        init_fail_reason =
+            std::format("Prolog failed status={}:{}", prolog_status.exit_code,
+                        prolog_status.signal_num);
       } else {
         CRANE_DEBUG("Prolog success");
       }
     }
 
     // Daemon step is RUNNING after supervisor and related resources are ready.
-    status = ready ? StepStatus::Running : StepStatus::Failed;
+    if (ready) {
+      g_task_mgr->SupervisorFinishInit(StepStatus::Running);
+    } else if (!pod_launch_failed) {
+      // Pod launch failure already initiated task finalization (Completing +
+      // local Pod cleanup + shutdown). Route remaining init failures through
+      // the daemon failure shutdown path so craned forwards Completing and any
+      // started Pod is cleaned up before CRI client teardown.
+      g_task_mgr->FailDaemonInitAsync(init_fail_code,
+                                      std::move(init_fail_reason));
+    }
   } else {
     // Common step is Starting after supervisor is ready.
-    status = StepStatus::Starting;
+    g_task_mgr->SupervisorFinishInit(StepStatus::Starting);
   }
-
-  g_task_mgr->SupervisorFinishInit(status);
 
   g_server->Wait();
   g_server.reset();

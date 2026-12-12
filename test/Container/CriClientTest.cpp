@@ -44,16 +44,7 @@ TEST(CriClientTest, CheckRuntimeVersion) {
   }
 }
 
-TEST(CriClientTest, IsCgroupDriverSupported) {
-  EXPECT_TRUE(cri::CriClient::IsCgroupDriverSupported(
-      cri::api::CgroupDriver::CGROUPFS));
-  EXPECT_FALSE(
-      cri::CriClient::IsCgroupDriverSupported(cri::api::CgroupDriver::SYSTEMD));
-  EXPECT_FALSE(cri::CriClient::IsCgroupDriverSupported(
-      static_cast<cri::api::CgroupDriver>(99)));
-}
-
-TEST(CriClientTest, EnforcesCgroupDriverAndTrustedLabels) {
+TEST(CriClientTest, EnforcesRuntimeCompatibilityAndTrustedLabels) {
   class MockCriRuntimeService final : public cri::api::RuntimeService::Service {
    public:
     grpc::Status Version(grpc::ServerContext*, const cri::api::VersionRequest*,
@@ -77,7 +68,7 @@ TEST(CriClientTest, EnforcesCgroupDriverAndTrustedLabels) {
                                const cri::api::RunPodSandboxRequest* req,
                                cri::api::RunPodSandboxResponse* resp) override {
       last_pod_config = req->config();
-      resp->set_pod_sandbox_id("pod-123");
+      resp->set_pod_sandbox_id(pod_sandbox_id);
       return grpc::Status::OK;
     }
 
@@ -95,6 +86,7 @@ TEST(CriClientTest, EnforcesCgroupDriverAndTrustedLabels) {
     grpc::Status status{grpc::Status::OK};
     bool include_linux{true};
     cri::api::CgroupDriver driver{cri::api::CgroupDriver::CGROUPFS};
+    std::string pod_sandbox_id{"pod-123"};
     cri::api::PodSandboxConfig last_pod_config;
     cri::api::ContainerConfig last_container_config;
   };
@@ -124,7 +116,13 @@ TEST(CriClientTest, EnforcesCgroupDriverAndTrustedLabels) {
   EXPECT_FALSE(client.CheckRuntimeCompatibility().has_value());
   service.runtime_version = "2.3.2";
 
-  EXPECT_TRUE(client.CheckCgroupDriver().has_value());
+  service.version_status =
+      grpc::Status(grpc::StatusCode::UNAVAILABLE, "version unavailable");
+  auto ver_rpc_err = client.CheckRuntimeCompatibility();
+  ASSERT_FALSE(ver_rpc_err.has_value());
+  EXPECT_NE(ver_rpc_err.error().description().find("version unavailable"),
+            std::string::npos);
+  service.version_status = grpc::Status::OK;
 
   service.driver = cri::api::CgroupDriver::SYSTEMD;
   auto err = client.CheckRuntimeCompatibility();
@@ -159,6 +157,13 @@ TEST(CriClientTest, EnforcesCgroupDriverAndTrustedLabels) {
   cri::api::PodSandboxConfig pod_cfg;
   (*pod_cfg.mutable_labels())[std::string(cri::kCriDefaultLabel)] = "false";
   pod_cfg.mutable_metadata()->set_namespace_("evil");
+  service.pod_sandbox_id.clear();
+  auto empty_pod_err = client.RunPodSandbox(&pod_cfg);
+  ASSERT_FALSE(empty_pod_err.has_value());
+  EXPECT_NE(empty_pod_err.error().description().find("empty pod_sandbox_id"),
+            std::string::npos);
+
+  service.pod_sandbox_id = "pod-123";
   ASSERT_TRUE(client.RunPodSandbox(&pod_cfg).has_value());
   EXPECT_EQ(service.last_pod_config.metadata().namespace_(),
             cri::kCriDefaultPodNamespace);
