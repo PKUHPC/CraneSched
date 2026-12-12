@@ -614,7 +614,7 @@ ccon wait
 或通过命令行指定容器选项：
 
 ```bash
-cbatch --pod --pod-name my-training --pod-host-network train_job.sh
+cbatch --pod --pod-name my-training --pod-host-network --pod-userns=false train_job.sh
 ```
 
 更多容器使用示例，参见 [容器使用示例](../reference/container/examples.md)。

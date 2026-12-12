@@ -179,3 +179,39 @@ func TestBuildCbatchJobUsernsRunAsOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildPodMetaAndCbatchJobRejectHostNetworkWithUserns(t *testing.T) {
+	oldPod, oldUserns, oldHostNet, oldWrap := FlagPod, FlagPodUserns, FlagPodHostNet, FlagWrappedScript
+	t.Cleanup(func() {
+		FlagPod, FlagPodUserns, FlagPodHostNet, FlagWrappedScript = oldPod, oldUserns, oldHostNet, oldWrap
+	})
+
+	// Default UserNsEnabledByDefault=true + --pod-host-network must fail fast.
+	FlagPod, FlagPodUserns, FlagPodHostNet, FlagWrappedScript = true, true, true, "true"
+	cmd := &cobra.Command{}
+	cmd.Flags().BoolVar(&FlagPodHostNet, "pod-host-network", false, "")
+	cmd.Flags().BoolVar(&FlagPodUserns, "pod-userns", true, "")
+	if err := cmd.ParseFlags([]string{"--pod-host-network"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &util.Config{}
+	cfg.Container.UserNsEnabledByDefault = true
+	if _, err := BuildCbatchJob(cmd, nil, cfg); err == nil || !strings.Contains(err.Error(), "--pod-userns=false") {
+		t.Fatalf("BuildCbatchJob error = %v, want error mentioning --pod-userns=false", err)
+	}
+
+	// Explicit --pod-userns=false + --pod-host-network succeeds.
+	cmdOK := &cobra.Command{}
+	cmdOK.Flags().BoolVar(&FlagPodHostNet, "pod-host-network", false, "")
+	cmdOK.Flags().BoolVar(&FlagPodUserns, "pod-userns", true, "")
+	if err := cmdOK.ParseFlags([]string{"--pod-host-network", "--pod-userns=false"}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := BuildCbatchJob(cmdOK, nil, cfg)
+	if err != nil {
+		t.Fatalf("BuildCbatchJob with --pod-userns=false failed: %v", err)
+	}
+	if job.PodMeta.Userns || job.PodMeta.GetNamespace().GetNetwork() != protos.PodJobAdditionalMeta_NODE {
+		t.Fatalf("PodMeta = %+v, want Userns=false and Network=NODE", job.PodMeta)
+	}
+}

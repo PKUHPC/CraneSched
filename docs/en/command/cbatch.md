@@ -617,7 +617,7 @@ ccon wait
 Or specify container options via command line:
 
 ```bash
-cbatch --pod --pod-name my-training --pod-host-network train_job.sh
+cbatch --pod --pod-name my-training --pod-host-network --pod-userns=false train_job.sh
 ```
 
 For more container usage examples, see [Container Usage Examples](../reference/container/examples.md).

@@ -644,6 +644,10 @@ func buildPodMeta(_ *cobra.Command, f *Flags, job *protos.JobToCtld) (*protos.Po
 		return nil, err
 	}
 
+	if err := validatePodHostNetworkUserns(podMeta); err != nil {
+		return nil, err
+	}
+
 	if networkMode == protos.PodJobAdditionalMeta_NODE && len(f.Run.Ports) != 0 {
 		// Port mapping not feasible in NODE mode.
 		return nil, fmt.Errorf("port mapping is not supported in 'host' network mode")
@@ -727,31 +731,22 @@ func buildContainerStep(cmd *cobra.Command, f *Flags, jobId uint32, image string
 		Ntasks:        0,
 	}
 
-	// Inherit from job environment variables
-	if ntasksStr, exists := syscall.Getenv("CRANE_NTASKS"); exists {
-		if ntasks, err := strconv.ParseUint(ntasksStr, 10, 32); err == nil {
-			step.Ntasks = uint32(ntasks)
-		}
-	}
-
-	if step.Ntasks > 1 {
-		log.Warnf("CRANE_NTASKS environment variable is set to %d, but container steps only support a single task, overriding to 1.", step.Ntasks)
-		step.Ntasks = 1
-	}
-
+	// Inherit node count from the parent job. Container steps always run at most
+	// one container per node, so do not inherit CRANE_NTASKS / CRANE_NTASKS_PER_NODE
+	// (which may reflect multi-task per node parent batch jobs).
 	if numNodesStr, exists := syscall.Getenv("CRANE_JOB_NUM_NODES"); exists {
 		if numNodes, err := strconv.ParseUint(numNodesStr, 10, 32); err == nil {
 			step.NodeNum = uint32(numNodes)
 		}
 	}
-	if ntasksPerNodeStr, exists := syscall.Getenv("CRANE_NTASKS_PER_NODE"); exists {
-		if ntasksPerNode, err := strconv.ParseUint(ntasksPerNodeStr, 10, 32); err == nil {
-			step.NtasksPerNode = uint32(ntasksPerNode)
-		}
-	}
 
 	if err := applyStepResourceOptions(cmd, f, step); err != nil {
 		return nil, fmt.Errorf("failed to apply step resource options: %v", err)
+	}
+
+	// Reject explicit --ntasks-per-node > 1 before CheckStepArgs can clear it.
+	if step.NtasksPerNode > 1 {
+		return nil, fmt.Errorf("container steps support at most 1 task per node (--ntasks-per-node=%d)", step.NtasksPerNode)
 	}
 
 	if err := applyStepEnvironmentOptions(step); err != nil {
@@ -765,6 +760,13 @@ func buildContainerStep(cmd *cobra.Command, f *Flags, jobId uint32, image string
 
 	step.ContainerMeta = containerMeta
 	return step, nil
+}
+
+func validatePodHostNetworkUserns(podMeta *protos.PodJobAdditionalMeta) error {
+	if podMeta.Userns && podMeta.GetNamespace().GetNetwork() == protos.PodJobAdditionalMeta_NODE {
+		return fmt.Errorf("host network mode (--network host) cannot be used with user namespaces enabled; pass --userns=false to disable user namespaces")
+	}
+	return nil
 }
 
 // validateContainerJob validates container-specific parameters
@@ -782,6 +784,18 @@ func validateContainerJob(job *protos.JobToCtld) error {
 
 	if err := util.ValidateContainerIdentity(job.Uid, job.Gids, job.PodMeta); err != nil {
 		return err
+	}
+
+	if err := validatePodHostNetworkUserns(job.PodMeta); err != nil {
+		return err
+	}
+
+	if job.NtasksPerNode > 1 || job.Ntasks > job.NodeNumMin {
+		return fmt.Errorf("container jobs support at most 1 task per node (got ntasks=%d, nodes=%d, ntasks-per-node=%d); use --nodes (-N) to run across multiple nodes",
+			job.Ntasks, job.NodeNumMin, job.NtasksPerNode)
+	}
+	if job.NtasksPerNode == 0 {
+		job.NtasksPerNode = 1
 	}
 
 	// Validate image specification
@@ -831,6 +845,14 @@ func validateContainerStep(step *protos.StepToCtld) error {
 
 	if step.Type != protos.JobType_Container {
 		return fmt.Errorf("step type must be Container")
+	}
+
+	if step.NtasksPerNode > 1 || step.Ntasks > step.NodeNum {
+		return fmt.Errorf("container steps support at most 1 task per node (got ntasks=%d, nodes=%d, ntasks-per-node=%d)",
+			step.Ntasks, step.NodeNum, step.NtasksPerNode)
+	}
+	if step.NtasksPerNode == 0 {
+		step.NtasksPerNode = 1
 	}
 
 	containerMeta := step.ContainerMeta

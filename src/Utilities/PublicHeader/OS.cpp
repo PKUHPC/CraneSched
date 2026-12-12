@@ -379,32 +379,47 @@ bool CreateFoldersForFileEx(const std::filesystem::path& file_path, uid_t owner,
   namespace fs = std::filesystem;
 
   try {
-    fs::path dir_path = file_path;
-    dir_path = dir_path.parent_path();
+    fs::path dir_path = file_path.parent_path();
 
     fs::path current_dir;
     for (const auto& part : dir_path) {
+      if (part.empty()) continue;
       current_dir /= part;
-      if (fs::exists(current_dir)) {
-        if (!fs::is_directory(current_dir)) {
-          CRANE_WARN("Path {} exists but not a directory", current_dir);
+      if (current_dir == current_dir.root_path() || part == ".") continue;
+
+      if (mkdir(current_dir.c_str(), permissions) == 0) {
+        int fd = open(current_dir.c_str(),
+                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd == -1) {
+          const int err = errno;
+          CRANE_ERROR("Failed to open created directory {}: {}",
+                      current_dir.c_str(),
+                      std::generic_category().message(err));
+          return false;
+        }
+        absl::Cleanup close_fd = [fd] { close(fd); };
+        if (fchown(fd, owner, group) != 0) {
+          const int err = errno;
+          CRANE_ERROR("Failed to change ownership of directory {}: {}",
+                      current_dir.c_str(),
+                      std::generic_category().message(err));
           return false;
         }
         continue;
       }
-      // FIXME: potential TOCTOU + symlink attack: create a symlink after the
-      // existence check and before mkdir.
-      if (mkdir(current_dir.c_str(), permissions) != 0) {
-        CRANE_ERROR("Failed to create directory {}: {}", current_dir.c_str(),
-                    strerror(errno));
-        return false;
-      }
 
-      if (chown(current_dir.c_str(), owner, group) != 0) {
-        CRANE_ERROR("Failed to change ownership of directory {}: {}",
-                    current_dir.c_str(), strerror(errno));
+      const int mkdir_errno = errno;
+      std::error_code ec;
+      if (fs::is_directory(current_dir, ec) && !ec) {
+        continue;
+      }
+      if (mkdir_errno == EEXIST) {
+        CRANE_WARN("Path {} exists but not a directory", current_dir);
         return false;
       }
+      CRANE_ERROR("Failed to create directory {}: {}", current_dir.c_str(),
+                  std::generic_category().message(mkdir_errno));
+      return false;
     }
   } catch (const std::exception& e) {
     CRANE_ERROR("Failed to create folder for {}: {}", file_path.c_str(),
