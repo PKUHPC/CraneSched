@@ -79,7 +79,8 @@ constexpr int kMaxHealthCheckWaitTimeMs = 60000;
 
 inline const char* const kDefaultHost = "0.0.0.0";
 
-// CRI-managed steps (daemon pod / container step) only carry one task.
+// Daemon pod steps use a fixed local task id; container steps use their global
+// task_id assigned by CraneCtld.
 constexpr task_id_t kCriStepTaskId = 0;
 constexpr step_id_t kDaemonStepId = 0;
 constexpr step_id_t kPrimaryStepId = 1;

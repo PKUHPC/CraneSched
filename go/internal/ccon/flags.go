@@ -165,7 +165,7 @@ func (f *Flags) InitializeCraneFlags() {
 	f.flagSetCrane.StringVarP(&f.Crane.Account, "account", "A", "", "Account used for the job")
 	f.flagSetCrane.StringVarP(&f.Crane.Qos, "qos", "q", "", "QoS used for the job")
 	f.flagSetCrane.Uint32VarP(&f.Crane.Nodes, "nodes", "N", 1, "Number of nodes requested")
-	f.flagSetCrane.Uint32Var(&f.Crane.NtasksPerNode, "ntasks-per-node", 0, "Maximum number of tasks per node (default: unlimited)")
+	f.flagSetCrane.Uint32Var(&f.Crane.NtasksPerNode, "ntasks-per-node", 0, "Maximum number of tasks per node (at most 1 for container jobs/steps)")
 	f.flagSetCrane.Uint32VarP(&f.Crane.Ntasks, "ntasks", "n", 1, "Total number of tasks")
 	f.flagSetCrane.StringVarP(&f.Crane.Excludes, "exclude", "x", "", "Exclude specific nodes from allocating (comma-separated list or hostlist expression)")
 	f.flagSetCrane.StringVarP(&f.Crane.Reservation, "reservation", "r", "", "Use reserved resources")

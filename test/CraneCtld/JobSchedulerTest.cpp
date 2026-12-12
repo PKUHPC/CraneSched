@@ -11,7 +11,6 @@
 #include <utility>
 #include <vector>
 
-#include "Account/AccountManager.h"
 #include "Accounting/AccountMetaContainer.h"
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
@@ -1513,6 +1512,12 @@ class AccountMetaWallTimeTest : public ::testing::Test {
     return *g_job_scheduler->m_running_job_map_.at(id);
   }
 
+  static CraneExpectedRich<CranedId> ResolveExecTarget(
+      const crane::grpc::ExecInContainerStepRequest& req,
+      const std::function<bool(uint32_t, const std::string&)>& has_perm) {
+    return g_job_scheduler->ResolveExecInContainerStepTarget_(req, has_perm);
+  }
+
   std::filesystem::path db_dir_;
 };
 
@@ -1656,12 +1661,6 @@ TEST_F(AccountMetaWallTimeTest,
 
 TEST_F(AccountMetaWallTimeTest,
        ExecInContainerStepAllowsStdinAndTtyOnDetachedContainer) {
-  auto old_account_mgr = std::move(g_account_manager);
-  g_account_manager = std::make_unique<AccountManager>();
-  absl::Cleanup restore = [&] {
-    g_account_manager = std::move(old_account_mgr);
-  };
-
   auto job = MakeJob(10, absl::Hours(1), cpu_t{2}, 1024);
   job->type = crane::grpc::JobType::Container;
   job->SetStatus(crane::grpc::Running);
@@ -1678,6 +1677,7 @@ TEST_F(AccountMetaWallTimeTest,
   ca->set_stdin(false);
   ca->set_tty(false);
   step->container_meta = ContainerMetaInJob(*ca);
+  auto* step_ptr = step.get();
   job->SetPrimaryStep(std::move(step));
 
   InsertRunningJob(10, std::move(job));
@@ -1696,8 +1696,8 @@ TEST_F(AccountMetaWallTimeTest,
   EXPECT_NE(attach_reply.status().description().find("TTY not enabled"),
             std::string::npos);
 
-  // Exec must NOT reject stdin/tty based on main container creation flags; it
-  // should proceed past IO validation to permission checking.
+  // Exec spawns a new process whose stdin/tty are independent of the main
+  // container's creation flags, so full validation + node resolution succeeds.
   crane::grpc::ExecInContainerStepRequest exec_req;
   exec_req.set_uid(1000);
   exec_req.set_job_id(10);
@@ -1709,8 +1709,25 @@ TEST_F(AccountMetaWallTimeTest,
   exec_req.set_tty(true);
   exec_req.set_stdout(true);
   exec_req.set_stderr(false);
-  auto exec_reply = g_job_scheduler->ExecInContainerStep(exec_req);
-  EXPECT_FALSE(exec_reply.ok());
-  EXPECT_EQ(exec_reply.status().code(), CraneErrCode::ERR_PERMISSION_USER);
+  auto allow_perm = [](uint32_t, const std::string&) { return true; };
+  auto deny_perm = [](uint32_t, const std::string&) { return false; };
+
+  auto resolved = ResolveExecTarget(exec_req, allow_perm);
+  ASSERT_TRUE(resolved.has_value());
+  EXPECT_EQ(resolved.value(), "node0");
+
+  auto denied = ResolveExecTarget(exec_req, deny_perm);
+  ASSERT_FALSE(denied.has_value());
+  EXPECT_EQ(denied.error().code(), CraneErrCode::ERR_PERMISSION_USER);
+
+  // Multi-node exec without an explicit target node reports the exec-specific
+  // error message instead of the attach wording.
+  step_ptr->SetExecutionNodes({"node0", "node1"});
+  auto multi_node = ResolveExecTarget(exec_req, allow_perm);
+  ASSERT_FALSE(multi_node.has_value());
+  EXPECT_EQ(multi_node.error().code(), CraneErrCode::ERR_CRI_MULTIPLE_NODES);
+  EXPECT_NE(multi_node.error().description().find(
+                "Cannot exec in container running on multiple nodes"),
+            std::string::npos);
 }
 }  // namespace Ctld

@@ -2299,14 +2299,16 @@ CraneErrCode ContainerInstance::Kill(int signum) {
   // Fallback finalization: if the CRI runtime no longer delivers a stopped or
   // deleted event after RemoveContainer succeeds, populate a synthetic signal
   // exit and schedule task finalization so cancellation/timeout cannot stall.
+  // Skip re-enqueueing when an exit status was already recorded (for example
+  // during ordinary exit Cleanup()).
   if (!m_final_info_.raw_exit.has_value()) {
     m_final_info_.raw_exit = TaskExitInfo{
         .is_terminated_by_signal = true,
         .value = signum,
     };
-  }
-  if (g_task_mgr != nullptr) {
-    g_task_mgr->FinalizeTaskAsync(task_id);
+    if (g_task_mgr != nullptr) {
+      g_task_mgr->FinalizeTaskAsync(task_id);
+    }
   }
 
   return CraneErrCode::SUCCESS;
@@ -3624,7 +3626,7 @@ void TaskManager::EvExecuteDaemonPodCb_() {
     }
     requested = true;
 
-    // CRI-managed steps only have one task whose id is fixed to kCriStepTaskId.
+    // Daemon pod steps run one local task whose id is fixed to kCriStepTaskId.
     task_id_t task_id = kCriStepTaskId;
     m_step_.AddTaskInstance(task_id,
                             std::make_unique<PodInstance>(&m_step_, task_id));
