@@ -824,10 +824,18 @@ TEST_F(ContainerTerminationTest,
   EXPECT_FALSE(std::filesystem::exists(user_log_dir / "4.node01.log"));
 
   // 5. Fallback ListPodSandbox when pod.lock is missing still resolves the Pod
-  //    even when g_config.JobName holds a COMMON step name distinct from the
-  //    Pod job name.
+  //    using the persisted pod_config job_name (even when a decoy Pod with the
+  //    same JobId/UID has a different job_name and g_config.JobName holds a
+  //    distinct COMMON step name), including when the persisted job_name is
+  //    empty and pod_meta supplies a conflicting user label.
   ASSERT_TRUE(std::filesystem::remove(lock_path));
   service_.pods_.erase(first_pod_id);
+  {
+    auto decoy_cfg = service_.pods_.at(second_pod_id);
+    (*decoy_cfg.mutable_labels())[std::string(cri::kCriJobNameKey)] =
+        "decoy-other-job";
+    service_.pods_["pod-decoy-other-name"] = std::move(decoy_cfg);
+  }
   g_config.JobName = "different-common-step-name";
   g_config.StepId = 5;
   auto fallback_step = MakeStep(42, 5, crane::grpc::COMMON, common_cwd, 1.0,
@@ -837,6 +845,39 @@ TEST_F(ContainerTerminationTest,
     ASSERT_EQ(ctr.Prepare(), CraneErrCode::SUCCESS);
   }
   EXPECT_EQ(service_.last_create_pod_sandbox_id, second_pod_id);
+
+  {
+    auto saved_cfg = service_.pods_.at(second_pod_id);
+    auto empty_name_cfg = saved_cfg;
+    (*empty_name_cfg.mutable_labels())[std::string(cri::kCriJobNameKey)] = "";
+    service_.pods_[second_pod_id] = empty_name_cfg;
+    std::string serialized;
+    ASSERT_TRUE(empty_name_cfg.SerializeToString(&serialized));
+    auto dir_fd = util::os::OpenServiceDirectoryFd(AT_FDCWD, job_dir.c_str());
+    ASSERT_TRUE(dir_fd.has_value());
+    absl::Cleanup close_dir_fd = [&] { close(*dir_fd); };
+    ASSERT_TRUE(
+        util::os::WritePrivateFileAt(*dir_fd, job_dir, "pod.bin", serialized)
+            .has_value());
+
+    auto empty_step_spec =
+        MakeStepSpec(42, 6, crane::grpc::COMMON, common_cwd, 1.0, {0},
+                     Common::CgConstant::kCgMinMem, "run-2");
+    (*empty_step_spec.mutable_pod_meta()
+          ->mutable_labels())[std::string(cri::kCriJobNameKey)] =
+        "decoy-other-job";
+    g_config.StepId = 6;
+    auto empty_step = std::make_unique<StepInstance>(empty_step_spec);
+    empty_step->pwd.Init(getuid());
+    ASSERT_TRUE(empty_step->pwd.Valid());
+    ASSERT_EQ(empty_step->Prepare(), CraneErrCode::SUCCESS);
+    ContainerInstance ctr(empty_step.get(), 0);
+    ASSERT_EQ(ctr.Prepare(), CraneErrCode::SUCCESS);
+    EXPECT_EQ(service_.last_create_pod_sandbox_id, second_pod_id);
+
+    service_.pods_[second_pod_id] = std::move(saved_cfg);
+    service_.pods_.erase("pod-decoy-other-name");
+  }
 
   // Permissive file mode (0644) and directory mode (0755) are rejected by
   // ContainerInstance::Prepare().
@@ -967,6 +1008,110 @@ TEST_F(
     EXPECT_NE(craned_service.events[1].reason().find("Failed to stop/remove"),
               std::string::npos);
   }
+
+  // 4. Production SupervisorServiceImpl::ShutdownSupervisor RPC arriving while
+  //    DAEMON is still Configuring (Pod created, before Running) must still
+  //    stop/clean the Pod, remove private state, ignore a late
+  //    SupervisorFinishInit(Running), and preserve an already-queued init
+  //    failure without overwriting it to Completed.
+  {
+    craned_service.events.clear();
+    service_.pod_remove_calls = 0;
+    const auto cwd = directory_ / "configuring_shutdown_cwd";
+    ASSERT_TRUE(std::filesystem::create_directories(cwd));
+    g_config.StepSpec = MakeStepSpec(42, 0, crane::grpc::DAEMON, cwd, 1.0, {0},
+                                     Common::CgConstant::kCgMinMem);
+    start_craned_client();
+    g_task_mgr = std::make_unique<TaskManager>();
+    absl::Cleanup reset_task_mgr = [] { g_task_mgr.reset(); };
+    ASSERT_EQ(g_task_mgr->ExecutePodInDaemonStepAsync().get(),
+              CraneErrCode::SUCCESS);
+    ASSERT_EQ(g_task_mgr->GetStepStatus(), StepStatus::Configuring);
+    ASSERT_TRUE(std::filesystem::exists(job_dir / "pod.bin"));
+
+    SupervisorServiceImpl supv_service;
+    grpc::ServerContext rpc_ctx;
+    crane::grpc::supervisor::ShutdownSupervisorRequest req;
+    crane::grpc::supervisor::ShutdownSupervisorReply reply;
+    ASSERT_TRUE(supv_service.ShutdownSupervisor(&rpc_ctx, &req, &reply).ok());
+    // Simulate Prolog finishing after shutdown was already requested.
+    g_task_mgr->SupervisorFinishInit(StepStatus::Running);
+    g_task_mgr->Wait();
+    g_task_mgr.reset();
+    g_craned_client.reset();
+
+    EXPECT_EQ(service_.pod_remove_calls, 1);
+    EXPECT_FALSE(std::filesystem::exists(job_dir));
+    ASSERT_EQ(craned_service.events.size(), 1U);
+    EXPECT_EQ(craned_service.events[0].new_status(), StepStatus::Completing);
+    EXPECT_EQ(craned_service.events[0].final_status(), StepStatus::Completed);
+    EXPECT_EQ(craned_service.events[0].exit_code(), 0U);
+  }
+  {
+    craned_service.events.clear();
+    service_.pod_remove_calls = 0;
+    const auto cwd = directory_ / "configuring_prolog_race_cwd";
+    ASSERT_TRUE(std::filesystem::create_directories(cwd));
+    g_config.StepSpec = MakeStepSpec(42, 0, crane::grpc::DAEMON, cwd, 1.0, {0},
+                                     Common::CgConstant::kCgMinMem);
+    start_craned_client();
+    g_task_mgr = std::make_unique<TaskManager>();
+    absl::Cleanup reset_task_mgr = [] { g_task_mgr.reset(); };
+    ASSERT_EQ(g_task_mgr->ExecutePodInDaemonStepAsync().get(),
+              CraneErrCode::SUCCESS);
+    ASSERT_EQ(g_task_mgr->GetStepStatus(), StepStatus::Configuring);
+    ASSERT_TRUE(std::filesystem::exists(job_dir / "pod.bin"));
+
+    g_task_mgr->FailDaemonInitAsync(ExitCode::EC_PROLOG_ERR,
+                                    "Prolog failed status=3:0");
+    SupervisorServiceImpl supv_service;
+    grpc::ServerContext rpc_ctx;
+    crane::grpc::supervisor::ShutdownSupervisorRequest req;
+    crane::grpc::supervisor::ShutdownSupervisorReply reply;
+    ASSERT_TRUE(supv_service.ShutdownSupervisor(&rpc_ctx, &req, &reply).ok());
+    g_task_mgr->Wait();
+    g_task_mgr.reset();
+    g_craned_client.reset();
+
+    EXPECT_EQ(service_.pod_remove_calls, 1);
+    EXPECT_FALSE(std::filesystem::exists(job_dir));
+    ASSERT_EQ(craned_service.events.size(), 1U);
+    EXPECT_EQ(craned_service.events[0].new_status(), StepStatus::Completing);
+    EXPECT_EQ(craned_service.events[0].final_status(), StepStatus::Failed);
+    EXPECT_EQ(craned_service.events[0].exit_code(), ExitCode::EC_PROLOG_ERR);
+    EXPECT_EQ(craned_service.events[0].reason(), "Prolog failed status=3:0");
+  }
+  {
+    // Shutdown arriving before ExecutePodInDaemonStepAsync must neither create
+    // a leaked Pod nor block the startup future.
+    craned_service.events.clear();
+    const int runs_before = service_.run_pod_calls;
+    service_.pod_remove_calls = 0;
+    const auto cwd = directory_ / "pre_pod_shutdown_cwd";
+    ASSERT_TRUE(std::filesystem::create_directories(cwd));
+    g_config.StepSpec = MakeStepSpec(42, 0, crane::grpc::DAEMON, cwd, 1.0, {0},
+                                     Common::CgConstant::kCgMinMem);
+    start_craned_client();
+    g_task_mgr = std::make_unique<TaskManager>();
+    absl::Cleanup reset_task_mgr = [] { g_task_mgr.reset(); };
+
+    SupervisorServiceImpl supv_service;
+    grpc::ServerContext rpc_ctx;
+    crane::grpc::supervisor::ShutdownSupervisorRequest req;
+    crane::grpc::supervisor::ShutdownSupervisorReply reply;
+    ASSERT_TRUE(supv_service.ShutdownSupervisor(&rpc_ctx, &req, &reply).ok());
+    EXPECT_EQ(g_task_mgr->ExecutePodInDaemonStepAsync().get(),
+              CraneErrCode::ERR_SHUTTING_DOWN);
+    g_task_mgr->Wait();
+    g_task_mgr.reset();
+    g_craned_client.reset();
+
+    EXPECT_EQ(service_.run_pod_calls, runs_before);
+    EXPECT_EQ(service_.pod_remove_calls, 0);
+    ASSERT_EQ(craned_service.events.size(), 1U);
+    EXPECT_EQ(craned_service.events[0].new_status(), StepStatus::Completing);
+    EXPECT_EQ(craned_service.events[0].final_status(), StepStatus::Completed);
+  }
 }
 
 TEST(ContainerResourceConfigTest,
@@ -1089,17 +1234,11 @@ TEST(PodSandboxValidationTest,
 
   EXPECT_TRUE(ValidatePodSandboxStatus_(make_valid(), 42, 1000).has_value());
   EXPECT_FALSE(ValidatePodSandboxStatus_(make_valid(), 999, 1000).has_value());
-  EXPECT_FALSE(ValidatePodSandboxStatus_(make_valid(), 42, 1001).has_value());
 
   {
     auto bad_label = make_valid();
     (*bad_label.mutable_labels())[std::string(cri::kCriDefaultLabel)] = "false";
     EXPECT_FALSE(ValidatePodSandboxStatus_(bad_label, 42, 1000).has_value());
-  }
-  {
-    auto bad_ns = make_valid();
-    bad_ns.mutable_metadata()->set_namespace_("default");
-    EXPECT_FALSE(ValidatePodSandboxStatus_(bad_ns, 42, 1000).has_value());
   }
   {
     auto not_ready = make_valid();

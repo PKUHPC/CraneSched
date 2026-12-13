@@ -14,21 +14,14 @@ target_link_libraries(oom_monitor_test PRIVATE
 target_link_options(oom_monitor_test PRIVATE "LINKER:--wrap=write")
 gtest_discover_tests(oom_monitor_test)
 
-set(task_manager_test_support
-        ../../src/Craned/Supervisor/CranedClient.cpp
-        ../../src/Craned/Supervisor/CforedClient.cpp
-        ../../src/Craned/Supervisor/SupervisorServer.cpp)
 add_executable(task_manager_test
         TaskManagerTest.cpp
         CranedClientTest.cpp
-        ${task_manager_test_support})
+        ${CRANE_SUPERVISOR_TEST_SUPPORT})
 target_link_libraries(task_manager_test
         GTest::gtest
         GTest::gtest_main
-        craned_common
-        Utility_CriClient
-        Utility_BindFs
-        Utility_Pmix)
+        ${CRANE_SUPERVISOR_TEST_LIBS})
 gtest_discover_tests(task_manager_test PROPERTIES TIMEOUT 30)
 
 # Exercise the production completion polling, config parser and shutdown.
@@ -49,9 +42,8 @@ gtest_discover_tests(job_manager_test)
 add_executable(oom_cgroup_integration_test
         OomCgroupIntegrationTest.cpp
         ../../src/Craned/Supervisor/TaskManager.cpp
-        ${task_manager_test_support})
+        ${CRANE_SUPERVISOR_TEST_SUPPORT})
 target_link_libraries(oom_cgroup_integration_test PRIVATE
-        GTest::gtest GTest::gtest_main
-        craned_common Utility_CriClient Utility_BindFs Utility_Pmix)
+        GTest::gtest GTest::gtest_main ${CRANE_SUPERVISOR_TEST_LIBS})
 gtest_discover_tests(oom_cgroup_integration_test
         PROPERTIES LABELS "kernel" RUN_SERIAL TRUE TIMEOUT 40)

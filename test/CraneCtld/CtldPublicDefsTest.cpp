@@ -2170,6 +2170,9 @@ TEST_F(StepLifecycleTest,
                               TimestampAt(802), &ctx);
     primary->StepStatusChange(crane::grpc::Completing, 0, "", "node-a",
                               TimestampAt(803), &ctx);
+    // Normal partial node completion without failure keeps admission open.
+    EXPECT_EQ(primary->Status(), crane::grpc::JobStatus::Running);
+    EXPECT_TRUE(job.IsAcceptingNewSteps());
     primary->StepStatusChange(crane::grpc::Completing, 0, "", "node-b",
                               TimestampAt(803), &ctx);
     EXPECT_EQ(primary->Status(), crane::grpc::JobStatus::Completing);
@@ -2188,6 +2191,67 @@ TEST_F(StepLifecycleTest,
                               TimestampAt(804), &ctx);
     EXPECT_EQ(job.GetStep(late_during_primary_completing->StepId()), nullptr);
     EXPECT_EQ(late_during_primary_completing->Status(), crane::grpc::Cancelled);
+  }
+
+  // 2a-bis. Recorded terminal failure on PRIMARY (while aggregate status is
+  //         still Running) and recorded failure on Configuring DAEMON both
+  //         close admission and hold Pending steps without waiting for all
+  //         nodes to enter Completing.
+  {
+    const std::vector<CranedId> nodes{"node-a", "node-b"};
+    Ctld::JobInCtld job;
+    init_container_job(job, 75, nodes);
+    job.SetDaemonStep(MakeDaemonStep(&job, nodes));
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(job.DaemonStep()
+                     ->StepStatusChange(crane::grpc::JobStatus::Running, 0U, "",
+                                        "node-a", TimestampAt(804), &ctx)
+                     .has_value());
+    ASSERT_FALSE(job.DaemonStep()
+                     ->StepStatusChange(crane::grpc::JobStatus::Running, 0U, "",
+                                        "node-b", TimestampAt(804), &ctx)
+                     .has_value());
+    auto* primary = job.PrimaryStep();
+    ASSERT_NE(primary, nullptr);
+    primary->StepStatusChange(crane::grpc::Starting, 0, "", "node-a",
+                              TimestampAt(805), &ctx);
+    primary->StepStatusChange(crane::grpc::Starting, 0, "", "node-b",
+                              TimestampAt(805), &ctx);
+    ASSERT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Failed, 1U,
+                                        "node-a failed", "node-a",
+                                        TimestampAt(806), &ctx)
+                     .has_value());
+    EXPECT_EQ(primary->Status(), crane::grpc::JobStatus::Running);
+    EXPECT_EQ(primary->PendingFinalStatus(), crane::grpc::JobStatus::Failed);
+    EXPECT_FALSE(job.IsAcceptingNewSteps());
+
+    auto* held_on_primary_fail = queue_step(job, crane::grpc::Container);
+    std::vector<Ctld::CommonStepInCtld*> scheduled;
+    EXPECT_EQ(job.SchedulePendingSteps(&scheduled), 0U);
+    EXPECT_TRUE(scheduled.empty());
+    EXPECT_EQ(held_on_primary_fail->Status(), crane::grpc::Pending);
+  }
+  {
+    const std::vector<CranedId> nodes{"node-a"};
+    Ctld::JobInCtld job;
+    init_container_job(job, 76, nodes);
+    auto daemon = MakeDaemonStep(&job, nodes);
+    daemon->SetCtldPrologPending(true);
+    job.SetDaemonStep(std::move(daemon));
+    EXPECT_TRUE(job.IsAcceptingNewSteps());
+
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(job.DaemonStep()
+                     ->StepStatusChange(
+                         crane::grpc::JobStatus::Failed,
+                         ExitCode::EC_PROLOG_ERR, "ctld prolog failed",
+                         kCtldPrologInternalNodeIndex, TimestampAt(807), &ctx)
+                     .has_value());
+    EXPECT_EQ(job.DaemonStep()->Status(), crane::grpc::JobStatus::Configuring);
+    EXPECT_EQ(job.DaemonStep()->PendingFinalStatus(),
+              crane::grpc::JobStatus::Failed);
+    EXPECT_FALSE(job.IsAcceptingNewSteps());
   }
 
   // 2b. Dual-node DAEMON where only node-a enters Completing keeps aggregate
@@ -2285,7 +2349,10 @@ TEST_F(StepLifecycleTest,
     std::vector<Ctld::CommonStepInCtld*> scheduled;
     EXPECT_EQ(job.SchedulePendingSteps(&scheduled), 0U);
     EXPECT_TRUE(scheduled.empty());
-    if (cancel) job.SetCancelRequested(true);
+    if (cancel) {
+      job.SetCancelRequested(true);
+      EXPECT_FALSE(job.IsAcceptingNewSteps());
+    }
 
     Ctld::StepStatusChangeContext ctx;
     auto* daemon_step = job.DaemonStep();

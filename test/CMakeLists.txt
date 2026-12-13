@@ -1,3 +1,15 @@
+set(CRANE_SUPERVISOR_TEST_SUPPORT
+    ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor/CranedClient.cpp
+    ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor/CforedClient.cpp
+    ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor/SupervisorServer.cpp
+)
+set(CRANE_SUPERVISOR_TEST_LIBS
+    craned_common
+    Utility_CriClient
+    Utility_BindFs
+    Utility_Pmix
+)
+
 add_subdirectory(Container)
 add_subdirectory(CraneCtld)
 add_subdirectory(Craned)

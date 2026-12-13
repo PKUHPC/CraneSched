@@ -1806,9 +1806,14 @@ bool JobInCtld::IsAllocationCleaningUp() const {
 }
 
 bool JobInCtld::IsAcceptingNewSteps() const {
-  if (IsAllocationCleaningUp()) return false;
+  if (IsAllocationCleaningUp() || CancelRequested()) return false;
+  if (const auto* primary = PrimaryStep();
+      primary != nullptr && primary->PendingFinalStatus().has_value()) {
+    return false;
+  }
   const auto* daemon = DaemonStep();
   return daemon == nullptr || (!daemon->HasCompletingNodes() &&
+                               !daemon->PendingFinalStatus().has_value() &&
                                !IsFinishedStepStatus(daemon->Status()));
 }
 

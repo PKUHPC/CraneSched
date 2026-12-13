@@ -2651,7 +2651,7 @@ CraneErrCode ContainerInstance::LoadPodSandboxInfo_(
         {std::string(kCriUidKey),
          std::to_string(m_parent_step_inst_->pwd.Uid())}};
     if (auto it = m_pod_config_.labels().find(std::string(kCriJobNameKey));
-        it != m_pod_config_.labels().end() && !it->second.empty()) {
+        it != m_pod_config_.labels().end()) {
       label_selector.emplace(std::string(kCriJobNameKey), it->second);
     }
 
@@ -3549,6 +3549,10 @@ TaskManager::TaskManager()
       CRANE_ERROR("Failed to start the idle event in TaskManager loop.");
     }
     m_uvw_loop_->run();
+    ExecuteStepElem pending_exec;
+    while (m_grpc_execute_step_queue_.try_dequeue(pending_exec)) {
+      pending_exec.ok_prom.set_value(CraneErrCode::ERR_SHUTTING_DOWN);
+    }
   });
 }
 
@@ -3590,6 +3594,14 @@ TaskManager::~TaskManager() {
 }
 
 void TaskManager::SupervisorFinishInit(StepStatus status) {
+  if (m_step_.IsDaemon() && (m_allow_daemon_shutdown_.load() ||
+                             m_step_.GetStatus() != StepStatus::Configuring)) {
+    CRANE_DEBUG(
+        "[Step #{}.{}] Skipping SupervisorFinishInit({}) because daemon "
+        "shutdown is already in progress (status: {}).",
+        g_config.JobId, g_config.StepId, status, m_step_.GetStatus());
+    return;
+  }
   m_step_.GotNewStatus(status);
   g_craned_client->StepStatusChangeAsync(status, 0, std::nullopt);
 }
@@ -3830,6 +3842,13 @@ void TaskManager::EvExecuteDaemonPodCb_() {
   auto err = CraneErrCode::SUCCESS;
 
   while (m_grpc_execute_step_queue_.try_dequeue(ev)) {
+    if (m_allow_daemon_shutdown_.load()) {
+      CRANE_INFO("Daemon step #{}.{} already shutting down; skip pod creation.",
+                 g_config.JobId, g_config.StepId);
+      ev.ok_prom.set_value(CraneErrCode::ERR_SHUTTING_DOWN);
+      continue;
+    }
+
     // This should never happen.
     if (m_daemon_pod_executed_) {
       CRANE_ERROR(
@@ -3893,8 +3912,20 @@ std::future<CraneErrCode> TaskManager::ExecutePodInDaemonStepAsync() {
   std::promise<CraneErrCode> ok_promise;
   std::future ok_future = ok_promise.get_future();
 
+  if (m_supervisor_exit_.load() || m_allow_daemon_shutdown_.load()) {
+    ok_promise.set_value(CraneErrCode::ERR_SHUTTING_DOWN);
+    return ok_future;
+  }
+
   auto elem = ExecuteStepElem{.ok_prom = std::move(ok_promise)};
   m_grpc_execute_step_queue_.enqueue(std::move(elem));
+  if (m_supervisor_exit_.load()) {
+    ExecuteStepElem pending_exec;
+    while (m_grpc_execute_step_queue_.try_dequeue(pending_exec)) {
+      pending_exec.ok_prom.set_value(CraneErrCode::ERR_SHUTTING_DOWN);
+    }
+    return ok_future;
+  }
   m_execute_daemon_pod_async_handle_->send();
 
   return ok_future;
@@ -3979,6 +4010,8 @@ std::future<CraneErrCode> TaskManager::MigrateSshProcToCgroupAsync(pid_t pid) {
 }
 
 void TaskManager::EvShutdownSupervisorCb_() {
+  if (m_supervisor_exit_.load()) return;
+
   std::tuple<crane::grpc::JobStatus, uint32_t, std::string> final_status;
   bool got_final_status = false;
   do {
@@ -4331,70 +4364,68 @@ void TaskManager::EvCleanTerminateDaemonPodQueueCb_() {
       continue;
     }
 
-    auto status = m_step_.GetStatus();
-    if (elem.init_failure) {
-      if (status == StepStatus::Completing || IsFinishedStepStatus(status)) {
-        continue;
-      }
-      auto* task = m_step_.GetTaskInstance(kCriStepTaskId);
-      if (task == nullptr) {
-        ShutdownSupervisorAsync(StepStatus::Failed, elem.exit_code,
-                                elem.reason);
-        continue;
-      }
-      auto* final_info = task->GetFinalInfo();
-      final_info->cause = TaskFinalizeCause::DAEMON_PROLOG_FAILED;
-      final_info->reason = elem.reason;
-      if (auto err = task->Kill(SIGTERM); err != CraneErrCode::SUCCESS) {
-        CRANE_ERROR(
-            "Failed to stop/remove daemon pod #{}.{} after init failure: {} "
-            "({})",
-            g_config.JobId, g_config.StepId, CraneErrStr(err),
-            static_cast<int>(err));
-      }
-      FinalizeTaskAsync(kCriStepTaskId);
-      continue;
-    }
-
-    if (status != StepStatus::Running) {
+    const auto status = m_step_.GetStatus();
+    if (status == StepStatus::Completing || IsFinishedStepStatus(status)) {
+      if (elem.init_failure) continue;
       CRANE_DEBUG(
-          "Daemon pod step #{}.{} is no longer running (status: {}), "
+          "Daemon pod step #{}.{} is already finishing (status: {}), "
           "shutting down supervisor directly.",
           g_config.JobId, g_config.StepId, status);
-
       if (IsFinishedStepStatus(status)) {
         ShutdownSupervisorAsync(status);
-      } else if (status == StepStatus::Completing) {
+      } else {
         const auto& final_status = m_step_.final_termination_status;
         ShutdownSupervisorAsync(final_status.final_status_on_termination,
                                 final_status.max_exit_code,
                                 final_status.final_reason_on_termination);
-      } else {
-        ShutdownSupervisorAsync();
       }
-      continue;
+      return;
     }
 
     auto* task = m_step_.GetTaskInstance(kCriStepTaskId);
     if (task == nullptr) {
-      const std::string desc = "Daemon pod task missing during shutdown";
-      CRANE_ERROR("Failed to shutdown daemon pod #{}.{}: {}", g_config.JobId,
-                  g_config.StepId, desc);
-      ShutdownSupervisorAsync(StepStatus::Failed, ExitCode::EC_RPC_ERR, desc);
-      continue;
+      if (elem.init_failure) {
+        ShutdownSupervisorAsync(StepStatus::Failed, elem.exit_code,
+                                elem.reason);
+      } else if (status == StepStatus::Running) {
+        const std::string desc = "Daemon pod task missing during shutdown";
+        CRANE_ERROR("Failed to shutdown daemon pod #{}.{}: {}", g_config.JobId,
+                    g_config.StepId, desc);
+        ShutdownSupervisorAsync(StepStatus::Failed, ExitCode::EC_RPC_ERR, desc);
+      } else {
+        // Configuring before PodInstance creation (or Container disabled):
+        // no Pod exists yet; exit cleanly.
+        ShutdownSupervisorAsync();
+      }
+      return;
     }
 
     auto* final_info = task->GetFinalInfo();
-    final_info->cause = TaskFinalizeCause::DAEMON_POD_SHUTDOWN_REQUESTED;
-    final_info->reason = "Daemon pod shutdown requested";
+    if (final_info->cause != TaskFinalizeCause::NORMAL) {
+      // Finalization (e.g., pod launch failure, prolog failure, or an earlier
+      // shutdown request) is already in flight; preserve the existing cause and
+      // let EvCleanFinalizingTaskQueueCb_ finish.
+      continue;
+    }
+
+    if (elem.init_failure) {
+      final_info->cause = TaskFinalizeCause::DAEMON_PROLOG_FAILED;
+      final_info->reason = elem.reason;
+    } else {
+      final_info->cause = TaskFinalizeCause::DAEMON_POD_SHUTDOWN_REQUESTED;
+      final_info->reason = "Daemon pod shutdown requested";
+    }
 
     if (auto err = task->Kill(SIGTERM); err != CraneErrCode::SUCCESS) {
-      final_info->cause = TaskFinalizeCause::DAEMON_POD_SHUTDOWN_FAILED;
-      final_info->reason =
-          std::format("Failed to stop/remove daemon pod: {} ({})",
-                      CraneErrStr(err), static_cast<int>(err));
-      CRANE_ERROR("Failed to shutdown daemon pod #{}.{}: {}", g_config.JobId,
-                  g_config.StepId, *final_info->reason);
+      if (!elem.init_failure) {
+        final_info->cause = TaskFinalizeCause::DAEMON_POD_SHUTDOWN_FAILED;
+        final_info->reason =
+            std::format("Failed to stop/remove daemon pod: {} ({})",
+                        CraneErrStr(err), static_cast<int>(err));
+      }
+      CRANE_ERROR("Failed to stop/remove daemon pod #{}.{}: {} ({})",
+                  g_config.JobId, g_config.StepId, CraneErrStr(err),
+                  static_cast<int>(err));
     }
     FinalizeTaskAsync(kCriStepTaskId);
   }

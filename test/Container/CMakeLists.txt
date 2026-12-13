@@ -4,16 +4,11 @@ include(GoogleTest)
 add_executable(container_test
         ContainerTaskTest.cpp
         CriClientTest.cpp
-        ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor/CranedClient.cpp
-        ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor/CforedClient.cpp
-        ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor/SupervisorServer.cpp)
+        ${CRANE_SUPERVISOR_TEST_SUPPORT})
 target_include_directories(container_test PRIVATE
         ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor)
 target_link_libraries(container_test PRIVATE
         GTest::gtest
         GTest::gtest_main
-        craned_common
-        Utility_CriClient
-        Utility_BindFs
-        Utility_Pmix)
+        ${CRANE_SUPERVISOR_TEST_LIBS})
 gtest_discover_tests(container_test PROPERTIES TIMEOUT 15)

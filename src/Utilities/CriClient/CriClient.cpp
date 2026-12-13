@@ -212,12 +212,9 @@ std::string NormalizeRuntimeName(std::string_view runtime_name) {
   return absl::AsciiStrToLower(absl::StripAsciiWhitespace(runtime_name));
 }
 
-}  // namespace
-
-CraneExpectedRich<void> CriClient::CheckRuntimeVersion(
-    std::string_view runtime_name, std::string_view version) {
-  const std::string normalized_name = NormalizeRuntimeName(runtime_name);
-
+CraneExpectedRich<void> CheckNormalizedRuntimeVersion(
+    std::string_view runtime_name, std::string_view normalized_name,
+    std::string_view version) {
   uint32_t min_major = 0;
   uint32_t min_minor = 0;
   std::string_view requirement_desc;
@@ -241,7 +238,7 @@ CraneExpectedRich<void> CriClient::CheckRuntimeVersion(
             kCriMinCrioMajor, kCriMinCrioMinor)));
   }
 
-  auto parsed = ParseRuntimeVersionMajorMinor(version);
+  auto parsed = CriClient::ParseRuntimeVersionMajorMinor(version);
   if (!parsed.has_value()) {
     return std::unexpected(FormatRichErr(
         CraneErrCode::ERR_CRI_GENERIC,
@@ -262,6 +259,14 @@ CraneExpectedRich<void> CriClient::CheckRuntimeVersion(
   }
 
   return {};
+}
+
+}  // namespace
+
+CraneExpectedRich<void> CriClient::CheckRuntimeVersion(
+    std::string_view runtime_name, std::string_view version) {
+  return CheckNormalizedRuntimeVersion(
+      runtime_name, NormalizeRuntimeName(runtime_name), version);
 }
 
 CraneExpectedRich<api::CgroupDriver> CriClient::GetCgroupDriver() const {
@@ -344,12 +349,15 @@ CraneExpectedRich<void> CriClient::CheckRuntimeCompatibility() const {
              runtime_version->runtime_name(),
              runtime_version->runtime_version(),
              runtime_version->runtime_api_version());
-  if (auto ver_ok = CheckRuntimeVersion(runtime_version->runtime_name(),
-                                        runtime_version->runtime_version());
+  const std::string normalized_name =
+      NormalizeRuntimeName(runtime_version->runtime_name());
+  if (auto ver_ok = CheckNormalizedRuntimeVersion(
+          runtime_version->runtime_name(), normalized_name,
+          runtime_version->runtime_version());
       !ver_ok.has_value()) {
     return std::unexpected(ver_ok.error());
   }
-  if (NormalizeRuntimeName(runtime_version->runtime_name()) == "cri-o") {
+  if (normalized_name == "cri-o") {
     CRANE_WARN(
         "CRI-O support is experimental; ensure cgroup_manager = \"cgroupfs\" "
         "and conmon_cgroup = \"pod\" are configured.");

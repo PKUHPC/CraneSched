@@ -1572,11 +1572,7 @@ class InteractiveStepCompletionTest : public ::testing::Test {
       return service.SubmitContainerStep(&context, &request, &reply);
     });
     loop->run();
-    const auto call_status = call.wait_for(std::chrono::seconds(5));
-    EXPECT_EQ(call_status, std::future_status::ready);
-    if (call_status == std::future_status::ready) {
-      EXPECT_TRUE(call.get().ok());
-    }
+    EXPECT_TRUE(call.get().ok());
     return reply;
   }
 
