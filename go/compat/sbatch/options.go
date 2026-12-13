@@ -63,7 +63,7 @@ func truth(env map[string]string, key string) bool {
 	return exists && (v == "" || strings.EqualFold(v, "yes") || n != 0)
 }
 
-func applyEnvironment(o options, env map[string]string, validate func(name, value string) error) error {
+func applyEnvironment(o options, env map[string]string, validate func(name, value string) error, onSet func(name string)) error {
 	// Only variables accepted by sbatch participate. In particular SBATCH_NTASKS
 	// and SBATCH_NODES are not substitutes for their command-line options.
 	aliases := map[string]string{"acctg-freq": "ACCTG_FREQ", "array": "ARRAY_INX", "bb": "BURST_BUFFER", "cpu-freq": "CPU_FREQ_REQ", "mem": "MEM_PER_NODE", "switches": "REQ_SWITCH", "time": "TIMELIMIT", "segment": "SEGMENT_SIZE", "verbose": "DEBUG"}
@@ -97,6 +97,9 @@ func applyEnvironment(o options, env map[string]string, validate func(name, valu
 			return err
 		}
 		o.set(name, v)
+		if onSet != nil {
+			onSet(name)
+		}
 	}
 	if v, ok := env["SLURM_CLUSTERS"]; ok {
 		if err := validate("clusters", v); err != nil {

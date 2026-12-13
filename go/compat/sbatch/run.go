@@ -138,16 +138,21 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 	if rest := scr.Operands(); len(rest) != 0 {
 		return fail(invalidOption("Invalid directive found in batch script: %s", rest[0]))
 	}
-	// A script directive counts as an explicit option, even when memory
-	// environment variables are also present. Different explicit memory
-	// units conflict; an explicit unit suppresses other environment units.
-	explicitMemory := map[string]bool{}
+	// Match Slurm _validate_memory_options: each memory option tracks its final
+	// source (script/CLI vs environment). If an environment variable overrides a
+	// script directive for the same memory option, that option is now from the
+	// environment and does not conflict with a different CLI memory option.
+	memoryFromEnv := map[string]bool{}
 	for _, name := range memoryOptions {
 		if chosen.has(name) {
-			explicitMemory[name] = true
+			memoryFromEnv[name] = false
 		}
 	}
-	if err := applyEnvironment(chosen, env, validate); err != nil {
+	if err := applyEnvironment(chosen, env, validate, func(name string) {
+		if slices.Contains(memoryOptions, name) {
+			memoryFromEnv[name] = true
+		}
+	}); err != nil {
 		return fail(err)
 	}
 	for _, opt := range flags {
@@ -156,11 +161,17 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 		}
 		chosen.set(opt.Name, opt.Value)
 		if slices.Contains(memoryOptions, opt.Name) {
-			explicitMemory[opt.Name] = true
+			memoryFromEnv[opt.Name] = false
 		}
 	}
 	if chosen.has("verbose") && chosen.has("quiet") {
 		return fail(fmt.Errorf("don't specify both --verbose (-v) and --quiet (-Q)"))
+	}
+	explicitMemory := map[string]bool{}
+	for _, name := range memoryOptions {
+		if chosen.has(name) && !memoryFromEnv[name] {
+			explicitMemory[name] = true
+		}
 	}
 	if len(explicitMemory) > 1 {
 		return fail(&cliError{1, "sbatch: fatal: --mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive."})

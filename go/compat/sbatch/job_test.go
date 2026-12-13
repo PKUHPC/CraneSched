@@ -64,6 +64,21 @@ func TestBatchPathKeepsEscapedTokens(t *testing.T) {
 	if lit, err := batchPath("\\%j.out", "/work/run%j"); err != nil || lit != "/work/run%j/\\%j.out" {
 		t.Fatalf("literal path=%q error=%v", lit, err)
 	}
+	if escAbs, err := batchPath("/logs/alias/\\%x/../out", "/work"); err != nil || escAbs != "/logs/alias/\\%x/../out" {
+		t.Fatalf("escaped abs parent path=%q error=%v", escAbs, err)
+	}
+	if escRel, err := batchPath("\\%x/../out", "/work"); err != nil || escRel != "/work/\\%x/../out" {
+		t.Fatalf("escaped rel parent path=%q error=%v", escRel, err)
+	}
+	if escRoot, err := batchPath("\\%j.out", "/"); err != nil || escRoot != "/\\%j.out" {
+		t.Fatalf("escaped root cwd path=%q error=%v", escRoot, err)
+	}
+	if relDotDot, err := batchPath("%x/../out", "/work"); err != nil || relDotDot != "%x/../out" {
+		t.Fatalf("relative parent path=%q error=%v", relDotDot, err)
+	}
+	if absDotDot, err := batchPath("/logs/%x/../out", "/work"); err != nil || absDotDot != "/logs/%x/../out" {
+		t.Fatalf("absolute parent path=%q error=%v", absDotDot, err)
+	}
 	if _, err := batchPath("%S.out", "/work"); err == nil {
 		t.Fatal("expected SLUID capability diagnostic")
 	}
@@ -114,21 +129,25 @@ func TestCompatOptionsAndMappings(t *testing.T) {
 		}
 	})
 
-	t.Run("io_none_and_same_path_dedup", func(t *testing.T) {
+	t.Run("io_none_and_same_path_preserved", func(t *testing.T) {
 		j, err := buildJob(s, options{"input": "none", "output": "NONE", "error": "None"}, map[string]string{}, dir, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if j.IoMeta.InputFilePattern != "/dev/null" || j.IoMeta.OutputFilePattern != "/dev/null" || j.IoMeta.ErrorFilePattern != "" {
+		if j.IoMeta.InputFilePattern != "/dev/null" || j.IoMeta.OutputFilePattern != "/dev/null" || j.IoMeta.ErrorFilePattern != "/dev/null" {
 			t.Fatalf("io=%+v", j.IoMeta)
 		}
 		j2, err := buildJob(s, options{"output": "./none"}, map[string]string{}, dir, nil)
-		if err != nil || j2.IoMeta.OutputFilePattern != "none" {
+		if err != nil || j2.IoMeta.OutputFilePattern != "./none" {
 			t.Fatalf("io=%+v err=%v", j2.IoMeta, err)
 		}
 		j3, err := buildJob(s, options{"output": "combined.log", "error": "combined.log", "open-mode": "truncate"}, map[string]string{}, dir, nil)
-		if err != nil || j3.IoMeta.OutputFilePattern != "combined.log" || j3.IoMeta.ErrorFilePattern != "" {
-			t.Fatalf("same-path dedup failed: io=%+v err=%v", j3.IoMeta, err)
+		if err != nil || j3.IoMeta.OutputFilePattern != "combined.log" || j3.IoMeta.ErrorFilePattern != "combined.log" {
+			t.Fatalf("explicit same-path stderr should be preserved for queries: io=%+v err=%v", j3.IoMeta, err)
+		}
+		jSlash, err := buildJob(s, options{"job-name": "a/b", "output": "%x/../out"}, map[string]string{}, dir, nil)
+		if err != nil || jSlash.Name != "a/b" || jSlash.IoMeta.OutputFilePattern != "%x/../out" {
+			t.Fatalf("slash job-name parent traversal collapsed prematurely: name=%q io=%+v err=%v", jSlash.Name, jSlash.IoMeta, err)
 		}
 		j4, err := buildJob(s, options{"chdir": filepath.Join(dir, "run%j"), "input": "in.dat", "output": "out.log", "error": "err.log"}, map[string]string{}, dir, nil)
 		if err != nil || j4.Cwd != filepath.Join(dir, "run%j") || j4.IoMeta.InputFilePattern != "in.dat" || j4.IoMeta.OutputFilePattern != "out.log" || j4.IoMeta.ErrorFilePattern != "err.log" {
@@ -195,12 +214,32 @@ func TestCompatOptionsAndMappings(t *testing.T) {
 			t.Fatal(err)
 		}
 		jAnnotated, err := buildJob(s, options{"nodefile": annotatedHosts}, map[string]string{}, dir, nil)
-		if err != nil || jAnnotated.Nodelist != "h1,h2,h1,node1,node3,node5,node6" || jAnnotated.NodeNumMin != 6 || jAnnotated.NodeNumMax != 6 {
+		if err != nil || jAnnotated.Nodelist != "h1,h2,node1,node3,node5,node6" || jAnnotated.NodeNumMin != 6 || jAnnotated.NodeNumMax != 6 {
 			t.Fatalf("annotated hostfile failed: nodelist=%q min=%d max=%d err=%v", jAnnotated.Nodelist, jAnnotated.NodeNumMin, jAnnotated.NodeNumMax, err)
 		}
 		jNodelistAnnotated, err := buildJob(s, options{"nodelist": "./annotated-hosts"}, map[string]string{}, dir, nil)
 		if err != nil || jNodelistAnnotated.Nodelist != jAnnotated.Nodelist || jNodelistAnnotated.NodeNumMin != 6 {
 			t.Fatalf("annotated nodelist file failed: nodelist=%q min=%d err=%v", jNodelistAnnotated.Nodelist, jNodelistAnnotated.NodeNumMin, err)
+		}
+		dupCartesian := "n[1,1,1,1,1,1,1,1,1,1]m[1,1,1,1,1,1,1,1,1,1]k[1,1,1,1,1,1,1,1,1,1]p[1,1,1,1,1,1,1,1,1,1]q[1,1,1,1,1,1,1,1,1,1]"
+		if _, err := buildJob(s, options{"nodelist": dupCartesian}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted duplicate cartesian explosion in --nodelist")
+		}
+		dupHostFile := filepath.Join(dir, "dup-cartesian-hosts")
+		if err := os.WriteFile(dupHostFile, []byte(dupCartesian+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := buildJob(s, options{"nodefile": dupHostFile}, map[string]string{}, dir, nil); err == nil {
+			t.Fatal("accepted duplicate cartesian explosion in --nodefile")
+		}
+		if _, err := buildJob(s, options{}, map[string]string{"SLURM_HOSTFILE": hostFile}, dir, nil); err == nil || !strings.Contains(err.Error(), "not supported") {
+			t.Fatalf("expected unsupported SLURM_HOSTFILE diagnostic, got %v", err)
+		}
+		if jOverride, err := buildJob(s, options{"nodelist": "n1"}, map[string]string{"SLURM_HOSTFILE": hostFile}, dir, nil); err != nil || jOverride.Nodelist != "n1" {
+			t.Fatalf("explicit --nodelist should override SLURM_HOSTFILE: nodelist=%q err=%v", jOverride.GetNodelist(), err)
+		}
+		if jOverrideFile, err := buildJob(s, options{"nodefile": hostFile}, map[string]string{"SLURM_HOSTFILE": hostFile}, dir, nil); err != nil || jOverrideFile.Nodelist != "h1,h2,h3" {
+			t.Fatalf("explicit --nodefile should override SLURM_HOSTFILE: nodelist=%q err=%v", jOverrideFile.GetNodelist(), err)
 		}
 		if got := stripHostfileComment(`h1\#a # trailing`); got != "h1#a " {
 			t.Fatalf("stripHostfileComment escaped hash = %q, want %q", got, "h1#a ")

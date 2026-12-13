@@ -21,7 +21,7 @@ func readExportFile(spec, cwd string) (map[string]string, error) {
 	var data []byte
 	var err error
 	if fd, convErr := strconv.Atoi(spec); convErr == nil && fd >= 3 {
-		if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFL, 0); errno == 0 {
+		if flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0); errno == 0 && flags&syscall.FD_CLOEXEC == 0 {
 			data, err = readFDFromCurrentOffset(fd)
 			if err != nil {
 				return nil, fmt.Errorf("unable to read --export-file fd %d: %w", fd, err)
@@ -142,8 +142,14 @@ func exportEnv(j *pb.JobToCtld, o options, env map[string]string) error {
 		taskCount := (uint64(j.ArraySpec.End)-uint64(j.ArraySpec.Start))/stride + 1
 		step := 1
 		if _, afterColon, hasColon := strings.Cut(o.get("array"), ":"); hasColon {
-			stepStr, _, _ := strings.Cut(afterColon, "%")
-			if parsed, err := strconv.Atoi(stepStr); err == nil && parsed > 0 {
+			digits := afterColon
+			for i := 0; i < len(afterColon); i++ {
+				if afterColon[i] < '0' || afterColon[i] > '9' {
+					digits = afterColon[:i]
+					break
+				}
+			}
+			if parsed, err := strconv.Atoi(digits); err == nil && parsed > 0 {
 				step = parsed
 			}
 		}

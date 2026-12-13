@@ -99,6 +99,11 @@ func TestExportFileModesAndFD(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
+		// Go opens files with O_CLOEXEC; clear FD_CLOEXEC to emulate an
+		// inherited descriptor from a parent shell redirection.
+		if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_SETFD, 0); errno != 0 {
+			t.Fatalf("clear FD_CLOEXEC: %v", errno)
+		}
 		prefix := "SKIP=before\x00"
 		if _, err := f.WriteString(prefix + "KEPT=after\x00"); err != nil {
 			t.Fatal(err)
@@ -115,6 +120,35 @@ func TestExportFileModesAndFD(t *testing.T) {
 		}
 	})
 
+	t.Run("cloexec_fd_falls_back_to_numeric_filename", func(t *testing.T) {
+		f, err := os.CreateTemp(dir, "cloexec-fd-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString("FROM_CLOEXEC_FD=wrong\x00"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Seek(0, 0); err != nil {
+			t.Fatal(err)
+		}
+		flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_GETFD, 0)
+		if errno != 0 || flags&syscall.FD_CLOEXEC == 0 {
+			t.Fatalf("expected Go file descriptor to have FD_CLOEXEC set: flags=%#x errno=%v", flags, errno)
+		}
+		numName := strconv.Itoa(int(f.Fd()))
+		if err := os.WriteFile(filepath.Join(dir, numName), []byte("FROM_NUMERIC_FILE=ok\x00"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		j := &pb.JobToCtld{SubmitDir: dir}
+		if err := exportEnv(j, options{"export-file": numName, "export": "ALL"}, nil); err != nil {
+			t.Fatalf("numeric filename matching CLOEXEC fd %q failed: %v", numName, err)
+		}
+		if j.Env["FROM_NUMERIC_FILE"] != "ok" || j.Env["FROM_CLOEXEC_FD"] != "" {
+			t.Fatalf("expected regular file over CLOEXEC fd, got env=%v", j.Env)
+		}
+	})
+
 	t.Run("array_env_facts", func(t *testing.T) {
 		for _, tc := range []struct {
 			raw                   string
@@ -124,6 +158,8 @@ func TestExportFileModesAndFD(t *testing.T) {
 			{"11,1,11%1", &pb.ArraySpec{Start: 1, End: 11, Stride: new(uint32(10))}, "2", "1", "11", "1"},
 			{"1-5:2", &pb.ArraySpec{Start: 1, End: 5, Stride: new(uint32(2))}, "3", "1", "5", "2"},
 			{"1-6:2", &pb.ArraySpec{Start: 1, End: 6, Stride: new(uint32(2))}, "3", "1", "5", "2"},
+			{"1-5:2,7", &pb.ArraySpec{Start: 1, End: 7, Stride: new(uint32(2))}, "4", "1", "7", "2"},
+			{"1-5:2,7%2", &pb.ArraySpec{Start: 1, End: 7, Stride: new(uint32(2))}, "4", "1", "7", "2"},
 		} {
 			j := &pb.JobToCtld{SubmitDir: dir, ArraySpec: tc.spec}
 			if err := exportEnv(j, options{"array": tc.raw, "export": "NONE"}, nil); err != nil {

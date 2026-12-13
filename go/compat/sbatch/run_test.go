@@ -109,8 +109,11 @@ func TestSubmissionEffects(t *testing.T) {
 		{"CLI and script argv", []string{"-W", "-J", "cli", scriptPath, "", "a b", "--time=5"}, []string{"SBATCH_JOB_NAME=from env"}, 7, "Submitted batch job 97\n", "", "cli"},
 		{"all memory", []string{"--mem=0", "--wrap=:"}, nil, 1, "", "all memory", ""},
 		{"explicit memory overrides environment kind", []string{"--mem=1GB", "--wrap=:"}, []string{"SBATCH_MEM_PER_CPU=2"}, 0, "Submitted batch job 97\n", "", "wrap"},
+		{"env overrides script memory then CLI switches kind", []string{"--mem-per-cpu=1M", scriptPath}, []string{"SBATCH_MEM_PER_NODE=64M"}, 0, "Submitted batch job 97\n", "", "from script"},
 		{"explicit memory kinds conflict", []string{"--mem-per-cpu=1M", scriptPath}, nil, 1, "", "mutually exclusive", ""},
 		{"environment memory kinds conflict", []string{"--wrap=:"}, []string{"SBATCH_MEM_PER_NODE=2", "SBATCH_MEM_PER_CPU=8"}, 1, "", "SLURM_MEM_PER_CPU, SLURM_MEM_PER_GPU", ""},
+		{"SLURM_HOSTFILE unsupported without nodelist", []string{"--wrap=:"}, []string{"SLURM_HOSTFILE=hosts"}, 1, "", "not supported", ""},
+		{"SLURM_HOSTFILE ignored when nodelist given", []string{"-w", "n1", "--wrap=:"}, []string{"SLURM_HOSTFILE=hosts"}, 0, "Submitted batch job 97\n", "", "wrap"},
 		{"malformed dependency", []string{"--dependency=afterok:not12", "--wrap=:"}, nil, 1, "", "Batch job submission failed: Job dependency problem", ""},
 		{"invalid prediction dependency", []string{"--test-only", "--dependency=garbage", "--wrap=:"}, nil, 1, "", "allocation failure: Job dependency problem", ""},
 		{"lost response", []string{"-Jlost-response", "--wrap=:"}, nil, 1, "", "could not be confirmed", "lost-response"},
@@ -139,6 +142,9 @@ func TestSubmissionEffects(t *testing.T) {
 				t.Errorf("name=%q", j.Name)
 			}
 			if tc.name == "explicit memory overrides environment kind" && (j.GetMemPerNode() != 1<<30 || j.MemPerCpu != nil) {
+				t.Errorf("memory=%v per cpu=%v", j.MemPerNode, j.MemPerCpu)
+			}
+			if tc.name == "env overrides script memory then CLI switches kind" && (j.GetMemPerCpu() != 1<<20 || j.MemPerNode != nil) {
 				t.Errorf("memory=%v per cpu=%v", j.MemPerNode, j.MemPerCpu)
 			}
 			if tc.name == "CLI and script argv" {

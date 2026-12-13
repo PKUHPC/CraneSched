@@ -316,6 +316,11 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 			}
 		}
 	}
+	if j.Nodelist == "" {
+		if _, ok := env["SLURM_HOSTFILE"]; ok {
+			return nil, unsupported("SLURM_HOSTFILE (arbitrary distribution)")
+		}
+	}
 	if j.Nodelist != "" && !strings.Contains(j.Nodelist, "{") {
 		hl, err := utils.ParseHostList(j.Nodelist)
 		if err != nil {
@@ -328,21 +333,36 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 			limit = int(j.NodeNumMax)
 		}
 		unique := map[string]struct{}{}
-		exceeded := false
+		hosts := make([]string, 0)
+		enumerated := 0
+		exceededEnum := false
+		exceededUnique := false
 		for hostName := range hl.Names() {
-			unique[hostName] = struct{}{}
-			if len(unique) > limit {
-				exceeded = true
+			enumerated++
+			if enumerated > maxNodelistHosts {
+				exceededEnum = true
 				break
 			}
+			if _, seen := unique[hostName]; !seen {
+				unique[hostName] = struct{}{}
+				hosts = append(hosts, hostName)
+				if len(unique) > limit {
+					exceededUnique = true
+					break
+				}
+			}
 		}
-		if exceeded {
+		if exceededEnum {
+			return nil, fmt.Errorf("Invalid node list specified")
+		}
+		if exceededUnique {
 			if boundedByNodes {
 				return nil, o.allocationError("Requested node configuration is not available")
 			}
 			return nil, fmt.Errorf("Invalid node list specified")
 		}
-		if hostCount := uint32(len(unique)); hostCount > 0 {
+		if hostCount := uint32(len(hosts)); hostCount > 0 {
+			j.Nodelist = strings.Join(hosts, ",")
 			if !o.has("nodes") {
 				j.NodeNumMin = hostCount
 				j.NodeNumMax = hostCount
@@ -374,13 +394,6 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 		if j.ArraySpec != nil {
 			j.IoMeta.OutputFilePattern = "slurm-%A_%a.out"
 		}
-	}
-	if j.IoMeta.ErrorFilePattern != "" && j.IoMeta.ErrorFilePattern == j.IoMeta.OutputFilePattern {
-		// Reuse stdout's open file description via dup2 instead of opening a
-		// second independent descriptor that can overwrite earlier writes.
-		// Expanded path matches (such as relative vs absolute or different
-		// format specifiers) are deduplicated post-expansion by csupervisor.
-		j.IoMeta.ErrorFilePattern = ""
 	}
 	if attrs.MailType != "" && attrs.MailUser == "" {
 		u, e := user.Current()
@@ -590,7 +603,10 @@ func batchArray(value string) (*pb.ArraySpec, error) {
 // Translate batch-only format tokens before Craned expands allocation values.
 func batchPath(pattern, cwd string) (string, error) {
 	if strings.Contains(pattern, "\\") {
-		return absolutePath(cwd, pattern), nil
+		if filepath.IsAbs(pattern) || cwd == "" {
+			return pattern, nil
+		}
+		return strings.TrimRight(cwd, "/") + "/" + pattern, nil
 	}
 	var out strings.Builder
 	for i := 0; i < len(pattern); {
@@ -632,9 +648,10 @@ func batchPath(pattern, cwd string) (string, error) {
 			out.WriteString(pattern[start:i])
 		}
 	}
-	// Keep relative patterns relative so Craned and squeue expand tokens before
-	// joining the literal working directory (which itself may contain '%').
-	return filepath.Clean(out.String()), nil
+	// Keep raw path components until Craned and squeue expand tokens and join
+	// the literal working directory (which itself may contain '%', and tokens
+	// such as %x may expand to paths containing '/').
+	return out.String(), nil
 }
 
 // Parse entire selectors before constructing the RPC. A partially matched
