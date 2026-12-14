@@ -62,7 +62,19 @@ func TestOptionScanner(t *testing.T) {
 			if !reflect.DeepEqual(got, tc.want) || diagnostic != tc.err {
 				t.Fatalf("options=%#v error=%q; want %#v %q", got, diagnostic, tc.want, tc.err)
 			}
+			if wantEnd := tc.name == "terminator"; scanner.EndOfOptions() != wantEnd {
+				t.Fatalf("EndOfOptions=%v, want %v", scanner.EndOfOptions(), wantEnd)
+			}
 		})
+	}
+	// "--" consumed as an option value is not an end-of-options terminator.
+	scanner := NewOptionScanner([]string{"-o", "--", ":"}, specs, true)
+	opt, err := scanner.Next()
+	if err != nil || opt.Name != "output" || opt.Value != "--" {
+		t.Fatalf("opt=%#v err=%v", opt, err)
+	}
+	if _, err := scanner.Next(); err != io.EOF || scanner.EndOfOptions() || !reflect.DeepEqual(scanner.Operands(), []string{":"}) {
+		t.Fatalf("err=%v end=%v operands=%#v", err, scanner.EndOfOptions(), scanner.Operands())
 	}
 	// Stop after help without inspecting a later bad flag, even in one cluster.
 	for _, args := range [][]string{{"--help", "--bad"}, {"-hx"}} {

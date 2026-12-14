@@ -120,7 +120,28 @@ func TestSubmissionEffects(t *testing.T) {
 		{"scheduler prediction", []string{"--test-only", "--wrap=:"}, nil, 1, "", "not supported", ""},
 		{"constraint", []string{"-Cfeature", "--wrap=:"}, nil, 1, "", "not supported", ""},
 		{"conflicting script sources", []string{"--wrap=:", scriptPath}, nil, 1, "", "Script arguments not permitted", ""},
+		{"colon in script positional args allowed", []string{scriptPath, "foo", ":", "bar"}, nil, 0, "Submitted batch job 97\n", "", "from script"},
+		{"hetjob colon rejected before script", []string{"-N1", ":", "-N2", scriptPath}, nil, 1, "", "heterogeneous jobs", ""},
+		{"hetjob colon rejected after option value dashdash", []string{"-J", "--", ":", "-N2", scriptPath}, nil, 1, "", "heterogeneous jobs", ""},
+		{"colon after end of options is script path", []string{"--", ":"}, nil, 1, "", "Unable to open file :", ""},
+		{"nodes exceeding tasks warns to stderr and clamps", []string{"-N", "2", "-n", "1", "--wrap=:"}, nil, 0, "Submitted batch job 97\n", "sbatch: warning: can't run 1 processes on 2 nodes, setting nnodes to 1\n", "wrap"},
+		{"nodes exceeding tasks verbose prints effective nodes", []string{"-v", "-N", "2", "-n", "1", "--wrap=:"}, nil, 0, "Submitted batch job 97\n", "sbatch: nodes               : 1\n", "wrap"},
+		{"nodes exceeding tasks suppressed by quiet", []string{"-Q", "-N", "2", "-n", "1", "--wrap=:"}, nil, 0, "", "", "wrap"},
+		{"max nodes exceeding tasks clamps silently", []string{"-N", "1-4", "-n", "2", "--wrap=:"}, nil, 0, "Submitted batch job 97\n", "", "wrap"},
+		{"node range without ntasks unsupported", []string{"-N", "2-4", "--wrap=:"}, nil, 1, "", "not supported", ""},
+		{"node times ntasks-per-node uint32 overflow rejected", []string{"-Q", "-N", "3", "--ntasks-per-node=1431655766", "--wrap=:"}, nil, 255, "", "Numeric argument too large", ""},
+		{"requeue env empty accepted", []string{"--wrap=:"}, []string{"SBATCH_REQUEUE="}, 0, "Submitted batch job 97\n", "", "wrap"},
+		{"requeue env 1 rejected", []string{"--wrap=:"}, []string{"SBATCH_REQUEUE=1"}, 255, "", "Invalid --requeue specification", ""},
+		{"requeue flag 1 rejected", []string{"--requeue=1", "--wrap=:"}, nil, 255, "", "Invalid --requeue specification", ""},
+		{"verbose prints raw io path without clean and maps none", []string{"-v", "-D", "/work", "-o", "%x/../out", "-e", "NONE", "--wrap=:"}, nil, 0, "Submitted batch job 97\n", "sbatch: output              : /work/%x/../out\n", "wrap"},
 		{"env verbose conflicts with CLI quiet", []string{"-Q", "--wrap=:"}, []string{"SBATCH_DEBUG=1"}, 1, "", "don't specify both --verbose (-v) and --quiet (-Q)", ""},
+		{"env verbose leading space conflicts with CLI quiet", []string{"-Q", "--wrap=:"}, []string{"SBATCH_DEBUG= 1"}, 1, "", "don't specify both --verbose (-v) and --quiet (-Q)", ""},
+		{"env verbose reset by first CLI -v", []string{"-v", "--wrap=:"}, []string{"SBATCH_DEBUG=2"}, 0, "Submitted batch job 97\n", "sbatch: verbose             : 1\n", "wrap"},
+		{"env verbose yes rejected even with -V", []string{"-V"}, []string{"SBATCH_DEBUG=yes"}, 1, "", `Invalid numeric value "yes" for --verbose.`, ""},
+		{"env verbose yes rejected", []string{"--wrap=:"}, []string{"SBATCH_DEBUG=yes"}, 1, "", `Invalid numeric value "yes" for --verbose.`, ""},
+		{"env verbose negative rejected", []string{"--wrap=:"}, []string{"SBATCH_DEBUG=-1"}, 1, "", `Invalid numeric value "-1" for --verbose.`, ""},
+		{"env verbose zero allows quiet", []string{"-Q", "--wrap=:"}, []string{"SBATCH_DEBUG=0"}, 0, "", "", "wrap"},
+		{"env verbose empty allows quiet", []string{"-Q", "--wrap=:"}, []string{"SBATCH_DEBUG="}, 0, "", "", "wrap"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out, diag bytes.Buffer
@@ -150,6 +171,26 @@ func TestSubmissionEffects(t *testing.T) {
 			if tc.name == "CLI and script argv" {
 				if args := j.GetBatchMeta().Arguments; !slices.Equal(args, []string{"", "a b", "--time=5"}) || j.ShScript != body || j.GetMemPerNode() != 32<<20 {
 					t.Errorf("argv=%q mem=%d script=%q", args, j.GetMemPerNode(), j.ShScript)
+				}
+			}
+			if tc.name == "colon in script positional args allowed" {
+				if args := j.GetBatchMeta().Arguments; !slices.Equal(args, []string{"foo", ":", "bar"}) {
+					t.Errorf("argv=%q, want [foo : bar]", args)
+				}
+			}
+			if tc.name == "nodes exceeding tasks warns to stderr and clamps" || tc.name == "nodes exceeding tasks verbose prints effective nodes" || tc.name == "nodes exceeding tasks suppressed by quiet" {
+				if j.NodeNumMin != 1 || j.NodeNumMax != 1 || j.Ntasks != 1 || j.GetSubmittedSize().GetMaxNodes() != 2 {
+					t.Errorf("nodes=%d..%d ntasks=%d submitted=%+v", j.NodeNumMin, j.NodeNumMax, j.Ntasks, j.SubmittedSize)
+				}
+			}
+			if tc.name == "max nodes exceeding tasks clamps silently" {
+				if j.NodeNumMin != 1 || j.NodeNumMax != 2 || j.Ntasks != 2 || j.GetSubmittedSize().GetMaxNodes() != 4 {
+					t.Errorf("nodes=%d..%d ntasks=%d submitted=%+v", j.NodeNumMin, j.NodeNumMax, j.Ntasks, j.SubmittedSize)
+				}
+			}
+			if tc.name == "verbose prints raw io path without clean and maps none" {
+				if !strings.Contains(diag.String(), "sbatch: error               : /dev/null\n") {
+					t.Errorf("stderr=%q missing mapped /dev/null for error", diag.String())
 				}
 			}
 		})
@@ -346,6 +387,38 @@ func TestOverriddenInvalidOptionsAndRelativeScriptWithChdir(t *testing.T) {
 				t.Fatalf("%s: script=%q want substring %q", tc.arg, j.ShScript, tc.wantBody)
 			}
 		}
+
+		// Preserve raw symlink/.. components in -D so OS path resolution follows
+		// the symlink's real parent rather than filepath.Clean's lexical parent.
+		symRoot := t.TempDir()
+		realParent := filepath.Join(symRoot, "real-parent")
+		realChild := filepath.Join(realParent, "child")
+		linkBase := filepath.Join(symRoot, "link-base")
+		if err := os.MkdirAll(realChild, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(linkBase, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realChild, filepath.Join(linkBase, "via")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realParent, "sym.sh"), []byte("#!/bin/sh\necho from-real-parent\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(linkBase, "sym.sh"), []byte("#!/bin/sh\necho from-link-base\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		symlinkParent := filepath.Join(linkBase, "via") + "/.."
+		var out, diag bytes.Buffer
+		code := execute(t.Context(), cfg, []string{"sbatch", "-D", symlinkParent, "sym.sh"}, nil, strings.NewReader(""), &out, &diag)
+		if code != 0 || len(r.jobs) != 1 {
+			t.Fatalf("symlink -D: code=%d diag=%q", code, diag.String())
+		}
+		j := <-r.jobs
+		if j.Cwd != symlinkParent || !strings.Contains(j.ShScript, "from-real-parent") {
+			t.Fatalf("symlink -D: cwd=%q script=%q", j.Cwd, j.ShScript)
+		}
 	})
 }
 
@@ -375,10 +448,10 @@ func TestScriptDirectivesChdirAndSignal(t *testing.T) {
 		wantCwd   string
 		wantOut   string
 	}{
-		{"dot", "#SBATCH --chdir=.\n#SBATCH -o rel.out", nil, submitDir, "rel.out"},
+		{"dot", "#SBATCH --chdir=.\n#SBATCH -o rel.out", nil, submitDir + "/.", "rel.out"},
 		{"relative", "#SBATCH --chdir=results\n#SBATCH -o rel.out", nil, filepath.Join(submitDir, "results"), "rel.out"},
 		{"cwd_with_percent", "#SBATCH --chdir=run%j\n#SBATCH -o rel.out", nil, filepath.Join(submitDir, "run%j"), "rel.out"},
-		{"parent", "#SBATCH --chdir=../results", nil, filepath.Join(root, "results"), "slurm-%j.out"},
+		{"parent", "#SBATCH --chdir=../results", nil, submitDir + "/../results", "slurm-%j.out"},
 		{"absolute", "#SBATCH --chdir=" + absoluteDir, nil, absoluteDir, "slurm-%j.out"},
 		{"cli_overrides_script", "#SBATCH --chdir=" + absoluteDir, []string{"-D", "results"}, filepath.Join(submitDir, "results"), "slurm-%j.out"},
 	} {

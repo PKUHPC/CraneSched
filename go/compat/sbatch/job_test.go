@@ -124,8 +124,10 @@ func TestCompatOptionsAndMappings(t *testing.T) {
 		if _, err := buildJob(s, options{"requeue": "expedite"}, map[string]string{}, dir, nil); err == nil {
 			t.Fatal("accepted unsupported --requeue=expedite")
 		}
-		if _, err := buildJob(s, options{"requeue": "bogus"}, map[string]string{}, dir, nil); err == nil {
-			t.Fatal("accepted invalid --requeue=bogus")
+		for _, bad := range []string{"1", "bogus"} {
+			if _, err := buildJob(s, options{"requeue": bad}, map[string]string{}, dir, nil); err == nil {
+				t.Fatalf("accepted invalid --requeue=%s", bad)
+			}
 		}
 	})
 

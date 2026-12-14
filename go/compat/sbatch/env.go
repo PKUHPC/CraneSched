@@ -31,7 +31,7 @@ func readExportFile(spec, cwd string) (map[string]string, error) {
 	}
 	path := spec
 	if cwd != "" {
-		path = absolutePath(cwd, spec)
+		path = joinRawPath(cwd, spec)
 	}
 	data, err = os.ReadFile(path)
 	if err != nil {

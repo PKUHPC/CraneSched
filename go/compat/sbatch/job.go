@@ -6,6 +6,7 @@ package sbatch
 
 import (
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -23,11 +24,11 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func absolutePath(dir, path string) string {
-	if filepath.IsAbs(path) {
-		return filepath.Clean(path)
+func joinRawPath(dir, path string) string {
+	if filepath.IsAbs(path) || dir == "" {
+		return path
 	}
-	return filepath.Join(dir, path)
+	return strings.TrimRight(dir, "/") + "/" + path
 }
 
 func parseNodesRange(v string) (uint32, uint32, error) {
@@ -73,7 +74,7 @@ func parseExclusiveMode(v string) (bool, error) {
 
 func parseRequeueMode(v string) (bool, error) {
 	switch strings.ToLower(v) {
-	case "", "1":
+	case "":
 		return true, nil
 	case "expedite":
 		return false, nil
@@ -146,10 +147,10 @@ func validateOptionSyntax(name, v string, now time.Time, testOnly bool) error {
 }
 
 func buildJob(s script, o options, env map[string]string, cwd string, argv []string) (*pb.JobToCtld, error) {
-	return buildJobAt(s, o, env, cwd, argv, time.Now().In(utils.CommandTimezone(env)))
+	return buildJobAt(s, o, env, cwd, argv, time.Now().In(utils.CommandTimezone(env)), io.Discard)
 }
 
-func buildJobAt(s script, o options, env map[string]string, cwd string, argv []string, now time.Time) (*pb.JobToCtld, error) {
+func buildJobAt(s script, o options, env map[string]string, cwd string, argv []string, now time.Time, stderr io.Writer) (*pb.JobToCtld, error) {
 	gids, err := util.CollectEffectiveGroups()
 	if err != nil {
 		return nil, err
@@ -190,7 +191,7 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 		case "ntasks-per-node":
 			j.NtasksPerNode, err = count(v)
 		case "chdir":
-			j.Cwd = absolutePath(cwd, v)
+			j.Cwd = joinRawPath(cwd, v)
 		case "nodelist":
 			if !strings.Contains(v, "/") {
 				j.Nodelist = v
@@ -199,7 +200,7 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 			fallthrough
 		case "nodefile":
 			var data []byte
-			data, err = os.ReadFile(absolutePath(cwd, v))
+			data, err = os.ReadFile(joinRawPath(cwd, v))
 			if err == nil {
 				j.Nodelist, err = parseHostfile(data, name)
 			}
@@ -408,6 +409,34 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 	if err = exportEnv(j, o, env); err != nil {
 		return nil, err
 	}
+	// Preserve original submitted size and enforce node/task bounds before
+	// util.CheckJobArgs so warnings honor stderr/--quiet rather than logrus
+	// and uint32 task multiplication cannot wrap around.
+	if j.SubmittedSize == nil {
+		j.SubmittedSize = &pb.SubmittedJobSize{
+			MaxNodes: j.NodeNumMax, Tasks: j.Ntasks, TasksPerNode: j.NtasksPerNode,
+		}
+	}
+	if j.NodeNumMin > 0 {
+		if j.Ntasks == 0 {
+			if j.NodeNumMax > j.NodeNumMin {
+				return nil, unsupported("node range (--nodes=min-max) without explicit --ntasks")
+			}
+			if j.NtasksPerNode > 0 && uint64(j.NodeNumMin)*uint64(j.NtasksPerNode) > math.MaxUint32 {
+				return nil, invalidOption("Numeric argument too large for --nodes/--ntasks-per-node.")
+			}
+		} else {
+			if j.NodeNumMin > j.Ntasks {
+				if !o.has("quiet") && stderr != nil {
+					fmt.Fprintf(stderr, "sbatch: warning: can't run %d processes on %d nodes, setting nnodes to %d\n", j.Ntasks, j.NodeNumMin, j.Ntasks)
+				}
+				j.NodeNumMin = j.Ntasks
+				j.NodeNumMax = j.Ntasks
+			} else if j.NodeNumMax > j.Ntasks {
+				j.NodeNumMax = j.Ntasks
+			}
+		}
+	}
 	if err = util.CheckJobArgs(j); err != nil {
 		return nil, err
 	}
@@ -603,10 +632,7 @@ func batchArray(value string) (*pb.ArraySpec, error) {
 // Translate batch-only format tokens before Craned expands allocation values.
 func batchPath(pattern, cwd string) (string, error) {
 	if strings.Contains(pattern, "\\") {
-		if filepath.IsAbs(pattern) || cwd == "" {
-			return pattern, nil
-		}
-		return strings.TrimRight(cwd, "/") + "/" + pattern, nil
+		return joinRawPath(cwd, pattern), nil
 	}
 	var out strings.Builder
 	for i := 0; i < len(pattern); {

@@ -61,6 +61,11 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 		fmt.Fprintf(stderr, "%s: %s\nTry \"sbatch --help\" for more information\n", name, err)
 		return 255
 	}
+	if v, ok := env["SBATCH_DEBUG"]; ok {
+		if _, _, err := parseEnvVerbose(v); err != nil {
+			return fail(err)
+		}
+	}
 	cli := utils.NewOptionScanner(argv[1:], specs, true)
 	var flags []utils.Option
 	early := options{}
@@ -90,7 +95,7 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 		early.set(opt.Name, opt.Value)
 	}
 	args := cli.Operands()
-	if slices.Contains(args, ":") {
+	if len(args) > 0 && args[0] == ":" && !cli.EndOfOptions() {
 		return fail(unsupported("heterogeneous jobs"))
 	}
 	if early.has("external") {
@@ -106,7 +111,7 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 	}
 	dir := cwd
 	if early.has("chdir") {
-		dir = absolutePath(cwd, early.get("chdir"))
+		dir = joinRawPath(cwd, early.get("chdir"))
 	}
 	s, err := readScript(args, wrap, stdin, cwd, dir, env["PATH"])
 	if err != nil {
@@ -148,9 +153,13 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 			memoryFromEnv[name] = false
 		}
 	}
+	verboseFromEnv := false
 	if err := applyEnvironment(chosen, env, validate, func(name string) {
 		if slices.Contains(memoryOptions, name) {
 			memoryFromEnv[name] = true
+		}
+		if name == "verbose" {
+			verboseFromEnv = true
 		}
 	}); err != nil {
 		return fail(err)
@@ -158,6 +167,10 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 	for _, opt := range flags {
 		if err := validate(opt.Name, opt.Value); err != nil {
 			return fail(err)
+		}
+		if opt.Name == "verbose" && verboseFromEnv {
+			delete(chosen, "verbose")
+			verboseFromEnv = false
 		}
 		chosen.set(opt.Name, opt.Value)
 		if slices.Contains(memoryOptions, opt.Name) {
@@ -188,7 +201,7 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 	if memoryCount > 1 {
 		return fail(&cliError{1, "sbatch: fatal: SLURM_MEM_PER_CPU, SLURM_MEM_PER_GPU, and SLURM_MEM_PER_NODE are mutually exclusive."})
 	}
-	job, err := buildJobAt(s, chosen, env, cwd, argv, now)
+	job, err := buildJobAt(s, chosen, env, cwd, argv, now, stderr)
 	if err != nil {
 		return fail(err)
 	}

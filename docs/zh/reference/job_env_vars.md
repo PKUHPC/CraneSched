@@ -325,6 +325,7 @@ Task prolog 使用准备好的任务环境，并可通过输出 `export name=val
 | `SLURM_SUBMIT_DIR`、`SLURM_SUBMIT_HOST` | 提交目录和提交主机 |
 | `SLURM_WORKING_DIR` | 当前执行单元的工作目录，可能与提交目录不同 |
 | `SLURM_JOB_START_TIME` | 作业开始时间，Unix 秒级时间戳 |
+| `SLURM_RESTART_COUNT` | 作业被重新排队的次数（首次启动时为 `0`） |
 | `SLURM_ARRAY_JOB_ID`、`SLURM_ARRAY_TASK_ID` | 数组父作业 ID 和任务索引，仅在展开的数组子任务中设置 |
 
 ### 作业步与任务信息

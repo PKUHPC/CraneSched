@@ -6,9 +6,11 @@ package sbatch
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,6 +65,39 @@ func truth(env map[string]string, key string) bool {
 	return exists && (v == "" || strings.EqualFold(v, "yes") || n != 0)
 }
 
+// parseEnvVerbose matches Slurm slurm_process_option + arg_set_verbose(parse_int):
+// "yes", negative numbers, and values >= INT_MAX fail; "", "0", and non-numeric
+// values clear verbose without error. Leading ASCII whitespace is skipped like strtol.
+func parseEnvVerbose(v string) (int, bool, error) {
+	if strings.EqualFold(v, "yes") {
+		return 0, false, fmt.Errorf("Invalid numeric value %q for --verbose.", v)
+	}
+	if v == "" {
+		return 0, false, nil
+	}
+	trimmed := strings.TrimLeft(v, " \t\n\v\f\r")
+	n, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			if strings.HasPrefix(trimmed, "-") {
+				return 0, false, fmt.Errorf("Invalid numeric value %q for --verbose.", v)
+			}
+			return 0, false, fmt.Errorf("Numeric argument (%s) too large for --verbose.", v)
+		}
+		return 0, false, nil
+	}
+	if n == 0 {
+		return 0, false, nil
+	}
+	if n < 0 {
+		return 0, false, fmt.Errorf("Invalid numeric value %q for --verbose.", v)
+	}
+	if n >= math.MaxInt32 {
+		return 0, false, fmt.Errorf("Numeric argument (%d) too large for --verbose.", n)
+	}
+	return int(n), true, nil
+}
+
 func applyEnvironment(o options, env map[string]string, validate func(name, value string) error, onSet func(name string)) error {
 	// Only variables accepted by sbatch participate. In particular SBATCH_NTASKS
 	// and SBATCH_NODES are not substitutes for their command-line options.
@@ -87,6 +122,21 @@ func applyEnvironment(o options, env map[string]string, validate func(name, valu
 		key = "SBATCH_" + key
 		v, found := env[key]
 		if !found {
+			continue
+		}
+		if name == "verbose" {
+			n, set, err := parseEnvVerbose(v)
+			if err != nil {
+				return err
+			}
+			if !set {
+				delete(o, name)
+				continue
+			}
+			o.set(name, strconv.Itoa(n))
+			if onSet != nil {
+				onSet(name)
+			}
 			continue
 		}
 		if spec.Argument == utils.NoArgument && !truth(env, key) {
@@ -130,8 +180,18 @@ func (o options) printDefined(w io.Writer, j *pb.JobToCtld) {
 		switch name {
 		case "chdir":
 			value = j.Cwd
+		case "nodes":
+			if j.NodeNumMin != j.NodeNumMax {
+				value = fmt.Sprintf("%d-%d", j.NodeNumMin, j.NodeNumMax)
+			} else {
+				value = strconv.FormatUint(uint64(j.NodeNumMin), 10)
+			}
 		case "output", "input", "error":
-			value = absolutePath(j.Cwd, value)
+			if strings.EqualFold(value, "none") {
+				value = "/dev/null"
+			} else {
+				value = joinRawPath(j.Cwd, value)
+			}
 		case "signal":
 			value, _, _ = strings.Cut(value, "@")
 		case "exclusive", "requeue", "no-requeue":

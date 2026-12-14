@@ -325,6 +325,7 @@ These tables describe compute-node task environments with the switch enabled. Di
 | `SLURM_SUBMIT_DIR`, `SLURM_SUBMIT_HOST` | Submission directory and host |
 | `SLURM_WORKING_DIR` | Current execution unit's working directory, which can differ from the submission directory |
 | `SLURM_JOB_START_TIME` | Job start time as a Unix timestamp in seconds |
+| `SLURM_RESTART_COUNT` | Number of times the job has been requeued (`0` on the initial launch) |
 | `SLURM_ARRAY_JOB_ID`, `SLURM_ARRAY_TASK_ID` | Parent array job ID and task index, set only for expanded array tasks |
 
 ### Step and Task Information

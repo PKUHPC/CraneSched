@@ -1568,6 +1568,8 @@ class BatchIoFdTest : public ::testing::Test {
   void SetUp() override {
     original_job_id_ = g_config.JobId;
     original_node_ = g_config.CranedIdOfThisNode;
+    original_slurm_env_ = g_config.EnableSlurmCompatibleEnv;
+    original_job_env_ = g_config.JobEnv;
     g_config.JobId = 12345;
     g_config.CranedIdOfThisNode = "node-a";
     std::string pattern = "/tmp/crane-batch-io-XXXXXX";
@@ -1578,6 +1580,8 @@ class BatchIoFdTest : public ::testing::Test {
   void TearDown() override {
     g_config.JobId = original_job_id_;
     g_config.CranedIdOfThisNode = std::move(original_node_);
+    g_config.EnableSlurmCompatibleEnv = original_slurm_env_;
+    g_config.JobEnv = std::move(original_job_env_);
     if (!dir_.empty()) std::filesystem::remove_all(dir_);
   }
 
@@ -1619,6 +1623,13 @@ class BatchIoFdTest : public ::testing::Test {
     ASSERT_EQ(WEXITSTATUS(status), 0);
   }
 
+  std::string ExpandPattern(const StepToSupv& spec,
+                            const std::string& pattern) {
+    StepInstance step(spec);
+    ProcInstance proc(&step, 0);
+    return proc.ParseFilePathPattern_(pattern, dir_.string(), true, nullptr);
+  }
+
   std::string ReadAll(const std::filesystem::path& path) {
     std::ifstream in(path);
     std::ostringstream ss;
@@ -1628,6 +1639,8 @@ class BatchIoFdTest : public ::testing::Test {
 
   job_id_t original_job_id_{};
   std::string original_node_;
+  bool original_slurm_env_{};
+  EnvMap original_job_env_;
   std::filesystem::path dir_;
 };
 
@@ -1640,6 +1653,68 @@ TEST_F(BatchIoFdTest, DistinctExpandedOutputAndErrorStaySeparate) {
   RunChildBatchIo("slurm-%05j.out", "slurm-%j.err", false);
   EXPECT_EQ(ReadAll(dir_ / "slurm-12345.out"), "stdout-line\n");
   EXPECT_EQ(ReadAll(dir_ / "slurm-12345.err"), "stderr-line\n");
+}
+
+TEST_F(BatchIoFdTest, ExpandsArrayBucketAndRestartCountTokens) {
+  StepToSupv array_spec;
+  array_spec.set_type(crane::grpc::Batch);
+  array_spec.set_step_type(crane::grpc::PRIMARY);
+  array_spec.set_cwd(dir_.string());
+  array_spec.add_nodelist(g_config.CranedIdOfThisNode);
+  array_spec.mutable_array_task()->set_array_job_id(500);
+  array_spec.mutable_array_task()->set_task_id(17);
+  array_spec.set_requeue_count(3);
+
+  EXPECT_EQ(ExpandPattern(array_spec, "logs/%b/%02b-%r-%02r.out"),
+            (dir_ / "logs/7/07-3-03.out").string());
+
+  // Non-array jobs use Slurm's NO_VAL sentinel (UINT32_MAX - 1), whose mod-10
+  // bucket is 4.
+  StepToSupv plain_spec;
+  plain_spec.set_type(crane::grpc::Batch);
+  plain_spec.set_step_type(crane::grpc::PRIMARY);
+  plain_spec.set_cwd(dir_.string());
+  plain_spec.add_nodelist(g_config.CranedIdOfThisNode);
+  plain_spec.set_requeue_count(0);
+
+  EXPECT_EQ(ExpandPattern(plain_spec, "run-%b-%02b-%r.out"),
+            (dir_ / "run-4-04-0.out").string());
+}
+
+TEST_F(BatchIoFdTest, InjectsSlurmRestartCountWhenSlurmEnvEnabled) {
+  g_config.JobEnv.clear();
+
+  StepToSupv spec;
+  spec.set_type(crane::grpc::Batch);
+  spec.set_step_type(crane::grpc::PRIMARY);
+  spec.set_cwd(dir_.string());
+  spec.add_nodelist(g_config.CranedIdOfThisNode);
+  spec.set_requeue_count(0);
+
+  g_config.EnableSlurmCompatibleEnv = true;
+  {
+    StepInstance step(spec);
+    const auto env = step.GetStepProcessEnv();
+    ASSERT_TRUE(env.contains("SLURM_RESTART_COUNT"));
+    EXPECT_EQ(env.at("SLURM_RESTART_COUNT"), "0");
+  }
+
+  spec.set_requeue_count(2);
+  (*spec.mutable_env())["SLURM_RESTART_COUNT"] = "99";
+  {
+    StepInstance step(spec);
+    const auto env = step.GetStepProcessEnv();
+    ASSERT_TRUE(env.contains("SLURM_RESTART_COUNT"));
+    EXPECT_EQ(env.at("SLURM_RESTART_COUNT"), "2");
+  }
+
+  g_config.EnableSlurmCompatibleEnv = false;
+  spec.mutable_env()->erase("SLURM_RESTART_COUNT");
+  {
+    StepInstance step(spec);
+    const auto env = step.GetStepProcessEnv();
+    EXPECT_FALSE(env.contains("SLURM_RESTART_COUNT"));
+  }
 }
 
 class ProcExecArgvTest : public ::testing::Test {

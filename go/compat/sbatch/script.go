@@ -72,20 +72,20 @@ func readScript(operands []string, wrap *string, stdin io.Reader, cwd, chdir, pa
 // followed by open(cmd) relative to the caller's submit directory.
 func resolveScriptPath(filename, cwd, chdir, pathEnv string) string {
 	if filepath.IsAbs(filename) || strings.HasPrefix(filename, ".") {
-		return absolutePath(cwd, filename)
+		return joinRawPath(cwd, filename)
 	}
 	candidates := make([]string, 0, 8)
 	if chdir != "" {
-		candidates = append(candidates, filepath.Join(chdir, filename))
+		candidates = append(candidates, joinRawPath(chdir, filename))
 	}
 	for _, dir := range filepath.SplitList(pathEnv) {
 		if dir == "" {
 			continue
 		}
 		if strings.HasPrefix(dir, ".") {
-			candidates = append(candidates, filepath.Join(chdir, dir, filename))
+			candidates = append(candidates, joinRawPath(joinRawPath(chdir, dir), filename))
 		} else {
-			candidates = append(candidates, filepath.Join(dir, filename))
+			candidates = append(candidates, joinRawPath(dir, filename))
 		}
 	}
 	for _, candidate := range candidates {
@@ -93,7 +93,7 @@ func resolveScriptPath(filename, cwd, chdir, pathEnv string) string {
 			return candidate
 		}
 	}
-	return absolutePath(cwd, filename)
+	return joinRawPath(cwd, filename)
 }
 
 func directives(s script, ignorePBS bool, diag io.Writer) ([]string, error) {

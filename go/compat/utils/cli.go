@@ -41,11 +41,12 @@ type Option struct {
 // OptionScanner scans lazily so that commands can stop on help/version before
 // later arguments are inspected. It never decides a command's option semantics.
 type OptionScanner struct {
-	args     []string
-	specs    []OptionSpec
-	posix    bool
-	short    string
-	operands []string
+	args         []string
+	specs        []OptionSpec
+	posix        bool
+	short        string
+	operands     []string
+	endOfOptions bool
 }
 
 // NewOptionScanner takes arguments excluding argv[0]. The caller owns process
@@ -57,6 +58,10 @@ func NewOptionScanner(args []string, specs []OptionSpec, posix bool) *OptionScan
 // Operands returns non-option arguments in input order after scanning.
 func (s *OptionScanner) Operands() []string { return s.operands }
 
+// EndOfOptions reports whether option scanning stopped at an explicit "--"
+// terminator rather than at an ordinary operand or end of arguments.
+func (s *OptionScanner) EndOfOptions() bool { return s.endOfOptions }
+
 // Next returns io.EOF at the end of options. Errors contain only the GNU
 // diagnostic body; callers add their command's prefix and help hint.
 func (s *OptionScanner) Next() (Option, error) {
@@ -67,6 +72,7 @@ func (s *OptionScanner) Next() (Option, error) {
 		arg := s.args[0]
 		s.args = s.args[1:]
 		if arg == "--" {
+			s.endOfOptions = true
 			s.operands = append(s.operands, s.args...)
 			s.args = nil
 			return Option{}, io.EOF
