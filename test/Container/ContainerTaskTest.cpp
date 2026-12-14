@@ -11,6 +11,8 @@
 
 #include <array>
 #include <filesystem>
+#include <functional>
+#include <latch>
 #include <limits>
 #include <mutex>
 #include <thread>
@@ -351,6 +353,7 @@ class ContainerTerminationTest : public ::testing::Test {
                                 const cri::api::StopPodSandboxRequest*,
                                 cri::api::StopPodSandboxResponse*) override {
       ++pod_stop_calls;
+      if (on_stop_pod_sandbox) on_stop_pod_sandbox();
       return grpc::Status::OK;
     }
     grpc::Status RemovePodSandbox(
@@ -370,6 +373,7 @@ class ContainerTerminationTest : public ::testing::Test {
     int create_calls{0};
     int pod_stop_calls{0};
     int pod_remove_calls{0};
+    std::function<void()> on_stop_pod_sandbox;
     bool fail_stop{false};
     bool fail_remove{false};
     bool fail_pod_remove{false};
@@ -935,6 +939,7 @@ TEST_F(
                                      Common::CgConstant::kCgMinMem);
     start_craned_client();
     TaskManager mgr;
+    absl::Cleanup stop_mgr = [&] { mgr.Shutdown(); };
     ASSERT_EQ(mgr.ExecutePodInDaemonStepAsync().get(), CraneErrCode::SUCCESS);
     ASSERT_TRUE(std::filesystem::exists(job_dir / "pod.bin"));
     mgr.FailDaemonInitAsync(ExitCode::EC_PROLOG_ERR,
@@ -963,6 +968,7 @@ TEST_F(
     g_config.StepSpec = native_spec;
     start_craned_client();
     TaskManager mgr;
+    absl::Cleanup stop_mgr = [&] { mgr.Shutdown(); };
     mgr.FailDaemonInitAsync(ExitCode::EC_PROLOG_ERR,
                             "Prolog failed status=2:0");
     mgr.Wait();
@@ -988,6 +994,7 @@ TEST_F(
                                      Common::CgConstant::kCgMinMem);
     start_craned_client();
     TaskManager mgr;
+    absl::Cleanup stop_mgr = [&] { mgr.Shutdown(); };
     ASSERT_EQ(mgr.ExecutePodInDaemonStepAsync().get(), CraneErrCode::SUCCESS);
     mgr.SupervisorFinishInit(StepStatus::Running);
     ASSERT_TRUE(std::filesystem::exists(job_dir / "pod.bin"));
@@ -1070,8 +1077,19 @@ TEST_F(
     ASSERT_EQ(g_task_mgr->GetStepStatus(), StepStatus::Configuring);
     ASSERT_TRUE(std::filesystem::exists(job_dir / "pod.bin"));
 
-    g_task_mgr->FailDaemonInitAsync(ExitCode::EC_PROLOG_ERR,
-                                    "Prolog failed status=3:0");
+    // Deterministic race: ShutdownSupervisor starts Pod teardown first, and
+    // FailDaemonInitAsync registers Prolog failure while StopPodSandbox is in
+    // flight. ResolveFinishedTask_ must still commit Failed/EC_PROLOG_ERR.
+    std::latch stop_entered(1);
+    std::latch release_stop(1);
+    service_.on_stop_pod_sandbox = [&] {
+      stop_entered.count_down();
+      release_stop.wait();
+    };
+    absl::Cleanup clear_stop_hook = [&] {
+      service_.on_stop_pod_sandbox = nullptr;
+    };
+
     grpc::Status rpc_status;
     std::thread rpc_thread([&] {
       SupervisorServiceImpl supv_service;
@@ -1080,6 +1098,10 @@ TEST_F(
       crane::grpc::supervisor::ShutdownSupervisorReply reply;
       rpc_status = supv_service.ShutdownSupervisor(&rpc_ctx, &req, &reply);
     });
+    stop_entered.wait();
+    g_task_mgr->FailDaemonInitAsync(ExitCode::EC_PROLOG_ERR,
+                                    "Prolog failed status=3:0");
+    release_stop.count_down();
     rpc_thread.join();
     ASSERT_TRUE(rpc_status.ok());
     g_task_mgr->Wait();
@@ -1093,6 +1115,51 @@ TEST_F(
     EXPECT_EQ(craned_service.events[0].final_status(), StepStatus::Failed);
     EXPECT_EQ(craned_service.events[0].exit_code(), ExitCode::EC_PROLOG_ERR);
     EXPECT_EQ(craned_service.events[0].reason(), "Prolog failed status=3:0");
+  }
+  {
+    // Native DAEMON (no pod_meta) with FailDaemonInitAsync racing a separate
+    // thread's ShutdownSupervisor RPC must still report Failed/EC_PROLOG_ERR.
+    craned_service.events.clear();
+    StepToSupv native_spec;
+    native_spec.set_job_id(42);
+    native_spec.set_step_id(0);
+    native_spec.set_type(crane::grpc::Batch);
+    native_spec.set_step_type(crane::grpc::DAEMON);
+    g_config.StepSpec = native_spec;
+    start_craned_client();
+    g_task_mgr = std::make_unique<TaskManager>();
+    absl::Cleanup reset_task_mgr = [] {
+      if (g_task_mgr) g_task_mgr->Shutdown();
+      g_task_mgr.reset();
+    };
+
+    grpc::Status rpc_status;
+    std::latch rpc_ready(1);
+    std::latch fire_shutdown(1);
+    std::thread rpc_thread([&] {
+      SupervisorServiceImpl supv_service;
+      grpc::ServerContext rpc_ctx;
+      crane::grpc::supervisor::ShutdownSupervisorRequest req;
+      crane::grpc::supervisor::ShutdownSupervisorReply reply;
+      rpc_ready.count_down();
+      fire_shutdown.wait();
+      rpc_status = supv_service.ShutdownSupervisor(&rpc_ctx, &req, &reply);
+    });
+    rpc_ready.wait();
+    g_task_mgr->FailDaemonInitAsync(ExitCode::EC_PROLOG_ERR,
+                                    "Prolog failed status=4:0");
+    fire_shutdown.count_down();
+    rpc_thread.join();
+    ASSERT_TRUE(rpc_status.ok());
+    g_task_mgr->Wait();
+    g_task_mgr.reset();
+    g_craned_client.reset();
+
+    ASSERT_EQ(craned_service.events.size(), 1U);
+    EXPECT_EQ(craned_service.events[0].new_status(), StepStatus::Completing);
+    EXPECT_EQ(craned_service.events[0].final_status(), StepStatus::Failed);
+    EXPECT_EQ(craned_service.events[0].exit_code(), ExitCode::EC_PROLOG_ERR);
+    EXPECT_EQ(craned_service.events[0].reason(), "Prolog failed status=4:0");
   }
   {
     // Shutdown arriving before ExecutePodInDaemonStepAsync must neither create

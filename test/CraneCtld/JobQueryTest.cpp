@@ -1717,6 +1717,20 @@ class InteractiveStepCompletionTest : public ::testing::Test {
               crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT);
     EXPECT_FALSE(scheduler.m_cancel_job_queue_.try_dequeue(queued));
   }
+
+  std::unique_ptr<CommonStepInCtld> DequeueSinglePendingStepCancel() {
+    JobScheduler::CancelJobQueueElem queued{
+        JobScheduler::CancelRunningJobQueueElem{}};
+    if (!g_job_scheduler->m_cancel_job_queue_.try_dequeue(queued))
+      return nullptr;
+    auto* pending_cancel =
+        std::get_if<JobScheduler::CancelPendingStepQueueElem>(&queued);
+    EXPECT_NE(pending_cancel, nullptr);
+    JobScheduler::CancelJobQueueElem extra{
+        JobScheduler::CancelRunningJobQueueElem{}};
+    EXPECT_FALSE(g_job_scheduler->m_cancel_job_queue_.try_dequeue(extra));
+    return pending_cancel ? std::move(pending_cancel->step) : nullptr;
+  }
 };
 
 TEST_F(InteractiveStepCompletionTest,
@@ -1775,9 +1789,11 @@ TEST_F(InteractiveStepCompletionTest,
   EXPECT_TRUE(scheduled.empty());
   EXPECT_EQ(common->Status(), Pending);
 
-  // A Pending Interactive step whose frontend disconnects during DAEMON
-  // Configuring must be erased and cancelled rather than scheduled later.
+  // A Pending Interactive step whose frontend disconnect enters kCleanData
+  // cleanup (and a Pending Container step cancelled during DAEMON Configuring)
+  // must be erased, queued via CancelPendingStepQueueElem, and never scheduled.
   const step_id_t disconnected_step_id = receipt.step_id() + 1;
+  const step_id_t cancelled_container_step_id = receipt.step_id() + 2;
   {
     auto disconnected = std::make_unique<CommonStepInCtld>();
     disconnected->SetFieldsByStepToCtld(job.DaemonStep()->StepToCtld());
@@ -1795,6 +1811,36 @@ TEST_F(InteractiveStepCompletionTest,
                   crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT),
               CraneErrCode::SUCCESS);
     EXPECT_EQ(job.GetStep(disconnected_step_id), nullptr);
+
+    auto pending_step = DequeueSinglePendingStepCancel();
+    ASSERT_NE(pending_step, nullptr);
+    EXPECT_EQ(pending_step->job_id, job.JobId());
+    EXPECT_EQ(pending_step->StepId(), disconnected_step_id);
+    EXPECT_EQ(pending_step->type, crane::grpc::Interactive);
+    ASSERT_TRUE(pending_step->ia_meta.has_value());
+    EXPECT_TRUE(pending_step->ia_meta->has_been_cancelled_on_front_end);
+  }
+  {
+    auto cancelled_container = std::make_unique<CommonStepInCtld>();
+    cancelled_container->SetFieldsByStepToCtld(job.DaemonStep()->StepToCtld());
+    cancelled_container->type = crane::grpc::Container;
+    cancelled_container->SetStepId(cancelled_container_step_id);
+    cancelled_container->SetStepType(COMMON);
+    cancelled_container->SetStatus(Pending);
+    cancelled_container->ntasks_per_node_min = 1;
+    cancelled_container->job = &job;
+    job.AddStep(std::move(cancelled_container));
+    EXPECT_EQ(g_job_scheduler->TerminateRunningStep(
+                  {{job.JobId(), {cancelled_container_step_id}}},
+                  crane::grpc::TERMINATE_SOURCE_USER_CANCEL),
+              CraneErrCode::SUCCESS);
+    EXPECT_EQ(job.GetStep(cancelled_container_step_id), nullptr);
+
+    auto pending_step = DequeueSinglePendingStepCancel();
+    ASSERT_NE(pending_step, nullptr);
+    EXPECT_EQ(pending_step->job_id, job.JobId());
+    EXPECT_EQ(pending_step->StepId(), cancelled_container_step_id);
+    EXPECT_EQ(pending_step->type, crane::grpc::Container);
   }
 
   StepStatusChangeContext ready;
@@ -1808,7 +1854,7 @@ TEST_F(InteractiveStepCompletionTest,
   EXPECT_EQ(primary_rpc.step_id(), kPrimaryStepId);
   EXPECT_EQ(job.GetStep(primary_rpc.step_id()), job.PrimaryStep());
 
-  ASSERT_EQ(job.SchedulePendingSteps(&scheduled), 2U);
+  ASSERT_EQ(job.SchedulePendingSteps(&scheduled), 3U);
   ASSERT_EQ(scheduled, (std::vector<CommonStepInCtld*>{common}));
   const auto common_rpc = common->GetStepToD("node");
   EXPECT_EQ(common_rpc.step_type(), COMMON);

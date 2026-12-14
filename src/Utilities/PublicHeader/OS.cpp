@@ -503,9 +503,10 @@ std::expected<std::optional<std::string>, std::string> ReadPrivateFileAt(
 
   struct stat st{};
   if (fstat(fd, &st) != 0) {
+    const int err = errno;
     return std::unexpected(std::format("failed to stat private file {}: {}",
                                        target_path.string(),
-                                       std::strerror(errno)));
+                                       std::strerror(err)));
   }
   if (!S_ISREG(st.st_mode)) {
     return std::unexpected(std::format("private file path {} is not regular",
@@ -532,9 +533,10 @@ std::expected<std::optional<std::string>, std::string> ReadPrivateFileAt(
     }
     if (n == 0) break;
     if (errno == EINTR) continue;
+    const int err = errno;
     return std::unexpected(std::format("failed to read private file {}: {}",
                                        target_path.string(),
-                                       std::strerror(errno)));
+                                       std::strerror(err)));
   }
 
   return std::optional<std::string>{std::move(content)};

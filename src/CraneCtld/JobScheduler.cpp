@@ -4459,17 +4459,18 @@ crane::grpc::CancelJobReply JobScheduler::CancelPendingOrRunningJob(
 
     auto* cancelled_entry = add_cancelled(job_id);
     for (CommonStepInCtld* step : cancel_steps) {
+      const step_id_t step_id = step->StepId();
       if (step->type == crane::grpc::Interactive) {
         auto& meta = step->ia_meta.value();
         if (!meta.has_been_cancelled_on_front_end) {
           meta.has_been_cancelled_on_front_end = true;
-          meta.cb_step_cancel({step->job_id, step->StepId()});
+          meta.cb_step_cancel({step->job_id, step_id});
         }
       } else {
         TerminateRunningStepNoLock_(step,
                                     crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
       }
-      cancelled_entry->add_steps(step->StepId());
+      cancelled_entry->add_steps(step_id);
     }
   };
   auto joined_filters = ranges::views::filter(rng_filter_state) |

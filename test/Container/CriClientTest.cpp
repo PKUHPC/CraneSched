@@ -118,12 +118,13 @@ TEST(CriClientTest, EnforcesRuntimeCompatibilityAndTrustedLabels) {
   EXPECT_FALSE(client.CheckRuntimeCompatibility().has_value());
   service.runtime_version = "2.3.2";
 
-  service.version_status =
-      grpc::Status(grpc::StatusCode::UNAVAILABLE, "version unavailable");
+  service.version_status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                                        "version unavailable {vendor}");
   auto ver_rpc_err = client.CheckRuntimeCompatibility();
   ASSERT_FALSE(ver_rpc_err.has_value());
-  EXPECT_NE(ver_rpc_err.error().description().find("version unavailable"),
-            std::string::npos);
+  EXPECT_NE(
+      ver_rpc_err.error().description().find("version unavailable {vendor}"),
+      std::string::npos);
   service.version_status = grpc::Status::OK;
 
   service.driver = cri::api::CgroupDriver::SYSTEMD;
@@ -148,11 +149,11 @@ TEST(CriClientTest, EnforcesRuntimeCompatibilityAndTrustedLabels) {
   EXPECT_NE(unimpl_err.error().description().find("RuntimeConfig"),
             std::string::npos);
 
-  service.status =
-      grpc::Status(grpc::StatusCode::UNAVAILABLE, "runtime unavailable");
+  service.status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                                "runtime unavailable {vendor}");
   auto rpc_err = client.CheckCgroupDriver();
   ASSERT_FALSE(rpc_err.has_value());
-  EXPECT_NE(rpc_err.error().description().find("runtime unavailable"),
+  EXPECT_NE(rpc_err.error().description().find("runtime unavailable {vendor}"),
             std::string::npos);
 
   // InjectConfig_ must overwrite any caller-supplied cranesched label.

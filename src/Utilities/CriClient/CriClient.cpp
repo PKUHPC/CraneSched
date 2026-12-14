@@ -100,7 +100,7 @@ CraneExpectedRich<api::VersionResponse> CriClient::GetVersion() const {
         "Failed to get CRI version: [gRPC:{}] {}",
         static_cast<int>(status.error_code()), status.error_message());
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   return response;
@@ -509,7 +509,7 @@ CraneExpectedRich<std::string> CriClient::RunPodSandbox(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   if (response.pod_sandbox_id().empty()) {
@@ -543,7 +543,7 @@ CraneExpectedRich<void> CriClient::StopPodSandbox(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   return {};
@@ -569,7 +569,7 @@ CraneExpectedRich<void> CriClient::RemovePodSandbox(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   return {};

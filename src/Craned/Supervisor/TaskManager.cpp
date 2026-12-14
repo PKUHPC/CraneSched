@@ -3742,6 +3742,13 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
     }
     {
       std::lock_guard<std::mutex> lk(m_daemon_lifecycle_mtx_);
+      if (m_step_.IsDaemon() &&
+          status.final_status_on_termination == StepStatus::Completed &&
+          m_daemon_init_failure_.has_value()) {
+        status.final_status_on_termination = StepStatus::Failed;
+        status.max_exit_code = m_daemon_init_failure_->exit_code;
+        status.final_reason_on_termination = m_daemon_init_failure_->reason;
+      }
       m_step_.GotNewStatus(StepStatus::Completing);
       g_craned_client->StepStatusChangeAsync(
           StepStatus::Completing, status.max_exit_code,
@@ -4049,6 +4056,12 @@ void TaskManager::EvShutdownSupervisorCb_() {
     if (m_step_.IsDaemon()) {
       std::lock_guard<std::mutex> lk(m_daemon_lifecycle_mtx_);
       if (m_step_.GetStatus() != StepStatus::Completing) {
+        if (status == StepStatus::Completed &&
+            m_daemon_init_failure_.has_value()) {
+          status = StepStatus::Failed;
+          exit_code = m_daemon_init_failure_->exit_code;
+          reason = m_daemon_init_failure_->reason;
+        }
         m_step_.GotNewStatus(StepStatus::Completing);
         CRANE_DEBUG("Sending Completing as daemon step (final: {}).", status);
         g_craned_client->StepStatusChangeAsync(StepStatus::Completing,
