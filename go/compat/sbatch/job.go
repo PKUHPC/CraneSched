@@ -237,7 +237,6 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 				j.MemPerCpu = &n
 			}
 		case "gres", "gpus", "gpus-per-node":
-			// Merge after node and task counts have been resolved.
 		case "exclusive":
 			supported, e := parseExclusiveMode(v)
 			if e != nil {
@@ -409,9 +408,6 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 	if err = exportEnv(j, o, env); err != nil {
 		return nil, err
 	}
-	// Preserve original submitted size and enforce node/task bounds before
-	// util.CheckJobArgs so warnings honor stderr/--quiet rather than logrus
-	// and uint32 task multiplication cannot wrap around.
 	if j.SubmittedSize == nil {
 		j.SubmittedSize = &pb.SubmittedJobSize{
 			MaxNodes: j.NodeNumMax, Tasks: j.Ntasks, TasksPerNode: j.NtasksPerNode,
@@ -456,8 +452,6 @@ func memory(s string) (uint64, error) {
 	if s == "" {
 		return 0, fmt.Errorf("empty memory size")
 	}
-	// The default unit is MiB. Slurm also accepts a trailing B after
-	// an explicit magnitude, e.g. 1GB, but not a bare byte count like 64B.
 	s = strings.ToUpper(s)
 	if len(s) >= 2 && s[len(s)-1] == 'B' && strings.ContainsRune("KMGT", rune(s[len(s)-2])) {
 		s = s[:len(s)-1]
@@ -485,8 +479,6 @@ func batchTime(s string) (*durationpb.Duration, error) {
 	if infinite || sec == 0 {
 		return util.InvalidDuration(), nil
 	}
-	// Reject finite durations whose minute-rounded value reaches Crane's
-	// MaxJobTimeLimit sentinel (which is a multiple of 60 seconds).
 	if sec > util.MaxJobTimeLimit-60 {
 		return nil, fmt.Errorf("time limit exceeds maximum supported duration")
 	}
@@ -529,8 +521,6 @@ func parseGresCompat(spec string) (*pb.GresMap, error) {
 	return util.ParseGres(strings.Join(parts, ","))
 }
 
-// Crane allocates GRES per node. A per-job GPU count has the same meaning
-// on a single node; dividing it across a flexible allocation would change it.
 func setGres(j *pb.JobToCtld, o options) error {
 	if o.has("gres") {
 		var err error
@@ -567,8 +557,6 @@ func setGres(j *pb.JobToCtld, o options) error {
 	return nil
 }
 
-// A Slurm array is a set. Convert lists to one native progression only when
-// its membership is identical, preserving the original concurrency limit.
 func batchArray(value string) (*pb.ArraySpec, error) {
 	if !strings.Contains(value, ",") {
 		return util.ParseArrayRangeSpec(value)
@@ -629,7 +617,6 @@ func batchArray(value string) (*pb.ArraySpec, error) {
 	return spec, nil
 }
 
-// Translate batch-only format tokens before Craned expands allocation values.
 func batchPath(pattern, cwd string) (string, error) {
 	if strings.Contains(pattern, "\\") {
 		return joinRawPath(cwd, pattern), nil
@@ -674,14 +661,9 @@ func batchPath(pattern, cwd string) (string, error) {
 			out.WriteString(pattern[start:i])
 		}
 	}
-	// Keep raw path components until Craned and squeue expand tokens and join
-	// the literal working directory (which itself may contain '%', and tokens
-	// such as %x may expand to paths containing '/').
 	return out.String(), nil
 }
 
-// Parse entire selectors before constructing the RPC. A partially matched
-// numeric suffix must never change the job on which the submission depends.
 func (o options) dependencies(value string) (*pb.Dependencies, error) {
 	if value == "" || value == "0" {
 		return nil, nil

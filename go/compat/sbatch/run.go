@@ -82,7 +82,7 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 			fmt.Fprintln(stdout, "slurm 26.11.0")
 			return 0
 		case "help":
-			fmt.Fprint(stdout, help)
+			fmt.Fprintln(stdout, help)
 			return 0
 		case "usage":
 			fmt.Fprint(stdout, usage)
@@ -143,10 +143,6 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 	if rest := scr.Operands(); len(rest) != 0 {
 		return fail(invalidOption("Invalid directive found in batch script: %s", rest[0]))
 	}
-	// Match Slurm _validate_memory_options: each memory option tracks its final
-	// source (script/CLI vs environment). If an environment variable overrides a
-	// script directive for the same memory option, that option is now from the
-	// environment and does not conflict with a different CLI memory option.
 	memoryFromEnv := map[string]bool{}
 	for _, name := range memoryOptions {
 		if chosen.has(name) {
@@ -259,7 +255,6 @@ func waitJob(ctx context.Context, session *utils.Session, id uint32, array *pb.A
 	expected := uint64(1)
 	if array != nil {
 		expected = (uint64(array.End)-uint64(array.Start))/uint64(max(array.GetStride(), 1)) + 1
-		// Include the array parent as well as each materialized child in a single result.
 		req.NumLimit = uint32(min(expected+1, uint64(^uint32(0))))
 	}
 	retryDelay := waitPollInterval
@@ -340,8 +335,6 @@ func waitJob(ctx context.Context, session *utils.Session, id uint32, array *pb.A
 }
 
 func waitExitStatus(job *pb.JobInfo) int {
-	// A pending cancellation never started a process. Crane records its
-	// internal termination status, while Slurm reports the absent wait status as 0:0.
 	if job.Status == pb.JobStatus_Cancelled && job.NodeNum == 0 && len(job.ExecutionNode) == 0 {
 		return 0
 	}

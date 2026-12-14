@@ -67,9 +67,6 @@ func readScript(operands []string, wrap *string, stdin io.Reader, cwd, chdir, pa
 	return s, nil
 }
 
-// resolveScriptPath matches Slurm's search_path(opt.chdir, cmd, false, R_OK, false)
-// (where test_exec=false returns the first existing file before open(2)),
-// followed by open(cmd) relative to the caller's submit directory.
 func resolveScriptPath(filename, cwd, chdir, pathEnv string) string {
 	if filepath.IsAbs(filename) || strings.HasPrefix(filename, ".") {
 		return joinRawPath(cwd, filename)
@@ -159,7 +156,6 @@ func directives(s script, ignorePBS bool, diag io.Writer) ([]string, error) {
 	return result, nil
 }
 
-// Directive values are literal bytes, with quoting for whitespace. No shell expansion occurs.
 func directiveWords(line string) ([]string, error) {
 	var out []string
 	for i := 0; i < len(line); {

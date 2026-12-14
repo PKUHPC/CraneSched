@@ -65,9 +65,6 @@ func truth(env map[string]string, key string) bool {
 	return exists && (v == "" || strings.EqualFold(v, "yes") || n != 0)
 }
 
-// parseEnvVerbose matches Slurm slurm_process_option + arg_set_verbose(parse_int):
-// "yes", negative numbers, and values >= INT_MAX fail; "", "0", and non-numeric
-// values clear verbose without error. Leading ASCII whitespace is skipped like strtol.
 func parseEnvVerbose(v string) (int, bool, error) {
 	if strings.EqualFold(v, "yes") {
 		return 0, false, fmt.Errorf("Invalid numeric value %q for --verbose.", v)
@@ -99,8 +96,6 @@ func parseEnvVerbose(v string) (int, bool, error) {
 }
 
 func applyEnvironment(o options, env map[string]string, validate func(name, value string) error, onSet func(name string)) error {
-	// Only variables accepted by sbatch participate. In particular SBATCH_NTASKS
-	// and SBATCH_NODES are not substitutes for their command-line options.
 	aliases := map[string]string{"acctg-freq": "ACCTG_FREQ", "array": "ARRAY_INX", "bb": "BURST_BUFFER", "cpu-freq": "CPU_FREQ_REQ", "mem": "MEM_PER_NODE", "switches": "REQ_SWITCH", "time": "TIMELIMIT", "segment": "SEGMENT_SIZE", "verbose": "DEBUG"}
 	if v, ok := env["SLURM_HINT"]; ok {
 		if err := validate("hint", v); err != nil {
@@ -223,7 +218,6 @@ func (o options) printDefined(w io.Writer, j *pb.JobToCtld) {
 	fmt.Fprintln(w, "sbatch: end of defined options")
 }
 
-// Public options in the reference client's completion order.
 var specs = []utils.OptionSpec{
 	{Name: "account", Short: 'A', Argument: utils.RequiredArgument},
 	{Name: "acctg-freq", Argument: utils.RequiredArgument},

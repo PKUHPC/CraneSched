@@ -20,8 +20,6 @@ var (
 	relativeClock   = regexp.MustCompile("^now[ \\t]*([+-])[ \\t]*([0-9]+)[ \\t]*(seconds?|minutes?|hours?|days?|weeks?)?$")
 )
 
-// Resolve a local calendar date only after all date and time tokens are read.
-// Days/weeks keep the wall clock across daylight-saving boundaries.
 func submissionDate(option, raw string, now time.Time) (time.Time, error) {
 	invalid := func(pos int) (time.Time, error) {
 		msg := fmt.Sprintf("sbatch: error: Invalid --%s specification", option)

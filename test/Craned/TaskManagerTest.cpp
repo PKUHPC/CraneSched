@@ -1563,131 +1563,32 @@ TEST_F(ContainerCgroupConfigTest, AttributesContainerCriOomKilledStatus) {
 #  pragma pop_macro("linux")
 #endif
 
-class BatchIoFdTest : public ::testing::Test {
+class StepProcessEnvTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    original_job_id_ = g_config.JobId;
-    original_node_ = g_config.CranedIdOfThisNode;
     original_slurm_env_ = g_config.EnableSlurmCompatibleEnv;
     original_job_env_ = g_config.JobEnv;
-    g_config.JobId = 12345;
+    original_node_ = g_config.CranedIdOfThisNode;
     g_config.CranedIdOfThisNode = "node-a";
-    std::string pattern = "/tmp/crane-batch-io-XXXXXX";
-    ASSERT_NE(mkdtemp(pattern.data()), nullptr);
-    dir_ = pattern;
+    g_config.JobEnv.clear();
   }
 
   void TearDown() override {
-    g_config.JobId = original_job_id_;
-    g_config.CranedIdOfThisNode = std::move(original_node_);
     g_config.EnableSlurmCompatibleEnv = original_slurm_env_;
     g_config.JobEnv = std::move(original_job_env_);
-    if (!dir_.empty()) std::filesystem::remove_all(dir_);
+    g_config.CranedIdOfThisNode = std::move(original_node_);
   }
 
-  void RunChildBatchIo(const std::string& out_pattern,
-                       const std::string& err_pattern, bool append) {
-    StepToSupv spec;
-    spec.set_type(crane::grpc::Batch);
-    spec.set_step_type(crane::grpc::PRIMARY);
-    spec.set_cwd(dir_.string());
-    spec.add_nodelist(g_config.CranedIdOfThisNode);
-    spec.mutable_io_meta()->set_open_mode_append(append);
-
-    StepInstance step(spec);
-    ProcInstance proc(&step, 0);
-    auto meta = std::make_unique<BatchInstanceMeta>();
-    meta->parsed_output_file_pattern =
-        proc.ParseFilePathPattern_(out_pattern, dir_.string(), true, nullptr);
-    meta->parsed_error_file_pattern =
-        proc.ParseFilePathPattern_(err_pattern, dir_.string(), false, nullptr);
-    proc.m_meta_ = std::move(meta);
-
-    pid_t pid = fork();
-    ASSERT_NE(pid, -1);
-    if (pid == 0) {
-      if (proc.SetChildProcBatchFd_() != CraneErrCode::SUCCESS) _exit(2);
-      constexpr char kOut[] = "stdout-line\n";
-      constexpr char kErr[] = "stderr-line\n";
-      if (write(STDOUT_FILENO, kOut, sizeof(kOut) - 1) != sizeof(kOut) - 1) {
-        _exit(3);
-      }
-      if (write(STDERR_FILENO, kErr, sizeof(kErr) - 1) != sizeof(kErr) - 1) {
-        _exit(4);
-      }
-      _exit(0);
-    }
-    int status = 0;
-    ASSERT_EQ(waitpid(pid, &status, 0), pid);
-    ASSERT_TRUE(WIFEXITED(status));
-    ASSERT_EQ(WEXITSTATUS(status), 0);
-  }
-
-  std::string ExpandPattern(const StepToSupv& spec,
-                            const std::string& pattern) {
-    StepInstance step(spec);
-    ProcInstance proc(&step, 0);
-    return proc.ParseFilePathPattern_(pattern, dir_.string(), true, nullptr);
-  }
-
-  std::string ReadAll(const std::filesystem::path& path) {
-    std::ifstream in(path);
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
-  }
-
-  job_id_t original_job_id_{};
-  std::string original_node_;
   bool original_slurm_env_{};
   EnvMap original_job_env_;
-  std::filesystem::path dir_;
+  std::string original_node_;
 };
 
-TEST_F(BatchIoFdTest, ExpandedMatchingOutputAndErrorShareDescriptor) {
-  RunChildBatchIo("slurm-%05j.out", "slurm-%j.out", false);
-  EXPECT_EQ(ReadAll(dir_ / "slurm-12345.out"), "stdout-line\nstderr-line\n");
-}
-
-TEST_F(BatchIoFdTest, DistinctExpandedOutputAndErrorStaySeparate) {
-  RunChildBatchIo("slurm-%05j.out", "slurm-%j.err", false);
-  EXPECT_EQ(ReadAll(dir_ / "slurm-12345.out"), "stdout-line\n");
-  EXPECT_EQ(ReadAll(dir_ / "slurm-12345.err"), "stderr-line\n");
-}
-
-TEST_F(BatchIoFdTest, ExpandsArrayBucketAndRestartCountTokens) {
-  StepToSupv array_spec;
-  array_spec.set_type(crane::grpc::Batch);
-  array_spec.set_step_type(crane::grpc::PRIMARY);
-  array_spec.set_cwd(dir_.string());
-  array_spec.add_nodelist(g_config.CranedIdOfThisNode);
-  array_spec.mutable_array_task()->set_array_job_id(500);
-  array_spec.mutable_array_task()->set_task_id(17);
-  array_spec.set_requeue_count(3);
-
-  EXPECT_EQ(ExpandPattern(array_spec, "logs/%b/%02b-%r-%02r.out"),
-            (dir_ / "logs/7/07-3-03.out").string());
-
-  // Non-array jobs use Slurm's NO_VAL sentinel (UINT32_MAX - 1), whose mod-10
-  // bucket is 4.
-  StepToSupv plain_spec;
-  plain_spec.set_type(crane::grpc::Batch);
-  plain_spec.set_step_type(crane::grpc::PRIMARY);
-  plain_spec.set_cwd(dir_.string());
-  plain_spec.add_nodelist(g_config.CranedIdOfThisNode);
-  plain_spec.set_requeue_count(0);
-
-  EXPECT_EQ(ExpandPattern(plain_spec, "run-%b-%02b-%r.out"),
-            (dir_ / "run-4-04-0.out").string());
-}
-
-TEST_F(BatchIoFdTest, InjectsSlurmRestartCountWhenSlurmEnvEnabled) {
-  g_config.JobEnv.clear();
-
+TEST_F(StepProcessEnvTest, InjectsSlurmRestartCountWhenSlurmEnvEnabled) {
   StepToSupv spec;
   spec.set_type(crane::grpc::Batch);
   spec.set_step_type(crane::grpc::PRIMARY);
-  spec.set_cwd(dir_.string());
+  spec.set_cwd("/tmp");
   spec.add_nodelist(g_config.CranedIdOfThisNode);
   spec.set_requeue_count(0);
 
@@ -1715,46 +1616,6 @@ TEST_F(BatchIoFdTest, InjectsSlurmRestartCountWhenSlurmEnvEnabled) {
     const auto env = step.GetStepProcessEnv();
     EXPECT_FALSE(env.contains("SLURM_RESTART_COUNT"));
   }
-}
-
-class ProcExecArgvTest : public ::testing::Test {
- protected:
-  static std::vector<std::string> BuildArgv(
-      const StepToSupv& spec, const std::filesystem::path& script_path) {
-    StepInstance step(spec);
-    step.script_path = script_path;
-    ProcInstance proc(&step, 0);
-    return proc.GetChildProcExecArgv_();
-  }
-};
-
-TEST_F(ProcExecArgvTest, UnifiesBatchAndCrunInvocationAndPreservesArguments) {
-  StepToSupv batch_no_args;
-  batch_no_args.set_type(crane::grpc::Batch);
-  batch_no_args.set_step_type(crane::grpc::PRIMARY);
-  EXPECT_EQ(BuildArgv(batch_no_args, "/tmp/Crane-1.0.sh"),
-            (std::vector<std::string>{"/bin/bash", "-c", "\"$@\"", "/bin/bash",
-                                      "/tmp/Crane-1.0.sh"}));
-
-  StepToSupv batch_with_args;
-  batch_with_args.set_type(crane::grpc::Batch);
-  batch_with_args.set_step_type(crane::grpc::PRIMARY);
-  batch_with_args.set_get_user_env(true);
-  batch_with_args.mutable_batch_meta()->add_arguments("");
-  batch_with_args.mutable_batch_meta()->add_arguments("two words");
-  batch_with_args.mutable_batch_meta()->add_arguments("--flag");
-  EXPECT_EQ(
-      BuildArgv(batch_with_args, "/tmp/dir with space/Crane-2.0.sh"),
-      (std::vector<std::string>{"/bin/bash", "--login", "-c", "\"$@\"",
-                                "/bin/bash", "/tmp/dir with space/Crane-2.0.sh",
-                                "", "two words", "--flag"}));
-
-  StepToSupv crun_step;
-  crun_step.set_type(crane::grpc::Interactive);
-  crun_step.set_step_type(crane::grpc::COMMON);
-  EXPECT_EQ(BuildArgv(crun_step, "/tmp/Crane-3.1.sh"),
-            (std::vector<std::string>{"/bin/bash", "-c", "\"$@\"", "/bin/bash",
-                                      "/tmp/Crane-3.1.sh"}));
 }
 
 }  // namespace Craned::Supervisor

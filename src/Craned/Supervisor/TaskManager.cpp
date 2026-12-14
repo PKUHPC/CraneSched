@@ -1478,8 +1478,6 @@ CraneErrCode ProcInstance::SetChildProcBatchFd_() {
   if (stderr_file_path.empty() || stderr_file_path == stdout_file_path) {
     fmt::println(stderr, "[Task #{}] Subprocess stderr: {}", task_id,
                  stdout_file_path);
-    // if stderr file is not set or resolves to the same path as stdout,
-    // redirect stderr to stdout so both share one open file description.
     if (dup2(stdout_fd, STDERR_FILENO) == -1) {
       fmt::println(stderr,
                    "[Task #{}] Subprocess error: dup2 stderr using stdout. {}",
@@ -1610,9 +1608,6 @@ std::vector<std::string> ProcInstance::GetChildProcExecArgv_() const {
     argv.emplace_back("--login");
   }
   argv.emplace_back("-c");
-  // Let the kernel interpret the original shebang (with bash falling back for
-  // shebang-less scripts) while passing the script path and positional
-  // arguments verbatim even when --login is required.
   argv.emplace_back("\"$@\"");
   argv.emplace_back("/bin/bash");
   argv.emplace_back(m_parent_step_inst_->script_path.value().string());

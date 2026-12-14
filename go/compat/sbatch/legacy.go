@@ -67,8 +67,6 @@ var (
 	pbsDialect = buildForeignDialect(pbsFlags)
 )
 
-// Foreign directives are parsed after #SBATCH directives. Slurm selects one
-// dialect, preferring LSF, and scans up to 100 non-comment lines for it.
 func foreignDirectives(body, existingExport string) ([]string, error) {
 	for _, marker := range []string{"#BSUB", "#PBS"} {
 		var words []string
@@ -187,8 +185,6 @@ func translateForeign(marker string, words []string, existingExport string) ([]s
 	return result, nil
 }
 
-// Rewrite LSF's single-dash -cwd only in option position, never as an
-// option's value (for example, #BSUB -J -cwd) or after "--".
 func normalizeLSFCwd(words []string) {
 	for i := 0; i < len(words); i++ {
 		w := words[i]
@@ -255,8 +251,6 @@ func pbsResources(value string) ([]string, error) {
 		if !ok {
 			continue
 		}
-		// Match Slurm xlate.c: nodes/ppn/gpus/mem/walltime/cput/pcput/file/proc are
-		// case-sensitive; select/ncpus/mpiprocs/accelerator/naccelerators are not.
 		lower := strings.ToLower(key)
 		switch {
 		case key == "mem":

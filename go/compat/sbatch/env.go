@@ -84,8 +84,6 @@ func exportEnv(j *pb.JobToCtld, o options, env map[string]string) error {
 		if err != nil {
 			return err
 		}
-		// Match Slurm sbatch.c: --export-file clears the startup environment
-		// before building the job environment, then merges --export over fileEnv.
 		source = map[string]string{}
 	} else {
 		source = maps.Clone(env)
@@ -162,8 +160,6 @@ func exportEnv(j *pb.JobToCtld, o options, env map[string]string) error {
 	return nil
 }
 
-// Commas within quotes are part of the exported value. A quoted whole
-// assignment loses its surrounding quotes; quotes inside the value are literal.
 func exportList(value string) []string {
 	var items []string
 	start := 0
