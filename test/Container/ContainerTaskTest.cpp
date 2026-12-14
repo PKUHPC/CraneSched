@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -1023,7 +1024,10 @@ TEST_F(
                                      Common::CgConstant::kCgMinMem);
     start_craned_client();
     g_task_mgr = std::make_unique<TaskManager>();
-    absl::Cleanup reset_task_mgr = [] { g_task_mgr.reset(); };
+    absl::Cleanup reset_task_mgr = [] {
+      if (g_task_mgr) g_task_mgr->Shutdown();
+      g_task_mgr.reset();
+    };
     ASSERT_EQ(g_task_mgr->ExecutePodInDaemonStepAsync().get(),
               CraneErrCode::SUCCESS);
     ASSERT_EQ(g_task_mgr->GetStepStatus(), StepStatus::Configuring);
@@ -1034,6 +1038,7 @@ TEST_F(
     crane::grpc::supervisor::ShutdownSupervisorRequest req;
     crane::grpc::supervisor::ShutdownSupervisorReply reply;
     ASSERT_TRUE(supv_service.ShutdownSupervisor(&rpc_ctx, &req, &reply).ok());
+    EXPECT_TRUE(g_task_mgr->IsDaemonShutdownRequested());
     // Simulate Prolog finishing after shutdown was already requested.
     g_task_mgr->SupervisorFinishInit(StepStatus::Running);
     g_task_mgr->Wait();
@@ -1056,7 +1061,10 @@ TEST_F(
                                      Common::CgConstant::kCgMinMem);
     start_craned_client();
     g_task_mgr = std::make_unique<TaskManager>();
-    absl::Cleanup reset_task_mgr = [] { g_task_mgr.reset(); };
+    absl::Cleanup reset_task_mgr = [] {
+      if (g_task_mgr) g_task_mgr->Shutdown();
+      g_task_mgr.reset();
+    };
     ASSERT_EQ(g_task_mgr->ExecutePodInDaemonStepAsync().get(),
               CraneErrCode::SUCCESS);
     ASSERT_EQ(g_task_mgr->GetStepStatus(), StepStatus::Configuring);
@@ -1064,11 +1072,16 @@ TEST_F(
 
     g_task_mgr->FailDaemonInitAsync(ExitCode::EC_PROLOG_ERR,
                                     "Prolog failed status=3:0");
-    SupervisorServiceImpl supv_service;
-    grpc::ServerContext rpc_ctx;
-    crane::grpc::supervisor::ShutdownSupervisorRequest req;
-    crane::grpc::supervisor::ShutdownSupervisorReply reply;
-    ASSERT_TRUE(supv_service.ShutdownSupervisor(&rpc_ctx, &req, &reply).ok());
+    grpc::Status rpc_status;
+    std::thread rpc_thread([&] {
+      SupervisorServiceImpl supv_service;
+      grpc::ServerContext rpc_ctx;
+      crane::grpc::supervisor::ShutdownSupervisorRequest req;
+      crane::grpc::supervisor::ShutdownSupervisorReply reply;
+      rpc_status = supv_service.ShutdownSupervisor(&rpc_ctx, &req, &reply);
+    });
+    rpc_thread.join();
+    ASSERT_TRUE(rpc_status.ok());
     g_task_mgr->Wait();
     g_task_mgr.reset();
     g_craned_client.reset();
@@ -1093,7 +1106,10 @@ TEST_F(
                                      Common::CgConstant::kCgMinMem);
     start_craned_client();
     g_task_mgr = std::make_unique<TaskManager>();
-    absl::Cleanup reset_task_mgr = [] { g_task_mgr.reset(); };
+    absl::Cleanup reset_task_mgr = [] {
+      if (g_task_mgr) g_task_mgr->Shutdown();
+      g_task_mgr.reset();
+    };
 
     SupervisorServiceImpl supv_service;
     grpc::ServerContext rpc_ctx;

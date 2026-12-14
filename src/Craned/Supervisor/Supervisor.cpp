@@ -500,7 +500,8 @@ void StartServer(int grpc_output_fd) {
       }
     }
 
-    if (ready && !g_config.JobLifecycleHook.Prologs.empty()) {
+    if (ready && !g_task_mgr->IsDaemonShutdownRequested() &&
+        !g_config.JobLifecycleHook.Prologs.empty()) {
       CRANE_TRACE("Running Prologs...");
       RunPrologEpilogArgs run_prolog_args{
           .scripts = g_config.JobLifecycleHook.Prologs,

@@ -1775,6 +1775,28 @@ TEST_F(InteractiveStepCompletionTest,
   EXPECT_TRUE(scheduled.empty());
   EXPECT_EQ(common->Status(), Pending);
 
+  // A Pending Interactive step whose frontend disconnects during DAEMON
+  // Configuring must be erased and cancelled rather than scheduled later.
+  const step_id_t disconnected_step_id = receipt.step_id() + 1;
+  {
+    auto disconnected = std::make_unique<CommonStepInCtld>();
+    disconnected->SetFieldsByStepToCtld(job.DaemonStep()->StepToCtld());
+    disconnected->type = crane::grpc::Interactive;
+    disconnected->SetStepId(disconnected_step_id);
+    disconnected->SetStepType(COMMON);
+    disconnected->SetStatus(Pending);
+    disconnected->ntasks_per_node_min = 1;
+    disconnected->job = &job;
+    disconnected->ia_meta.emplace();
+    job.AddStep(std::move(disconnected));
+    ASSERT_NE(job.GetStep(disconnected_step_id), nullptr);
+    EXPECT_EQ(g_job_scheduler->TerminateRunningStep(
+                  {{job.JobId(), {disconnected_step_id}}},
+                  crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT),
+              CraneErrCode::SUCCESS);
+    EXPECT_EQ(job.GetStep(disconnected_step_id), nullptr);
+  }
+
   StepStatusChangeContext ready;
   job.DaemonStep()->StepStatusChange(Running, 0, "", "node", {}, &ready);
   ASSERT_EQ(ready.pending_append_steps_jobs, (std::vector<JobInCtld*>{&job}));
@@ -1786,7 +1808,7 @@ TEST_F(InteractiveStepCompletionTest,
   EXPECT_EQ(primary_rpc.step_id(), kPrimaryStepId);
   EXPECT_EQ(job.GetStep(primary_rpc.step_id()), job.PrimaryStep());
 
-  ASSERT_EQ(job.SchedulePendingSteps(&scheduled), 1U);
+  ASSERT_EQ(job.SchedulePendingSteps(&scheduled), 2U);
   ASSERT_EQ(scheduled, (std::vector<CommonStepInCtld*>{common}));
   const auto common_rpc = common->GetStepToD("node");
   EXPECT_EQ(common_rpc.step_type(), COMMON);

@@ -19,6 +19,8 @@
 #pragma once
 #include <sched.h>
 
+#include <mutex>
+
 #include "PublicDefs.pb.h"
 #include "SupervisorPublicDefs.h"
 // Precompiled header comes first.
@@ -723,7 +725,13 @@ class TaskManager {
 
   std::future<CraneErrCode> MigrateSshProcToCgroupAsync(pid_t pid);
 
-  void SetAllowDaemonShutdown() { m_allow_daemon_shutdown_ = true; }
+  void SetAllowDaemonShutdown() {
+    std::lock_guard<std::mutex> lk(m_daemon_lifecycle_mtx_);
+    m_allow_daemon_shutdown_.store(true);
+  }
+  bool IsDaemonShutdownRequested() const {
+    return m_allow_daemon_shutdown_.load();
+  }
 
   void Shutdown() { m_supervisor_exit_ = true; }
 
@@ -739,8 +747,7 @@ class TaskManager {
     TaskFinalizeCause cause{TaskFinalizeCause::NORMAL};
   };
 
-  struct DaemonPodTerminateQueueElem {
-    bool init_failure{false};
+  struct DaemonInitFailure {
     uint32_t exit_code{0};
     std::string reason;
   };
@@ -790,7 +797,6 @@ class TaskManager {
 
   std::shared_ptr<uvw::loop> m_uvw_loop_;
 
-  std::shared_ptr<uvw::async_handle> m_supervisor_finish_init_handle_;
   ConcurrentQueue<std::tuple<crane::grpc::JobStatus, uint32_t, std::string>>
       m_shutdown_status_queue_;
   std::shared_ptr<uvw::async_handle> m_shutdown_supervisor_handle_;
@@ -809,9 +815,11 @@ class TaskManager {
   std::shared_ptr<uvw::async_handle> m_execute_daemon_pod_async_handle_;
   bool m_daemon_pod_executed_{false};
 
-  // Actively shutdown a running daemon pod.
+  // Actively shutdown a running or configuring daemon pod.
   std::shared_ptr<uvw::async_handle> m_terminate_daemon_pod_async_handle_;
-  ConcurrentQueue<DaemonPodTerminateQueueElem> m_daemon_pod_terminate_queue_;
+  std::atomic_bool m_daemon_pod_terminate_requested_{false};
+  std::mutex m_daemon_lifecycle_mtx_;
+  std::optional<DaemonInitFailure> m_daemon_init_failure_;
 
   // Task is already terminated
   std::shared_ptr<uvw::async_handle> m_task_finalizing_async_handle_;

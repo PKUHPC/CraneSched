@@ -421,9 +421,10 @@ std::expected<void, std::string> WritePrivateFileAt(
                 O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0) break;
     if (errno != EEXIST) {
+      const int err = errno;
       return std::unexpected(
           std::format("failed to create temporary private file for {}: {}",
-                      target_path.string(), std::strerror(errno)));
+                      target_path.string(), std::strerror(err)));
     }
   }
   if (fd < 0) {
@@ -441,9 +442,10 @@ std::expected<void, std::string> WritePrivateFileAt(
     ssize_t written = write(fd, remaining.data(), remaining.size());
     if (written < 0) {
       if (errno == EINTR) continue;
+      const int err = errno;
       return std::unexpected(std::format("failed to write private file {}: {}",
                                          target_path.string(),
-                                         std::strerror(errno)));
+                                         std::strerror(err)));
     }
     if (written == 0) {
       return std::unexpected(
@@ -454,23 +456,26 @@ std::expected<void, std::string> WritePrivateFileAt(
   }
 
   if (fchmod(fd, 0600) != 0) {
+    const int err = errno;
     return std::unexpected(
         std::format("failed to set permissions on private file {}: {}",
-                    target_path.string(), std::strerror(errno)));
+                    target_path.string(), std::strerror(err)));
   }
 
   const int close_rc = close(fd);
   fd = -1;
   if (close_rc != 0) {
+    const int err = errno;
     return std::unexpected(std::format("failed to close private file {}: {}",
                                        target_path.string(),
-                                       std::strerror(errno)));
+                                       std::strerror(err)));
   }
 
   if (renameat(dir_fd, tmp_name.c_str(), dir_fd, file_name) != 0) {
+    const int err = errno;
     return std::unexpected(std::format("failed to publish private file {}: {}",
                                        target_path.string(),
-                                       std::strerror(errno)));
+                                       std::strerror(err)));
   }
   tmp_name.clear();
   return {};

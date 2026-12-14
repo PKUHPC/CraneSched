@@ -32,6 +32,8 @@ TEST(CriClientTest, CheckRuntimeVersion) {
            {"containerd", "1.7.27", "2.0.0"},
            {"containerd", "2.0.0-rc1", "2.0.0"},
            {"containerd", "v2.0.0+bad/meta", "2.0.0"},
+           {"containerd", "2.0.0+{vendor}", "2.0.0"},
+           {"containerd{x}", "2.0.0", "unsupported"},
            {"cri-o", "1.29.5", "1.30.0"},
            {"cri-o", "1.30", "1.30.0"},
            {"", "9.9.9", "unsupported"},

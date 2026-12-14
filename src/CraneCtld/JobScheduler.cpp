@@ -4167,6 +4167,21 @@ CraneErrCode JobScheduler::SetHoldForJobInRamAndDb_(job_id_t job_id, bool hold,
 CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
     CommonStepInCtld* step, crane::grpc::TerminateSource terminate_source) {
   auto* common_step = static_cast<CommonStepInCtld*>(step);
+  if (step->Status() == crane::grpc::JobStatus::Pending) {
+    if (step->type == crane::grpc::Interactive &&
+        common_step->ia_meta.has_value()) {
+      common_step->ia_meta->has_been_cancelled_on_front_end = true;
+    }
+    if (step->job != nullptr) {
+      if (auto erased = step->job->EraseStep(step->StepId())) {
+        m_cancel_job_queue_.enqueue(
+            CancelPendingStepQueueElem{.step = std::move(erased)});
+        if (m_cancel_job_async_handle_) m_cancel_job_async_handle_->send();
+      }
+    }
+    return CraneErrCode::SUCCESS;
+  }
+
   bool need_to_be_terminated = false;
   if (step->type == crane::grpc::Interactive) {
     auto& meta = common_step->ia_meta.value();
@@ -5767,10 +5782,12 @@ void JobScheduler::CleanCancelJobQueueCb_() {
       // ask them to exit
       if (!meta.has_been_cancelled_on_front_end) {
         meta.has_been_cancelled_on_front_end = true;
-        g_thread_pool->detach_task(
-            [cb = meta.cb_step_cancel, job_id = step->job_id,
-             step_id = step->StepId()] { cb({job_id, step_id}); });
-      } else {
+        if (meta.cb_step_cancel) {
+          g_thread_pool->detach_task(
+              [cb = meta.cb_step_cancel, job_id = step->job_id,
+               step_id = step->StepId()] { cb({job_id, step_id}); });
+        }
+      } else if (meta.cb_step_completed) {
         // Cancel request from crun/calloc, reply CompletionAck
         g_thread_pool->detach_task(
             [cb = meta.cb_step_completed, cfored = meta.cfored_name,
@@ -5778,10 +5795,10 @@ void JobScheduler::CleanCancelJobQueueCb_() {
               cb({job_id, step_id, true, cfored});
             });
       }
-    } else {
+    } else if (step->type != crane::grpc::Container) {
       CRANE_ERROR(
-          "[Step #{}.{}] Only interactive steps support pending step "
-          "cancellation.",
+          "[Step #{}.{}] Only interactive or container steps support pending "
+          "step cancellation.",
           step->job_id, step->StepId());
     }
   }
