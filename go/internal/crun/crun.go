@@ -1039,7 +1039,9 @@ writing:
 						return
 					}
 				default:
-					_ = writer.Flush()
+					if err := writer.Flush(); err != nil {
+						log.Debugf("Failed to flush stdout on exit: %v", err)
+					}
 					return
 				}
 			}
@@ -1072,7 +1074,9 @@ writing:
 						return
 					}
 				default:
-					_ = writer.Flush()
+					if err := writer.Flush(); err != nil {
+						log.Debugf("Failed to flush stderr on exit: %v", err)
+					}
 					return
 				}
 			}

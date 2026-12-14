@@ -37,3 +37,7 @@ linters:
     generated: lax
     paths:
       - generated
+    rules:
+      - linters:
+          - errcheck
+        source: '^\s*defer\s+.*(\bClose|\bos\.Remove(All)?)\('

@@ -168,8 +168,7 @@ func saveUserCredentials(ctx context.Context, dir string, key, csr, certificate 
 		if err != nil {
 			return err
 		}
-		tmpName := tmp.Name()
-		defer func() { _ = os.Remove(tmpName) }()
+		defer os.Remove(tmp.Name())
 		staged[file.name] = tmp.Name()
 		if err = tmp.Chmod(file.mode); err == nil {
 			_, err = tmp.Write(file.data)

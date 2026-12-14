@@ -558,7 +558,7 @@ func (m *StateMachineOfCattach) StdinReaderRoutine() {
 		return
 	}
 
-	defer func() { _ = syscall.Close(epfd) }()
+	defer syscall.Close(epfd)
 	defer close(m.chanInputFromTerm)
 	events := make([]syscall.EpollEvent, 10)
 	buf := make([]byte, 4096)
@@ -773,7 +773,9 @@ writing:
 						return
 					}
 				default:
-					_ = writer.Flush()
+					if err := writer.Flush(); err != nil {
+						log.Debugf("Failed to flush stderr on exit: %v", err)
+					}
 					return
 				}
 			}

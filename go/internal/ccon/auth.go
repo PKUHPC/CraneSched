@@ -276,8 +276,7 @@ func loginExecute(cmd *cobra.Command, args []string) error {
 
 	if username == "" {
 		fmt.Print("Username: ")
-		_, _ = fmt.Scanln(&username)
-		if username == "" {
+		if _, err := fmt.Scanln(&username); err != nil || username == "" {
 			return util.NewCraneErr(util.ErrorCmdArg, "username is required")
 		}
 	}
