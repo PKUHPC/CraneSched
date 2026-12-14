@@ -344,6 +344,8 @@ message RuntimeAttrOfJob {
   string hold_reason = 33;
   // When present, overrides the submitted reservation, including an empty name.
   optional string reservation = 34;
+  // Latest confirmed step end time across completed steps of this attempt.
+  google.protobuf.Timestamp last_step_end_time = 36;
 }
 
 message StepToCtld {
@@ -429,6 +431,8 @@ message RuntimeAttrOfStep {
 
   // Normalized query request, retained for recovery archival.
   GresMap requested_gres = 36;
+  // Latest recorded per-node terminal timestamp for partial step completion.
+  google.protobuf.Timestamp last_node_end_time = 37;
 }
 
 message StepNextIdInEmbeddedDb {

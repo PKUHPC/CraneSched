@@ -1425,6 +1425,8 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       }
       g_test_archive_capture = nullptr;
       g_craned_keeper.reset();
+      spdlog::drop("conn");
+      g_runtime_status.conn_logger.reset();
       g_meta_container.reset();
       g_db_client.reset();
       spdlog::drop("mongodb");

@@ -6523,10 +6523,11 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         job->SetExitCode(job_finished_status.value().second);
 
         const absl::Time end_time =
-            absl::FromUnixSeconds(effective_timestamp.seconds()) +
-            absl::Nanoseconds(effective_timestamp.nanos());
-        job->RecordStepEndTime(end_time);
-        job->SetEndTime(job->LastStepEndTime());
+            job->LastStepEndTime() != absl::InfinitePast()
+                ? job->LastStepEndTime()
+                : absl::FromUnixSeconds(effective_timestamp.seconds()) +
+                      absl::Nanoseconds(effective_timestamp.nanos());
+        job->SetEndTime(end_time);
 
         for (const auto& craned_id : job->CranedIds()) {
           context.craned_jobs_to_free[craned_id].emplace_back(job_id);

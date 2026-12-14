@@ -1269,7 +1269,7 @@ struct JobInCtld {
   void SetEndTimeByUnixSecond(uint64_t val);
   absl::Time const& EndTime() const { return end_time; }
   int64_t EndTimeInUnixSecond() const { return ToUnixSeconds(end_time); }
-  void RecordStepEndTime(absl::Time end_time);
+  bool RecordStepEndTime(absl::Time end_time);
   [[nodiscard]] absl::Time LastStepEndTime() const {
     return last_step_end_time;
   }
