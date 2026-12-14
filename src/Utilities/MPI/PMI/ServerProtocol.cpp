@@ -233,8 +233,10 @@ void Server::Impl::Pmi2Put_(Client& client, const Fields& request) {
   }
 }
 void Server::Impl::Pmi2Get_(Client& client, const Fields& request) {
-  if (!request.contains("key") || !request.contains("jobid") ||
-      request.at("jobid") != m_jobid_) {
+  const auto jobid = request.find("jobid");
+  if (!request.contains("key") ||
+      (jobid != request.end() && !jobid->second.empty() &&
+       jobid->second != m_jobid_)) {
     Reply_(client, request, {{"errmsg", "invalid job or key"}}, 3);
     return;
   }

@@ -944,6 +944,122 @@ TEST(CranedTerminationRegistration,
   std::filesystem::remove_all(directory);
 }
 
+namespace {
+class BlockingMpiRuntime final : public mpi::Runtime {
+ public:
+  BlockingMpiRuntime(std::promise<void>& entered,
+                     std::shared_future<void> release,
+                     std::atomic<bool>& delivery_finished,
+                     std::atomic<bool>& destroyed,
+                     std::atomic<bool>& destroyed_while_in_flight)
+      : m_entered_(entered),
+        m_release_(std::move(release)),
+        m_delivery_finished_(delivery_finished),
+        m_destroyed_(destroyed),
+        m_destroyed_while_in_flight_(destroyed_while_in_flight) {}
+
+  ~BlockingMpiRuntime() override {
+    if (!m_delivery_finished_.load(std::memory_order_acquire))
+      m_destroyed_while_in_flight_.store(true, std::memory_order_release);
+    m_destroyed_.store(true, std::memory_order_release);
+  }
+
+  bool Init(const mpi::Config&, const crane::grpc::StepToD&) override {
+    return true;
+  }
+
+  std::optional<mpi::LaunchInfo> PrepareTask(uint32_t) override {
+    return std::nullopt;
+  }
+
+  bool ReceivePeers(
+      const std::vector<std::pair<CranedId, std::string>>& peers) override {
+    m_received_count_.fetch_add(peers.size(), std::memory_order_relaxed);
+    if (!m_entered_signaled_.exchange(true, std::memory_order_acq_rel)) {
+      m_entered_.set_value();
+      m_release_.wait();
+      m_delivery_finished_.store(true, std::memory_order_release);
+    }
+    return !m_destroyed_.load(std::memory_order_acquire);
+  }
+
+  void TaskExited(uint32_t) override {}
+  bool Failed() const override { return false; }
+
+ private:
+  std::promise<void>& m_entered_;
+  std::shared_future<void> m_release_;
+  std::atomic<bool>& m_delivery_finished_;
+  std::atomic<bool>& m_destroyed_;
+  std::atomic<bool>& m_destroyed_while_in_flight_;
+  std::atomic<bool> m_entered_signaled_{false};
+  std::atomic<size_t> m_received_count_{0};
+};
+}  // namespace
+
+TEST(MpiEndpointDeliveryTeardownTest,
+     WaitsForInFlightDeliveryAndRejectsNewDeliveriesDuringCleanUp) {
+  crane::grpc::StepToD step_proto;
+  step_proto.set_job_id(77);
+  step_proto.set_step_id(1);
+  step_proto.set_type(crane::grpc::JobType::Interactive);
+  step_proto.mutable_interactive_meta()->set_mpi("pmix");
+  StepInstance step(step_proto);
+
+  std::promise<void> entered;
+  auto entered_future = entered.get_future();
+  std::promise<void> release;
+  auto release_future = release.get_future().share();
+  std::atomic<bool> delivery_finished{false};
+  std::atomic<bool> destroyed{false};
+  std::atomic<bool> destroyed_while_in_flight{false};
+
+  step.PublishMpiRuntime(std::make_unique<BlockingMpiRuntime>(
+      entered, release_future, delivery_finished, destroyed,
+      destroyed_while_in_flight));
+
+  const std::vector<std::pair<CranedId, std::string>> peers{
+      {"node1", "127.0.0.1:41001"}};
+  std::atomic<bool> first_ok{false};
+  std::thread delivery_thread(
+      [&] { first_ok.store(step.DeliverMpiEndpoints(peers)); });
+
+  ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+
+  std::atomic<bool> cleanup_done{false};
+  std::thread cleanup_thread([&] {
+    step.CleanUp();
+    cleanup_done.store(true, std::memory_order_release);
+  });
+
+  // Once teardown starts, new deliveries must be rejected immediately while
+  // the in-flight call keeps the runtime alive.
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool rejected_during_teardown = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (!step.DeliverMpiEndpoints(peers)) {
+      rejected_during_teardown = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_TRUE(rejected_during_teardown);
+  EXPECT_FALSE(destroyed.load(std::memory_order_acquire));
+  EXPECT_FALSE(cleanup_done.load(std::memory_order_acquire));
+
+  release.set_value();
+  delivery_thread.join();
+  cleanup_thread.join();
+
+  EXPECT_TRUE(first_ok.load());
+  EXPECT_TRUE(delivery_finished.load());
+  EXPECT_TRUE(destroyed.load());
+  EXPECT_FALSE(destroyed_while_in_flight.load());
+  EXPECT_FALSE(step.DeliverMpiEndpoints(peers));
+  EXPECT_EQ(step.mpi_runtime, nullptr);
+}
+
 class StepProcessEnvTest : public ::testing::Test {
  protected:
   void SetUp() override {

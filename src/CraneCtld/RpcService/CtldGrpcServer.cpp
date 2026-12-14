@@ -679,7 +679,8 @@ grpc::Status CtldForInternalServiceImpl::BroadcastMpiEndpoint(
     crane::grpc::mpi::BroadcastMpiEndpointReply* response) {
   if (!g_runtime_status.srv_ready.load(std::memory_order_acquire))
     return {grpc::StatusCode::UNAVAILABLE, "CraneCtld server is not ready"};
-  auto lifecycle_lock = LockFutureNodeLifecycle(request->endpoint().craned_id());
+  auto lifecycle_lock =
+      LockFutureNodeLifecycle(request->endpoint().craned_id());
   auto authentication = AuthenticateCranedSession(
       context, request->endpoint().craned_id(), request->session_id());
   if (!authentication.ok()) return authentication;

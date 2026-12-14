@@ -19,6 +19,7 @@
 #pragma once
 #include <sched.h>
 
+#include <condition_variable>
 #include <mutex>
 
 #include "PublicDefs.pb.h"
@@ -139,6 +140,12 @@ class StepInstance {
   // Do some preparation needed by all tasks.
   CraneErrCode Prepare();
   void CleanUp();
+
+  // Synchronize MPI runtime lifetime with concurrent gRPC endpoint deliveries.
+  void PublishMpiRuntime(std::unique_ptr<mpi::Runtime> runtime);
+  bool DeliverMpiEndpoints(
+      const std::vector<std::pair<CranedId, std::string>>& peers);
+  void ResetMpiRuntime();
 
   /*
   A Step can be classified from multiple perspectives:
@@ -281,6 +288,10 @@ class StepInstance {
   crane::grpc::StepToD m_step_to_supv_;
   std::unique_ptr<cri::CriClient> m_cri_client_;
   std::unique_ptr<CforedClient> m_cfored_client_;
+  std::mutex m_mpi_runtime_mutex_;
+  std::condition_variable m_mpi_runtime_cv_;
+  size_t m_mpi_endpoint_deliveries_{0};
+  bool m_mpi_runtime_closing_{false};
   std::unordered_map<task_id_t, std::unique_ptr<ITaskInstance>> m_task_map_;
 };
 

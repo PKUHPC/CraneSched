@@ -826,3 +826,44 @@ TEST(Pmi2Server, UnfinishedRingTimesOutOrFailsWhenARankExits) {
     EXPECT_TRUE(WaitFor(failures, 1));
   }
 }
+
+TEST(Pmi2Server, KvsGetAcceptsEmptyJobIdAndRejectsOtherJob) {
+  pmi::Server server;
+  ASSERT_TRUE(server.Init(Config(), Step(20), {}, 3s));
+  auto launch = server.PrepareTask(0);
+  ASSERT_TRUE(launch);
+  Send(launch->fd, "cmd=init pmi_version=2 pmi_subversion=0\n");
+  ASSERT_NE(Read(launch->fd).find("rc=0"), std::string::npos);
+
+  auto frame = [&](std::string_view body) {
+    auto header = std::to_string(body.size());
+    header.insert(0, 6 - header.size(), ' ');
+    Send(launch->fd, header + std::string(body));
+    return Read(launch->fd);
+  };
+
+  ASSERT_NE(frame("cmd=fullinit;pmirank=0;").find("rc=0;"), std::string::npos);
+  ASSERT_NE(frame("cmd=kvs-put;key=k1;value=v1;").find("rc=0;"),
+            std::string::npos);
+  ASSERT_NE(frame("cmd=kvs-fence;").find("rc=0;"), std::string::npos);
+
+  // Slurm PMI2_KVS_Get(NULL, ...) serializes an empty jobid=.
+  auto empty_jobid = frame("cmd=kvs-get;jobid=;srcid=-1;key=k1;");
+  EXPECT_NE(empty_jobid.find("rc=0;"), std::string::npos) << empty_jobid;
+  EXPECT_NE(empty_jobid.find("found=TRUE;"), std::string::npos) << empty_jobid;
+  EXPECT_NE(empty_jobid.find("value=v1;"), std::string::npos) << empty_jobid;
+
+  auto explicit_jobid = frame("cmd=kvs-get;jobid=42.20;srcid=-1;key=k1;");
+  EXPECT_NE(explicit_jobid.find("rc=0;"), std::string::npos) << explicit_jobid;
+  EXPECT_NE(explicit_jobid.find("value=v1;"), std::string::npos)
+      << explicit_jobid;
+
+  auto other_jobid = frame("cmd=kvs-get;jobid=99.1;srcid=-1;key=k1;");
+  EXPECT_NE(other_jobid.find("rc=3;"), std::string::npos) << other_jobid;
+  EXPECT_NE(other_jobid.find("errmsg=invalid job or key;"), std::string::npos)
+      << other_jobid;
+
+  ASSERT_NE(frame("cmd=finalize;").find("finalize-response"),
+            std::string::npos);
+  server.TaskExited(0);
+}

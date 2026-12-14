@@ -7,9 +7,12 @@ client handshake determines the PMI wire protocol, not the MPI vendor name.
 
 `CRANE_ENABLE_PMI2` defaults to ON and is independent of `CRANE_ENABLE_PMIX`.
 When disabled, steps selecting `--mpi=pmi2` are rejected, including PMI-1.1
-clients using that runtime. Deploy matching
-controller, compute and frontend versions; older versions do not gain PMI-2
-support merely because the internal RPC additions are wire compatible.
+clients using that runtime. Because this release replaces the previous internal
+PMIx `BroadcastPmixPort` RPC with unified MPI endpoint RPCs, mixed-version
+`cranectld` and `craned`/`csupervisor` nodes are not wire compatible for MPI
+steps during a rolling upgrade. Drain active MPI steps before upgrading, then
+upgrade the controller, compute daemons/supervisors, and `crun` frontends
+together to matching versions.
 
 The `craned` package includes CraneSched's native PMI-2 client. The build installs `libpmi2.so`, exporting the standard PMI-2 interface and the `PMIX_Ring` extension, under
 `${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/crane/pmi2/`, and the public
@@ -25,12 +28,13 @@ crun -N 2 -n 4 --ntasks-per-node=2 --mpi=pmi2 ./mpi_application
 ```
 
 For Intel MPI, point `I_MPI_PMI_LIBRARY` at the installed PMI-2 client, for example
-`/usr/lib64/crane/pmi2/libpmi2.so`. Validate the exact Intel version, actual loaded
-client and selected transport. MPICH can use the PMI-1.1 or PMI-2 interface enabled
-in its build; WM1 MPICH 3.2.1 uses PMI-1.1. Open MPI 4 needs
-its PMI direct-launch component built with PMI-2; select `OMPI_MCA_ess=pmi` when
+`/usr/lib64/crane/pmi2/libpmi2.so` (Intel MPI 2017/2018 also requires `I_MPI_PMI2=1`).
+Validate the exact Intel version, actual loaded client and selected transport.
+MPICH uses whichever PMI-1.1 or PMI-2 interface was enabled in its build. Open MPI 4
+needs its PMI direct-launch component built with PMI-2; select `OMPI_MCA_ess=pmi` when
 necessary. PMIx-only installations should use `--mpi=pmix`. Keep application
-library paths consistent with the compiler wrapper.
+library paths consistent with the compiler wrapper and avoid mixing multiple MPI
+implementations in the same shell.
 
 PMIx and PMI-2 `crun` steps can run in one batch allocation, with independent
 rank state, KVS and channels. Do not wrap the application in `mpirun`, Hydra or

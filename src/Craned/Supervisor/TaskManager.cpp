@@ -424,9 +424,9 @@ CraneErrCode StepInstance::Prepare() {
       close(xauth_fd);
     }
     if (!IsDaemon() && !m_step_to_supv_.interactive_meta().mpi().empty()) {
-      mpi_runtime =
+      auto runtime =
           mpi::CreateRuntime(m_step_to_supv_.interactive_meta().mpi());
-      if (!mpi_runtime) return CraneErrCode::ERR_INVALID_PARAM;
+      if (!runtime) return CraneErrCode::ERR_INVALID_PARAM;
       mpi::Config mpi_config{
           .UseTls = g_config.CforedListenConf.TlsConfig.Enabled,
           .TlsCerts = g_config.CforedListenConf.TlsConfig.TlsCerts,
@@ -440,8 +440,10 @@ CraneErrCode StepInstance::Prepare() {
           .CranedIdToNodeAddr = g_config.CranedIdToNodeAddr,
           .EnableSlurmCompatibleEnv = g_config.EnableSlurmCompatibleEnv};
 
-      if (!mpi_runtime->Init(mpi_config, m_step_to_supv_)) {
-        mpi_runtime.reset();
+      auto* runtime_ptr = runtime.get();
+      PublishMpiRuntime(std::move(runtime));
+      if (!runtime_ptr->Init(mpi_config, m_step_to_supv_)) {
+        ResetMpiRuntime();
         mpi_init_failed = true;
         return CraneErrCode::ERR_GENERIC_FAILURE;
       }
@@ -450,8 +452,49 @@ CraneErrCode StepInstance::Prepare() {
   return CraneErrCode::SUCCESS;
 }
 
+void StepInstance::PublishMpiRuntime(std::unique_ptr<mpi::Runtime> runtime) {
+  std::lock_guard lock(m_mpi_runtime_mutex_);
+  m_mpi_runtime_closing_ = false;
+  mpi_runtime = std::move(runtime);
+}
+
+bool StepInstance::DeliverMpiEndpoints(
+    const std::vector<std::pair<CranedId, std::string>>& peers) {
+  mpi::Runtime* runtime = nullptr;
+  {
+    std::lock_guard lock(m_mpi_runtime_mutex_);
+    if (m_mpi_runtime_closing_ || !mpi_runtime) return false;
+    runtime = mpi_runtime.get();
+    ++m_mpi_endpoint_deliveries_;
+  }
+  struct DeliveryGuard {
+    StepInstance* self;
+    ~DeliveryGuard() {
+      std::lock_guard lock(self->m_mpi_runtime_mutex_);
+      --self->m_mpi_endpoint_deliveries_;
+      if (self->m_mpi_endpoint_deliveries_ == 0 &&
+          self->m_mpi_runtime_closing_) {
+        self->m_mpi_runtime_cv_.notify_all();
+      }
+    }
+  } guard{this};
+  return runtime->ReceivePeers(peers);
+}
+
+void StepInstance::ResetMpiRuntime() {
+  std::unique_ptr<mpi::Runtime> runtime;
+  {
+    std::unique_lock lock(m_mpi_runtime_mutex_);
+    m_mpi_runtime_closing_ = true;
+    m_mpi_runtime_cv_.wait(lock,
+                           [this] { return m_mpi_endpoint_deliveries_ == 0; });
+    runtime = std::move(mpi_runtime);
+  }
+  runtime.reset();
+}
+
 void StepInstance::CleanUp() {
-  mpi_runtime.reset();
+  ResetMpiRuntime();
   if (script_path.has_value()) util::os::DeleteFile(script_path.value());
   if (x11_meta.has_value()) {
     auto x11_auth_path = x11_meta.value().x11_auth_path;
@@ -3650,8 +3693,7 @@ void TaskManager::SupervisorFinishInit(StepStatus status) {
 bool TaskManager::ReceiveMpiEndpoints(
     const crane::grpc::mpi::ReceiveMpiEndpointsRequest& request) {
   const auto& step = m_step_.GetStep();
-  if (!m_step_.mpi_runtime || request.job_id() != step.job_id() ||
-      request.step_id() != step.step_id())
+  if (request.job_id() != step.job_id() || request.step_id() != step.step_id())
     return false;
   const auto& protocol = step.interactive_meta().mpi();
   if (!((request.protocol() == crane::grpc::mpi::PROTOCOL_PMI &&
@@ -3665,7 +3707,7 @@ bool TaskManager::ReceiveMpiEndpoints(
     if (endpoint.craned_id() != g_config.CranedIdOfThisNode)
       peers.emplace_back(endpoint.craned_id(), endpoint.address());
   }
-  return m_step_.mpi_runtime->ReceivePeers(peers);
+  return m_step_.DeliverMpiEndpoints(peers);
 }
 
 void TaskManager::Wait() {

@@ -6,7 +6,7 @@ PMIx 仍通过 `--mpi=pmix` 选择。这里的 `pmi2` 是 CraneSched 的进程�
 ## 构建与安装
 
 `CRANE_ENABLE_PMI2` 默认 ON，与 `CRANE_ENABLE_PMIX` 独立。关闭时提交 `--mpi=pmi2` 的 step 会在准入阶段报错，包括使用该 runtime 的 PMI-1.1 客户端。
-控制端、计算端和 `crun` 应部署支持该协议的同一产品版本；新增内部 RPC 不代表旧版本支持 PMI-2。
+本版本用统一的 MPI 端点 RPC 替换了旧版内部 `BroadcastPmixPort` RPC，**不支持控制端与计算端跨版本混部滚动升级**。升级前需先排空运行中的 MPI step，再协调升级控制端（`cranectld`）、计算端（`craned` / `csupervisor`）与前端（`crun`）至匹配版本。
 
 `craned` 软件包包含 CraneSched 自有的 PMI-2 客户端。构建会生成导出标准 PMI-2 接口及 `PMIX_Ring` 扩展的 `libpmi2.so`，安装在
 `${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/crane/pmi2/`。
@@ -30,14 +30,10 @@ crun -N 2 -n 4 --ntasks-per-node=2 --mpi=pmi2 ./intel_mpi_application
 ```
 
 `--mpi=pmi2` 选择的是 CraneSched 的 PMI-2 服务端协议，不会识别 MPI 厂商，也不会自动设置
-`I_MPI_PMI2` 或 `OMPI_MCA_ess`。Intel MPI 2017/2018 还需要显式选择 PMI-2 路径；WM1 测试镜像通过
-Environment Modules 提供 `intel-pmi2` profile，设置 `I_MPI_PMI2=1` 和匹配的客户端库。Open MPI 4
-的 PMI-2 构建通过 `openmpi-pmi2` profile 设置 `OMPI_MCA_ess=pmi`。每次更换 MPI 实现前执行
-`module purge`，测试后卸载当前 module；不要把两个实现的库路径混合到同一 shell。
+`I_MPI_PMI2` 或 `OMPI_MCA_ess`。Intel MPI 2017/2018 除设置 `I_MPI_PMI_LIBRARY` 外，还需要显式导出 `I_MPI_PMI2=1` 以启用 PMI-2 路径；Open MPI 4 的 PMI 直接启动组件需要在构建时包含 PMI-2，必要时显式设置 `OMPI_MCA_ess=pmi`。若集群使用 Environment Modules 管理多套 MPI，请确保同一 shell 中仅加载一套 MPI 实现，不要混用不同实现的库路径。
 
 必须对实际安装的 Intel MPI 版本、客户端加载路径和网络 transport 做端到端验证。
-MPICH 可通过其实际构建启用的 PMI-1.1 或 PMI-2 接口连接；WM1 MPICH 3.2.1 使用 PMI-1.1。Open MPI 4 的 PMI 直接启动组件需要在构建时包含 PMI-2，
-必要时通过 `OMPI_MCA_ess=pmi` 选择；仅含 PMIx 的发行版构建应继续使用 `--mpi=pmix`。
+MPICH 可通过其实际构建启用的 PMI-1.1 或 PMI-2 接口连接；仅含 PMIx 的 Open MPI 构建应继续使用 `--mpi=pmix`。
 MPI SDK 的库搜索路径由应用部署负责，不要混用不同实现的 `libmpi`。
 
 可以在同一批作业内依次执行带不同 `--mpi` 选择的 `crun` step；每个 step 的 KVS、rank、fd 和端点独立。

@@ -170,6 +170,15 @@ int main(int argc, char** argv) {
   CHECK(PMI2_KVS_Get(jobid, PMI2_ID_NULL, "escaped", value, sizeof(value),
                      &length));
   if (strcmp(value, "a;b=c;;d")) return 8;
+  CHECK(PMI2_KVS_Get(NULL, PMI2_ID_NULL, "escaped", value, sizeof(value),
+                     &length));
+  if (strcmp(value, "a;b=c;;d")) return 8;
+  CHECK(
+      PMI2_KVS_Get("", PMI2_ID_NULL, "escaped", value, sizeof(value), &length));
+  if (strcmp(value, "a;b=c;;d")) return 8;
+  if (PMI2_KVS_Get("other-job", PMI2_ID_NULL, "escaped", value, sizeof(value),
+                   &length) == PMI2_SUCCESS)
+    return 16;
   if (PMI2_Job_Connect("other-job", NULL) == PMI2_SUCCESS) return 9;
   CHECK(PMI2_Finalize());
   printf("PMI2_OK rank=%d size=%d jobid=%s\n", rank, size, jobid);
