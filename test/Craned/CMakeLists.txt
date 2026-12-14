@@ -18,7 +18,10 @@ set(task_manager_test_support
         ../../src/Craned/Supervisor/CranedClient.cpp
         ../../src/Craned/Supervisor/CforedClient.cpp
         ../../src/Craned/Supervisor/SupervisorServer.cpp)
-add_executable(task_manager_test TaskManagerTest.cpp ${task_manager_test_support})
+add_executable(task_manager_test
+        TaskManagerTest.cpp
+        CranedClientTest.cpp
+        ${task_manager_test_support})
 target_link_libraries(task_manager_test
         GTest::gtest
         GTest::gtest_main
@@ -26,7 +29,7 @@ target_link_libraries(task_manager_test
         Utility_CriClient
         Utility_BindFs
         Utility_Pmix)
-gtest_discover_tests(task_manager_test)
+gtest_discover_tests(task_manager_test PROPERTIES TIMEOUT 30)
 
 # Exercise the production completion polling, config parser and shutdown.
 # The tests include JobManager.cpp and Craned.cpp; link the remaining sources.
