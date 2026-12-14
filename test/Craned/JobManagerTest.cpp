@@ -516,6 +516,27 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
     manager_->CleanUpJobEnvironment_(job_id, std::move(ctx), true);
   }
 
+  static void LaunchStep(JobManager& jm, std::unique_ptr<StepInstance> step) {
+    jm.LaunchStepMt_(std::move(step));
+  }
+
+  static void InstallJob(JobManager& jm, job_id_t job_id,
+                         const std::filesystem::path& cg_dir) {
+    crane::grpc::JobToD job_spec;
+    job_spec.set_job_id(job_id);
+    JobInD job(job_spec);
+    std::filesystem::create_directories(cg_dir);
+    job.cgroup =
+        std::make_unique<Common::CgroupV2>(cg_dir.string(), nullptr, 0);
+    auto map_ptr = jm.m_job_map_.GetMapExclusivePtr();
+    map_ptr->emplace(job_id, std::move(job));
+  }
+
+  static std::optional<std::string> FormatSpawnDrainReason(
+      StepInstance::SpawnFailureKind kind) {
+    return JobManager::FormatSpawnDrainReason_(kind);
+  }
+
   void ExpectSingleDrain(std::string_view expected_reason) {
     auto reqs = controller_.TakeRequests();
     ASSERT_EQ(reqs.size(), 1U);
@@ -703,6 +724,129 @@ TEST_F(EpilogCleanupIntegrationTest, ShutdownInFlightAndPostStopNoDeadlock) {
   g_config.JobLifecycleHook.Epilogs = {WriteScript("post_e3.sh", "exit 3")};
   RunCleanup(302);
   ExpectSingleDrain("Epilog failed (exit 3)");
+}
+
+TEST_F(EpilogCleanupIntegrationTest,
+       StepLaunchFaultsDrainOnNssThresholdAndSupervisorFailure) {
+  const auto saved_supv_path = g_config.Supervisor.Path;
+  const auto old_cg_ver = CgroupManager::GetCgroupVersion();
+  CgroupManager::SetCgroupVersion(Common::CgConstant::CgroupVersion::CGROUP_V2);
+  absl::Cleanup restore = [&] {
+    g_config.Supervisor.Path = saved_supv_path;
+    CgroupManager::SetCgroupVersion(old_cg_ver);
+  };
+
+  // Use an unstarted JobManager so AllocSteps/LaunchStepMt_ run
+  // deterministically without background event-loop races.
+  JobManager jm;
+  auto install_job = [&](job_id_t job_id) {
+    InstallJob(jm, job_id, dir_ / ("job_" + std::to_string(job_id)));
+  };
+
+  auto make_step_spec = [&](job_id_t job_id, step_id_t step_id, uint32_t uid,
+                            uint32_t gid) {
+    crane::grpc::StepToD spec;
+    spec.set_job_id(job_id);
+    spec.set_step_id(step_id);
+    spec.set_step_type(step_id == kDaemonStepId ? crane::grpc::DAEMON
+                                                : crane::grpc::COMMON);
+    spec.set_type(crane::grpc::Batch);
+    spec.set_uid(uid);
+    spec.add_gids(gid);
+    return spec;
+  };
+
+  // 1. AllocSteps: single NSS lookup failure does not drain; intervening valid
+  //    lookup resets counter; two consecutive failures drain the node.
+  install_job(501);
+  {
+    crane::grpc::AllocStepsReply reply;
+    jm.AllocSteps(
+        {make_step_spec(501, 0, std::numeric_limits<uint32_t>::max(), 0)},
+        &reply);
+    EXPECT_TRUE(reply.failed_job_step_ids_map().contains(501));
+    EXPECT_TRUE(controller_.TakeRequests().empty());
+  }
+  {
+    crane::grpc::AllocStepsReply reply;
+    jm.AllocSteps({make_step_spec(501, 0, getuid(), getgid())}, &reply);
+    EXPECT_TRUE(reply.failed_job_step_ids_map().empty());
+    EXPECT_TRUE(controller_.TakeRequests().empty());
+  }
+  install_job(502);
+  {
+    crane::grpc::AllocStepsReply reply;
+    jm.AllocSteps(
+        {make_step_spec(502, 0, std::numeric_limits<uint32_t>::max(), 0)},
+        &reply);
+    EXPECT_TRUE(reply.failed_job_step_ids_map().contains(502));
+    EXPECT_TRUE(controller_.TakeRequests().empty());
+  }
+  {
+    crane::grpc::AllocStepsReply reply;
+    jm.AllocSteps(
+        {make_step_spec(502, 0, std::numeric_limits<uint32_t>::max(), 0)},
+        &reply);
+    EXPECT_TRUE(reply.failed_job_step_ids_map().contains(502));
+    auto reqs = controller_.TakeRequests();
+    ASSERT_EQ(reqs.size(), 1U);
+    EXPECT_TRUE(reqs.front().first);
+    EXPECT_NE(reqs.front().second.find("NSS lookup failed:"),
+              std::string::npos);
+  }
+
+  // 2. Invalid container identity in AllocSteps or LaunchStepMt_ must never
+  //    drain the node.
+  install_job(503);
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    auto bad_pod = make_step_spec(503, 0, getuid(), getgid());
+    auto* pod = bad_pod.mutable_pod_meta();
+    pod->set_userns(false);
+    pod->set_run_as_user(getuid() + 1);
+    pod->set_run_as_group(getgid());
+    crane::grpc::AllocStepsReply reply;
+    jm.AllocSteps({bad_pod}, &reply);
+    EXPECT_TRUE(reply.failed_job_step_ids_map().contains(503));
+  }
+  EXPECT_TRUE(controller_.TakeRequests().empty());
+
+  {
+    auto bad_pod = make_step_spec(503, 0, getuid(), getgid());
+    auto* pod = bad_pod.mutable_pod_meta();
+    pod->set_userns(false);
+    pod->set_run_as_user(getuid() + 1);
+    pod->set_run_as_group(getgid());
+    auto step = std::make_unique<StepInstance>(bad_pod);
+    LaunchStep(jm, std::move(step));
+    EXPECT_TRUE(controller_.TakeRequests().empty());
+  }
+
+  // 3. Supervisor spawn failure (missing csupervisor binary) classifies as a
+  //    node-drainable launch failure, whereas missing peer endpoint does not.
+  {
+    g_config.Supervisor.Path = (dir_ / "missing-csupervisor").string();
+    auto spec = make_step_spec(504, 0, getuid(), getgid());
+    StepInstance step(spec);
+    auto step_cg_dir = dir_ / "step_504_0";
+    std::filesystem::create_directories(step_cg_dir);
+    step.crane_cgroup =
+        std::make_unique<Common::CgroupV2>(step_cg_dir.string(), nullptr, 0);
+    EXPECT_NE(step.SpawnSupervisor({}), CraneErrCode::SUCCESS);
+    EXPECT_EQ(step.SpawnFailure(),
+              StepInstance::SpawnFailureKind::kSupervisorNotReady);
+    auto reason = FormatSpawnDrainReason(step.SpawnFailure());
+    ASSERT_TRUE(reason.has_value());
+    EXPECT_EQ(*reason, "Supervisor launch failed (not ready)");
+  }
+  {
+    auto spec = make_step_spec(505, 0, getuid(), getgid());
+    spec.add_nodelist("missing-peer");
+    StepInstance step(spec);
+    EXPECT_NE(step.SpawnSupervisor({}), CraneErrCode::SUCCESS);
+    EXPECT_EQ(step.SpawnFailure(),
+              StepInstance::SpawnFailureKind::kMissingNodeEndpoint);
+    EXPECT_FALSE(FormatSpawnDrainReason(step.SpawnFailure()).has_value());
+  }
 }
 
 }  // namespace Craned

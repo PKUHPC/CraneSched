@@ -103,6 +103,8 @@ void StepInstance::CleanUp(bool async) {
 }
 
 CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
+  prepare_failure_kind = PrepareFailureKind::kNone;
+  prepare_error_reason.clear();
   // Validate the original request before filtering groups against node NSS.
   if (step_to_d.has_pod_meta()) {
     const auto& pod = step_to_d.pod_meta();
@@ -110,6 +112,7 @@ CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
         step_to_d.uid(), requested_gids, pod.userns(), pod.run_as_user(),
         pod.run_as_group());
     if (!valid) {
+      prepare_failure_kind = PrepareFailureKind::kInvalidContainerIdentity;
       prepare_error_reason = valid.error();
       CRANE_ERROR("[Step #{}.{}] Container identity validation failed: {}",
                   job_id, step_id, prepare_error_reason);
@@ -118,6 +121,7 @@ CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
   }
   auto resolved = util::os::ResolveGroups(step_to_d.uid(), requested_gids);
   if (!resolved) {
+    prepare_failure_kind = PrepareFailureKind::kGroupResolutionFailed;
     prepare_error_reason = resolved.error();
     CRANE_ERROR("[Step #{}.{}] Group validation failed: {}", job_id, step_id,
                 prepare_error_reason);
@@ -166,7 +170,10 @@ CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
 
   auto cg_expt =
       CgroupManager::AllocateAndGetCgroup(cg_str, step_to_d.res(), false);
-  if (!cg_expt) return cg_expt.error();
+  if (!cg_expt) {
+    prepare_failure_kind = PrepareFailureKind::kCgroupError;
+    return cg_expt.error();
+  }
 
   this->crane_cgroup = std::move(cg_expt.value());
   auto* cg = this->crane_cgroup.get();
@@ -174,6 +181,7 @@ CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
 }
 
 CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
+  spawn_failure_kind = SpawnFailureKind::kNone;
   CRANE_TRACE_SCOPE_FROM_REMOTE(spawn_span, "step/supervisor_spawn",
                                 this->traceparent);
   spawn_span.SetAttribute("job_id", job_id);
@@ -194,6 +202,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
     if (node_endpoints.contains(craned_id)) continue;
     CRANE_ERROR("[Step #{}.{}] Missing endpoint of node {}.", job_id, step_id,
                 craned_id);
+    spawn_failure_kind = SpawnFailureKind::kMissingNodeEndpoint;
     spawn_span.SetStatus(crane::StatusCode::kError, "missing_node_endpoint");
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
@@ -203,6 +212,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
 
   if (pipe(supervisor_craned_pipe.data()) == -1) {
     CRANE_ERROR("Pipe creation failed!");
+    spawn_failure_kind = SpawnFailureKind::kPipeFailed;
     spawn_span.SetStatus(crane::StatusCode::kError, "pipe_failed");
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
@@ -211,6 +221,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
     close(supervisor_craned_pipe[0]);
     close(supervisor_craned_pipe[1]);
     CRANE_ERROR("Pipe creation failed!");
+    spawn_failure_kind = SpawnFailureKind::kPipeFailed;
     spawn_span.SetStatus(crane::StatusCode::kError, "pipe_failed");
     return CraneErrCode::ERR_SYSTEM_ERR;
   }
@@ -227,6 +238,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
   if (child_pid == -1) {
     CRANE_ERROR("[Step #{}.{}] fork() failed: {}", job_id, step_id,
                 strerror(errno));
+    spawn_failure_kind = SpawnFailureKind::kForkFailed;
     spawn_span.SetStatus(crane::StatusCode::kError, "fork_failed");
 
     close(craned_supervisor_pipe[0]);
@@ -415,6 +427,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
           Common::DeviceManager::GetCniGresAnnotations(dedicated_res);
       if (!cni_annos.has_value()) {
         CRANE_ERROR("[Step #{}.{}] {}", job_id, step_id, cni_annos.error());
+        spawn_failure_kind = SpawnFailureKind::kInvalidCniGres;
         crane_cgroup->KillAllProcesses(SIGKILL);
         close(craned_supervisor_fd);
         close(supervisor_craned_fd);
@@ -459,6 +472,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
     if (!ok) {
       CRANE_ERROR("[Step #{}.{}] Failed to send init msg to supervisor: {}",
                   job_id, step_id, strerror(ostream.GetErrno()));
+      spawn_failure_kind = SpawnFailureKind::kInitSendFailed;
       init_span.SetStatus(crane::StatusCode::kError, "init_send_failed");
       spawn_span.SetStatus(crane::StatusCode::kError, "init_send_failed");
 
@@ -490,6 +504,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
         CRANE_ERROR("[Step #{}.{}] False from subprocess {}.", job_id, step_id,
                     child_pid);
 
+      spawn_failure_kind = SpawnFailureKind::kSupervisorNotReady;
       ready_span.SetStatus(crane::StatusCode::kError, "supervisor_not_ready");
       spawn_span.SetStatus(crane::StatusCode::kError, "supervisor_not_ready");
       crane_cgroup->KillAllProcesses(SIGKILL);

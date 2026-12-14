@@ -878,9 +878,13 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
         CRANE_ERROR(
             "[Step #{}.{}] Group validation failed during allocation: {}",
             job_id, step_id, resolved.error());
+        if (IsNodeNssLookupFailure_(resolved.error())) {
+          RecordNssLookupResult_(false, resolved.error());
+        }
         fail_step(job_id, step_id);
         continue;
       }
+      RecordNssLookupResult_(true, {});
       // Simply wrap the job structure within an Execution structure and
       // pass it to the event loop. The cgroup field of this job is initialized
       // in the corresponding handler.
@@ -1862,6 +1866,51 @@ bool JobManager::RunPrologWhenAllocSteps_(job_id_t job_id, step_id_t step_id,
   return true;
 }
 
+bool JobManager::IsNodeNssLookupFailure_(std::string_view reason) {
+  return reason.starts_with("user lookup failed") ||
+         reason.starts_with("getgrouplist failed") ||
+         reason.starts_with("PRIMARY_GID_NOT_AUTHORIZED");
+}
+
+std::optional<std::string> JobManager::FormatSpawnDrainReason_(
+    StepInstance::SpawnFailureKind kind) {
+  switch (kind) {
+  case StepInstance::SpawnFailureKind::kPipeFailed:
+    return "Supervisor launch failed (pipe error)";
+  case StepInstance::SpawnFailureKind::kForkFailed:
+    return "Supervisor launch failed (fork error)";
+  case StepInstance::SpawnFailureKind::kInitSendFailed:
+    return "Supervisor launch failed (init pipe error)";
+  case StepInstance::SpawnFailureKind::kSupervisorNotReady:
+    return "Supervisor launch failed (not ready)";
+  case StepInstance::SpawnFailureKind::kNone:
+  case StepInstance::SpawnFailureKind::kMissingNodeEndpoint:
+  case StepInstance::SpawnFailureKind::kInvalidCniGres:
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+void JobManager::DrainNodeForLaunchFailure_(const std::string& reason) {
+  CRANE_ERROR("Node-level step launch failure; requesting node drain: {}.",
+              reason);
+  if (g_ctld_client) {
+    g_ctld_client->UpdateNodeDrainState(true, reason);
+  }
+}
+
+void JobManager::RecordNssLookupResult_(bool ok, std::string_view reason) {
+  if (ok) {
+    m_consecutive_nss_failures_.store(0, std::memory_order_relaxed);
+    return;
+  }
+  const uint32_t failures =
+      m_consecutive_nss_failures_.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (failures >= kConsecutiveNssFailureDrainThreshold) {
+    DrainNodeForLaunchFailure_(fmt::format("NSS lookup failed: {}", reason));
+  }
+}
+
 void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
   // This function runs in a multi-threading manner. Take care of thread
   // safety. JobInstance will not be free during this function. Take care of
@@ -1909,6 +1958,7 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
       }
     } else {
       CRANE_ERROR("Failed to get cgroup for job#{}", job_id);
+      DrainNodeForLaunchFailure_("Job cgroup creation failed");
       SendCompletingAndTerminal_(
           job_id, step_id, crane::grpc::JobStatus::Failed,
           ExitCode::EC_CGROUP_ERR,
@@ -1931,19 +1981,42 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
     CRANE_ERROR("[Step #{}.{}] Failed to prepare.", job_id, step_id);
     step_ptr->err_before_supv_start = true;
     const auto& prepare_reason = step_ptr->PrepareErrorReason();
-    SendCompletingAndTerminal_(
-        job_id, step_id, crane::grpc::JobStatus::Failed,
-        prepare_reason.empty() ? ExitCode::EC_CGROUP_ERR
-                               : ExitCode::EC_SPAWN_FAILED,
-        prepare_reason.empty()
-            ? fmt::format("Cannot create cgroup for the instance of step {}.{}",
-                          job_id, step_id)
-            : prepare_reason);
-    return;
+    switch (step_ptr->PrepareFailure()) {
+    case StepInstance::PrepareFailureKind::kInvalidContainerIdentity:
+      SendCompletingAndTerminal_(
+          job_id, step_id, crane::grpc::JobStatus::Failed,
+          ExitCode::EC_PERMISSION_DENIED, prepare_reason);
+      return;
+    case StepInstance::PrepareFailureKind::kGroupResolutionFailed:
+      if (IsNodeNssLookupFailure_(prepare_reason)) {
+        RecordNssLookupResult_(false, prepare_reason);
+      }
+      SendCompletingAndTerminal_(job_id, step_id,
+                                 crane::grpc::JobStatus::Failed,
+                                 ExitCode::EC_SPAWN_FAILED, prepare_reason);
+      return;
+    case StepInstance::PrepareFailureKind::kCgroupError:
+    case StepInstance::PrepareFailureKind::kNone:
+      DrainNodeForLaunchFailure_("Step cgroup creation failed");
+      SendCompletingAndTerminal_(
+          job_id, step_id, crane::grpc::JobStatus::Failed,
+          ExitCode::EC_CGROUP_ERR,
+          prepare_reason.empty()
+              ? fmt::format(
+                    "Cannot create cgroup for the instance of step {}.{}",
+                    job_id, step_id)
+              : prepare_reason);
+      return;
+    }
   }
+  RecordNssLookupResult_(true, {});
   err = step_ptr->SpawnSupervisor(job->GetJobEnvMap());
   if (err != CraneErrCode::SUCCESS) {
     step_ptr->err_before_supv_start = true;
+    if (auto drain_reason = FormatSpawnDrainReason_(step_ptr->SpawnFailure());
+        drain_reason.has_value()) {
+      DrainNodeForLaunchFailure_(*drain_reason);
+    }
     SendCompletingAndTerminal_(
         job_id, step_id, crane::grpc::JobStatus::Failed,
         ExitCode::EC_SPAWN_FAILED,

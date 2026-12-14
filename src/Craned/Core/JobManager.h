@@ -254,6 +254,13 @@ class JobManager {
 
   void LaunchStepMt_(std::unique_ptr<StepInstance> step);
 
+  static constexpr uint32_t kConsecutiveNssFailureDrainThreshold = 2;
+  static bool IsNodeNssLookupFailure_(std::string_view reason);
+  static std::optional<std::string> FormatSpawnDrainReason_(
+      StepInstance::SpawnFailureKind kind);
+  void DrainNodeForLaunchFailure_(const std::string& reason);
+  void RecordNssLookupResult_(bool ok, std::string_view reason);
+
   /**
    * Inform CraneCtld of the status change of a job.
    * This method is called when the status of a job is changed:
@@ -302,6 +309,7 @@ class JobManager {
   std::shared_ptr<uvw::signal_handle> m_sigterm_handle_;
 
   absl::Mutex m_free_job_step_mtx_;
+  std::atomic<uint32_t> m_consecutive_nss_failures_{0};
   // Step ownership remains in m_job_map_ or in the cleanup caller; this map
   // only tracks cleanup polling state.
   absl::flat_hash_map<StepKey, CompletingStepState> m_completing_step_retry_map_

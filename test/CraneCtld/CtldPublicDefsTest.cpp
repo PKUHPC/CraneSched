@@ -1574,6 +1574,70 @@ TEST(ShouldRequeueTest, NoRequeueByDefault) {
   EXPECT_FALSE(job.ShouldRequeue());
 }
 
+TEST(ShouldRequeueTest, DaemonLaunchFailureRequeuesWhenPrimaryNeverFinished) {
+  const bool old_default = g_config.CtldConf.JobRequeue;
+  g_config.CtldConf.JobRequeue = true;
+
+  for (const auto exit_code :
+       {ExitCode::EC_SPAWN_FAILED, ExitCode::EC_CGROUP_ERR}) {
+    for (const auto primary_status :
+         {crane::grpc::JobStatus::Invalid, crane::grpc::JobStatus::Pending}) {
+      Ctld::JobInCtld job;
+      job.type = crane::grpc::Batch;
+      job.requeue_if_failed = false;
+      job.SetPrimaryStepStatus(primary_status);
+      job.SetStatus(crane::grpc::Failed);
+      job.SetExitCode(exit_code);
+      EXPECT_TRUE(job.ShouldRequeue());
+
+      job.MutableJobToCtld()->set_no_requeue(true);
+      EXPECT_FALSE(job.ShouldRequeue());
+    }
+  }
+
+  // Primary step spawn failure (e.g. invalid user working directory) must not
+  // trigger automatic requeue unless --requeue was explicitly requested.
+  {
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Batch;
+    job.requeue_if_failed = false;
+    job.SetPrimaryStepStatus(crane::grpc::Failed);
+    job.SetStatus(crane::grpc::Failed);
+    job.SetExitCode(ExitCode::EC_SPAWN_FAILED);
+    EXPECT_FALSE(job.ShouldRequeue());
+  }
+
+  // Invalid container identity on Step 0 (EC_PERMISSION_DENIED) and user
+  // cancellation must not auto-requeue.
+  {
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Batch;
+    job.requeue_if_failed = false;
+    job.SetPrimaryStepStatus(crane::grpc::Invalid);
+    job.SetStatus(crane::grpc::Failed);
+    job.SetExitCode(ExitCode::EC_PERMISSION_DENIED);
+    EXPECT_FALSE(job.ShouldRequeue());
+
+    job.SetStatus(crane::grpc::Cancelled);
+    job.SetExitCode(ExitCode::EC_SPAWN_FAILED);
+    EXPECT_FALSE(job.ShouldRequeue());
+  }
+
+  // Respect cluster JobRequeue=false when job did not request --requeue.
+  {
+    g_config.CtldConf.JobRequeue = false;
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Batch;
+    job.requeue_if_failed = false;
+    job.SetPrimaryStepStatus(crane::grpc::Invalid);
+    job.SetStatus(crane::grpc::Failed);
+    job.SetExitCode(ExitCode::EC_SPAWN_FAILED);
+    EXPECT_FALSE(job.ShouldRequeue());
+  }
+
+  g_config.CtldConf.JobRequeue = old_default;
+}
+
 // --- ResetForRequeue tests ---
 
 TEST(ResetForRequeueTest, IncrementsCountAndResetsState) {

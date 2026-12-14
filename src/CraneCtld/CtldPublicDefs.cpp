@@ -2259,6 +2259,14 @@ bool JobInCtld::ShouldRequeue() const {
       exit_code == ExitCode::EC_RPC_ERR)
     return true;
 
+  // Step 0 (DAEMON) node-level launch failures occur before the primary user
+  // workload step finishes (or is even created); requeue onto a healthy node.
+  if (!IsFinishedStepStatus(PrimaryStepStatus()) &&
+      status == crane::grpc::Failed &&
+      (exit_code == ExitCode::EC_SPAWN_FAILED ||
+       exit_code == ExitCode::EC_CGROUP_ERR))
+    return true;
+
   return requeue_if_failed && status != crane::grpc::Completed &&
          status != crane::grpc::Cancelled;
 }
