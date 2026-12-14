@@ -812,23 +812,17 @@ func (m *StateMachineOfCrun) applyStepCompletionAck(ack *protos.StreamCrunReply_
 		m.err = util.ErrorBackend
 		return
 	}
-	if ack.Status != nil {
-		switch ack.GetStatus() {
-		case protos.JobStatus_Completed:
-			log.Debug("Job completed.")
-			return
-		case protos.JobStatus_Failed,
-			protos.JobStatus_ExceedTimeLimit,
-			protos.JobStatus_OutOfMemory,
-			protos.JobStatus_Deadline,
-			protos.JobStatus_Cancelled:
-			if m.taskExitCode == 0 {
-				log.Errorf("Step ended with status %s (exit code %d).",
-					ack.GetStatus().String(), ack.GetExitCode())
-				m.err = util.ErrorBackend
-			}
-			return
+	// Preserve the main process's zero exit code when a job ends due to
+	// signal-based termination (Cancelled / ExceedTimeLimit / Deadline) whose
+	// main task handled SIGTERM cleanly. Only step-level runtime failures
+	// (JobStatus_Failed) override an all-zero task exit code.
+	if ack.Status != nil && ack.GetStatus() == protos.JobStatus_Failed {
+		if m.taskExitCode == 0 {
+			log.Errorf("Step ended with status %s (exit code %d).",
+				ack.GetStatus().String(), ack.GetExitCode())
+			m.err = util.ErrorBackend
 		}
+		return
 	}
 	log.Debug("Job completed.")
 }

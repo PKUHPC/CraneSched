@@ -342,26 +342,37 @@ func TestApplyStepCompletionAckPropagatesRuntimeFailure(t *testing.T) {
 		}
 	})
 
+	t.Run("runtime failed overrides zero task exit", func(t *testing.T) {
+		m := &StateMachineOfCrun{}
+		m.applyStepCompletionAck(&protos.StreamCrunReply_StepCompletionAckReply{
+			Ok:       true,
+			Status:   &failed,
+			ExitCode: &mpiErr,
+		})
+		var craneErr *util.CraneError
+		if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
+			t.Fatalf("resultError() = %v, want CraneError(%d)", err, util.ErrorBackend)
+		}
+	})
+
 	for _, tc := range []struct {
 		name   string
 		status *protos.JobStatus
 	}{
-		{"failed", &failed},
 		{"exceed_time_limit", &timedOut},
 		{"out_of_memory", &oom},
 		{"deadline", &deadline},
 		{"cancelled", &cancelled},
 	} {
-		t.Run("runtime "+tc.name+" overrides zero task exit", func(t *testing.T) {
+		t.Run("termination "+tc.name+" preserves clean zero main-task exit", func(t *testing.T) {
 			m := &StateMachineOfCrun{}
 			m.applyStepCompletionAck(&protos.StreamCrunReply_StepCompletionAckReply{
 				Ok:       true,
 				Status:   tc.status,
-				ExitCode: &mpiErr,
+				ExitCode: &zeroCode,
 			})
-			var craneErr *util.CraneError
-			if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
-				t.Fatalf("resultError() = %v, want CraneError(%d)", err, util.ErrorBackend)
+			if err := m.resultError(); err != nil {
+				t.Fatalf("resultError() = %v, want nil", err)
 			}
 		})
 	}
