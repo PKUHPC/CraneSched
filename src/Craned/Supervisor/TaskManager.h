@@ -107,6 +107,7 @@ class StepInstance {
   crane::ManualSpan execute_span_;
   crane::ManualSpan& ExecuteSpan() { return execute_span_; }
   std::unique_ptr<mpi::Runtime> mpi_runtime;
+  bool mpi_init_failed{false};
 
   explicit StepInstance(const StepToSupv& step)
       : m_step_to_supv_(step),

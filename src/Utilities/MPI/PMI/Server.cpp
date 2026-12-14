@@ -24,6 +24,7 @@
 #include "PMI/ServerInternal.h"
 #include "StepControlClient.h"
 #include "crane/Logger.h"
+#include "crane/String.h"
 #include "fmt/format.h"
 
 namespace pmi {
@@ -197,8 +198,9 @@ bool Server::ReceivePeers(
     grpc::ChannelArguments args;
     std::shared_ptr<grpc::Channel> channel;
     if (s.m_config_.UseTls) {
-      SetTlsTargetNameOverride(&args,
-                               s.m_config_.CranedIdToNodeHostname.at(id));
+      SetTlsTargetNameOverride(
+          &args, util::TlsHostname(s.m_config_.CranedIdToNodeHostname.at(id),
+                                   s.m_config_.DomainSuffix));
       channel =
           CreateTcpTlsCustomChannelByIp(s.m_config_.CranedIdToNodeAddr.at(id),
                                         port, s.m_config_.TlsCerts, args);

@@ -105,7 +105,6 @@ class PmixServer {
   bool ConnInit_(const Config& config);
 
   bool PmixInit_();
-  void DeregisterErrHandler_();
 
   void DeregisterErrHandler_();
 

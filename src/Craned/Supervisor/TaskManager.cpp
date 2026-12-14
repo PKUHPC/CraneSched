@@ -442,6 +442,7 @@ CraneErrCode StepInstance::Prepare() {
 
       if (!mpi_runtime->Init(mpi_config, m_step_to_supv_)) {
         mpi_runtime.reset();
+        mpi_init_failed = true;
         return CraneErrCode::ERR_GENERIC_FAILURE;
       }
     }
@@ -4859,9 +4860,12 @@ void TaskManager::EvGrpcExecuteStepCb_() {
         prep_span.SetStatus(crane::StatusCode::kError, "prepare_failed");
         m_step_.ExecuteSpan().SetStatus(crane::StatusCode::kError,
                                         "prepare_failed");
+        const auto cause = m_step_.mpi_init_failed
+                               ? TaskFinalizeCause::MPI_FAILURE
+                               : TaskFinalizeCause::STEP_PREPARE_FAILED;
         for (auto task_id : m_step_.task_ids) {
           g_task_mgr->FinalizeTaskAsync(
-              task_id, TaskFinalizeCause::STEP_PREPARE_FAILED,
+              task_id, cause,
               std::format("Failed to prepare step, code: {}",
                           static_cast<int>(err)));
         }
