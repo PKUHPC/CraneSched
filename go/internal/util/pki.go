@@ -57,16 +57,51 @@ func IsConfirmUncertainError(err error) bool {
 	return errors.As(err, &target)
 }
 
+// LocalCredentialError reports a local filesystem or credential-storage failure
+// (for example, directory creation, locking, staging, commit, or directory
+// sync). Callers must surface it rather than treating it as an intentional
+// CA-only TLS connection.
+type LocalCredentialError struct {
+	Err error
+}
+
+func (e *LocalCredentialError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *LocalCredentialError) Unwrap() error {
+	return e.Err
+}
+
+func IsLocalCredentialError(err error) bool {
+	var target *LocalCredentialError
+	return errors.As(err, &target)
+}
+
 func SignAndSaveUserCertificate(config *Config) error {
 	return SignAndSaveUserCertificateContext(context.Background(), config)
 }
 
 func SignAndSaveUserCertificateContext(ctx context.Context, config *Config) error {
-	certPath := filepath.Join(config.TlsConfig.UserTlsCertPath, "user.pem")
-	keyPath := filepath.Join(config.TlsConfig.UserTlsCertPath, "user.key")
+	dir := config.TlsConfig.UserTlsCertPath
+	certPath := filepath.Join(dir, "user.pem")
+	keyPath := filepath.Join(dir, "user.key")
 
-	if hasUsableUserCredentials(certPath, keyPath) {
-		return nil
+	// Hold a shared directory lock around the fast-path usability check so a
+	// concurrent caller cannot observe and confirm a newly renamed user.pem
+	// before the installer's directory sync completes (or rolls back).
+	unlock, err := lockUserCredentialDirMode(ctx, dir, syscall.LOCK_SH)
+	if err == nil {
+		usable := hasUsableUserCredentials(certPath, keyPath)
+		unlock()
+		if usable {
+			return nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return &LocalCredentialError{Err: fmt.Errorf("lock user credential directory %s: %w", dir, err)}
 	}
 
 	return signAndSaveUserCertificateLocked(ctx, config, true)
@@ -89,13 +124,17 @@ func DoSignAndSaveUserCertificateContext(ctx context.Context, config *Config) er
 }
 
 func lockUserCredentialDir(ctx context.Context, dir string) (func(), error) {
+	return lockUserCredentialDirMode(ctx, dir, syscall.LOCK_EX)
+}
+
+func lockUserCredentialDirMode(ctx context.Context, dir string, how int) (func(), error) {
 	dirFile, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
 	fd := int(dirFile.Fd())
 	for {
-		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		err = syscall.Flock(fd, how|syscall.LOCK_NB)
 		if err == nil {
 			return func() {
 				_ = syscall.Flock(fd, syscall.LOCK_UN)
@@ -134,7 +173,7 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 
 	createdDirs, err := mkdirAllTracked(dir, 0700)
 	if err != nil {
-		return fmt.Errorf("prepare user credential directory %s: %w", dir, err)
+		return &LocalCredentialError{Err: fmt.Errorf("prepare user credential directory %s: %w", dir, err)}
 	}
 	committed := false
 	defer func() {
@@ -147,7 +186,10 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 
 	unlock, err := lockUserCredentialDir(ctx, dir)
 	if err != nil {
-		return fmt.Errorf("lock user credential directory %s: %w", dir, err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return &LocalCredentialError{Err: fmt.Errorf("lock user credential directory %s: %w", dir, err)}
 	}
 	defer unlock()
 
@@ -159,7 +201,7 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 	uid := uint32(os.Getuid())
 	privateKey, privateKeyPEM, createKey, err := userCertificateKey(keyPath)
 	if err != nil {
-		return err
+		return &LocalCredentialError{Err: err}
 	}
 
 	csrTemplate := &x509.CertificateRequest{
@@ -185,7 +227,7 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 	// with the real local I/O error instead of minting an unsaveable certificate.
 	stage, err := prepareUserCredentialStage(dir, privateKeyPEM, csrPEM, createKey)
 	if err != nil {
-		return err
+		return &LocalCredentialError{Err: err}
 	}
 	defer stage.cleanup()
 
@@ -230,7 +272,10 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 		return fmt.Errorf("parse signed user certificate: %w", err)
 	}
 	if err := stage.commit(ctx, certificate); err != nil {
-		return err
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return &LocalCredentialError{Err: err}
 	}
 	committed = true
 	return confirmUserCertificateContext(ctx, config, uid, expectedCert)
@@ -311,6 +356,10 @@ func confirmUserCertificateContext(ctx context.Context, config *Config, uid uint
 		if err == nil {
 			if resp.Ok {
 				return nil
+			}
+			if resp.Reason == protos.ErrCode_ERR_UPDATE_DATABASE {
+				lastErr = fmt.Errorf("confirm user certificate: %s", ErrMsg(resp.Reason))
+				continue
 			}
 			return fmt.Errorf("confirm user certificate: %s", ErrMsg(resp.Reason))
 		}
@@ -516,6 +565,29 @@ func (s *userCredentialStage) commit(ctx context.Context, certificate []byte) er
 	keyDest := filepath.Join(s.dir, "user.key")
 	csrDest := filepath.Join(s.dir, "user.csr")
 	pemDest := filepath.Join(s.dir, "user.pem")
+	var (
+		prevCSR    []byte
+		hadPrevCSR bool
+		prevPEM    []byte
+		hadPrevPEM bool
+	)
+	if !s.createKey {
+		if data, err := os.ReadFile(csrDest); err == nil {
+			prevCSR = data
+			hadPrevCSR = true
+		}
+		if data, err := os.ReadFile(pemDest); err == nil {
+			prevPEM = data
+			hadPrevPEM = true
+		}
+	}
+	restoreFile := func(dest string, hadPrev bool, prev []byte, perm os.FileMode) {
+		if hadPrev {
+			_ = os.WriteFile(dest, prev, perm)
+		} else {
+			_ = os.Remove(dest)
+		}
+	}
 	if s.createKey {
 		// Publish a complete key without overwriting one installed by another
 		// process while the signing RPC was in flight. The loser can retry.
@@ -535,6 +607,8 @@ func (s *userCredentialStage) commit(ctx context.Context, certificate []byte) er
 		if installedKey {
 			_ = os.Remove(keyDest)
 			_ = os.Remove(csrDest)
+		} else {
+			restoreFile(csrDest, hadPrevCSR, prevCSR, 0600)
 		}
 		return err
 	}
@@ -544,6 +618,9 @@ func (s *userCredentialStage) commit(ctx context.Context, certificate []byte) er
 			_ = os.Remove(keyDest)
 			_ = os.Remove(csrDest)
 			_ = os.Remove(pemDest)
+		} else {
+			restoreFile(pemDest, hadPrevPEM, prevPEM, 0644)
+			restoreFile(csrDest, hadPrevCSR, prevCSR, 0600)
 		}
 		return fmt.Errorf("sync user credential directory %s: %w", s.dir, err)
 	}

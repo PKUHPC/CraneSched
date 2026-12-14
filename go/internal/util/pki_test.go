@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -539,6 +540,34 @@ func TestCertificateConfirmRetriesIdempotentlyAndHandlesUncertainFailure(t *test
 			t.Fatalf("explicit rejection must not retry, got %d confirm calls", ctrl.confirmCalls)
 		}
 	})
+
+	t.Run("temporary database failure on confirm is treated as uncertain", func(t *testing.T) {
+		config, ctrl := twoPhaseCertificateFixture(t)
+		origAttempts := userCertConfirmMaxAttempts
+		origDelay := userCertConfirmRetryDelay
+		userCertConfirmMaxAttempts = 2
+		userCertConfirmRetryDelay = time.Millisecond
+		t.Cleanup(func() {
+			userCertConfirmMaxAttempts = origAttempts
+			userCertConfirmRetryDelay = origDelay
+		})
+
+		ctrl.confirmHook = func(_ int, _ context.Context) (*protos.ConfirmUserCertificateResponse, error, bool) {
+			return &protos.ConfirmUserCertificateResponse{Ok: false, Reason: protos.ErrCode_ERR_UPDATE_DATABASE}, nil, true
+		}
+		tlsCfg, err := UpdateTLSConfigContext(t.Context(), config)
+		if err != nil {
+			t.Fatalf("UpdateTLSConfigContext failed on transient DB confirm error: %v", err)
+		}
+		if len(tlsCfg.Certificates) != 1 {
+			t.Fatalf("expected saved client certificate on transient DB confirm error, got %d certs", len(tlsCfg.Certificates))
+		}
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		if ctrl.confirmCalls != 2 {
+			t.Fatalf("expected retries on ERR_UPDATE_DATABASE, got %d calls", ctrl.confirmCalls)
+		}
+	})
 }
 
 func TestCertificateConcurrentRecoverySerializesAndMatchesConfirmedSerial(t *testing.T) {
@@ -690,5 +719,191 @@ func TestSignAndSaveRecoversFromTruncatedCertificate(t *testing.T) {
 	defer ctrl.mu.Unlock()
 	if !ctrl.confirmed || ctrl.confirmCalls != 1 {
 		t.Fatalf("expected recovered certificate to be confirmed, confirmed=%v calls=%d", ctrl.confirmed, ctrl.confirmCalls)
+	}
+}
+
+func TestUpdateTLSConfigSurfacesDirSyncFailureAndRollsBackWithExistingKey(t *testing.T) {
+	config, ctrl := twoPhaseCertificateFixture(t)
+	dir := config.TlsConfig.UserTlsCertPath
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	if err := os.WriteFile(filepath.Join(dir, "user.key"), keyPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	origSync := syncCredentialDir
+	syncCredentialDir = func(string) error { return syscall.EIO }
+	t.Cleanup(func() { syncCredentialDir = origSync })
+
+	tlsCfg, err := UpdateTLSConfigContext(t.Context(), config)
+	if err == nil || !errors.Is(err, syscall.EIO) || !IsLocalCredentialError(err) {
+		t.Fatalf("got tlsCfg=%v err=%v, want LocalCredentialError wrapping EIO", tlsCfg, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "user.pem")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("user.pem must be rolled back after syncCredentialDir EIO, got err=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "user.key")); statErr != nil {
+		t.Fatalf("pre-existing user.key must remain intact after rollback, got err=%v", statErr)
+	}
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	if ctrl.confirmed || ctrl.confirmCalls != 0 {
+		t.Fatalf("rolled-back certificate must not be confirmed, confirmed=%v calls=%d", ctrl.confirmed, ctrl.confirmCalls)
+	}
+}
+
+func TestConcurrentCallerBlockedUntilDirSyncCompletesOrRollsBack(t *testing.T) {
+	config, ctrl := twoPhaseCertificateFixture(t)
+	dir := config.TlsConfig.UserTlsCertPath
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	syncEntered := make(chan struct{})
+	releaseSync := make(chan struct{})
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+
+	origSync := syncCredentialDir
+	syncCredentialDir = func(d string) error {
+		if failFirst.Swap(false) {
+			close(syncEntered)
+			<-releaseSync
+			return syscall.EIO
+		}
+		return origSync(d)
+	}
+	t.Cleanup(func() { syncCredentialDir = origSync })
+
+	firstErrCh := make(chan error, 1)
+	go func() {
+		firstErrCh <- SignAndSaveUserCertificateContext(t.Context(), config)
+	}()
+
+	// Wait until the first caller has renamed user.pem into place and entered
+	// syncCredentialDir (while still holding LOCK_EX).
+	<-syncEntered
+	if !hasUsableUserCredentials(filepath.Join(dir, "user.pem"), filepath.Join(dir, "user.key")) {
+		t.Fatal("expected user.pem and user.key to exist on disk before syncCredentialDir")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- SignAndSaveUserCertificateContext(t.Context(), config)
+	}()
+
+	// The second caller must stay blocked until the first caller rolls back.
+	select {
+	case err := <-secondDone:
+		t.Fatalf("second caller returned prematurely before syncCredentialDir completed: %v", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Inject sync failure on the first caller; it must roll back without confirming.
+	close(releaseSync)
+	firstErr := <-firstErrCh
+	if firstErr == nil || !errors.Is(firstErr, syscall.EIO) {
+		t.Fatalf("first caller got %v, want EIO", firstErr)
+	}
+
+	// Now the second caller proceeds, replaces the unconfirmed first serial, and confirms.
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second caller recovery failed: %v", err)
+	}
+
+	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "user.pem"), filepath.Join(dir, "user.key"))
+	if err != nil {
+		t.Fatalf("failed to load final keypair: %v", err)
+	}
+	installedCert, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	if !ctrl.confirmed || ctrl.signCalls != 2 || ctrl.confirmCalls != 1 {
+		t.Fatalf("expected 2 signs and 1 confirm after rollback recovery, got sign=%d confirm=%d confirmed=%v",
+			ctrl.signCalls, ctrl.confirmCalls, ctrl.confirmed)
+	}
+	if installedCert.SerialNumber.String() != ctrl.activeSerial || ctrl.activeSerial != "102" {
+		t.Fatalf("installed serial %s != confirmed server serial %s (want 102)",
+			installedCert.SerialNumber.String(), ctrl.activeSerial)
+	}
+}
+
+func TestRefreshCertInterceptorRespectsRPCDeadline(t *testing.T) {
+	config, ctrl := twoPhaseCertificateFixture(t)
+	dir := config.TlsConfig.UserTlsCertPath
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-create a 2048-bit key so the test reaches the stalled confirmation
+	// step well before the short RPC deadline expires.
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	if err := os.WriteFile(filepath.Join(dir, "user.key"), keyPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	origTimeout := userCertConfirmTimeout
+	origAttempts := userCertConfirmMaxAttempts
+	origDelay := userCertConfirmRetryDelay
+	userCertConfirmTimeout = 5 * time.Second
+	userCertConfirmMaxAttempts = 3
+	userCertConfirmRetryDelay = time.Millisecond
+	t.Cleanup(func() {
+		userCertConfirmTimeout = origTimeout
+		userCertConfirmMaxAttempts = origAttempts
+		userCertConfirmRetryDelay = origDelay
+	})
+
+	ctrl.confirmHook = func(_ int, ctx context.Context) (*protos.ConfirmUserCertificateResponse, error, bool) {
+		<-ctx.Done()
+		return nil, status.Error(codes.DeadlineExceeded, "confirm stalled"), true
+	}
+
+	updateCalled := false
+	interceptor := RefreshCertInterceptor(
+		func(ctx context.Context) error {
+			if err := DoSignAndSaveUserCertificateContext(ctx, config); err != nil && !IsConfirmUncertainError(err) {
+				return err
+			}
+			return nil
+		},
+		func(context.Context) (*grpc.ClientConn, error) {
+			updateCalled = true
+			return nil, errors.New("should not reconnect after deadline")
+		},
+	)
+
+	rpcCtx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err = interceptor(rpcCtx, "/crane.CraneCtld/Query", nil, nil, nil,
+		func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+			return status.Error(codes.Unauthenticated, "expired cert")
+		})
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got err=%v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("refresh outlasted RPC deadline: took %v", elapsed)
+	}
+	if updateCalled {
+		t.Fatal("updateConnFunc must not run after RPC deadline expired")
+	}
+	if !hasUsableUserCredentials(filepath.Join(dir, "user.pem"), filepath.Join(dir, "user.key")) {
+		t.Fatal("saved certificate pair must remain on disk after deadline expiry")
 	}
 }

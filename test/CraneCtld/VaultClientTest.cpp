@@ -25,6 +25,7 @@ struct Request {
   std::string method;
   std::string path;
   std::string token;
+  std::string body;
 };
 
 // A minimal Vault HTTP server. Tokens issued by the userpass login are valid
@@ -60,6 +61,11 @@ class FakeVault {
   void ExpireAllTokens() {
     std::lock_guard lock(m_mtx_);
     m_valid_tokens_.clear();
+  }
+
+  void SetRevokeServerError(bool fail) {
+    std::lock_guard lock(m_mtx_);
+    m_fail_revoke_ = fail;
   }
 
   std::vector<Request> Requests() const {
@@ -111,6 +117,7 @@ class FakeVault {
     size_t path_start = head.find(' ') + 1;
     req.path = head.substr(path_start, head.find(' ', path_start) - path_start);
     req.token = Header_(head, "x-vault-token").value_or("");
+    req.body = data.substr(header_end + 4, content_length);
 
     auto [status, body] = Route_(req);
     std::string resp = std::format(
@@ -145,13 +152,34 @@ class FakeVault {
       return {200, std::format(R"({{"auth":{{"client_token":"{}",)"
                                R"("lease_duration":{},"renewable":true}}}})",
                                req.token, m_token_ttl_seconds_)};
-    if (req.path == "/v1/pki/sign/CraneSched")
-      return {200, std::format(R"({{"data":{{"serial_number":"sn-{}",)"
+    if (req.path == "/v1/pki/sign/CraneSched") {
+      std::string serial = std::format("sn-{}", ++m_serial_seq_);
+      m_known_serials_.insert(serial);
+      return {200, std::format(R"({{"data":{{"serial_number":"{}",)"
                                R"("certificate":"cert"}}}})",
-                               ++m_serial_seq_)};
+                               serial)};
+    }
     if (req.path.starts_with("/v1/pki/cert/"))
       return {200, R"({"data":{"revocation_time":0}})"};
-    if (req.path == "/v1/pki/revoke") return {200, R"({"data":{}})"};
+    if (req.path == "/v1/pki/revoke") {
+      if (m_fail_revoke_) {
+        return {500, R"({"errors":["internal error"]})"};
+      }
+      try {
+        auto parsed = nlohmann::json::parse(req.body);
+        std::string serial = parsed.value("serial_number", "");
+        if (!m_known_serials_.contains(serial)) {
+          return {
+              400,
+              std::format(
+                  R"({{"errors":["certificate with serial {} not found"]}})",
+                  serial)};
+        }
+        return {200, R"({"data":{}})"};
+      } catch (...) {
+        return {400, R"({"errors":["invalid json"]})"};
+      }
+    }
     return {404, R"({"errors":[]})"};
   }
 
@@ -173,6 +201,8 @@ class FakeVault {
 
   mutable std::mutex m_mtx_;
   std::set<std::string> m_valid_tokens_;
+  std::set<std::string> m_known_serials_;
+  bool m_fail_revoke_{false};
   std::vector<Request> m_requests_;
   int64_t m_token_ttl_seconds_;
   int m_token_seq_{0};
@@ -219,12 +249,23 @@ TEST(VaultClientTest, RevokeAndCertCheckLogInAgainAfterTokenExpires) {
   VaultClient client;
   ASSERT_TRUE(client.InitFromConfig(MakeConfig(vault.Port())));
 
-  vault.ExpireAllTokens();
-  EXPECT_TRUE(client.IsCertAllowed("sn-unknown"));
+  auto signed_cert = client.Sign("csr", "1000", "");
+  ASSERT_TRUE(signed_cert.has_value());
 
   vault.ExpireAllTokens();
-  EXPECT_TRUE(client.RevokeCert("sn-unknown"));
+  EXPECT_TRUE(client.IsCertAllowed(signed_cert->serial_number));
+
+  vault.ExpireAllTokens();
+  EXPECT_TRUE(client.RevokeCert(signed_cert->serial_number));
   EXPECT_EQ(vault.Count("/v1/auth/userpass/login/"), 3);
+
+  // A tidied/absent serial returns Vault's real 400 "certificate with serial
+  // ... not found" response and is treated as already revoked.
+  EXPECT_TRUE(client.RevokeCert("sn-tidied-away"));
+
+  // Transient Vault failures remain retryable (return false).
+  vault.SetRevokeServerError(true);
+  EXPECT_FALSE(client.RevokeCert(signed_cert->serial_number));
 }
 
 TEST(VaultClientTest, ConcurrentRequestsShareOneRelogin) {

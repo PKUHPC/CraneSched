@@ -2209,11 +2209,6 @@ CraneExpected<void> AccountManager::ConfirmUserCertificate(
 
   User updated_user = *op_user;
   updated_user.cert_confirmed = true;
-  if (g_vault_client) {
-    DrainPendingRevocations(&updated_user, [](const std::string& serial) {
-      return g_vault_client->RevokeCert(serial);
-    });
-  }
 
   bool updated = false;
   mongocxx::client_session::with_transaction_cb callback =
@@ -2225,6 +2220,7 @@ CraneExpected<void> AccountManager::ConfirmUserCertificate(
   }
 
   *m_user_map_[op_user->name] = updated_user;
+  DrainUserPendingRevocationsNoLock_(m_user_map_[op_user->name].get());
   CRANE_INFO("Confirmed certificate {} for user {}.", serial_number,
              op_user->name);
   return {};

@@ -204,15 +204,15 @@ func GetStubToCtldByConfig(config *Config) protos.CraneCtldClient {
 			config.TlsConfig.UserTlsCertPath = filepath.Join(home, DefaultUserConfigPrefix)
 		}
 
-		refreshCertificateFunc := func() error {
-			if err := DoSignAndSaveUserCertificate(config); err != nil && !IsConfirmUncertainError(err) {
+		refreshCertificateFunc := func(ctx context.Context) error {
+			if err := DoSignAndSaveUserCertificateContext(ctx, config); err != nil && !IsConfirmUncertainError(err) {
 				return err
 			}
 			return nil
 		}
 
-		updateConnFunc := func() (*grpc.ClientConn, error) {
-			tlsConfig, err := UpdateTLSConfig(config)
+		updateConnFunc := func(ctx context.Context) (*grpc.ClientConn, error) {
+			tlsConfig, err := UpdateTLSConfigContext(ctx, config)
 			if err != nil {
 				return nil, err
 			}
@@ -342,6 +342,9 @@ func UpdateTLSConfig(config *Config) (*tls.Config, error) {
 
 func UpdateTLSConfigContext(ctx context.Context, config *Config) (*tls.Config, error) {
 	if err := SignAndSaveUserCertificateContext(ctx, config); err != nil && !IsConfirmUncertainError(err) {
+		if IsLocalCredentialError(err) {
+			return nil, err
+		}
 		caCert, err := os.ReadFile(config.TlsConfig.CaFilePath)
 		if err != nil {
 			return nil, err
@@ -408,7 +411,7 @@ func GrpcErrorPrintf(err error, format string, a ...any) {
 	}
 }
 
-func RefreshCertInterceptor(refreshCertificateFunc func() error, updateConnFunc func() (*grpc.ClientConn, error)) grpc.UnaryClientInterceptor {
+func RefreshCertInterceptor(refreshCertificateFunc func(context.Context) error, updateConnFunc func(context.Context) (*grpc.ClientConn, error)) grpc.UnaryClientInterceptor {
 	return func(
 		ctx context.Context,
 		method string,
@@ -425,12 +428,15 @@ func RefreshCertInterceptor(refreshCertificateFunc func() error, updateConnFunc 
 		rpcErr, _ := grpcstatus.FromError(err)
 		if (rpcErr.Code() == grpccodes.Unavailable && strings.Contains(rpcErr.Message(), "certificate")) ||
 			rpcErr.Code() == grpccodes.Unauthenticated {
-			if refreshErr := refreshCertificateFunc(); refreshErr != nil {
+			if refreshErr := refreshCertificateFunc(ctx); refreshErr != nil {
 				log.Errorf("%s", refreshErr.Error())
 				return refreshErr
 			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 
-			newConn, err := updateConnFunc()
+			newConn, err := updateConnFunc(ctx)
 			if err != nil {
 				return err
 			}
