@@ -108,7 +108,6 @@ JOBID PARTITION NAME     USER     ACCOUNT   STATUS TYPE TIME    TIMELIMIT NODES 
 - **--pod-dns**: 为 Pod 设置 DNS 服务器（仅支持 IPv4）。指定的 DNS server 会被添加到系统默认 DNS 之前（优先级更高，默认使用配置文件 `Container.Dns.Servers`）
 
 ### 其他选项
-- **--interpreter string**: 指定脚本解释器（如 `/bin/bash`、`/usr/bin/python3`）
 - **-D, --chdir string**: 作业的工作目录
 - **--extra-attr string**: 作业的额外属性（JSON 格式）
 - **-a, --array string**: 提交数组作业，格式为 `start-end`（例如 `0-9`），与 `--repeat` 互斥
@@ -167,7 +166,6 @@ Flags:
       --gres string              Gres required per task,format: "gpu:a100:1" or "gpu:1"
   -h, --help                     help for cbatch
   -H, --hold                     Hold the job until it is released
-      --interpreter string       Interpreter used to run the script
   -J, --job-name string          Name of job
       --json                     Output in JSON format
   -L, --licenses string          Licenses used for the job

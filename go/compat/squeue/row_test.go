@@ -199,6 +199,10 @@ func TestStepReportsUseStepPatternsAndEffectiveGRES(t *testing.T) {
 	if raw, expanded := r.reportPath("StdOut"); raw != "rel-%J-%4j-%s-%N" || expanded == nil || *expanded != "/work/%x/rel-42.0-0042-0-n2" {
 		t.Fatalf("unexpected raw or expanded StdOut: %q, %v", raw, expanded)
 	}
+	absByToken := row{job: &pb.JobInfo{JobId: 43, Name: "/tmp/job", Type: pb.JobType_Batch, Cwd: "/work", IoMeta: &pb.IoMeta{OutputFilePattern: "%x.out"}}}
+	if raw, expanded := absByToken.reportPath("StdOut"); raw != "/work/%x.out" || expanded == nil || *expanded != "/tmp/job.out" {
+		t.Fatalf("expanded absolute token path must not prepend cwd: raw=%q expanded=%v", raw, expanded)
+	}
 	for _, tc := range []struct {
 		kind    pb.StepType
 		request *pb.GresMap

@@ -21,7 +21,6 @@ package cwrapper
 import (
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/internal/cacct"
-	"github.com/PKUHPC/CraneSched/go/internal/cbatch"
 	"github.com/PKUHPC/CraneSched/go/internal/ccancel"
 	"github.com/PKUHPC/CraneSched/go/internal/cqueue"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
@@ -49,21 +48,15 @@ func (w SGEWrapper) SubCommands() []*cobra.Command {
 	return []*cobra.Command{
 		qacct(),
 		qdel(),
-		qsub(),
 		qstat(),
 	}
 }
 
 func (w SGEWrapper) HasCommand(cmd string) bool {
-	return slices.Contains([]string{"qacct", "qdel", "qsub", "qstat"}, cmd)
+	return slices.Contains([]string{"qacct", "qdel", "qstat"}, cmd)
 }
 
 func (w SGEWrapper) Preprocess() error {
-	subCommand := ""
-	if len(os.Args) > 1 {
-		subCommand = os.Args[1]
-	}
-
 	for i, v := range os.Args {
 		// Skip program name and subcommand
 		if i <= 1 {
@@ -75,14 +68,9 @@ func (w SGEWrapper) Preprocess() error {
 		}
 
 		switch v {
-		case "-?":
+		case "-?", "-h":
 			os.Args[i] = "--help"
 			continue
-		case "-h":
-			if sgeHelpShortAliasEnabled(subCommand) {
-				os.Args[i] = "--help"
-				continue
-			}
 		}
 
 		if len(v) >= 2 && v[0] == '-' && v[1] != '-' {
@@ -93,27 +81,7 @@ func (w SGEWrapper) Preprocess() error {
 	return nil
 }
 
-func sgeHelpShortAliasEnabled(subCommand string) bool {
-	return slices.Contains([]string{"qacct", "qdel", "qstat"}, subCommand)
-}
-
 var (
-	FlagQsubA   string
-	FlagQsubN   string
-	FlagQsubO   string
-	FlagQsubE   string
-	FlagQsubAt  string
-	FlagQsubQ   string
-	FlagQsubT   string
-	FlagQsubV   string
-	FlagQsubWd  string
-	FlagQsubM   string
-	FlagQsubm   string
-	FlagQsubS   string
-	FlagQsubCwd bool
-	FlagQsubAll bool
-	FlagQsubH   bool
-
 	FlagQstatF bool
 	FlagQstatI bool
 	FlagQstatN bool
@@ -131,121 +99,6 @@ var (
 	FlagQacctQ    string
 	FlagQacctU    string
 )
-
-func qsub() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "qsub [flags] file",
-		Short: "Wrapper of cbatch command",
-		Long: `Wrapper of cbatch command.
-Currently supports a practical subset of qsub options that can be mapped to Crane.`,
-		GroupID: "sge",
-		Args: func(cmd *cobra.Command, args []string) error {
-			if sgeHelpRequested(cmd) {
-				return nil
-			}
-			return cobra.ExactArgs(1)(cmd, args)
-		},
-		Run: func(cmd *cobra.Command, args []string) {
-			if sgeHelpRequested(cmd) {
-				_ = cmd.Help()
-				os.Exit(util.ErrorSuccess)
-			}
-
-			cbatchArgs := make([]string, 0)
-
-			if FlagQsubA != "" {
-				cbatchArgs = append(cbatchArgs, "--account", FlagQsubA)
-			}
-			if FlagQsubN != "" {
-				cbatchArgs = append(cbatchArgs, "--job-name", FlagQsubN)
-			}
-			if FlagQsubO != "" {
-				cbatchArgs = append(cbatchArgs, "--output", FlagQsubO)
-			}
-			if FlagQsubE != "" {
-				cbatchArgs = append(cbatchArgs, "--error", FlagQsubE)
-			}
-			if FlagQsubAt != "" {
-				beginAt, err := convertSGEDateTime(FlagQsubAt)
-				if err != nil {
-					log.Errorf("qsub: error: %v", err)
-					os.Exit(util.ErrorCmdArg)
-				}
-				cbatchArgs = append(cbatchArgs, "--begin", beginAt)
-			}
-			if FlagQsubQ != "" {
-				cbatchArgs = append(cbatchArgs, "--partition", FlagQsubQ)
-			}
-			if FlagQsubT != "" {
-				cbatchArgs = append(cbatchArgs, "--array", FlagQsubT)
-			}
-			if FlagQsubV != "" {
-				cbatchArgs = append(cbatchArgs, "--export", FlagQsubV)
-			}
-			if FlagQsubAll {
-				cbatchArgs = append(cbatchArgs, "--get-user-env")
-			}
-			if FlagQsubWd != "" {
-				cbatchArgs = append(cbatchArgs, "--chdir", FlagQsubWd)
-			} else if FlagQsubCwd {
-				wd, err := os.Getwd()
-				if err != nil {
-					log.Errorf("qsub: error: failed to get current working directory: %v", err)
-					os.Exit(util.ErrorCmdArg)
-				}
-				cbatchArgs = append(cbatchArgs, "--chdir", wd)
-			}
-			if FlagQsubM != "" {
-				cbatchArgs = append(cbatchArgs, "--mail-user", FlagQsubM)
-			}
-			if FlagQsubm != "" {
-				mailType, err := convertSGEMailType(FlagQsubm)
-				if err != nil {
-					log.Errorf("qsub: error: %v", err)
-					os.Exit(util.ErrorCmdArg)
-				}
-				if mailType != "" {
-					cbatchArgs = append(cbatchArgs, "--mail-type", mailType)
-				}
-			}
-			if FlagQsubS != "" {
-				cbatchArgs = append(cbatchArgs, "--interpreter", FlagQsubS)
-			}
-			if FlagQsubH {
-				cbatchArgs = append(cbatchArgs, "--hold")
-			}
-
-			cbatchArgs = append(cbatchArgs, args[0])
-			cbatch.RootCmd.SetArgs(cbatchArgs)
-
-			err := cbatch.RootCmd.Execute()
-			if err != nil {
-				exitWithCommandError("qsub", err)
-			} else {
-				os.Exit(util.ErrorSuccess)
-			}
-		},
-	}
-
-	addConfigPathFlag(cmd, &cbatch.FlagConfigFilePath)
-	cmd.Flags().StringVar(&FlagQsubA, "A", "", "Account string used for the job.")
-	cmd.Flags().StringVar(&FlagQsubN, "N", "", "Name of the job.")
-	cmd.Flags().StringVar(&FlagQsubO, "o", "", "Path for standard output.")
-	cmd.Flags().StringVar(&FlagQsubE, "e", "", "Path for standard error.")
-	cmd.Flags().StringVar(&FlagQsubAt, "a", "", "Start the job at the specified time, format [[CC]YY]MMDDhhmm[.SS].")
-	cmd.Flags().StringVar(&FlagQsubQ, "q", "", "Queue to submit to.")
-	cmd.Flags().StringVar(&FlagQsubT, "t", "", "Array task range, for example 1-10 or 1-10:2.")
-	cmd.Flags().StringVar(&FlagQsubV, "v", "", "Export the specified environment variables.")
-	cmd.Flags().StringVar(&FlagQsubWd, "wd", "", "Working directory of the job.")
-	cmd.Flags().StringVar(&FlagQsubM, "M", "", "Mail address of the notification receiver.")
-	cmd.Flags().StringVar(&FlagQsubm, "m", "", "Mail options. Supported values: b, e, a, n.")
-	cmd.Flags().StringVar(&FlagQsubS, "S", "", "Interpreter used to run the script.")
-	cmd.Flags().BoolVar(&FlagQsubCwd, "cwd", false, "Run the job from the current working directory.")
-	cmd.Flags().BoolVar(&FlagQsubAll, "V", false, "Export the current environment.")
-	cmd.Flags().BoolVar(&FlagQsubH, "h", false, "Submit the job in held state.")
-
-	return cmd
-}
 
 func qdel() *cobra.Command {
 	cmd := &cobra.Command{
@@ -533,41 +386,4 @@ func convertSGEDateTime(value string) (string, error) {
 func mustAtoi(value string) int {
 	num, _ := strconv.Atoi(value)
 	return num
-}
-
-func convertSGEMailType(value string) (string, error) {
-	normalized := strings.ToLower(strings.TrimSpace(value))
-	if normalized == "" {
-		return "", nil
-	}
-	if strings.ContainsRune(normalized, 'n') {
-		return "NONE", nil
-	}
-
-	mailTypes := make([]string, 0, 3)
-	seen := make(map[string]struct{})
-
-	for _, r := range normalized {
-		var mailType string
-		switch r {
-		case 'b':
-			mailType = "BEGIN"
-		case 'e':
-			mailType = "END"
-		case 'a':
-			mailType = "FAIL"
-		case 's':
-			return "", fmt.Errorf("unsupported -m value %q: mail option 's' is not supported", value)
-		default:
-			return "", fmt.Errorf("invalid -m value %q", value)
-		}
-
-		if _, ok := seen[mailType]; ok {
-			continue
-		}
-		seen[mailType] = struct{}{}
-		mailTypes = append(mailTypes, mailType)
-	}
-
-	return strings.Join(mailTypes, ","), nil
 }

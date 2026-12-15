@@ -297,3 +297,56 @@ func TimeFormatter(command, format string, now time.Time, diagnostics io.Writer)
 		return value
 	}
 }
+
+// ParseSlurmDuration parses Slurm durations: MM, MM:SS, HH:MM:SS, D-HH,
+// D-HH:MM, D-HH:MM:SS, -1, infinite, and unlimited.
+func ParseSlurmDuration(s string) (int64, bool, error) {
+	if s == "-1" || strings.EqualFold(s, "infinite") || strings.EqualFold(s, "unlimited") {
+		return 0, true, nil
+	}
+	day, clock, hasDays := strings.Cut(s, "-")
+	var d uint64
+	if hasDays {
+		var err error
+		d, err = strconv.ParseUint(day, 10, 32)
+		if err != nil {
+			return 0, false, err
+		}
+	} else {
+		clock = day
+	}
+	parts := strings.Split(clock, ":")
+	if len(parts) > 3 {
+		return 0, false, fmt.Errorf("invalid time")
+	}
+	scale := []uint64{3600, 60, 1}
+	if !hasDays && len(parts) < 3 {
+		scale = scale[1:]
+		if len(parts) == 1 {
+			scale = scale[:1]
+		}
+	}
+	sec := d * 86400
+	for i, part := range parts {
+		n, err := strconv.ParseUint(part, 10, 32)
+		if err != nil {
+			return 0, false, err
+		}
+		sec += n * scale[i]
+	}
+	return int64(sec), false, nil
+}
+
+// FormatSlurmDuration formats seconds as Slurm's M:SS, H:MM:SS, or D-HH:MM:SS.
+func FormatSlurmDuration(seconds uint64) string {
+	days, rem := seconds/86400, seconds%86400
+	hours, rem := rem/3600, rem%3600
+	minutes, secs := rem/60, rem%60
+	if days != 0 {
+		return fmt.Sprintf("%d-%02d:%02d:%02d", days, hours, minutes, secs)
+	}
+	if hours != 0 {
+		return fmt.Sprintf("%d:%02d:%02d", hours, minutes, secs)
+	}
+	return fmt.Sprintf("%d:%02d", minutes, secs)
+}

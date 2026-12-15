@@ -56,7 +56,6 @@ var (
 	FlagGpusPerNode   string
 	FlagMemPerCpu     string
 
-	FlagInterpreter   string
 	FlagWrappedScript string
 
 	FlagExtraAttr string
@@ -79,19 +78,6 @@ var (
 	FlagRequeue   bool
 	FlagNoRequeue bool
 	FlagParsable  bool
-
-	// not implement feature:
-	FlagNTasks          string
-	FlagVerbose         bool
-	FlagNTasksPerSocket string
-	FlagCpuFreq         string
-	FlagPriority        string
-	FlagThreadsPerCore  string
-	FlagDistribution    string
-	FlagInput           string
-	FlagSocketsPerNode  string
-	FlagCoresPerSocket  string
-	FlagWait            string
 
 	RootCmd = &cobra.Command{
 		Use:           "cbatch [flags] file",
@@ -177,7 +163,6 @@ func init() {
 	RootCmd.Flags().StringVarP(&FlagStdoutPath, "output", "o", "", "Redirection path of standard output of the script")
 	RootCmd.Flags().StringVarP(&FlagStderrPath, "error", "e", "", "Redirection path of standard error of the script")
 	RootCmd.Flags().StringVar(&FlagWrappedScript, "wrap", "", "Wrap command string in a sh script and submit")
-	RootCmd.Flags().StringVar(&FlagInterpreter, "interpreter", "", "Interpreter used to run the script")
 	RootCmd.Flags().StringVar(&FlagExtraAttr, "extra-attr", "", "Extra attributes of the job (in JSON format)")
 	RootCmd.Flags().StringVar(&FlagMailType, "mail-type", "", "Notify user by mail when certain events occur, supported values: NONE, BEGIN, END, FAIL, TIMELIMIT, ALL (default is NONE)")
 	RootCmd.Flags().StringVar(&FlagMailUser, "mail-user", "", "Mail address of the notification receiver")
@@ -196,15 +181,6 @@ func init() {
 	RootCmd.Flags().StringVarP(&FlagDependency, "dependency", "d", "", "Conditions for job to execute")
 	RootCmd.Flags().StringVarP(&FlagSignal, "signal", "s", "", "Send signal when time limit within time seconds, format: [{R|B}:]<sig_num>[@sig_time]")
 	RootCmd.Flags().BoolVar(&FlagParsable, "parsable", false, "")
-	RootCmd.Flags().BoolVar(&FlagVerbose, "verbose", false, "")
-	RootCmd.Flags().StringVar(&FlagNTasksPerSocket, "ntasks-per-socket", "", "")
-	RootCmd.Flags().StringVar(&FlagCpuFreq, "cpu-freq", "", "")
-	RootCmd.Flags().StringVar(&FlagPriority, "priority", "", "")
-	RootCmd.Flags().StringVar(&FlagThreadsPerCore, "threads-per-core", "", "")
-	RootCmd.Flags().StringVar(&FlagDistribution, "distribution", "", "")
-	RootCmd.Flags().StringVar(&FlagSocketsPerNode, "sockets-per-node", "", "")
-	RootCmd.Flags().StringVar(&FlagCoresPerSocket, "cores-per-socket", "", "")
-	RootCmd.Flags().StringVar(&FlagWait, "wait", "", "")
 	RootCmd.Flags().StringVar(&FlagDeadlineTime, "deadline", "", "Remove the job if not started by time.")
 	RootCmd.Flags().BoolVar(&FlagRequeue, "requeue", false, "Requeue the job on failure")
 	RootCmd.Flags().BoolVar(&FlagNoRequeue, "no-requeue", false, "Do not requeue the job on failure")

@@ -1563,4 +1563,59 @@ TEST_F(ContainerCgroupConfigTest, AttributesContainerCriOomKilledStatus) {
 #  pragma pop_macro("linux")
 #endif
 
+class StepProcessEnvTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    original_slurm_env_ = g_config.EnableSlurmCompatibleEnv;
+    original_job_env_ = g_config.JobEnv;
+    original_node_ = g_config.CranedIdOfThisNode;
+    g_config.CranedIdOfThisNode = "node-a";
+    g_config.JobEnv.clear();
+  }
+
+  void TearDown() override {
+    g_config.EnableSlurmCompatibleEnv = original_slurm_env_;
+    g_config.JobEnv = std::move(original_job_env_);
+    g_config.CranedIdOfThisNode = std::move(original_node_);
+  }
+
+  bool original_slurm_env_{};
+  EnvMap original_job_env_;
+  std::string original_node_;
+};
+
+TEST_F(StepProcessEnvTest, InjectsSlurmRestartCountWhenSlurmEnvEnabled) {
+  StepToSupv spec;
+  spec.set_type(crane::grpc::Batch);
+  spec.set_step_type(crane::grpc::PRIMARY);
+  spec.set_cwd("/tmp");
+  spec.add_nodelist(g_config.CranedIdOfThisNode);
+  spec.set_requeue_count(0);
+
+  g_config.EnableSlurmCompatibleEnv = true;
+  {
+    StepInstance step(spec);
+    const auto env = step.GetStepProcessEnv();
+    ASSERT_TRUE(env.contains("SLURM_RESTART_COUNT"));
+    EXPECT_EQ(env.at("SLURM_RESTART_COUNT"), "0");
+  }
+
+  spec.set_requeue_count(2);
+  (*spec.mutable_env())["SLURM_RESTART_COUNT"] = "99";
+  {
+    StepInstance step(spec);
+    const auto env = step.GetStepProcessEnv();
+    ASSERT_TRUE(env.contains("SLURM_RESTART_COUNT"));
+    EXPECT_EQ(env.at("SLURM_RESTART_COUNT"), "2");
+  }
+
+  g_config.EnableSlurmCompatibleEnv = false;
+  spec.mutable_env()->erase("SLURM_RESTART_COUNT");
+  {
+    StepInstance step(spec);
+    const auto env = step.GetStepProcessEnv();
+    EXPECT_FALSE(env.contains("SLURM_RESTART_COUNT"));
+  }
+}
+
 }  // namespace Craned::Supervisor

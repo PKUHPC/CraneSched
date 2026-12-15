@@ -115,48 +115,17 @@ func duration(sec int64) string {
 	if sec < 0 {
 		return "INVALID"
 	}
-	switch {
-	case sec >= 86400:
-		return fmt.Sprintf("%d-%02d:%02d:%02d", sec/86400, sec/3600%24, sec/60%60, sec%60)
-	case sec >= 3600:
-		return fmt.Sprintf("%d:%02d:%02d", sec/3600, sec/60%60, sec%60)
-	default:
-		return fmt.Sprintf("%d:%02d", sec/60, sec%60)
-	}
+	return utils.FormatSlurmDuration(uint64(sec))
 }
 func slurmSeconds(s string) (int64, error) {
-	if s == "infinite" || s == "unlimited" {
-		return math.MaxInt64, nil
-	}
-	d, clock, days := strings.Cut(s, "-")
-	if !days {
-		clock = d
-		d = "0"
-	}
-	parts := strings.Split(clock, ":")
-	if len(parts) > 3 {
-		return 0, fmt.Errorf("invalid time")
-	}
-	if days {
-		for len(parts) < 3 {
-			parts = append(parts, "0")
-		}
-	} else if len(parts) == 1 {
-		parts = append(parts, "0")
-	}
-	ds, err := strconv.ParseUint(d, 10, 32)
+	sec, infinite, err := utils.ParseSlurmDuration(s)
 	if err != nil {
 		return 0, err
 	}
-	n := int64(0)
-	for _, p := range parts {
-		x, err := strconv.ParseUint(p, 10, 32)
-		if err != nil {
-			return 0, err
-		}
-		n = n*60 + int64(x)
+	if infinite {
+		return math.MaxInt64, nil
 	}
-	return int64(ds)*86400 + n, nil
+	return sec, nil
 }
 func (o *options) timestamp(stamp *timestamppb.Timestamp) string {
 	t, ok := util.ParseCraneTimestamp(stamp)
@@ -643,7 +612,6 @@ func (r row) ioPath(field string, expand bool) (string, bool) {
 	if r.step != nil && !expand {
 		return pattern, true
 	}
-	relative := !path.IsAbs(pattern)
 	if expand {
 		expanded, ok := r.expandPath(pattern)
 		if !ok {
@@ -651,7 +619,7 @@ func (r row) ioPath(field string, expand bool) (string, bool) {
 		}
 		pattern = expanded
 	}
-	if relative && cwd != "" {
+	if !path.IsAbs(pattern) && cwd != "" {
 		return strings.TrimSuffix(cwd, "/") + "/" + pattern, true
 	}
 	return pattern, true

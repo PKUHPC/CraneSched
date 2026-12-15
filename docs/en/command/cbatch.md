@@ -109,7 +109,6 @@ Container-related options are used to create Pod jobs that support container exe
 - **--pod-dns**: Set DNS servers for the Pod (IPv4 only). User-provided DNS servers are prepended (higher priority) before system defaults (default: `Container.Dns.Servers` in config file)
 
 ### Miscellaneous
-- **--interpreter string**: Specify script interpreter (e.g., `/bin/bash`, `/usr/bin/python3`)
 - **-D, --chdir string**: Working directory of the job
 - **--extra-attr string**: Extra attributes of the job (JSON format)
 - **-a, --array string**: Submit an array job with `start-end` range (e.g., `0-9`), mutually exclusive with `--repeat`
@@ -167,7 +166,6 @@ Flags:
       --gres string              Gres required per task,format: "gpu:a100:1" or "gpu:1"
   -h, --help                     help for cbatch
   -H, --hold                     Hold the job until it is released
-      --interpreter string       Interpreter used to run the script
   -J, --job-name string          Name of job
       --json                     Output in JSON format
   -L, --licenses string          Licenses used for the job

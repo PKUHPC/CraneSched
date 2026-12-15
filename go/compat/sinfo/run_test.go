@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PKUHPC/CraneSched/go/compat/utils"
 	"github.com/pkg/term/termios"
 	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
@@ -35,7 +36,7 @@ func testRunner(source snapshotSource) runner {
 	return runner{
 		open: func(context.Context) (snapshotSource, error) { return source, nil },
 		now:  func() time.Time { return time.Date(2026, 6, 4, 12, 34, 56, 0, time.UTC) },
-		wait: waitForIteration, renderer: newTextRenderer(),
+		wait: utils.SleepContext, renderer: newTextRenderer(),
 	}
 }
 
@@ -491,7 +492,7 @@ func TestCancellationInterruptsQueryAndTimer(t *testing.T) {
 	if code := r.run(ctx, []string{"sinfo", "-i", "100"}, nil, io.Discard, io.Discard); code != 0 || !source.closed {
 		t.Fatalf("code=%d closed=%t", code, source.closed)
 	}
-	if err := waitForIteration(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+	if err := utils.SleepContext(ctx, time.Hour); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }

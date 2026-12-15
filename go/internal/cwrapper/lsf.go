@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/internal/cacct"
-	"github.com/PKUHPC/CraneSched/go/internal/cbatch"
 	"github.com/PKUHPC/CraneSched/go/internal/ccancel"
 	"github.com/PKUHPC/CraneSched/go/internal/cinfo"
 	"github.com/PKUHPC/CraneSched/go/internal/cqueue"
@@ -51,7 +50,6 @@ func (w LSFWrapper) Group() *cobra.Group {
 func (w LSFWrapper) SubCommands() []*cobra.Command {
 	return []*cobra.Command{
 		bacct(),
-		bsub(),
 		bjobs(),
 		bqueues(),
 		bkill(),
@@ -59,7 +57,7 @@ func (w LSFWrapper) SubCommands() []*cobra.Command {
 }
 
 func (lsf LSFWrapper) HasCommand(cmd string) bool {
-	return slices.Contains([]string{"bacct", "bsub", "bjobs", "bqueues", "bkill"}, cmd)
+	return slices.Contains([]string{"bacct", "bjobs", "bqueues", "bkill"}, cmd)
 }
 
 func (lsf LSFWrapper) Preprocess() error {
@@ -184,178 +182,6 @@ func bacct() *cobra.Command {
 	cmd.Flags().StringVar(&FlagBacct_M, "M", "", "Displays accounting statistics for jobs that are dispatched to the hosts listed in a file")
 	cmd.Flags().BoolVar(&FlagBacct_b, "b", false, "Brief format.")
 	cmd.Flags().BoolVar(&FlagBacct_l, "l", false, "Long format.")
-	return cmd
-}
-
-var (
-	FlagBsub_nnodes string
-	FlagBsub_n      string
-	FlagBsub_W      string
-	FlagBsub_M      string
-	FlagBsub_q      string
-	FlagBsub_J      string
-	FlagBsub_cwd    string
-	FlagBsub_Lp     string
-	FlagBsub_m      string
-	FlagBsub_L      string
-	FlagBsub_env    string
-	FlagBsub_i      string
-	FlagBsub_o      string
-	FlagBsub_e      string
-	FlagBsub_ext    string
-	FlagBsub_B      bool
-	FlagBsub_N      bool
-	FlagBsub_Ne     bool
-	FlagBsub_u      string
-	FlagBsub_Jd     string
-	FlagBsub_json   bool
-	FlagBsub_oo     string
-	FlagBsub_U      string
-	FlagBsub_x      bool
-	FlagBsub_H      bool
-	FlagBsub_b      string
-	FlagBsub_w      string
-	FlagBsub_t      string
-)
-
-func bsub() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:     "bsub [flags] file",
-		Short:   "Wrapper of cbatch command",
-		Long:    "",
-		GroupID: "lsf",
-		Args:    cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
-			cbatchArgs := make([]string, 0)
-			if FlagBsub_nnodes != "" {
-				cbatchArgs = append(cbatchArgs, "--nodes", FlagBsub_nnodes)
-			}
-			if FlagBsub_n != "" {
-				cbatchArgs = append(cbatchArgs, "--ntasks", FlagBsub_n)
-			}
-			if FlagBsub_W != "" {
-				cbatchArgs = append(cbatchArgs, "--time", cbatch.ConvertLSFRuntimeLimit(FlagBsub_W))
-			}
-			if FlagBsub_M != "" {
-				cbatchArgs = append(cbatchArgs, "--mem", FlagBsub_M)
-			}
-			if FlagBsub_q != "" {
-				cbatchArgs = append(cbatchArgs, "--partition", FlagBsub_q)
-			}
-			if FlagBsub_J != "" {
-				cbatchArgs = append(cbatchArgs, "--job-name", FlagBsub_J)
-			}
-			if FlagBsub_cwd != "" {
-				cbatchArgs = append(cbatchArgs, "--chdir", FlagBsub_cwd)
-			}
-			if FlagBsub_Lp != "" {
-				cbatchArgs = append(cbatchArgs, "--licenses", FlagBsub_Lp)
-			}
-			if FlagBsub_m != "" {
-				cbatchArgs = append(cbatchArgs, "--nodelist", strings.ReplaceAll(FlagBsub_m, " ", ","))
-			}
-			if FlagBsub_L != "" {
-				cbatchArgs = append(cbatchArgs, "--get-user-env")
-			}
-			if FlagBsub_env != "" {
-				cbatchArgs = append(cbatchArgs, "--export", FlagBsub_env)
-			}
-			if FlagBsub_i != "" {
-				cbatchArgs = append(cbatchArgs, "--input", FlagBsub_i)
-			}
-			if FlagBsub_o != "" {
-				cbatchArgs = append(cbatchArgs, "--output", FlagBsub_o)
-			}
-			if FlagBsub_e != "" {
-				cbatchArgs = append(cbatchArgs, "--error", FlagBsub_e)
-			}
-			if FlagBsub_ext != "" {
-				cbatchArgs = append(cbatchArgs, "--extra-attr", FlagBsub_ext)
-			}
-			mailTypes := make([]string, 0)
-			if FlagBsub_B {
-				mailTypes = append(mailTypes, "BEGIN")
-			}
-			if FlagBsub_N {
-				mailTypes = append(mailTypes, "END")
-			}
-			if FlagBsub_Ne {
-				mailTypes = append(mailTypes, "FAIL")
-			}
-			if len(mailTypes) > 0 {
-				cbatchArgs = append(cbatchArgs, "--mail-type", strings.Join(mailTypes, ","))
-			}
-			if FlagBsub_u != "" {
-				cbatchArgs = append(cbatchArgs, "--mail-user", FlagBsub_u)
-			}
-			if FlagBsub_Jd != "" {
-				cbatchArgs = append(cbatchArgs, "--comment", FlagBsub_Jd)
-			}
-			if FlagBsub_json {
-				cbatchArgs = append(cbatchArgs, "--json")
-			}
-			if FlagBsub_oo != "" {
-				cbatchArgs = append(cbatchArgs, "--open-mode", FlagBsub_oo)
-			}
-			if FlagBsub_U != "" {
-				cbatchArgs = append(cbatchArgs, "--reservation", FlagBsub_U)
-			}
-			if FlagBsub_x {
-				cbatchArgs = append(cbatchArgs, "--exclusive")
-			}
-			if FlagBsub_H {
-				cbatchArgs = append(cbatchArgs, "--hold")
-			}
-			if FlagBsub_b != "" {
-				cbatchArgs = append(cbatchArgs, "--begin", FlagBsub_b)
-			}
-			if FlagBsub_w != "" {
-				cbatchArgs = append(cbatchArgs, "--dependency", FlagBsub_w)
-			}
-			if FlagBsub_t != "" {
-				cbatchArgs = append(cbatchArgs, "--deadline", FlagBsub_t)
-			}
-			cbatchArgs = append(cbatchArgs, args[0])
-			cbatch.RootCmd.SetArgs(cbatchArgs)
-			err := cbatch.RootCmd.Execute()
-			if err != nil {
-				exitWithCommandError("bsub", err)
-			} else {
-				os.Exit(util.ErrorSuccess)
-			}
-		},
-	}
-
-	addConfigPathFlag(cmd, &cbatch.FlagConfigFilePath)
-	cmd.Flags().StringVar(&FlagBsub_nnodes, "nnode", "", "Specifies the number of compute nodes that are required for the job")
-	cmd.Flags().StringVar(&FlagBsub_n, "n", "", "")
-	cmd.Flags().StringVar(&FlagBsub_W, "W", "", "")
-	cmd.Flags().StringVar(&FlagBsub_M, "M", "", "")
-	cmd.Flags().StringVar(&FlagBsub_q, "q", "", "")
-	cmd.Flags().StringVar(&FlagBsub_J, "J", "", "")
-	cmd.Flags().StringVar(&FlagBsub_cwd, "cwd", "", "")
-	cmd.Flags().StringVar(&FlagBsub_Lp, "Lp", "", "")
-	cmd.Flags().StringVar(&FlagBsub_m, "m", "", "")
-	cmd.Flags().StringVar(&FlagBsub_L, "L", "", "")
-	cmd.Flags().StringVar(&FlagBsub_env, "env", "", "")
-	cmd.Flags().StringVar(&FlagBsub_i, "i", "", "")
-	cmd.Flags().StringVar(&FlagBsub_o, "o", "", "")
-	cmd.Flags().StringVar(&FlagBsub_e, "e", "", "")
-	cmd.Flags().StringVar(&FlagBsub_ext, "ext", "", "")
-	cmd.Flags().BoolVar(&FlagBsub_B, "B", false, "Sends mail to you when the job is dispatched and begins execution")
-	cmd.Flags().BoolVar(&FlagBsub_N, "N", false, "Sends the job report to you by mail when the job finishes")
-	cmd.Flags().BoolVar(&FlagBsub_Ne, "Ne", false, "Sends the job report to you by mail when the job failed")
-	cmd.Flags().StringVar(&FlagBsub_u, "u", "", "")
-	cmd.Flags().StringVar(&FlagBsub_Jd, "Jd", "", "")
-	cmd.Flags().BoolVar(&FlagBsub_json, "json", false, "")
-	cmd.Flags().StringVar(&FlagBsub_oo, "oo", "", "")
-	cmd.Flags().StringVar(&FlagBsub_U, "U", "", "")
-	cmd.Flags().BoolVar(&FlagBsub_x, "x", false, "")
-	cmd.Flags().BoolVar(&FlagBsub_H, "H", false, "")
-	cmd.Flags().StringVar(&FlagBsub_b, "b", "", "")
-	cmd.Flags().StringVar(&FlagBsub_w, "w", "", "")
-	cmd.Flags().StringVar(&FlagBsub_t, "t", "", "")
-
 	return cmd
 }
 
