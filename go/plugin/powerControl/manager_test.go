@@ -8,41 +8,63 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/PKUHPC/CraneSched/go/api"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
 type fakePowerCtldClient struct {
 	protos.CraneCtldClient
+	mu          sync.Mutex
 	queryReply  *protos.QueryJobsInfoReply
 	queryErr    error
 	onQuery     func()
+	lastQuery   *protos.QueryJobsInfoRequest
 	powerStates []*protos.PowerStateChangeRequest
 }
 
 func (c *fakePowerCtldClient) PowerStateChange(_ context.Context, req *protos.PowerStateChangeRequest, _ ...grpc.CallOption) (*protos.PowerStateChangeReply, error) {
+	c.mu.Lock()
 	c.powerStates = append(c.powerStates, req)
+	c.mu.Unlock()
 	return &protos.PowerStateChangeReply{Ok: true}, nil
 }
 
-func (c *fakePowerCtldClient) QueryJobsInfo(_ context.Context, _ *protos.QueryJobsInfoRequest, _ ...grpc.CallOption) (*protos.QueryJobsInfoReply, error) {
-	if c.onQuery != nil {
-		c.onQuery()
+func (c *fakePowerCtldClient) QueryJobsInfo(_ context.Context, req *protos.QueryJobsInfoRequest, _ ...grpc.CallOption) (*protos.QueryJobsInfoReply, error) {
+	// Mirror CraneCtldServiceImpl::QueryJobsInfo live-queue contract.
+	if req.Uid == nil {
+		return nil, status.Error(codes.InvalidArgument, "Caller UID is required")
 	}
-	if c.queryErr != nil {
-		return nil, c.queryErr
+	if req.GetOmitSteps() && (req.GetMode() != protos.QueryJobsInfoMode_QUERY_JOBS_INFO_QUEUE || req.GetOptionIncludeCompletedJobs()) {
+		return nil, status.Error(codes.InvalidArgument, "Live queue options require a live queue query")
 	}
-	if c.queryReply != nil {
-		return c.queryReply, nil
+	c.mu.Lock()
+	c.lastQuery = proto.Clone(req).(*protos.QueryJobsInfoRequest)
+	onQuery := c.onQuery
+	queryErr := c.queryErr
+	queryReply := c.queryReply
+	c.mu.Unlock()
+
+	if onQuery != nil {
+		onQuery()
+	}
+	if queryErr != nil {
+		return nil, queryErr
+	}
+	if queryReply != nil {
+		return queryReply, nil
 	}
 	return &protos.QueryJobsInfoReply{Ok: true}, nil
 }
 
 type stubPowerTool struct {
+	mu         sync.Mutex
 	slept      []string
 	poweredOff []string
 }
@@ -52,12 +74,16 @@ func (s *stubPowerTool) GetPowerState(string) (bool, error)            { return 
 func (s *stubPowerTool) CheckNodeAlive(string) bool                    { return true }
 func (s *stubPowerTool) WakeUp(string) error                           { return nil }
 func (s *stubPowerTool) Sleep(nodeID string) error {
+	s.mu.Lock()
 	s.slept = append(s.slept, nodeID)
+	s.mu.Unlock()
 	return nil
 }
 func (s *stubPowerTool) PowerOn(string) error { return nil }
 func (s *stubPowerTool) PowerOff(nodeID string) error {
+	s.mu.Lock()
 	s.poweredOff = append(s.poweredOff, nodeID)
+	s.mu.Unlock()
 	return nil
 }
 
@@ -82,7 +108,7 @@ func hookCtx(t *testing.T, req proto.Message, ht api.HookType) *api.PluginContex
 	return api.NewContext(t.Context(), req, ht, &hs)
 }
 
-func TestPowerControlPreservesExcludeAcrossStartAndEndHooks(t *testing.T) {
+func TestPowerControlPreservesExcludeAcrossStartEndAndConcurrentStateUpdates(t *testing.T) {
 	client := &fakePowerCtldClient{}
 	pm, tool := newTestPowerManager([]string{"protected-1"}, client)
 	oldManager := manager
@@ -127,9 +153,92 @@ func TestPowerControlPreservesExcludeAcrossStartAndEndHooks(t *testing.T) {
 	if len(tool.slept) != 0 || len(tool.poweredOff) != 0 {
 		t.Fatalf("excluded node received power actions: slept=%v poweredOff=%v", tool.slept, tool.poweredOff)
 	}
+
+	// Dynamic SetNodeExclude interleaved with concurrent monitor updateNodeState must never be lost.
+	if err := pm.SetNodeExclude("normal-1", true); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			pm.updateNodeState("normal-1", Sleep)
+			pm.updateNodeState("normal-1", Idle)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			_ = pm.SetNodeExclude("normal-1", true)
+		}
+	}()
+	wg.Wait()
+	nVal, _ := pm.nodesInfo.Load("normal-1")
+	if !nVal.(*NodeInfo).Exclude {
+		t.Fatalf("dynamic Exclude lost after concurrent updateNodeState: %+v", nVal.(*NodeInfo))
+	}
 }
 
-func TestPowerControlRequeueAndPendingReconciliation(t *testing.T) {
+func TestPowerControlMultiNodeAllocationAndReconciliation(t *testing.T) {
+	t.Run("multinode_batch_tracks_full_craned_list_and_suspended_keeps_occupancy", func(t *testing.T) {
+		client := &fakePowerCtldClient{}
+		pm, _ := newTestPowerManager(nil, client)
+		oldManager := manager
+		manager = pm
+		t.Cleanup(func() { manager = oldManager })
+
+		for _, n := range []string{"n1", "n2", "n3"} {
+			pm.RegisterNode(n)
+		}
+		plugin := PowerControlPlugin{}
+
+		// Multi-node batch/calloc jobs carry only the head node in ExecutionNode,
+		// while CranedList holds all allocated nodes.
+		job := &protos.JobInfo{
+			JobId:                     55,
+			ExecutionNode:             []string{"n1"},
+			PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "n[1-3]"},
+		}
+		plugin.StartHook(hookCtx(t, &protos.StartHookRequest{JobInfoList: []*protos.JobInfo{job}}, api.StartHook))
+		for _, n := range []string{"n1", "n2", "n3"} {
+			val, _ := pm.nodesInfo.Load(n)
+			if val.(*NodeInfo).State != Active {
+				t.Fatalf("%s state = %s, want active for multi-node job", n, val.(*NodeInfo).State)
+			}
+		}
+
+		// Suspended job still holds all allocated nodes during reconciliation.
+		client.queryReply = &protos.QueryJobsInfoReply{
+			Ok: true,
+			JobInfoList: []*protos.JobInfo{{
+				JobId:                     55,
+				Status:                    protos.JobStatus_Suspended,
+				ExecutionNode:             []string{"n1"},
+				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "n[1-3]"},
+				QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_PUBLIC,
+			}},
+		}
+		pm.reconcileActiveJobs()
+		if client.lastQuery == nil || client.lastQuery.GetMode() != protos.QueryJobsInfoMode_QUERY_JOBS_INFO_QUEUE || !client.lastQuery.GetOmitSteps() || client.lastQuery.GetOptionIncludeCompletedJobs() {
+			t.Fatalf("unexpected reconcile QueryJobsInfoRequest: %+v", client.lastQuery)
+		}
+		for _, n := range []string{"n1", "n2", "n3"} {
+			val, _ := pm.nodesInfo.Load(n)
+			if val.(*NodeInfo).State != Active {
+				t.Fatalf("%s released while job 55 is Suspended: %+v", n, val.(*NodeInfo))
+			}
+		}
+
+		plugin.EndHook(hookCtx(t, &protos.EndHookRequest{JobInfoList: []*protos.JobInfo{{JobId: 55}}}, api.EndHook))
+		for _, n := range []string{"n1", "n2", "n3"} {
+			val, _ := pm.nodesInfo.Load(n)
+			if val.(*NodeInfo).State != Idle || len(val.(*NodeInfo).Jobs) != 0 {
+				t.Fatalf("%s not released after EndHook: %+v", n, val.(*NodeInfo))
+			}
+		}
+	})
+
 	t.Run("cross_node_requeue_and_pending_cancel_release_previous_node", func(t *testing.T) {
 		client := &fakePowerCtldClient{}
 		pm, _ := newTestPowerManager(nil, client)
@@ -142,10 +251,18 @@ func TestPowerControlRequeueAndPendingReconciliation(t *testing.T) {
 		plugin := PowerControlPlugin{}
 
 		plugin.StartHook(hookCtx(t, &protos.StartHookRequest{
-			JobInfoList: []*protos.JobInfo{{JobId: 42, ExecutionNode: []string{"n1"}}},
+			JobInfoList: []*protos.JobInfo{{
+				JobId:                     42,
+				ExecutionNode:             []string{"n1"},
+				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "n1"},
+			}},
 		}, api.StartHook))
 		plugin.StartHook(hookCtx(t, &protos.StartHookRequest{
-			JobInfoList: []*protos.JobInfo{{JobId: 42, ExecutionNode: []string{"n2"}}},
+			JobInfoList: []*protos.JobInfo{{
+				JobId:                     42,
+				ExecutionNode:             []string{"n2"},
+				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "n2"},
+			}},
 		}, api.StartHook))
 
 		n1Val, _ := pm.nodesInfo.Load("n1")
@@ -157,7 +274,6 @@ func TestPowerControlRequeueAndPendingReconciliation(t *testing.T) {
 			t.Fatalf("n2 not active after requeue restart: %+v", n2Val.(*NodeInfo))
 		}
 
-		// Cancelled while Pending after another requeue: EndHook carries empty ExecutionNode.
 		plugin.EndHook(hookCtx(t, &protos.EndHookRequest{
 			JobInfoList: []*protos.JobInfo{{JobId: 42}},
 		}, api.EndHook))

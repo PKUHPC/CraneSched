@@ -66,6 +66,50 @@ func NewPowerManager(config *Config) *PowerManager {
 	return manager
 }
 
+type stateChangeEvent struct {
+	nodeID   string
+	oldState NodeState
+	newState NodeState
+	at       time.Time
+}
+
+func (c *PowerManager) emitStateChanges(events []stateChangeEvent) {
+	for _, ev := range events {
+		c.recordStateChange(ev.at, ev.nodeID, ev.oldState, ev.newState)
+		c.notifyCtldPowerStateChange(ev.nodeID, ev.newState)
+	}
+}
+
+func allocatedNodesForJob(job *protos.JobInfo) []string {
+	if job == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var nodes []string
+	add := func(node string) {
+		if node == "" {
+			return
+		}
+		if _, ok := seen[node]; !ok {
+			seen[node] = struct{}{}
+			nodes = append(nodes, node)
+		}
+	}
+	if list := job.GetCranedList(); list != "" {
+		if expanded, ok := util.ParseHostList(list); ok {
+			for _, node := range expanded {
+				add(node)
+			}
+		} else {
+			log.Warnf("Failed to expand CranedList %q for job %d; falling back to ExecutionNode", list, job.JobId)
+		}
+	}
+	for _, node := range job.GetExecutionNode() {
+		add(node)
+	}
+	return nodes
+}
+
 func (c *PowerManager) isExcludedNode(nodeID string) bool {
 	if c.config == nil {
 		return false
@@ -79,20 +123,24 @@ func (c *PowerManager) isExcludedNode(nodeID string) bool {
 }
 
 func (c *PowerManager) RegisterNode(nodeID string) {
+	c.nodesInfoMutex.Lock()
 	if _, exists := c.nodesInfo.Load(nodeID); exists {
+		c.nodesInfoMutex.Unlock()
 		log.Debugf("Node %s already registered, skip registration", nodeID)
 		return
 	}
 
 	isExcluded := c.isExcludedNode(nodeID)
-
+	now := time.Now()
 	c.nodesInfo.Store(nodeID, &NodeInfo{
 		Exclude:             isExcluded,
 		State:               Idle,
-		LastStateChangeTime: time.Now(),
+		LastStateChangeTime: now,
 		Jobs:                make(map[string]struct{}),
 	})
-	c.recordStateChange(time.Now(), nodeID, "", Idle)
+	c.nodesInfoMutex.Unlock()
+
+	c.recordStateChange(now, nodeID, "", Idle)
 	c.notifyCtldPowerStateChange(nodeID, Idle)
 
 	if isExcluded {
@@ -163,9 +211,9 @@ func (c *PowerManager) RemoveJobFromNode(nodeID string, jobID string) bool {
 }
 
 func (c *PowerManager) SyncJobNodes(jobID string, activeNodes []string) {
-	c.nodesInfoMutex.Lock()
-	defer c.nodesInfoMutex.Unlock()
+	var events []stateChangeEvent
 
+	c.nodesInfoMutex.Lock()
 	if c.jobSyncGen == nil {
 		c.jobSyncGen = make(map[string]uint64)
 	}
@@ -183,17 +231,24 @@ func (c *PowerManager) SyncJobNodes(jobID string, activeNodes []string) {
 		}
 		info := value.(*NodeInfo)
 		if _, has := info.Jobs[jobID]; has {
-			c.updateNodeJobLocked(nodeID, jobID, false)
+			if _, ev, changed := c.updateNodeJobLocked(nodeID, jobID, false); changed {
+				events = append(events, ev)
+			}
 		}
 		return true
 	})
 
 	for _, nodeID := range activeNodes {
-		c.updateNodeJobLocked(nodeID, jobID, true)
+		if _, ev, changed := c.updateNodeJobLocked(nodeID, jobID, true); changed {
+			events = append(events, ev)
+		}
 	}
 	if len(activeNodes) == 0 {
 		delete(c.jobSyncGen, jobID)
 	}
+	c.nodesInfoMutex.Unlock()
+
+	c.emitStateChanges(events)
 }
 
 func (c *PowerManager) RemoveJobFromAllNodes(jobID string) {
@@ -252,6 +307,7 @@ func (c *PowerManager) reconcileActiveJobs() {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		reply, err := util.QueryJobsInfo(ctx, c.ctldClient, &protos.QueryJobsInfoRequest{
+			Mode:                       protos.QueryJobsInfoMode_QUERY_JOBS_INFO_QUEUE,
 			FilterJobIds:               selectors,
 			OmitSteps:                  true,
 			OptionIncludeCompletedJobs: false,
@@ -269,16 +325,18 @@ func (c *PowerManager) reconcileActiveJobs() {
 		liveNodes := make(map[string]map[string]struct{}, len(reply.JobInfoList))
 		for _, job := range reply.JobInfoList {
 			switch job.Status {
-			case protos.JobStatus_Running, protos.JobStatus_Completing, protos.JobStatus_Configuring:
+			case protos.JobStatus_Running, protos.JobStatus_Completing, protos.JobStatus_Configuring, protos.JobStatus_Suspended:
 				id := strconv.FormatUint(uint64(job.JobId), 10)
-				nodes := make(map[string]struct{}, len(job.GetExecutionNode()))
-				for _, node := range job.GetExecutionNode() {
+				allocated := allocatedNodesForJob(job)
+				nodes := make(map[string]struct{}, len(allocated))
+				for _, node := range allocated {
 					nodes[node] = struct{}{}
 				}
 				liveNodes[id] = nodes
 			}
 		}
 
+		var events []stateChangeEvent
 		c.nodesInfoMutex.Lock()
 		for _, jobID := range queried {
 			if c.jobSyncGen[jobID] != snapGen[jobID] {
@@ -287,12 +345,16 @@ func (c *PowerManager) reconcileActiveJobs() {
 			live := liveNodes[jobID]
 			for nodeID := range tracked[jobID] {
 				if _, stillAllocated := live[nodeID]; !stillAllocated {
-					c.updateNodeJobLocked(nodeID, jobID, false)
+					if _, ev, changed := c.updateNodeJobLocked(nodeID, jobID, false); changed {
+						events = append(events, ev)
+					}
 				}
 			}
 			for nodeID := range live {
 				if _, alreadyTracked := tracked[jobID][nodeID]; !alreadyTracked {
-					c.updateNodeJobLocked(nodeID, jobID, true)
+					if _, ev, changed := c.updateNodeJobLocked(nodeID, jobID, true); changed {
+						events = append(events, ev)
+					}
 				}
 			}
 			if len(live) == 0 {
@@ -300,6 +362,8 @@ func (c *PowerManager) reconcileActiveJobs() {
 			}
 		}
 		c.nodesInfoMutex.Unlock()
+
+		c.emitStateChanges(events)
 	}
 }
 
@@ -372,22 +436,26 @@ func (c *PowerManager) start() (int, int, int, int) {
 
 func (c *PowerManager) updateNodeJob(nodeID string, jobID string, isAdd bool) bool {
 	c.nodesInfoMutex.Lock()
-	defer c.nodesInfoMutex.Unlock()
-	return c.updateNodeJobLocked(nodeID, jobID, isAdd)
+	ok, ev, changed := c.updateNodeJobLocked(nodeID, jobID, isAdd)
+	c.nodesInfoMutex.Unlock()
+	if changed {
+		c.emitStateChanges([]stateChangeEvent{ev})
+	}
+	return ok
 }
 
-func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bool) bool {
+func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bool) (bool, stateChangeEvent, bool) {
 	value, exists := c.nodesInfo.Load(nodeID)
 
 	if !exists {
 		log.Errorf("Node %s not found in nodesInfo, please check the node registration", nodeID)
-		return false
+		return false, stateChangeEvent{}, false
 	}
 
 	info := value.(*NodeInfo)
 	if info.State != Active && info.State != Idle {
 		log.Errorf("Node %s is not in Active or Idle state, please check the node state", nodeID)
-		return false
+		return false, stateChangeEvent{}, false
 	}
 
 	jobs := make(map[string]struct{}, len(info.Jobs)+1)
@@ -406,7 +474,8 @@ func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bo
 		})
 		if len(jobs) > 0 && info.State != Active {
 			log.Debugf("Node %s has active job, set to Active", nodeID)
-			c.updateNodeState(nodeID, Active)
+			ev, changed := c.updateNodeStateLocked(nodeID, Active)
+			return true, ev, changed
 		}
 	} else {
 		log.Debugf("Remove job %s from node %s", jobID, nodeID)
@@ -418,13 +487,23 @@ func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bo
 			Jobs:                jobs,
 		})
 		if len(jobs) == 0 && info.State != Idle {
-			c.updateNodeState(nodeID, Idle)
+			ev, changed := c.updateNodeStateLocked(nodeID, Idle)
+			return true, ev, changed
 		}
 	}
-	return true
+	return true, stateChangeEvent{}, false
 }
 
 func (c *PowerManager) updateNodeState(nodeID string, newState NodeState) {
+	c.nodesInfoMutex.Lock()
+	ev, changed := c.updateNodeStateLocked(nodeID, newState)
+	c.nodesInfoMutex.Unlock()
+	if changed {
+		c.emitStateChanges([]stateChangeEvent{ev})
+	}
+}
+
+func (c *PowerManager) updateNodeStateLocked(nodeID string, newState NodeState) (stateChangeEvent, bool) {
 	currentTime := time.Now()
 
 	value, exists := c.nodesInfo.Load(nodeID)
@@ -438,7 +517,7 @@ func (c *PowerManager) updateNodeState(nodeID string, newState NodeState) {
 			Jobs:                make(map[string]struct{}),
 		}
 		c.nodesInfo.Store(nodeID, newInfo)
-		return
+		return stateChangeEvent{}, false
 	}
 
 	info := value.(*NodeInfo)
@@ -457,12 +536,16 @@ func (c *PowerManager) updateNodeState(nodeID string, newState NodeState) {
 			Jobs:                info.Jobs,
 		}
 		c.nodesInfo.Store(nodeID, newInfo)
-
-		c.recordStateChange(currentTime, nodeID, oldState, newState)
-		c.notifyCtldPowerStateChange(nodeID, newState)
-	} else {
-		log.Warnf("Node %s state is already %s, skip state change", nodeID, newState)
+		return stateChangeEvent{
+			nodeID:   nodeID,
+			oldState: oldState,
+			newState: newState,
+			at:       currentTime,
+		}, true
 	}
+
+	log.Warnf("Node %s state is already %s, skip state change", nodeID, newState)
+	return stateChangeEvent{}, false
 }
 
 func (c *PowerManager) notifyCtldPowerStateChange(nodeID string, state NodeState) {
