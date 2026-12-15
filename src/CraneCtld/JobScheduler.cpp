@@ -4252,6 +4252,8 @@ CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
   }
 
   if (need_to_be_terminated) {
+    if (terminate_source == crane::grpc::TERMINATE_SOURCE_USER_CANCEL)
+      step->RecordMpiCancellation();
     for (CranedId const& craned_id : step->ExecutionNodes()) {
       m_cancel_job_queue_.enqueue(
           CancelRunningJobQueueElem{.job_id = step->job_id,

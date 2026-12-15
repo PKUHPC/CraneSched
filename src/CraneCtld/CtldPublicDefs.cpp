@@ -1501,6 +1501,14 @@ crane::grpc::StepToD CommonStepInCtld::GetStepToD(
   return step_to_d;
 }
 
+void CommonStepInCtld::RecordMpiCancellation() {
+  // Cancelling one node may break another node's Fence before it receives
+  // its own cancellation. Preserve whichever cause the controller saw first.
+  if (Status() == crane::grpc::Running && (IsPmi2() || IsPmix()))
+    SetPendingFinalResultIfUnset(crane::grpc::Cancelled,
+                                 ExitCode::EC_TERMINATED);
+}
+
 std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
 CommonStepInCtld::StepStatusChange(
     crane::grpc::JobStatus new_status, uint32_t exit_code,
@@ -1523,6 +1531,15 @@ CommonStepInCtld::StepStatusChange(
    * For both status, job finish if primary step.
    */
   auto step_id = this->StepId();
+
+  // Replace the provisional cancellation code with the actual process status.
+  if ((new_status == crane::grpc::Cancelled ||
+       (new_status == crane::grpc::Completing &&
+        final_status == crane::grpc::Cancelled)) &&
+      PendingFinalStatus() == crane::grpc::Cancelled &&
+      PendingFinalExitCode() == ExitCode::EC_TERMINATED &&
+      exit_code < ExitCode::kCraneExitCodeBase && (IsPmi2() || IsPmix()))
+    SetPendingFinalExitCode(exit_code);
 
   // A task-level MPI failure is a step failure. Record it once and let the
   // scheduler dispatch the same failure cause to every execution node after
@@ -1754,6 +1771,7 @@ CommonStepInCtld::StepStatusChange(
             comm_step->Status() == crane::grpc::JobStatus::Completing) {
           continue;
         }
+        comm_step->RecordMpiCancellation();
         for (const auto& node : comm_step->ExecutionNodes()) {
           context->craned_cancel_steps[node][comm_step->job_id].emplace(
               comm_step->StepId());

@@ -1196,6 +1196,17 @@ class CforedStreamTest : public ::testing::Test {
     return current;
   }
 
+  void CancelRunningStep() {
+    auto loop = uvw::loop::create();
+    auto& handle = g_job_scheduler->m_cancel_job_async_handle_;
+    handle = loop->resource<uvw::async_handle>();
+    EXPECT_EQ(g_job_scheduler->TerminateRunningStep({{42, {2}}}),
+              CraneErrCode::SUCCESS);
+    handle->close();
+    loop->run();
+    handle.reset();
+  }
+
   void PersistPartialStatus() {
     auto& scheduler = *g_job_scheduler;
     scheduler.m_job_status_change_pending_.push_back(
@@ -1223,6 +1234,43 @@ class CforedStreamTest : public ::testing::Test {
   std::unique_ptr<grpc::Server> server_;
   std::unique_ptr<crane::grpc::CraneCtldForInternal::Stub> stub_;
 };
+
+TEST_F(CforedStreamTest, MpiCancelPrecedesRemoteFenceFailure) {
+  auto* step = InstallConfiguringStep();
+  step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmi2");
+  step->SetStatus(crane::grpc::Running);
+  step->SetConfiguringNodes({});
+  step->SetRunningNodes({"a", "b"});
+  CancelRunningStep();
+  StepStatusChangeContext ctx;
+  step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_MPI_ERR,
+                         "parent cancelled Fence", "b", {}, &ctx,
+                         crane::grpc::Failed);
+  EXPECT_TRUE(ctx.craned_mpi_failure_steps.empty());
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Cancelled);
+  constexpr auto code = ExitCode::kTerminationSignalBase + SIGTERM;
+  step->StepStatusChange(crane::grpc::Completing, code, "", "a", {}, &ctx,
+                         crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalExitCode(), code);
+}
+
+TEST_F(CforedStreamTest, MpiCancelPreservesEarlierFailure) {
+  auto* step = InstallConfiguringStep();
+  step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmix");
+  step->SetStatus(crane::grpc::Running);
+  step->SetConfiguringNodes({});
+  step->SetRunningNodes({"a", "b"});
+  StepStatusChangeContext ctx;
+  step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_MPI_ERR,
+                         "failed Fence", "b", {}, &ctx, crane::grpc::Failed);
+  EXPECT_TRUE(ctx.craned_mpi_failure_steps.at("a").at(42).contains(2));
+  CancelRunningStep();
+  step->StepStatusChange(crane::grpc::Completing, 0, "", "a", {}, &ctx,
+                         crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
+  EXPECT_EQ(step->PendingFinalExitCode(), ExitCode::EC_MPI_ERR);
+}
 
 TEST_F(CforedStreamTest, RestoresRendezvousBeforeMpiStepLaunch) {
   JobInCtld job;
