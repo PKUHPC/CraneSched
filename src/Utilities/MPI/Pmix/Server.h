@@ -89,7 +89,9 @@ class PmixServer {
   mpi::StepControlClient* GetStepControlClient() const {
     return m_step_client_.get();
   }
-  PmixClient* GetPmixClient() const { return m_pmix_client_.get(); }
+  PmixClient* GetPmixClient() const {
+    return m_published_client_.load(std::memory_order_acquire);
+  }
   ModexManager* GetModexManager() const { return m_modex_manager_.get(); }
   CollectiveManager* GetCollectiveManager() const {
     return m_collective_manager_.get();
@@ -124,6 +126,7 @@ class PmixServer {
 
   std::unique_ptr<mpi::StepControlClient> m_step_client_;
   std::unique_ptr<PmixClient> m_pmix_client_;
+  std::atomic<PmixClient*> m_published_client_{nullptr};
   std::unique_ptr<PmixAsyncServer> m_pmix_async_server_;
 
   std::unique_ptr<ModexManager> m_modex_manager_;

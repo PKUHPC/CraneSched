@@ -68,6 +68,7 @@ bool Server::Init(const mpi::Config& config, const crane::grpc::StepToD& step,
                   std::function<void()> on_failure,
                   std::chrono::seconds timeout) {
   auto& s = *impl_;
+  std::unique_lock lock(s.m_mutex_);
   if (s.m_wake_fd_ >= 0 || timeout <= std::chrono::seconds::zero() ||
       step.task_node_list_size() == 0)
     return false;
@@ -141,6 +142,7 @@ bool Server::Init(const mpi::Config& config, const crane::grpc::StepToD& step,
   s.m_rpc_server_ = builder.BuildAndStart();
   if (!s.m_rpc_server_ || port == 0) return false;
   s.m_port_ = std::to_string(port);
+  lock.unlock();
   s.m_io_thread_ = std::thread([&s] { s.IoLoop_(); });
   if (s.m_local_size_ > 0)
     s.m_collective_thread_ = std::thread([&s] { s.CollectiveLoop_(); });
@@ -184,35 +186,40 @@ std::optional<mpi::LaunchInfo> Server::PrepareTask(uint32_t rank) {
 bool Server::ReceivePeers(
     const std::vector<std::pair<CranedId, std::string>>& peers) {
   auto& s = *impl_;
+  mpi::Config config;
+  std::vector<CranedId> nodelist;
+  {
+    std::lock_guard lock(s.m_mutex_);
+    if (s.m_wake_fd_ < 0 || !s.m_rpc_server_ || s.m_failed_ || s.m_stopping_)
+      return false;
+    config = s.m_config_;
+    nodelist.assign(s.m_step_.nodelist().begin(), s.m_step_.nodelist().end());
+  }
   std::map<CranedId, std::shared_ptr<crane::grpc::mpi::pmi::Pmi::Stub>> stubs;
   std::map<CranedId, std::string> ports;
   for (const auto& [id, port] : peers) {
     auto number = ParseNumber(port);
-    if (id == s.m_config_.CranedIdOfThisNode || !number || *number == 0 ||
-        *number > 65535 ||
-        std::ranges::find(s.m_step_.nodelist(), id) ==
-            s.m_step_.nodelist().end() ||
-        !s.m_config_.CranedIdToNodeHostname.contains(id) ||
-        !s.m_config_.CranedIdToNodeAddr.contains(id) || stubs.contains(id))
+    if (id == config.CranedIdOfThisNode || !number || *number == 0 ||
+        *number > 65535 || std::ranges::find(nodelist, id) == nodelist.end() ||
+        !config.CranedIdToNodeHostname.contains(id) ||
+        !config.CranedIdToNodeAddr.contains(id) || stubs.contains(id))
       return false;
     grpc::ChannelArguments args;
     std::shared_ptr<grpc::Channel> channel;
-    if (s.m_config_.UseTls) {
+    if (config.UseTls) {
       SetTlsTargetNameOverride(
-          &args, util::TlsHostname(s.m_config_.CranedIdToNodeHostname.at(id),
-                                   s.m_config_.DomainSuffix));
-      channel =
-          CreateTcpTlsCustomChannelByIp(s.m_config_.CranedIdToNodeAddr.at(id),
-                                        port, s.m_config_.TlsCerts, args);
+          &args, util::TlsHostname(config.CranedIdToNodeHostname.at(id),
+                                   config.DomainSuffix));
+      channel = CreateTcpTlsCustomChannelByIp(config.CranedIdToNodeAddr.at(id),
+                                              port, config.TlsCerts, args);
     } else {
-      channel = CreateTcpInsecureCustomChannel(
-          s.m_config_.CranedIdToNodeAddr.at(id), port, args);
+      channel = CreateTcpInsecureCustomChannel(config.CranedIdToNodeAddr.at(id),
+                                               port, args);
     }
     stubs.emplace(id, crane::grpc::mpi::pmi::Pmi::NewStub(channel));
     ports.emplace(id, port);
   }
-  if (stubs.size() + 1 != static_cast<size_t>(s.m_step_.nodelist_size()))
-    return false;
+  if (stubs.size() + 1 != nodelist.size()) return false;
   std::lock_guard lock(s.m_mutex_);
   if (s.m_failed_ || s.m_stopping_) return false;
   // Endpoint delivery can be retried; never replace a stub used by an in-flight

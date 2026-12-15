@@ -951,12 +951,14 @@ class BlockingMpiRuntime final : public mpi::Runtime {
                      std::shared_future<void> release,
                      std::atomic<bool>& delivery_finished,
                      std::atomic<bool>& destroyed,
-                     std::atomic<bool>& destroyed_while_in_flight)
+                     std::atomic<bool>& destroyed_while_in_flight,
+                     std::function<bool()> on_init = {})
       : m_entered_(entered),
         m_release_(std::move(release)),
         m_delivery_finished_(delivery_finished),
         m_destroyed_(destroyed),
-        m_destroyed_while_in_flight_(destroyed_while_in_flight) {}
+        m_destroyed_while_in_flight_(destroyed_while_in_flight),
+        m_on_init_(std::move(on_init)) {}
 
   ~BlockingMpiRuntime() override {
     if (!m_delivery_finished_.load(std::memory_order_acquire))
@@ -965,7 +967,7 @@ class BlockingMpiRuntime final : public mpi::Runtime {
   }
 
   bool Init(const mpi::Config&, const crane::grpc::StepToD&) override {
-    return true;
+    return m_on_init_ ? m_on_init_() : true;
   }
 
   std::optional<mpi::LaunchInfo> PrepareTask(uint32_t) override {
@@ -973,8 +975,7 @@ class BlockingMpiRuntime final : public mpi::Runtime {
   }
 
   bool ReceivePeers(
-      const std::vector<std::pair<CranedId, std::string>>& peers) override {
-    m_received_count_.fetch_add(peers.size(), std::memory_order_relaxed);
+      const std::vector<std::pair<CranedId, std::string>>&) override {
     if (!m_entered_signaled_.exchange(true, std::memory_order_acq_rel)) {
       m_entered_.set_value();
       m_release_.wait();
@@ -992,8 +993,8 @@ class BlockingMpiRuntime final : public mpi::Runtime {
   std::atomic<bool>& m_delivery_finished_;
   std::atomic<bool>& m_destroyed_;
   std::atomic<bool>& m_destroyed_while_in_flight_;
+  std::function<bool()> m_on_init_;
   std::atomic<bool> m_entered_signaled_{false};
-  std::atomic<size_t> m_received_count_{0};
 };
 }  // namespace
 
@@ -1014,9 +1015,12 @@ TEST(MpiEndpointDeliveryTeardownTest,
   std::atomic<bool> destroyed{false};
   std::atomic<bool> destroyed_while_in_flight{false};
 
-  step.PublishMpiRuntime(std::make_unique<BlockingMpiRuntime>(
-      entered, release_future, delivery_finished, destroyed,
-      destroyed_while_in_flight));
+  mpi::Config mpi_config;
+  ASSERT_TRUE(step.InitMpiRuntime(
+      std::make_unique<BlockingMpiRuntime>(entered, release_future,
+                                           delivery_finished, destroyed,
+                                           destroyed_while_in_flight),
+      mpi_config));
 
   const std::vector<std::pair<CranedId, std::string>> peers{
       {"node1", "127.0.0.1:41001"}};
@@ -1052,6 +1056,85 @@ TEST(MpiEndpointDeliveryTeardownTest,
   delivery_thread.join();
   cleanup_thread.join();
 
+  EXPECT_TRUE(first_ok.load());
+  EXPECT_TRUE(delivery_finished.load());
+  EXPECT_TRUE(destroyed.load());
+  EXPECT_FALSE(destroyed_while_in_flight.load());
+  EXPECT_FALSE(step.DeliverMpiEndpoints(peers));
+  EXPECT_EQ(step.mpi_runtime, nullptr);
+}
+
+TEST(MpiEndpointDeliveryTeardownTest,
+     WaitsForInFlightDeliveryAndRejectsNewDeliveriesWhenInitFails) {
+  crane::grpc::StepToD step_proto;
+  step_proto.set_job_id(78);
+  step_proto.set_step_id(1);
+  step_proto.set_type(crane::grpc::JobType::Interactive);
+  step_proto.mutable_interactive_meta()->set_mpi("pmix");
+  StepInstance step(step_proto);
+
+  std::promise<void> init_entered;
+  auto init_entered_future = init_entered.get_future();
+  std::promise<void> fail_init;
+  auto fail_init_future = fail_init.get_future();
+
+  std::promise<void> delivery_entered;
+  auto delivery_entered_future = delivery_entered.get_future();
+  std::promise<void> release_delivery;
+  auto release_delivery_future = release_delivery.get_future().share();
+  std::atomic<bool> delivery_finished{false};
+  std::atomic<bool> destroyed{false};
+  std::atomic<bool> destroyed_while_in_flight{false};
+
+  const std::vector<std::pair<CranedId, std::string>> peers{
+      {"node1", "127.0.0.1:41002"}};
+  mpi::Config mpi_config;
+  std::atomic<bool> init_result{true};
+  std::atomic<bool> init_done{false};
+  std::thread init_thread([&] {
+    init_result.store(step.InitMpiRuntime(
+        std::make_unique<BlockingMpiRuntime>(
+            delivery_entered, release_delivery_future, delivery_finished,
+            destroyed, destroyed_while_in_flight,
+            [&] {
+              init_entered.set_value();
+              fail_init_future.wait();
+              return false;
+            }),
+        mpi_config));
+    init_done.store(true, std::memory_order_release);
+  });
+
+  // Endpoints must still be deliverable while Init() is running.
+  ASSERT_EQ(init_entered_future.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  std::atomic<bool> first_ok{false};
+  std::thread delivery_thread(
+      [&] { first_ok.store(step.DeliverMpiEndpoints(peers)); });
+  ASSERT_EQ(delivery_entered_future.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+
+  // Fail Init() while the endpoint delivery is still in flight.
+  fail_init.set_value();
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool rejected_during_teardown = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (!step.DeliverMpiEndpoints(peers)) {
+      rejected_during_teardown = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_TRUE(rejected_during_teardown);
+  EXPECT_FALSE(destroyed.load(std::memory_order_acquire));
+  EXPECT_FALSE(init_done.load(std::memory_order_acquire));
+
+  release_delivery.set_value();
+  delivery_thread.join();
+  init_thread.join();
+
+  EXPECT_FALSE(init_result.load());
+  EXPECT_TRUE(step.mpi_init_failed);
   EXPECT_TRUE(first_ok.load());
   EXPECT_TRUE(delivery_finished.load());
   EXPECT_TRUE(destroyed.load());

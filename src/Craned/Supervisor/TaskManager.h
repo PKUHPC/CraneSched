@@ -142,10 +142,10 @@ class StepInstance {
   void CleanUp();
 
   // Synchronize MPI runtime lifetime with concurrent gRPC endpoint deliveries.
-  void PublishMpiRuntime(std::unique_ptr<mpi::Runtime> runtime);
+  bool InitMpiRuntime(std::unique_ptr<mpi::Runtime> runtime,
+                      const mpi::Config& config);
   bool DeliverMpiEndpoints(
       const std::vector<std::pair<CranedId, std::string>>& peers);
-  void ResetMpiRuntime();
 
   /*
   A Step can be classified from multiple perspectives:
@@ -173,7 +173,6 @@ class StepInstance {
   // Perspective 3: Container support
   [[nodiscard]] bool IsPod() const noexcept;
   [[nodiscard]] bool IsContainer() const noexcept;
-  [[nodiscard]] bool IsPmix() const noexcept;
 
   [[nodiscard]] StepStatus GetStatus() const noexcept { return m_status_; }
 
@@ -276,6 +275,9 @@ class StepInstance {
   void FinalizeOomStatus();
 
  private:
+  void PublishMpiRuntime(std::unique_ptr<mpi::Runtime> runtime);
+  void ResetMpiRuntime();
+
   bool m_residual_processes_cleaned_{false};
   std::optional<TaskFinalizeCause> m_termination_cause_;
   bool m_termination_started_{false};

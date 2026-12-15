@@ -1,4 +1,4 @@
-add_library(crane_pmi_client_internal STATIC
+add_library(crane_pmi_client_internal STATIC EXCLUDE_FROM_ALL
         Transport.cpp
         Pmi1Client.cpp
         Pmi2Client.cpp

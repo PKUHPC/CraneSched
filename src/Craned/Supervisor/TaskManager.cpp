@@ -440,16 +440,24 @@ CraneErrCode StepInstance::Prepare() {
           .CranedIdToNodeAddr = g_config.CranedIdToNodeAddr,
           .EnableSlurmCompatibleEnv = g_config.EnableSlurmCompatibleEnv};
 
-      auto* runtime_ptr = runtime.get();
-      PublishMpiRuntime(std::move(runtime));
-      if (!runtime_ptr->Init(mpi_config, m_step_to_supv_)) {
-        ResetMpiRuntime();
-        mpi_init_failed = true;
+      if (!InitMpiRuntime(std::move(runtime), mpi_config)) {
         return CraneErrCode::ERR_GENERIC_FAILURE;
       }
     }
   }
   return CraneErrCode::SUCCESS;
+}
+
+bool StepInstance::InitMpiRuntime(std::unique_ptr<mpi::Runtime> runtime,
+                                  const mpi::Config& config) {
+  auto* runtime_ptr = runtime.get();
+  PublishMpiRuntime(std::move(runtime));
+  if (!runtime_ptr->Init(config, m_step_to_supv_)) {
+    ResetMpiRuntime();
+    mpi_init_failed = true;
+    return false;
+  }
+  return true;
 }
 
 void StepInstance::PublishMpiRuntime(std::unique_ptr<mpi::Runtime> runtime) {
@@ -559,10 +567,6 @@ bool StepInstance::IsPod() const noexcept {
 
 bool StepInstance::IsContainer() const noexcept {
   return m_step_to_supv_.has_container_meta();
-}
-
-bool StepInstance::IsPmix() const noexcept {
-  return m_step_to_supv_.interactive_meta().mpi() == kMpiTypePmix;
 }
 
 bool StepInstance::IsDaemon() const noexcept {

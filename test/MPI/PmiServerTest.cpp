@@ -17,6 +17,8 @@
  */
 
 #include <fcntl.h>
+#include <grpcpp/create_channel.h>
+#include <grpcpp/security/credentials.h>
 #include <gtest/gtest.h>
 #include <poll.h>
 #include <signal.h>
@@ -32,7 +34,6 @@
 
 #include "PMI/Codec.h"
 #include "PMI/Server.h"
-#include "PMI/ServerInternal.h"
 #include "StepControlClient.h"
 #include "protos/Crane.grpc.pb.h"
 #include "protos/mpi/Pmi.grpc.pb.h"
@@ -633,48 +634,81 @@ TEST(Pmi2Server, AbortZeroTerminatesAndAllowsExitCallbackReentry) {
   EXPECT_TRUE(WaitFor(failures, 1));
 }
 
-namespace pmi {
-class ServerTestPeer {
- public:
-  static void RecheckChildVersion() {
-    // Exercise the RPC/collective seam directly to order the race without
-    // sleeps or a production-only synchronization hook.
-    pmi::Server::Impl state;
-    state.m_step_ = Step();
-    state.m_children_.insert("node1");
-    state.m_timeout_ = 3s;
-    crane::grpc::mpi::pmi::FenceRequest request;
-    request.set_job_id(42);
-    request.set_step_id(3);
-    request.set_craned_id("node1");
-    request.set_pmi_version(2);
-    auto child = std::async(std::launch::async, [&] {
-      grpc::ServerContext context;
-      crane::grpc::mpi::pmi::FenceReply reply;
-      return state.Fence(&context, &request, &reply);
-    });
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
-    bool recorded = false;
-    while (std::chrono::steady_clock::now() < deadline) {
-      std::unique_lock lock(state.m_mutex_);
-      if (state.m_contributions_.contains("node1")) {
-        recorded = true;
-        state.m_protocol_ = pmi::Server::Impl::Protocol::kPmi11;
-        state.CompleteFence_(lock);
-        break;
-      }
-      lock.unlock();
-      std::this_thread::yield();
-    }
-    EXPECT_TRUE(recorded);
-    EXPECT_EQ(child.get().error_code(), grpc::StatusCode::CANCELLED);
-    EXPECT_TRUE(state.m_failed_);
-  }
-};
-}  // namespace pmi
-
 TEST(Pmi2Server, RechecksChildVersionAfterLocalNegotiation) {
-  pmi::ServerTestPeer::RecheckChildVersion();
+  auto step = Step();
+  step.add_nodelist("node1");
+  step.add_task_node_list(1);
+  auto config = Config();
+  config.CranedIdToNodeHostname["node1"] = "localhost";
+  config.CranedIdToNodeAddr["node1"] = "127.0.0.1";
+
+  std::atomic<unsigned> failures{};
+  pmi::Server parent;
+  ASSERT_TRUE(parent.Init(config, step, [&] { ++failures; }, 3s));
+  ASSERT_TRUE(parent.ReceivePeers({{"node1", "1"}}));
+  auto launch = parent.PrepareTask(0);
+  ASSERT_TRUE(launch);
+
+  // Send two conflicting child Fence RPCs with pmi_version=2 before the local
+  // rank negotiates PMI-1.1. Whichever arrives first records node1's PMI-2
+  // contribution and parks on the barrier; the second returns INVALID_ARGUMENT
+  // immediately, proving the contribution was stored while local protocol was
+  // still unnegotiated.
+  auto channel = grpc::CreateChannel("127.0.0.1:" + parent.Port(),
+                                     grpc::InsecureChannelCredentials());
+  auto stub = crane::grpc::mpi::pmi::Pmi::NewStub(channel);
+
+  struct PendingRpc {
+    grpc::ClientContext context;
+    crane::grpc::mpi::pmi::FenceRequest request;
+    crane::grpc::mpi::pmi::FenceReply reply;
+    std::promise<grpc::Status> status;
+  };
+  PendingRpc rpcs[2];
+  std::atomic<bool> conflict_signaled{false};
+  std::promise<void> conflict_seen;
+  auto conflict_future = conflict_seen.get_future();
+
+  for (int i = 0; i < 2; ++i) {
+    rpcs[i].context.set_deadline(std::chrono::system_clock::now() + 5s);
+    rpcs[i].request.set_job_id(step.job_id());
+    rpcs[i].request.set_step_id(step.step_id());
+    rpcs[i].request.set_craned_id("node1");
+    rpcs[i].request.set_epoch(0);
+    rpcs[i].request.set_pmi_version(2);
+    (*rpcs[i].request.mutable_kvs())["slot"] = std::to_string(i);
+    stub->async()->Fence(
+        &rpcs[i].context, &rpcs[i].request, &rpcs[i].reply,
+        [&, i](grpc::Status status) {
+          if (status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+              !conflict_signaled.exchange(true)) {
+            conflict_seen.set_value();
+          }
+          rpcs[i].status.set_value(std::move(status));
+        });
+  }
+
+  ASSERT_EQ(conflict_future.wait_for(5s), std::future_status::ready);
+
+  // Now negotiate PMI-1.1 locally and enter the barrier; CompleteFence_ must
+  // detect the cross-node version mismatch against the already-recorded child
+  // contribution and fail the step.
+  Send(launch->fd, "cmd=init pmi_version=1 pmi_subversion=1\n");
+  EXPECT_NE(Read(launch->fd).find("cmd=response_to_init"), std::string::npos);
+  Send(launch->fd, "cmd=barrier_in\n");
+
+  auto status0 = rpcs[0].status.get_future().get();
+  auto status1 = rpcs[1].status.get_future().get();
+  const bool one_conflict_one_cancelled =
+      (status0.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+       status1.error_code() == grpc::StatusCode::CANCELLED) ||
+      (status1.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+       status0.error_code() == grpc::StatusCode::CANCELLED);
+  EXPECT_TRUE(one_conflict_one_cancelled)
+      << "status0=" << status0.error_code()
+      << " status1=" << status1.error_code();
+  EXPECT_TRUE(WaitFor(failures, 1));
+  EXPECT_TRUE(parent.Failed());
 }
 
 TEST(Pmi2Server, RingUsesASeparateRoundAndHandlesNonuniformTrees) {

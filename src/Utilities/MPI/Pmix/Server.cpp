@@ -51,6 +51,7 @@ PmixServer::~PmixServer() { Shutdown_(); }
 
 void PmixServer::Shutdown_() {
 #ifdef HAVE_PMIX
+  m_published_client_.store(nullptr, std::memory_order_release);
   if (m_uvw_thread_.joinable()) {
     m_shutdown_handle_->send();
     m_uvw_thread_.join();
@@ -66,8 +67,9 @@ void PmixServer::Shutdown_() {
   if (m_collective_manager_) m_collective_manager_->AbortAll();
   if (m_modex_manager_) m_modex_manager_->DrainAllRequests();
 
-  // Guard against double-finalize: Init()'s err_conn path already called
-  // PMIx_server_finalize() and cleared m_pmix_inited_.
+  // Only finalize when PMIx_server_init() succeeded. Init() leaves teardown to
+  // ~PmixServer() so StepInstance::ResetMpiRuntime() can drain concurrent
+  // DeliverMpiEndpoints() calls before releasing peer transport state.
   if (m_pmix_inited_) {
     // Deregister the nspace before finalizing so that PMIx forces all pending
     // client connections (including those waiting for in-flight fence/modex
@@ -117,15 +119,9 @@ bool PmixServer::Init(const Config& config, const crane::grpc::StepToD& step) {
               step.step_id());
   m_uvw_loop_ = uvw::loop::create();
 
-  if (!InfoSet_(config, step)) {
-    Shutdown_();
-    return false;
-  }
+  if (!InfoSet_(config, step)) return false;
 
-  if (!PmixInit_()) {
-    Shutdown_();
-    return false;
-  }
+  if (!PmixInit_()) return false;
 
   // ConnInit_ creates m_pmix_client_ and m_step_client_ first, then
   // injects them into m_modex_manager_ and m_collective_manager_.
@@ -169,7 +165,10 @@ bool PmixServer::Init(const Config& config, const crane::grpc::StepToD& step) {
 
 err_thread:
 err_conn:
-  Shutdown_();
+  // Stop publishing the peer client immediately, but defer Shutdown_() to
+  // ~PmixServer() so StepInstance::ResetMpiRuntime() can drain any in-flight
+  // DeliverMpiEndpoints() -> ReceivePeers() calls before transport teardown.
+  m_published_client_.store(nullptr, std::memory_order_release);
   return false;
 #else
   CRANE_ERROR("PMIx support is not enabled in this build.");
@@ -225,6 +224,9 @@ bool PmixServer::ConnInit_(const Config& config) {
         m_step_client_.get());
   }
 
+  // Publish the client before registering the listening endpoint so peer
+  // deliveries arriving during ConnInit_ observe initialized state safely.
+  m_published_client_.store(m_pmix_client_.get(), std::memory_order_release);
   if (!m_pmix_async_server_->Init(config)) return false;
 
   // Ensure all peer stubs are ready before proceeding.

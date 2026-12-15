@@ -140,6 +140,10 @@ void PmixUcxStub::PmixDModexResponseNoBlock(
 
 void PmixUcxClient::EmplacePmixStub(const CranedId& craned_id,
                                     const std::string& addr_bytes) {
+  if (m_ucp_worker_ == nullptr) {
+    CRANE_WARN("UCX worker not initialized yet for peer {}", craned_id);
+    return;
+  }
   if (m_stub_map_.contains(craned_id)) {
     CRANE_WARN("PmixUcxStub for {} already exists, skip", craned_id);
     return;
