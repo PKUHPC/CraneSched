@@ -68,7 +68,8 @@ class VaultClient {
   std::optional<Vault::HttpResponse> Request_(
       HttpMethod method, const Vault::Url& url,
       const std::optional<nlohmann::json>& body = std::nullopt,
-      bool* cert_not_found = nullptr);
+      bool* cert_not_found = nullptr,
+      std::string_view expected_not_found_serial = {});
 
   std::optional<Vault::HttpResponse> Send_(
       HttpMethod method, const Vault::Url& url,
@@ -98,7 +99,8 @@ class VaultClient {
 
   static void LogResponseError_(const Vault::HttpResponse& resp);
 
-  static bool IsCertNotFoundResponse_(const Vault::HttpResponse& resp);
+  static bool IsCertNotFoundResponse_(const Vault::HttpResponse& resp,
+                                      std::string_view expected_serial);
 
   std::unique_ptr<UserPassStrategy> m_auth_strategy_;
   std::unique_ptr<Vault::Client> m_root_client_;

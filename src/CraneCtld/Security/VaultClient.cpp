@@ -149,7 +149,7 @@ bool VaultClient::RevokeCert(const std::string& serial_number) {
         HttpMethod::kPost,
         GetPkiUrl_(Vault::SecretMount{"pki"}, Vault::Path{"revoke"}),
         CreatJson_(Vault::Parameters{{"serial_number", serial_number}}),
-        &cert_not_found);
+        &cert_not_found, serial_number);
 
     if (!resp && !cert_not_found) return false;
 
@@ -200,7 +200,8 @@ bool VaultClient::IsCertAllowed(const std::string& serial_number) {
 
 std::optional<Vault::HttpResponse> VaultClient::Request_(
     HttpMethod method, const Vault::Url& url,
-    const std::optional<nlohmann::json>& body, bool* cert_not_found) {
+    const std::optional<nlohmann::json>& body, bool* cert_not_found,
+    std::string_view expected_not_found_serial) {
   if (cert_not_found) *cert_not_found = false;
   Vault::Token token = GetToken_();
   std::optional<Vault::HttpResponse> resp = Send_(method, url, body, token);
@@ -220,7 +221,7 @@ std::optional<Vault::HttpResponse> VaultClient::Request_(
   if (Vault::HttpClient::is_success(resp)) return resp;
 
   // Revoking a non-existent certificate is an expected error, keep it quiet.
-  if (IsCertNotFoundResponse_(*resp)) {
+  if (IsCertNotFoundResponse_(*resp, expected_not_found_serial)) {
     if (cert_not_found) *cert_not_found = true;
     CRANE_TRACE("Certificate not found in Vault: {}", resp->body.value());
   } else {
@@ -229,10 +230,41 @@ std::optional<Vault::HttpResponse> VaultClient::Request_(
   return std::nullopt;
 }
 
-bool VaultClient::IsCertNotFoundResponse_(const Vault::HttpResponse& resp) {
+bool VaultClient::IsCertNotFoundResponse_(const Vault::HttpResponse& resp,
+                                          std::string_view expected_serial) {
+  const auto status = resp.statusCode.value();
+  if (status != 400 && status != 404) return false;
+  auto parsed = nlohmann::json::parse(resp.body.value(), /*cb=*/nullptr,
+                                      /*allow_exceptions=*/false);
+  if (parsed.is_discarded() || !parsed.is_object()) return false;
+  auto errors_it = parsed.find("errors");
+  if (errors_it == parsed.end() || !errors_it->is_array()) return false;
+
+  auto normalize_serial = [](std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char ch : s) {
+      if (ch == ':' || ch == '-') continue;
+      out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return out;
+  };
+  const std::string want = normalize_serial(expected_serial);
+
   static const LazyRE2 err_serial_regex(
-      R"(.*certificate with serial \S+ not found\b.*)");
-  return RE2::FullMatch(resp.body.value(), *err_serial_regex);
+      R"(certificate with serial (\S+) not found\b)");
+  for (const auto& entry : *errors_it) {
+    if (!entry.is_string()) continue;
+    std::string found_serial;
+    if (!RE2::PartialMatch(entry.get<std::string>(), *err_serial_regex,
+                           &found_serial)) {
+      continue;
+    }
+    if (want.empty() || normalize_serial(found_serial) == want) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::optional<Vault::HttpResponse> VaultClient::Send_(

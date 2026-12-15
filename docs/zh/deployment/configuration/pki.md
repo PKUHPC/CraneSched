@@ -227,3 +227,15 @@ Vault:
 ```
 
 `CraneCtld` 使用上述用户名和密码登录 Vault 的 userpass 认证。登录得到的 token 有有效期（默认继承 Vault 的 768 小时）：`CraneCtld` 会在后台定期续期 token，并在 token 达到 userpass 挂载点的 `max_lease_ttl` 或被吊销后自动重新登录，无需重启。若日志中持续出现 `permission denied` / `invalid token`，请检查 Vault 中该用户的密码与策略是否仍然有效。
+
+### 用户证书签发恢复与运维对账
+
+客户端自动签发用户证书采用两阶段确认机制：
+
+1. 客户端在用户凭据目录内对常规文件 `.cert.lock` 加 `flock`（读取快路径使用共享锁 `LOCK_SH`，签发、落盘、目录及新建父目录 `fsync` 与确认路径使用独占锁 `LOCK_EX`），以兼容本地与共享 NFS 主目录的跨节点并发串行化。
+2. `CraneCtld` 将新签发证书序列号以未确认状态（`cert_confirmed: false`）写入 MongoDB。若本地预落盘或提交失败（如 `ENOSPC` 或目录权限错误），客户端直接返回本地 I/O 错误而不确认；待磁盘恢复后再次执行命令会自动替换未确认证书，并将被替换的旧序列号加入 `pending_revoke_certs` 等待吊销。
+3. `CraneCtld` 会在启动、确认、替换、重置证书和删除用户时自动清理 `pending_revoke_certs`。若出现未提交证书在 MongoDB 写入与 Vault 立即吊销**同时失败**的极端情况，`CraneCtld` 会在内存中拒绝该序列号并输出包含序列号的错误日志；如果 `CraneCtld` 在此期间重启，管理员应按日志中的序列号手动在 Vault 中吊销：
+
+```bash
+vault write pki/revoke serial_number=<日志中的序列号>
+```

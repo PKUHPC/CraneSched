@@ -2153,10 +2153,14 @@ CraneExpected<std::string> AccountManager::SignUserCertificate(
             persisted = g_db_client->UpdateUser(rollback_user);
           };
       if (!g_db_client->CommitTransaction(persist_revoke) || !persisted) {
-        CRANE_WARN(
+        CRANE_ERROR(
             "Failed to persist pending revocation for uncommitted certificate "
-            "{} of user {}; keeping it locally denied in memory.",
-            sign_response->serial_number, op_user->name);
+            "{} of user {} after Vault revocation also failed; keeping it "
+            "locally denied in memory. If CraneCtld restarts before "
+            "reconciliation, revoke manually via: "
+            "vault write pki/revoke serial_number={}",
+            sign_response->serial_number, op_user->name,
+            sign_response->serial_number);
       }
     }
     return std::unexpected(CraneErrCode::ERR_UPDATE_DATABASE);

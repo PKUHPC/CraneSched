@@ -163,21 +163,27 @@ class FakeVault {
       return {200, R"({"data":{"revocation_time":0}})"};
     if (req.path == "/v1/pki/revoke") {
       if (m_fail_revoke_) {
-        return {500, R"({"errors":["internal error"]})"};
+        return {500, "{\"errors\":[\"internal error\"]}\n"};
       }
       try {
         auto parsed = nlohmann::json::parse(req.body);
         std::string serial = parsed.value("serial_number", "");
+        if (serial == "sn-wrong-serial-response") {
+          return {400,
+                  "{\"errors\":[\"certificate with serial sn-other not "
+                  "found\"]}\n"};
+        }
         if (!m_known_serials_.contains(serial)) {
+          // Match real Vault's json.NewEncoder trailing LF framing.
           return {
               400,
               std::format(
-                  R"({{"errors":["certificate with serial {} not found"]}})",
+                  "{{\"errors\":[\"certificate with serial {} not found\"]}}\n",
                   serial)};
         }
-        return {200, R"({"data":{}})"};
+        return {200, "{\"data\":{}}\n"};
       } catch (...) {
-        return {400, R"({"errors":["invalid json"]})"};
+        return {400, "{\"errors\":[\"invalid json\"]}\n"};
       }
     }
     return {404, R"({"errors":[]})"};
@@ -260,8 +266,10 @@ TEST(VaultClientTest, RevokeAndCertCheckLogInAgainAfterTokenExpires) {
   EXPECT_EQ(vault.Count("/v1/auth/userpass/login/"), 3);
 
   // A tidied/absent serial returns Vault's real 400 "certificate with serial
-  // ... not found" response and is treated as already revoked.
+  // ... not found" response (with trailing LF) and is treated as already
+  // revoked, while a 400 naming a different serial is rejected.
   EXPECT_TRUE(client.RevokeCert("sn-tidied-away"));
+  EXPECT_FALSE(client.RevokeCert("sn-wrong-serial-response"));
 
   // Transient Vault failures remain retryable (return false).
   vault.SetRevokeServerError(true);

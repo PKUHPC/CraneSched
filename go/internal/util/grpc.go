@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"io/fs"
@@ -343,7 +344,7 @@ func UpdateTLSConfig(config *Config) (*tls.Config, error) {
 func UpdateTLSConfigContext(ctx context.Context, config *Config) (*tls.Config, error) {
 	cert, err := ensureAndLoadUserCertificateContext(ctx, config)
 	if err != nil && !IsConfirmUncertainError(err) {
-		if IsLocalCredentialError(err) {
+		if IsLocalCredentialError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
 		caCert, err := os.ReadFile(config.TlsConfig.CaFilePath)

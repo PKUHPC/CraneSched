@@ -252,7 +252,12 @@ func TestCertificateProvisionAndRenewal(t *testing.T) {
 					t.Fatalf("wrong permissions for %s: %v", name, err)
 				}
 			}
-			if err := saveUserCredentials(ctx, dir, []byte("concurrent key"), nil, nil, true); !errors.Is(err, os.ErrExist) {
+			stage, stageErr := prepareUserCredentialStage(dir, nil, []byte("concurrent key"), nil, true)
+			if stageErr != nil {
+				t.Fatalf("stage concurrent installation: %v", stageErr)
+			}
+			defer stage.cleanup()
+			if err := stage.commit(ctx, nil); !errors.Is(err, os.ErrExist) {
 				// A concurrent first-time signer cannot overwrite the winner's key.
 				t.Fatalf("expected key installation conflict: %v", err)
 			}
@@ -452,24 +457,60 @@ func TestCertificateIssuanceFailsLocallyBeforeCallingServer(t *testing.T) {
 }
 
 func TestCertificateDirectorySyncFailureSkipsConfirmation(t *testing.T) {
-	config, ctrl := twoPhaseCertificateFixture(t)
+	t.Run("leaf directory sync failure", func(t *testing.T) {
+		config, ctrl := twoPhaseCertificateFixture(t)
 
-	origSync := syncCredentialDir
-	t.Cleanup(func() { syncCredentialDir = origSync })
-	syncCredentialDir = func(string) error {
-		return syscall.EIO
-	}
+		origSync := syncCredentialDir
+		t.Cleanup(func() { syncCredentialDir = origSync })
+		syncCredentialDir = func(string) error {
+			return syscall.EIO
+		}
 
-	err := DoSignAndSaveUserCertificateContext(t.Context(), config)
-	if !errors.Is(err, syscall.EIO) {
-		t.Fatalf("got %v, want EIO from directory sync", err)
-	}
-	ctrl.mu.Lock()
-	defer ctrl.mu.Unlock()
-	if ctrl.signCalls != 1 || ctrl.confirmCalls != 0 || ctrl.confirmed {
-		t.Fatalf("unexpected server state after dir sync failure: sign=%d confirm=%d confirmed=%v",
-			ctrl.signCalls, ctrl.confirmCalls, ctrl.confirmed)
-	}
+		err := DoSignAndSaveUserCertificateContext(t.Context(), config)
+		if !errors.Is(err, syscall.EIO) {
+			t.Fatalf("got %v, want EIO from directory sync", err)
+		}
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		if ctrl.signCalls != 1 || ctrl.confirmCalls != 0 || ctrl.confirmed {
+			t.Fatalf("unexpected server state after dir sync failure: sign=%d confirm=%d confirmed=%v",
+				ctrl.signCalls, ctrl.confirmCalls, ctrl.confirmed)
+		}
+	})
+
+	t.Run("newly created parent directory sync failure rolls back and skips confirmation", func(t *testing.T) {
+		config, ctrl := twoPhaseCertificateFixture(t)
+		parent := filepath.Join(t.TempDir(), "nested-parent")
+		config.TlsConfig.UserTlsCertPath = filepath.Join(parent, "crane")
+
+		origSync := syncCredentialDir
+		t.Cleanup(func() { syncCredentialDir = origSync })
+		var synced []string
+		syncCredentialDir = func(d string) error {
+			synced = append(synced, d)
+			if d == parent {
+				return syscall.EIO
+			}
+			return defaultSyncCredentialDir(d)
+		}
+
+		err := DoSignAndSaveUserCertificateContext(t.Context(), config)
+		if !errors.Is(err, syscall.EIO) {
+			t.Fatalf("got %v, want EIO from parent directory sync", err)
+		}
+		if len(synced) < 2 || synced[0] != config.TlsConfig.UserTlsCertPath || synced[1] != parent {
+			t.Fatalf("expected leaf then parent sync order, got %v", synced)
+		}
+		if _, statErr := os.Stat(parent); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected newly created parent directory to be rolled back, got err=%v", statErr)
+		}
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		if ctrl.signCalls != 1 || ctrl.confirmCalls != 0 || ctrl.confirmed {
+			t.Fatalf("unexpected server state after parent sync failure: sign=%d confirm=%d confirmed=%v",
+				ctrl.signCalls, ctrl.confirmCalls, ctrl.confirmed)
+		}
+	})
 }
 
 func TestCertificateConfirmRetriesIdempotentlyAndHandlesUncertainFailure(t *testing.T) {
@@ -752,10 +793,73 @@ func TestUpdateTLSConfigSurfacesDirSyncFailureAndRollsBackWithExistingKey(t *tes
 		t.Fatalf("pre-existing user.key must remain intact after rollback, got err=%v", statErr)
 	}
 	ctrl.mu.Lock()
-	defer ctrl.mu.Unlock()
-	if ctrl.confirmed || ctrl.confirmCalls != 0 {
-		t.Fatalf("rolled-back certificate must not be confirmed, confirmed=%v calls=%d", ctrl.confirmed, ctrl.confirmCalls)
+	confirmed := ctrl.confirmed
+	confirmCalls := ctrl.confirmCalls
+	ctrl.mu.Unlock()
+	if confirmed || confirmCalls != 0 {
+		t.Fatalf("rolled-back certificate must not be confirmed, confirmed=%v calls=%d", confirmed, confirmCalls)
 	}
+	t.Run("stops before replacement when existing backup read fails with non-ENOENT", func(t *testing.T) {
+		dir := t.TempDir()
+		keyDest := filepath.Join(dir, "user.key")
+		csrDest := filepath.Join(dir, "user.csr")
+		pemDest := filepath.Join(dir, "user.pem")
+		if err := os.WriteFile(keyDest, []byte("existing-key"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Make user.pem a directory so os.ReadFile fails with EISDIR (non-ENOENT).
+		if err := os.Mkdir(pemDest, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(csrDest, []byte("existing-csr"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		stage, err := prepareUserCredentialStage(dir, nil, nil, []byte("new-csr"), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stage.cleanup()
+
+		err = stage.commit(t.Context(), []byte("new-pem"))
+		if err == nil || !errors.Is(err, syscall.EISDIR) {
+			t.Fatalf("got err=%v, want EISDIR from reading existing user.pem", err)
+		}
+		gotCSR, readErr := os.ReadFile(csrDest)
+		if readErr != nil || string(gotCSR) != "existing-csr" {
+			t.Fatalf("existing user.csr was modified despite backup read failure: %q %v", gotCSR, readErr)
+		}
+	})
+
+	t.Run("propagates context deadline from lock acquisition instead of CA-only fallback", func(t *testing.T) {
+		config, _ := twoPhaseCertificateFixture(t)
+		dir := config.TlsConfig.UserTlsCertPath
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		unlock, err := lockUserCredentialFile(t.Context(), dir)
+		if err != nil {
+			t.Fatalf("acquire exclusive lock: %v", err)
+		}
+		defer unlock()
+
+		lockInfo, statErr := os.Stat(filepath.Join(dir, userCertLockFileName))
+		if statErr != nil || !lockInfo.Mode().IsRegular() {
+			t.Fatalf("expected regular lock file %s, got info=%v err=%v", userCertLockFileName, lockInfo, statErr)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		tlsCfg, err := UpdateTLSConfigContext(ctx, config)
+		if !errors.Is(err, context.DeadlineExceeded) || tlsCfg != nil {
+			t.Fatalf("got tlsCfg=%v err=%v, want nil config and context.DeadlineExceeded", tlsCfg, err)
+		}
+	})
+}
+
+func hasUsableUserCredentials(certPath, keyPath string) bool {
+	_, ok := loadUsableUserCredentials(certPath, keyPath)
+	return ok
 }
 
 func TestConcurrentCallerBlockedUntilDirSyncCompletesOrRollsBack(t *testing.T) {
@@ -870,9 +974,18 @@ func TestRefreshCertInterceptorRespectsRPCDeadline(t *testing.T) {
 		rpcCtx, rpcCancel := context.WithCancel(outerCtx)
 		defer rpcCancel()
 
-		var cancelOnce sync.Once
+		var (
+			cancelOnce  sync.Once
+			cancelledMu sync.Mutex
+			cancelledAt time.Time
+		)
 		ctrl.confirmHook = func(_ int, ctx context.Context) (*protos.ConfirmUserCertificateResponse, error, bool) {
-			cancelOnce.Do(rpcCancel)
+			cancelOnce.Do(func() {
+				cancelledMu.Lock()
+				cancelledAt = time.Now()
+				cancelledMu.Unlock()
+				rpcCancel()
+			})
 			<-ctx.Done()
 			return nil, status.Error(codes.Canceled, "confirm cancelled"), true
 		}
@@ -891,17 +1004,18 @@ func TestRefreshCertInterceptorRespectsRPCDeadline(t *testing.T) {
 			},
 		)
 
-		start := time.Now()
 		err = interceptor(rpcCtx, "/crane.CraneCtld/Query", nil, nil, nil,
 			func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
 				return status.Error(codes.Unauthenticated, "expired cert")
 			})
-		elapsed := time.Since(start)
+		cancelledMu.Lock()
+		elapsed := time.Since(cancelledAt)
+		cancelledMu.Unlock()
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("got err=%v, want context.Canceled", err)
 		}
 		if elapsed > 3*time.Second {
-			t.Fatalf("refresh outlasted RPC cancellation: took %v", elapsed)
+			t.Fatalf("refresh outlasted RPC cancellation: took %v after cancel", elapsed)
 		}
 		if updateCalled {
 			t.Fatal("updateConnFunc must not run after RPC context ended")
