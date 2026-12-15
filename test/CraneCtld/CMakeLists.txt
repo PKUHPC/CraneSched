@@ -23,7 +23,7 @@ target_compile_definitions(job_query_test PRIVATE ${job_query_definitions})
 target_include_directories(job_query_test PRIVATE ${job_query_includes})
 target_precompile_headers(job_query_test PRIVATE
         ${PROJECT_SOURCE_DIR}/src/CraneCtld/CtldPreCompiledHeader.h)
-gtest_discover_tests(job_query_test)
+gtest_discover_tests(job_query_test PROPERTIES TIMEOUT 30)
 
 # Exercises the production VaultClient against an in-process fake Vault.
 add_executable(vault_client_test VaultClientTest.cpp

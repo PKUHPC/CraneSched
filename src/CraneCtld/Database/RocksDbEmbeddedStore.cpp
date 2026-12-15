@@ -14,6 +14,7 @@
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/slice_transform.h>
 
+#include <algorithm>
 #include <unordered_set>
 
 namespace Ctld {
@@ -32,6 +33,8 @@ constexpr std::string_view kNextStepIdPrefix = "meta/next_step_id/";
 constexpr std::string_view kNextJobIdKey = "meta/next_job_id";
 constexpr std::string_view kNextJobDbIdKey = "meta/next_job_db_id";
 constexpr std::string_view kNextStepDbIdKey = "meta/next_step_db_id";
+
+constexpr uint32_t kFirstCommonStepId = kPrimaryStepId + 1;
 
 constexpr uint64_t MiB(uint32_t value) { return uint64_t{value} * 1024 * 1024; }
 
@@ -567,10 +570,17 @@ bool RocksDbEmbeddedStore::AppendSteps(const std::vector<StepInCtld*>& steps) {
   rocksdb::WriteBatch batch;
 
   for (auto* step : steps) {
-    if (!next_step_id_map.contains(step->job_id))
-      next_step_id_map[step->job_id] = 0;
+    auto& next_step_id = next_step_id_map[step->job_id];
     touched_job_ids.insert(step->job_id);
-    step->SetStepId(next_step_id_map[step->job_id]++);
+    // A COMMON may arrive before PRIMARY. Older stores can still have 1
+    // as the next ID after appending DAEMON.
+    next_step_id = std::max(next_step_id, kFirstCommonStepId);
+    if (step->StepType() == crane::grpc::DAEMON)
+      step->SetStepId(kDaemonStepId);
+    else if (step->StepType() == crane::grpc::PRIMARY)
+      step->SetStepId(kPrimaryStepId);
+    else
+      step->SetStepId(next_step_id++);
     step->SetStepDbId(step_db_id++);
     if (!PutProto_(&batch, Cf::StepFixed, StepFixedKey(step->StepDbId()),
                    step->StepToCtld()) ||

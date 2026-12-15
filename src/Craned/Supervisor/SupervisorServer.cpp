@@ -135,20 +135,17 @@ grpc::Status SupervisorServiceImpl::ShutdownSupervisor(
     crane::grpc::supervisor::ShutdownSupervisorReply* response) {
   CRANE_INFO("Daemon step is requested to shutdown.");
 
-  // Set actively shutdown flag so that the daemon step can exit.
-  g_task_mgr->SetAllowDaemonShutdown();
-
   if (g_config.StepSpec.step_type() == crane::grpc::StepType::DAEMON &&
-      g_config.StepSpec.has_pod_meta() &&
-      g_task_mgr->GetStepStatus() == StepStatus::Running) {
-    // For daemon step with pod, there are two cases:
-    // 1. Normal case: Pod remains running with no container (Running)
-    // 2. Abnormal case: Pod failed to launch before (Failed)
-
-    // Here is the case #1. Request a dedicated daemon-pod shutdown.
+      g_config.StepSpec.has_pod_meta()) {
+    // Route every daemon-pod shutdown (including during Configuring) through
+    // TaskManager so any started Pod is cleaned up before CRI client teardown
+    // and any in-flight initialization failure status is preserved.
     g_task_mgr->TerminatePodInDaemonStepAsync();
     return Status::OK;
   }
+
+  // Set actively shutdown flag so that non-pod daemon steps can exit.
+  g_task_mgr->SetAllowDaemonShutdown();
 
   // In any other case, we can shutdown directly.
   auto status = g_task_mgr->GetStepStatus();

@@ -19,6 +19,8 @@
 #pragma once
 #include <sched.h>
 
+#include <mutex>
+
 #include "PublicDefs.pb.h"
 #include "SupervisorPublicDefs.h"
 // Precompiled header comes first.
@@ -48,6 +50,8 @@ enum class TaskFinalizeCause : uint8_t {
   CANCELLED_BY_USER,
   CFORED_DISCONNECTED,
   DAEMON_POD_SHUTDOWN_REQUESTED,
+  DAEMON_POD_SHUTDOWN_FAILED,
+  DAEMON_PROLOG_FAILED,
   INTERACTIVE_NO_PROCESS,
   TIMEOUT,
   DEADLINE
@@ -349,8 +353,6 @@ class ITaskInstance {
 // NOTE: Pod instance is only used in daemon step.
 // Its creation and termination are DIFFERENT from other tasks.
 class PodInstance : public ITaskInstance {
-  friend class ContainerCgroupConfigTest;
-
  public:
   explicit PodInstance(StepInstance* step_spec, task_id_t task_id)
       : ITaskInstance(step_spec, task_id) {}
@@ -374,13 +376,9 @@ class PodInstance : public ITaskInstance {
 
   const TaskExitInfo& HandlePodExited();
 
-  // NOTE: These are public constants and will be used ContainerInstance.
-  // We use this to get a consistent data dir for pod/containers.
+  // Consistent user-visible log dir pattern for pod/container logs
+  // (<cwd>/<job_id>.out).
   static constexpr std::string_view kPodLogDirPattern = "{}.out";
-  // NOTE: Should be consistent with ContainerInstance.
-  // We get PodSandboxConfig from this file in another common steps.
-  static constexpr std::string_view kPodConfigFilePattern = ".{}.bin";
-  static constexpr std::string_view kPodIdLockFilePattern = ".{}.lock";
 
  private:
   static constexpr size_t kCriDnsMaxLabelLen = 63;  // DNS-1123 len limit
@@ -400,21 +398,19 @@ class PodInstance : public ITaskInstance {
   CraneErrCode SetPodSandboxConfig_(
       const crane::grpc::PodJobAdditionalMeta& pod_meta);
   CraneErrCode PersistPodSandboxInfo_();
+  static bool RemoveJobStateDir_(const std::filesystem::path& crane_base_dir,
+                                 job_id_t job_id);
   CraneErrCode StopAndRemovePodSandbox_(std::string_view context);
 
   cri::api::PodSandboxConfig m_pod_config_;
   std::string m_pod_id_;
 
   std::filesystem::path m_log_dir_;
-  std::filesystem::path m_config_file_;
-  std::filesystem::path m_lock_file_;
+  bool m_state_persisted_{false};
+  bool m_sandbox_removal_pending_{false};
 };
 
 class ContainerInstance : public ITaskInstance {
-  friend class ContainerCgroupConfigTest;
-  friend class ContainerMountIdentityTest;
-  friend class ContainerTerminationTest;
-
  public:
   explicit ContainerInstance(StepInstance* step_spec, task_id_t task_id)
       : ITaskInstance(step_spec, task_id) {}
@@ -441,20 +437,15 @@ class ContainerInstance : public ITaskInstance {
   const TaskExitInfo& HandleContainerExited(
       const cri::api::ContainerStatus& status);
 
- private:
-  // Container related constants (step_id.node_id.log)
+  // Container log file name relative to PodSandboxConfig.log_directory.
   static constexpr std::string_view kContainerLogFilePattern = "{}.{}.log";
 
-  // This is wrapper for SetupIdMappedMounts_ and SetupIdMappedBindFs_.
+ private:
+  // This is wrapper for idmapped mounts and SetupIdMappedBindFs_.
   // NOTE: Must be called only after userns, run_as_* fields are set in config.
   CraneErrCode ApplyIdMappedMounts_(const PasswordEntry& pwd, gid_t egid,
                                     cri::api::ContainerConfig* config,
                                     bool use_bindfs);
-
-  // Setup id-mapped mounts in rootless containers.
-  // NOTE: Called only after userns, run_as_* fields are set in config.
-  CraneErrCode SetupIdMappedMounts_(const PasswordEntry& pwd, gid_t egid,
-                                    cri::api::ContainerConfig* config);
 
   // Setup id-mapped bindfs for a mount (workaround for no idmap fs).
   // NOTE: Called only after userns, run_as_* fields are set in config.
@@ -480,7 +471,6 @@ class ContainerInstance : public ITaskInstance {
   cri::api::PodSandboxConfig m_pod_config_;
   cri::api::ContainerConfig m_container_config_;
 
-  std::filesystem::path m_log_dir_;
   std::filesystem::path m_log_file_;
   std::vector<std::unique_ptr<bindfs::IdMappedBindFs>> m_bindfs_mounts_;
 };
@@ -727,12 +717,21 @@ class TaskManager {
 
   // A dedicated termination path for pod in daemon step.
   void TerminatePodInDaemonStepAsync();
+  // Route daemon init failures (e.g. node Prolog failure or disabled container
+  // support) through Completing + Failed, cleaning up any started Pod first.
+  void FailDaemonInitAsync(uint32_t exit_code, std::string reason);
 
   void CheckStatusAsync(crane::grpc::supervisor::CheckStatusReply* response);
 
   std::future<CraneErrCode> MigrateSshProcToCgroupAsync(pid_t pid);
 
-  void SetAllowDaemonShutdown() { m_allow_daemon_shutdown_ = true; }
+  void SetAllowDaemonShutdown() {
+    std::lock_guard<std::mutex> lk(m_daemon_lifecycle_mtx_);
+    m_allow_daemon_shutdown_.store(true);
+  }
+  bool IsDaemonShutdownRequested() const {
+    return m_allow_daemon_shutdown_.load();
+  }
 
   void Shutdown() { m_supervisor_exit_ = true; }
 
@@ -748,7 +747,10 @@ class TaskManager {
     TaskFinalizeCause cause{TaskFinalizeCause::NORMAL};
   };
 
-  struct DaemonPodTerminateQueueElem {};
+  struct DaemonInitFailure {
+    uint32_t exit_code{0};
+    std::string reason;
+  };
 
   struct ChangeStepTimeConstraintQueueElem {
     std::promise<CraneErrCode> ok_prom;
@@ -795,7 +797,6 @@ class TaskManager {
 
   std::shared_ptr<uvw::loop> m_uvw_loop_;
 
-  std::shared_ptr<uvw::async_handle> m_supervisor_finish_init_handle_;
   ConcurrentQueue<std::tuple<crane::grpc::JobStatus, uint32_t, std::string>>
       m_shutdown_status_queue_;
   std::shared_ptr<uvw::async_handle> m_shutdown_supervisor_handle_;
@@ -812,10 +813,13 @@ class TaskManager {
 
   // Create pod for daemon step of container job.
   std::shared_ptr<uvw::async_handle> m_execute_daemon_pod_async_handle_;
+  bool m_daemon_pod_executed_{false};
 
-  // Actively shutdown a running daemon pod.
+  // Actively shutdown a running or configuring daemon pod.
   std::shared_ptr<uvw::async_handle> m_terminate_daemon_pod_async_handle_;
-  ConcurrentQueue<DaemonPodTerminateQueueElem> m_daemon_pod_terminate_queue_;
+  std::atomic_bool m_daemon_pod_terminate_requested_{false};
+  std::mutex m_daemon_lifecycle_mtx_;
+  std::optional<DaemonInitFailure> m_daemon_init_failure_;
 
   // Task is already terminated
   std::shared_ptr<uvw::async_handle> m_task_finalizing_async_handle_;

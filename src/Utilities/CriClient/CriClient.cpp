@@ -100,7 +100,7 @@ CraneExpectedRich<api::VersionResponse> CriClient::GetVersion() const {
         "Failed to get CRI version: [gRPC:{}] {}",
         static_cast<int>(status.error_code()), status.error_message());
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   return response;
@@ -206,21 +206,67 @@ CriClient::ParseRuntimeVersionMajorMinor(std::string_view version) {
   return std::pair{major, minor};
 }
 
-bool CriClient::IsRuntimeVersionSupported(std::string_view version) {
-  auto parsed = ParseRuntimeVersionMajorMinor(version);
-  if (!parsed.has_value()) return false;
+namespace {
+
+std::string NormalizeRuntimeName(std::string_view runtime_name) {
+  return absl::AsciiStrToLower(absl::StripAsciiWhitespace(runtime_name));
+}
+
+CraneExpectedRich<void> CheckNormalizedRuntimeVersion(
+    std::string_view runtime_name, std::string_view normalized_name,
+    std::string_view version) {
+  uint32_t min_major = 0;
+  uint32_t min_minor = 0;
+  std::string_view requirement_desc;
+  if (normalized_name == "containerd") {
+    min_major = kCriMinContainerdMajor;
+    min_minor = kCriMinContainerdMinor;
+    requirement_desc =
+        "containerd 2.0.0 or newer (2.3 LTS or newer LTS recommended)";
+  } else if (normalized_name == "cri-o") {
+    min_major = kCriMinCrioMajor;
+    min_minor = kCriMinCrioMinor;
+    requirement_desc =
+        "CRI-O 1.30.0 or newer (experimental support; 1.32+ recommended)";
+  } else {
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CRI_GENERIC,
+        "Container runtime '{}' is unsupported; CraneSched requires "
+        "containerd (>= {}.{}) or experimental CRI-O (>= {}.{}).",
+        runtime_name, kCriMinContainerdMajor, kCriMinContainerdMinor,
+        kCriMinCrioMajor, kCriMinCrioMinor));
+  }
+
+  auto parsed = CriClient::ParseRuntimeVersionMajorMinor(version);
+  if (!parsed.has_value()) {
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CRI_GENERIC,
+        "Container runtime '{}' version '{}' is unsupported or invalid; "
+        "container jobs require {}.",
+        runtime_name, version, requirement_desc));
+  }
 
   const auto [major, minor] = parsed.value();
-  return major > kCriMinRuntimeMajor ||
-         (major == kCriMinRuntimeMajor && minor >= kCriMinRuntimeMinor);
+  if (major < min_major || (major == min_major && minor < min_minor)) {
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CRI_GENERIC,
+        "Container runtime '{}' version '{}' is unsupported; container "
+        "jobs require {}.",
+        runtime_name, version, requirement_desc));
+  }
+
+  return {};
 }
 
-bool CriClient::IsCgroupDriverSupported(api::CgroupDriver driver) {
-  return driver == api::CgroupDriver::CGROUPFS;
+}  // namespace
+
+CraneExpectedRich<void> CriClient::CheckRuntimeVersion(
+    std::string_view runtime_name, std::string_view version) {
+  return CheckNormalizedRuntimeVersion(
+      runtime_name, NormalizeRuntimeName(runtime_name), version);
 }
 
-CraneExpectedRich<std::optional<api::CgroupDriver>> CriClient::GetCgroupDriver()
-    const {
+CraneExpectedRich<api::CgroupDriver> CriClient::GetCgroupDriver() const {
   using api::RuntimeConfigRequest;
   using api::RuntimeConfigResponse;
 
@@ -233,14 +279,17 @@ CraneExpectedRich<std::optional<api::CgroupDriver>> CriClient::GetCgroupDriver()
 
   auto status = m_rs_stub_->RuntimeConfig(&context, request, &response);
   if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
-    return std::optional<api::CgroupDriver>{std::nullopt};
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CRI_GENERIC,
+        "CRI runtime does not implement RuntimeConfig; CraneSched requires "
+        "a runtime that explicitly reports the cgroupfs cgroup driver "
+        "(containerd >= 2.0.0 or experimental CRI-O >= 1.30.0)."));
   }
   if (!status.ok()) {
     return std::unexpected(FormatRichErr(
         CraneErrCode::ERR_CRI_GENERIC,
-        std::format("Failed to get CRI runtime config: [gRPC:{}] {}",
-                    static_cast<int>(status.error_code()),
-                    status.error_message())));
+        "Failed to get CRI runtime config: [gRPC:{}] {}",
+        static_cast<int>(status.error_code()), status.error_message()));
   }
 
 #ifdef linux
@@ -248,14 +297,18 @@ CraneExpectedRich<std::optional<api::CgroupDriver>> CriClient::GetCgroupDriver()
 #  undef linux
 #endif
   if (!response.has_linux()) {
-    return std::optional<api::CgroupDriver>{std::nullopt};
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CRI_GENERIC,
+        "CRI RuntimeConfig response omitted Linux runtime configuration; "
+        "CraneSched requires a runtime that explicitly reports the cgroupfs "
+        "cgroup driver."));
   }
   auto cg = response.linux().cgroup_driver();
 #ifdef linux
 #  pragma pop_macro("linux")
 #endif
 
-  return std::optional<api::CgroupDriver>{cg};
+  return cg;
 }
 
 CraneExpectedRich<void> CriClient::CheckCgroupDriver() const {
@@ -263,41 +316,48 @@ CraneExpectedRich<void> CriClient::CheckCgroupDriver() const {
   if (!cgroup_driver.has_value()) {
     return std::unexpected(cgroup_driver.error());
   }
-  if (!cgroup_driver->has_value()) {
-    CRANE_WARN(
-        "CRI runtime did not report a Linux cgroup driver; ensure it uses "
-        "cgroupfs so container jobs run under CraneSched cgroups.");
-    return {};
-  }
-  if (!IsCgroupDriverSupported(**cgroup_driver)) {
-    const std::string& driver_name = api::CgroupDriver_Name(**cgroup_driver);
+  if (*cgroup_driver != api::CgroupDriver::CGROUPFS) {
+    const std::string& driver_name = api::CgroupDriver_Name(*cgroup_driver);
     const std::string driver_label =
-        driver_name.empty() ? std::to_string(static_cast<int>(**cgroup_driver))
+        driver_name.empty() ? std::to_string(static_cast<int>(*cgroup_driver))
                             : driver_name;
     return std::unexpected(FormatRichErr(
         CraneErrCode::ERR_CRI_GENERIC,
-        std::format(
-            "Container runtime cgroup driver '{}' is unsupported; CraneSched "
-            "requires cgroupfs (SystemdCgroup = false for containerd or "
-            "cgroup_manager = \"cgroupfs\" for CRI-O).",
-            driver_label)));
+        "Container runtime cgroup driver '{}' is unsupported; CraneSched "
+        "requires cgroupfs (SystemdCgroup = false for containerd, or "
+        "cgroup_manager = \"cgroupfs\" and conmon_cgroup = \"pod\" for "
+        "CRI-O).",
+        driver_label));
   }
   CRANE_INFO("CRI runtime cgroup driver: {}",
-             api::CgroupDriver_Name(**cgroup_driver));
+             api::CgroupDriver_Name(*cgroup_driver));
   return {};
 }
 
-void CriClient::RuntimeConfig() const {
-  auto cg = GetCgroupDriver();
-  if (!cg.has_value()) {
-    CRANE_ERROR("{}", cg.error().description());
-    return;
+CraneExpectedRich<void> CriClient::CheckRuntimeCompatibility() const {
+  auto runtime_version = GetVersion();
+  if (!runtime_version.has_value()) {
+    return std::unexpected(runtime_version.error());
   }
-  if (!cg->has_value()) {
-    CRANE_TRACE("CRI runtime did not report a Linux cgroup driver");
-    return;
+
+  CRANE_INFO("CRI runtime detected: name={}, version={}, api_version={}",
+             runtime_version->runtime_name(),
+             runtime_version->runtime_version(),
+             runtime_version->runtime_api_version());
+  const std::string normalized_name =
+      NormalizeRuntimeName(runtime_version->runtime_name());
+  if (auto ver_ok = CheckNormalizedRuntimeVersion(
+          runtime_version->runtime_name(), normalized_name,
+          runtime_version->runtime_version());
+      !ver_ok.has_value()) {
+    return std::unexpected(ver_ok.error());
   }
-  CRANE_TRACE("CRI replied: cgroup_driver={}", api::CgroupDriver_Name(**cg));
+  if (normalized_name == "cri-o") {
+    CRANE_WARN(
+        "CRI-O support is experimental; ensure cgroup_manager = \"cgroupfs\" "
+        "and conmon_cgroup = \"pod\" are configured.");
+  }
+  return CheckCgroupDriver();
 }
 
 std::optional<std::string> CriClient::GetImageId(
@@ -449,6 +509,14 @@ CraneExpectedRich<std::string> CriClient::RunPodSandbox(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
+  }
+
+  if (response.pod_sandbox_id().empty()) {
+    const std::string error_msg =
+        "CRI RunPodSandbox succeeded with an empty pod_sandbox_id";
+    CRANE_ERROR("{}", error_msg);
+    return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
   }
 
@@ -475,7 +543,7 @@ CraneExpectedRich<void> CriClient::StopPodSandbox(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   return {};
@@ -501,7 +569,7 @@ CraneExpectedRich<void> CriClient::RemovePodSandbox(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   return {};
@@ -529,7 +597,7 @@ CraneExpectedRich<api::PodSandboxStatus> CriClient::GetPodSandboxStatus(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   if (!response.has_status()) {
@@ -537,7 +605,7 @@ CraneExpectedRich<api::PodSandboxStatus> CriClient::GetPodSandboxStatus(
         "Empty status returned for pod sandbox '{}'", pod_sandbox_id);
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   return response.status();
@@ -562,7 +630,7 @@ CraneExpectedRich<std::vector<api::PodSandbox>> CriClient::ListPodSandbox()
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   std::vector<api::PodSandbox> sandboxes;
@@ -601,7 +669,7 @@ CraneExpectedRich<std::vector<api::PodSandbox>> CriClient::ListPodSandbox(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   std::vector<api::PodSandbox> sandboxes;

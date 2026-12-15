@@ -636,7 +636,10 @@ void StepInstance::GotNewStatus(const StepStatus& new_status) {
   case StepStatus::Completing: {
     // Starting -> Completing is used when a termination request reaches the
     // supervisor before ExecuteStep gets a chance to launch tasks.
-    if (status != StepStatus::Running && status != StepStatus::Starting)
+    // Configuring -> Completing is used when a daemon step fails or is shut
+    // down during initialization.
+    if (status != StepStatus::Running && status != StepStatus::Starting &&
+        !(IsDaemonStep() && status == StepStatus::Configuring))
       CRANE_WARN(
           "[Step {}.{}] Step status is not 'Running/Starting' when receiving "
           "new status 'Completing', current status: {}.",

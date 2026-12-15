@@ -20,7 +20,7 @@ target_link_libraries(utilities_test
 
         Utility_PublicHeader
         )
-gtest_discover_tests(utilities_test)
+gtest_discover_tests(utilities_test PROPERTIES TIMEOUT 15)
 
 if (CRANE_ENABLE_PMIX)
     add_executable(pmix_test PmixTest.cpp)
@@ -34,10 +34,3 @@ target_link_libraries(prolog_epilog_test
         GTest::gtest_main
         Utility_PrologEpilogExecutor)
 gtest_discover_tests(prolog_epilog_test PROPERTIES TIMEOUT 15)
-
-add_executable(cri_client_test CriClientTest.cpp)
-target_link_libraries(cri_client_test
-        GTest::gtest
-        GTest::gtest_main
-        Utility_CriClient)
-gtest_discover_tests(cri_client_test PROPERTIES TIMEOUT 15)

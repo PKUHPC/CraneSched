@@ -20,6 +20,7 @@ package ccon
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
@@ -37,7 +38,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// NOTE: See ContainerInstance in JobManager.h for log file structure details
+// NOTE: See ContainerInstance in TaskManager.h for log file structure details.
 const kLogDirPattern = "%d.out"
 const kLogFilename = "%v.%v.log"
 
@@ -94,11 +95,6 @@ func logExecute(cmd *cobra.Command, args []string) error {
 		return util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("step %d.%d is not a container", jobID, stepID))
 	}
 
-	cwd := targetStep.Cwd
-	if cwd == "" {
-		cwd = job.Cwd
-	}
-
 	var nodeName string
 	if targetStep.Status == protos.JobStatus_Running {
 		nodeName, err = resolveTargetNode(targetStep, f.Log.TargetNode)
@@ -115,10 +111,9 @@ func logExecute(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	logPath, err := buildLogPath(cwd, nodeName, jobID, stepID)
-	if err != nil {
-		return util.WrapCraneErr(util.ErrorBackend, "%v", err)
-	}
+	// CRI resolves ContainerConfig.log_path relative to PodSandboxConfig.log_directory
+	// (rooted at the Pod job's cwd), even when a COMMON step was submitted elsewhere.
+	logPath := buildLogPath(job.GetCwd(), targetStep.GetCwd(), nodeName, jobID, stepID)
 
 	// Check if the file exists
 	if _, err := os.Stat(logPath); os.IsNotExist(err) {
@@ -168,11 +163,10 @@ func logExecute(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func buildLogPath(cwd, nodeName string, jobId, stepId uint32) (string, error) {
-	logDir := fmt.Sprintf(kLogDirPattern, jobId)
-	logPath := filepath.Join(cwd, logDir, fmt.Sprintf(kLogFilename, stepId, nodeName))
-
-	return logPath, nil
+func buildLogPath(jobCwd, stepCwd, nodeName string, jobID, stepID uint32) string {
+	cwd := cmp.Or(jobCwd, stepCwd)
+	logDir := fmt.Sprintf(kLogDirPattern, jobID)
+	return filepath.Join(cwd, logDir, fmt.Sprintf(kLogFilename, stepID, nodeName))
 }
 
 func followLogFile(logPath string, tailLines int, sinceTime, untilTime *time.Time, timestamps bool) error {
