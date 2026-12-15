@@ -2645,12 +2645,16 @@ TEST(CtldStepStateMachineTest,
   const std::vector<CranedId> craned_ids{"node-a"};
 
   Ctld::JobInCtld job;
-  job.type = crane::grpc::JobType::Batch;
+  crane::grpc::JobToCtld submission;
+  submission.set_uid(::getuid());
+  submission.set_type(crane::grpc::JobType::Batch);
+  job.SetFieldsByJobToCtld(submission);
   job.SetJobId(73);
   job.SetStartTime(absl::FromUnixSeconds(1000));
   job.SetEndTime(absl::FromUnixSeconds(1060));
   job.SetStatus(crane::grpc::JobStatus::Running);
   job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  SetupJobAllocation(job, craned_ids);
   job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
   job.DaemonStep()->SetStartTime(absl::FromUnixSeconds(1000));
   job.DaemonStep()->SetEndTime(absl::FromUnixSeconds(1060));

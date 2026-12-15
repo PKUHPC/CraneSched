@@ -4929,7 +4929,8 @@ bool MongodbClient::Init() {
 }
 
 MongodbClient::MongodbClient() {
-  m_instance_ = std::make_unique<mongocxx::instance>();
+  static auto shared_instance = std::make_shared<mongocxx::instance>();
+  m_instance_ = shared_instance;
   m_db_name_ = g_config.DbName;
   std::string authentication;
 
