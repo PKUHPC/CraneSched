@@ -46,7 +46,7 @@ func NewGPUReader(gpuType string) *Reader {
 			log.Info("Using NVIDIA GPU with NVML")
 		}
 	case ILUVATAR:
-		manager = &IluvatarManager{}
+		manager = NewIluvatarManager()
 		log.Info("Using Iluvatar CoreX GPU with ixsmi")
 	default:
 		log.Warnf("Unsupported GPU type: %s, falling back to nvidia", gpuType)

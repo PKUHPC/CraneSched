@@ -2,7 +2,10 @@ package gpu
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -12,15 +15,33 @@ import (
 
 const (
 	ixsmiBinary = "ixsmi"
+	// minor_number rather than index: ixsmi documents it as the N in
+	// /dev/iluvatar<N>, which is how job GRES bindings name a device.
 	// Every field backing the GPUDevice interface is read in one invocation,
 	// so a poll cycle costs a single ixsmi process instead of one per metric.
-	ixsmiQueryFields = "index,uuid,pci.bus_id,utilization.gpu,utilization.memory,temperature.gpu,gpu.power.draw"
+	ixsmiQueryFields = "minor_number,uuid,pci.bus_id,utilization.gpu,utilization.memory,temperature.gpu,gpu.power.draw"
 	ixsmiQueryFormat = "csv,noheader,nounits"
+	ixsmiFieldCount  = 7
 	ixsmiCacheTTL    = 500 * time.Millisecond
 	ixsmiTimeout     = 5 * time.Second
 	// ixsmi reports watts while the GPUDevice contract is milliwatts.
 	ixsmiPowerScale = 1000
+	// Matches validRange in monitor.go: a corrupted row must not drive the
+	// device-state allocation that Reader.init sizes from GetDeviceCount.
+	ixsmiMaxDevices = 128
+	// No utilization percentage, temperature or power reading comes near this,
+	// so the bound only rejects corrupted values, which would otherwise
+	// overflow uint on a 32-bit build once scaled to milliwatts.
+	ixsmiMaxMetric = 1e6
 )
+
+// ixsmiFallbackPaths covers installations whose corex bin directory is missing
+// from the minimal PATH systemd gives cplugind.
+var ixsmiFallbackPaths = []string{
+	"/usr/bin/ixsmi",
+	"/usr/local/bin/ixsmi",
+	"/usr/local/corex/bin/ixsmi",
+}
 
 type iluvatarSample struct {
 	uuid     string
@@ -33,9 +54,20 @@ type iluvatarSample struct {
 
 type IluvatarManager struct {
 	mu        sync.Mutex
+	binary    string
 	samples   map[int]iluvatarSample
 	err       error
 	sampledAt time.Time
+
+	// ctx is cancelled by Close so shutdown does not wait out the timeout of a
+	// hung ixsmi. Both fields are written once at construction, before the
+	// manager is shared, so Close may read cancel without holding mu.
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// Test hooks: nil means the real ixsmi and the real clock.
+	queryFn func() (map[int]iluvatarSample, error)
+	now     func() time.Time
 }
 
 type IluvatarDevice struct {
@@ -43,17 +75,79 @@ type IluvatarDevice struct {
 	index   int
 }
 
-func runIxsmiQuery() (map[int]iluvatarSample, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), ixsmiTimeout)
+func NewIluvatarManager() *IluvatarManager {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &IluvatarManager{ctx: ctx, cancel: cancel}
+}
+
+// resolveIxsmiBinary prefers PATH and falls back to the locations CoreX
+// installs into, since cplugind does not inherit a login shell's PATH.
+func resolveIxsmiBinary() (string, error) {
+	if path, err := exec.LookPath(ixsmiBinary); err == nil {
+		return path, nil
+	}
+
+	for _, path := range ixsmiFallbackPaths {
+		info, err := os.Stat(path)
+		if err == nil && !info.IsDir() && info.Mode().Perm()&0111 != 0 {
+			return path, nil
+		}
+	}
+
+	return "", fmt.Errorf("%s not found in PATH nor in %v: %w",
+		ixsmiBinary, ixsmiFallbackPaths, exec.ErrNotFound)
+}
+
+func runIxsmiQuery(parent context.Context, binary string) (map[int]iluvatarSample, error) {
+	ctx, cancel := context.WithTimeout(parent, ixsmiTimeout)
 	defer cancel()
 
-	out, err := exec.CommandContext(ctx, ixsmiBinary,
+	out, err := exec.CommandContext(ctx, binary,
 		"--query-gpu="+ixsmiQueryFields,
 		"--format="+ixsmiQueryFormat).Output()
 	if err != nil {
-		return nil, fmt.Errorf("ixsmi query failed: %v", err)
+		return nil, fmt.Errorf("ixsmi query failed: %w", describeIxsmiExecError(ctx, err, out))
 	}
 	return parseIxsmiOutput(out)
+}
+
+// describeIxsmiExecError surfaces what Output() hides: ExitError.Error() is
+// only "exit status 255", while the reason an unsupported field, a driver
+// fault or a permission problem failed is in the captured output, and a
+// cancelled context turns into the opaque "signal: killed".
+func describeIxsmiExecError(ctx context.Context, err error, stdout []byte) error {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		// ixsmi reports an invalid field on stdout rather than stderr, so
+		// both streams have to be considered to explain a non-zero exit.
+		if detail := firstLine(exitErr.Stderr); detail != "" {
+			return fmt.Errorf("%w: %s", err, detail)
+		}
+		if detail := firstLine(stdout); detail != "" {
+			return fmt.Errorf("%w: %s", err, detail)
+		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("%w: %w", err, ctxErr)
+	}
+	return err
+}
+
+// firstLine keeps a diagnostic short enough to belong in a log line.
+func firstLine(out []byte) string {
+	const maxLen = 200
+
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if len(line) > maxLen {
+			return line[:maxLen] + "..."
+		}
+		return line
+	}
+	return ""
 }
 
 func parseIxsmiOutput(out []byte) (map[int]iluvatarSample, error) {
@@ -65,7 +159,7 @@ func parseIxsmiOutput(out []byte) (map[int]iluvatarSample, error) {
 		}
 
 		fields := strings.Split(line, ",")
-		if len(fields) != 7 {
+		if len(fields) != ixsmiFieldCount {
 			log.Warnf("Unexpected ixsmi row with %d fields: %q", len(fields), line)
 			continue
 		}
@@ -78,52 +172,101 @@ func parseIxsmiOutput(out []byte) (map[int]iluvatarSample, error) {
 			log.Warnf("Unparseable ixsmi device index %q: %v", fields[0], err)
 			continue
 		}
+		if index < 0 || index >= ixsmiMaxDevices {
+			log.Warnf("Ignoring ixsmi device index %d outside [0, %d)", index, ixsmiMaxDevices)
+			continue
+		}
 
 		samples[index] = iluvatarSample{
 			uuid:     fields[1],
 			pciBusID: fields[2],
-			gpuUtil:  parseIxsmiUint(fields[3]),
-			memUtil:  parseIxsmiUint(fields[4]),
-			temp:     parseIxsmiUint(fields[5]),
-			powerMw:  parseIxsmiUint(fields[6]) * ixsmiPowerScale,
+			gpuUtil:  ixsmiMetricToUint(parseIxsmiMetric(fields[3])),
+			memUtil:  ixsmiMetricToUint(parseIxsmiMetric(fields[4])),
+			temp:     ixsmiMetricToUint(parseIxsmiMetric(fields[5])),
+			// Scaled before rounding: a 40.75 W reading is 40750 mW, not 40000.
+			powerMw: ixsmiMetricToUint(parseIxsmiMetric(fields[6]) * ixsmiPowerScale),
 		}
 	}
 
 	if len(samples) == 0 {
-		return nil, fmt.Errorf("ixsmi returned no usable device rows")
+		return nil, errors.New("ixsmi returned no usable device rows")
 	}
 	return samples, nil
 }
 
-// parseIxsmiUint maps the "[N/A]" ixsmi prints for metrics a board does not
-// expose onto 0, so one unsupported field does not discard the whole device.
-func parseIxsmiUint(field string) uint {
-	if field == "" || strings.HasPrefix(field, "[N/A") {
+// parseIxsmiMetric yields a finite, non-negative reading, mapping anything
+// else onto 0 so one unsupported field does not discard the whole device.
+func parseIxsmiMetric(field string) float64 {
+	if field == "" || isIxsmiSentinel(field) {
 		return 0
 	}
+
 	value, err := strconv.ParseFloat(field, 64)
 	if err != nil {
 		log.Warnf("Unparseable ixsmi metric %q: %v", field, err)
 		return 0
 	}
-	if value < 0 {
+	// ParseFloat accepts "NaN" and "+Inf", and both compare false against a
+	// lower bound; converting either to uint yields architecture-dependent
+	// garbage, as does a value large enough to wrap once scaled.
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > ixsmiMaxMetric {
+		log.Warnf("Discarding out-of-range ixsmi metric %q", field)
 		return 0
 	}
-	return uint(value)
+	return value
+}
+
+// isIxsmiSentinel reports whether a field is ixsmi's placeholder for a sensor
+// the board does not expose. It repeats on every poll, so it must not warn.
+func isIxsmiSentinel(field string) bool {
+	// The tested CoreX releases print the bracketed "[N/A]"; the bare
+	// spellings are accepted as well so a release that drops the brackets does
+	// not turn each poll into a warning.
+	if strings.HasPrefix(field, "[") {
+		return true
+	}
+	switch strings.ToLower(field) {
+	case "n/a", "not supported", "unknown":
+		return true
+	}
+	return false
+}
+
+func ixsmiMetricToUint(value float64) uint {
+	return uint(math.Round(value))
+}
+
+func (m *IluvatarManager) query() (map[int]iluvatarSample, error) {
+	if m.queryFn != nil {
+		return m.queryFn()
+	}
+
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return runIxsmiQuery(ctx, m.binary)
+}
+
+func (m *IluvatarManager) clock() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
 func (m *IluvatarManager) snapshot() (map[int]iluvatarSample, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if !m.sampledAt.IsZero() && time.Since(m.sampledAt) < ixsmiCacheTTL {
+	if !m.sampledAt.IsZero() && m.clock().Sub(m.sampledAt) < ixsmiCacheTTL {
 		return m.samples, m.err
 	}
 
 	// A failure is cached like a success: a wedged ixsmi costs one timeout per
 	// collection cycle instead of one per device, while the next cycle retries.
-	m.samples, m.err = runIxsmiQuery()
-	m.sampledAt = time.Now()
+	m.samples, m.err = m.query()
+	m.sampledAt = m.clock()
 	return m.samples, m.err
 }
 
@@ -140,16 +283,28 @@ func (m *IluvatarManager) sample(index int) (iluvatarSample, error) {
 }
 
 func (m *IluvatarManager) Init() error {
-	if _, err := exec.LookPath(ixsmiBinary); err != nil {
-		return fmt.Errorf("%s not found in PATH: %v", ixsmiBinary, err)
+	if m.queryFn == nil {
+		binary, err := resolveIxsmiBinary()
+		if err != nil {
+			return err
+		}
+
+		m.mu.Lock()
+		m.binary = binary
+		m.mu.Unlock()
 	}
-	if _, err := m.snapshot(); err != nil {
-		return err
-	}
-	return nil
+
+	_, err := m.snapshot()
+	return err
 }
 
 func (m *IluvatarManager) Close() error {
+	// Cancelled outside the lock: snapshot holds mu for the whole query, so a
+	// hung ixsmi would otherwise keep shutdown waiting for its timeout.
+	if m.cancel != nil {
+		m.cancel()
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.samples = nil

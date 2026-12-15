@@ -1,10 +1,35 @@
 package gpu
 
 import (
+	"context"
 	"errors"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
+
+// fakeIxsmi drives a manager without the binary or the wall clock, so the
+// cache behaviour can be asserted rather than waited out.
+type fakeIxsmi struct {
+	calls   int
+	samples map[int]iluvatarSample
+	err     error
+	now     time.Time
+}
+
+func newFakeManager(f *fakeIxsmi) *IluvatarManager {
+	f.now = time.Unix(0, 0)
+	return &IluvatarManager{
+		queryFn: func() (map[int]iluvatarSample, error) {
+			f.calls++
+			return f.samples, f.err
+		},
+		now: func() time.Time { return f.now },
+	}
+}
+
+func (f *fakeIxsmi) advance(d time.Duration) { f.now = f.now.Add(d) }
 
 func TestParseIxsmiOutput(t *testing.T) {
 	// Captured from `ixsmi --query-gpu=... --format=csv,noheader,nounits`
@@ -44,19 +69,37 @@ func TestParseIxsmiOutput(t *testing.T) {
 	}
 }
 
-func TestParseIxsmiOutputUnsupportedField(t *testing.T) {
-	// Boards without a board-level power sensor print "[N/A]".
-	out := []byte("0, GPU-abc, 00000000:01:00.0, 12, 34, 50, [N/A]\n")
+func TestParseIxsmiOutputKeepsSubWattPrecision(t *testing.T) {
+	out := []byte("0, GPU-abc, 00000000:01:00.0, 12, 34, 50, 40.75\n" +
+		"1, GPU-def, 00000000:81:00.0, 12, 34, 50, 0.9\n")
 
 	samples, err := parseIxsmiOutput(out)
 	if err != nil {
 		t.Fatalf("parseIxsmiOutput returned error: %v", err)
 	}
-	if samples[0].powerMw != 0 {
-		t.Errorf("powerMw = %d, want 0 for [N/A]", samples[0].powerMw)
+	if samples[0].powerMw != 40750 {
+		t.Errorf("powerMw = %d, want 40750", samples[0].powerMw)
 	}
-	if samples[0].temp != 50 {
-		t.Errorf("temp = %d, want 50", samples[0].temp)
+	if samples[1].powerMw != 900 {
+		t.Errorf("powerMw = %d, want 900", samples[1].powerMw)
+	}
+}
+
+func TestParseIxsmiMetricSentinels(t *testing.T) {
+	// Sensors a board does not expose, in the spellings CoreX releases use.
+	for _, field := range []string{"[N/A]", "[Not Supported]", "N/A", "not supported", ""} {
+		if got := parseIxsmiMetric(field); got != 0 {
+			t.Errorf("parseIxsmiMetric(%q) = %v, want 0", field, got)
+		}
+	}
+}
+
+func TestParseIxsmiMetricRejectsNonFinite(t *testing.T) {
+	// ParseFloat accepts all of these, and none survives a cast to uint.
+	for _, field := range []string{"NaN", "+Inf", "-Inf", "-1", "1e30"} {
+		if got := parseIxsmiMetric(field); got != 0 {
+			t.Errorf("parseIxsmiMetric(%q) = %v, want 0", field, got)
+		}
 	}
 }
 
@@ -78,16 +121,37 @@ func TestParseIxsmiOutputSkipsMalformedRow(t *testing.T) {
 	}
 }
 
+func TestParseIxsmiOutputRejectsOutOfRangeIndex(t *testing.T) {
+	// A negative index would hide every device behind GetDeviceCount's
+	// highest+1, and a huge one would size Reader.init's slice allocation.
+	out := []byte("-1, GPU-abc, 00000000:01:00.0, 12, 34, 50, 60\n" +
+		"128, GPU-def, 00000000:81:00.0, 12, 34, 50, 60\n" +
+		"99999999, GPU-ghi, 00000000:C1:00.0, 12, 34, 50, 60\n")
+
+	if _, err := parseIxsmiOutput(out); err == nil {
+		t.Fatal("expected out-of-range indices to leave no usable rows")
+	}
+
+	out = append(out, []byte("3, GPU-jkl, 00000000:C2:00.0, 12, 34, 50, 60\n")...)
+	samples, err := parseIxsmiOutput(out)
+	if err != nil {
+		t.Fatalf("parseIxsmiOutput returned error: %v", err)
+	}
+	if len(samples) != 1 {
+		t.Fatalf("expected only the in-range row, got %d devices", len(samples))
+	}
+	if _, ok := samples[3]; !ok {
+		t.Error("expected device 3 to survive")
+	}
+}
+
 func TestGetDeviceCountSpansHighestIndex(t *testing.T) {
 	// Device 1 dropped out of the snapshot: devices 0 and 2 must both stay
 	// reachable, so the count has to be 3 rather than the two rows parsed.
-	m := &IluvatarManager{
-		samples: map[int]iluvatarSample{
-			0: {uuid: "GPU-0"},
-			2: {uuid: "GPU-2"},
-		},
-		sampledAt: time.Now(),
-	}
+	m := newFakeManager(&fakeIxsmi{samples: map[int]iluvatarSample{
+		0: {uuid: "GPU-0"},
+		2: {uuid: "GPU-2"},
+	}})
 
 	count, err := m.GetDeviceCount()
 	if err != nil {
@@ -105,20 +169,136 @@ func TestGetDeviceCountSpansHighestIndex(t *testing.T) {
 	}
 }
 
-func TestSnapshotCachesFailure(t *testing.T) {
-	// ixsmi is not invoked here: the cached failure must be reused, otherwise
-	// every device in a collection cycle pays its own query timeout.
-	want := errors.New("ixsmi query failed")
-	m := &IluvatarManager{err: want, sampledAt: time.Now()}
+func TestSnapshotCachesFailureAndRetriesAfterTTL(t *testing.T) {
+	// Without a cached failure, every device in a collection cycle pays its
+	// own query timeout; with one that never expires, the node never recovers.
+	wantErr := errors.New("ixsmi query failed")
+	fake := &fakeIxsmi{err: wantErr}
+	m := newFakeManager(fake)
 
-	if _, err := m.snapshot(); !errors.Is(err, want) {
-		t.Fatalf("snapshot err = %v, want the cached %v", err, want)
+	for i := 0; i < 8; i++ {
+		if _, err := m.snapshot(); !errors.Is(err, wantErr) {
+			t.Fatalf("snapshot err = %v, want %v", err, wantErr)
+		}
+	}
+	if fake.calls != 1 {
+		t.Errorf("ixsmi invoked %d times within the TTL, want 1", fake.calls)
 	}
 
+	fake.advance(ixsmiCacheTTL)
+	fake.err = nil
+	fake.samples = map[int]iluvatarSample{0: {uuid: "GPU-0", temp: 42}}
+
+	samples, err := m.snapshot()
+	if err != nil {
+		t.Fatalf("snapshot did not recover after the TTL expired: %v", err)
+	}
+	if fake.calls != 2 {
+		t.Errorf("ixsmi invoked %d times, want a single retry", fake.calls)
+	}
+	if samples[0].temp != 42 {
+		t.Errorf("temp = %d, want 42", samples[0].temp)
+	}
+}
+
+func TestSnapshotServesSuccessFromCache(t *testing.T) {
+	fake := &fakeIxsmi{samples: map[int]iluvatarSample{0: {uuid: "GPU-0"}}}
+	m := newFakeManager(fake)
+
+	for i := 0; i < 5; i++ {
+		if _, err := m.snapshot(); err != nil {
+			t.Fatalf("snapshot returned error: %v", err)
+		}
+	}
+	if fake.calls != 1 {
+		t.Errorf("ixsmi invoked %d times within the TTL, want 1", fake.calls)
+	}
+}
+
+func TestIluvatarDeviceGetters(t *testing.T) {
+	fake := &fakeIxsmi{samples: map[int]iluvatarSample{
+		1: {
+			uuid:     "GPU-3953cbaf",
+			pciBusID: "00000000:81:00.0",
+			gpuUtil:  83,
+			memUtil:  96,
+			temp:     53,
+			powerMw:  90500,
+		},
+	}}
+	m := newFakeManager(fake)
+
+	device, err := m.GetDevice(1)
+	if err != nil {
+		t.Fatalf("GetDevice returned error: %v", err)
+	}
+
+	if power, err := device.GetPowerUsage(); err != nil || power != 90500 {
+		t.Errorf("GetPowerUsage() = (%d, %v), want (90500, nil)", power, err)
+	}
+	if temp, err := device.GetTemperature(); err != nil || temp != 53 {
+		t.Errorf("GetTemperature() = (%d, %v), want (53, nil)", temp, err)
+	}
+	gpuUtil, memUtil, err := device.GetUtilization()
+	if err != nil || gpuUtil != 83 || memUtil != 96 {
+		t.Errorf("GetUtilization() = (%d, %d, %v), want (83, 96, nil)", gpuUtil, memUtil, err)
+	}
+	if uuid, err := device.GetUUID(); err != nil || uuid != "GPU-3953cbaf" {
+		t.Errorf("GetUUID() = (%q, %v)", uuid, err)
+	}
+	if pci, err := device.GetPciInfo(); err != nil || pci != "00000000:81:00.0" {
+		t.Errorf("GetPciInfo() = (%q, %v)", pci, err)
+	}
+
+	// One ixsmi invocation has to serve every getter of the cycle.
+	if fake.calls != 1 {
+		t.Errorf("ixsmi invoked %d times, want 1", fake.calls)
+	}
+}
+
+func TestDescribeIxsmiExecErrorUsesStdout(t *testing.T) {
+	// ixsmi prints "Field ... is not a valid field to query." on stdout and
+	// exits 255, so an empty stderr must not swallow the only diagnostic.
+	cmd := exec.Command("sh", "-c", `echo 'Field "x" is not a valid field to query.'; exit 255`)
+	stdout, err := cmd.Output()
+	if err == nil {
+		t.Fatal("expected the helper command to fail")
+	}
+
+	got := describeIxsmiExecError(context.Background(), err, stdout)
+	if !strings.Contains(got.Error(), "not a valid field to query") {
+		t.Errorf("error = %q, want it to carry the stdout diagnostic", got)
+	}
+	if !errors.Is(got, err) {
+		t.Error("wrapping must keep the original error inspectable")
+	}
+}
+
+func TestFirstLineTruncates(t *testing.T) {
+	if got := firstLine([]byte("\n\n  hello  \nworld\n")); got != "hello" {
+		t.Errorf("firstLine = %q, want %q", got, "hello")
+	}
+	if got := firstLine(nil); got != "" {
+		t.Errorf("firstLine(nil) = %q, want empty", got)
+	}
+
+	long := strings.Repeat("x", 500)
+	if got := firstLine([]byte(long)); len(got) != 203 {
+		t.Errorf("firstLine length = %d, want 203", len(got))
+	}
+}
+
+func TestCloseClearsCache(t *testing.T) {
+	fake := &fakeIxsmi{samples: map[int]iluvatarSample{0: {uuid: "GPU-0"}}}
+	m := newFakeManager(fake)
+
+	if _, err := m.snapshot(); err != nil {
+		t.Fatalf("snapshot returned error: %v", err)
+	}
 	if err := m.Close(); err != nil {
 		t.Fatalf("Close returned error: %v", err)
 	}
-	if !m.sampledAt.IsZero() || m.err != nil {
-		t.Error("Close must clear the cached failure so the manager can be reused")
+	if !m.sampledAt.IsZero() || m.samples != nil || m.err != nil {
+		t.Error("Close must drop the cached snapshot")
 	}
 }
