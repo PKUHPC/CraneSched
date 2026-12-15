@@ -28,6 +28,7 @@ type NodeMonitor struct {
 	jobMonitor    *JobMonitor
 
 	stopCh    chan struct{}
+	stopOnce  sync.Once
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 }
@@ -93,6 +94,11 @@ func (r *NodeMonitor) collectNodeEnergy() {
 	for {
 		select {
 		case <-ticker.C:
+			select {
+			case <-r.stopCh:
+				return
+			default:
+			}
 			data := metricsCollector()
 			r.broadcastNodeData(data)
 			if dbInst := db.GetInstance(); dbInst != nil {
@@ -122,11 +128,17 @@ func (r *NodeMonitor) broadcastNodeData(data *types.NodeData) {
 	})
 }
 
-func (r *NodeMonitor) Close() {
-	r.closeOnce.Do(func() {
+func (r *NodeMonitor) requestStop() {
+	r.stopOnce.Do(func() {
 		if r.stopCh != nil {
 			close(r.stopCh)
 		}
+	})
+}
+
+func (r *NodeMonitor) Close() {
+	r.closeOnce.Do(func() {
+		r.requestStop()
 		r.wg.Wait()
 
 		if r.raplReader != nil {

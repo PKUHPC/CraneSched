@@ -7,7 +7,6 @@ package gpu
 import (
 	"errors"
 	"math"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -231,26 +230,54 @@ func TestBackendNoRetryWhenDisabled(t *testing.T) {
 }
 
 func TestBackendCancelAndCloseUnblockInFlightInit(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var created atomic.Int32
 	mgr := &stubGPUManager{
 		blockInit: make(chan struct{}),
 		initEnter: make(chan struct{}),
 		initErr:   errors.New("cancelled"),
 	}
-	backend := &Backend{newManager: func() GPUManager { return mgr }}
+	backend := &Backend{
+		newManager: func() GPUManager {
+			created.Add(1)
+			return mgr
+		},
+		now: func() time.Time { return now },
+	}
 	r := NewReaderFromBackend(backend)
 
-	var wg sync.WaitGroup
-	wg.Go(func() { r.GetMetrics() })
+	done := make(chan struct{})
+	go func() {
+		r.GetMetrics()
+		close(done)
+	}()
 
-	<-mgr.initEnter
+	select {
+	case <-mgr.initEnter:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Init did not start")
+	}
+
+	// Cancel alone must unblock the in-flight Init before Close is called.
 	backend.Cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Backend.Cancel did not unblock in-flight Init")
+	}
+	if mgr.cancelCalls.Load() == 0 {
+		t.Error("expected Cancel to invoke cancelInFlight")
+	}
+
+	// After Cancel, even past backoff, no new manager may be created.
+	now = now.Add(time.Hour)
+	r.GetMetrics()
+	if created.Load() != 1 {
+		t.Fatalf("created %d managers after Cancel, want 1", created.Load())
+	}
+
 	if err := backend.Close(); err != nil {
 		t.Fatalf("backend.Close() error: %v", err)
-	}
-	wg.Wait()
-
-	if mgr.cancelCalls.Load() == 0 {
-		t.Error("expected Cancel to abort in-flight query")
 	}
 	if mgr.closeCalls.Load() != 1 {
 		t.Errorf("mgr.Close() called %d times, want 1", mgr.closeCalls.Load())
