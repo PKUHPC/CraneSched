@@ -1,6 +1,7 @@
 package cbatch
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -166,6 +167,7 @@ func TestBuildCbatchJobMailOptions(t *testing.T) {
 		{name: "explicit_empty_mail_user_does_not_keep_script_user", directive: "#CBATCH --mail-user=team@pku.edu.cn\n", flags: []string{"--mail-user="}, wantError: "invalid --mail-user"},
 		{name: "script_empty_mail_type_rejected", directive: "#CBATCH --mail-type=\n", wantError: "invalid --mail-type"},
 		{name: "non_object_extra_attr_rejected", directive: "#CBATCH --mail-type=BEGIN\n", flags: []string{"--extra-attr=[]"}, wantError: "invalid --extra-attr: invalid JSON string"},
+		{name: "cli_null_mail_clears_script_mail_without_warning", directive: "#CBATCH --mail-type=TIME_LIMIT_90\n", flags: []string{`--extra-attr={"mail":null}`}},
 		{name: "invalid_mail_user_rejected", flags: []string{"--mail-user=中文"}, wantError: "invalid --mail-user"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -181,7 +183,18 @@ func TestBuildCbatchJobMailOptions(t *testing.T) {
 			if err := os.WriteFile(script, []byte("#!/bin/sh\n"+tc.directive+"true\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			job, err := BuildCbatchJob(cmd, []string{script}, &util.Config{})
+			rPipe, wPipe, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			origStderr := os.Stderr
+			os.Stderr = wPipe
+			job, buildErr := BuildCbatchJob(cmd, []string{script}, &util.Config{})
+			_ = wPipe.Close()
+			os.Stderr = origStderr
+			stderrBytes, _ := io.ReadAll(rPipe)
+			_ = rPipe.Close()
+			err = buildErr
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("got error %v, want %q", err, tc.wantError)
@@ -190,6 +203,9 @@ func TestBuildCbatchJobMailOptions(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "cli_null_mail_clears_script_mail_without_warning" && len(stderrBytes) != 0 {
+				t.Fatalf("expected no stale mail warning when CLI sets mail:null, got stderr=%q", string(stderrBytes))
 			}
 			if got := gjson.Get(job.ExtraAttr, "mail.type").String(); got != tc.wantMailType {
 				t.Errorf("mail.type = %q, want %q", got, tc.wantMailType)

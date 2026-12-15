@@ -276,4 +276,13 @@ func TestAmendJobExtraAttrsDeepMerge(t *testing.T) {
 	if got := AmendJobExtraAttrs(`{"mail":{"type":"END"}}`, `{"a":1}{"b":2}`); got != `{"mail":{"type":"END"}}` {
 		t.Fatalf("trailing JSON patch mutated origin to %q", got)
 	}
+	if got := AmendJobExtraAttrs("", `[]`); got != "" {
+		t.Fatalf("empty origin accepted non-object patch %q", got)
+	}
+	if got := AmendJobExtraAttrs("", `{"a":1}{"b":2}`); got != "" {
+		t.Fatalf("empty origin accepted trailing JSON patch %q", got)
+	}
+	if got := AmendJobExtraAttrs(`[]`, ""); got != "" {
+		t.Fatalf("empty patch kept non-object origin %q", got)
+	}
 }

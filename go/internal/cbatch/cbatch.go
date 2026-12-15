@@ -357,9 +357,12 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 	if err := util.CheckJobArgs(job); err != nil {
 		return nil, fmt.Errorf("invalid argument: %w", err)
 	}
-	rawMailType := util.EffectiveMailType(structExtraFromCli.MailType, structExtraFromCli.ExtraAttr)
-	if rawMailType == "" {
-		rawMailType = util.EffectiveMailType(structExtraFromScript.MailType, structExtraFromScript.ExtraAttr)
+	var rawMailType string
+	if util.EffectiveMailType("", job.ExtraAttr) != "" {
+		rawMailType = util.EffectiveMailType(structExtraFromCli.MailType, structExtraFromCli.ExtraAttr)
+		if rawMailType == "" {
+			rawMailType = util.EffectiveMailType(structExtraFromScript.MailType, structExtraFromScript.ExtraAttr)
+		}
 	}
 	util.WarnMailType(os.Stderr, "Warning: ", rawMailType)
 

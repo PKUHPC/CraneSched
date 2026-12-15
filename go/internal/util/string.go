@@ -1893,15 +1893,27 @@ func BuildNodeAliasMap(nodes []ConfigNodesList) (map[string]string, error) {
 // nested JSON objects are merged recursively.
 func AmendJobExtraAttrs(origin, new string) string {
 	if origin == "" {
-		return new
+		if _, ok := unmarshalJSONObject(new); ok {
+			return new
+		}
+		return ""
 	}
 	if new == "" {
-		return origin
+		if _, ok := unmarshalJSONObject(origin); ok {
+			return origin
+		}
+		return ""
 	}
 
 	origMap, okOrig := unmarshalJSONObject(origin)
 	patchMap, okPatch := unmarshalJSONObject(new)
-	if !okOrig || !okPatch {
+	if !okOrig {
+		if okPatch {
+			return new
+		}
+		return ""
+	}
+	if !okPatch {
 		return origin
 	}
 	mergeJSONMaps(origMap, patchMap)

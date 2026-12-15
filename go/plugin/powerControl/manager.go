@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,7 @@ type PowerManager struct {
 
 	nodesInfo      sync.Map
 	nodesInfoMutex sync.Mutex
+	jobSyncGen     map[string]uint64
 
 	ctldClient protos.CraneCtldClient
 
@@ -64,19 +66,25 @@ func NewPowerManager(config *Config) *PowerManager {
 	return manager
 }
 
+func (c *PowerManager) isExcludedNode(nodeID string) bool {
+	if c.config == nil {
+		return false
+	}
+	for _, excludeNode := range c.config.IPMI.ExcludeNodes {
+		if excludeNode == nodeID {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *PowerManager) RegisterNode(nodeID string) {
 	if _, exists := c.nodesInfo.Load(nodeID); exists {
 		log.Debugf("Node %s already registered, skip registration", nodeID)
 		return
 	}
 
-	isExcluded := false
-	for _, excludeNode := range c.config.IPMI.ExcludeNodes {
-		if excludeNode == nodeID {
-			isExcluded = true
-			break
-		}
-	}
+	isExcluded := c.isExcludedNode(nodeID)
 
 	c.nodesInfo.Store(nodeID, &NodeInfo{
 		Exclude:             isExcluded,
@@ -95,14 +103,25 @@ func (c *PowerManager) RegisterNode(nodeID string) {
 }
 
 func (c *PowerManager) SetNodeExclude(nodeID string, exclude bool) error {
+	c.nodesInfoMutex.Lock()
+	defer c.nodesInfoMutex.Unlock()
+
 	value, exists := c.nodesInfo.Load(nodeID)
 	if !exists {
 		return fmt.Errorf("node %s not found", nodeID)
 	}
 
 	info := value.(*NodeInfo)
-	info.Exclude = exclude
-	c.nodesInfo.Store(nodeID, info)
+	jobs := make(map[string]struct{}, len(info.Jobs))
+	for id := range info.Jobs {
+		jobs[id] = struct{}{}
+	}
+	c.nodesInfo.Store(nodeID, &NodeInfo{
+		Exclude:             exclude,
+		State:               info.State,
+		LastStateChangeTime: info.LastStateChangeTime,
+		Jobs:                jobs,
+	})
 
 	if exclude {
 		log.Infof("Node %s is now excluded from power management", nodeID)
@@ -141,6 +160,147 @@ func (c *PowerManager) AddJobToNode(nodeID string, jobID string) bool {
 
 func (c *PowerManager) RemoveJobFromNode(nodeID string, jobID string) bool {
 	return c.updateNodeJob(nodeID, jobID, false)
+}
+
+func (c *PowerManager) SyncJobNodes(jobID string, activeNodes []string) {
+	c.nodesInfoMutex.Lock()
+	defer c.nodesInfoMutex.Unlock()
+
+	if c.jobSyncGen == nil {
+		c.jobSyncGen = make(map[string]uint64)
+	}
+	c.jobSyncGen[jobID]++
+
+	target := make(map[string]struct{}, len(activeNodes))
+	for _, nodeID := range activeNodes {
+		target[nodeID] = struct{}{}
+	}
+
+	c.nodesInfo.Range(func(key, value interface{}) bool {
+		nodeID := key.(string)
+		if _, keep := target[nodeID]; keep {
+			return true
+		}
+		info := value.(*NodeInfo)
+		if _, has := info.Jobs[jobID]; has {
+			c.updateNodeJobLocked(nodeID, jobID, false)
+		}
+		return true
+	})
+
+	for _, nodeID := range activeNodes {
+		c.updateNodeJobLocked(nodeID, jobID, true)
+	}
+	if len(activeNodes) == 0 {
+		delete(c.jobSyncGen, jobID)
+	}
+}
+
+func (c *PowerManager) RemoveJobFromAllNodes(jobID string) {
+	c.SyncJobNodes(jobID, nil)
+}
+
+func (c *PowerManager) reconcileActiveJobs() {
+	if c.ctldClient == nil {
+		return
+	}
+
+	c.nodesInfoMutex.Lock()
+	tracked := make(map[string]map[string]struct{})
+	snapGen := make(map[string]uint64)
+	c.nodesInfo.Range(func(key, value interface{}) bool {
+		nodeID := key.(string)
+		info := value.(*NodeInfo)
+		for jobID := range info.Jobs {
+			if tracked[jobID] == nil {
+				tracked[jobID] = make(map[string]struct{})
+				snapGen[jobID] = c.jobSyncGen[jobID]
+			}
+			tracked[jobID][nodeID] = struct{}{}
+		}
+		return true
+	})
+	c.nodesInfoMutex.Unlock()
+
+	if len(tracked) == 0 {
+		return
+	}
+
+	jobIDs := make([]string, 0, len(tracked))
+	for jobID := range tracked {
+		jobIDs = append(jobIDs, jobID)
+	}
+	sort.Strings(jobIDs)
+
+	const chunkSize = 200
+	for start := 0; start < len(jobIDs); start += chunkSize {
+		end := min(start+chunkSize, len(jobIDs))
+		chunk := jobIDs[start:end]
+		selectors := make([]*protos.JobIdSelector, 0, len(chunk))
+		queried := make([]string, 0, len(chunk))
+		for _, jobID := range chunk {
+			id64, err := strconv.ParseUint(jobID, 10, 32)
+			if err != nil {
+				continue
+			}
+			selectors = append(selectors, &protos.JobIdSelector{JobId: uint32(id64)})
+			queried = append(queried, jobID)
+		}
+		if len(selectors) == 0 {
+			continue
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		reply, err := util.QueryJobsInfo(ctx, c.ctldClient, &protos.QueryJobsInfoRequest{
+			FilterJobIds:               selectors,
+			OmitSteps:                  true,
+			OptionIncludeCompletedJobs: false,
+		})
+		cancel()
+		if err != nil {
+			log.Warnf("Failed to reconcile active jobs with CraneCtld: %v", err)
+			continue
+		}
+		if reply.GetHasMore() {
+			log.Warn("Reconcile active jobs query truncated (HasMore=true); keeping tracked occupancy")
+			continue
+		}
+
+		liveNodes := make(map[string]map[string]struct{}, len(reply.JobInfoList))
+		for _, job := range reply.JobInfoList {
+			switch job.Status {
+			case protos.JobStatus_Running, protos.JobStatus_Completing, protos.JobStatus_Configuring:
+				id := strconv.FormatUint(uint64(job.JobId), 10)
+				nodes := make(map[string]struct{}, len(job.GetExecutionNode()))
+				for _, node := range job.GetExecutionNode() {
+					nodes[node] = struct{}{}
+				}
+				liveNodes[id] = nodes
+			}
+		}
+
+		c.nodesInfoMutex.Lock()
+		for _, jobID := range queried {
+			if c.jobSyncGen[jobID] != snapGen[jobID] {
+				continue
+			}
+			live := liveNodes[jobID]
+			for nodeID := range tracked[jobID] {
+				if _, stillAllocated := live[nodeID]; !stillAllocated {
+					c.updateNodeJobLocked(nodeID, jobID, false)
+				}
+			}
+			for nodeID := range live {
+				if _, alreadyTracked := tracked[jobID][nodeID]; !alreadyTracked {
+					c.updateNodeJobLocked(nodeID, jobID, true)
+				}
+			}
+			if len(live) == 0 {
+				delete(c.jobSyncGen, jobID)
+			}
+		}
+		c.nodesInfoMutex.Unlock()
+	}
 }
 
 func (c *PowerManager) GetNodesByState(states ...NodeState) []string {
@@ -213,7 +373,10 @@ func (c *PowerManager) start() (int, int, int, int) {
 func (c *PowerManager) updateNodeJob(nodeID string, jobID string, isAdd bool) bool {
 	c.nodesInfoMutex.Lock()
 	defer c.nodesInfoMutex.Unlock()
+	return c.updateNodeJobLocked(nodeID, jobID, isAdd)
+}
 
+func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bool) bool {
 	value, exists := c.nodesInfo.Load(nodeID)
 
 	if !exists {
@@ -227,23 +390,34 @@ func (c *PowerManager) updateNodeJob(nodeID string, jobID string, isAdd bool) bo
 		return false
 	}
 
-	if info.Jobs == nil {
-		info.Jobs = make(map[string]struct{})
+	jobs := make(map[string]struct{}, len(info.Jobs)+1)
+	for id := range info.Jobs {
+		jobs[id] = struct{}{}
 	}
 
 	if isAdd {
 		log.Debugf("Add job %s to node %s", jobID, nodeID)
-		info.Jobs[jobID] = struct{}{}
-		c.nodesInfo.Store(nodeID, info)
-		if len(info.Jobs) == 1 {
-			log.Debugf("Node %s has only one job, set to Active", nodeID)
+		jobs[jobID] = struct{}{}
+		c.nodesInfo.Store(nodeID, &NodeInfo{
+			Exclude:             info.Exclude,
+			State:               info.State,
+			LastStateChangeTime: info.LastStateChangeTime,
+			Jobs:                jobs,
+		})
+		if len(jobs) > 0 && info.State != Active {
+			log.Debugf("Node %s has active job, set to Active", nodeID)
 			c.updateNodeState(nodeID, Active)
 		}
 	} else {
 		log.Debugf("Remove job %s from node %s", jobID, nodeID)
-		delete(info.Jobs, jobID)
-		c.nodesInfo.Store(nodeID, info)
-		if len(info.Jobs) == 0 {
+		delete(jobs, jobID)
+		c.nodesInfo.Store(nodeID, &NodeInfo{
+			Exclude:             info.Exclude,
+			State:               info.State,
+			LastStateChangeTime: info.LastStateChangeTime,
+			Jobs:                jobs,
+		})
+		if len(jobs) == 0 && info.State != Idle {
 			c.updateNodeState(nodeID, Idle)
 		}
 	}
@@ -258,6 +432,7 @@ func (c *PowerManager) updateNodeState(nodeID string, newState NodeState) {
 		log.Warnf("Node %s not found in nodesInfo, please check the node registration", nodeID)
 
 		newInfo := &NodeInfo{
+			Exclude:             c.isExcludedNode(nodeID),
 			State:               newState,
 			LastStateChangeTime: currentTime,
 			Jobs:                make(map[string]struct{}),
@@ -276,6 +451,7 @@ func (c *PowerManager) updateNodeState(nodeID string, newState NodeState) {
 		}
 		oldState := info.State
 		newInfo := &NodeInfo{
+			Exclude:             info.Exclude,
 			State:               newState,
 			LastStateChangeTime: currentTime,
 			Jobs:                info.Jobs,
@@ -426,6 +602,7 @@ func (c *PowerManager) getPredictedActiveNodeCount() int {
 }
 
 func (c *PowerManager) makeDecision() ([]string, []string, []string, []string) {
+	c.reconcileActiveJobs()
 	currentTime := time.Now()
 
 	predictedActiveNodeCount := c.getPredictedActiveNodeCount()
