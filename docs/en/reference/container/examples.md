@@ -206,10 +206,16 @@ ccon -p CPU run -p 8080:80 nginx:latest
 Equivalent directives inside a cbatch script:
 
 ```bash
+# Host network (equivalent to: ccon run --network host --userns=false)
 #CBATCH --pod
-#CBATCH --pod-host-network       # equivalent to: ccon run --network host
-#CBATCH --pod-userns=false       # required with --pod-host-network when UserNS is enabled by default
-#CBATCH --pod-port=8080:80       # equivalent to: ccon run -p 8080:80
+#CBATCH --pod-host-network
+#CBATCH --pod-userns=false
+```
+
+```bash
+# Port mapping (default Pod network; equivalent to: ccon run -p 8080:80)
+#CBATCH --pod
+#CBATCH --pod-port=8080:80
 ```
 
 ---

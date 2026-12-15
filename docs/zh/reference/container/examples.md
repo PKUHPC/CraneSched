@@ -206,10 +206,16 @@ ccon -p CPU run -p 8080:80 nginx:latest
 cbatch 脚本中等价的指令：
 
 ```bash
+# 宿主机网络（等价于 ccon run --network host --userns=false）
 #CBATCH --pod
-#CBATCH --pod-host-network       # 等价于 ccon run --network host
-#CBATCH --pod-userns=false       # 默认开启 UserNS 时，--pod-host-network 需配合关闭 UserNS
-#CBATCH --pod-port=8080:80       # 等价于 ccon run -p 8080:80
+#CBATCH --pod-host-network
+#CBATCH --pod-userns=false
+```
+
+```bash
+# 端口映射（默认 Pod 网络；等价于 ccon run -p 8080:80）
+#CBATCH --pod
+#CBATCH --pod-port=8080:80
 ```
 
 ---

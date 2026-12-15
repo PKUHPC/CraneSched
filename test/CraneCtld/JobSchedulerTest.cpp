@@ -2,11 +2,11 @@
 // Changsha Institute for Computing and Digital Economy
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-#include <absl/cleanup/cleanup.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -840,8 +840,8 @@ TEST_F(JobSchedulerTest, ChecksCapacityWithinNodeFilters) {
   }
 }
 
-TEST_F(JobSchedulerTest,
-       PreJobSubmitCheckRejectsHostNetworkWithUsernsAndMultiTaskContainers) {
+TEST(ContainerSubmitCheckTest,
+     PreJobSubmitCheckRejectsHostNetworkWithUsernsAndMultiTaskContainers) {
   auto make_container_job =
       [](bool batch_pod, bool userns,
          crane::grpc::PodJobAdditionalMeta::NamespaceMode net_mode,
@@ -908,26 +908,9 @@ TEST_F(JobSchedulerTest,
 
   // Malformed direct gRPC payloads carrying both batch_meta and container_meta
   // must be rejected rather than bypassing the single-container-per-node limit.
-  crane::grpc::JobToCtld hybrid_req;
-  hybrid_req.set_type(crane::grpc::JobType::Container);
-  hybrid_req.set_uid(1000);
-  hybrid_req.add_gids(1000);
-  hybrid_req.set_node_num_min(1);
-  hybrid_req.set_node_num_max(1);
-  hybrid_req.set_ntasks(2);
-  hybrid_req.set_ntasks_per_node(2);
-  hybrid_req.mutable_time_limit()->set_seconds(60);
-  auto* hybrid_pod = hybrid_req.mutable_pod_meta();
-  hybrid_pod->set_userns(false);
-  hybrid_pod->set_run_as_user(1000);
-  hybrid_pod->set_run_as_group(1000);
-  hybrid_pod->mutable_namespace_()->set_network(
-      crane::grpc::PodJobAdditionalMeta::POD);
-  hybrid_req.mutable_batch_meta();
-  hybrid_req.mutable_container_meta()->mutable_image()->set_image(
-      "example.invalid/test:1");
-  auto hybrid_job = std::make_unique<Ctld::JobInCtld>();
-  hybrid_job->SetFieldsByJobToCtld(hybrid_req);
+  auto hybrid_job = make_container_job(
+      false, false, crane::grpc::PodJobAdditionalMeta::POD, 1, 2, 2);
+  hybrid_job->MutableJobToCtld()->mutable_batch_meta();
   auto hybrid_res = Ctld::JobScheduler::PreJobSubmitCheck(hybrid_job.get());
   ASSERT_FALSE(hybrid_res.has_value());
   EXPECT_NE(hybrid_res.error().find("both batch metadata and container"),
@@ -1525,7 +1508,14 @@ class AccountMetaWallTimeTest : public ::testing::Test {
   static CraneExpectedRich<CranedId> ResolveExecTarget(
       const crane::grpc::ExecInContainerStepRequest& req,
       const std::function<bool(uint32_t, const std::string&)>& has_perm) {
-    return g_job_scheduler->ResolveExecInContainerStepTarget_(req, has_perm);
+    return g_job_scheduler->ResolveContainerStepTarget_(
+        {.job_id = req.job_id(),
+         .step_id = req.step_id(),
+         .uid = req.uid(),
+         .node_name = req.node_name(),
+         .is_exec = true,
+         .has_command = req.command_size() > 0},
+        has_perm);
   }
 
   std::filesystem::path db_dir_;

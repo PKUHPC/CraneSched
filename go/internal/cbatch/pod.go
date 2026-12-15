@@ -160,10 +160,7 @@ func validatePodMeta(job *protos.JobToCtld, meta *protos.PodJobAdditionalMeta) e
 	if err := util.ValidateContainerIdentity(job.Uid, job.Gids, meta); err != nil {
 		return err
 	}
-	if meta.Userns && meta.GetNamespace().GetNetwork() == protos.PodJobAdditionalMeta_NODE {
-		return fmt.Errorf("host network mode (--pod-host-network) cannot be used with user namespaces enabled; pass --pod-userns=false to disable user namespaces")
-	}
-	return nil
+	return util.ValidatePodHostNetworkUserns(meta, "--pod-host-network", "--pod-userns")
 }
 
 func buildPodMeta(job *protos.JobToCtld, podOpts *podOptions) (*protos.PodJobAdditionalMeta, error) {

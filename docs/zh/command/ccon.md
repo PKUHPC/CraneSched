@@ -193,7 +193,7 @@ ccon [Crane 选项] run [Run 选项] IMAGE [COMMAND] [ARG...]
 
 **--network=&lt;mode&gt;**
 
-:   容器网络模式。支持 `host`（使用宿主机网络）和 `default`（默认 Pod 网络）。
+:   容器网络模式。支持 `host`（使用宿主机网络；与 `--userns` 互斥，默认开启 UserNS 时需同时指定 `--userns=false`）和 `default`（默认 Pod 网络）。
 
 **-w, --workdir=&lt;dir&gt;**
 

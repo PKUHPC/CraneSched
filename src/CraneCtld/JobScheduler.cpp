@@ -56,13 +56,6 @@ bool ViolatesContainerStepTaskLimit_(const StepInCtld& step) {
          step.ntasks > step.node_num;
 }
 
-CraneRichError MakeRichError_(CraneErrCode code, std::string description) {
-  CraneRichError err;
-  err.set_code(code);
-  err.set_description(std::move(description));
-  return err;
-}
-
 std::vector<std::string> FindNodesNotInPartition_(
     const std::unordered_set<std::string>& requested_nodes,
     const PartitionId& partition_id) {
@@ -1282,8 +1275,7 @@ std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
       const uint32_t requested_ntasks_per_node =
           job->JobToCtld().ntasks_per_node();
       if (requested_ntasks_per_node > 1 ||
-          (job->node_num_min > 0 && job->ntasks > job->node_num_min) ||
-          (job->node_num_min == 0 && job->ntasks > 1)) {
+          job->ntasks > std::max<uint32_t>(job->node_num_min, 1)) {
         return std::unexpected(
             "container jobs support at most 1 task per node; use --nodes (-N) "
             "to run across multiple nodes");
@@ -4711,207 +4703,90 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
   return reply;
 }
 
-crane::grpc::AttachContainerStepReply JobScheduler::AttachContainerStep(
-    const crane::grpc::AttachContainerStepRequest& request) {
-  crane::grpc::AttachContainerStepReply response;
-
-  CranedId target_craned_id;
-  {
-    LockGuard pending_guard(&m_pending_job_map_mtx_);
-    LockGuard running_guard(&m_running_job_map_mtx_);
-
-    job_id_t job_id = request.job_id();
-    auto pd_it = m_pending_job_map_.find(job_id);
-    if (pd_it != m_pending_job_map_.end()) {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
-      err->set_description("Job is still pending. Try again later.");
-      response.set_ok(false);
-      return response;
-    }
-
-    auto rn_it = m_running_job_map_.find(job_id);
-    if (rn_it == m_running_job_map_.end()) {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_INVALID_PARAM);
-      err->set_description("Requested job is not running.");
-      response.set_ok(false);
-      return response;
-    }
-
-    JobInCtld* job = rn_it->second.get();
-    if (!job->IsContainer()) {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_INVALID_PARAM);
-      err->set_description("Requested job is not a container job.");
-      response.set_ok(false);
-      return response;
-    }
-
-    auto* step = job->GetStep(request.step_id());
-    if (step == nullptr) {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_INVALID_PARAM);
-      err->set_description("Requested step not running, already done?");
-      response.set_ok(false);
-      return response;
-    }
-
-    if (step->type != crane::grpc::JobType::Container ||
-        !step->StepToCtld().has_container_meta() ||
-        !step->container_meta.has_value()) {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_INVALID_PARAM);
-      err->set_description("Requested step is not a container step.");
-      response.set_ok(false);
-      return response;
-    }
-
-    const auto& container_meta = step->container_meta.value();
-
-    if (step->Status() != crane::grpc::JobStatus::Running &&
-        step->Status() != crane::grpc::JobStatus::Starting) {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
-      err->set_description("Step is not running.");
-      response.set_ok(false);
-      return response;
-    }
-
-    // If tty is requested, tty must be enabled when creating the container
-    if (request.tty() && !container_meta.tty) {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_INVALID_PARAM);
-      err->set_description(
-          "TTY not enabled when creating this container step.");
-      response.set_ok(false);
-      return response;
-    }
-
-    // If stdin is requested, stdin must be enabled when creating the container
-    if (request.stdin() && !container_meta.stdin) {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_INVALID_PARAM);
-      err->set_description(
-          "STDIN not opened when creating this container step.");
-      response.set_ok(false);
-      return response;
-    }
-
-    auto result = g_account_manager->CheckIfUidHasPermOnUser(
-        request.uid(), job->Username(), false);
-    if (!result) {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_PERMISSION_USER);
-      err->set_description("Insufficient permission to attach.");
-      response.set_ok(false);
-      return response;
-    }
-
-    auto exec_nodes = step->ExecutionNodes();
-    const auto requested_node = ResolveCranedIdAlias(request.node_name());
-    if (request.node_name().empty()) {
-      if (exec_nodes.size() > 1) {
-        auto* err = response.mutable_status();
-        err->set_code(CraneErrCode::ERR_CRI_MULTIPLE_NODES);
-        err->set_description(
-            "Cannot attach to container running on multiple nodes without "
-            "target node name.");
-        response.set_ok(false);
-        return response;
-      }
-      // Set default node name to the only running node
-      target_craned_id = *exec_nodes.begin();
-    } else if (exec_nodes.contains(requested_node)) {
-      target_craned_id = requested_node;
-    } else {
-      auto* err = response.mutable_status();
-      err->set_code(CraneErrCode::ERR_INVALID_PARAM);
-      err->set_description("Requested node is not executing this step.");
-      response.set_ok(false);
-      return response;
-    }
-  }
-
-  auto stub = g_craned_keeper->GetCranedStub(target_craned_id);
-  if (stub == nullptr || stub->Invalid()) {
-    auto* err = response.mutable_status();
-    err->set_code(CraneErrCode::ERR_RPC_FAILURE);
-    err->set_description("Craned is not available.");
-    response.set_ok(false);
-    return response;
-  }
-
-  auto normalized_request = request;
-  normalized_request.set_node_name(target_craned_id);
-  return stub->AttachContainerStep(normalized_request);
-}
-
-CraneExpectedRich<CranedId> JobScheduler::ResolveExecInContainerStepTarget_(
-    const crane::grpc::ExecInContainerStepRequest& request,
+CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
+    const ContainerStepTargetQuery& query,
     const std::function<bool(uint32_t, const std::string&)>& has_perm) {
   LockGuard pending_guard(&m_pending_job_map_mtx_);
   LockGuard running_guard(&m_running_job_map_mtx_);
 
-  job_id_t job_id = request.job_id();
-  if (m_pending_job_map_.contains(job_id)) {
+  if (m_pending_job_map_.contains(query.job_id)) {
     return std::unexpected(
-        MakeRichError_(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
-                       "Job is still pending. Try again later."));
+        FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
+                      "Job is still pending. Try again later."));
   }
 
-  auto rn_it = m_running_job_map_.find(job_id);
+  auto rn_it = m_running_job_map_.find(query.job_id);
   if (rn_it == m_running_job_map_.end()) {
-    return std::unexpected(MakeRichError_(CraneErrCode::ERR_INVALID_PARAM,
-                                          "Requested job is not running."));
+    return std::unexpected(FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                                         "Requested job is not running."));
   }
 
   JobInCtld* job = rn_it->second.get();
   if (!job->IsContainer()) {
     return std::unexpected(
-        MakeRichError_(CraneErrCode::ERR_INVALID_PARAM,
-                       "Requested job is not a container job."));
+        FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                      "Requested job is not a container job."));
   }
 
-  auto* step = job->GetStep(request.step_id());
+  auto* step = job->GetStep(query.step_id);
   if (step == nullptr) {
     return std::unexpected(
-        MakeRichError_(CraneErrCode::ERR_INVALID_PARAM,
-                       "Requested step not running, already done?"));
+        FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                      "Requested step not running, already done?"));
   }
 
   if (step->type != crane::grpc::JobType::Container ||
       !step->StepToCtld().has_container_meta() ||
       !step->container_meta.has_value()) {
     return std::unexpected(
-        MakeRichError_(CraneErrCode::ERR_INVALID_PARAM,
-                       "Requested step is not a container step."));
+        FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                      "Requested step is not a container step."));
   }
 
-  if (request.command_size() == 0) {
-    return std::unexpected(MakeRichError_(CraneErrCode::ERR_INVALID_PARAM,
-                                          "Command cannot be empty."));
+  if (query.is_exec && !query.has_command) {
+    return std::unexpected(FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                                         "Command cannot be empty."));
   }
 
   if (step->Status() != crane::grpc::JobStatus::Running &&
       step->Status() != crane::grpc::JobStatus::Starting) {
-    return std::unexpected(MakeRichError_(
+    return std::unexpected(FormatRichErr(
         CraneErrCode::ERR_CRI_CONTAINER_NOT_READY, "Step is not running."));
   }
 
-  if (!has_perm(request.uid(), job->Username())) {
-    return std::unexpected(MakeRichError_(CraneErrCode::ERR_PERMISSION_USER,
-                                          "Insufficient permission to exec."));
+  if (!query.is_exec) {
+    const auto& container_meta = step->container_meta.value();
+    if (query.req_tty && !container_meta.tty) {
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                        "TTY not enabled when creating this container step."));
+    }
+    if (query.req_stdin && !container_meta.stdin) {
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                        "STDIN not opened when creating this container step."));
+    }
+  }
+
+  if (!has_perm(query.uid, job->Username())) {
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_PERMISSION_USER,
+                      query.is_exec ? "Insufficient permission to exec."
+                                    : "Insufficient permission to attach."));
   }
 
   auto exec_nodes = step->ExecutionNodes();
-  const auto requested_node = ResolveCranedIdAlias(request.node_name());
-  if (request.node_name().empty()) {
+  const auto requested_node =
+      ResolveCranedIdAlias(std::string(query.node_name));
+  if (query.node_name.empty()) {
     if (exec_nodes.size() > 1) {
-      return std::unexpected(MakeRichError_(
+      return std::unexpected(FormatRichErr(
           CraneErrCode::ERR_CRI_MULTIPLE_NODES,
-          "Cannot exec in container running on multiple nodes without "
-          "target node name."));
+          query.is_exec
+              ? "Cannot exec in container running on multiple nodes without "
+                "target node name."
+              : "Cannot attach to container running on multiple nodes without "
+                "target node name."));
     }
     return *exec_nodes.begin();
   }
@@ -4919,16 +4794,23 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveExecInContainerStepTarget_(
     return requested_node;
   }
   return std::unexpected(
-      MakeRichError_(CraneErrCode::ERR_INVALID_PARAM,
-                     "Requested node is not executing this step."));
+      FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                    "Requested node is not executing this step."));
 }
 
-crane::grpc::ExecInContainerStepReply JobScheduler::ExecInContainerStep(
-    const crane::grpc::ExecInContainerStepRequest& request) {
-  crane::grpc::ExecInContainerStepReply response;
+crane::grpc::AttachContainerStepReply JobScheduler::AttachContainerStep(
+    const crane::grpc::AttachContainerStepRequest& request) {
+  crane::grpc::AttachContainerStepReply response;
 
-  auto target = ResolveExecInContainerStepTarget_(
-      request, [](uint32_t uid, const std::string& username) {
+  auto target = ResolveContainerStepTarget_(
+      {.job_id = request.job_id(),
+       .step_id = request.step_id(),
+       .uid = request.uid(),
+       .node_name = request.node_name(),
+       .is_exec = false,
+       .req_tty = request.tty(),
+       .req_stdin = request.stdin()},
+      [](uint32_t uid, const std::string& username) {
         return g_account_manager->CheckIfUidHasPermOnUser(uid, username, false)
             .has_value();
       });
@@ -4937,19 +4819,51 @@ crane::grpc::ExecInContainerStepReply JobScheduler::ExecInContainerStep(
     response.set_ok(false);
     return response;
   }
-  const CranedId& target_craned_id = target.value();
 
-  auto stub = g_craned_keeper->GetCranedStub(target_craned_id);
+  auto stub = g_craned_keeper->GetCranedStub(*target);
   if (stub == nullptr || stub->Invalid()) {
-    auto* err = response.mutable_status();
-    err->set_code(CraneErrCode::ERR_RPC_FAILURE);
-    err->set_description("Craned is not available.");
+    *response.mutable_status() = FormatRichErr(CraneErrCode::ERR_RPC_FAILURE,
+                                               "Craned is not available.");
     response.set_ok(false);
     return response;
   }
 
   auto normalized_request = request;
-  normalized_request.set_node_name(target_craned_id);
+  normalized_request.set_node_name(*target);
+  return stub->AttachContainerStep(normalized_request);
+}
+
+crane::grpc::ExecInContainerStepReply JobScheduler::ExecInContainerStep(
+    const crane::grpc::ExecInContainerStepRequest& request) {
+  crane::grpc::ExecInContainerStepReply response;
+
+  auto target = ResolveContainerStepTarget_(
+      {.job_id = request.job_id(),
+       .step_id = request.step_id(),
+       .uid = request.uid(),
+       .node_name = request.node_name(),
+       .is_exec = true,
+       .has_command = request.command_size() > 0},
+      [](uint32_t uid, const std::string& username) {
+        return g_account_manager->CheckIfUidHasPermOnUser(uid, username, false)
+            .has_value();
+      });
+  if (!target.has_value()) {
+    *response.mutable_status() = std::move(target.error());
+    response.set_ok(false);
+    return response;
+  }
+
+  auto stub = g_craned_keeper->GetCranedStub(*target);
+  if (stub == nullptr || stub->Invalid()) {
+    *response.mutable_status() = FormatRichErr(CraneErrCode::ERR_RPC_FAILURE,
+                                               "Craned is not available.");
+    response.set_ok(false);
+    return response;
+  }
+
+  auto normalized_request = request;
+  normalized_request.set_node_name(*target);
   return stub->ExecInContainerStep(normalized_request);
 }
 

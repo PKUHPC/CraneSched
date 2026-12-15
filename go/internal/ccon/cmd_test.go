@@ -112,16 +112,13 @@ func TestExecCommandDoesNotSwallowCommandFlags(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := GetFlags()
-			oldExec := f.Exec
-			t.Cleanup(func() { f.Exec = oldExec })
-			f.Exec = ExecFlags{Transport: "spdy"}
+			execFlags := ExecFlags{Transport: "spdy"}
 
 			// Use a fresh command wired with the production flag configurator so
 			// pflag's ArgsLenAtDash resets per subtest while exercising the real
 			// SetInterspersed policy.
 			cmd := &cobra.Command{Use: ExecCmd.Use}
-			configureExecFlags(cmd.Flags(), &f.Exec)
+			configureExecFlags(cmd.Flags(), &execFlags)
 
 			if err := cmd.Flags().Parse(tt.argv); err != nil {
 				t.Fatalf("cmd.Flags().Parse(%v) unexpected error: %v", tt.argv, err)
@@ -130,8 +127,8 @@ func TestExecCommandDoesNotSwallowCommandFlags(t *testing.T) {
 			if !reflect.DeepEqual(gotArgs, tt.wantArgs) {
 				t.Fatalf("ExecCmd positional args = %v, want %v", gotArgs, tt.wantArgs)
 			}
-			if f.Exec.Interactive != tt.wantI || f.Exec.Tty != tt.wantT || f.Exec.TargetNode != tt.wantNode {
-				t.Fatalf("ExecFlags = %+v, want interactive=%t tty=%t node=%q", f.Exec, tt.wantI, tt.wantT, tt.wantNode)
+			if execFlags.Interactive != tt.wantI || execFlags.Tty != tt.wantT || execFlags.TargetNode != tt.wantNode {
+				t.Fatalf("ExecFlags = %+v, want interactive=%t tty=%t node=%q", execFlags, tt.wantI, tt.wantT, tt.wantNode)
 			}
 			if err := RootCmd.PersistentPreRunE(ExecCmd, gotArgs); err != nil {
 				t.Fatalf("PersistentPreRunE(ExecCmd, %v) unexpected error: %v", gotArgs, err)

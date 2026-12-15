@@ -1623,8 +1623,19 @@ class JobScheduler {
   friend class ArrayRequeueCancellationTest;
   friend class AccountMetaWallTimeTest;
 
-  CraneExpectedRich<CranedId> ResolveExecInContainerStepTarget_(
-      const crane::grpc::ExecInContainerStepRequest& request,
+  struct ContainerStepTargetQuery {
+    job_id_t job_id{0};
+    step_id_t step_id{0};
+    uint32_t uid{0};
+    std::string_view node_name;
+    bool is_exec{false};
+    bool has_command{false};
+    bool req_tty{false};
+    bool req_stdin{false};
+  };
+
+  CraneExpectedRich<CranedId> ResolveContainerStepTarget_(
+      const ContainerStepTargetQuery& query,
       const std::function<bool(uint32_t, const std::string&)>& has_perm);
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);

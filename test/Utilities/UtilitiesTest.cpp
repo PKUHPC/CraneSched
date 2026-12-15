@@ -660,7 +660,7 @@ TEST_F(CreateFoldersForFileExTest,
        CreatesNestedDirectoriesWithOwnerAndIsIdempotent) {
   const uid_t owner = geteuid() == 0 ? 65534 : geteuid();
   const gid_t group = geteuid() == 0 ? 65534 : getegid();
-  const auto target_file = root_ / "nested" / "1.out" / "pod_config.pb";
+  const auto target_file = root_ / "nested" / "1.out" / "1.node0.log";
 
   ASSERT_TRUE(
       util::os::CreateFoldersForFileEx(target_file, owner, group, 0700));
@@ -692,7 +692,7 @@ TEST_F(CreateFoldersForFileExTest,
       for (int iter = 0; iter < kIterations; ++iter) {
         const auto file_path = root_ / ("iter_" + std::to_string(iter)) /
                                "1.out" /
-                               ("node_" + std::to_string(tid) + ".pb");
+                               ("1.node_" + std::to_string(tid) + ".log");
         start_gate.arrive_and_wait();
         if (!util::os::CreateFoldersForFileEx(file_path, owner, group, 0700)) {
           failures.fetch_add(1, std::memory_order_relaxed);
@@ -739,7 +739,7 @@ TEST_F(CreateFoldersForFileExTest,
   const auto linked_parent = root_ / "linked_parent";
   std::filesystem::create_directory_symlink(real_parent, linked_parent);
   ASSERT_TRUE(util::os::CreateFoldersForFileEx(
-      linked_parent / "1.out" / "pod_config.pb", owner, group, 0700));
+      linked_parent / "1.out" / "1.node0.log", owner, group, 0700));
   CheckDir(real_parent / "1.out", 0700, owner, group);
 
   // Verify an existing writable workspace under a read-only ancestor succeeds
@@ -757,7 +757,7 @@ TEST_F(CreateFoldersForFileExTest,
               setuid(65534) != 0)
             _exit(2);
           bool ok_inside = util::os::CreateFoldersForFileEx(
-              work_dir / "1.out" / "pod_config.pb", 65534, 65534, 0700);
+              work_dir / "1.out" / "1.node0.log", 65534, 65534, 0700);
           bool fail_in_ro = util::os::CreateFoldersForFileEx(
               ro_parent / "new_dir" / "file", 65534, 65534, 0700);
           _exit(ok_inside && !fail_in_ro ? 0 : 1);
@@ -766,7 +766,7 @@ TEST_F(CreateFoldersForFileExTest,
     CheckDir(work_dir / "1.out", 0700, 65534, 65534);
   } else {
     EXPECT_TRUE(util::os::CreateFoldersForFileEx(
-        work_dir / "1.out" / "pod_config.pb", owner, group, 0700));
+        work_dir / "1.out" / "1.node0.log", owner, group, 0700));
     CheckDir(work_dir / "1.out", 0700, owner, group);
     EXPECT_FALSE(util::os::CreateFoldersForFileEx(
         ro_parent / "new_dir" / "file", owner, group, 0700));

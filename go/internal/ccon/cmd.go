@@ -63,14 +63,19 @@ var (
 				})
 			}
 
-			checkArgs := args
-			if (cmd == RunCmd || cmd == ExecCmd) && len(args) > 1 {
+			var checkArgs []string
+			switch {
+			case cmd == RunCmd || cmd == ExecCmd:
 				// Only args[0] (IMAGE or CONTAINER) can be a misplaced boolean
 				// flag value; args[1:] belong to the container command itself.
-				checkArgs = args[:1]
+				if len(args) > 0 {
+					checkArgs = args[:1]
+				}
+			case len(args) > 1:
+				checkArgs = args[:len(args)-1]
 			}
-			for i, arg := range checkArgs {
-				if (cmd == RunCmd || cmd == ExecCmd || i < len(args)-1) && (arg == "true" || arg == "false") {
+			for _, arg := range checkArgs {
+				if arg == "true" || arg == "false" {
 					err = util.NewCraneErr(util.ErrorCmdArg,
 						fmt.Sprintf("unexpected boolean argument '%s'; if you intended to set a boolean flag, use '--flag=%s'.", arg, arg))
 				}

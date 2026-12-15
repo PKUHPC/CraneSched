@@ -592,7 +592,7 @@ bool CreateFoldersForFileEx(const std::filesystem::path& file_path, uid_t owner,
 
       const int mkdir_errno = errno;
       std::error_code ec;
-      if (fs::is_directory(current_dir, ec) && !ec) {
+      if (fs::is_directory(current_dir, ec)) {
         continue;
       }
       if (mkdir_errno == EEXIST) {
