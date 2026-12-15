@@ -40,8 +40,6 @@ struct ArchivedStepRecord {
 struct TestArchiveCapture {
   std::unordered_map<job_id_t, ArchivedJobRecord> jobs;
   std::vector<ArchivedStepRecord> steps;
-  bool insert_jobs_ok{true};
-  bool insert_steps_ok{true};
 };
 
 TestArchiveCapture* g_test_archive_capture = nullptr;
@@ -66,7 +64,7 @@ __wrap__ZN4Ctld13MongodbClient10InsertJobsERKSt13unordered_setIPNS_9JobInCtldESt
         .exit_code = job->ExitCode(),
         .end_time_sec = job->EndTimeInUnixSecond()};
   }
-  return g_test_archive_capture->insert_jobs_ok;
+  return true;
 }
 
 extern "C" bool
@@ -89,10 +87,41 @@ __wrap__ZN4Ctld13MongodbClient11InsertStepsERKSt13unordered_setIPNS_10StepInCtld
          .status = step->Status(),
          .end_time_sec = step->RuntimeAttr().end_time().seconds()});
   }
-  return g_test_archive_capture->insert_steps_ok;
+  return true;
 }
 
 namespace Ctld {
+
+namespace {
+std::unique_ptr<MongodbClient>& SharedTestMongodbClientStorage() {
+  static std::unique_ptr<MongodbClient> client;
+  return client;
+}
+
+class SharedTestMongodbClientCleanup : public ::testing::Environment {
+ public:
+  void TearDown() override {
+    SharedTestMongodbClientStorage().reset();
+    spdlog::drop("mongodb");
+    g_runtime_status.db_logger.reset();
+  }
+};
+
+const ::testing::Environment* const kSharedTestMongodbClientEnv =
+    ::testing::AddGlobalTestEnvironment(new SharedTestMongodbClientCleanup());
+}  // namespace
+
+std::unique_ptr<MongodbClient> TakeSharedTestMongodbClient() {
+  auto& storage = SharedTestMongodbClientStorage();
+  if (!storage) {
+    storage = std::make_unique<MongodbClient>();
+  }
+  return std::move(storage);
+}
+
+void ReturnSharedTestMongodbClient(std::unique_ptr<MongodbClient> client) {
+  SharedTestMongodbClientStorage() = std::move(client);
+}
 
 TEST(SchedulerAlgoTest, PreemptionTrialMatchesCommittedNumaRelease) {
   const auto at = [](int seconds) { return absl::FromUnixSeconds(seconds); };
@@ -1415,7 +1444,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     ScopedArchiveClient()
         : old_log_level(std::exchange(g_config.CraneCtldDebugLevel, "off")) {
       g_test_archive_capture = &capture;
-      g_db_client = std::make_unique<MongodbClient>();
+      g_db_client = TakeSharedTestMongodbClient();
       g_meta_container = std::make_unique<CranedMetaContainer>();
       g_craned_keeper = std::make_unique<CranedKeeper>(1);
     }
@@ -1428,9 +1457,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       spdlog::drop("conn");
       g_runtime_status.conn_logger.reset();
       g_meta_container.reset();
-      g_db_client.reset();
-      spdlog::drop("mongodb");
-      g_runtime_status.db_logger.reset();
+      ReturnSharedTestMongodbClient(std::move(g_db_client));
       g_config.CraneCtldDebugLevel = std::move(old_log_level);
     }
   };
@@ -1445,18 +1472,23 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
   RunningJobFixture InstallRunningJobWithDaemon(
       JobScheduler& scheduler, crane::grpc::JobStatus primary_status,
       uint32_t primary_exit_code, crane::grpc::JobStatus daemon_status,
-      bool add_peer_step = false) {
+      bool add_peer_step = false, int64_t time_limit_sec = 60,
+      absl::Time deadline_time = absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
     auto job = std::make_unique<JobInCtld>();
     crane::grpc::JobToCtld submission;
     submission.set_uid(::getuid());
     submission.set_type(crane::grpc::Batch);
     submission.set_no_requeue(true);
-    submission.mutable_time_limit()->set_seconds(60);
+    submission.mutable_time_limit()->set_seconds(time_limit_sec);
+    if (deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
+      submission.mutable_deadline_time()->set_seconds(
+          ToUnixSeconds(deadline_time));
+    }
     job->SetFieldsByJobToCtld(submission);
     job->account_chain.emplace_back("test-account");
     job->SetStatus(crane::grpc::Running);
     job->SetStartTime(absl::FromUnixSeconds(1000));
-    job->SetEndTime(absl::FromUnixSeconds(1060));
+    job->SetEndTime(absl::FromUnixSeconds(1000 + time_limit_sec));
     job->SetPrimaryStepStatus(primary_status);
     job->SetPrimaryStepExitCode(primary_exit_code);
     job->AddDependent(crane::grpc::AFTER_ANY, 901);
@@ -1571,6 +1603,71 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       EXPECT_EQ(event.dependent_job_id, 901U);
       EXPECT_EQ(event.dependee_job_id, fixture.job_id);
       EXPECT_EQ(event.event_time, absl::FromUnixSeconds(1060));
+    }
+
+    // 2b. When a configured absolute deadline is earlier than the planned
+    //     time-limit end, a synthetic reconnect loss must clamp to the
+    //     deadline in both archive and dependency notifications, while a
+    //     genuine KillWait exit past the deadline still retains its exit time.
+    {
+      archive.capture.jobs.clear();
+      archive.capture.steps.clear();
+      const auto fixture = InstallRunningJobWithDaemon(
+          scheduler, crane::grpc::Invalid, 0, crane::grpc::Running,
+          /*add_peer_step=*/false, /*time_limit_sec=*/3600,
+          /*deadline_time=*/absl::FromUnixSeconds(1300));
+      google::protobuf::Timestamp reconnect_ts;
+      reconnect_ts.set_seconds(3700);
+      scheduler.StepCompletingAndStatusChangeAsync(
+          fixture.job_id, kDaemonStepId, "n1", crane::grpc::Failed,
+          ExitCode::EC_CRANED_DOWN, "Craned re-registered but step lost.",
+          reconnect_ts);
+      scheduler.CleanJobStatusChangeQueueCb_();
+      scheduler.m_rpc_worker_pool_->wait();
+
+      ASSERT_TRUE(archive.capture.jobs.contains(fixture.job_id));
+      const auto& archived = archive.capture.jobs.at(fixture.job_id);
+      EXPECT_EQ(archived.status, crane::grpc::Failed);
+      EXPECT_EQ(archived.exit_code, ExitCode::EC_CRANED_DOWN);
+      EXPECT_EQ(archived.end_time_sec, 1300);
+      ASSERT_EQ(archive.capture.steps.size(), 1U);
+      EXPECT_EQ(archive.capture.steps.back().step_id, kDaemonStepId);
+      EXPECT_EQ(archive.capture.steps.back().end_time_sec, 1300);
+
+      JobScheduler::DependencyEvent event;
+      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+      EXPECT_EQ(event.dependent_job_id, 901U);
+      EXPECT_EQ(event.dependee_job_id, fixture.job_id);
+      EXPECT_EQ(event.event_time, absl::FromUnixSeconds(1300));
+    }
+
+    {
+      archive.capture.jobs.clear();
+      archive.capture.steps.clear();
+      const auto fixture = InstallRunningJobWithDaemon(
+          scheduler, crane::grpc::Deadline, ExitCode::EC_REACHED_DEADLINE,
+          crane::grpc::Completing, /*add_peer_step=*/false,
+          /*time_limit_sec=*/3600,
+          /*deadline_time=*/absl::FromUnixSeconds(1300));
+      google::protobuf::Timestamp exit_ts;
+      exit_ts.set_seconds(1330);
+      scheduler.StepStatusChangeAsync(fixture.job_id, kDaemonStepId, "n1",
+                                      crane::grpc::Completed, 0, "", exit_ts);
+      scheduler.CleanJobStatusChangeQueueCb_();
+
+      ASSERT_TRUE(archive.capture.jobs.contains(fixture.job_id));
+      const auto& archived = archive.capture.jobs.at(fixture.job_id);
+      EXPECT_EQ(archived.status, crane::grpc::Deadline);
+      EXPECT_EQ(archived.exit_code, ExitCode::EC_REACHED_DEADLINE);
+      EXPECT_EQ(archived.end_time_sec, 1330);
+      ASSERT_EQ(archive.capture.steps.size(), 1U);
+      EXPECT_EQ(archive.capture.steps.back().end_time_sec, 1330);
+
+      JobScheduler::DependencyEvent event;
+      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+      EXPECT_EQ(event.dependent_job_id, 901U);
+      EXPECT_EQ(event.dependee_job_id, fixture.job_id);
+      EXPECT_EQ(event.event_time, absl::FromUnixSeconds(1330));
     }
 
     // 3. When a peer keeps the allocation alive after a late reconnect daemon

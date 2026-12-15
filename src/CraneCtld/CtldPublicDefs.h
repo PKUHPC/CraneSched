@@ -747,7 +747,15 @@ struct StepInCtld {
   uint32_t m_exit_code_{};
 
   bool m_held_{false};
+  struct NodeEndTimeRecord {
+    absl::Time end_time{absl::InfinitePast()};
+    bool synthetic{false};
+  };
+  absl::Time m_recovered_node_end_time_{absl::InfinitePast()};
+  std::unordered_map<CranedId, NodeEndTimeRecord> m_node_end_times_;
   absl::Time m_last_node_end_time_{absl::InfinitePast()};
+
+  void RecomputeLastNodeEndTime_();
 
  private:
   /* ------ duplicate of the fields [1] above just for convenience ----- */
@@ -836,7 +844,8 @@ struct StepInCtld {
 
   void SetEndTime(absl::Time end_time);
   absl::Time EndTime() const { return m_end_time_; }
-  void RecordNodeEndTime(absl::Time end_time);
+  bool RecordNodeEndTime(const CranedId& craned_id, absl::Time end_time,
+                         bool is_synthetic, bool allow_insert);
   [[nodiscard]] absl::Time ResolvedEndTime(absl::Time end_time) const;
 
   void SetPendingFinalStatus(crane::grpc::JobStatus pending_final_status);
@@ -910,7 +919,7 @@ struct DaemonStepInCtld : StepInCtld {
   StepStatusChange(crane::grpc::JobStatus new_status, uint32_t exit_code,
                    const std::string& reason, const CranedId& craned_id,
                    const google::protobuf::Timestamp& timestamp,
-                   StepStatusChangeContext* context);
+                   StepStatusChangeContext* context, bool is_synthetic = false);
   void RequestCleanupFromPrimaryFinish(StepStatusChangeContext* context);
 
   void RecoverFromDb(const JobInCtld& job,
@@ -957,7 +966,7 @@ struct CommonStepInCtld : StepInCtld {
       const google::protobuf::Timestamp& timestamp,
       StepStatusChangeContext* context,
       std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
-      bool mpi_failure = false);
+      bool mpi_failure = false, bool is_synthetic = false);
   void RecoverFromDb(const JobInCtld& job,
                      const crane::grpc::StepInEmbeddedDb& step_in_db) override;
   void SetFieldsOfStepInfo(

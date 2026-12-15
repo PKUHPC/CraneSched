@@ -2625,19 +2625,116 @@ TEST(CtldStepStateMachineTest,
   // Node A confirms real exit at 1030.
   EXPECT_FALSE(daemon
                    ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
-                                      "node-a", TimestampAt(1030), &ctx)
+                                      "node-a", TimestampAt(1030), &ctx,
+                                      /*is_synthetic=*/false)
                    .has_value());
   // Duplicate synthetic completion for Node A at 1050 must be ignored.
   EXPECT_FALSE(daemon
                    ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
-                                      "node-a", TimestampAt(1050), &ctx)
+                                      "node-a", TimestampAt(1050), &ctx,
+                                      /*is_synthetic=*/true)
                    .has_value());
   // Node B confirms real exit at 1040 -> resolved end time must be 1040.
   auto result = daemon->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
-                                         "", "node-b", TimestampAt(1040), &ctx);
+                                         "", "node-b", TimestampAt(1040), &ctx,
+                                         /*is_synthetic=*/false);
   ASSERT_TRUE(result.has_value());
   EXPECT_EQ(daemon->EndTime(), absl::FromUnixSeconds(1040));
   EXPECT_EQ(job.LastStepEndTime(), absl::FromUnixSeconds(1040));
+}
+
+TEST(CtldStepStateMachineTest,
+     RetriedRealExitReplacesEarlierSyntheticCompletionWhileStepIsOpen) {
+  const std::vector<CranedId> craned_ids{"node-a", "node-b"};
+
+  // Daemon step: synthetic A (1060) -> retried real A (1090) -> real B (1080)
+  // must resolve to 1090 (same as real-first order) and persist the update.
+  {
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::JobType::Batch;
+    job.SetJobId(74);
+    job.SetStartTime(absl::FromUnixSeconds(1000));
+    job.SetEndTime(absl::FromUnixSeconds(1060));
+    job.SetStatus(crane::grpc::JobStatus::Running);
+    job.SetPrimaryStepStatus(crane::grpc::JobStatus::Completed);
+    job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
+    auto* daemon = job.DaemonStep();
+    daemon->SetStartTime(absl::FromUnixSeconds(1000));
+    daemon->SetEndTime(absl::FromUnixSeconds(1060));
+    daemon->SetConfiguringNodes({});
+    daemon->SetStatus(crane::grpc::JobStatus::Completing);
+
+    Ctld::StepStatusChangeContext ctx1;
+    EXPECT_FALSE(daemon
+                     ->StepStatusChange(crane::grpc::JobStatus::Failed,
+                                        ExitCode::EC_CRANED_DOWN, "reconnect",
+                                        "node-a", TimestampAt(1060), &ctx1,
+                                        /*is_synthetic=*/true)
+                     .has_value());
+    EXPECT_EQ(daemon->RuntimeAttr().last_node_end_time().seconds(), 1060);
+
+    Ctld::StepStatusChangeContext ctx2;
+    EXPECT_FALSE(daemon
+                     ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
+                                        "", "node-a", TimestampAt(1090), &ctx2,
+                                        /*is_synthetic=*/false)
+                     .has_value());
+    EXPECT_TRUE(ctx2.rn_step_raw_ptrs.contains(daemon));
+    EXPECT_EQ(daemon->RuntimeAttr().last_node_end_time().seconds(), 1090);
+
+    Ctld::StepStatusChangeContext ctx3;
+    auto result = daemon->StepStatusChange(crane::grpc::JobStatus::Completed,
+                                           0U, "", "node-b", TimestampAt(1080),
+                                           &ctx3, /*is_synthetic=*/false);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(daemon->EndTime(), absl::FromUnixSeconds(1090));
+    EXPECT_EQ(job.LastStepEndTime(), absl::FromUnixSeconds(1090));
+  }
+
+  // Common step: synthetic A (1060) -> retried earlier real A (1030) -> real B
+  // (1040) must drop the synthetic overestimate and resolve to 1040.
+  {
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::JobType::Batch;
+    job.SetJobId(75);
+    job.SetStartTime(absl::FromUnixSeconds(1000));
+    job.SetEndTime(absl::FromUnixSeconds(1060));
+    job.SetStatus(crane::grpc::JobStatus::Running);
+    job.SetPrimaryStep(MakePrimaryStep(&job, craned_ids));
+    auto* primary = job.PrimaryStep();
+    primary->SetStartTime(absl::FromUnixSeconds(1000));
+    primary->SetEndTime(absl::FromUnixSeconds(1060));
+    primary->SetConfiguringNodes({});
+    primary->SetStatus(crane::grpc::JobStatus::Completing);
+
+    Ctld::StepStatusChangeContext ctx1;
+    EXPECT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Failed,
+                                        ExitCode::EC_CRANED_DOWN, "reconnect",
+                                        "node-a", TimestampAt(1060), &ctx1,
+                                        std::nullopt, false,
+                                        /*is_synthetic=*/true)
+                     .has_value());
+    EXPECT_EQ(primary->RuntimeAttr().last_node_end_time().seconds(), 1060);
+
+    Ctld::StepStatusChangeContext ctx2;
+    EXPECT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
+                                        "", "node-a", TimestampAt(1030), &ctx2,
+                                        std::nullopt, false,
+                                        /*is_synthetic=*/false)
+                     .has_value());
+    EXPECT_TRUE(ctx2.rn_step_raw_ptrs.contains(primary));
+    EXPECT_EQ(primary->RuntimeAttr().last_node_end_time().seconds(), 1030);
+
+    Ctld::StepStatusChangeContext ctx3;
+    auto result = primary->StepStatusChange(
+        crane::grpc::JobStatus::Completed, 0U, "", "node-b", TimestampAt(1040),
+        &ctx3, std::nullopt, false, /*is_synthetic=*/false);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(primary->EndTime(), absl::FromUnixSeconds(1040));
+    EXPECT_EQ(job.LastStepEndTime(), absl::FromUnixSeconds(1040));
+  }
 }
 
 TEST(CtldStepStateMachineTest,

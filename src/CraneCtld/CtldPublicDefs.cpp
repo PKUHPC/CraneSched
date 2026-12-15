@@ -340,14 +340,44 @@ void StepInCtld::SetEndTime(absl::Time end_time) {
   this->m_runtime_attr_.mutable_end_time()->set_nanos(0);
 }
 
-void StepInCtld::RecordNodeEndTime(absl::Time end_time) {
-  const absl::Time normalized = util::accounting::Normalize(end_time);
-  if (normalized > m_last_node_end_time_) {
-    m_last_node_end_time_ = normalized;
+void StepInCtld::RecomputeLastNodeEndTime_() {
+  absl::Time latest = m_recovered_node_end_time_;
+  for (const auto& [_, record] : m_node_end_times_) {
+    if (record.end_time > latest) {
+      latest = record.end_time;
+    }
+  }
+  m_last_node_end_time_ = latest;
+  if (m_last_node_end_time_ != absl::InfinitePast()) {
     this->m_runtime_attr_.mutable_last_node_end_time()->set_seconds(
         ToUnixSeconds(m_last_node_end_time_));
     this->m_runtime_attr_.mutable_last_node_end_time()->set_nanos(0);
+  } else {
+    this->m_runtime_attr_.clear_last_node_end_time();
   }
+}
+
+bool StepInCtld::RecordNodeEndTime(const CranedId& craned_id,
+                                   absl::Time end_time, bool is_synthetic,
+                                   bool allow_insert) {
+  const absl::Time normalized = util::accounting::Normalize(end_time);
+  auto it = m_node_end_times_.find(craned_id);
+  if (it == m_node_end_times_.end()) {
+    if (!allow_insert) {
+      return false;
+    }
+    m_node_end_times_.emplace(
+        craned_id,
+        NodeEndTimeRecord{.end_time = normalized, .synthetic = is_synthetic});
+  } else {
+    if (!it->second.synthetic || is_synthetic) {
+      return false;
+    }
+    it->second.end_time = normalized;
+    it->second.synthetic = false;
+  }
+  RecomputeLastNodeEndTime_();
+  return true;
 }
 
 absl::Time StepInCtld::ResolvedEndTime(absl::Time end_time) const {
@@ -487,11 +517,14 @@ void StepInCtld::RecoverFromDb(
   SetSubmitTime(absl::FromUnixSeconds(runtime_attr.submit_time().seconds()));
   SetStartTime(absl::FromUnixSeconds(runtime_attr.start_time().seconds()));
   SetEndTime(absl::FromUnixSeconds(runtime_attr.end_time().seconds()));
+  m_node_end_times_.clear();
+  m_recovered_node_end_time_ = absl::InfinitePast();
   m_last_node_end_time_ = absl::InfinitePast();
   if (runtime_attr.has_last_node_end_time() &&
       runtime_attr.last_node_end_time().seconds() > 0) {
-    RecordNodeEndTime(
+    m_recovered_node_end_time_ = util::accounting::Normalize(
         absl::FromUnixSeconds(runtime_attr.last_node_end_time().seconds()));
+    RecomputeLastNodeEndTime_();
   }
 
   SetPendingFinalStatus(runtime_attr.pending_final_status());
@@ -750,7 +783,8 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
                                    const std::string& reason,
                                    const CranedId& craned_id,
                                    const google::protobuf::Timestamp& timestamp,
-                                   StepStatusChangeContext* context) {
+                                   StepStatusChangeContext* context,
+                                   bool is_synthetic) {
   if (IsFinishedStepStatus(Status())) return std::nullopt;
   const bool is_ctld_prolog_event = craned_id == kCtldPrologInternalNodeIndex;
   if (!is_ctld_prolog_event && !m_execute_nodes_.contains(craned_id)) {
@@ -812,10 +846,10 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
         const bool was_running = this->RunningNodes().contains(craned_id);
         this->NodeConfiguredWithTerminal(craned_id);
-        if (was_running) {
-          this->RecordNodeEndTime(absl::FromUnixSeconds(timestamp.seconds()) +
-                                  absl::Nanoseconds(timestamp.nanos()));
-        }
+        this->RecordNodeEndTime(craned_id,
+                                absl::FromUnixSeconds(timestamp.seconds()) +
+                                    absl::Nanoseconds(timestamp.nanos()),
+                                is_synthetic, was_running);
         context->rn_step_raw_ptrs.insert(this);
       }
       break;
@@ -921,10 +955,10 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       const bool was_running = this->RunningNodes().contains(craned_id);
       this->StepOnNodeCompleting(craned_id);
       this->StepOnNodeFinish(craned_id);
-      if (was_running) {
-        this->RecordNodeEndTime(absl::FromUnixSeconds(timestamp.seconds()) +
-                                absl::Nanoseconds(timestamp.nanos()));
-      }
+      this->RecordNodeEndTime(craned_id,
+                              absl::FromUnixSeconds(timestamp.seconds()) +
+                                  absl::Nanoseconds(timestamp.nanos()),
+                              is_synthetic, was_running);
       context->rn_step_raw_ptrs.insert(this);
       if (this->AllNodesCompleting()) {
         action = DaemonStepAction::StartCleanup;
@@ -940,15 +974,16 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       // Terminal report while Completing: cleanup done on this node.
       const bool was_running = this->RunningNodes().contains(craned_id);
       this->StepOnNodeFinish(craned_id);
-      if (was_running) {
-        this->RecordNodeEndTime(absl::FromUnixSeconds(timestamp.seconds()) +
-                                absl::Nanoseconds(timestamp.nanos()));
-      }
+      const bool recorded_end_time =
+          this->RecordNodeEndTime(craned_id,
+                                  absl::FromUnixSeconds(timestamp.seconds()) +
+                                      absl::Nanoseconds(timestamp.nanos()),
+                                  is_synthetic, was_running);
       allow_release_on_terminal = true;
       if (this->AllNodesFinished()) {
         action = DaemonStepAction::ReleaseAndReturnFinalStatus;
       } else {
-        if (was_running) {
+        if (was_running || recorded_end_time) {
           context->rn_step_raw_ptrs.insert(this);
         }
         CRANE_DEBUG(
@@ -1560,7 +1595,8 @@ CommonStepInCtld::StepStatusChange(
     const std::string& reason, const CranedId& craned_id,
     const google::protobuf::Timestamp& timestamp,
     StepStatusChangeContext* context,
-    std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure) {
+    std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure,
+    bool is_synthetic) {
   if (!m_execute_nodes_.contains(craned_id)) {
     CRANE_WARN("[Step #{}.{}] Ignoring status {} from non-execution node {}.",
                job_id, this->StepId(), util::StepStatusToString(new_status),
@@ -1630,10 +1666,10 @@ CommonStepInCtld::StepStatusChange(
       }
       const bool was_running = this->RunningNodes().contains(craned_id);
       this->NodeConfiguredWithTerminal(craned_id);
-      if (was_running) {
-        this->RecordNodeEndTime(absl::FromUnixSeconds(timestamp.seconds()) +
-                                absl::Nanoseconds(timestamp.nanos()));
-      }
+      this->RecordNodeEndTime(craned_id,
+                              absl::FromUnixSeconds(timestamp.seconds()) +
+                                  absl::Nanoseconds(timestamp.nanos()),
+                              is_synthetic, was_running);
       context->rn_step_raw_ptrs.insert(this);
     } else {
       CRANE_ERROR("Invalid step status transition, current: {}, new: {}",
@@ -1732,10 +1768,10 @@ CommonStepInCtld::StepStatusChange(
         const bool was_running = this->RunningNodes().contains(craned_id);
         this->StepOnNodeCompleting(craned_id);
         this->StepOnNodeFinish(craned_id);
-        if (was_running) {
-          this->RecordNodeEndTime(absl::FromUnixSeconds(timestamp.seconds()) +
-                                  absl::Nanoseconds(timestamp.nanos()));
-        }
+        this->RecordNodeEndTime(craned_id,
+                                absl::FromUnixSeconds(timestamp.seconds()) +
+                                    absl::Nanoseconds(timestamp.nanos()),
+                                is_synthetic, was_running);
         context->rn_step_raw_ptrs.insert(this);
         step_all_completing = this->AllNodesCompleting();
         if (step_all_completing) step_finished = this->AllNodesFinished();
@@ -1750,14 +1786,15 @@ CommonStepInCtld::StepStatusChange(
         // Terminal report while Completing: cleanup done on this node.
         const bool was_running = this->RunningNodes().contains(craned_id);
         this->StepOnNodeFinish(craned_id);
-        if (was_running) {
-          this->RecordNodeEndTime(absl::FromUnixSeconds(timestamp.seconds()) +
-                                  absl::Nanoseconds(timestamp.nanos()));
-        }
+        const bool recorded_end_time =
+            this->RecordNodeEndTime(craned_id,
+                                    absl::FromUnixSeconds(timestamp.seconds()) +
+                                        absl::Nanoseconds(timestamp.nanos()),
+                                    is_synthetic, was_running);
         step_finished = this->AllNodesFinished();
         allow_release_on_terminal = true;
         if (!step_finished) {
-          if (was_running) {
+          if (was_running || recorded_end_time) {
             context->rn_step_raw_ptrs.insert(this);
           }
           CRANE_DEBUG("[Step #{}.{}] got terminal, waiting for {} more nodes.",
@@ -2225,7 +2262,6 @@ bool JobInCtld::RecoverTerminalStepOutcomes(
   const crane::grpc::RuntimeAttrOfStep* daemon = nullptr;
   bool active_peer = false;
   bool changed = false;
-  absl::Time last_finish = absl::InfinitePast();
   for (const auto& step : steps) {
     const auto& attr = step.runtime_attr();
     if (attr.requeue_count() != RequeueCount()) continue;
@@ -2239,7 +2275,6 @@ bool JobInCtld::RecoverTerminalStepOutcomes(
     const absl::Time step_end =
         absl::FromUnixSeconds(attr.end_time().seconds());
     changed |= RecordStepEndTime(step_end);
-    last_finish = std::max(last_finish, step_end);
     if (attr.step_type() == crane::grpc::DAEMON) {
       daemon = &attr;
       continue;
@@ -2262,7 +2297,7 @@ bool JobInCtld::RecoverTerminalStepOutcomes(
   // The daemon reports the allocation result if the primary never finished.
   SetStatus(primary_finished ? PrimaryStepStatus() : daemon->status());
   SetExitCode(primary_finished ? PrimaryStepExitCode() : daemon->exit_code());
-  SetEndTime(std::max(last_finish, LastStepEndTime()));
+  SetEndTime(LastStepEndTime());
   if (ShouldRequeue()) SetRequeueRequested(true);
   return true;
 }

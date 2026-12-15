@@ -717,7 +717,7 @@ class MongodbClient {
       5000;  // Maximum number of items per gRPC streaming batch
   std::shared_ptr<spdlog::logger> m_logger_;
 
-  std::shared_ptr<mongocxx::instance> m_instance_;
+  std::unique_ptr<mongocxx::instance> m_instance_;
   std::unique_ptr<mongocxx::pool> m_connect_pool_;
 
   MongoServerVersion m_mongo_server_version_{};

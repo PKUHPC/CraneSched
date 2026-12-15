@@ -6351,14 +6351,15 @@ void JobScheduler::JobStatusChangeAsyncCb_() {
 std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
 JobScheduler::JobStatusChangeArg::ApplyTo(
     CommonStepInCtld& step, StepStatusChangeContext& context,
-    const google::protobuf::Timestamp& effective_timestamp) const {
+    const google::protobuf::Timestamp* effective_timestamp) const {
   if (mpi_cancel) {
     if (step.RecordMpiCancellation()) context.rn_step_raw_ptrs.insert(&step);
     return std::nullopt;
   }
-  return step.StepStatusChange(new_status, exit_code, reason, craned_index,
-                               effective_timestamp, &context, final_status,
-                               mpi_failure);
+  return step.StepStatusChange(
+      new_status, exit_code, reason, craned_index,
+      effective_timestamp != nullptr ? *effective_timestamp : timestamp,
+      &context, final_status, mpi_failure, clamp_to_expected_end);
 }
 
 void JobScheduler::CleanJobStatusChangeQueueCb_() {
@@ -6458,16 +6459,28 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         const absl::Time event_time =
             absl::FromUnixSeconds(timestamp.seconds()) +
             absl::Nanoseconds(timestamp.nanos());
-        const absl::Time expected_end_time = job->EndTime();
-        if (expected_end_time > absl::UnixEpoch() &&
-            event_time > expected_end_time) {
-          effective_timestamp.set_seconds(ToUnixSeconds(expected_end_time));
+        absl::Time synthetic_bound = job->EndTime();
+        if (job->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec) &&
+            job->deadline_time > absl::UnixEpoch()) {
+          if (synthetic_bound <= absl::UnixEpoch() ||
+              job->deadline_time < synthetic_bound) {
+            synthetic_bound = job->deadline_time;
+          }
+        }
+        if (synthetic_bound > absl::UnixEpoch() &&
+            job->StartTime() > absl::UnixEpoch() &&
+            synthetic_bound < job->StartTime()) {
+          synthetic_bound = job->StartTime();
+        }
+        if (synthetic_bound > absl::UnixEpoch() &&
+            event_time > synthetic_bound) {
+          effective_timestamp.set_seconds(ToUnixSeconds(synthetic_bound));
           effective_timestamp.set_nanos(0);
           CRANE_DEBUG(
               "[Job #{}] Clamping synthetic step {}.{} timestamp {} to "
-              "expected end_time {}.",
+              "expected bound {}.",
               job_id, job_id, step_id, absl::FormatTime(event_time),
-              absl::FormatTime(expected_end_time));
+              absl::FormatTime(synthetic_bound));
         }
       }
 
@@ -6485,9 +6498,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
             "[Step #{}.{}] Daemon step status change received, status: {}.",
             job->JobId(), step_id, new_status);
         auto* step = job->DaemonStep();
-        job_finished_status =
-            step->StepStatusChange(new_status, exit_code, reason, craned_index,
-                                   effective_timestamp, &context);
+        job_finished_status = step->StepStatusChange(
+            new_status, exit_code, reason, craned_index, effective_timestamp,
+            &context, arg.clamp_to_expected_end);
       } else {
         CommonStepInCtld* step = job->GetStep(step_id);
         if (step == nullptr) {
@@ -6499,8 +6512,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
           continue;
         }
 
-        job_finished_status =
-            arg.ApplyTo(*step, context, effective_timestamp);
+        job_finished_status = arg.ApplyTo(*step, context, &effective_timestamp);
       }
 
       if (job_finished_status.has_value()) {
