@@ -4253,7 +4253,7 @@ CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
 
   if (need_to_be_terminated) {
     if (terminate_source == crane::grpc::TERMINATE_SOURCE_USER_CANCEL)
-      step->RecordMpiCancellation();
+      QueueMpiCancellation_(*step);
     for (CranedId const& craned_id : step->ExecutionNodes()) {
       m_cancel_job_queue_.enqueue(
           CancelRunningJobQueueElem{.job_id = step->job_id,
@@ -4296,6 +4296,8 @@ void JobScheduler::CancelRunningJobNoLock_(
     auto& meta = primary_step->ia_meta.value();
     if (!meta.has_been_cancelled_on_front_end) {
       meta.has_been_cancelled_on_front_end = true;
+      if (terminate_source == crane::grpc::TERMINATE_SOURCE_USER_CANCEL)
+        QueueMpiCancellation_(*primary_step);
       meta.cb_step_cancel({primary_step->job_id, primary_step->StepId()});
       return;
     }
@@ -4524,6 +4526,7 @@ crane::grpc::CancelJobReply JobScheduler::CancelPendingOrRunningJob(
         auto& meta = step->ia_meta.value();
         if (!meta.has_been_cancelled_on_front_end) {
           meta.has_been_cancelled_on_front_end = true;
+          QueueMpiCancellation_(*step);
           meta.cb_step_cancel({step->job_id, step_id});
         }
       } else {
@@ -6089,16 +6092,32 @@ void JobScheduler::StepStatusChangeAsync(
     crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
     google::protobuf::Timestamp timestamp,
     std::optional<crane::grpc::JobStatus> final_status) {
+  EnqueueStepStatus_({.job_id = job_id,
+                      .step_id = step_id,
+                      .exit_code = exit_code,
+                      .new_status = new_status,
+                      .craned_index = craned_index,
+                      .reason = std::move(reason),
+                      .timestamp = std::move(timestamp),
+                      .final_status = final_status});
+}
+
+void JobScheduler::QueueMpiCancellation_(const CommonStepInCtld& step) {
+  // Keep the cancellation ordered with reports already accepted from nodes.
+  // It records intent only and must not count as a node finishing.
+  if (step.Status() == crane::grpc::Running &&
+      (step.IsPmi2() || step.IsPmix()) && !step.PendingFinalStatus())
+    EnqueueStepStatus_({.job_id = step.job_id,
+                        .step_id = step.StepId(),
+                        .exit_code = ExitCode::EC_TERMINATED,
+                        .new_status = crane::grpc::Cancelled,
+                        .mpi_cancel = true});
+}
+
+void JobScheduler::EnqueueStepStatus_(JobStatusChangeArg arg) {
   {
     absl::MutexLock lock(&m_job_status_change_queue_mtx_);
-    m_job_status_change_incoming_.push_back({.job_id = job_id,
-                                             .step_id = step_id,
-                                             .exit_code = exit_code,
-                                             .new_status = new_status,
-                                             .craned_index = craned_index,
-                                             .reason = std::move(reason),
-                                             .timestamp = std::move(timestamp),
-                                             .final_status = final_status});
+    m_job_status_change_incoming_.push_back(std::move(arg));
     m_job_status_change_queue_size_.fetch_add(1, std::memory_order_relaxed);
   }
   m_job_status_change_async_handle_->send();
@@ -6346,6 +6365,17 @@ void JobScheduler::JobStatusChangeAsyncCb_() {
     m_clean_job_status_change_handle_->send();
 }
 
+std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
+JobScheduler::JobStatusChangeArg::ApplyTo(
+    CommonStepInCtld& step, StepStatusChangeContext& context) const {
+  if (mpi_cancel) {
+    if (step.RecordMpiCancellation()) context.rn_step_raw_ptrs.insert(&step);
+    return std::nullopt;
+  }
+  return step.StepStatusChange(new_status, exit_code, reason, craned_index,
+                               timestamp, &context, final_status);
+}
+
 void JobScheduler::CleanJobStatusChangeQueueCb_() {
   {
     absl::MutexLock lock(&m_job_status_change_queue_mtx_);
@@ -6424,7 +6454,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       if (new_status == crane::grpc::JobStatus::Running) {
         ++running_transition_count;
       }
-      if (IsFinishedStepStatus(new_status)) {
+      if (!arg.mpi_cancel && IsFinishedStepStatus(new_status)) {
         ++terminal_step_count;
       }
       auto iter = m_running_job_map_.find(job_id);
@@ -6465,9 +6495,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
           continue;
         }
 
-        job_finished_status =
-            step->StepStatusChange(new_status, exit_code, reason, craned_index,
-                                   timestamp, &context, arg.final_status);
+        job_finished_status = arg.ApplyTo(*step, context);
       }
 
       if (job_finished_status.has_value()) {

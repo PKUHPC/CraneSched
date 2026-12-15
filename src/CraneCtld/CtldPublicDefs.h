@@ -924,7 +924,7 @@ struct DaemonStepInCtld : StepInCtld {
 };
 
 struct CommonStepInCtld : StepInCtld {
-  void RecordMpiCancellation();
+  bool RecordMpiCancellation();
 
   /* -------- [1] Fields that are set at the submission time. ------- */
   std::string cmd_line;

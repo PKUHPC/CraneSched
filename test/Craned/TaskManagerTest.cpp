@@ -644,6 +644,24 @@ TEST_F(OomTerminationTest, OldKernelNotificationHandlesShellExitZero) {
 
 namespace {
 
+TEST(StepTermination, CancelBeforeMpiRuntimeIsCreatedHasNoProcessExitCode) {
+  StepToSupv spec;
+  spec.set_type(crane::grpc::Interactive);
+  auto* meta = spec.mutable_interactive_meta();
+  meta->set_interactive_type(crane::grpc::Crun);
+  for (const auto* protocol : {"pmi2", "pmix", ""}) {
+    SCOPED_TRACE(protocol);
+    meta->set_mpi(protocol);
+    StepInstance step(spec);
+    ASSERT_FALSE(step.mpi_runtime);
+    const auto result =
+        TerminationBeforeLaunch_(step, TaskFinalizeCause::CANCELLED_BY_USER);
+    EXPECT_EQ(result.final_status_on_termination, StepStatus::Cancelled);
+    EXPECT_EQ(result.max_exit_code,
+              meta->mpi().empty() ? 0U : ExitCode::EC_TERMINATED);
+  }
+}
+
 // Use the real StepInstance termination state with a controllable clock. This
 // catches premature SIGKILL, renewed grace periods and loss of timeout causes.
 TEST(StepTermination, BatchAndInteractiveShareGracePeriodAndPreserveCause) {

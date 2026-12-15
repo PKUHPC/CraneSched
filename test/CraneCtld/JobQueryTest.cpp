@@ -1196,15 +1196,42 @@ class CforedStreamTest : public ::testing::Test {
     return current;
   }
 
-  void CancelRunningStep() {
+  void CancelRunningStep(CommonStepInCtld* step, bool failure_first = false) {
+    step->SetStatus(crane::grpc::Running);
+    step->SetConfiguringNodes({});
+    step->SetRunningNodes({"a", "b"});
     auto loop = uvw::loop::create();
-    auto& handle = g_job_scheduler->m_cancel_job_async_handle_;
-    handle = loop->resource<uvw::async_handle>();
-    EXPECT_EQ(g_job_scheduler->TerminateRunningStep({{42, {2}}}),
+    auto& scheduler = *g_job_scheduler;
+    auto handle = loop->resource<uvw::async_handle>();
+    scheduler.m_cancel_job_async_handle_ = handle;
+    scheduler.m_job_status_change_async_handle_ = handle;
+    if (failure_first)
+      scheduler.StepStatusChangeAsync(42, 2, "b", crane::grpc::Completing,
+                                      ExitCode::EC_MPI_ERR, "failed Fence", {},
+                                      crane::grpc::Failed);
+    EXPECT_EQ(scheduler.TerminateRunningStep({{42, {2}}}),
               CraneErrCode::SUCCESS);
     handle->close();
     loop->run();
-    handle.reset();
+    scheduler.m_cancel_job_async_handle_.reset();
+    scheduler.m_job_status_change_async_handle_.reset();
+    // Apply the real queue in FIFO order without dispatching RPCs to fake
+    // nodes.
+    StepStatusChangeContext ctx;
+    decltype(scheduler.m_job_status_change_incoming_) incoming;
+    {
+      absl::MutexLock lock(&scheduler.m_job_status_change_queue_mtx_);
+      incoming.swap(scheduler.m_job_status_change_incoming_);
+      scheduler.m_job_status_change_queue_size_ = 0;
+    }
+    ASSERT_EQ(incoming.size(), failure_first ? 2U : 1U);
+    for (const auto& report : incoming) {
+      EXPECT_EQ(report.job_id, step->job_id);
+      EXPECT_EQ(report.step_id, step->StepId());
+      EXPECT_FALSE(report.ApplyTo(*step, ctx));
+    }
+    if (failure_first)
+      EXPECT_TRUE(ctx.craned_mpi_failure_steps.at("a").at(42).contains(2));
   }
 
   void PersistPartialStatus() {
@@ -1238,10 +1265,7 @@ class CforedStreamTest : public ::testing::Test {
 TEST_F(CforedStreamTest, MpiCancelPrecedesRemoteFenceFailure) {
   auto* step = InstallConfiguringStep();
   step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmi2");
-  step->SetStatus(crane::grpc::Running);
-  step->SetConfiguringNodes({});
-  step->SetRunningNodes({"a", "b"});
-  CancelRunningStep();
+  CancelRunningStep(step);
   StepStatusChangeContext ctx;
   step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_MPI_ERR,
                          "parent cancelled Fence", "b", {}, &ctx,
@@ -1255,17 +1279,26 @@ TEST_F(CforedStreamTest, MpiCancelPrecedesRemoteFenceFailure) {
   EXPECT_EQ(step->PendingFinalExitCode(), code);
 }
 
+TEST_F(CforedStreamTest, MpiCancelDistinguishesUnlaunchedNodeFromCleanExit) {
+  auto* step = InstallConfiguringStep();
+  step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmix");
+  CancelRunningStep(step);
+  StepStatusChangeContext ctx;
+  step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_TERMINATED,
+                         "before launch", "a", {}, &ctx,
+                         crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
+  step->StepStatusChange(crane::grpc::Completing, 0, "", "b", {}, &ctx,
+                         crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalExitCode(), 0);
+}
+
 TEST_F(CforedStreamTest, MpiCancelPreservesEarlierFailure) {
   auto* step = InstallConfiguringStep();
   step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmix");
-  step->SetStatus(crane::grpc::Running);
-  step->SetConfiguringNodes({});
-  step->SetRunningNodes({"a", "b"});
+  CancelRunningStep(step, true);
   StepStatusChangeContext ctx;
-  step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_MPI_ERR,
-                         "failed Fence", "b", {}, &ctx, crane::grpc::Failed);
-  EXPECT_TRUE(ctx.craned_mpi_failure_steps.at("a").at(42).contains(2));
-  CancelRunningStep();
   step->StepStatusChange(crane::grpc::Completing, 0, "", "a", {}, &ctx,
                          crane::grpc::Cancelled);
   EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);

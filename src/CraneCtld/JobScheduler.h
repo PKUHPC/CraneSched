@@ -1910,7 +1910,13 @@ class JobScheduler {
     std::string reason;
     google::protobuf::Timestamp timestamp;
     std::optional<crane::grpc::JobStatus> final_status{std::nullopt};
+    bool mpi_cancel{false};
+    std::optional<std::pair<crane::grpc::JobStatus, uint32_t>> ApplyTo(
+        CommonStepInCtld& step, StepStatusChangeContext& context) const;
   };
+
+  void QueueMpiCancellation_(const CommonStepInCtld& step);
+  void EnqueueStepStatus_(JobStatusChangeArg arg);
 
   absl::Mutex m_job_status_change_queue_mtx_;
   std::deque<JobStatusChangeArg> m_job_status_change_incoming_

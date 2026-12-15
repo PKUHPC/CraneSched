@@ -141,6 +141,19 @@ bool UsesKillWait_(TaskFinalizeCause cause) {
          cause == TaskFinalizeCause::MPI_FAILURE;
 }
 
+StepInstance::TerminationStatus TerminationBeforeLaunch_(
+    const StepInstance& step, TaskFinalizeCause cause) {
+  if (cause == TaskFinalizeCause::MPI_FAILURE)
+    return {ExitCode::EC_MPI_ERR, StepStatus::Failed, "MPI runtime failure"};
+
+  // The MPI runtime is created only after Starting. Use the step spec here
+  // so an unlaunched node cannot mask a running peer's process exit status.
+  if (cause == TaskFinalizeCause::CANCELLED_BY_USER &&
+      !step.GetStep().interactive_meta().mpi().empty())
+    return {ExitCode::EC_TERMINATED, StepStatus::Cancelled, {}};
+  return {0, StepStatus::Cancelled, {}};
+}
+
 std::chrono::seconds KillWaitDuration_(uint32_t seconds) {
   // Match Slurm's job/step termination path, including its minimum delay.
   return std::chrono::seconds{std::max(seconds, 5U)};
@@ -4611,12 +4624,7 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
       m_step_.GotNewStatus(StepStatus::Completing);
 
       auto& final_status = m_step_.final_termination_status;
-      const bool mpi_failure = elem.cause == TaskFinalizeCause::MPI_FAILURE;
-      final_status.max_exit_code = mpi_failure ? ExitCode::EC_MPI_ERR : 0U;
-      final_status.final_status_on_termination =
-          mpi_failure ? StepStatus::Failed : StepStatus::Cancelled;
-      final_status.final_reason_on_termination =
-          mpi_failure ? "MPI runtime failure" : "";
+      final_status = TerminationBeforeLaunch_(m_step_, elem.cause);
 
       if (elem.cause != TaskFinalizeCause::NORMAL) {
         g_craned_client->StepStatusChangeAsync(

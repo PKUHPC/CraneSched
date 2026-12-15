@@ -1501,12 +1501,12 @@ crane::grpc::StepToD CommonStepInCtld::GetStepToD(
   return step_to_d;
 }
 
-void CommonStepInCtld::RecordMpiCancellation() {
+bool CommonStepInCtld::RecordMpiCancellation() {
   // Cancelling one node may break another node's Fence before it receives
   // its own cancellation. Preserve whichever cause the controller saw first.
-  if (Status() == crane::grpc::Running && (IsPmi2() || IsPmix()))
-    SetPendingFinalResultIfUnset(crane::grpc::Cancelled,
-                                 ExitCode::EC_TERMINATED);
+  return Status() == crane::grpc::Running && (IsPmi2() || IsPmix()) &&
+         SetPendingFinalResultIfUnset(crane::grpc::Cancelled,
+                                      ExitCode::EC_TERMINATED);
 }
 
 std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
@@ -1771,7 +1771,8 @@ CommonStepInCtld::StepStatusChange(
             comm_step->Status() == crane::grpc::JobStatus::Completing) {
           continue;
         }
-        comm_step->RecordMpiCancellation();
+        if (comm_step->RecordMpiCancellation())
+          context->rn_step_raw_ptrs.insert(comm_step.get());
         for (const auto& node : comm_step->ExecutionNodes()) {
           context->craned_cancel_steps[node][comm_step->job_id].emplace(
               comm_step->StepId());
