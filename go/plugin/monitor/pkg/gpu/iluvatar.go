@@ -100,9 +100,11 @@ func runIxsmiQuery(parent context.Context, binary string) (map[int]deviceSample,
 	ctx, cancel := context.WithTimeout(parent, ixsmiTimeout)
 	defer cancel()
 
-	out, err := exec.CommandContext(ctx, binary,
+	cmd := exec.CommandContext(ctx, binary,
 		"--query-gpu="+ixsmiQueryFields,
-		"--format="+ixsmiQueryFormat).Output()
+		"--format="+ixsmiQueryFormat)
+	cmd.WaitDelay = 500 * time.Millisecond
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("ixsmi query failed: %w", describeIxsmiExecError(ctx, err, out))
 	}
@@ -325,11 +327,10 @@ func (m *IluvatarManager) Init() error {
 	}
 
 	if _, err := m.snapshot(); err != nil {
-		// A query can fail while the driver is still settling after boot, and
-		// Reader decides once whether a node has GPUs without ever revisiting
-		// it. Falling back to the device nodes keeps collection enabled, and
-		// the cached-failure TTL retries the query on the next poll, so the
-		// node starts reporting again as soon as ixsmi recovers.
+		// A query can fail while the driver is still settling after boot.
+		// Falling back to the device nodes keeps collection enabled immediately,
+		// and the cached-failure TTL retries on the next poll so the node starts
+		// reporting as soon as ixsmi recovers.
 		count := m.deviceNodeCount()
 		if count == 0 {
 			return err

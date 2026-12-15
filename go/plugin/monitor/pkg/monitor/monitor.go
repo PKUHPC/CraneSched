@@ -84,6 +84,12 @@ func (sm *Monitor) Close() {
 		sm.gpuBackend.Cancel()
 	}
 	if sm.NodeMonitor != nil {
+		sm.NodeMonitor.requestStop()
+	}
+	if sm.JobMonitor != nil {
+		sm.JobMonitor.cancelAll()
+	}
+	if sm.NodeMonitor != nil {
 		sm.NodeMonitor.Close()
 	}
 	if sm.JobMonitor != nil {

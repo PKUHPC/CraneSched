@@ -10,7 +10,6 @@ import (
 	"os"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -97,7 +96,16 @@ func (m *JobMonitor) newJob(jobID uint32, cgroupName string, resourceRequest Res
 
 	job := newJobWithReaders(jobID, cgroupName, m.samplePeriod, m.config, resourceRequest, cgroupReader, gpuReader)
 	job.saveJobEnergy = m.saveJobEnergy
+	job.onSelfStop = m.removeJob
 	return job, nil
+}
+
+func (m *JobMonitor) removeJob(job *Job) {
+	m.mutex.Lock()
+	if m.jobs[job.jobID] == job {
+		delete(m.jobs, job.jobID)
+	}
+	m.mutex.Unlock()
 }
 
 func (m *JobMonitor) Stop(jobID uint32) {
@@ -114,7 +122,7 @@ func (m *JobMonitor) Stop(jobID uint32) {
 	}
 }
 
-func (m *JobMonitor) Close() {
+func (m *JobMonitor) cancelAll() {
 	m.mutex.Lock()
 	m.closed = true
 	for id, job := range m.jobs {
@@ -122,9 +130,20 @@ func (m *JobMonitor) Close() {
 		delete(m.jobs, id)
 	}
 	m.mutex.Unlock()
+}
 
+func (m *JobMonitor) Close() {
+	m.cancelAll()
 	m.jobsWG.Wait()
 }
+
+type jobState uint8
+
+const (
+	jobIdle jobState = iota
+	jobRunning
+	jobStopped
+)
 
 type Job struct {
 	jobID        uint32
@@ -141,14 +160,17 @@ type Job struct {
 	cgroupReader  cgroup.CgroupReader
 	gpuReader     *gpu.Reader
 	saveJobEnergy func(*types.JobData) error
+	onSelfStop    func(*Job)
 
 	ctx          context.Context
 	cancel       context.CancelFunc
 	subscriber   *NodeDataSubscriber
 	resourceDone chan struct{}
 	done         chan struct{}
-	started      atomic.Bool
-	stopOnce     sync.Once
+	stateMu      sync.Mutex
+	state        jobState
+	wasStarted   bool
+	stoppedAt    time.Time
 }
 
 type ResourceRequest struct {
@@ -215,7 +237,13 @@ func newJobWithReaders(
 }
 
 func (t *Job) start(parentWG *sync.WaitGroup) {
-	t.started.Store(true)
+	t.stateMu.Lock()
+	if t.state != jobIdle {
+		t.stateMu.Unlock()
+		return
+	}
+	t.state = jobRunning
+	t.wasStarted = true
 	GetSubscriberManagerInstance().AddSubscriber(t.jobID, t.subscriber)
 	go t.monitorResourceUsage()
 	if parentWG != nil {
@@ -223,25 +251,38 @@ func (t *Job) start(parentWG *sync.WaitGroup) {
 	} else {
 		go t.collectData()
 	}
+	t.stateMu.Unlock()
 }
 
 func (t *Job) StartMonitor() {
 	t.start(nil)
 }
 
-func (t *Job) cancelAndUnsubscribe() {
-	t.stopOnce.Do(func() {
-		log.Infof("Stopping job monitor for job: %d", t.jobID)
-		t.cancel()
+func (t *Job) cancelAndUnsubscribe() (didStop, wasStarted bool) {
+	t.stateMu.Lock()
+	if t.state == jobStopped {
+		started := t.wasStarted
+		t.stateMu.Unlock()
+		return false, started
+	}
+	wasStarted = t.wasStarted
+	t.state = jobStopped
+	t.stoppedAt = time.Now()
+	t.stateMu.Unlock()
+
+	log.Infof("Stopping job monitor for job: %d", t.jobID)
+	t.cancel()
+	if wasStarted {
 		GetSubscriberManagerInstance().DeleteSubscriberIfMatch(t.jobID, t.subscriber)
-	})
+	}
+	return true, wasStarted
 }
 
 func (t *Job) StopMonitor() {
-	t.cancelAndUnsubscribe()
-	if t.started.Load() {
+	didStop, started := t.cancelAndUnsubscribe()
+	if started {
 		<-t.done
-	} else if t.gpuReader != nil {
+	} else if didStop && t.gpuReader != nil {
 		if err := t.gpuReader.Close(); err != nil {
 			log.Errorf("Failed to close GPU reader: %v", err)
 		}
@@ -273,15 +314,27 @@ func (t *Job) monitorResourceUsage() {
 	for {
 		select {
 		case <-ticker.C:
+			if t.ctx.Err() != nil {
+				return
+			}
 			jobStats, err := t.cgroupReader.GetCgroupStats()
 			if err != nil {
 				log.Errorf("Job %d monitor stopping, error: %v", t.jobID, err)
 				t.cancelAndUnsubscribe()
+				if t.onSelfStop != nil {
+					t.onSelfStop(t)
+				}
+				return
+			}
+			if t.ctx.Err() != nil {
 				return
 			}
 			var metrics *types.GPUMetrics
 			if t.gpuReader != nil && len(t.resourceRequest.ReqGPUs) > 0 {
 				metrics = t.gpuReader.GetBoundGpuMetrics(t.resourceRequest.ReqGPUs)
+			}
+			if t.ctx.Err() != nil {
+				return
 			}
 			if metrics == nil {
 				metrics = &types.GPUMetrics{}
@@ -329,7 +382,9 @@ func (t *Job) collectData() {
 			t.updateEnergy(data)
 		case <-t.ctx.Done():
 			<-t.resourceDone
-			t.calculateStats()
+			if !t.calculateStats() {
+				return
+			}
 			save := t.saveJobEnergy
 			if save == nil {
 				if dbInst := db.GetInstance(); dbInst != nil {
@@ -358,23 +413,28 @@ func (t *Job) updateEnergy(nodeData *types.NodeData) {
 	}
 }
 
-func (t *Job) calculateStats() {
+func (t *Job) calculateStats() bool {
 	t.dataMu.Lock()
 	defer t.dataMu.Unlock()
 
-	if t.sampleCount < 2 {
-		log.Errorf("Insufficient samples for statistics")
-		return
+	endTime := t.stoppedAt
+	if endTime.IsZero() {
+		endTime = time.Now()
+	}
+	t.data.EndTime = endTime
+	t.data.Duration = max(t.data.EndTime.Sub(t.data.StartTime), 0)
+
+	if t.sampleCount == 0 {
+		log.Warnf("No samples collected for job %d, skipping persistence", t.jobID)
+		return false
 	}
 
-	t.data.EndTime = time.Now()
-	t.data.Duration = t.data.EndTime.Sub(t.data.StartTime)
 	sampleCount := float64(t.sampleCount)
-
 	t.calculateAverages(sampleCount)
 	t.calculateEnergy()
 
 	t.logJobStats()
+	return true
 }
 
 func (t *Job) calculateAverages(sampleCount float64) {

@@ -65,6 +65,7 @@ type Backend struct {
 	manager         GPUManager
 	newManager      func() GPUManager
 	initialized     bool
+	closing         bool
 	closed          bool
 	disableRetry    bool
 	deviceCount     int
@@ -143,7 +144,7 @@ func (b *Backend) recordInitFailureLocked(err error) {
 }
 
 func (b *Backend) checkStateLocked() (mgr GPUManager, count int, ready, retryable bool) {
-	if b.closed {
+	if b.closed || b.closing {
 		return nil, 0, false, false
 	}
 	if b.initialized {
@@ -186,12 +187,12 @@ func (b *Backend) ensureInitialized() (GPUManager, int, bool) {
 	}
 
 	b.mu.Lock()
-	if err != nil || b.closed {
+	if err != nil || b.closed || b.closing {
 		shouldClose := b.manager == mgr
 		if shouldClose {
 			b.manager = nil
 		}
-		if err != nil && !b.closed {
+		if err != nil && !b.closed && !b.closing {
 			b.recordInitFailureLocked(err)
 		}
 		b.mu.Unlock()
@@ -222,10 +223,11 @@ func (b *Backend) DeviceCount() int {
 	return b.deviceCount
 }
 
-// Cancel aborts any in-flight backend query so callers can unblock polling
-// goroutines before Close releases the manager.
+// Cancel stops new initialization attempts and aborts any in-flight backend
+// query so callers can unblock polling goroutines before Close.
 func (b *Backend) Cancel() {
 	b.mu.Lock()
+	b.closing = true
 	mgr := b.manager
 	b.mu.Unlock()
 	if cm, ok := mgr.(cancellableManager); ok {
@@ -233,8 +235,8 @@ func (b *Backend) Cancel() {
 	}
 }
 
-// Close shuts down the underlying GPUManager and waits for any in-flight
-// initialization attempt to finish.
+// Close stops new initializations, cancels any in-flight query, waits for any
+// in-flight initialization to finish, and then closes the underlying GPUManager.
 func (b *Backend) Close() error {
 	b.mu.Lock()
 	if b.closed {
@@ -242,20 +244,26 @@ func (b *Backend) Close() error {
 		return nil
 	}
 	b.closed = true
-	mgr := b.manager
-	b.manager = nil
+	b.closing = true
+	inFlight := b.manager
 	b.mu.Unlock()
 
-	var closeErr error
-	if mgr != nil {
-		closeErr = mgr.Close()
+	if cm, ok := inFlight.(cancellableManager); ok {
+		cm.cancelInFlight()
 	}
 
 	b.initMu.Lock()
 	b.initMu.Unlock()
 
-	if closeErr != nil {
-		return fmt.Errorf("failed to cleanup GPU manager: %w", closeErr)
+	b.mu.Lock()
+	mgr := b.manager
+	b.manager = nil
+	b.mu.Unlock()
+
+	if mgr != nil {
+		if err := mgr.Close(); err != nil {
+			return fmt.Errorf("failed to cleanup GPU manager: %w", err)
+		}
 	}
 	return nil
 }
