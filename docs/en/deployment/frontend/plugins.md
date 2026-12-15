@@ -146,7 +146,7 @@ Access the web UI at `http://<Host IP>:8086` and complete the setup wizard. Reco
 
 ### Configuration
 
-1. **Create plugin configuration file** (e.g., `/etc/crane/monitor.yaml`, matching `etc/plugins/monitor.yaml`):
+1. **Create plugin configuration file** (e.g., `/etc/crane/monitor.yaml`, based on `etc/plugins/monitor.yaml`):
 
 ```yaml
 Monitor:
@@ -154,7 +154,6 @@ Monitor:
   LogPath: "/var/log/crane/monitor.log"
   # Supported values: nvidia, iluvatar (case-insensitive)
   GPUType: "nvidia"
-
   Enabled:
     Job: true
     Ipmi: true
@@ -162,32 +161,11 @@ Monitor:
     Rapl: true
     System: true
     Event: true
-
-# Cgroup path pattern (%j is replaced with job's cgroup path)
-Cgroup:
-  CPU: "/sys/fs/cgroup/cpuacct/%j/cpuacct.usage"
-  Memory: "/sys/fs/cgroup/memory/%j/memory.usage_in_bytes"
-  ProcList: "/sys/fs/cgroup/memory/%j/cgroup.procs"
-
-# InfluxDB Configuration
-Database:
-  Type: "influxdb"
-  Influxdb:
-    Url: "http://localhost:8086"
-    Token: "your_token"
-    Org: "your_organization"
-    NodeBucket: "your_node_bucket_name"
-    JobBucket: "your_job_bucket_name"
-    ClusterBucket: "your_cluster_bucket_name"
-    EventMeasurement: "NodeEvents"
-    ResourceMeasurement: "ResourceUsage"
-  # Sampling interval in milliseconds
-  Interval: 1000
-  # Buffer size for batch writes
-  BufferSize: 32
+# Configure Cgroup (v1 paths) and Database.Type="influxdb" / Database.Influxdb
+# following etc/plugins/monitor.yaml.
 ```
 
-**Note**: For cgroup v2, update paths accordingly. For Iluvatar CoreX nodes (`GPUType: "iluvatar"`), `monitor.so` locates `ixsmi` via `PATH` and falls back to `/usr/bin/ixsmi`, `/usr/local/bin/ixsmi`, and `/usr/local/corex/bin/ixsmi`.
+**Note**: For Iluvatar CoreX nodes (`GPUType: "iluvatar"`), `monitor.so` locates `ixsmi` via `PATH` and falls back to `/usr/bin/ixsmi`, `/usr/local/bin/ixsmi`, and `/usr/local/corex/bin/ixsmi`. Cgroup v1 paths are currently required (`cgroup v2` is not implemented yet).
 
 2. **Register plugin in plugin configuration** (`/etc/crane/plugin.yaml`):
 

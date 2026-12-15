@@ -28,6 +28,5 @@ Database:
     ClusterBucket: "your_cluster_bucket_name"
     EventMeasurement: "NodeEvents"
     ResourceMeasurement: "ResourceUsage"
-
-Interval: 1000
-BufferSize: 32
+  Interval: 1000
+  BufferSize: 32

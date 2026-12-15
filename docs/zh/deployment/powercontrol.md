@@ -241,7 +241,7 @@ Plugin:
       SamplePeriod: 60s
       # 日志输出文件路径
       LogPath: "/var/crane/craned/energy.log"
-      # GPU 类型（如节点配有 GPU，需配置此项以采集 GPU 能耗数据；可选值：nvidia、iluvatar）
+      # GPU 类型（如节点配有 GPU，需配置此项以采集 GPU 能耗数据）
       GPUType: "nvidia"
       Enabled:
         # 开启作业能耗与负载监控

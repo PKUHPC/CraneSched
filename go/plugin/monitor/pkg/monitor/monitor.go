@@ -80,6 +80,9 @@ func NewMonitor(config config.MonitorConfig) *Monitor {
 }
 
 func (sm *Monitor) Close() {
+	if sm.gpuBackend != nil {
+		sm.gpuBackend.Cancel()
+	}
 	if sm.NodeMonitor != nil {
 		sm.NodeMonitor.Close()
 	}

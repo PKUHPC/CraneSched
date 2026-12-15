@@ -27,9 +27,9 @@ type NodeMonitor struct {
 	sysLoadReader *sysload.SystemLoadReader
 	jobMonitor    *JobMonitor
 
-	stopCh   chan struct{}
-	stopOnce sync.Once
-	wg       sync.WaitGroup
+	stopCh    chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 func (r *NodeMonitor) Start() {
@@ -123,32 +123,29 @@ func (r *NodeMonitor) broadcastNodeData(data *types.NodeData) {
 }
 
 func (r *NodeMonitor) Close() {
-	r.stopOnce.Do(func() {
+	r.closeOnce.Do(func() {
 		if r.stopCh != nil {
 			close(r.stopCh)
 		}
+		r.wg.Wait()
+
+		if r.raplReader != nil {
+			if err := r.raplReader.Close(); err != nil {
+				log.Errorf("error closing RAPL reader: %v", err)
+			}
+		}
+		if r.ipmiReader != nil {
+			if err := r.ipmiReader.Close(); err != nil {
+				log.Errorf("error closing IPMI reader: %v", err)
+			}
+		}
+		if r.gpuReader != nil {
+			if err := r.gpuReader.Close(); err != nil {
+				log.Errorf("error closing GPU reader: %v", err)
+			}
+		}
+		if r.sysLoadReader != nil {
+			r.sysLoadReader.Close()
+		}
 	})
-	r.wg.Wait()
-
-	if r.raplReader != nil {
-		if err := r.raplReader.Close(); err != nil {
-			log.Errorf("error closing RAPL reader: %v", err)
-		}
-	}
-
-	if r.ipmiReader != nil {
-		if err := r.ipmiReader.Close(); err != nil {
-			log.Errorf("error closing IPMI reader: %v", err)
-		}
-	}
-
-	if r.gpuReader != nil {
-		if err := r.gpuReader.Close(); err != nil {
-			log.Errorf("error closing GPU reader: %v", err)
-		}
-	}
-
-	if r.sysLoadReader != nil {
-		r.sysLoadReader.Close()
-	}
 }

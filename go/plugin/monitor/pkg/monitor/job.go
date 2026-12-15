@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,9 +26,12 @@ type JobMonitor struct {
 	config          *config.MonitorConfig
 	gpuBackend      *gpu.Backend
 	newCgroupReader func(cgroupName string) (cgroup.CgroupReader, error)
+	saveJobEnergy   func(*types.JobData) error
 
-	jobs  map[uint32]*Job
-	mutex sync.RWMutex
+	mutex  sync.RWMutex
+	closed bool
+	jobs   map[uint32]*Job
+	jobsWG sync.WaitGroup
 }
 
 func (m *JobMonitor) Start(jobID uint32, cgroupName string, resourceRequest ResourceRequest) {
@@ -55,15 +59,21 @@ func (m *JobMonitor) Start(jobID uint32, cgroupName string, resourceRequest Reso
 	}
 
 	m.mutex.Lock()
+	if m.closed {
+		m.mutex.Unlock()
+		return
+	}
 	previous := m.jobs[jobID]
+	if previous != nil {
+		previous.cancelAndUnsubscribe()
+	}
 	m.jobs[jobID] = job
+	job.start(&m.jobsWG)
 	m.mutex.Unlock()
 
 	if previous != nil {
-		previous.StopMonitor()
+		<-previous.resourceDone
 	}
-
-	job.StartMonitor()
 }
 
 func (m *JobMonitor) newJob(jobID uint32, cgroupName string, resourceRequest ResourceRequest) (*Job, error) {
@@ -81,15 +91,13 @@ func (m *JobMonitor) newJob(jobID uint32, cgroupName string, resourceRequest Res
 	}
 
 	var gpuReader *gpu.Reader
-	if m.config.Enabled.GPU && len(resourceRequest.ReqGPUs) > 0 {
-		if m.gpuBackend != nil {
-			gpuReader = gpu.NewReaderFromBackend(m.gpuBackend)
-		} else {
-			gpuReader = gpu.NewGPUReader(m.config.GPUType)
-		}
+	if m.config.Enabled.GPU && len(resourceRequest.ReqGPUs) > 0 && m.gpuBackend != nil {
+		gpuReader = gpu.NewReaderFromBackend(m.gpuBackend)
 	}
 
-	return newJobWithReaders(jobID, cgroupName, m.config, resourceRequest, cgroupReader, gpuReader), nil
+	job := newJobWithReaders(jobID, cgroupName, m.samplePeriod, m.config, resourceRequest, cgroupReader, gpuReader)
+	job.saveJobEnergy = m.saveJobEnergy
+	return job, nil
 }
 
 func (m *JobMonitor) Stop(jobID uint32) {
@@ -97,32 +105,32 @@ func (m *JobMonitor) Stop(jobID uint32) {
 	job, exists := m.jobs[jobID]
 	if exists {
 		delete(m.jobs, jobID)
+		job.cancelAndUnsubscribe()
 	}
 	m.mutex.Unlock()
 
 	if exists {
-		job.StopMonitor()
+		<-job.resourceDone
 	}
 }
 
 func (m *JobMonitor) Close() {
 	m.mutex.Lock()
-	jobs := make([]*Job, 0, len(m.jobs))
+	m.closed = true
 	for id, job := range m.jobs {
-		jobs = append(jobs, job)
+		job.cancelAndUnsubscribe()
 		delete(m.jobs, id)
 	}
 	m.mutex.Unlock()
 
-	for _, job := range jobs {
-		job.StopMonitor()
-	}
+	m.jobsWG.Wait()
 }
 
 type Job struct {
-	jobID      uint32
-	cgroupName string
-	config     *config.MonitorConfig
+	jobID        uint32
+	cgroupName   string
+	samplePeriod time.Duration
+	config       *config.MonitorConfig
 
 	resourceRequest ResourceRequest
 
@@ -130,17 +138,17 @@ type Job struct {
 	dataMu      sync.Mutex
 	sampleCount int
 
-	cgroupReader cgroup.CgroupReader
-	gpuReader    *gpu.Reader
+	cgroupReader  cgroup.CgroupReader
+	gpuReader     *gpu.Reader
+	saveJobEnergy func(*types.JobData) error
 
 	ctx          context.Context
 	cancel       context.CancelFunc
 	subscriber   *NodeDataSubscriber
 	resourceDone chan struct{}
-	startOnce    sync.Once
+	done         chan struct{}
+	started      atomic.Bool
 	stopOnce     sync.Once
-	closeOnce    sync.Once
-	wg           sync.WaitGroup
 }
 
 type ResourceRequest struct {
@@ -157,24 +165,24 @@ func getNodeID() string {
 	return hostname
 }
 
-func NewJob(jobID uint32, cgroupName string, config *config.MonitorConfig, resourceRequest ResourceRequest) (*Job, error) {
+func NewJob(jobID uint32, cgroupName string, cfg *config.MonitorConfig, resourceRequest ResourceRequest) (*Job, error) {
 	cgroupReader, err := cgroup.NewCgroupReader(cgroup.V1, cgroupName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create cgroup reader: %w", err)
 	}
-
 	var gpuReader *gpu.Reader
-	if config.Enabled.GPU && len(resourceRequest.ReqGPUs) > 0 {
-		gpuReader = gpu.NewGPUReader(config.GPUType)
+	if cfg.Enabled.GPU && len(resourceRequest.ReqGPUs) > 0 {
+		gpuReader = gpu.NewGPUReader(cfg.GPUType)
 	}
-
-	return newJobWithReaders(jobID, cgroupName, config, resourceRequest, cgroupReader, gpuReader), nil
+	samplePeriod, _ := time.ParseDuration(cfg.SamplePeriod)
+	return newJobWithReaders(jobID, cgroupName, samplePeriod, cfg, resourceRequest, cgroupReader, gpuReader), nil
 }
 
 func newJobWithReaders(
 	jobID uint32,
 	cgroupName string,
-	config *config.MonitorConfig,
+	samplePeriod time.Duration,
+	cfg *config.MonitorConfig,
 	resourceRequest ResourceRequest,
 	cgroupReader cgroup.CgroupReader,
 	gpuReader *gpu.Reader,
@@ -185,7 +193,8 @@ func newJobWithReaders(
 	return &Job{
 		jobID:           jobID,
 		cgroupName:      cgroupName,
-		config:          config,
+		samplePeriod:    samplePeriod,
+		config:          cfg,
 		resourceRequest: resourceRequest,
 		ctx:             ctx,
 		cancel:          cancel,
@@ -194,6 +203,7 @@ func newJobWithReaders(
 			StartTime: startTime,
 		},
 		resourceDone: make(chan struct{}),
+		done:         make(chan struct{}),
 		data: &types.JobData{
 			JobID:     jobID,
 			NodeID:    getNodeID(),
@@ -204,46 +214,58 @@ func newJobWithReaders(
 	}
 }
 
-func (t *Job) StartMonitor() {
-	t.startOnce.Do(func() {
-		GetSubscriberManagerInstance().AddSubscriber(t.jobID, t.subscriber)
-		t.wg.Go(t.monitorResourceUsage)
-		t.wg.Go(t.collectData)
-	})
+func (t *Job) start(parentWG *sync.WaitGroup) {
+	t.started.Store(true)
+	GetSubscriberManagerInstance().AddSubscriber(t.jobID, t.subscriber)
+	go t.monitorResourceUsage()
+	if parentWG != nil {
+		parentWG.Go(t.collectData)
+	} else {
+		go t.collectData()
+	}
 }
 
-func (t *Job) requestStop() {
+func (t *Job) StartMonitor() {
+	t.start(nil)
+}
+
+func (t *Job) cancelAndUnsubscribe() {
 	t.stopOnce.Do(func() {
 		log.Infof("Stopping job monitor for job: %d", t.jobID)
 		t.cancel()
-		GetSubscriberManagerInstance().DeleteSubscriber(t.jobID)
+		GetSubscriberManagerInstance().DeleteSubscriberIfMatch(t.jobID, t.subscriber)
 	})
 }
 
-func (t *Job) closeReaders() {
-	t.closeOnce.Do(func() {
+func (t *Job) StopMonitor() {
+	t.cancelAndUnsubscribe()
+	if t.started.Load() {
+		<-t.done
+	} else if t.gpuReader != nil {
+		if err := t.gpuReader.Close(); err != nil {
+			log.Errorf("Failed to close GPU reader: %v", err)
+		}
+	}
+}
+
+func (t *Job) monitorResourceUsage() {
+	defer close(t.resourceDone)
+	defer func() {
 		if t.gpuReader != nil {
 			if err := t.gpuReader.Close(); err != nil {
 				log.Errorf("Failed to close GPU reader: %v", err)
 			}
 		}
-	})
-}
+	}()
 
-func (t *Job) StopMonitor() {
-	t.requestStop()
-	t.wg.Wait()
-	t.closeReaders()
-}
-
-func (t *Job) monitorResourceUsage() {
-	defer close(t.resourceDone)
-	defer t.closeReaders()
-
-	samplePeriod, err := time.ParseDuration(t.config.SamplePeriod)
-	if err != nil {
-		log.Errorf("failed to parse sample period: %v", err)
-		return
+	samplePeriod := t.samplePeriod
+	if samplePeriod <= 0 {
+		var err error
+		samplePeriod, err = time.ParseDuration(t.config.SamplePeriod)
+		if err != nil {
+			log.Errorf("failed to parse sample period: %v", err)
+			return
+		}
 	}
 	ticker := time.NewTicker(samplePeriod)
 	defer ticker.Stop()
@@ -254,7 +276,7 @@ func (t *Job) monitorResourceUsage() {
 			jobStats, err := t.cgroupReader.GetCgroupStats()
 			if err != nil {
 				log.Errorf("Job %d monitor stopping, error: %v", t.jobID, err)
-				t.requestStop()
+				t.cancelAndUnsubscribe()
 				return
 			}
 			var metrics *types.GPUMetrics
@@ -299,20 +321,23 @@ func (t *Job) updateJobStats(stats *types.CgroupStats, metrics *types.GPUMetrics
 }
 
 func (t *Job) collectData() {
-	subCh := t.subscriber.Ch
+	defer close(t.done)
+
 	for {
 		select {
-		case data, ok := <-subCh:
-			if !ok {
-				subCh = nil
-				continue
-			}
+		case data := <-t.subscriber.Ch:
 			t.updateEnergy(data)
 		case <-t.ctx.Done():
 			<-t.resourceDone
 			t.calculateStats()
-			if dbInst := db.GetInstance(); dbInst != nil {
-				if err := dbInst.SaveJobEnergy(t.data); err != nil {
+			save := t.saveJobEnergy
+			if save == nil {
+				if dbInst := db.GetInstance(); dbInst != nil {
+					save = dbInst.SaveJobEnergy
+				}
+			}
+			if save != nil {
+				if err := save(t.data); err != nil {
 					log.Errorf("Error saving job energy data: %v", err)
 				}
 			}

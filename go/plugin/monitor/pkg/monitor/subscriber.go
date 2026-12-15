@@ -40,13 +40,10 @@ func (r *SubscriberManager) DeleteSubscriber(jobID uint32) {
 	r.subscribers.Delete(jobID)
 }
 
+func (r *SubscriberManager) DeleteSubscriberIfMatch(jobID uint32, subscriber *NodeDataSubscriber) {
+	r.subscribers.CompareAndDelete(jobID, subscriber)
+}
+
 func (r *SubscriberManager) Close() {
-	r.subscribers.Range(func(key, _ any) bool {
-		if value, loaded := r.subscribers.LoadAndDelete(key); loaded {
-			if sub, ok := value.(*NodeDataSubscriber); ok {
-				close(sub.Ch)
-			}
-		}
-		return true
-	})
+	r.subscribers.Clear()
 }
