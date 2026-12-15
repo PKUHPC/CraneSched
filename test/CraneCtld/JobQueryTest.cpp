@@ -1134,6 +1134,10 @@ class CforedStreamTest : public ::testing::Test {
     g_job_scheduler->m_running_job_map_.emplace(job->JobId(), std::move(job));
   }
 
+  void RestoreSteps(JobInCtld& job) {
+    g_job_scheduler->RestoreStepServices_(job, controller_);
+  }
+
   void InvalidateWriter() {
     controller_.GetStreamProxy("login")->WithWriter(
         [](CforedStreamWriter& writer) { writer.Invalidate(); });
@@ -1219,6 +1223,52 @@ class CforedStreamTest : public ::testing::Test {
   std::unique_ptr<grpc::Server> server_;
   std::unique_ptr<crane::grpc::CraneCtldForInternal::Stub> stub_;
 };
+
+TEST_F(CforedStreamTest, RestoresRendezvousBeforeMpiStepLaunch) {
+  JobInCtld job;
+  job.SetJobId(42);
+  job.type = crane::grpc::Batch;
+  for (const auto& [id, protocol] :
+       {std::pair{2, "pmi2"}, std::pair{3, "pmix"}}) {
+    crane::grpc::StepInEmbeddedDb record;
+    auto* spec = record.mutable_step_to_ctld();
+    spec->set_job_id(42);
+    spec->set_type(crane::grpc::Interactive);
+    spec->mutable_interactive_meta()->set_interactive_type(crane::grpc::Crun);
+    spec->mutable_interactive_meta()->set_mpi(protocol);
+    spec->mutable_interactive_meta()->set_cfored_name("login");
+    auto* attr = record.mutable_runtime_attr();
+    attr->set_step_id(id);
+    attr->set_step_type(crane::grpc::COMMON);
+    attr->set_status(crane::grpc::Configuring);
+    attr->set_pending_final_status(crane::grpc::Invalid);
+    attr->add_craned_ids("a");
+    attr->add_craned_ids("b");
+    auto step = std::make_unique<CommonStepInCtld>();
+    step->RecoverFromDb(job, record);
+    job.AddStep(std::move(step));
+  }
+  RestoreSteps(job);
+  auto& endpoints = g_job_scheduler->GetMpiEndpointsMap();
+  for (int id : {2, 3}) {
+    crane::grpc::mpi::BroadcastMpiEndpointRequest report;
+    report.set_job_id(42);
+    report.set_step_id(id);
+    report.set_protocol(id == 2 ? crane::grpc::mpi::PROTOCOL_PMI
+                                : crane::grpc::mpi::PROTOCOL_PMIX);
+    report.add_craned_ids("a");
+    report.add_craned_ids("b");
+    report.mutable_endpoint()->set_address("1234");
+    ASSERT_TRUE(endpoints.modify_if({42, id}, [&](auto& entry) {
+      report.mutable_endpoint()->set_craned_id("a");
+      ASSERT_TRUE(entry.second.Accept(report));
+      report.mutable_endpoint()->set_craned_id("b");
+      auto result = entry.second.Accept(report);
+      ASSERT_TRUE(result && *result);
+      EXPECT_EQ((**result).endpoints_size(), 2);
+    }));
+  }
+}
 
 TEST_F(CforedStreamTest, CompletionWaitsForOlderStatusWrite) {
   auto* step = InstallConfiguringStep();

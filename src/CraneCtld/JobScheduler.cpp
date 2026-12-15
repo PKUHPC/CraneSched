@@ -927,10 +927,7 @@ bool JobScheduler::Init() {
   }
 
   for (auto& [job_id, job] : recovered_running_jobs) {
-    if (auto* primary = job->PrimaryStep(); primary != nullptr)
-      g_ctld_server->RestoreInteractiveStep(primary);
-    for (auto& [step_id, step] : job->Steps())
-      g_ctld_server->RestoreInteractiveStep(step.get());
+    RestoreStepServices_(*job, *g_ctld_server);
     PutRecoveredJobIntoRunningQueueLock_(std::move(job));
   }
 
@@ -10324,6 +10321,18 @@ double MultiFactorPriority::CalculatePriority_(PdJobInScheduler* job,
       g_config.PriorityConfig.WeightQoS * qos_factor;
 
   return priority;
+}
+
+void JobScheduler::RestoreStepServices_(JobInCtld& job,
+                                        CtldServer& controller) {
+  auto restore = [this, &controller](CommonStepInCtld* step) {
+    // Configuring steps may still launch after the last Starting report.
+    if (step->Status() == crane::grpc::Configuring)
+      RegisterMpiEndpoints_(*step);
+    controller.RestoreInteractiveStep(step);
+  };
+  if (auto* primary = job.PrimaryStep()) restore(primary);
+  for (auto& [id, step] : job.Steps()) restore(step.get());
 }
 
 void JobScheduler::RegisterMpiEndpoints_(const StepInCtld& step) {

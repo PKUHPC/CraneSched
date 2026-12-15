@@ -1293,6 +1293,7 @@ class SchedulerAlgo {
   absl::flat_hash_set<job_id_t> m_preempting_set_;
 };
 
+class CtldServer;
 class JobScheduler {
   using JobInEmbeddedDb = crane::grpc::JobInEmbeddedDb;
 
@@ -1608,6 +1609,7 @@ class JobScheduler {
 
  private:
   JobInCtld* FindLiveJobNoLock_(job_id_t id);
+  void RestoreStepServices_(JobInCtld& job, CtldServer& controller);
   void RegisterMpiEndpoints_(const StepInCtld& step);
   using QueryJobSteps =
       std::unordered_map<job_id_t, std::unordered_set<step_id_t>>;
