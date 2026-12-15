@@ -155,9 +155,9 @@ grpc::ServerUnaryReactor* PmixGrpcServiceImpl::PmixDModexRequest(
   snprintf(proc.nspace, sizeof(proc.nspace), "%s", nspace_str.c_str());
   proc.rank = request->pmix_proc().rank();
 
-  m_modex_manager_->HandleRequest(request->seq_num(), request->craned_id(),
-                                  proc, request->local_namespace());
-
+  response->set_ok(m_modex_manager_->HandleRequest(request->seq_num(),
+                                                   request->craned_id(), proc,
+                                                   request->local_namespace()));
   reactor->Finish(Status::OK);
   return reactor;
 }
@@ -177,6 +177,7 @@ grpc::ServerUnaryReactor* PmixGrpcServiceImpl::PmixDModexResponse(
   m_modex_manager_->HandleResponse(request->seq_num(), request->craned_id(),
                                    request->data(), request->status());
 
+  response->set_ok(true);
   reactor->Finish(Status::OK);
   return reactor;
 }

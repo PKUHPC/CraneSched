@@ -154,6 +154,7 @@ bool PmixServer::Init(const Config& config, const crane::grpc::StepToD& step) {
   });
 
   if (!JobSet_()) goto err_thread;
+  m_modex_manager_->Activate();
 
   CRANE_INFO("Launch the PMIx server, dir: {}, version {}.{}.{}",
              m_step_info_.server_tmpdir, PMIX_VERSION_MAJOR, PMIX_VERSION_MINOR,
@@ -187,7 +188,7 @@ bool PmixServer::ConnInit_(const Config& config) {
 
   if (m_step_info_.pmix_direct_conn_ucx == "true") {
 #  ifdef HAVE_UCX
-    m_pmix_client_ = std::make_unique<PmixUcxClient>(m_step_info_.node_num);
+    m_pmix_client_ = std::make_unique<PmixUcxClient>(m_step_info_);
     CRANE_TRACE(
         "Using UCX for PMIx communication as CranePmixDirectConnUcx is set to "
         "true.");
@@ -198,8 +199,7 @@ bool PmixServer::ConnInit_(const Config& config) {
     return false;
 #  endif
   } else {
-    m_pmix_client_ =
-        std::make_unique<PmixGrpcClient>(m_step_info_.node_num, config);
+    m_pmix_client_ = std::make_unique<PmixGrpcClient>(m_step_info_, config);
     CRANE_TRACE("Using gRPC for PMIx communication as default.");
   }
 
@@ -229,15 +229,13 @@ bool PmixServer::ConnInit_(const Config& config) {
   m_published_client_.store(m_pmix_client_.get(), std::memory_order_release);
   if (!m_pmix_async_server_->Init(config)) return false;
 
-  // Ensure all peer stubs are ready before proceeding.
-  if (!m_pmix_client_->WaitAllStubReady()) {
-    CRANE_ERROR(
-        "Not all PMIx stubs are ready after waiting, node_num={}, "
-        "channel_count={}",
-        m_step_info_.node_num, m_pmix_client_->GetChannelCount());
+  const auto timeout = std::chrono::seconds(
+      m_step_info_.pmix_direct_conn_ucx == "true" ? 10 : 5);
+  if (!m_pmix_client_->WaitForEndpoints(timeout)) {
+    CRANE_ERROR("Timed out waiting for PMIx endpoints for {}",
+                m_step_info_.nspace);
     return false;
   }
-
   return true;
 }
 
@@ -391,8 +389,6 @@ class PmixRuntime final : public mpi::Runtime {
  public:
   bool Init(const mpi::Config& config,
             const crane::grpc::StepToD& step) override {
-    m_config_ = config;
-    m_nodes_.assign(step.nodelist().begin(), step.nodelist().end());
     return m_server_.Init(config, step);
   }
   std::optional<mpi::LaunchInfo> PrepareTask(uint32_t rank) override {
@@ -405,23 +401,12 @@ class PmixRuntime final : public mpi::Runtime {
   bool ReceivePeers(
       const std::vector<std::pair<CranedId, std::string>>& peers) override {
     auto* client = m_server_.GetPmixClient();
-    if (!client) return false;
-    for (const auto& [id, port] : peers) {
-      if (id == m_config_.CranedIdOfThisNode ||
-          std::ranges::find(m_nodes_, id) == m_nodes_.end() ||
-          !m_config_.CranedIdToNodeHostname.contains(id) ||
-          !m_config_.CranedIdToNodeAddr.contains(id))
-        return false;
-    }
-    for (const auto& [id, port] : peers) client->EmplacePmixStub(id, port);
-    return true;
+    return client && client->SetEndpoints(peers);
   }
   void TaskExited(uint32_t) override {}
   bool Failed() const override { return m_server_.Failed(); }
 
  private:
-  mpi::Config m_config_;
-  std::vector<CranedId> m_nodes_;
   pmix::PmixServer m_server_;
 };
 }  // namespace

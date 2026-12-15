@@ -25,9 +25,6 @@
 
 namespace pmix {
 
-PmixGrpcStub::PmixGrpcStub(PmixGrpcClient* pmix_client)
-    : m_pmix_client_(pmix_client) {}
-
 void PmixGrpcStub::SendPmixRingMsgNoBlock(
     const crane::grpc::mpi::pmix::SendPmixRingMsgReq& request,
     AsyncCallback callback) {
@@ -94,8 +91,8 @@ void PmixGrpcStub::PmixDModexResponseNoBlock(
       });
 }
 
-void PmixGrpcClient::EmplacePmixStub(const CranedId& craned_id,
-                                     const std::string& port) {
+std::shared_ptr<PmixStub> PmixGrpcClient::CreateStub(const CranedId& craned_id,
+                                                     const std::string& port) {
   const auto hostname = m_config_.CranedIdToNodeHostname.find(craned_id);
   const auto address = m_config_.CranedIdToNodeAddr.find(craned_id);
   if (craned_id == m_config_.CranedIdOfThisNode ||
@@ -104,71 +101,24 @@ void PmixGrpcClient::EmplacePmixStub(const CranedId& craned_id,
       hostname->second.empty() || address->second.empty()) {
     CRANE_ERROR("Missing PMIx peer configuration or invalid peer ID: {}",
                 craned_id);
-    return;
+    return nullptr;
   }
 
-  auto craned = std::make_shared<PmixGrpcStub>(this);
-
+  std::shared_ptr<grpc::Channel> channel;
   grpc::ChannelArguments channel_args;
-  // if (g_config.CompressedRpc)
-  //   channel_args.SetCompressionAlgorithm(GRPC_COMPRESS_GZIP);
-
   if (m_config_.UseTls) {
     // Short hostnames are qualified in the same way as for node registration.
     SetTlsTargetNameOverride(
         &channel_args,
         util::TlsHostname(hostname->second, m_config_.DomainSuffix));
-    craned->m_channel_ = CreateTcpTlsCustomChannelByIp(
-        address->second, port, m_config_.TlsCerts, channel_args);
+    channel = CreateTcpTlsCustomChannelByIp(address->second, port,
+                                            m_config_.TlsCerts, channel_args);
   } else {
-    craned->m_channel_ =
+    channel =
         CreateTcpInsecureCustomChannel(address->second, port, channel_args);
   }
 
-  craned->m_stub_ = crane::grpc::mpi::pmix::Pmix::NewStub(craned->m_channel_);
-
-  craned->m_craned_id_ = craned_id;
-
-  // Only count a stub as ready after a successful insert.  This prevents
-  // WaitAllStubReady() from returning before GetPmixStub() can find the entry,
-  // and stops duplicate craned_ids from inflating the counter.
-  auto [it, inserted] = m_craned_id_stub_map_.emplace(craned_id, craned);
-  if (!inserted) {
-    CRANE_WARN("Duplicate EmplacePmixStub for craned_id={}, ignored",
-               craned_id);
-    return;
-  }
-
-  int cur_count = m_channel_count_.fetch_add(1) + 1;
-  CRANE_TRACE(
-      "Created stub for {} at {}:{}, NodeHostname={}. Channel count: "
-      "{}/{}",
-      craned_id, address->second, port, hostname->second, cur_count,
-      m_node_num_ - 1);
-
-  {
-    std::lock_guard<std::mutex> lock(m_mutex_);
-    if (cur_count + 1 >= m_node_num_) {
-      m_cv_.notify_one();
-    }
-  }
-}
-
-std::shared_ptr<PmixStub> PmixGrpcClient::GetPmixStub(
-    const CranedId& craned_id) {
-  std::shared_ptr<PmixGrpcStub> pmix_stub = nullptr;
-  m_craned_id_stub_map_.if_contains(
-      craned_id,
-      [&](std::pair<const CranedId, std::shared_ptr<PmixGrpcStub>>& pair) {
-        pmix_stub = pair.second;
-      });
-
-  if (!pmix_stub) {
-    CRANE_ERROR("No gRPC stub found for craned_id={}, channel_count={}/{}",
-                craned_id, m_channel_count_.load(), m_node_num_ - 1);
-  }
-
-  return pmix_stub;
+  return std::make_shared<PmixGrpcStub>(channel);
 }
 
 }  // namespace pmix

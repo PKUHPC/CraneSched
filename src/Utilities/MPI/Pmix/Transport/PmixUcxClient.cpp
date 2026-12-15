@@ -26,7 +26,10 @@ namespace pmix {
 
 PmixUcxStub::PmixUcxStub(PmixUcxClient* client) : m_client_(client) {}
 
-PmixUcxStub::~PmixUcxStub() {
+PmixUcxStub::~PmixUcxStub() { Close(); }
+
+void PmixUcxStub::Close() {
+  std::lock_guard lock(m_mutex_);
   if (!m_ep_) return;
 
   ucp_request_param_t param{};
@@ -52,6 +55,12 @@ PmixUcxStub::~PmixUcxStub() {
 
 void PmixUcxStub::SendMessage_(PmixUcxMsgType type, std::string data,
                                AsyncCallback callback) {
+  std::unique_lock lock(m_mutex_);
+  if (!m_ep_) {
+    lock.unlock();
+    callback(false);
+    return;
+  }
   const ucp_tag_t tag =
       (static_cast<uint64_t>(type) << kTagTypeShift) | (1ULL & kTagLowMask);
 
@@ -138,66 +147,32 @@ void PmixUcxStub::PmixDModexResponseNoBlock(
 }
 #  undef PMIX_STUB_SEND
 
-void PmixUcxClient::EmplacePmixStub(const CranedId& craned_id,
-                                    const std::string& addr_bytes) {
+std::shared_ptr<PmixStub> PmixUcxClient::CreateStub(
+    const CranedId& craned_id, const std::string& addr_bytes) {
   if (m_ucp_worker_ == nullptr) {
     CRANE_WARN("UCX worker not initialized yet for peer {}", craned_id);
-    return;
-  }
-  if (m_stub_map_.contains(craned_id)) {
-    CRANE_WARN("PmixUcxStub for {} already exists, skip", craned_id);
-    return;
+    return nullptr;
   }
 
   const auto* server_addr =
       reinterpret_cast<const ucp_address_t*>(addr_bytes.data());
 
   auto stub = std::make_shared<PmixUcxStub>(this);
-  stub->m_craned_id_ = craned_id;
 
   ucp_ep_params_t ep_params{};
-  ep_params.field_mask = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS;
+  ep_params.field_mask =
+      UCP_EP_PARAM_FIELD_REMOTE_ADDRESS | UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE;
+  ep_params.err_mode = UCP_ERR_HANDLING_MODE_PEER;
   ep_params.address = server_addr;
 
   ucs_status_t status = ucp_ep_create(m_ucp_worker_, &ep_params, &stub->m_ep_);
   if (status != UCS_OK) {
     CRANE_ERROR("ucp_ep_create for {} failed: {}", craned_id,
                 ucs_status_string(status));
-    return;
+    return nullptr;
   }
 
-  const bool inserted = m_stub_map_.emplace(craned_id, stub).second;
-  if (!inserted) {
-    CRANE_WARN("PmixUcxStub for {} race-inserted, discard", craned_id);
-    return;
-  }
-
-  const uint64_t cur =
-      m_channel_count_.fetch_add(1, std::memory_order_release) + 1;
-  CRANE_TRACE("UCX channel to {} ready. channels={}/{}", craned_id, cur,
-              m_node_num_ - 1);
-  m_cv_.notify_all();
-}
-
-std::shared_ptr<PmixStub> PmixUcxClient::GetPmixStub(
-    const CranedId& craned_id) {
-  std::shared_ptr<PmixUcxStub> pmix_stub = nullptr;
-  m_stub_map_.if_contains(
-      craned_id, [&](const StubMap::value_type& kv) { pmix_stub = kv.second; });
-
-  return pmix_stub;
-}
-
-bool PmixUcxClient::WaitAllStubReady() {
-  if (m_node_num_ <= 1) return true;
-  std::unique_lock<std::mutex> lk(m_cv_mu_);
-  const bool ok = m_cv_.wait_for(lk, std::chrono::seconds(10),
-                                 [this]() { return AllStubsReady_(); });
-  if (!ok) {
-    CRANE_ERROR("WaitAllStubReady timeout: {}/{} ready",
-                m_channel_count_.load(), m_node_num_ - 1);
-  }
-  return ok;
+  return stub;
 }
 
 #endif

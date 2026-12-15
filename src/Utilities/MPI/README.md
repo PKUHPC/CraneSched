@@ -37,16 +37,25 @@ erases it at terminal cleanup. Announcements must match the job, step, protocol
 and ordered allocation. Identical retries are accepted; conflicting endpoints
 are rejected. PMIx endpoints are opaque bytes because a UCX address need not be
 UTF-8. Fanout shares one immutable snapshot and performs RPCs outside scheduler
-and step-map locks.
+and step-map locks. Recovery restores the rendezvous for configuring steps
+before processing new readiness reports.
+
+PMI validates the full address list and opens channels only to its parent and
+children. PMIx publishes all peer addresses first. Direct modex, tree and ring
+collectives create and reuse a gRPC stub or UCX endpoint on first access to
+each peer, including peers outside the full-step collective topology.
 
 PMI uses one local I/O loop and a separate collective thread per step, not one thread
 per rank. PMI-1 and PMI-2 handlers share the KVS, fence and finalization state. Ring and
 Fence have independent rounds and share the collective worker. Ring exchanges
-subtree summaries, rather than gathering all rank values at every node.
+subtree summaries. Each Fence streams bounded chunks of the current round's
+KVS updates in both directions. Each node publishes the updates after the
+exchange completes and retains the last delta for retries.
 Polling buffers and encoded process mappings are reused across requests.
 Initialization deadlines start on first client contact. A PMI runtime failure
 uses a dedicated termination source and becomes Failed, including failures
-during Starting; user cancellation remains Cancelled.
+during Starting. Running tasks use KillWait escalation. A prior user
+cancellation remains Cancelled.
 
 Modex requests are indexed by sequence. Response, transport failure, timeout and
 shutdown all remove a pending request before completing it; callbacks run outside

@@ -18,8 +18,6 @@
 
 #pragma once
 
-#include <parallel_hashmap/phmap.h>
-
 #include "PmixClient.h"
 #include "Types.h"
 #include "concurrentqueue/concurrentqueue.h"
@@ -29,8 +27,6 @@
 #  include <ucp/api/ucp.h>
 #endif
 
-#include <atomic>
-#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -84,35 +80,29 @@ class PmixUcxStub : public PmixStub {
 
   static void SendHandle_(void* request, ucs_status_t status, void* user_data);
 
+  void Close();
+  std::mutex m_mutex_;
   PmixUcxClient* m_client_;  // non-owning
   ucp_ep_h m_ep_{nullptr};
-  CranedId m_craned_id_;
 
   friend class PmixUcxClient;
 #endif  // HAVE_UCX
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// PmixUcxClient  —  Manages all UCX connections to remote nodes
-//
-// Lifecycle:
-//   1. Construct (node_num)
-//   2. InitUcxWorker()        Called by PmixUcxServer::Init() to inject worker
-//   3. SetNotifyFn()          Called by PmixUcxServer::Init() to inject notify
-//   function
-//   4. EmplacePmixStub() × N  Concurrency-safe, idempotent on duplicate key
-//   5. WaitAllStubReady()     Block until node_num-1 connections are ready
-//   6. GetPmixStub()          Can be called at any time, returns nullptr on
-//   timeout
-//   7. DrainSendCallbacks()   Called periodically on PMIx Loop thread to
-//   consume deferred callbacks
-// ─────────────────────────────────────────────────────────────────────────────
 class PmixUcxClient : public PmixClient {
  public:
-  explicit PmixUcxClient(int node_num) : m_node_num_(node_num) {}
-  ~PmixUcxClient() override = default;
+  explicit PmixUcxClient(const StepInfo& step)
+      : PmixClient(step.node_list, step.craned_id) {}
 
 #ifdef HAVE_UCX
+  ~PmixUcxClient() override { CloseEndpoints(); }
+  void CloseEndpoints() {
+    // A modex callback can retain a stub past worker shutdown.
+    ClearEndpoints(
+        [](PmixStub& stub) { static_cast<PmixUcxStub&>(stub).Close(); });
+    m_ucp_worker_ = nullptr;
+  }
+
   void InitUcxWorker(ucp_worker_h worker) { m_ucp_worker_ = worker; }
 
   void SetNotifyFn(std::function<void()> fn) { m_notify_fn_ = std::move(fn); }
@@ -124,34 +114,9 @@ class PmixUcxClient : public PmixClient {
     }
   }
 
-  void EmplacePmixStub(const CranedId& craned_id,
-                       const std::string& addr_bytes) override;
-
-  std::shared_ptr<PmixStub> GetPmixStub(const CranedId& craned_id) override;
-
-  uint64_t GetChannelCount() const override {
-    return m_channel_count_.load(std::memory_order_acquire);
-  }
-
-  bool WaitAllStubReady() override;
-
  private:
-  bool AllStubsReady_() const {
-    return static_cast<int>(m_channel_count_.load(std::memory_order_acquire)) >=
-           m_node_num_ - 1;
-  }
-
-  using StubMap = phmap::parallel_flat_hash_map<
-      CranedId, std::shared_ptr<PmixUcxStub>,
-      phmap::priv::hash_default_hash<CranedId>,
-      phmap::priv::hash_default_eq<CranedId>,
-      std::allocator<std::pair<const CranedId, std::shared_ptr<PmixUcxStub>>>,
-      4, std::shared_mutex>;
-
-  StubMap m_stub_map_;
-  mutable std::mutex m_cv_mu_;
-  std::condition_variable m_cv_;
-
+  std::shared_ptr<PmixStub> CreateStub(const CranedId& id,
+                                       const std::string& addr_bytes) override;
   ucp_worker_h m_ucp_worker_{nullptr};
 
   moodycamel::ConcurrentQueue<std::pair<AsyncCallback, bool>> m_send_cb_queue_;
@@ -160,9 +125,5 @@ class PmixUcxClient : public PmixClient {
 
   friend class PmixUcxStub;
 #endif  // HAVE_UCX
-
-  int m_node_num_;
-  std::atomic<uint64_t> m_channel_count_{0};
 };
-
 }  // namespace pmix

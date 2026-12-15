@@ -46,7 +46,6 @@ struct StepInfo {
   // Collective membership and port exchange use canonical IDs. PMIx's
   // hostname metadata uses the configured names in the same node order.
   std::vector<CranedId> node_list;
-  std::vector<CranedId> peer_node_list;
   std::vector<std::string> node_hostnames;
   std::string node_list_str;
   uint32_t node_id{};
@@ -63,8 +62,6 @@ struct StepInfo {
   std::string fence_type;
   std::string pmix_direct_conn_ucx;
 };
-
-static constexpr uint64_t kRpcTimeoutSeconds = 5;
 
 enum class PmixUcxMsgType : uint16_t {
   PMIX_UCX_TREE_UPWARD_FORWARD = 0,

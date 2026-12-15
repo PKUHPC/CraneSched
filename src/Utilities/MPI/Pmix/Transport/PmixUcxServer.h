@@ -37,6 +37,7 @@
 
 #include <atomic>
 #include <thread>
+#include <unordered_set>
 
 namespace pmix {
 
@@ -129,6 +130,9 @@ class PmixUcxServer : public PmixAsyncServer {
 
   moodycamel::ConcurrentQueue<PmixUcxReq*> m_req_queue_;
 
+  // Posted before the progress thread starts, then owned by its receive
+  // callbacks until shutdown joins the thread.
+  std::unordered_set<void*> m_receives_;
   std::atomic<bool> m_shutdown_{false};
 
   friend class PmixUcxServiceImpl;

@@ -101,9 +101,6 @@ bool PmixServer::InfoSet_(const Config& config,
     m_step_info_.node_hostnames.push_back(hostname->second);
   }
 
-  m_step_info_.peer_node_list = std::vector(m_step_info_.node_list);
-  std::erase(m_step_info_.peer_node_list, m_step_info_.craned_id);
-
   // Build task_map: task_map[rank] = node_id (block order).
   // tasks_per_node_list[i] is the number of tasks on nodelist[i].
   m_step_info_.task_map.assign(step.task_node_list().begin(),

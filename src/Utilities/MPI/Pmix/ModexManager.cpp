@@ -24,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 #include "Transport/PmixClient.h"
 
@@ -69,6 +70,14 @@ struct ModexManager::PendingRequests {
   std::mutex mutex;
   uint32_t sequence{0};
   bool stopping{false};
+  struct Incoming {
+    uint32_t sequence;
+    CranedId sender;
+    pmix_proc_t process;
+    std::string nspace;
+  };
+  bool active{false};
+  std::vector<Incoming> early;
   std::unordered_map<uint32_t, PendingRequest> requests;
 
   std::optional<PendingRequest> Take(uint32_t id,
@@ -132,28 +141,53 @@ bool ModexManager::Get(const std::string& nspace, int rank,
   return true;
 }
 
-void ModexManager::HandleRequest(uint32_t sequence, const CranedId& sender,
+void ModexManager::Activate() {
+  std::vector<PendingRequests::Incoming> early;
+  {
+    std::lock_guard lock(m_requests_->mutex);
+    m_requests_->active = true;
+    early.swap(m_requests_->early);
+  }
+  for (const auto& req : early)
+    if (!DispatchRequest_(req.sequence, req.sender, req.process, req.nspace))
+      CRANE_ERROR("Cannot return queued direct modex response to {}",
+                  req.sender);
+}
+
+bool ModexManager::HandleRequest(uint32_t sequence, const CranedId& sender,
                                  const pmix_proc_t& process,
                                  const std::string& nspace) {
-  if (nspace != m_step_info_.nspace || process.nspace != m_step_info_.nspace) {
-    ResponseWithError_(sequence, sender, PMIX_ERR_INVALID_NAMESPACE);
-    return;
+  {
+    std::lock_guard lock(m_requests_->mutex);
+    if (m_requests_->stopping) return false;
+    // Another node can launch before we have the return route and namespace.
+    if (!m_requests_->active) {
+      m_requests_->early.push_back({sequence, sender, process, nspace});
+      return true;
+    }
   }
-  if (process.rank >= m_step_info_.task_map.size() ||
-      m_step_info_.task_map[process.rank] != m_step_info_.node_id) {
-    ResponseWithError_(sequence, sender, PMIX_ERR_BAD_PARAM);
-    return;
-  }
+  return DispatchRequest_(sequence, sender, process, nspace);
+}
+
+bool ModexManager::DispatchRequest_(uint32_t sequence, const CranedId& sender,
+                                    const pmix_proc_t& process,
+                                    const std::string& nspace) {
   auto stub = m_client_->GetPmixStub(sender);
-  if (!stub) return;
+  if (!stub) return false;
   auto* context = new LocalRequest{sequence, sender, m_step_info_.craned_id,
                                    std::move(stub)};
-  auto status =
-      PMIx_server_dmodex_request(&process, LocalRequestCompleted, context);
-  if (status != PMIX_SUCCESS) {
-    delete context;
-    ResponseWithError_(sequence, sender, status);
-  }
+  pmix_status_t status;
+  if (nspace != m_step_info_.nspace || process.nspace != m_step_info_.nspace)
+    status = PMIX_ERR_INVALID_NAMESPACE;
+  else if (process.rank >= m_step_info_.task_map.size() ||
+           m_step_info_.task_map[process.rank] != m_step_info_.node_id)
+    status = PMIX_ERR_BAD_PARAM;
+  else
+    status =
+        PMIx_server_dmodex_request(&process, LocalRequestCompleted, context);
+  if (status != PMIX_SUCCESS)
+    LocalRequestCompleted(status, nullptr, 0, context);
+  return true;
 }
 
 void ModexManager::HandleResponse(uint32_t sequence, const CranedId& sender,
@@ -176,19 +210,6 @@ void ModexManager::HandleResponse(uint32_t sequence, const CranedId& sender,
       payload.release());
 }
 
-void ModexManager::ResponseWithError_(uint32_t sequence, const CranedId& peer,
-                                      pmix_status_t status) {
-  auto stub = m_client_->GetPmixStub(peer);
-  if (!stub) return;
-  crane::grpc::mpi::pmix::PmixDModexResponseReq reply;
-  reply.set_seq_num(sequence);
-  reply.set_craned_id(m_step_info_.craned_id);
-  reply.set_status(status);
-  stub->PmixDModexResponseNoBlock(reply, [peer](bool ok) {
-    if (!ok) CRANE_ERROR("Failed to send direct modex error to {}", peer);
-  });
-}
-
 void ModexManager::CleanupTimeoutRequests() {
   std::vector<PendingRequest> expired;
   const auto now = std::chrono::steady_clock::now();
@@ -208,6 +229,7 @@ void ModexManager::DrainAllRequests() {
   {
     std::lock_guard lock(m_requests_->mutex);
     m_requests_->stopping = true;
+    m_requests_->early.clear();
     pending.swap(m_requests_->requests);
   }
   for (const auto& [sequence, request] : pending)

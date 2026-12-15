@@ -39,7 +39,8 @@ class ModexManager {
   // False rejects synchronously without invoking the callback.
   bool Get(const std::string& nspace, int rank, pmix_modex_cbfunc_t callback,
            void* data);
-  void HandleRequest(uint32_t sequence, const CranedId& sender,
+  void Activate();
+  bool HandleRequest(uint32_t sequence, const CranedId& sender,
                      const pmix_proc_t& process, const std::string& nspace);
   void HandleResponse(uint32_t sequence, const CranedId& sender,
                       const std::string& data, pmix_status_t status);
@@ -47,8 +48,8 @@ class ModexManager {
   void DrainAllRequests();
 
  private:
-  void ResponseWithError_(uint32_t sequence, const CranedId& peer,
-                          pmix_status_t status);
+  bool DispatchRequest_(uint32_t sequence, const CranedId& sender,
+                        const pmix_proc_t& process, const std::string& nspace);
   struct PendingRequests;
   StepInfo m_step_info_;
   PmixClient* m_client_;

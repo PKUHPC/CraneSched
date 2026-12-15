@@ -239,6 +239,7 @@ bool PmixUcxServer::Init(const Config& config) {
   return true;
 
 err_addr:
+  if (m_ucx_client_) m_ucx_client_->CloseEndpoints();
   ucp_worker_release_address(m_ucp_worker_, m_ucx_addr_);
   m_ucx_addr_ = nullptr;
 err_worker:
@@ -263,6 +264,18 @@ void PmixUcxServer::Shutdown() {
   }
   m_ucx_loop_.reset();
 
+  if (m_ucx_client_) {
+    m_ucx_client_->CloseEndpoints();
+    m_ucx_client_->SetNotifyFn({});
+    m_ucx_client_->DrainSendCallbacks();
+  }
+  // UCX may complete cancellation inline. RecvHandle_ owns both the UCP
+  // request and its buffer, and stops reposting once shutdown begins.
+  while (!m_receives_.empty()) {
+    void* request = *m_receives_.begin();
+    ucp_request_cancel(m_ucp_worker_, request);
+    while (m_receives_.contains(request)) ucp_worker_progress(m_ucp_worker_);
+  }
   if (m_pmix_async_) {
     m_pmix_async_->close();
     m_pmix_async_.reset();
@@ -343,6 +356,8 @@ void PmixUcxServer::RegisterReceivesForType_(PmixUcxMsgType type, int count) {
       CRANE_ERROR("ucp_tag_recv_nbx failed: {}",
                   ucs_status_string(UCS_PTR_STATUS(ucp_req)));
       delete req;
+    } else {
+      m_receives_.insert(ucp_req);
     }
   }
 }
@@ -354,6 +369,7 @@ void PmixUcxServer::RecvHandle_(void* ucp_req, ucs_status_t status,
   PmixUcxServer* self = req->self;
   const PmixUcxMsgType type = req->type;
 
+  self->m_receives_.erase(ucp_req);
   if (UCS_PTR_IS_PTR(ucp_req)) ucp_request_free(ucp_req);
 
   if (status == UCS_OK && info != nullptr) {
