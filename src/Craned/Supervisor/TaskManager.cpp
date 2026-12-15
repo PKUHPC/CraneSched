@@ -137,7 +137,8 @@ std::expected<void, std::string> ValidatePodSandboxStatus_(
 bool UsesKillWait_(TaskFinalizeCause cause) {
   return cause == TaskFinalizeCause::CANCELLED_BY_USER ||
          cause == TaskFinalizeCause::TIMEOUT ||
-         cause == TaskFinalizeCause::DEADLINE;
+         cause == TaskFinalizeCause::DEADLINE ||
+         cause == TaskFinalizeCause::MPI_FAILURE;
 }
 
 std::chrono::seconds KillWaitDuration_(uint32_t seconds) {
@@ -886,6 +887,8 @@ TaskFinalizeCause StepInstance::RequestTermination(TaskFinalizeCause cause) {
   if (!m_termination_cause_) {
     CRANE_ASSERT(UsesKillWait_(cause));
     m_termination_cause_ = cause;
+    if (mpi_runtime && cause != TaskFinalizeCause::MPI_FAILURE)
+      mpi_runtime->BeginTermination();
     for (const auto& [task_id, task] : m_task_map_)
       task->GetFinalInfo()->cause = cause;
   }

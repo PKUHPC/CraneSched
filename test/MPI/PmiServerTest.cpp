@@ -35,6 +35,7 @@
 #include "PMI/Codec.h"
 #include "PMI/Server.h"
 #include "StepControlClient.h"
+#include "Transport.h"
 #include "protos/Crane.grpc.pb.h"
 #include "protos/mpi/Pmi.grpc.pb.h"
 
@@ -179,6 +180,18 @@ std::string Read(int fd) {
 void Send(int fd, std::string_view message) {
   ASSERT_EQ(send(fd, message.data(), message.size(), MSG_NOSIGNAL),
             message.size());
+}
+
+grpc::Status ExchangeFence(crane::grpc::mpi::pmi::Pmi::Stub& stub,
+                           grpc::ClientContext& context,
+                           const crane::grpc::mpi::pmi::FenceRequest& request,
+                           crane::grpc::mpi::pmi::FenceReply& reply) {
+  auto stream = stub.Fence(&context);
+  stream->Write(request);
+  stream->WritesDone();
+  crane::grpc::mpi::pmi::FenceReply part;
+  while (stream->Read(&part)) reply.MergeFrom(part);
+  return stream->Finish();
 }
 }  // namespace
 
@@ -343,7 +356,7 @@ TEST(Pmi2Server, RejectsMixedProtocolsAcrossNodesAtFence) {
     request.set_craned_id("node1");
     request.set_epoch(0);
     request.set_pmi_version(2);
-    EXPECT_EQ(stub->Fence(&context, request, &reply).error_code(),
+    EXPECT_EQ(ExchangeFence(*stub, context, request, reply).error_code(),
               grpc::StatusCode::FAILED_PRECONDITION);
   }
 
@@ -502,6 +515,87 @@ TEST(Pmi2Server, IntegerAttributesPreserveDecodingAndErrorSemantics) {
   clients.ExpectExit();
 }
 
+TEST(Pmi2Server, CancelledRankDisconnectDoesNotAbortPeer) {
+  auto step = Step();
+  step.add_nodelist("node1");
+  step.add_task_node_list(1);
+  std::vector<std::unique_ptr<pmi::Server>> servers;
+  std::atomic<unsigned> failures{};
+  ASSERT_NO_FATAL_FAILURE(StartCluster(step, servers, [&] { ++failures; }));
+  auto rank = servers[0]->PrepareTask(0);
+  ASSERT_TRUE(rank);
+  Send(rank->fd, "cmd=init pmi_version=1 pmi_subversion=1\n");
+  ASSERT_NE(Read(rank->fd).find("rc=0"), std::string::npos);
+  servers[0]->BeginTermination();
+  rank->Close();
+  servers[0]->TaskExited(0);
+  EXPECT_FALSE(servers[0]->Failed());
+  servers[0].reset();  // Join the failure broadcaster before checking the peer.
+  EXPECT_FALSE(servers[1]->Failed());
+  EXPECT_EQ(failures.load(), 0);
+}
+
+TEST(Pmi2Server, FinalFenceDrainsWhileChildReadsAfterLocalFinalize) {
+  auto step = Step();
+  step.add_nodelist("node1");
+  step.add_task_node_list(1);
+  std::vector<std::unique_ptr<pmi::Server>> servers;
+  ASSERT_NO_FATAL_FAILURE(StartCluster(step, servers, {}, 10s));
+  auto rank = servers[0]->PrepareTask(0);
+  ASSERT_TRUE(rank);
+  Send(rank->fd, "cmd=init pmi_version=1 pmi_subversion=1\n");
+  ASSERT_NE(Read(rank->fd).find("rc=0"), std::string::npos);
+  auto stub = crane::grpc::mpi::pmi::Pmi::NewStub(grpc::CreateChannel(
+      "127.0.0.1:" + servers[0]->Port(), grpc::InsecureChannelCredentials()));
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + 10s);
+  auto stream = stub->Fence(&context);
+  crane::grpc::mpi::pmi::FenceRequest chunk;
+  chunk.set_job_id(step.job_id());
+  chunk.set_step_id(step.step_id());
+  chunk.set_craned_id("node1");
+  chunk.set_pmi_version(1);
+  const std::string value(1000, 'v');
+  for (int part = 0; part < 8; ++part) {
+    chunk.clear_kvs();
+    for (int i = 0; i < 1024; ++i)
+      (*chunk.mutable_kvs())[std::to_string(part * 1024 + i)] = value;
+    chunk.set_more(part != 7);
+    ASSERT_TRUE(stream->Write(chunk));
+  }
+  ASSERT_TRUE(stream->WritesDone());
+  Send(rank->fd, "cmd=barrier_in\n");
+  ASSERT_NE(Read(rank->fd).find("cmd=barrier_out"), std::string::npos);
+  Send(rank->fd, "cmd=finalize\n");
+  ASSERT_NE(Read(rank->fd).find("cmd=finalize_ack"), std::string::npos);
+  auto shutdown = std::async(std::launch::async, [&] { servers[0].reset(); });
+  shutdown.wait_for(100ms);
+  crane::grpc::mpi::pmi::FenceReply reply;
+  size_t entries = 0;
+  while (stream->Read(&reply)) {
+    EXPECT_TRUE(reply.ok());
+    entries += reply.kvs_size();
+  }
+  EXPECT_TRUE(stream->Finish().ok());
+  EXPECT_EQ(entries, 8192u);
+  shutdown.get();
+}
+
+TEST(Pmi2Server, LargeFencePreservesOldKeysAndPublishesUpdates) {
+  auto step = Step();
+  step.add_nodelist("node1");
+  step.add_task_node_list(1);
+  std::vector<std::unique_ptr<pmi::Server>> servers;
+  ASSERT_NO_FATAL_FAILURE(StartCluster(step, servers, {}, 10s));
+  Clients clients;
+  for (int rank = 0; rank < 2; ++rank) {
+    auto launch = servers[rank]->PrepareTask(rank);
+    ASSERT_TRUE(launch);
+    ASSERT_TRUE(clients.Start(std::move(*launch), "unused", "large-fence"));
+  }
+  clients.ExpectExit();
+}
+
 TEST(Pmi2Server, CompletedFenceRetryDoesNotExposeNextEpochPendingData) {
   auto config = Config();
   config.CranedIdToNodeHostname["node1"] = "localhost";
@@ -537,7 +631,7 @@ TEST(Pmi2Server, CompletedFenceRetryDoesNotExposeNextEpochPendingData) {
       grpc::ClientContext retry_context;
       retry_context.set_deadline(std::chrono::system_clock::now() + 3s);
       crane::grpc::mpi::pmi::FenceReply retry;
-      ASSERT_TRUE(stub->Fence(&retry_context, request, &retry).ok());
+      ASSERT_TRUE(ExchangeFence(*stub, retry_context, request, retry).ok());
       ASSERT_TRUE(retry.ok());
       EXPECT_EQ(retry.kvs().at("local"), std::to_string(epoch - 1));
       EXPECT_EQ(retry.kvs().at("child"), std::to_string(epoch - 1));
@@ -547,7 +641,7 @@ TEST(Pmi2Server, CompletedFenceRetryDoesNotExposeNextEpochPendingData) {
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + 3s);
     crane::grpc::mpi::pmi::FenceReply reply;
-    ASSERT_TRUE(stub->Fence(&context, request, &reply).ok());
+    ASSERT_TRUE(ExchangeFence(*stub, context, request, reply).ok());
     ASSERT_TRUE(reply.ok());
     EXPECT_EQ(reply.kvs().at("local"), value);
     EXPECT_EQ(reply.kvs().at("child"), value);
@@ -652,13 +746,35 @@ TEST(Pmi2Server, PartialInitialHandshakeHasBoundedLifetime) {
 TEST(Pmi2Server, AbortZeroTerminatesAndAllowsExitCallbackReentry) {
   std::atomic<unsigned> failures{};
   pmi::Server server;
-  ASSERT_TRUE(server.Init(Config(), Step(), [&] { ++failures; }, 3s));
+  ASSERT_TRUE(server.Init(Config(), Step(), [&] { ++failures; }, 30s));
   auto launch = server.PrepareTask(0);
   ASSERT_TRUE(launch);
+  // Relay the client's abort while keeping the server's socket open. EOF
+  // alone would otherwise trigger the same failure and hide a missing frame.
+  int sockets[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets), 0);
+  crane::pmi::Transport to_server(std::exchange(launch->fd, sockets[0]), 2s);
+  crane::pmi::Transport to_client(sockets[1], 2s);
   Clients clients;
   ASSERT_TRUE(clients.Start(std::move(*launch), "unused", "abort-zero"));
+  auto init = to_client.ReceiveLine();
+  ASSERT_TRUE(init && to_server.SendLine(*init));
+  auto ack = to_server.ReceiveLine();
+  ASSERT_TRUE(ack && to_client.SendLine(*ack));
+  auto fullinit = to_client.ReceiveFrame();
+  ASSERT_TRUE(fullinit && to_server.SendFrame(*fullinit));
+  auto response = to_server.ReceiveFrame();
+  ASSERT_TRUE(response && to_client.SendFrame(*response));
+  auto abort = to_client.ReceiveFrame();
+  ASSERT_TRUE(abort);
+  auto fields = crane::pmi2::Codec::ParseFrame(*abort);
+  ASSERT_TRUE(fields);
+  EXPECT_EQ(fields->at("cmd"), "abort");
+  EXPECT_EQ(fields->at("isworld"), "FALSE");
+  EXPECT_EQ(fields->at("msg"), "intentional native test abort");
+  ASSERT_TRUE(to_server.SendFrame(*abort));
+  EXPECT_TRUE(WaitFor(failures, 1, 2s));
   clients.ExpectExit(EXIT_FAILURE);
-  EXPECT_TRUE(WaitFor(failures, 1));
 }
 
 TEST(Pmi2Server, RechecksChildVersionAfterLocalNegotiation) {
@@ -685,36 +801,25 @@ TEST(Pmi2Server, RechecksChildVersionAfterLocalNegotiation) {
                                      grpc::InsecureChannelCredentials());
   auto stub = crane::grpc::mpi::pmi::Pmi::NewStub(channel);
 
-  struct PendingRpc {
-    grpc::ClientContext context;
-    crane::grpc::mpi::pmi::FenceRequest request;
-    crane::grpc::mpi::pmi::FenceReply reply;
-    std::promise<grpc::Status> status;
-  };
-  PendingRpc rpcs[2];
-  std::atomic<bool> conflict_signaled{false};
   std::promise<void> conflict_seen;
   auto conflict_future = conflict_seen.get_future();
-
-  for (int i = 0; i < 2; ++i) {
-    rpcs[i].context.set_deadline(std::chrono::system_clock::now() + 5s);
-    rpcs[i].request.set_job_id(step.job_id());
-    rpcs[i].request.set_step_id(step.step_id());
-    rpcs[i].request.set_craned_id("node1");
-    rpcs[i].request.set_epoch(0);
-    rpcs[i].request.set_pmi_version(2);
-    (*rpcs[i].request.mutable_kvs())["slot"] = std::to_string(i);
-    stub->async()->Fence(
-        &rpcs[i].context, &rpcs[i].request, &rpcs[i].reply,
-        [&, i](grpc::Status status) {
-          if (status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
-              !conflict_signaled.exchange(true)) {
-            conflict_seen.set_value();
-          }
-          rpcs[i].status.set_value(std::move(status));
-        });
-  }
-
+  auto send_contribution = [&](int i) {
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + 5s);
+    crane::grpc::mpi::pmi::FenceRequest request;
+    crane::grpc::mpi::pmi::FenceReply reply;
+    request.set_job_id(step.job_id());
+    request.set_step_id(step.step_id());
+    request.set_craned_id("node1");
+    request.set_pmi_version(2);
+    (*request.mutable_kvs())["slot"] = std::to_string(i);
+    auto status = ExchangeFence(*stub, context, request, reply);
+    if (status.error_code() == grpc::StatusCode::INVALID_ARGUMENT)
+      conflict_seen.set_value();
+    return status;
+  };
+  auto first = std::async(std::launch::async, send_contribution, 0);
+  auto second = std::async(std::launch::async, send_contribution, 1);
   ASSERT_EQ(conflict_future.wait_for(5s), std::future_status::ready);
 
   // Now negotiate PMI-1.1 locally and enter the barrier; CompleteFence_ must
@@ -724,8 +829,8 @@ TEST(Pmi2Server, RechecksChildVersionAfterLocalNegotiation) {
   EXPECT_NE(Read(launch->fd).find("cmd=response_to_init"), std::string::npos);
   Send(launch->fd, "cmd=barrier_in\n");
 
-  auto status0 = rpcs[0].status.get_future().get();
-  auto status1 = rpcs[1].status.get_future().get();
+  auto status0 = first.get();
+  auto status1 = second.get();
   const bool one_conflict_one_cancelled =
       (status0.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
        status1.error_code() == grpc::StatusCode::CANCELLED) ||

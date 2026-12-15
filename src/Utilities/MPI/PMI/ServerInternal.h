@@ -97,16 +97,16 @@ struct Server::Impl : crane::grpc::mpi::pmi::Pmi::Service {
       m_peers_;
   std::map<CranedId, std::string> m_peer_ports_;
   std::optional<CranedId> m_parent_;
-  std::set<CranedId> m_children_;
   std::vector<CranedId> m_child_order_;
   std::map<CranedId, uint32_t> m_child_task_counts_;
   std::map<CranedId, FenceContribution> m_contributions_;
   RingRound m_ring_;
   uint64_t m_epoch_{0};
-  std::optional<uint64_t> m_completed_epoch_;
+  std::shared_ptr<const Fields> m_completed_delta_;
   std::optional<std::chrono::steady_clock::time_point> m_fence_deadline_;
   std::unique_ptr<grpc::ClientContext> m_outgoing_context_;
   int m_wake_fd_{-1};
+  bool m_terminating_{false};
   bool m_stopping_{false};
   bool m_failed_{false};
   std::function<void()> m_on_failure_;
@@ -121,9 +121,11 @@ struct Server::Impl : crane::grpc::mpi::pmi::Pmi::Service {
   size_t LocalArrivals_(Collective collective) const;
   bool CollectiveReady_(Collective collective) const;
   void StartFenceDeadline_();
-  grpc::Status Fence(grpc::ServerContext* context,
-                     const crane::grpc::mpi::pmi::FenceRequest* request,
-                     crane::grpc::mpi::pmi::FenceReply* reply) override;
+  grpc::Status Fence(
+      grpc::ServerContext* context,
+      grpc::ServerReaderWriter<crane::grpc::mpi::pmi::FenceReply,
+                               crane::grpc::mpi::pmi::FenceRequest>* stream)
+      override;
   grpc::Status Abort(grpc::ServerContext*,
                      const crane::grpc::mpi::pmi::AbortRequest* request,
                      crane::grpc::mpi::pmi::AbortReply* reply) override;

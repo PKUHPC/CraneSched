@@ -107,7 +107,8 @@ void Server::Impl::Pmi1GetKvsName_(Client& c, const pmi1::Fields& request) {
 }
 
 void Server::Impl::Pmi1Put_(Client& c, const pmi1::Fields& request) {
-  if (!request.contains("key") || !request.contains("value") ||
+  if ((request.contains("kvsname") && request.at("kvsname") != m_jobid_) ||
+      !request.contains("key") || !request.contains("value") ||
       request.at("key").empty() || request.at("key").size() >= kMaxKey ||
       request.at("value").size() >= kMaxValue) {
     Pmi1InvalidRequest_(c, request);
@@ -118,7 +119,8 @@ void Server::Impl::Pmi1Put_(Client& c, const pmi1::Fields& request) {
 }
 
 void Server::Impl::Pmi1Get_(Client& c, const pmi1::Fields& request) {
-  if (!request.contains("key") || request.at("key").empty() ||
+  if ((request.contains("kvsname") && request.at("kvsname") != m_jobid_) ||
+      !request.contains("key") || request.at("key").empty() ||
       request.at("key").size() >= kMaxKey) {
     Pmi1InvalidRequest_(c, request);
     return;

@@ -40,6 +40,7 @@ class Server {
             std::chrono::seconds timeout = std::chrono::seconds(60));
   std::optional<mpi::LaunchInfo> PrepareTask(uint32_t rank);
   bool ReceivePeers(const std::vector<std::pair<CranedId, std::string>>& peers);
+  void BeginTermination();
   void TaskExited(uint32_t rank);
   bool Failed() const;
   std::string Port() const;

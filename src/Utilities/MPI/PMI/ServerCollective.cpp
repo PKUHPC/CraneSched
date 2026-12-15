@@ -22,6 +22,36 @@
 
 namespace pmi {
 
+namespace {
+using crane::grpc::mpi::pmi::FenceReply;
+using crane::grpc::mpi::pmi::FenceRequest;
+
+// With 63-byte keys and 1023-byte values, even a full chunk fits well
+// within gRPC's default 4 MiB limit. Empty fences still send one message.
+template <class Stream, class Message>
+bool WriteDelta(Stream& stream, Message& message, const Fields& delta) {
+  constexpr size_t kEntriesPerChunk = 1024;
+  auto it = delta.begin();
+  do {
+    message.clear_kvs();
+    for (size_t i = 0; i < kEntriesPerChunk && it != delta.end(); ++i, ++it)
+      (*message.mutable_kvs())[it->first] = it->second;
+    if constexpr (std::is_same_v<Message, FenceRequest>)
+      message.set_more(it != delta.end());
+    if (!stream.Write(message)) return false;
+  } while (it != delta.end());
+  return true;
+}
+
+bool AppendDelta(Fields& delta, const auto& message) {
+  for (const auto& [key, value] : message.kvs())
+    if (key.empty() || key.size() >= kMaxKey || value.size() >= kMaxValue ||
+        !delta.emplace(key, value).second)
+      return false;
+  return true;
+}
+}  // namespace
+
 size_t Server::Impl::LocalArrivals_(Collective collective) const {
   size_t arrived = 0;
   for (const auto& [rank, c] : m_clients_)
@@ -38,8 +68,9 @@ bool Server::Impl::CollectiveReady_(Collective collective) const {
                                    ? m_ring_.contributions.size()
                                    : m_contributions_.size();
   return LocalArrivals_(collective) == m_local_size_ &&
-         contributions == m_children_.size() &&
-         m_peers_.size() + 1 == static_cast<size_t>(m_step_.nodelist_size());
+         contributions == m_child_task_counts_.size() &&
+         m_peer_ports_.size() + 1 ==
+             static_cast<size_t>(m_step_.nodelist_size());
 }
 
 void Server::Impl::StartFenceDeadline_() {
@@ -50,45 +81,54 @@ void Server::Impl::StartFenceDeadline_() {
 
 grpc::Status Server::Impl::Fence(
     grpc::ServerContext* context,
-    const crane::grpc::mpi::pmi::FenceRequest* request,
-    crane::grpc::mpi::pmi::FenceReply* reply) {
-  std::unique_lock lock(m_mutex_);
-  if (request->job_id() != m_step_.job_id() ||
-      request->step_id() != m_step_.step_id() ||
-      !m_children_.contains(request->craned_id()))
+    grpc::ServerReaderWriter<FenceReply, FenceRequest>* stream) {
+  FenceRequest request;
+  if (!stream->Read(&request) || request.job_id() != m_step_.job_id() ||
+      request.step_id() != m_step_.step_id() ||
+      !m_child_task_counts_.contains(request.craned_id()))
     return {grpc::StatusCode::INVALID_ARGUMENT,
             "unexpected step or tree member"};
-  if (request->pmi_version() != 0 && ProtocolVersion_() != 0 &&
-      request->pmi_version() != ProtocolVersion_())
+
+  const auto epoch = request.epoch();
+  const auto child = request.craned_id();
+  const auto version = request.pmi_version();
+  FenceContribution contribution{{}, version};
+  for (;;) {
+    if (!AppendDelta(contribution.kvs, request))
+      return {grpc::StatusCode::INVALID_ARGUMENT, "invalid KVS entry"};
+    if (!request.more()) break;
+    if (!stream->Read(&request) || request.job_id() != m_step_.job_id() ||
+        request.step_id() != m_step_.step_id() || request.epoch() != epoch ||
+        request.craned_id() != child || request.pmi_version() != version)
+      return {grpc::StatusCode::INVALID_ARGUMENT, "invalid fence continuation"};
+  }
+
+  std::unique_lock lock(m_mutex_);
+  if (version != 0 && ProtocolVersion_() != 0 && version != ProtocolVersion_())
     return {grpc::StatusCode::FAILED_PRECONDITION,
             "PMI protocol differs across step nodes"};
-  if (m_completed_epoch_ == request->epoch()) {
-    reply->set_ok(true);
-    reply->mutable_kvs()->insert(m_visible_kvs_.begin(), m_visible_kvs_.end());
-    return grpc::Status::OK;
+  if (epoch == m_epoch_) {
+    auto [it, inserted] =
+        m_contributions_.try_emplace(child, std::move(contribution));
+    if (!inserted && it->second != contribution)
+      return {grpc::StatusCode::INVALID_ARGUMENT, "conflicting fence retry"};
+    StartFenceDeadline_();
+    if (!m_cv_.wait_for(lock, m_timeout_, [&] {
+          return m_failed_ || m_stopping_ || m_epoch_ != epoch;
+        }))
+      Fail_("child fence timed out");
   }
-  if (request->epoch() != m_epoch_)
-    return {grpc::StatusCode::FAILED_PRECONDITION, "unexpected fence epoch"};
-  Fields incoming(request->kvs().begin(), request->kvs().end());
-  for (const auto& [key, value] : incoming)
-    if (key.empty() || key.size() >= kMaxKey || value.size() >= kMaxValue)
-      return {grpc::StatusCode::INVALID_ARGUMENT, "invalid KVS entry"};
-  FenceContribution contribution{std::move(incoming), request->pmi_version()};
-  auto [it, inserted] =
-      m_contributions_.emplace(request->craned_id(), contribution);
-  if (!inserted && it->second != contribution)
-    return {grpc::StatusCode::INVALID_ARGUMENT, "conflicting fence retry"};
-  StartFenceDeadline_();
-  auto deadline = std::chrono::steady_clock::now() + m_timeout_;
-  if (!m_cv_.wait_until(lock, deadline, [&] {
-        return m_failed_ || m_stopping_ ||
-               m_completed_epoch_ == request->epoch();
-      }))
-    Fail_("child fence timed out");
-  if (m_failed_ || m_stopping_ || context->IsCancelled())
+  if (m_failed_ || context->IsCancelled() ||
+      (m_stopping_ && (m_terminating_ || epoch == m_epoch_)))
     return {grpc::StatusCode::CANCELLED, "step fence did not complete"};
-  reply->set_ok(true);
-  reply->mutable_kvs()->insert(m_visible_kvs_.begin(), m_visible_kvs_.end());
+  if (!m_completed_delta_ || epoch != m_epoch_ - 1)
+    return {grpc::StatusCode::FAILED_PRECONDITION, "unexpected fence epoch"};
+  auto delta = m_completed_delta_;
+  lock.unlock();
+  FenceReply reply;
+  reply.set_ok(true);
+  if (!WriteDelta(*stream, reply, *delta))
+    return {grpc::StatusCode::CANCELLED, "fence reply interrupted"};
   return grpc::Status::OK;
 }
 
@@ -133,39 +173,46 @@ void Server::Impl::CompleteFence_(std::unique_lock<std::mutex>& lock) {
       return;
     }
   auto round = m_epoch_;
-  auto delta = m_pending_kvs_;
+  auto delta = std::move(m_pending_kvs_);
   for (const auto& [id, data] : m_contributions_)
     for (const auto& [key, value] : data.kvs) delta[key] = value;
   if (m_parent_) {
     auto stub = m_peers_.at(*m_parent_);
-    crane::grpc::mpi::pmi::FenceRequest request;
-    crane::grpc::mpi::pmi::FenceReply reply;
+    FenceRequest request;
     request.set_job_id(m_step_.job_id());
     request.set_step_id(m_step_.step_id());
     request.set_craned_id(m_config_.CranedIdOfThisNode);
     request.set_epoch(round);
     request.set_pmi_version(ProtocolVersion_());
-    request.mutable_kvs()->insert(delta.begin(), delta.end());
     m_outgoing_context_ = std::make_unique<grpc::ClientContext>();
     m_outgoing_context_->set_deadline(std::chrono::system_clock::now() +
                                       m_timeout_);
     auto* context = m_outgoing_context_.get();
     lock.unlock();
-    auto status = stub->Fence(context, request, &reply);
+    auto stream = stub->Fence(context);
+    bool ok = WriteDelta(*stream, request, delta) && stream->WritesDone();
+    delta.clear();
+    FenceReply reply;
+    bool received = false;
+    while (ok && stream->Read(&reply)) {
+      received = true;
+      ok = reply.ok() && AppendDelta(delta, reply);
+    }
+    if (!ok) context->TryCancel();
+    auto status = stream->Finish();
+    stream.reset();
     lock.lock();
     m_outgoing_context_.reset();
     if (m_stopping_ || m_failed_) return;
-    if (!status.ok() || !reply.ok()) {
+    if (!status.ok() || !ok || !received) {
       Fail_("parent fence failed");
       return;
     }
-    m_visible_kvs_ = Fields(reply.kvs().begin(), reply.kvs().end());
-  } else {
-    for (const auto& [key, value] : delta) m_visible_kvs_[key] = value;
   }
-  // Publish the complete snapshot before releasing either local clients or
-  // child RPCs. KVS_Put data is intentionally invisible until this point.
-  m_completed_epoch_ = round;
+  // Publish atomically after the complete exchange. Keep the last delta for
+  // retries.
+  for (const auto& [key, value] : delta) m_visible_kvs_[key] = value;
+  m_completed_delta_ = std::make_shared<const Fields>(std::move(delta));
   ++m_epoch_;
   m_pending_kvs_.clear();
   m_contributions_.clear();

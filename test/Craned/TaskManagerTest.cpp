@@ -650,8 +650,9 @@ TEST(StepTermination, BatchAndInteractiveShareGracePeriodAndPreserveCause) {
   for (bool interactive : {false, true}) {
     for (auto cause :
          {TaskFinalizeCause::CANCELLED_BY_USER, TaskFinalizeCause::TIMEOUT,
-          TaskFinalizeCause::DEADLINE}) {
+          TaskFinalizeCause::DEADLINE, TaskFinalizeCause::MPI_FAILURE}) {
       SCOPED_TRACE(static_cast<int>(cause));
+      ASSERT_TRUE(UsesKillWait_(cause));
       SCOPED_TRACE(interactive);
       StepToSupv spec;
       spec.set_type(interactive ? crane::grpc::Interactive

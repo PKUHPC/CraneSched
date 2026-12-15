@@ -80,6 +80,8 @@ class Runtime {
   virtual std::optional<LaunchInfo> PrepareTask(uint32_t rank) = 0;
   virtual bool ReceivePeers(
       const std::vector<std::pair<CranedId, std::string>>& peers) = 0;
+  // The scheduler is about to signal ranks. Their disconnects are expected.
+  virtual void BeginTermination() {}
   virtual void TaskExited(uint32_t rank) = 0;
   virtual bool Failed() const = 0;
 };

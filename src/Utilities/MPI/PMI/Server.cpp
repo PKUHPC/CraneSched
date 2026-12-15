@@ -124,7 +124,6 @@ bool Server::Init(const mpi::Config& config, const crane::grpc::StepToD& step,
     if (index > 0) s.m_parent_ = members[(index - 1) / 2];
     for (auto child : {index * 2 + 1, index * 2 + 2})
       if (child < members.size()) {
-        s.m_children_.insert(members[child]);
         s.m_child_order_.push_back(members[child]);
         s.m_child_task_counts_.emplace(members[child], subtree_sizes[child]);
       }
@@ -186,24 +185,26 @@ std::optional<mpi::LaunchInfo> Server::PrepareTask(uint32_t rank) {
 bool Server::ReceivePeers(
     const std::vector<std::pair<CranedId, std::string>>& peers) {
   auto& s = *impl_;
-  mpi::Config config;
-  std::vector<CranedId> nodelist;
-  {
-    std::lock_guard lock(s.m_mutex_);
-    if (s.m_wake_fd_ < 0 || !s.m_rpc_server_ || s.m_failed_ || s.m_stopping_)
-      return false;
-    config = s.m_config_;
-    nodelist.assign(s.m_step_.nodelist().begin(), s.m_step_.nodelist().end());
-  }
-  std::map<CranedId, std::shared_ptr<crane::grpc::mpi::pmi::Pmi::Stub>> stubs;
+  std::lock_guard lock(s.m_mutex_);
+  if (s.m_wake_fd_ < 0 || !s.m_rpc_server_ || s.m_failed_ || s.m_stopping_ ||
+      peers.size() + 1 != static_cast<size_t>(s.m_step_.nodelist_size()))
+    return false;
+  const auto& config = s.m_config_;
   std::map<CranedId, std::string> ports;
   for (const auto& [id, port] : peers) {
-    auto number = ParseNumber(port);
+    const auto number = ParseNumber(port);
     if (id == config.CranedIdOfThisNode || !number || *number == 0 ||
-        *number > 65535 || std::ranges::find(nodelist, id) == nodelist.end() ||
-        !config.CranedIdToNodeHostname.contains(id) ||
-        !config.CranedIdToNodeAddr.contains(id) || stubs.contains(id))
+        *number > 65535 || !config.CranedIdToNodeHostname.contains(id) ||
+        !config.CranedIdToNodeAddr.contains(id) ||
+        !ports.emplace(id, port).second)
       return false;
+  }
+  if (!s.m_peer_ports_.empty()) return s.m_peer_ports_ == ports;
+  for (const auto& id : s.m_step_.nodelist())
+    if (id != config.CranedIdOfThisNode && !ports.contains(id)) return false;
+
+  for (const auto& [id, port] : ports) {
+    if (s.m_parent_ != id && !s.m_child_task_counts_.contains(id)) continue;
     grpc::ChannelArguments args;
     std::shared_ptr<grpc::Channel> channel;
     if (config.UseTls) {
@@ -216,20 +217,17 @@ bool Server::ReceivePeers(
       channel = CreateTcpInsecureCustomChannel(config.CranedIdToNodeAddr.at(id),
                                                port, args);
     }
-    stubs.emplace(id, crane::grpc::mpi::pmi::Pmi::NewStub(channel));
-    ports.emplace(id, port);
+    s.m_peers_.emplace(id, crane::grpc::mpi::pmi::Pmi::NewStub(channel));
   }
-  if (stubs.size() + 1 != nodelist.size()) return false;
-  std::lock_guard lock(s.m_mutex_);
-  if (s.m_failed_ || s.m_stopping_) return false;
-  // Endpoint delivery can be retried; never replace a stub used by an in-flight
-  // RPC.
-  if (!s.m_peer_ports_.empty()) return s.m_peer_ports_ == ports;
   s.m_peer_ports_ = std::move(ports);
-  s.m_peers_ = std::move(stubs);
   s.m_cv_.notify_all();
   return true;
 }
+void Server::BeginTermination() {
+  std::lock_guard lock(impl_->m_mutex_);
+  impl_->m_terminating_ = true;
+}
+
 void Server::TaskExited(uint32_t rank) {
   auto& s = *impl_;
   std::lock_guard lock(s.m_mutex_);
@@ -245,8 +243,13 @@ bool Server::Failed() const {
 std::string Server::Port() const { return impl_->m_port_; }
 
 Server::Impl::~Impl() {
+  auto deadline = std::chrono::system_clock::now();
   {
     std::lock_guard lock(m_mutex_);
+    // The last local rank can finalize while a child is still reading its
+    // fence result. Let completed replies drain within the step's RPC budget.
+    if (!m_failed_ && !m_terminating_ && m_completed_delta_)
+      deadline += m_timeout_;
     m_stopping_ = true;
     if (m_outgoing_context_) m_outgoing_context_->TryCancel();
     Wake_();
@@ -254,7 +257,7 @@ Server::Impl::~Impl() {
   }
   // Do not hold the state lock while gRPC joins handlers waiting on that
   // lock.
-  if (m_rpc_server_) m_rpc_server_->Shutdown(std::chrono::system_clock::now());
+  if (m_rpc_server_) m_rpc_server_->Shutdown(deadline);
   if (m_collective_thread_.joinable()) m_collective_thread_.join();
   if (m_io_thread_.joinable()) m_io_thread_.join();
   if (m_wake_fd_ >= 0) close(m_wake_fd_);
@@ -267,6 +270,15 @@ void Server::Impl::Wake_() const {
 
 void Server::Impl::Fail_(std::string_view reason) {
   if (m_failed_ || m_stopping_) return;
+  if (m_terminating_) {
+    // A scheduler-initiated disconnect must wake pending collectives without
+    // broadcasting a second, competing terminal cause.
+    m_stopping_ = true;
+    if (m_outgoing_context_) m_outgoing_context_->TryCancel();
+    m_cv_.notify_all();
+    Wake_();
+    return;
+  }
   CRANE_ERROR("[Step #{}.{}] PMI-2 failure: {}", m_step_.job_id(),
               m_step_.step_id(), reason);
   m_failed_ = true;
@@ -354,9 +366,7 @@ void Server::Impl::IoLoop_() {
     std::vector<std::shared_ptr<crane::grpc::mpi::pmi::Pmi::Stub>> neighbors;
     {
       std::lock_guard lock(m_mutex_);
-      for (const auto& [id, stub] : m_peers_)
-        if (m_children_.contains(id) || m_parent_ == id)
-          neighbors.push_back(stub);
+      for (const auto& [id, stub] : m_peers_) neighbors.push_back(stub);
     }
     for (const auto& stub : neighbors) {
       grpc::ClientContext context;
@@ -395,6 +405,7 @@ class PmiRuntime final : public mpi::Runtime {
       const std::vector<std::pair<CranedId, std::string>>& peers) override {
     return m_server_.ReceivePeers(peers);
   }
+  void BeginTermination() override { m_server_.BeginTermination(); }
   void TaskExited(uint32_t rank) override { m_server_.TaskExited(rank); }
   bool Failed() const override {
     return m_server_.Failed() ||

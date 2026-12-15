@@ -112,10 +112,32 @@ static int CheckIntegerAttributes(int size) {
 
 int main(int argc, char** argv) {
   int spawned, size, rank, appnum;
-  CHECK(PMI2_Init(&spawned, &size, &rank, &appnum));
+  if (PMI2_Init(&spawned, &size, &rank, &appnum) != PMI2_SUCCESS) return 25;
   if (size != atoi(getenv("PMI_SIZE")) || rank != atoi(getenv("PMI_RANK")) ||
       appnum != 0)
     return 2;
+  if (argc > 1 && !strcmp(argv[1], "large-fence")) {
+    char key[32], value[1001], buffer[1024];
+    int length;
+    memset(value, 'x', sizeof(value) - 1);
+    value[sizeof(value) - 1] = '\0';
+    // The child contribution alone exceeds the default gRPC receive limit.
+    if (rank == 1)
+      for (int i = 0; i < 4300; ++i) {
+        snprintf(key, sizeof(key), "key%d", i);
+        CHECK(PMI2_KVS_Put(key, value));
+      }
+    CHECK(PMI2_KVS_Fence());
+    if (rank == 0) CHECK(PMI2_KVS_Put("key0", "updated"));
+    CHECK(PMI2_KVS_Fence());
+    CHECK(PMI2_KVS_Get(NULL, PMI2_ID_NULL, "key0", buffer, sizeof(buffer),
+                       &length));
+    if (strcmp(buffer, "updated")) return 27;
+    CHECK(PMI2_KVS_Get(NULL, PMI2_ID_NULL, "key4299", buffer, sizeof(buffer),
+                       &length));
+    if (strcmp(buffer, value)) return 28;
+    return PMI2_Finalize();
+  }
   if (argc > 1 && !strcmp(argv[1], "ring")) return CheckRing(rank, size);
   if (argc > 1 && !strcmp(argv[1], "init-contract")) {
     if (PMI2_Init(&spawned, &size, &rank, &appnum) != PMI2_ERR_INIT) return 22;
@@ -124,7 +146,8 @@ int main(int argc, char** argv) {
   }
   if (argc > 1 && !strcmp(argv[1], "abort-zero")) {
     if (atexit(FinalizeAtExit) != 0) return 24;
-    return PMI2_Abort(0, "intentional native test abort");
+    PMI2_Abort(0, "intentional native test abort");
+    return 26;
   }
   char jobid[128], key[64], value[1024];
   int found, length;

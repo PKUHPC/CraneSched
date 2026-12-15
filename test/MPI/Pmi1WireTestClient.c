@@ -128,10 +128,19 @@ int main(void) {
   if (!Exchange(fd, request, response, sizeof(response)) ||
       !Has(response, "cmd=put_result") || !Has(response, "rc=0"))
     return 7;
+  snprintf(request, sizeof(request),
+           "cmd=put kvsname=other key=rank_%d value=wrong\n", rank);
+  if (!Exchange(fd, request, response, sizeof(response)) ||
+      !Has(response, "cmd=put_result") || !Has(response, "rc=3"))
+    return 11;
   if (!Exchange(fd, "cmd=barrier_in\n", response, sizeof(response)) ||
       !Has(response, "cmd=barrier_out") || !Has(response, "rc=0"))
     return 8;
 
+  if (!Exchange(fd, "cmd=get kvsname=other key=rank_0\n", response,
+                sizeof(response)) ||
+      !Has(response, "cmd=get_result") || !Has(response, "rc=3"))
+    return 12;
   for (int peer = 0; peer < size; ++peer) {
     char expected[128];
     snprintf(expected, sizeof(expected), "%d  padding-", peer);

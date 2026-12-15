@@ -32,6 +32,8 @@ message FenceRequest {
   // 1 and 2 identify the PMI wire protocol negotiated by clients on this
   // step. Zero remains valid for requests from older CraneSched versions.
   uint32 pmi_version = 6;
+  // Only the final chunk commits this child contribution.
+  bool more = 7;
 }
 
 message FenceReply {
@@ -70,7 +72,8 @@ message RingReply {
 }
 
 service Pmi {
-  rpc Fence(FenceRequest) returns (FenceReply);
+  // One stream per epoch. Both directions carry only this epoch's updates.
+  rpc Fence(stream FenceRequest) returns (stream FenceReply);
   rpc Abort(AbortRequest) returns (AbortReply);
   rpc Ring(RingRequest) returns (RingReply);
 }
