@@ -341,7 +341,8 @@ func UpdateTLSConfig(config *Config) (*tls.Config, error) {
 }
 
 func UpdateTLSConfigContext(ctx context.Context, config *Config) (*tls.Config, error) {
-	if err := SignAndSaveUserCertificateContext(ctx, config); err != nil && !IsConfirmUncertainError(err) {
+	cert, err := ensureAndLoadUserCertificateContext(ctx, config)
+	if err != nil && !IsConfirmUncertainError(err) {
 		if IsLocalCredentialError(err) {
 			return nil, err
 		}
@@ -361,16 +362,8 @@ func UpdateTLSConfigContext(ctx context.Context, config *Config) (*tls.Config, e
 		return tlsConfig, nil
 	}
 
-	userKeyPath := fmt.Sprintf("%s/user.key", config.TlsConfig.UserTlsCertPath)
-	userCertPath := fmt.Sprintf("%s/user.pem", config.TlsConfig.UserTlsCertPath)
-
-	if !FileExists(userKeyPath) || !FileExists(userCertPath) || !FileExists(config.TlsConfig.ExternalCertFilePath) {
+	if !FileExists(config.TlsConfig.ExternalCertFilePath) {
 		return nil, fmt.Errorf("certificate files not found")
-	}
-
-	cert, err := tls.LoadX509KeyPair(userCertPath, userKeyPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load client certificate: %v", err)
 	}
 
 	CaCertContent, err := os.ReadFile(config.TlsConfig.ExternalCertFilePath)

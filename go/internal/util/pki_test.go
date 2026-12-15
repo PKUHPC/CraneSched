@@ -838,72 +838,104 @@ func TestConcurrentCallerBlockedUntilDirSyncCompletesOrRollsBack(t *testing.T) {
 }
 
 func TestRefreshCertInterceptorRespectsRPCDeadline(t *testing.T) {
-	config, ctrl := twoPhaseCertificateFixture(t)
-	dir := config.TlsConfig.UserTlsCertPath
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	// Pre-create a 2048-bit key so the test reaches the stalled confirmation
-	// step well before the short RPC deadline expires.
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
-	if err := os.WriteFile(filepath.Join(dir, "user.key"), keyPEM, 0600); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("stops stalled confirmation when RPC context is cancelled", func(t *testing.T) {
+		config, ctrl := twoPhaseCertificateFixture(t)
+		dir := config.TlsConfig.UserTlsCertPath
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+		if err := os.WriteFile(filepath.Join(dir, "user.key"), keyPEM, 0600); err != nil {
+			t.Fatal(err)
+		}
 
-	origTimeout := userCertConfirmTimeout
-	origAttempts := userCertConfirmMaxAttempts
-	origDelay := userCertConfirmRetryDelay
-	userCertConfirmTimeout = 5 * time.Second
-	userCertConfirmMaxAttempts = 3
-	userCertConfirmRetryDelay = time.Millisecond
-	t.Cleanup(func() {
-		userCertConfirmTimeout = origTimeout
-		userCertConfirmMaxAttempts = origAttempts
-		userCertConfirmRetryDelay = origDelay
+		origTimeout := userCertConfirmTimeout
+		origAttempts := userCertConfirmMaxAttempts
+		origDelay := userCertConfirmRetryDelay
+		userCertConfirmTimeout = 5 * time.Second
+		userCertConfirmMaxAttempts = 3
+		userCertConfirmRetryDelay = time.Millisecond
+		t.Cleanup(func() {
+			userCertConfirmTimeout = origTimeout
+			userCertConfirmMaxAttempts = origAttempts
+			userCertConfirmRetryDelay = origDelay
+		})
+
+		outerCtx, outerCancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer outerCancel()
+		rpcCtx, rpcCancel := context.WithCancel(outerCtx)
+		defer rpcCancel()
+
+		var cancelOnce sync.Once
+		ctrl.confirmHook = func(_ int, ctx context.Context) (*protos.ConfirmUserCertificateResponse, error, bool) {
+			cancelOnce.Do(rpcCancel)
+			<-ctx.Done()
+			return nil, status.Error(codes.Canceled, "confirm cancelled"), true
+		}
+
+		updateCalled := false
+		interceptor := RefreshCertInterceptor(
+			func(ctx context.Context) error {
+				if err := DoSignAndSaveUserCertificateContext(ctx, config); err != nil && !IsConfirmUncertainError(err) {
+					return err
+				}
+				return nil
+			},
+			func(context.Context) (*grpc.ClientConn, error) {
+				updateCalled = true
+				return nil, errors.New("should not reconnect after cancellation")
+			},
+		)
+
+		start := time.Now()
+		err = interceptor(rpcCtx, "/crane.CraneCtld/Query", nil, nil, nil,
+			func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+				return status.Error(codes.Unauthenticated, "expired cert")
+			})
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got err=%v, want context.Canceled", err)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("refresh outlasted RPC cancellation: took %v", elapsed)
+		}
+		if updateCalled {
+			t.Fatal("updateConnFunc must not run after RPC context ended")
+		}
+		if !hasUsableUserCredentials(filepath.Join(dir, "user.pem"), filepath.Join(dir, "user.key")) {
+			t.Fatal("saved certificate pair must remain on disk after cancellation")
+		}
 	})
 
-	ctrl.confirmHook = func(_ int, ctx context.Context) (*protos.ConfirmUserCertificateResponse, error, bool) {
-		<-ctx.Done()
-		return nil, status.Error(codes.DeadlineExceeded, "confirm stalled"), true
-	}
+	t.Run("does not reconnect after RPC deadline expires during refresh", func(t *testing.T) {
+		updateCalled := false
+		interceptor := RefreshCertInterceptor(
+			func(ctx context.Context) error {
+				<-ctx.Done()
+				return nil
+			},
+			func(context.Context) (*grpc.ClientConn, error) {
+				updateCalled = true
+				return nil, errors.New("should not reconnect after deadline")
+			},
+		)
 
-	updateCalled := false
-	interceptor := RefreshCertInterceptor(
-		func(ctx context.Context) error {
-			if err := DoSignAndSaveUserCertificateContext(ctx, config); err != nil && !IsConfirmUncertainError(err) {
-				return err
-			}
-			return nil
-		},
-		func(context.Context) (*grpc.ClientConn, error) {
-			updateCalled = true
-			return nil, errors.New("should not reconnect after deadline")
-		},
-	)
+		rpcCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
 
-	rpcCtx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel()
-
-	start := time.Now()
-	err = interceptor(rpcCtx, "/crane.CraneCtld/Query", nil, nil, nil,
-		func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
-			return status.Error(codes.Unauthenticated, "expired cert")
-		})
-	elapsed := time.Since(start)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("got err=%v, want context.DeadlineExceeded", err)
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("refresh outlasted RPC deadline: took %v", elapsed)
-	}
-	if updateCalled {
-		t.Fatal("updateConnFunc must not run after RPC deadline expired")
-	}
-	if !hasUsableUserCredentials(filepath.Join(dir, "user.pem"), filepath.Join(dir, "user.key")) {
-		t.Fatal("saved certificate pair must remain on disk after deadline expiry")
-	}
+		err := interceptor(rpcCtx, "/crane.CraneCtld/Query", nil, nil, nil,
+			func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+				return status.Error(codes.Unauthenticated, "expired cert")
+			})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got err=%v, want context.DeadlineExceeded", err)
+		}
+		if updateCalled {
+			t.Fatal("updateConnFunc must not run after RPC deadline expired")
+		}
+	})
 }

@@ -83,36 +83,49 @@ func SignAndSaveUserCertificate(config *Config) error {
 }
 
 func SignAndSaveUserCertificateContext(ctx context.Context, config *Config) error {
+	_, err := ensureAndLoadUserCertificateContext(ctx, config)
+	return err
+}
+
+func loadUsableUserCredentials(certPath, keyPath string) (tls.Certificate, bool) {
+	if !FileExists(certPath) || !FileExists(keyPath) {
+		return tls.Certificate{}, false
+	}
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return tls.Certificate{}, false
+	}
+	return cert, true
+}
+
+func ensureAndLoadUserCertificateContext(ctx context.Context, config *Config) (tls.Certificate, error) {
 	dir := config.TlsConfig.UserTlsCertPath
 	certPath := filepath.Join(dir, "user.pem")
 	keyPath := filepath.Join(dir, "user.key")
 
-	// Hold a shared directory lock around the fast-path usability check so a
-	// concurrent caller cannot observe and confirm a newly renamed user.pem
+	// Hold a shared directory lock around both usability check and keypair load
+	// so a concurrent caller cannot observe and confirm a newly renamed user.pem
 	// before the installer's directory sync completes (or rolls back).
 	unlock, err := lockUserCredentialDirMode(ctx, dir, syscall.LOCK_SH)
 	if err == nil {
-		usable := hasUsableUserCredentials(certPath, keyPath)
+		cert, usable := loadUsableUserCredentials(certPath, keyPath)
 		unlock()
 		if usable {
-			return nil
+			return cert, nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
+			return tls.Certificate{}, err
 		}
-		return &LocalCredentialError{Err: fmt.Errorf("lock user credential directory %s: %w", dir, err)}
+		return tls.Certificate{}, &LocalCredentialError{Err: fmt.Errorf("lock user credential directory %s: %w", dir, err)}
 	}
 
 	return signAndSaveUserCertificateLocked(ctx, config, true)
 }
 
 func hasUsableUserCredentials(certPath, keyPath string) bool {
-	if !FileExists(certPath) || !FileExists(keyPath) {
-		return false
-	}
-	_, err := tls.LoadX509KeyPair(certPath, keyPath)
-	return err == nil
+	_, ok := loadUsableUserCredentials(certPath, keyPath)
+	return ok
 }
 
 func DoSignAndSaveUserCertificate(config *Config) error {
@@ -120,7 +133,8 @@ func DoSignAndSaveUserCertificate(config *Config) error {
 }
 
 func DoSignAndSaveUserCertificateContext(ctx context.Context, config *Config) error {
-	return signAndSaveUserCertificateLocked(ctx, config, false)
+	_, err := signAndSaveUserCertificateLocked(ctx, config, false)
+	return err
 }
 
 func lockUserCredentialDir(ctx context.Context, dir string) (func(), error) {
@@ -162,9 +176,9 @@ func defaultSyncCredentialDir(dir string) error {
 	return errors.Join(d.Sync(), d.Close())
 }
 
-func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyIfMissing bool) error {
+func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyIfMissing bool) (tls.Certificate, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return tls.Certificate{}, err
 	}
 
 	dir := config.TlsConfig.UserTlsCertPath
@@ -173,7 +187,7 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 
 	createdDirs, err := mkdirAllTracked(dir, 0700)
 	if err != nil {
-		return &LocalCredentialError{Err: fmt.Errorf("prepare user credential directory %s: %w", dir, err)}
+		return tls.Certificate{}, &LocalCredentialError{Err: fmt.Errorf("prepare user credential directory %s: %w", dir, err)}
 	}
 	committed := false
 	defer func() {
@@ -187,21 +201,23 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 	unlock, err := lockUserCredentialDir(ctx, dir)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
+			return tls.Certificate{}, err
 		}
-		return &LocalCredentialError{Err: fmt.Errorf("lock user credential directory %s: %w", dir, err)}
+		return tls.Certificate{}, &LocalCredentialError{Err: fmt.Errorf("lock user credential directory %s: %w", dir, err)}
 	}
 	defer unlock()
 
-	if onlyIfMissing && hasUsableUserCredentials(certPath, keyPath) {
-		committed = true
-		return nil
+	if onlyIfMissing {
+		if cert, usable := loadUsableUserCredentials(certPath, keyPath); usable {
+			committed = true
+			return cert, nil
+		}
 	}
 
 	uid := uint32(os.Getuid())
 	privateKey, privateKeyPEM, createKey, err := userCertificateKey(keyPath)
 	if err != nil {
-		return &LocalCredentialError{Err: err}
+		return tls.Certificate{}, &LocalCredentialError{Err: err}
 	}
 
 	csrTemplate := &x509.CertificateRequest{
@@ -214,7 +230,7 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 
 	csrBytes, err := x509.CreateCertificateRequest(rand.Reader, csrTemplate, privateKey)
 	if err != nil {
-		return err
+		return tls.Certificate{}, err
 	}
 
 	csrPEM := pem.EncodeToMemory(&pem.Block{
@@ -227,7 +243,7 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 	// with the real local I/O error instead of minting an unsaveable certificate.
 	stage, err := prepareUserCredentialStage(dir, privateKeyPEM, csrPEM, createKey)
 	if err != nil {
-		return &LocalCredentialError{Err: err}
+		return tls.Certificate{}, &LocalCredentialError{Err: err}
 	}
 	defer stage.cleanup()
 
@@ -235,7 +251,7 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 
 	creds, err := credentials.NewClientTLSFromFile(config.TlsConfig.CaFilePath, "*."+config.TlsConfig.DomainSuffix)
 	if err != nil {
-		return err
+		return tls.Certificate{}, err
 	}
 
 	conn, err := grpc.NewClient(serverAddr,
@@ -245,7 +261,7 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 		grpc.WithIdleTimeout(time.Duration(math.MaxInt64)))
 
 	if err != nil {
-		return err
+		return tls.Certificate{}, err
 	}
 
 	client := protos.NewCraneCtldClient(conn)
@@ -255,30 +271,34 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 
 	response, err := client.SignUserCertificate(ctx, request)
 	if err != nil {
-		return err
+		return tls.Certificate{}, err
 	}
 
 	if !response.Ok {
-		return fmt.Errorf("%s", ErrMsg(response.Reason))
+		return tls.Certificate{}, fmt.Errorf("%s", ErrMsg(response.Reason))
 	}
 
 	certificate := []byte(response.Certificate)
 	signedPair, err := tls.X509KeyPair(certificate, privateKeyPEM)
 	if err != nil {
-		return fmt.Errorf("invalid signed user certificate: %w", err)
+		return tls.Certificate{}, fmt.Errorf("invalid signed user certificate: %w", err)
 	}
 	expectedCert, err := x509.ParseCertificate(signedPair.Certificate[0])
 	if err != nil {
-		return fmt.Errorf("parse signed user certificate: %w", err)
+		return tls.Certificate{}, fmt.Errorf("parse signed user certificate: %w", err)
 	}
 	if err := stage.commit(ctx, certificate); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
+			return tls.Certificate{}, err
 		}
-		return &LocalCredentialError{Err: err}
+		return tls.Certificate{}, &LocalCredentialError{Err: err}
 	}
 	committed = true
-	return confirmUserCertificateContext(ctx, config, uid, expectedCert)
+	installedPair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return tls.Certificate{}, &LocalCredentialError{Err: fmt.Errorf("reload saved user certificate: %w", err)}
+	}
+	return installedPair, confirmUserCertificateContext(ctx, config, uid, expectedCert)
 }
 
 func isDefinitiveConfirmError(err error) bool {
