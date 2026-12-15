@@ -238,7 +238,7 @@ class CtldClient {
                              uint32_t exit_code,
                              std::optional<std::string> reason = std::nullopt);
 
-  void UpdateNodeDrainState(bool is_drain, const std::string& reason);
+  bool UpdateNodeDrainState(bool is_drain, const std::string& reason);
 
   [[nodiscard]] std::map<job_id_t, std::map<step_id_t, StepStatus>>
   GetAllStepStatusChange();
@@ -264,7 +264,7 @@ class CtldClient {
 
   void NodeHealthCheck_();
 
-  void UpdateNodeDrainState_(const CtldClientStateMachine::Session& session,
+  bool UpdateNodeDrainState_(const CtldClientStateMachine::Session& session,
                              bool is_drain, const std::string& reason);
 
   absl::Mutex m_step_status_change_mtx_;

@@ -1255,6 +1255,31 @@ class CforedStreamTest : public ::testing::Test {
     return true;
   }
 
+  void TrackRunningNodeJob(const std::string& node_name, job_id_t job_id) {
+    g_job_scheduler->m_node_to_jobs_map_[node_name].insert(job_id);
+  }
+
+  void PushStatusChange(job_id_t job_id, step_id_t step_id, uint32_t exit_code,
+                        crane::grpc::JobStatus new_status,
+                        const std::string& craned_index,
+                        const std::string& reason,
+                        const google::protobuf::Timestamp& timestamp) {
+    auto& scheduler = *g_job_scheduler;
+    scheduler.m_job_status_change_pending_.push_back(
+        {.job_id = job_id,
+         .step_id = step_id,
+         .exit_code = exit_code,
+         .new_status = new_status,
+         .craned_index = craned_index,
+         .reason = reason,
+         .timestamp = timestamp});
+    ++scheduler.m_job_status_change_queue_size_;
+  }
+
+  void FlushStatusChanges() { g_job_scheduler->CleanJobStatusChangeQueueCb_(); }
+
+  void WaitRpcPool() { g_job_scheduler->m_rpc_worker_pool_->wait(); }
+
   Ctld::CtldServer controller_;
   std::filesystem::path db_dir_;
   std::unique_ptr<Ctld::CtldForInternalServiceImpl> service_;
@@ -1354,15 +1379,25 @@ TEST_F(CforedStreamTest, RestoresRendezvousBeforeMpiStepLaunch) {
 std::unique_ptr<MongodbClient> TakeSharedTestMongodbClient();
 void ReturnSharedTestMongodbClient(std::unique_ptr<MongodbClient> client);
 
+class ScopedTestMongoClient {
+ public:
+  ScopedTestMongoClient()
+      : old_level_(std::exchange(g_config.CraneCtldDebugLevel, "off")) {
+    g_db_client = TakeSharedTestMongodbClient();
+  }
+  ~ScopedTestMongoClient() {
+    ReturnSharedTestMongodbClient(std::move(g_db_client));
+    g_config.CraneCtldDebugLevel = std::move(old_level_);
+  }
+
+ private:
+  std::string old_level_;
+};
+
 TEST_F(CforedStreamTest, CompletionWaitsForOlderStatusWrite) {
   auto* step = InstallConfiguringStep();
   auto* fault = InjectFault();
-  auto old_level = std::exchange(g_config.CraneCtldDebugLevel, "off");
-  g_db_client = TakeSharedTestMongodbClient();
-  absl::Cleanup cleanup = [&] {
-    ReturnSharedTestMongodbClient(std::move(g_db_client));
-    g_config.CraneCtldDebugLevel = std::move(old_level);
-  };
+  ScopedTestMongoClient mongo_client;
   std::promise<void> writing, release, requested;
   auto gate = release.get_future();
   fault->before_store = [&] {
@@ -1398,6 +1433,137 @@ TEST_F(CforedStreamTest, CompletionWaitsForOlderStatusWrite) {
   recovered.StepStatusChange(crane::grpc::Starting, 0, "", "b", {}, &ready);
   EXPECT_EQ(recovered.Status(), crane::grpc::Completing);
   EXPECT_TRUE(ready.craned_step_exec_map.empty());
+}
+
+TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
+  ScopedTestMongoClient mongo_client;
+  const bool old_requeue = g_config.CtldConf.JobRequeue;
+  const auto old_nodes = g_config.Nodes;
+  const auto old_node_order = g_config.NodeOrder;
+  const auto old_aliases = g_config.CranedIdByAlias;
+  const auto old_partitions = g_config.Partitions;
+  const auto old_partition_order = g_config.PartitionOrder;
+  auto old_meta = std::move(g_meta_container);
+  auto old_account = std::move(g_account_meta_container);
+  auto old_keeper = std::move(g_craned_keeper);
+  absl::Cleanup restore = [&] {
+    WaitRpcPool();
+    g_config.CtldConf.JobRequeue = old_requeue;
+    g_config.Nodes = old_nodes;
+    g_config.NodeOrder = old_node_order;
+    g_config.CranedIdByAlias = old_aliases;
+    g_config.Partitions = old_partitions;
+    g_config.PartitionOrder = old_partition_order;
+    g_craned_keeper = std::move(old_keeper);
+    spdlog::drop("conn");
+    g_runtime_status.conn_logger.reset();
+    g_account_meta_container = std::move(old_account);
+    g_meta_container = std::move(old_meta);
+  };
+
+  g_config.CtldConf.JobRequeue = true;
+  g_config.Nodes.clear();
+  g_config.NodeOrder.clear();
+  g_config.CranedIdByAlias.clear();
+  g_config.Partitions.clear();
+  for (const char* name : {"node0", "node1", "node2", "peer"}) {
+    auto node = std::make_shared<Config::Node>();
+    node->cpu = 4;
+    node->memory_bytes = 4096ULL * 1024 * 1024;
+    g_config.Nodes.emplace(name, std::move(node));
+    g_config.NodeOrder.push_back(name);
+    g_config.CranedIdByAlias.emplace(name, name);
+    g_config.Partitions["CPU"].nodes.emplace(name);
+  }
+  g_config.PartitionOrder = {"CPU"};
+
+  g_meta_container = std::make_unique<CranedMetaContainer>();
+  g_meta_container->InitFromConfig(g_config);
+  for (const char* name : {"node0", "node1", "node2", "peer"}) {
+    g_meta_container->CranedUp(name, {});
+  }
+  g_account_meta_container = std::make_unique<AccountMetaContainer>();
+  g_craned_keeper = std::make_unique<CranedKeeper>(0);
+
+  // Pre-drain node1 to confirm existing craned-supplied drain reason is kept.
+  ASSERT_TRUE(g_meta_container->UpdateNodeDrainState(
+      "node1", true, "Supervisor launch failed (not ready)"));
+
+  // Use a 2-node completing daemon step (reporting node + "peer") so the
+  // callback exercises the full CleanJobStatusChangeQueueCb_ isolation path
+  // without requiring a live MongoDB server for final job archival.
+  auto install_completing_daemon_job = [&](const std::string& node_name) {
+    auto job = std::make_unique<JobInCtld>();
+    job->type = crane::grpc::Batch;
+    job->SetUsername("u1");
+    job->account = "acct1";
+    job->account_chain = {"acct1", "root"};
+    job->qos = "normal";
+    job->partition_id = "CPU";
+    job->SetTimeLimit(absl::Minutes(5));
+    job->SetCranedIds({node_name, "peer"});
+    job->SetStatus(crane::grpc::Pending);
+    std::vector<JobInCtld*> batch{job.get()};
+    EXPECT_TRUE(
+        g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(batch));
+    const job_id_t job_id = job->JobId();
+    job->SetStatus(crane::grpc::Running);
+    job->SetStartTime(absl::Now());
+    job->SetEndTime(job->StartTime() + job->time_limit);
+    EXPECT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+        0, job->JobDbId(), job->RuntimeAttr()));
+
+    auto daemon = std::make_unique<DaemonStepInCtld>();
+    daemon->job = job.get();
+    daemon->job_id = job_id;
+    daemon->SetStepId(kDaemonStepId);
+    daemon->SetStepType(crane::grpc::DAEMON);
+    daemon->SetExecutionNodes({node_name, "peer"});
+    daemon->SetRunningNodes({node_name, "peer"});
+    daemon->SetStatus(crane::grpc::Completing);
+    EXPECT_TRUE(g_embedded_db_client->AppendSteps({daemon.get()}));
+    job->SetDaemonStep(std::move(daemon));
+
+    TrackRunningNodeJob(node_name, job_id);
+    TrackRunningNodeJob("peer", job_id);
+    InstallJob(std::move(job));
+    return job_id;
+  };
+
+  const job_id_t job0 = install_completing_daemon_job("node0");
+  const job_id_t job1 = install_completing_daemon_job("node1");
+  const job_id_t job2 = install_completing_daemon_job("node2");
+
+  auto now_ts = google::protobuf::util::TimeUtil::GetCurrentTime();
+  PushStatusChange(
+      job0, kDaemonStepId, ExitCode::EC_SPAWN_FAILED, crane::grpc::Failed,
+      "node0", "Cannot spawn a new process inside the instance of job", now_ts);
+  PushStatusChange(job1, kDaemonStepId, ExitCode::EC_CGROUP_ERR,
+                   crane::grpc::Failed, "node1", "Failed to get cgroup for job",
+                   now_ts);
+  PushStatusChange(job2, kDaemonStepId, ExitCode::EC_EXEC_ERR,
+                   crane::grpc::Failed, "node2",
+                   "Container is not enabled in this craned.", now_ts);
+  FlushStatusChanges();
+
+  auto node0 = g_meta_container->GetCranedMetaPtr("node0");
+  ASSERT_TRUE(static_cast<bool>(node0));
+  EXPECT_TRUE(node0->drain);
+  EXPECT_NE(node0->state_reason.find("Step 0 launch failed:"),
+            std::string::npos);
+
+  auto node1 = g_meta_container->GetCranedMetaPtr("node1");
+  ASSERT_TRUE(static_cast<bool>(node1));
+  EXPECT_TRUE(node1->drain);
+  EXPECT_EQ(node1->state_reason, "Supervisor launch failed (not ready)");
+
+  auto node2 = g_meta_container->GetCranedMetaPtr("node2");
+  ASSERT_TRUE(static_cast<bool>(node2));
+  EXPECT_FALSE(node2->drain);
+
+  auto peer = g_meta_container->GetCranedMetaPtr("peer");
+  ASSERT_TRUE(static_cast<bool>(peer));
+  EXPECT_FALSE(peer->drain);
 }
 
 TEST_F(CforedStreamTest, CompletionRetryRequiresDurableCleanup) {

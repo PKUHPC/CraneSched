@@ -1867,9 +1867,12 @@ bool JobManager::RunPrologWhenAllocSteps_(job_id_t job_id, step_id_t step_id,
 }
 
 bool JobManager::IsNodeNssLookupFailure_(std::string_view reason) {
-  return reason.starts_with("user lookup failed") ||
-         reason.starts_with("getgrouplist failed") ||
-         reason.starts_with("PRIMARY_GID_NOT_AUTHORIZED");
+  // Only confirmed NSS service errors count toward node-isolation drain.
+  // Nonexistent UID lookups (getpwuid_r rc == 0) and unauthorized primary GID
+  // rejections (PRIMARY_GID_NOT_AUTHORIZED) are submission/account errors and
+  // must not allow repeated bad submissions to drain a healthy node.
+  return reason.starts_with("user lookup NSS error") ||
+         reason.starts_with("getgrouplist failed");
 }
 
 std::optional<std::string> JobManager::FormatSpawnDrainReason_(
@@ -1891,12 +1894,20 @@ std::optional<std::string> JobManager::FormatSpawnDrainReason_(
   return std::nullopt;
 }
 
-void JobManager::DrainNodeForLaunchFailure_(const std::string& reason) {
+// Node-level launch infrastructure failures (cgroup setup, local csupervisor
+// fork/pipe/handshake errors, or consecutive NSS outages) indicate an unhealthy
+// compute node regardless of step ID, so craned requests node drain for any
+// step to prevent black-holing subsequent jobs. Automatic batch requeue in
+// CraneCtld remains restricted to Step 0 failures before Step 1 completes.
+bool JobManager::DrainNodeForLaunchFailure_(const std::string& reason) {
   CRANE_ERROR("Node-level step launch failure; requesting node drain: {}.",
               reason);
-  if (g_ctld_client) {
-    g_ctld_client->UpdateNodeDrainState(true, reason);
-  }
+  if (!g_ctld_client) return false;
+  if (g_ctld_client->UpdateNodeDrainState(true, reason)) return true;
+  CRANE_ERROR(
+      "Failed to confirm node drain with CraneCtld for launch failure: {}.",
+      reason);
+  return false;
 }
 
 void JobManager::RecordNssLookupResult_(bool ok, std::string_view reason) {
@@ -1929,14 +1940,24 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
   }
   auto* job = job_ptr.get();
 
+  // Register the step before any early failure returns so Step 0's
+  // Completing/terminal status pair is retained on the step and flushed when
+  // CraneCtld acknowledges cleanup with FreeSteps.
+  auto* step_ptr = step.get();
+  {
+    absl::MutexLock lk(job->step_map_mtx.get());
+    job->step_map.emplace(step->step_id, std::move(step));
+  }
+
   // Check if the step is acceptable.
   // We keep this container check here in case we support enabling/disabling
   // container functionality on parts of nodes in the future.
-  if (step->IsContainer() && !g_config.Container.Enabled) {
+  if (step_ptr->IsContainer() && !g_config.Container.Enabled) {
     CRANE_ERROR("Container support is disabled but job #{} requires it.",
                 job_id);
+    step_ptr->err_before_supv_start = true;
     SendCompletingAndTerminal_(job_id, step_id, crane::grpc::JobStatus::Failed,
-                               ExitCode::EC_SPAWN_FAILED,
+                               ExitCode::EC_EXEC_ERR,
                                "Container is not enabled in this craned.");
     return;
   }
@@ -1958,6 +1979,7 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
       }
     } else {
       CRANE_ERROR("Failed to get cgroup for job#{}", job_id);
+      step_ptr->err_before_supv_start = true;
       DrainNodeForLaunchFailure_("Job cgroup creation failed");
       SendCompletingAndTerminal_(
           job_id, step_id, crane::grpc::JobStatus::Failed,
@@ -1965,12 +1987,6 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
           fmt::format("Failed to get cgroup for job#{} ", job_id));
       return;
     }
-  }
-
-  auto* step_ptr = step.get();
-  {
-    absl::MutexLock lk(job->step_map_mtx.get());
-    job->step_map.emplace(step->step_id, std::move(step));
   }
 
   // SpawnSupervisor reports failure before registering a supervisor when
@@ -1990,10 +2006,14 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
     case StepInstance::PrepareFailureKind::kGroupResolutionFailed:
       if (IsNodeNssLookupFailure_(prepare_reason)) {
         RecordNssLookupResult_(false, prepare_reason);
+        SendCompletingAndTerminal_(job_id, step_id,
+                                   crane::grpc::JobStatus::Failed,
+                                   ExitCode::EC_SPAWN_FAILED, prepare_reason);
+      } else {
+        SendCompletingAndTerminal_(
+            job_id, step_id, crane::grpc::JobStatus::Failed,
+            ExitCode::EC_PERMISSION_DENIED, prepare_reason);
       }
-      SendCompletingAndTerminal_(job_id, step_id,
-                                 crane::grpc::JobStatus::Failed,
-                                 ExitCode::EC_SPAWN_FAILED, prepare_reason);
       return;
     case StepInstance::PrepareFailureKind::kCgroupError:
     case StepInstance::PrepareFailureKind::kNone:
@@ -2013,13 +2033,15 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
   err = step_ptr->SpawnSupervisor(job->GetJobEnvMap());
   if (err != CraneErrCode::SUCCESS) {
     step_ptr->err_before_supv_start = true;
-    if (auto drain_reason = FormatSpawnDrainReason_(step_ptr->SpawnFailure());
-        drain_reason.has_value()) {
+    auto drain_reason = FormatSpawnDrainReason_(step_ptr->SpawnFailure());
+    if (drain_reason.has_value()) {
       DrainNodeForLaunchFailure_(*drain_reason);
     }
+    const uint32_t spawn_exit_code = drain_reason.has_value()
+                                         ? ExitCode::EC_SPAWN_FAILED
+                                         : ExitCode::EC_EXEC_ERR;
     SendCompletingAndTerminal_(
-        job_id, step_id, crane::grpc::JobStatus::Failed,
-        ExitCode::EC_SPAWN_FAILED,
+        job_id, step_id, crane::grpc::JobStatus::Failed, spawn_exit_code,
         fmt::format("Cannot spawn a new process inside the instance of job #{}",
                     job_id));
   } else {

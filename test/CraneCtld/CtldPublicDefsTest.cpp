@@ -1607,8 +1607,9 @@ TEST(ShouldRequeueTest, DaemonLaunchFailureRequeuesWhenPrimaryNeverFinished) {
     EXPECT_FALSE(job.ShouldRequeue());
   }
 
-  // Invalid container identity on Step 0 (EC_PERMISSION_DENIED) and user
-  // cancellation must not auto-requeue.
+  // Invalid container identity (EC_PERMISSION_DENIED), non-drainable config/
+  // endpoint failures (EC_EXEC_ERR), and user cancellation must not
+  // auto-requeue.
   {
     Ctld::JobInCtld job;
     job.type = crane::grpc::Batch;
@@ -1616,6 +1617,9 @@ TEST(ShouldRequeueTest, DaemonLaunchFailureRequeuesWhenPrimaryNeverFinished) {
     job.SetPrimaryStepStatus(crane::grpc::Invalid);
     job.SetStatus(crane::grpc::Failed);
     job.SetExitCode(ExitCode::EC_PERMISSION_DENIED);
+    EXPECT_FALSE(job.ShouldRequeue());
+
+    job.SetExitCode(ExitCode::EC_EXEC_ERR);
     EXPECT_FALSE(job.ShouldRequeue());
 
     job.SetStatus(crane::grpc::Cancelled);

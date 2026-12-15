@@ -6422,6 +6422,12 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     crane::grpc::RuntimeAttrOfStep attr;
   };
   std::vector<StepRuntimeSnapshot> rn_steps;
+  // Nodes that reported a Step 0 node-level launch failure before Step 1
+  // completed. Drained after releasing job-map locks (respecting global lock
+  // ordering) and before ResetAndRequeueJobs_ so a dropped UpdateNodeDrainState
+  // RPC from craned cannot cause a requeued job to bounce back onto the faulty
+  // node.
+  absl::flat_hash_map<CranedId, std::string> daemon_launch_failed_nodes;
   {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
@@ -6494,6 +6500,19 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         CRANE_TRACE(
             "[Step #{}.{}] Daemon step status change received, status: {}.",
             job->JobId(), step_id, new_status);
+        if (craned_index != kCtldPrologInternalNodeIndex &&
+            !IsFinishedStepStatus(job->PrimaryStepStatus()) &&
+            new_status == crane::grpc::JobStatus::Failed &&
+            (exit_code == ExitCode::EC_SPAWN_FAILED ||
+             exit_code == ExitCode::EC_CGROUP_ERR)) {
+          std::string fallback_reason =
+              reason.empty() ? (exit_code == ExitCode::EC_CGROUP_ERR
+                                    ? "Step 0 cgroup creation failed"
+                                    : "Step 0 supervisor launch failed")
+                             : fmt::format("Step 0 launch failed: {}", reason);
+          daemon_launch_failed_nodes.try_emplace(craned_index,
+                                                 std::move(fallback_reason));
+        }
         auto* step = job->DaemonStep();
         job_finished_status = step->StepStatusChange(
             new_status, exit_code, reason, craned_index, timestamp, &context,
@@ -6666,6 +6685,20 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     SpliceFinalArrayParentsFromPendingMapNoLock_(final_array_parents);
   }  // Release m_pending_job_map_mtx_, m_running_job_map_mtx_ and
      // m_job_indexes_mtx_
+
+  // Guarantee node isolation on Step 0 node-level launch failure before any
+  // requeued job can be re-inserted or scheduled. If craned's own
+  // UpdateNodeDrainState RPC already drained the node, UpdateNodeDrainState is
+  // a no-op and preserves craned's more specific reason.
+  for (const auto& [craned_id, drain_reason] : daemon_launch_failed_nodes) {
+    if (g_meta_container && !g_meta_container->UpdateNodeDrainState(
+                                craned_id, true, drain_reason)) {
+      CRANE_WARN(
+          "Failed to ensure node '{}' is drained after Step 0 launch failure: "
+          "{}",
+          craned_id, drain_reason);
+    }
+  }
   auto state_machine_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - state_machine_begin)

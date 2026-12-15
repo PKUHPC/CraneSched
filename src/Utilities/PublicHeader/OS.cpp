@@ -140,7 +140,10 @@ std::expected<std::vector<gid_t>, std::string> GetUserGroups_(uid_t uid) {
          ERANGE) {
     buffer.resize(buffer.size() * 2);
   }
-  if (rc != 0 || entry == nullptr) return std::unexpected("user lookup failed");
+  if (rc != 0)
+    return std::unexpected(
+        std::format("user lookup NSS error: {}", std::strerror(rc)));
+  if (entry == nullptr) return std::unexpected("user lookup failed: not found");
 
   int group_count = 16;
   std::vector<gid_t> groups(static_cast<size_t>(group_count));
@@ -155,8 +158,9 @@ std::expected<std::vector<gid_t>, std::string> GetUserGroups_(uid_t uid) {
       groups.resize(static_cast<size_t>(requested_count));
       return groups;
     }
-    if (requested_count <= group_count ||
-        static_cast<size_t>(requested_count) > kMaxExecutionGroups)
+    if (static_cast<size_t>(requested_count) > kMaxExecutionGroups)
+      return std::unexpected("user group list exceeds maximum size");
+    if (requested_count <= group_count)
       return std::unexpected(
           std::format("getgrouplist failed: {}", std::strerror(errno)));
     group_count = requested_count;

@@ -258,7 +258,7 @@ class JobManager {
   static bool IsNodeNssLookupFailure_(std::string_view reason);
   static std::optional<std::string> FormatSpawnDrainReason_(
       StepInstance::SpawnFailureKind kind);
-  void DrainNodeForLaunchFailure_(const std::string& reason);
+  bool DrainNodeForLaunchFailure_(const std::string& reason);
   void RecordNssLookupResult_(bool ok, std::string_view reason);
 
   /**
