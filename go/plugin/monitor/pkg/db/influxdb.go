@@ -20,6 +20,7 @@ var log = logrus.WithField("component", "InfluxDB")
 const (
 	maxRetries    = 3
 	retryInterval = 5 * time.Second
+	writeTimeout  = 10 * time.Second
 )
 
 type InfluxDB struct {
@@ -169,7 +170,9 @@ func (db *InfluxDB) SaveNodeEnergy(data *types.NodeData) error {
 		currentTime,
 	)
 
-	if err := writeAPI.WritePoint(context.Background(), p); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+	defer cancel()
+	if err := writeAPI.WritePoint(ctx, p); err != nil {
 		return fmt.Errorf("failed to write data: %v", err)
 	}
 
@@ -239,7 +242,9 @@ func (db *InfluxDB) SaveJobEnergy(jobData *types.JobData) error {
 		time.Now(),
 	)
 
-	return writeAPI.WritePoint(context.Background(), p)
+	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+	defer cancel()
+	return writeAPI.WritePoint(ctx, p)
 }
 
 func (db *InfluxDB) SaveNodeEvents(events []*protos.CranedEventInfo) error {

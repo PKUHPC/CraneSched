@@ -49,19 +49,10 @@ var ixsmiFallbackPaths = []string{
 	"/usr/local/corex/bin/ixsmi",
 }
 
-type iluvatarSample struct {
-	uuid     string
-	pciBusID string
-	gpuUtil  uint
-	memUtil  uint
-	temp     uint
-	powerMw  uint
-}
-
 type IluvatarManager struct {
 	mu        sync.Mutex
 	binary    string
-	samples   map[int]iluvatarSample
+	samples   map[int]deviceSample
 	err       error
 	sampledAt time.Time
 
@@ -72,7 +63,7 @@ type IluvatarManager struct {
 	cancel context.CancelFunc
 
 	// Test hooks: nil means the real ixsmi, clock and device nodes.
-	queryFn     func() (map[int]iluvatarSample, error)
+	queryFn     func() (map[int]deviceSample, error)
 	now         func() time.Time
 	nodeCountFn func() int
 }
@@ -105,7 +96,7 @@ func resolveIxsmiBinary() (string, error) {
 		ixsmiBinary, ixsmiFallbackPaths, exec.ErrNotFound)
 }
 
-func runIxsmiQuery(parent context.Context, binary string) (map[int]iluvatarSample, error) {
+func runIxsmiQuery(parent context.Context, binary string) (map[int]deviceSample, error) {
 	ctx, cancel := context.WithTimeout(parent, ixsmiTimeout)
 	defer cancel()
 
@@ -161,8 +152,8 @@ func firstLine(out []byte) string {
 	return ""
 }
 
-func parseIxsmiOutput(out []byte) (map[int]iluvatarSample, error) {
-	samples := make(map[int]iluvatarSample)
+func parseIxsmiOutput(out []byte) (map[int]deviceSample, error) {
+	samples := make(map[int]deviceSample)
 	for line := range strings.SplitSeq(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -188,7 +179,7 @@ func parseIxsmiOutput(out []byte) (map[int]iluvatarSample, error) {
 			continue
 		}
 
-		samples[index] = iluvatarSample{
+		samples[index] = deviceSample{
 			uuid:     fields[1],
 			pciBusID: fields[2],
 			gpuUtil:  ixsmiMetricToUint(parseIxsmiMetric(fields[3])),
@@ -247,7 +238,7 @@ func ixsmiMetricToUint(value float64) uint {
 	return uint(math.Round(value))
 }
 
-func (m *IluvatarManager) query() (map[int]iluvatarSample, error) {
+func (m *IluvatarManager) query() (map[int]deviceSample, error) {
 	if m.queryFn != nil {
 		return m.queryFn()
 	}
@@ -294,7 +285,7 @@ func (m *IluvatarManager) clock() time.Time {
 	return time.Now()
 }
 
-func (m *IluvatarManager) snapshot() (map[int]iluvatarSample, error) {
+func (m *IluvatarManager) snapshot() (map[int]deviceSample, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -309,31 +300,14 @@ func (m *IluvatarManager) snapshot() (map[int]iluvatarSample, error) {
 	return m.samples, m.err
 }
 
-func (m *IluvatarManager) sampleSnapshot() (map[int]DeviceSample, error) {
-	raw, err := m.snapshot()
-	if err != nil {
-		return nil, err
-	}
-	samples := make(map[int]DeviceSample, len(raw))
-	for index, s := range raw {
-		samples[index] = DeviceSample{
-			PowerMw: s.powerMw,
-			Temp:    s.temp,
-			GPUUtil: s.gpuUtil,
-			MemUtil: s.memUtil,
-		}
-	}
-	return samples, nil
-}
-
-func (m *IluvatarManager) sample(index int) (iluvatarSample, error) {
+func (m *IluvatarManager) sample(index int) (deviceSample, error) {
 	samples, err := m.snapshot()
 	if err != nil {
-		return iluvatarSample{}, err
+		return deviceSample{}, err
 	}
 	s, ok := samples[index]
 	if !ok {
-		return iluvatarSample{}, fmt.Errorf("no ixsmi sample for device %d", index)
+		return deviceSample{}, fmt.Errorf("no ixsmi sample for device %d", index)
 	}
 	return s, nil
 }
@@ -366,12 +340,16 @@ func (m *IluvatarManager) Init() error {
 	return nil
 }
 
-func (m *IluvatarManager) Close() error {
-	// Cancelled outside the lock: snapshot holds mu for the whole query, so a
-	// hung ixsmi would otherwise keep shutdown waiting for its timeout.
+func (m *IluvatarManager) cancelInFlight() {
 	if m.cancel != nil {
 		m.cancel()
 	}
+}
+
+func (m *IluvatarManager) Close() error {
+	// Cancelled outside the lock: snapshot holds mu for the whole query, so a
+	// hung ixsmi would otherwise keep shutdown waiting for its timeout.
+	m.cancelInFlight()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

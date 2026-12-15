@@ -147,7 +147,7 @@ docker run -d -p 8086:8086 --name influxdb2 influxdb:2
 
 ### 配置
 
-1. **创建插件配置文件**（例如 `/etc/crane/monitor.yaml`，字段定义同 `etc/plugins/monitor.yaml`）：
+1. **创建插件配置文件**（例如 `/etc/crane/monitor.yaml`，完整模板见 `etc/plugins/monitor.yaml`）：
 
 ```yaml
 Monitor:
@@ -155,7 +155,6 @@ Monitor:
   LogPath: "/var/log/crane/monitor.log"
   # 可选值：nvidia、iluvatar（不区分大小写）
   GPUType: "nvidia"
-
   Enabled:
     Job: true
     Ipmi: true
@@ -163,32 +162,10 @@ Monitor:
     Rapl: true
     System: true
     Event: true
-
-# Cgroup 路径模式（%j 将替换为作业的 cgroup 路径）
-Cgroup:
-  CPU: "/sys/fs/cgroup/cpuacct/%j/cpuacct.usage"
-  Memory: "/sys/fs/cgroup/memory/%j/memory.usage_in_bytes"
-  ProcList: "/sys/fs/cgroup/memory/%j/cgroup.procs"
-
-# InfluxDB 配置
-Database:
-  Type: "influxdb"
-  Influxdb:
-    Url: "http://localhost:8086"
-    Token: "your_token"
-    Org: "your_organization"
-    NodeBucket: "your_node_bucket_name"
-    JobBucket: "your_job_bucket_name"
-    ClusterBucket: "your_cluster_bucket_name"
-    EventMeasurement: "NodeEvents"
-    ResourceMeasurement: "ResourceUsage"
-  # 采样间隔（毫秒）
-  Interval: 1000
-  # 批量写入的缓冲区大小
-  BufferSize: 32
+# Cgroup（v1 路径）与 Database.Type="influxdb" / Database.Influxdb 配置请参照 etc/plugins/monitor.yaml。
 ```
 
-**注意**：对于 cgroup v2，请相应更新路径。天数智芯节点设置 `GPUType: "iluvatar"` 时，插件会优先在 `PATH` 中查找 `ixsmi`，找不到时依次回退检查 `/usr/bin/ixsmi`、`/usr/local/bin/ixsmi` 和 `/usr/local/corex/bin/ixsmi`。
+**注意**：天数智芯节点设置 `GPUType: "iluvatar"` 时，插件优先在 `PATH` 中查找 `ixsmi`，找不到时依次回退检查 `/usr/bin/ixsmi`、`/usr/local/bin/ixsmi` 和 `/usr/local/corex/bin/ixsmi`。当前监控插件仅支持 cgroup v1 路径（cgroup v2 尚未实现）。
 
 2. **在插件配置中注册插件**（`/etc/crane/plugin.yaml`）：
 
