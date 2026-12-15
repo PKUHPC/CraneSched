@@ -9,58 +9,46 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PKUHPC/CraneSched/go/api"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
 type fakePowerCtldClient struct {
 	protos.CraneCtldClient
-	mu          sync.Mutex
-	queryReply  *protos.QueryJobsInfoReply
-	queryErr    error
-	onQuery     func()
-	lastQuery   *protos.QueryJobsInfoRequest
-	powerStates []*protos.PowerStateChangeRequest
+	mu           sync.Mutex
+	onPowerState func(*protos.PowerStateChangeRequest) error
+	powerStates  []*protos.PowerStateChangeRequest
 }
 
 func (c *fakePowerCtldClient) PowerStateChange(_ context.Context, req *protos.PowerStateChangeRequest, _ ...grpc.CallOption) (*protos.PowerStateChangeReply, error) {
 	c.mu.Lock()
-	c.powerStates = append(c.powerStates, req)
+	hook := c.onPowerState
+	c.mu.Unlock()
+	if hook != nil {
+		if err := hook(req); err != nil {
+			return nil, err
+		}
+	}
+	c.mu.Lock()
+	c.powerStates = append(c.powerStates, proto.Clone(req).(*protos.PowerStateChangeRequest))
 	c.mu.Unlock()
 	return &protos.PowerStateChangeReply{Ok: true}, nil
 }
 
-func (c *fakePowerCtldClient) QueryJobsInfo(_ context.Context, req *protos.QueryJobsInfoRequest, _ ...grpc.CallOption) (*protos.QueryJobsInfoReply, error) {
-	// Mirror CraneCtldServiceImpl::QueryJobsInfo live-queue contract.
-	if req.Uid == nil {
-		return nil, status.Error(codes.InvalidArgument, "Caller UID is required")
-	}
-	if req.GetOmitSteps() && (req.GetMode() != protos.QueryJobsInfoMode_QUERY_JOBS_INFO_QUEUE || req.GetOptionIncludeCompletedJobs()) {
-		return nil, status.Error(codes.InvalidArgument, "Live queue options require a live queue query")
-	}
+func (c *fakePowerCtldClient) states() []protos.CranedPowerState {
 	c.mu.Lock()
-	c.lastQuery = proto.Clone(req).(*protos.QueryJobsInfoRequest)
-	onQuery := c.onQuery
-	queryErr := c.queryErr
-	queryReply := c.queryReply
-	c.mu.Unlock()
-
-	if onQuery != nil {
-		onQuery()
+	defer c.mu.Unlock()
+	out := make([]protos.CranedPowerState, 0, len(c.powerStates))
+	for _, req := range c.powerStates {
+		out = append(out, req.GetState())
 	}
-	if queryErr != nil {
-		return nil, queryErr
-	}
-	if queryReply != nil {
-		return queryReply, nil
-	}
-	return &protos.QueryJobsInfoReply{Ok: true}, nil
+	return out
 }
 
 type stubPowerTool struct {
@@ -106,6 +94,19 @@ func hookCtx(t *testing.T, req proto.Message, ht api.HookType) *api.PluginContex
 	t.Helper()
 	var hs []api.PluginHandler
 	return api.NewContext(t.Context(), req, ht, &hs)
+}
+
+func waitForNodeState(t *testing.T, pm *PowerManager, nodeID string, want NodeState) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if val, ok := pm.nodesInfo.Load(nodeID); ok && val.(*NodeInfo).State == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	val, _ := pm.nodesInfo.Load(nodeID)
+	t.Fatalf("timed out waiting for %s state %s; got %+v", nodeID, want, val)
 }
 
 func TestPowerControlPreservesExcludeAcrossStartEndAndConcurrentStateUpdates(t *testing.T) {
@@ -180,8 +181,8 @@ func TestPowerControlPreservesExcludeAcrossStartEndAndConcurrentStateUpdates(t *
 	}
 }
 
-func TestPowerControlMultiNodeAllocationAndReconciliation(t *testing.T) {
-	t.Run("multinode_batch_tracks_full_craned_list_and_suspended_keeps_occupancy", func(t *testing.T) {
+func TestPowerControlMultiNodeAndRequeueLifecycle(t *testing.T) {
+	t.Run("multinode_batch_tracks_full_craned_list", func(t *testing.T) {
 		client := &fakePowerCtldClient{}
 		pm, _ := newTestPowerManager(nil, client)
 		oldManager := manager
@@ -205,28 +206,6 @@ func TestPowerControlMultiNodeAllocationAndReconciliation(t *testing.T) {
 			val, _ := pm.nodesInfo.Load(n)
 			if val.(*NodeInfo).State != Active {
 				t.Fatalf("%s state = %s, want active for multi-node job", n, val.(*NodeInfo).State)
-			}
-		}
-
-		// Suspended job still holds all allocated nodes during reconciliation.
-		client.queryReply = &protos.QueryJobsInfoReply{
-			Ok: true,
-			JobInfoList: []*protos.JobInfo{{
-				JobId:                     55,
-				Status:                    protos.JobStatus_Suspended,
-				ExecutionNode:             []string{"n1"},
-				PendingReasonOrCranedList: &protos.JobInfo_CranedList{CranedList: "n[1-3]"},
-				QueryVisibility:           protos.QueryVisibility_QUERY_VISIBILITY_PUBLIC,
-			}},
-		}
-		pm.reconcileActiveJobs()
-		if client.lastQuery == nil || client.lastQuery.GetMode() != protos.QueryJobsInfoMode_QUERY_JOBS_INFO_QUEUE || !client.lastQuery.GetOmitSteps() || client.lastQuery.GetOptionIncludeCompletedJobs() {
-			t.Fatalf("unexpected reconcile QueryJobsInfoRequest: %+v", client.lastQuery)
-		}
-		for _, n := range []string{"n1", "n2", "n3"} {
-			val, _ := pm.nodesInfo.Load(n)
-			if val.(*NodeInfo).State != Active {
-				t.Fatalf("%s released while job 55 is Suspended: %+v", n, val.(*NodeInfo))
 			}
 		}
 
@@ -282,52 +261,108 @@ func TestPowerControlMultiNodeAllocationAndReconciliation(t *testing.T) {
 			t.Fatalf("n2 stuck after pending-cancel EndHook: %+v", n2Val.(*NodeInfo))
 		}
 	})
+}
 
-	t.Run("reconcile_releases_pending_requeued_job_and_is_failsafe", func(t *testing.T) {
-		client := &fakePowerCtldClient{}
-		pm, _ := newTestPowerManager(nil, client)
-		pm.RegisterNode("n1")
-		pm.SyncJobNodes("77", []string{"n1"})
+func TestPowerControlNotificationsPreserveCommitOrder(t *testing.T) {
+	client := &fakePowerCtldClient{}
+	pm, _ := newTestPowerManager(nil, client)
+	pm.RegisterNode("n1")
 
-		// RPC error keeps existing occupancy.
-		client.queryErr = errors.New("ctld restarting")
-		pm.reconcileActiveJobs()
-		n1Val, _ := pm.nodesInfo.Load("n1")
-		if n1Val.(*NodeInfo).State != Active {
-			t.Fatalf("query error cleared active node: %+v", n1Val.(*NodeInfo))
+	firstActiveEntered := make(chan struct{})
+	releaseFirstActive := make(chan struct{})
+	var blockedOnce sync.Once
+	client.mu.Lock()
+	client.onPowerState = func(req *protos.PowerStateChangeRequest) error {
+		if req.GetState() == protos.CranedPowerState_CRANE_POWER_ACTIVE {
+			blockedOnce.Do(func() {
+				close(firstActiveEntered)
+				<-releaseFirstActive
+			})
 		}
+		return nil
+	}
+	client.mu.Unlock()
 
-		// Truncated reply keeps existing occupancy.
-		client.queryErr = nil
-		client.queryReply = &protos.QueryJobsInfoReply{Ok: true, HasMore: true}
-		pm.reconcileActiveJobs()
-		n1Val, _ = pm.nodesInfo.Load("n1")
-		if n1Val.(*NodeInfo).State != Active {
-			t.Fatalf("HasMore reply cleared active node: %+v", n1Val.(*NodeInfo))
-		}
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		pm.SyncJobNodes("1", []string{"n1"})
+	}()
+	<-firstActiveEntered
 
-		// Concurrent StartHook during RPC is not clobbered by stale Pending snapshot.
-		client.queryReply = &protos.QueryJobsInfoReply{
-			Ok: true,
-			JobInfoList: []*protos.JobInfo{{
-				JobId:           77,
-				Status:          protos.JobStatus_Pending,
-				QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_PUBLIC,
-			}},
-		}
-		client.onQuery = func() { pm.SyncJobNodes("77", []string{"n1"}) }
-		pm.reconcileActiveJobs()
-		client.onQuery = nil
-		n1Val, _ = pm.nodesInfo.Load("n1")
-		if n1Val.(*NodeInfo).State != Active {
-			t.Fatalf("concurrent StartHook clobbered by stale reconcile: %+v", n1Val.(*NodeInfo))
-		}
+	// While the first Active RPC is blocked, commit Idle then Active in memory.
+	go func() {
+		defer wg.Done()
+		pm.RemoveJobFromAllNodes("1")
+	}()
+	waitForNodeState(t, pm, "n1", Idle)
 
-		// Requeued job still Pending releases n1 back to Idle.
-		pm.reconcileActiveJobs()
-		n1Val, _ = pm.nodesInfo.Load("n1")
-		if n1Val.(*NodeInfo).State != Idle || len(n1Val.(*NodeInfo).Jobs) != 0 {
-			t.Fatalf("n1 not released when job 77 is Pending: %+v", n1Val.(*NodeInfo))
+	go func() {
+		defer wg.Done()
+		pm.SyncJobNodes("2", []string{"n1"})
+	}()
+	waitForNodeState(t, pm, "n1", Active)
+
+	close(releaseFirstActive)
+	wg.Wait()
+
+	want := []protos.CranedPowerState{
+		protos.CranedPowerState_CRANE_POWER_IDLE,
+		protos.CranedPowerState_CRANE_POWER_ACTIVE,
+		protos.CranedPowerState_CRANE_POWER_IDLE,
+		protos.CranedPowerState_CRANE_POWER_ACTIVE,
+	}
+	if got := client.states(); !slices.Equal(got, want) {
+		t.Fatalf("PowerStateChange sequence = %v, want %v", got, want)
+	}
+}
+
+func TestPowerControlRetryResetsCtldClientWithoutRace(t *testing.T) {
+	oldRetry := retryInterval
+	retryInterval = time.Millisecond
+	t.Cleanup(func() { retryInterval = oldRetry })
+
+	var attempts atomic.Int32
+	var redials atomic.Int32
+	client := &fakePowerCtldClient{}
+	client.onPowerState = func(req *protos.PowerStateChangeRequest) error {
+		if req.GetState() == protos.CranedPowerState_CRANE_POWER_ACTIVE && attempts.Add(1) == 1 {
+			return errors.New("transient transport failure")
 		}
-	})
+		return nil
+	}
+
+	pm, _ := newTestPowerManager(nil, client)
+	pm.newCtldClient = func() protos.CraneCtldClient {
+		redials.Add(1)
+		return client
+	}
+	pm.RegisterNode("n1")
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		pm.SyncJobNodes("10", []string{"n1"})
+	}()
+	go func() {
+		defer wg.Done()
+		for range 30 {
+			_ = pm.getCtldClient()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	wg.Wait()
+
+	if redials.Load() != 1 {
+		t.Fatalf("redial count = %d, want 1", redials.Load())
+	}
+	want := []protos.CranedPowerState{
+		protos.CranedPowerState_CRANE_POWER_IDLE,
+		protos.CranedPowerState_CRANE_POWER_ACTIVE,
+	}
+	if got := client.states(); !slices.Equal(got, want) {
+		t.Fatalf("PowerStateChange sequence = %v, want %v", got, want)
+	}
 }

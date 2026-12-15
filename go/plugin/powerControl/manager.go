@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,10 +22,9 @@ import (
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 )
 
-const (
-	maxRetries    = 3
-	retryInterval = 5 * time.Second
-)
+const maxRetries = 3
+
+var retryInterval = 5 * time.Second
 
 type PowerManager struct {
 	config    *Config
@@ -34,9 +32,12 @@ type PowerManager struct {
 
 	nodesInfo      sync.Map
 	nodesInfoMutex sync.Mutex
-	jobSyncGen     map[string]uint64
+	notifyMutex    sync.Mutex
+	pendingEvents  []stateChangeEvent
 
-	ctldClient protos.CraneCtldClient
+	ctldClientMutex sync.Mutex
+	ctldClient      protos.CraneCtldClient
+	newCtldClient   func() protos.CraneCtldClient
 
 	stopChan chan struct{}
 }
@@ -73,10 +74,24 @@ type stateChangeEvent struct {
 	at       time.Time
 }
 
-func (c *PowerManager) emitStateChanges(events []stateChangeEvent) {
-	for _, ev := range events {
-		c.recordStateChange(ev.at, ev.nodeID, ev.oldState, ev.newState)
-		c.notifyCtldPowerStateChange(ev.nodeID, ev.newState)
+func (c *PowerManager) drainStateChanges() {
+	c.notifyMutex.Lock()
+	defer c.notifyMutex.Unlock()
+
+	for {
+		c.nodesInfoMutex.Lock()
+		if len(c.pendingEvents) == 0 {
+			c.nodesInfoMutex.Unlock()
+			return
+		}
+		events := c.pendingEvents
+		c.pendingEvents = nil
+		c.nodesInfoMutex.Unlock()
+
+		for _, ev := range events {
+			c.recordStateChange(ev.at, ev.nodeID, ev.oldState, ev.newState)
+			c.notifyCtldPowerStateChange(ev.nodeID, ev.newState)
+		}
 	}
 }
 
@@ -138,10 +153,15 @@ func (c *PowerManager) RegisterNode(nodeID string) {
 		LastStateChangeTime: now,
 		Jobs:                make(map[string]struct{}),
 	})
+	c.pendingEvents = append(c.pendingEvents, stateChangeEvent{
+		nodeID:   nodeID,
+		oldState: "",
+		newState: Idle,
+		at:       now,
+	})
 	c.nodesInfoMutex.Unlock()
 
-	c.recordStateChange(now, nodeID, "", Idle)
-	c.notifyCtldPowerStateChange(nodeID, Idle)
+	c.drainStateChanges()
 
 	if isExcluded {
 		log.Infof("Initialized node %s in idle state (excluded from power management)", nodeID)
@@ -211,13 +231,7 @@ func (c *PowerManager) RemoveJobFromNode(nodeID string, jobID string) bool {
 }
 
 func (c *PowerManager) SyncJobNodes(jobID string, activeNodes []string) {
-	var events []stateChangeEvent
-
 	c.nodesInfoMutex.Lock()
-	if c.jobSyncGen == nil {
-		c.jobSyncGen = make(map[string]uint64)
-	}
-	c.jobSyncGen[jobID]++
 
 	target := make(map[string]struct{}, len(activeNodes))
 	for _, nodeID := range activeNodes {
@@ -231,140 +245,21 @@ func (c *PowerManager) SyncJobNodes(jobID string, activeNodes []string) {
 		}
 		info := value.(*NodeInfo)
 		if _, has := info.Jobs[jobID]; has {
-			if _, ev, changed := c.updateNodeJobLocked(nodeID, jobID, false); changed {
-				events = append(events, ev)
-			}
+			c.updateNodeJobLocked(nodeID, jobID, false)
 		}
 		return true
 	})
 
 	for _, nodeID := range activeNodes {
-		if _, ev, changed := c.updateNodeJobLocked(nodeID, jobID, true); changed {
-			events = append(events, ev)
-		}
-	}
-	if len(activeNodes) == 0 {
-		delete(c.jobSyncGen, jobID)
+		c.updateNodeJobLocked(nodeID, jobID, true)
 	}
 	c.nodesInfoMutex.Unlock()
 
-	c.emitStateChanges(events)
+	c.drainStateChanges()
 }
 
 func (c *PowerManager) RemoveJobFromAllNodes(jobID string) {
 	c.SyncJobNodes(jobID, nil)
-}
-
-func (c *PowerManager) reconcileActiveJobs() {
-	if c.ctldClient == nil {
-		return
-	}
-
-	c.nodesInfoMutex.Lock()
-	tracked := make(map[string]map[string]struct{})
-	snapGen := make(map[string]uint64)
-	c.nodesInfo.Range(func(key, value interface{}) bool {
-		nodeID := key.(string)
-		info := value.(*NodeInfo)
-		for jobID := range info.Jobs {
-			if tracked[jobID] == nil {
-				tracked[jobID] = make(map[string]struct{})
-				snapGen[jobID] = c.jobSyncGen[jobID]
-			}
-			tracked[jobID][nodeID] = struct{}{}
-		}
-		return true
-	})
-	c.nodesInfoMutex.Unlock()
-
-	if len(tracked) == 0 {
-		return
-	}
-
-	jobIDs := make([]string, 0, len(tracked))
-	for jobID := range tracked {
-		jobIDs = append(jobIDs, jobID)
-	}
-	sort.Strings(jobIDs)
-
-	const chunkSize = 200
-	for start := 0; start < len(jobIDs); start += chunkSize {
-		end := min(start+chunkSize, len(jobIDs))
-		chunk := jobIDs[start:end]
-		selectors := make([]*protos.JobIdSelector, 0, len(chunk))
-		queried := make([]string, 0, len(chunk))
-		for _, jobID := range chunk {
-			id64, err := strconv.ParseUint(jobID, 10, 32)
-			if err != nil {
-				continue
-			}
-			selectors = append(selectors, &protos.JobIdSelector{JobId: uint32(id64)})
-			queried = append(queried, jobID)
-		}
-		if len(selectors) == 0 {
-			continue
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		reply, err := util.QueryJobsInfo(ctx, c.ctldClient, &protos.QueryJobsInfoRequest{
-			Mode:                       protos.QueryJobsInfoMode_QUERY_JOBS_INFO_QUEUE,
-			FilterJobIds:               selectors,
-			OmitSteps:                  true,
-			OptionIncludeCompletedJobs: false,
-		})
-		cancel()
-		if err != nil {
-			log.Warnf("Failed to reconcile active jobs with CraneCtld: %v", err)
-			continue
-		}
-		if reply.GetHasMore() {
-			log.Warn("Reconcile active jobs query truncated (HasMore=true); keeping tracked occupancy")
-			continue
-		}
-
-		liveNodes := make(map[string]map[string]struct{}, len(reply.JobInfoList))
-		for _, job := range reply.JobInfoList {
-			switch job.Status {
-			case protos.JobStatus_Running, protos.JobStatus_Completing, protos.JobStatus_Configuring, protos.JobStatus_Suspended:
-				id := strconv.FormatUint(uint64(job.JobId), 10)
-				allocated := allocatedNodesForJob(job)
-				nodes := make(map[string]struct{}, len(allocated))
-				for _, node := range allocated {
-					nodes[node] = struct{}{}
-				}
-				liveNodes[id] = nodes
-			}
-		}
-
-		var events []stateChangeEvent
-		c.nodesInfoMutex.Lock()
-		for _, jobID := range queried {
-			if c.jobSyncGen[jobID] != snapGen[jobID] {
-				continue
-			}
-			live := liveNodes[jobID]
-			for nodeID := range tracked[jobID] {
-				if _, stillAllocated := live[nodeID]; !stillAllocated {
-					if _, ev, changed := c.updateNodeJobLocked(nodeID, jobID, false); changed {
-						events = append(events, ev)
-					}
-				}
-			}
-			for nodeID := range live {
-				if _, alreadyTracked := tracked[jobID][nodeID]; !alreadyTracked {
-					if _, ev, changed := c.updateNodeJobLocked(nodeID, jobID, true); changed {
-						events = append(events, ev)
-					}
-				}
-			}
-			if len(live) == 0 {
-				delete(c.jobSyncGen, jobID)
-			}
-		}
-		c.nodesInfoMutex.Unlock()
-
-		c.emitStateChanges(events)
-	}
 }
 
 func (c *PowerManager) GetNodesByState(states ...NodeState) []string {
@@ -384,9 +279,35 @@ func (c *PowerManager) GetNodesByState(states ...NodeState) []string {
 }
 
 func (c *PowerManager) initCtldClient() {
+	c.ctldClientMutex.Lock()
+	defer c.ctldClientMutex.Unlock()
+	c.initCtldClientLocked()
+}
+
+func (c *PowerManager) initCtldClientLocked() {
+	if c.newCtldClient != nil {
+		c.ctldClient = c.newCtldClient()
+		return
+	}
 	configPath := util.DefaultConfigPath
 	config := util.ParseConfig(configPath)
 	c.ctldClient = util.GetStubToCtldByConfig(config)
+}
+
+func (c *PowerManager) getCtldClient() protos.CraneCtldClient {
+	c.ctldClientMutex.Lock()
+	defer c.ctldClientMutex.Unlock()
+	if c.ctldClient == nil {
+		c.initCtldClientLocked()
+	}
+	return c.ctldClient
+}
+
+func (c *PowerManager) resetCtldClient() protos.CraneCtldClient {
+	c.ctldClientMutex.Lock()
+	defer c.ctldClientMutex.Unlock()
+	c.initCtldClientLocked()
+	return c.ctldClient
 }
 
 func (c *PowerManager) start() (int, int, int, int) {
@@ -436,26 +357,24 @@ func (c *PowerManager) start() (int, int, int, int) {
 
 func (c *PowerManager) updateNodeJob(nodeID string, jobID string, isAdd bool) bool {
 	c.nodesInfoMutex.Lock()
-	ok, ev, changed := c.updateNodeJobLocked(nodeID, jobID, isAdd)
+	ok := c.updateNodeJobLocked(nodeID, jobID, isAdd)
 	c.nodesInfoMutex.Unlock()
-	if changed {
-		c.emitStateChanges([]stateChangeEvent{ev})
-	}
+	c.drainStateChanges()
 	return ok
 }
 
-func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bool) (bool, stateChangeEvent, bool) {
+func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bool) bool {
 	value, exists := c.nodesInfo.Load(nodeID)
 
 	if !exists {
 		log.Errorf("Node %s not found in nodesInfo, please check the node registration", nodeID)
-		return false, stateChangeEvent{}, false
+		return false
 	}
 
 	info := value.(*NodeInfo)
 	if info.State != Active && info.State != Idle {
 		log.Errorf("Node %s is not in Active or Idle state, please check the node state", nodeID)
-		return false, stateChangeEvent{}, false
+		return false
 	}
 
 	jobs := make(map[string]struct{}, len(info.Jobs)+1)
@@ -474,8 +393,7 @@ func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bo
 		})
 		if len(jobs) > 0 && info.State != Active {
 			log.Debugf("Node %s has active job, set to Active", nodeID)
-			ev, changed := c.updateNodeStateLocked(nodeID, Active)
-			return true, ev, changed
+			c.updateNodeStateLocked(nodeID, Active)
 		}
 	} else {
 		log.Debugf("Remove job %s from node %s", jobID, nodeID)
@@ -487,23 +405,20 @@ func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bo
 			Jobs:                jobs,
 		})
 		if len(jobs) == 0 && info.State != Idle {
-			ev, changed := c.updateNodeStateLocked(nodeID, Idle)
-			return true, ev, changed
+			c.updateNodeStateLocked(nodeID, Idle)
 		}
 	}
-	return true, stateChangeEvent{}, false
+	return true
 }
 
 func (c *PowerManager) updateNodeState(nodeID string, newState NodeState) {
 	c.nodesInfoMutex.Lock()
-	ev, changed := c.updateNodeStateLocked(nodeID, newState)
+	c.updateNodeStateLocked(nodeID, newState)
 	c.nodesInfoMutex.Unlock()
-	if changed {
-		c.emitStateChanges([]stateChangeEvent{ev})
-	}
+	c.drainStateChanges()
 }
 
-func (c *PowerManager) updateNodeStateLocked(nodeID string, newState NodeState) (stateChangeEvent, bool) {
+func (c *PowerManager) updateNodeStateLocked(nodeID string, newState NodeState) {
 	currentTime := time.Now()
 
 	value, exists := c.nodesInfo.Load(nodeID)
@@ -517,7 +432,7 @@ func (c *PowerManager) updateNodeStateLocked(nodeID string, newState NodeState) 
 			Jobs:                make(map[string]struct{}),
 		}
 		c.nodesInfo.Store(nodeID, newInfo)
-		return stateChangeEvent{}, false
+		return
 	}
 
 	info := value.(*NodeInfo)
@@ -536,22 +451,20 @@ func (c *PowerManager) updateNodeStateLocked(nodeID string, newState NodeState) 
 			Jobs:                info.Jobs,
 		}
 		c.nodesInfo.Store(nodeID, newInfo)
-		return stateChangeEvent{
+		c.pendingEvents = append(c.pendingEvents, stateChangeEvent{
 			nodeID:   nodeID,
 			oldState: oldState,
 			newState: newState,
 			at:       currentTime,
-		}, true
+		})
+		return
 	}
 
 	log.Warnf("Node %s state is already %s, skip state change", nodeID, newState)
-	return stateChangeEvent{}, false
 }
 
 func (c *PowerManager) notifyCtldPowerStateChange(nodeID string, state NodeState) {
-	if c.ctldClient == nil {
-		c.initCtldClient()
-	}
+	client := c.getCtldClient()
 
 	var powerType protos.CranedPowerState
 	switch state {
@@ -586,12 +499,16 @@ func (c *PowerManager) notifyCtldPowerStateChange(nodeID string, state NodeState
 		if attempt > 1 {
 			log.Warnf("Retrying PowerStateChange for node %s, attempt %d/%d", nodeID, attempt, maxRetries)
 			time.Sleep(retryInterval)
-			c.initCtldClient()
+			client = c.resetCtldClient()
+		}
+		if client == nil {
+			log.Errorf("CraneCtld client is unavailable for node %s power state notification", nodeID)
+			continue
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 
-		reply, err := c.ctldClient.PowerStateChange(ctx, req)
+		reply, err := client.PowerStateChange(ctx, req)
 		cancel()
 
 		if err != nil {
@@ -685,7 +602,6 @@ func (c *PowerManager) getPredictedActiveNodeCount() int {
 }
 
 func (c *PowerManager) makeDecision() ([]string, []string, []string, []string) {
-	c.reconcileActiveJobs()
 	currentTime := time.Now()
 
 	predictedActiveNodeCount := c.getPredictedActiveNodeCount()
