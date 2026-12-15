@@ -2312,6 +2312,7 @@ void JobInCtld::ResetForRequeue() {
   last_step_end_time = absl::InfinitePast();
   runtime_attr.clear_accumulated_suspended_duration();
   accumulated_suspended_duration = absl::ZeroDuration();
+  legacy_time_constraints_need_resync = false;
 }
 
 bool JobInCtld::ArrayMaterializationComplete() const {
@@ -2631,8 +2632,17 @@ void JobInCtld::SetFieldsByRuntimeAttrOfJob(
         absl::Seconds(dur.seconds()) + absl::Nanoseconds(dur.nanos());
     accumulated_suspended_duration =
         parsed > absl::ZeroDuration() ? parsed : absl::ZeroDuration();
+    legacy_time_constraints_need_resync = false;
   } else {
-    accumulated_suspended_duration = absl::ZeroDuration();
+    // Recover a lower bound for prior suspension time from legacy records
+    // before any deadline-clipped write overwrites end_time.
+    absl::Duration inferred = absl::ZeroDuration();
+    if (start_time > absl::UnixEpoch() && end_time > absl::UnixEpoch()) {
+      inferred = end_time - (start_time + time_limit);
+      if (inferred < absl::ZeroDuration()) inferred = absl::ZeroDuration();
+    }
+    accumulated_suspended_duration = inferred;
+    legacy_time_constraints_need_resync = true;
   }
 }
 

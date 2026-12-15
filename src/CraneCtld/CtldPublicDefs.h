@@ -1178,6 +1178,10 @@ struct JobInCtld {
   // Cumulative duration spent suspended across prior resume cycles, preserved
   // independently of any deadline-clipped end_time.
   absl::Duration accumulated_suspended_duration{absl::ZeroDuration()};
+  // True when recovered from a legacy RuntimeAttr without
+  // accumulated_suspended_duration, where a pre-upgrade controller may have
+  // clipped the node-side time_limit to an earlier deadline.
+  bool legacy_time_constraints_need_resync{false};
 
   bool array_parent_started{false};
 
@@ -1288,6 +1292,12 @@ struct JobInCtld {
   void SetAccumulatedSuspendedDuration(absl::Duration val);
   absl::Duration AccumulatedSuspendedDuration() const {
     return accumulated_suspended_duration;
+  }
+  bool NeedsLegacyTimeConstraintResync() const {
+    return legacy_time_constraints_need_resync;
+  }
+  void ClearLegacyTimeConstraintResync() {
+    legacy_time_constraints_need_resync = false;
   }
 
   void SetActualLicenses(

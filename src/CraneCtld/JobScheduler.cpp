@@ -1892,6 +1892,8 @@ void JobScheduler::ScheduleThread_() {
         launch_job->SetCachedPriority(job_in_scheduler->priority);
         launch_job->SetStartTime(job_in_scheduler->start_time);
         launch_job->SetEndTime(end_time);
+        launch_job->SetAccumulatedSuspendedDuration(absl::ZeroDuration());
+        launch_job->ClearLegacyTimeConstraintResync();
         launch_job->SetCranedIds(std::move(job_in_scheduler->craned_ids));
         launch_job->SetTaskNodeList(job_in_scheduler->craned_id_to_task_num);
         launch_job->SetStepResAvail(job_in_scheduler->allocated_res);
@@ -2817,7 +2819,7 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
     return FormatRichErr(CraneErrCode::ERR_INVALID_PARAM, "");
 
   std::vector<std::tuple<job_id_t, std::vector<CranedId>,
-                         std::optional<int64_t>, std::optional<int64_t>>>
+                         std::optional<int64_t>, std::optional<int64_t>, bool>>
       running_jobs_craneds;
 
   {
@@ -2900,7 +2902,8 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
     }
 
     std::vector<std::pair<JobInCtld*, crane::grpc::JobToCtld>> pending_updates;
-    std::vector<std::pair<JobInCtld*, absl::Time>> end_time_updates;
+    std::vector<std::tuple<JobInCtld*, absl::Time, absl::Duration>>
+        end_time_updates;
     pending_updates.reserve(jobs_to_update.size());
     end_time_updates.reserve(jobs_to_update.size());
     // FIXME: Primary step time metadata may show stale values after job-level
@@ -2933,15 +2936,21 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
                 target->AllocatedRes(), target->EndTime(), new_end_time);
             err.code() != CraneErrCode::SUCCESS)
           return err;
-        end_time_updates.emplace_back(target, new_end_time);
+        end_time_updates.emplace_back(target, new_end_time, suspended_duration);
+        const bool resync_legacy = target->NeedsLegacyTimeConstraintResync();
         std::optional<int64_t> node_time_limit_seconds;
-        if (time_limit_seconds) {
+        if (time_limit_seconds || resync_legacy) {
           node_time_limit_seconds =
               absl::ToInt64Seconds(new_time_limit + suspended_duration);
         }
+        std::optional<int64_t> node_deadline_time = deadline_time;
+        if (!node_deadline_time && resync_legacy &&
+            new_deadline != absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
+          node_deadline_time = absl::ToUnixSeconds(new_deadline);
+        }
         running_jobs_craneds.emplace_back(
             target->JobId(), target->executing_craned_ids,
-            node_time_limit_seconds, deadline_time);
+            node_time_limit_seconds, node_deadline_time, resync_legacy);
       }
     }
 
@@ -2973,10 +2982,20 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
       return FormatRichErr(CraneErrCode::ERR_UPDATE_DATABASE, "");
     }
 
-    for (const auto& [target, end_time] : end_time_updates) {
+    for (const auto& [target, end_time, suspended_duration] :
+         end_time_updates) {
       auto runtime_attr = target->RuntimeAttr();
       runtime_attr.mutable_end_time()->set_seconds(
           absl::ToUnixSeconds(end_time));
+      if (!runtime_attr.has_accumulated_suspended_duration() ||
+          suspended_duration > target->AccumulatedSuspendedDuration()) {
+        const int64_t secs = absl::ToInt64Seconds(suspended_duration);
+        const int32_t nanos = static_cast<int32_t>(
+            absl::ToInt64Nanoseconds(suspended_duration - absl::Seconds(secs)));
+        runtime_attr.mutable_accumulated_suspended_duration()->set_seconds(
+            secs);
+        runtime_attr.mutable_accumulated_suspended_duration()->set_nanos(nanos);
+      }
       if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
               0, target->JobDbId(), runtime_attr)) {
         CRANE_ERROR("Failed to persist runtime end_time for job #{}.",
@@ -3004,7 +3023,12 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
       }
     }
 
-    for (const auto& [target, end_time] : end_time_updates) {
+    for (const auto& [target, end_time, suspended_duration] :
+         end_time_updates) {
+      if (!target->RuntimeAttr().has_accumulated_suspended_duration() ||
+          suspended_duration > target->AccumulatedSuspendedDuration()) {
+        target->SetAccumulatedSuspendedDuration(suspended_duration);
+      }
       target->SetEndTime(end_time);
     }
 
@@ -3022,8 +3046,8 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
   }
 
   for (const auto& [target_job_id, target_craned_ids,
-                    effective_time_limit_seconds, deadline_time] :
-       running_jobs_craneds) {
+                    effective_time_limit_seconds, target_deadline_time,
+                    resync_legacy] : running_jobs_craneds) {
     for (const CranedId& craned_id : target_craned_ids) {
       auto stub = g_craned_keeper->GetCranedStub(craned_id);
       if (!stub || stub->Invalid()) {
@@ -3036,13 +3060,20 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
       }
 
       CraneErrCode err = stub->ChangeJobTimeConstraint(
-          target_job_id, effective_time_limit_seconds, deadline_time);
+          target_job_id, effective_time_limit_seconds, target_deadline_time);
       if (err != CraneErrCode::SUCCESS) {
         CRANE_ERROR(
             "Failed to change time limit or deadline of job #{} on Node {}: {}",
             target_job_id, craned_id, CraneErrStr(err));
         // TODO: Expose partial-applied time-constraint updates to users.
         return FormatRichErr(err, "");
+      }
+    }
+    if (resync_legacy) {
+      LockGuard running_guard(&m_running_job_map_mtx_);
+      if (auto iter = m_running_job_map_.find(target_job_id);
+          iter != m_running_job_map_.end()) {
+        iter->second->ClearLegacyTimeConstraintResync();
       }
     }
   }
@@ -3786,6 +3817,14 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
 
       results.emplace_back(FormatRichErr(timelimit_failure_code, ""));
       continue;
+    }
+
+    {
+      LockGuard running_guard(&m_running_job_map_mtx_);
+      if (auto iter = m_running_job_map_.find(job_id);
+          iter != m_running_job_map_.end()) {
+        iter->second->ClearLegacyTimeConstraintResync();
+      }
     }
 
     results.emplace_back(FormatRichErr(CraneErrCode::SUCCESS, ""));

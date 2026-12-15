@@ -3864,7 +3864,8 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
 }
 
 void TaskManager::CompleteStepBeforeTaskStart_(uint32_t exit_code,
-                                               std::string reason) {
+                                               std::string reason,
+                                               StepStatus final_status_val) {
   auto step_status = m_step_.GetStatus();
   if (step_status == StepStatus::Completing ||
       IsFinishedStepStatus(step_status)) {
@@ -3879,7 +3880,7 @@ void TaskManager::CompleteStepBeforeTaskStart_(uint32_t exit_code,
 
   auto& final_status = m_step_.final_termination_status;
   final_status.max_exit_code = exit_code;
-  final_status.final_status_on_termination = StepStatus::Failed;
+  final_status.final_status_on_termination = final_status_val;
   final_status.final_reason_on_termination = reason;
 
   if (m_step_.ExecuteSpan().IsActive()) {
@@ -3888,8 +3889,8 @@ void TaskManager::CompleteStepBeforeTaskStart_(uint32_t exit_code,
   }
 
   g_craned_client->StepStatusChangeAsync(StepStatus::Completing, exit_code,
-                                         reason, StepStatus::Failed);
-  ShutdownSupervisorAsync(StepStatus::Failed, exit_code, std::move(reason));
+                                         reason, final_status_val);
+  ShutdownSupervisorAsync(final_status_val, exit_code, std::move(reason));
 }
 
 std::future<CraneErrCode> TaskManager::ExecuteStepAsync() {
@@ -4817,8 +4818,11 @@ void TaskManager::EvCleanChangeStepTimeConstraintQueueCb_() {
     DelSignalTimers_();
     CRANE_TRACE("Delete the old timer.");
 
-    const absl::Time start_time = m_step_.exec_start_time.value_or(
-        absl::FromUnixSeconds(step.start_time().seconds()));
+    // Use the controller's authoritative start_time + time_limit endpoint so
+    // live constraint updates enforce the exact bound validated against future
+    // reservations on cranectld.
+    const absl::Time start_time =
+        absl::FromUnixSeconds(step.start_time().seconds());
     const absl::Duration new_time_limit =
         absl::Seconds(step.time_limit().seconds());
     const absl::Time time_limit_end_time = start_time + new_time_limit;
@@ -4957,12 +4961,11 @@ void TaskManager::EvGrpcExecuteStepCb_() {
     }
 
     // Add a timer to limit the execution time of a task.
-    // Anchor time_limit to actual execution start so scheduling/prolog
-    // latency does not shorten tight time_limit jobs (e.g., --time 32s for a
-    // 31s task). Live constraint updates reuse exec_start_time so resending
-    // constraints cannot shift the time_limit endpoint or flip the cause.
+    // Initial launch keeps the full configured time_limit window from actual
+    // launch start so preparation latency does not shorten tight time-limit
+    // jobs. If an absolute deadline already expired during preparation, finish
+    // immediately without launching user tasks.
     const absl::Time now = absl::Now();
-    m_step_.exec_start_time = now;
     const auto& step = m_step_.GetStep();
     const absl::Time time_limit_end_time =
         now + absl::Seconds(step.time_limit().seconds());
@@ -4973,14 +4976,27 @@ void TaskManager::EvGrpcExecuteStepCb_() {
     }
     const StepTerminationPlan plan =
         ComputeStepTerminationPlan(now, time_limit_end_time, deadline_time);
-    const std::string log_timer = plan.is_deadline ? "deadline" : "time_limit";
+    if (plan.expired) {
+      const StepStatus final_status_val =
+          plan.is_deadline ? StepStatus::Deadline : StepStatus::ExceedTimeLimit;
+      const uint32_t exit_code = plan.is_deadline
+                                     ? ExitCode::EC_REACHED_DEADLINE
+                                     : ExitCode::EC_EXCEED_TIME_LIMIT;
+      std::string reason = plan.is_deadline
+                               ? "Step deadline expired before launch"
+                               : "Step time limit expired before launch";
+      CRANE_INFO("[Step #{}.{}] {} before task launch; skipping execution.",
+                 m_step_.job_id, m_step_.step_id, reason);
+      CompleteStepBeforeTaskStart_(exit_code, std::move(reason),
+                                   final_status_val);
+      elem.ok_prom.set_value(CraneErrCode::SUCCESS);
+      continue;
+    }
 
+    const std::string log_timer = plan.is_deadline ? "deadline" : "time_limit";
     AddTerminationTimer_(plan.remaining, plan.is_deadline);
     CRANE_TRACE("Add a {} timer of {} ms", log_timer, plan.remaining.count());
-
-    if (!plan.expired) {
-      AddSignalTimersForRemaining_(step, plan.remaining);
-    }
+    AddSignalTimersForRemaining_(step, plan.remaining);
 
     // TODO: We dont need to exec task for a calloc job
     // Calloc tasks have no scripts to run. Just return.
