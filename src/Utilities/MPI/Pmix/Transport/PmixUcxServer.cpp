@@ -18,6 +18,8 @@
 
 #include "PmixUcxServer.h"
 
+#include <future>
+
 #include "PmixUcxClient.h"
 #include "Server.h"
 #include "crane/Logger.h"
@@ -110,7 +112,8 @@ void PmixUcxServiceImpl::PmixDModexResponse(const std::string& data) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Init
 // ─────────────────────────────────────────────────────────────────────────────
-bool PmixUcxServer::Init(const Config& config) {
+bool PmixUcxServer::Init(const Config&) {
+  if (!m_ucx_client_) return false;
   m_service_impl_ = std::make_unique<PmixUcxServiceImpl>(m_modex_manager_,
                                                          m_collective_manager_);
 
@@ -121,6 +124,30 @@ bool PmixUcxServer::Init(const Config& config) {
   setenv("UCX_MEM_MALLOC_RELOC", "no", 1);
   setenv("UCX_MEM_EVENTS", "no", 1);
 
+  m_pmix_async_ = m_main_uvw_loop_->resource<uvw::async_handle>();
+  m_pmix_async_->on<uvw::async_event>(
+      [this](const uvw::async_event&, uvw::async_handle&) {
+        EvCleanUcxProcessReqQueueCb_();
+      });
+
+  m_ucx_client_->SetNotifyFn([this]() {
+    if (!m_shutdown_) m_pmix_async_->send();
+  });
+
+  // SINGLE requires the initializing thread to own the full UCX lifetime.
+  std::promise<bool> ready;
+  auto result = ready.get_future();
+  m_ucx_thread_ = std::thread([this, ready = std::move(ready)]() mutable {
+    pthread_setname_np(pthread_self(), "PmixUcxLoop");
+    const bool ok = InitWorker_();
+    ready.set_value(ok);
+    if (ok) m_ucx_loop_->run();
+    DestroyWorker_();
+  });
+  return result.get();
+}
+
+bool PmixUcxServer::InitWorker_() {
   ucp_config_t* ucp_config = nullptr;
   auto status = ucp_config_read("SLURM", nullptr, &ucp_config);
   if (status != UCS_OK) {
@@ -149,41 +176,29 @@ bool PmixUcxServer::Init(const Config& config) {
   status = ucp_worker_create(m_ucp_context_, &wp, &m_ucp_worker_);
   if (status != UCS_OK) {
     CRANE_ERROR("ucp_worker_create failed: {}", ucs_status_string(status));
-    goto err_context;
+    return false;
   }
 
   status = ucp_worker_get_address(m_ucp_worker_, &m_ucx_addr_, &m_ucx_alen_);
   if (status != UCS_OK) {
     CRANE_ERROR("ucp_worker_get_address failed: {}", ucs_status_string(status));
-    goto err_worker;
+    return false;
   }
 
   status = ucp_worker_get_efd(m_ucp_worker_, &m_server_fd_);
   if (status != UCS_OK) {
     CRANE_ERROR("ucp_worker_get_efd failed: {}", ucs_status_string(status));
-    goto err_addr;
+    return false;
   }
-
-  if (!m_ucx_client_) goto err_addr;
 
   {
     std::string addr_str(reinterpret_cast<const char*>(m_ucx_addr_),
                          m_ucx_alen_);
     if (!m_step_client_->ReportEndpoint(addr_str)) {
       CRANE_ERROR("ReportEndpoint failed");
-      goto err_addr;
+      return false;
     }
   }
-
-  m_pmix_async_ = m_main_uvw_loop_->resource<uvw::async_handle>();
-  m_pmix_async_->on<uvw::async_event>(
-      [this](const uvw::async_event&, uvw::async_handle&) {
-        EvCleanUcxProcessReqQueueCb_();
-      });
-
-  m_ucx_client_->SetNotifyFn([this]() {
-    if (!m_shutdown_) m_pmix_async_->send();
-  });
 
   RegisterReceivesAllTypes_();
 
@@ -212,26 +227,9 @@ bool PmixUcxServer::Init(const Config& config) {
 
   m_ucx_poll_->start(uvw::details::uvw_poll_event::READABLE);
 
-  m_ucx_thread_ = std::thread([this]() {
-    pthread_setname_np(pthread_self(), "PmixUcxLoop");
-    m_ucx_loop_->run();
-  });
-
   CRANE_INFO("PmixUcxServer initialized, UCX loop started (efd={})",
              m_server_fd_);
   return true;
-
-err_addr:
-  if (m_ucx_client_) m_ucx_client_->CloseEndpoints();
-  ucp_worker_release_address(m_ucp_worker_, m_ucx_addr_);
-  m_ucx_addr_ = nullptr;
-err_worker:
-  ucp_worker_destroy(m_ucp_worker_);
-  m_ucp_worker_ = nullptr;
-err_context:
-  ucp_cleanup(m_ucp_context_);
-  m_ucp_context_ = nullptr;
-  return false;
 }
 
 void PmixUcxServer::Shutdown() {
@@ -243,18 +241,9 @@ void PmixUcxServer::Shutdown() {
   if (m_ucx_thread_.joinable()) {
     m_ucx_thread_.join();
   }
-  m_ucx_loop_.reset();
-
   if (m_ucx_client_) {
-    m_ucx_client_->CloseEndpoints();
     m_ucx_client_->SetNotifyFn({});
     m_ucx_client_->DrainSendCallbacks();
-  }
-  DrainReceives_();
-  for (void* request : m_receives_) ucp_request_cancel(m_ucp_worker_, request);
-  while (!m_receives_.empty()) {
-    ucp_worker_progress(m_ucp_worker_);
-    DrainReceives_();
   }
   if (m_pmix_async_) {
     m_pmix_async_->close();
@@ -266,6 +255,18 @@ void PmixUcxServer::Shutdown() {
     while (m_req_queue_.try_dequeue(req)) delete req;
   }
 
+  CRANE_INFO("PmixUcxServer shutdown complete");
+}
+
+void PmixUcxServer::DestroyWorker_() {
+  m_ucx_loop_.reset();
+  m_ucx_client_->CloseEndpoints();
+  DrainReceives_();
+  for (void* request : m_receives_) ucp_request_cancel(m_ucp_worker_, request);
+  while (!m_receives_.empty()) {
+    ucp_worker_progress(m_ucp_worker_);
+    DrainReceives_();
+  }
   if (m_ucx_addr_) {
     ucp_worker_release_address(m_ucp_worker_, m_ucx_addr_);
     m_ucx_addr_ = nullptr;
@@ -278,8 +279,6 @@ void PmixUcxServer::Shutdown() {
     ucp_cleanup(m_ucp_context_);
     m_ucp_context_ = nullptr;
   }
-
-  CRANE_INFO("PmixUcxServer shutdown complete");
 }
 
 void PmixUcxServer::OnUcxReadable_() {

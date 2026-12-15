@@ -19,6 +19,7 @@
 #include <grpcpp/server_builder.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <future>
@@ -205,11 +206,11 @@ TEST(PmixTransport, UcxRepostsReceivesAndClosesRetainedStub) {
   EXPECT_EQ(completion.calls, count);
   EXPECT_EQ(completion.data, "reply");
   // Shutdown must complete each queued or in-flight send exactly once.
-  int drained = 0;
-  for (int i = 0; i < pmix::kInflightPerType; ++i)
-    retained->PmixDModexResponseNoBlock({}, [&](bool) { ++drained; });
+  std::array<int, pmix::kInflightPerType> drained{};
+  for (size_t i = 0; i < drained.size(); ++i)
+    retained->PmixDModexResponseNoBlock({}, [&, i](bool) { ++drained[i]; });
   sender.Shutdown();
-  EXPECT_EQ(drained, pmix::kInflightPerType);
+  for (int calls : drained) EXPECT_EQ(calls, 1);
   EXPECT_FALSE(client.GetPmixStub("node0"));
   server.Shutdown();
   loop->run();

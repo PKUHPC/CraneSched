@@ -96,6 +96,8 @@ class PmixUcxServer : public PmixAsyncServer {
   void Wait() override {}
 
  private:
+  bool InitWorker_();
+  void DestroyWorker_();
   void OnUcxReadable_();
 
   void RegisterReceivesAllTypes_();
