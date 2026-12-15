@@ -23,3 +23,13 @@ func ValidateContainerIdentity(uid uint32, gids []uint32, pod *protos.PodJobAddi
 	}
 	return nil
 }
+
+// ValidatePodHostNetworkUserns rejects combining host networking with user
+// namespaces, which CRI runtimes cannot pin without a dedicated pod netns.
+func ValidatePodHostNetworkUserns(pod *protos.PodJobAdditionalMeta, networkFlag, usernsFlag string) error {
+	if pod != nil && pod.Userns && pod.GetNamespace().GetNetwork() == protos.PodJobAdditionalMeta_NODE {
+		return fmt.Errorf("host network mode (%s) cannot be used with user namespaces enabled; pass %s=false to disable user namespaces",
+			networkFlag, usernsFlag)
+	}
+	return nil
+}

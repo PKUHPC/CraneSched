@@ -194,8 +194,8 @@ ccon -p CPU run --userns=false ubuntu:22.04 id
 # Default networking: container gets its own network namespace
 ccon -p CPU run nicolaka/netshoot ip addr show
 
-# --network host: share the host's network stack (no port isolation)
-ccon -p CPU run --network host nicolaka/netshoot \
+# --network host: share the host's network stack (no port isolation; requires --userns=false)
+ccon -p CPU run --network host --userns=false nicolaka/netshoot \
     sh -c 'hostname; ss -ltn | head'
 
 # Port mapping: expose container port 80 on host port 8080
@@ -206,9 +206,16 @@ ccon -p CPU run -p 8080:80 nginx:latest
 Equivalent directives inside a cbatch script:
 
 ```bash
+# Host network (equivalent to: ccon run --network host --userns=false)
 #CBATCH --pod
-#CBATCH --pod-host-network       # equivalent to: ccon run --network host
-#CBATCH --pod-port=8080:80       # equivalent to: ccon run -p 8080:80
+#CBATCH --pod-host-network
+#CBATCH --pod-userns=false
+```
+
+```bash
+# Port mapping (default Pod network; equivalent to: ccon run -p 8080:80)
+#CBATCH --pod
+#CBATCH --pod-port=8080:80
 ```
 
 ---

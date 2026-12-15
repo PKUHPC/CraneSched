@@ -867,12 +867,10 @@ bool StepInstance::BeginTermination(TaskFinalizeCause cause,
                  job_id, step_id);
   }
 
-  bool has_process = false;
   for (const auto& [task_id, task] : m_task_map_) {
     task->GetFinalInfo()->cause = cause;
     auto exec_id = task->GetExecId();
     if (!exec_id || !task->HasLiveProcesses()) continue;
-    has_process = true;
     // CRI owns its graceful stop. While the task remains live, failures are
     // retried at the shared deadline without granting another grace period.
     // After an exit event, finalization performs best-effort cleanup.
@@ -888,7 +886,9 @@ bool StepInstance::BeginTermination(TaskFinalizeCause cause,
       }
     }
   }
-  if (has_process) {
+  if (std::ranges::any_of(m_task_map_, [](const auto& entry) {
+        return entry.second->HasLiveProcesses();
+      })) {
     m_kill_deadline_ = now + KillWaitDuration_(kill_wait_seconds);
     CRANE_DEBUG("[Step #{}.{}] Waiting up to {} seconds for task termination.",
                 job_id, step_id, KillWaitDuration_(kill_wait_seconds).count());
@@ -2046,6 +2046,14 @@ CraneErrCode PodInstance::SetPodSandboxConfig_(
     }
   }
 
+  if (pod_meta.userns() &&
+      ns_options->network() == cri::api::NamespaceMode::NODE) {
+    CRANE_ERROR(
+        "Host network mode is incompatible with user namespaces for pod #{}",
+        job_id);
+    return CraneErrCode::ERR_INVALID_PARAM;
+  }
+
   // Resolve mappings before checking the requested container identity.
   if (pod_meta.userns()) {
     if (ResolveUserNsMapping_(m_parent_step_inst_->pwd, sec_ctx) !=
@@ -2546,6 +2554,21 @@ CraneErrCode ContainerInstance::Kill(int signum) {
   }
   m_container_removed_ = true;
 
+  // Fallback finalization: if the CRI runtime no longer delivers a stopped or
+  // deleted event after RemoveContainer succeeds, populate a synthetic signal
+  // exit and schedule task finalization so cancellation/timeout cannot stall.
+  // Skip re-enqueueing when an exit status was already recorded (for example
+  // during ordinary exit Cleanup()).
+  if (!m_final_info_.raw_exit.has_value()) {
+    m_final_info_.raw_exit = TaskExitInfo{
+        .is_terminated_by_signal = true,
+        .value = signum,
+    };
+    if (g_task_mgr != nullptr) {
+      g_task_mgr->FinalizeTaskAsync(task_id);
+    }
+  }
+
   return CraneErrCode::SUCCESS;
 }
 
@@ -2556,6 +2579,15 @@ CraneErrCode ContainerInstance::Cleanup() {
 
 const TaskExitInfo& ContainerInstance::HandleContainerExited(
     const cri::api::ContainerStatus& status) {
+  const bool is_exited =
+      status.state() == cri::api::ContainerState::CONTAINER_EXITED;
+  if (m_final_info_.raw_exit.has_value() &&
+      (m_has_cri_exit_status_ || !is_exited)) {
+    return m_final_info_.raw_exit.value();
+  }
+  if (is_exited) {
+    m_has_cri_exit_status_ = true;
+  }
   bool signaled = status.exit_code() > 128;
   m_final_info_.raw_exit = TaskExitInfo{
       .is_terminated_by_signal = signaled,
@@ -3874,7 +3906,7 @@ void TaskManager::EvExecuteDaemonPodCb_() {
     }
     m_daemon_pod_executed_ = true;
 
-    // CRI-managed steps only have one task whose id is fixed to kCriStepTaskId.
+    // Daemon pod steps run one local task whose id is fixed to kCriStepTaskId.
     task_id_t task_id = kCriStepTaskId;
     m_step_.AddTaskInstance(task_id,
                             std::make_unique<PodInstance>(&m_step_, task_id));
@@ -4161,7 +4193,12 @@ void TaskManager::EvCleanCriEventQueueCb_() {
   cri::api::ContainerStatus status;
   while (m_cri_event_queue_.try_dequeue(status)) {
     // NOTE: a CRI event comes at LEAST once.
-    auto* t = m_step_.GetTaskInstance(kCriStepTaskId);
+    auto it = m_exec_id_task_id_map_.find(status.id());
+    if (it == m_exec_id_task_id_map_.end())
+      continue;  // Unknown or duplicated event
+
+    const task_id_t task_id = it->second;
+    auto* t = m_step_.GetTaskInstance(task_id);
     if (t == nullptr) continue;  // Duplicated event
 
     if (m_step_.IsPod()) {
@@ -4186,7 +4223,7 @@ void TaskManager::EvCleanCriEventQueueCb_() {
       std::unreachable();
     }
 
-    FinalizeTaskAsync(kCriStepTaskId);
+    FinalizeTaskAsync(task_id);
   }
 }
 
@@ -4212,6 +4249,12 @@ void TaskManager::EvCleanFinalizingTaskQueueCb_() {
       m_step_.IsWaitingForTermination() ||
       (m_step_.IsTerminating() && !m_step_.AllTaskMainProcessesExited()))
     return;
+
+  // Drain any queued CRI exit events before finalizing so real container exit
+  // status and OOM reasons supersede the synthetic fallback set in Kill().
+  if (m_step_.IsContainer()) {
+    EvCleanCriEventQueueCb_();
+  }
 
   task_id_t task_id;
   while (m_task_finalizing_queue_.try_dequeue(task_id)) {

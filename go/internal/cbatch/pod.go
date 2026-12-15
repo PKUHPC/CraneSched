@@ -157,7 +157,10 @@ func parsePodPortMapping(portSpec string, ports *[]*protos.PodJobAdditionalMeta_
 }
 
 func validatePodMeta(job *protos.JobToCtld, meta *protos.PodJobAdditionalMeta) error {
-	return util.ValidateContainerIdentity(job.Uid, job.Gids, meta)
+	if err := util.ValidateContainerIdentity(job.Uid, job.Gids, meta); err != nil {
+		return err
+	}
+	return util.ValidatePodHostNetworkUserns(meta, "--pod-host-network", "--pod-userns")
 }
 
 func buildPodMeta(job *protos.JobToCtld, podOpts *podOptions) (*protos.PodJobAdditionalMeta, error) {
@@ -165,6 +168,10 @@ func buildPodMeta(job *protos.JobToCtld, podOpts *podOptions) (*protos.PodJobAdd
 		Name:      podOpts.name,
 		Namespace: &protos.PodJobAdditionalMeta_NamespaceOption{},
 		Userns:    podOpts.userns,
+	}
+
+	if podOpts.hostNet {
+		podMeta.Namespace.Network = protos.PodJobAdditionalMeta_NODE
 	}
 
 	if podMeta.Name == "" {
@@ -196,10 +203,6 @@ func buildPodMeta(job *protos.JobToCtld, podOpts *podOptions) (*protos.PodJobAdd
 		if err := parsePodPortMapping(port, &podMeta.Ports); err != nil {
 			return nil, err
 		}
-	}
-
-	if podOpts.hostNet {
-		podMeta.Namespace.Network = protos.PodJobAdditionalMeta_NODE
 	}
 
 	for i, server := range podOpts.dns {

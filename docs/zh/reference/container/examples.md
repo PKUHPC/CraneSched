@@ -194,8 +194,8 @@ ccon -p CPU run --userns=false ubuntu:22.04 id
 # 默认网络：容器有独立网络命名空间
 ccon -p CPU run nicolaka/netshoot ip addr show
 
-# --network host：直接共享宿主机网络栈，无端口隔离
-ccon -p CPU run --network host nicolaka/netshoot \
+# --network host：直接共享宿主机网络栈，无端口隔离（需关闭 UserNS）
+ccon -p CPU run --network host --userns=false nicolaka/netshoot \
     sh -c 'hostname; ss -ltn | head'
 
 # 端口映射：把容器内的 80 端口暴露到宿主机的 8080 端口
@@ -206,9 +206,16 @@ ccon -p CPU run -p 8080:80 nginx:latest
 cbatch 脚本中等价的指令：
 
 ```bash
+# 宿主机网络（等价于 ccon run --network host --userns=false）
 #CBATCH --pod
-#CBATCH --pod-host-network       # 等价于 ccon run --network host
-#CBATCH --pod-port=8080:80       # 等价于 ccon run -p 8080:80
+#CBATCH --pod-host-network
+#CBATCH --pod-userns=false
+```
+
+```bash
+# 端口映射（默认 Pod 网络；等价于 ccon run -p 8080:80）
+#CBATCH --pod
+#CBATCH --pod-port=8080:80
 ```
 
 ---

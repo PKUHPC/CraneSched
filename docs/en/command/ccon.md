@@ -85,7 +85,7 @@ These options control job resource allocation and scheduling behavior:
 
 **--ntasks-per-node=&lt;ntasks&gt;**
 
-:   Number of tasks to invoke on each node. Default: 1.
+:   Number of tasks to invoke on each node (at most 1 for container jobs/steps). Default: 1.
 
 **--mem=&lt;size&gt;**
 
@@ -193,7 +193,7 @@ These options configure container runtime parameters:
 
 **--network=&lt;mode&gt;**
 
-:   Container network mode. Supports `host` (use host network) and `default` (default Pod network).
+:   Container network mode. Supports `host` (use host network; incompatible with `--userns`, pass `--userns=false` when UserNS is enabled by default) and `default` (default Pod network).
 
 **-w, --workdir=&lt;dir&gt;**
 
@@ -596,7 +596,7 @@ cbatch train_job.sh
 | `--pod-port` | Pod port mapping, format: `HOST:CONTAINER` or `PORT` |
 | `--pod-user` | Container UID[:GID]: mapped IDs with userns (default 0:0), otherwise submitter UID/EGID |
 | `--pod-userns` | Enable Pod user namespace (default follows `Container.UserNsEnabledByDefault`) |
-| `--pod-host-network` | Use host network namespace |
+| `--pod-host-network` | Use host network namespace (requires `--pod-userns=false` when UserNS is enabled by default) |
 
 ## See Also
 

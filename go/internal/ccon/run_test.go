@@ -2,6 +2,7 @@ package ccon
 
 import (
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"reflect"
 	"strings"
 	"testing"
@@ -89,6 +90,196 @@ func TestContainerStepCannotOverrideParentIdentity(t *testing.T) {
 			_, err := buildContainerStep(cmd, flags, 1, "example.invalid/test:1", nil)
 			if err == nil || !strings.Contains(err.Error(), "pod configuration is inherited from the job") {
 				t.Fatalf("error = %v, want inherited Pod configuration", err)
+			}
+		})
+	}
+}
+
+func TestBuildPodMetaRejectsHostNetworkWithUserns(t *testing.T) {
+	job := &protos.JobToCtld{Uid: 1000, Gids: []uint32{1000}}
+	if _, err := buildPodMeta(nil, &Flags{Run: RunFlags{Network: "host", UserNS: true}}, job); err == nil ||
+		!strings.Contains(err.Error(), "--userns=false") {
+		t.Fatalf("buildPodMeta(host, userns=true) error = %v, want error mentioning --userns=false", err)
+	}
+
+	meta, err := buildPodMeta(nil, &Flags{Run: RunFlags{Network: "host", UserNS: false}}, job)
+	if err != nil {
+		t.Fatalf("buildPodMeta(host, userns=false) unexpected error: %v", err)
+	}
+	if meta.Userns || meta.GetNamespace().GetNetwork() != protos.PodJobAdditionalMeta_NODE {
+		t.Fatalf("PodMeta = %+v, want Userns=false and Network=NODE", meta)
+	}
+}
+
+func TestContainerJobEnforcesSingleTaskPerNode(t *testing.T) {
+	tests := []struct {
+		name              string
+		args              []string
+		wantNodes         uint32
+		wantNtasks        uint32
+		wantNtasksPerNode uint32
+		wantErr           string
+	}{
+		{
+			name:              "default single node",
+			args:              nil,
+			wantNodes:         1,
+			wantNtasks:        1,
+			wantNtasksPerNode: 1,
+		},
+		{
+			name:              "multi-node 1 container per node",
+			args:              []string{"--nodes=3"},
+			wantNodes:         3,
+			wantNtasks:        3,
+			wantNtasksPerNode: 1,
+		},
+		{
+			name:    "ntasks without nodes rejected",
+			args:    []string{"--ntasks=2"},
+			wantErr: "at most 1 task per node",
+		},
+		{
+			name:    "single node with multiple tasks rejected",
+			args:    []string{"--nodes=1", "--ntasks=2"},
+			wantErr: "at most 1 task per node",
+		},
+		{
+			name:    "ntasks-per-node > 1 rejected",
+			args:    []string{"--nodes=2", "--ntasks-per-node=2"},
+			wantErr: "at most 1 task per node",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			flags := &Flags{
+				Run:   RunFlags{Network: "default", UserNS: false},
+				Crane: CraneFlags{Time: "00:05:00"},
+			}
+			cmd := &cobra.Command{}
+			cmd.Flags().Uint32Var(&flags.Crane.Nodes, "nodes", 0, "")
+			cmd.Flags().Uint32Var(&flags.Crane.Ntasks, "ntasks", 0, "")
+			cmd.Flags().Uint32Var(&flags.Crane.NtasksPerNode, "ntasks-per-node", 0, "")
+			if err := cmd.ParseFlags(tt.args); err != nil {
+				t.Fatal(err)
+			}
+
+			job, err := buildContainerJob(cmd, flags, "example.invalid/test:1", []string{"true"})
+			if err == nil {
+				err = util.CheckJobArgs(job)
+			}
+			if err == nil {
+				err = validateContainerJob(job)
+			}
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want error containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if job.NodeNumMin != tt.wantNodes || job.Ntasks != tt.wantNtasks || job.NtasksPerNode != tt.wantNtasksPerNode {
+				t.Fatalf("job = (nodes=%d, ntasks=%d, ntasks_per_node=%d), want (%d, %d, %d)",
+					job.NodeNumMin, job.Ntasks, job.NtasksPerNode, tt.wantNodes, tt.wantNtasks, tt.wantNtasksPerNode)
+			}
+		})
+	}
+}
+
+func TestContainerStepInheritsNodesAndEnforcesSingleTaskPerNode(t *testing.T) {
+	tests := []struct {
+		name              string
+		envNodes          string
+		envNtasks         string
+		envNtasksPerNode  string
+		args              []string
+		wantNodes         uint32
+		wantNtasks        uint32
+		wantNtasksPerNode uint32
+		wantErr           string
+	}{
+		{
+			name:              "inherits parent node count without shrinking to 1",
+			envNodes:          "3",
+			envNtasks:         "3",
+			envNtasksPerNode:  "1",
+			wantNodes:         3,
+			wantNtasks:        3,
+			wantNtasksPerNode: 1,
+		},
+		{
+			name:              "ignores parent multi-task-per-node env",
+			envNodes:          "3",
+			envNtasks:         "6",
+			envNtasksPerNode:  "2",
+			wantNodes:         3,
+			wantNtasks:        3,
+			wantNtasksPerNode: 1,
+		},
+		{
+			name:              "explicit subset node count",
+			envNodes:          "4",
+			envNtasks:         "4",
+			envNtasksPerNode:  "1",
+			args:              []string{"--nodes=2"},
+			wantNodes:         2,
+			wantNtasks:        2,
+			wantNtasksPerNode: 1,
+		},
+		{
+			name:      "explicit single node multiple tasks rejected",
+			envNodes:  "3",
+			envNtasks: "3",
+			args:      []string{"--nodes=1", "--ntasks=2"},
+			wantErr:   "at most 1 task per node",
+		},
+		{
+			name:      "explicit ntasks-per-node > 1 rejected",
+			envNodes:  "3",
+			envNtasks: "3",
+			args:      []string{"--ntasks-per-node=2"},
+			wantErr:   "at most 1 task per node",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("CRANE_JOB_NUM_NODES", tt.envNodes)
+			t.Setenv("CRANE_NTASKS", tt.envNtasks)
+			t.Setenv("CRANE_NTASKS_PER_NODE", tt.envNtasksPerNode)
+
+			flags := &Flags{}
+			cmd := &cobra.Command{}
+			cmd.Flags().Uint32Var(&flags.Crane.Nodes, "nodes", 0, "")
+			cmd.Flags().Uint32Var(&flags.Crane.Ntasks, "ntasks", 0, "")
+			cmd.Flags().Uint32Var(&flags.Crane.NtasksPerNode, "ntasks-per-node", 0, "")
+			cmd.Flags().StringVar(&flags.Crane.Time, "time", "", "")
+			if err := cmd.ParseFlags(append([]string{"--time=00:05:00"}, tt.args...)); err != nil {
+				t.Fatal(err)
+			}
+
+			step, err := buildContainerStep(cmd, flags, 1, "example.invalid/test:1", []string{"true"})
+			if err == nil {
+				err = util.CheckStepArgs(step)
+			}
+			if err == nil {
+				err = validateContainerStep(step)
+			}
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want error containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if step.NodeNum != tt.wantNodes || step.Ntasks != tt.wantNtasks || step.NtasksPerNode != tt.wantNtasksPerNode {
+				t.Fatalf("step = (nodes=%d, ntasks=%d, ntasks_per_node=%d), want (%d, %d, %d)",
+					step.NodeNum, step.Ntasks, step.NtasksPerNode, tt.wantNodes, tt.wantNtasks, tt.wantNtasksPerNode)
 			}
 		})
 	}

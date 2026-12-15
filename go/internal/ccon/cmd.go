@@ -63,8 +63,19 @@ var (
 				})
 			}
 
-			for i, arg := range args {
-				if i < len(args)-1 && (arg == "true" || arg == "false") {
+			var checkArgs []string
+			switch {
+			case cmd == RunCmd || cmd == ExecCmd:
+				// Only args[0] (IMAGE or CONTAINER) can be a misplaced boolean
+				// flag value; args[1:] belong to the container command itself.
+				if len(args) > 0 {
+					checkArgs = args[:1]
+				}
+			case len(args) > 1:
+				checkArgs = args[:len(args)-1]
+			}
+			for _, arg := range checkArgs {
+				if arg == "true" || arg == "false" {
 					err = util.NewCraneErr(util.ErrorCmdArg,
 						fmt.Sprintf("unexpected boolean argument '%s'; if you intended to set a boolean flag, use '--flag=%s'.", arg, arg))
 				}
@@ -256,12 +267,19 @@ func InitializeCommandFlags() {
 	AttachCmd.Flags().StringVar(&f.Attach.Transport, "transport", "spdy", "Transport protocol (spdy, ws)")
 	AttachCmd.Flags().StringVarP(&f.Attach.TargetNode, "target-node", "n", "", "Target node to attach to")
 
-	ExecCmd.Flags().BoolVarP(&f.Exec.Interactive, "interactive", "i", false, "Keep STDIN open")
-	ExecCmd.Flags().BoolVarP(&f.Exec.Tty, "tty", "t", false, "Allocate a pseudo-TTY")
-	ExecCmd.Flags().StringVar(&f.Exec.Transport, "transport", "spdy", "Transport protocol (spdy, ws)")
-	ExecCmd.Flags().StringVarP(&f.Exec.TargetNode, "target-node", "n", "", "Target node to execute command on")
+	configureExecFlags(ExecCmd.Flags(), &f.Exec)
 
 	WaitCmd.Flags().IntVarP(&f.Wait.Interval, "interval", "t", defaultWaitIntervalSeconds, "Polling interval in seconds (min 10s)")
+}
+
+func configureExecFlags(flags *pflag.FlagSet, execFlags *ExecFlags) {
+	flags.BoolVarP(&execFlags.Interactive, "interactive", "i", false, "Keep STDIN open")
+	flags.BoolVarP(&execFlags.Tty, "tty", "t", false, "Allocate a pseudo-TTY")
+	flags.StringVar(&execFlags.Transport, "transport", "spdy", "Transport protocol (spdy, ws)")
+	flags.StringVarP(&execFlags.TargetNode, "target-node", "n", "", "Target node to execute command on")
+	// Disable interspersed flags so flags in COMMAND (e.g., sh -c 'echo ok')
+	// are passed through instead of being parsed by ccon exec.
+	flags.SetInterspersed(false)
 }
 
 func init() {

@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <functional>
 #include <latch>
@@ -283,10 +284,19 @@ class ContainerTerminationTest : public ::testing::Test {
     grpc::Status RemoveContainer(grpc::ServerContext*,
                                  const cri::api::RemoveContainerRequest*,
                                  cri::api::RemoveContainerResponse*) override {
-      ++remove_calls;
+      {
+        std::lock_guard<std::mutex> lk(remove_mtx_);
+        ++remove_calls;
+      }
+      remove_cv_.notify_all();
       return fail_remove
                  ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "remove failed")
                  : grpc::Status::OK;
+    }
+    bool WaitForRemoveCalls(int expected, std::chrono::milliseconds timeout) {
+      std::unique_lock<std::mutex> lk(remove_mtx_);
+      return remove_cv_.wait_for(lk, timeout,
+                                 [&] { return remove_calls >= expected; });
     }
     grpc::Status RunPodSandbox(
         grpc::ServerContext*, const cri::api::RunPodSandboxRequest* request,
@@ -384,6 +394,8 @@ class ContainerTerminationTest : public ::testing::Test {
     int create_calls{0};
     int pod_stop_calls{0};
     int pod_remove_calls{0};
+    std::mutex remove_mtx_;
+    std::condition_variable remove_cv_;
     std::mutex hook_mtx_;
     std::function<void()> on_stop_pod_sandbox_;
     bool fail_stop{false};
@@ -510,15 +522,7 @@ class ContainerTerminationTest : public ::testing::Test {
     return spec;
   }
 
-  std::unique_ptr<StepInstance> MakeStep(
-      job_id_t jid, step_id_t sid, crane::grpc::StepType type,
-      const std::filesystem::path& cwd, double cpus,
-      std::initializer_list<uint32_t> cpu_ids, uint64_t mem_bytes,
-      std::string_view custom_label = "allowed") const {
-    EXPECT_TRUE(std::filesystem::create_directories(cwd) ||
-                std::filesystem::is_directory(cwd));
-    auto spec = MakeStepSpec(jid, sid, type, cwd, cpus, cpu_ids, mem_bytes,
-                             custom_label);
+  std::unique_ptr<StepInstance> MakeStep(const StepToSupv& spec) const {
     auto step = std::make_unique<StepInstance>(spec);
     step->pwd = pwd_;
     step->gids = {pwd_.Gid()};
@@ -526,21 +530,98 @@ class ContainerTerminationTest : public ::testing::Test {
     return step;
   }
 
+  std::unique_ptr<StepInstance> MakeStep(
+      job_id_t jid, step_id_t sid, crane::grpc::StepType type,
+      const std::filesystem::path& cwd, double cpus,
+      std::initializer_list<uint32_t> cpu_ids, uint64_t mem_bytes,
+      std::string_view custom_label = "allowed") const {
+    EXPECT_TRUE(std::filesystem::create_directories(cwd) ||
+                std::filesystem::is_directory(cwd));
+    return MakeStep(MakeStepSpec(jid, sid, type, cwd, cpus, cpu_ids, mem_bytes,
+                                 custom_label));
+  }
+
+  void EnsureDaemonPod() {
+    if (!service_.pods_.empty()) return;
+    g_config.StepId = 0;
+    auto daemon =
+        MakeStep(42, 0, crane::grpc::DAEMON, directory_ / "default_cwd", 1.0,
+                 {0}, Common::CgConstant::kCgMinMem);
+    PodInstance pod(daemon.get(), 0);
+    EXPECT_EQ(pod.Prepare(), CraneErrCode::SUCCESS);
+    EXPECT_EQ(pod.Spawn(), CraneErrCode::SUCCESS);
+  }
+
   std::unique_ptr<ContainerInstance> MakeContainer(TaskFinalizeCause cause) {
-    if (service_.pods_.empty()) {
-      g_config.StepId = 0;
-      auto daemon =
-          MakeStep(42, 0, crane::grpc::DAEMON, directory_ / "default_cwd", 1.0,
-                   {0}, Common::CgConstant::kCgMinMem);
-      PodInstance pod(daemon.get(), 0);
-      EXPECT_EQ(pod.Prepare(), CraneErrCode::SUCCESS);
-      EXPECT_EQ(pod.Spawn(), CraneErrCode::SUCCESS);
-    }
+    EnsureDaemonPod();
     g_config.StepId = 1;
     auto container = std::make_unique<ContainerInstance>(step_.get(), 0);
     EXPECT_EQ(container->Prepare(), CraneErrCode::SUCCESS);
     container->GetFinalInfo()->cause = cause;
     return container;
+  }
+
+  StepInstance::TerminationStatus RunCriExitForNonZeroTaskId(
+      task_id_t node_task_id, int32_t exit_code) {
+    EnsureDaemonPod();
+
+    const auto old_hooks = g_config.JobLifecycleHook;
+    absl::Cleanup restore = [&] { g_config.JobLifecycleHook = old_hooks; };
+    g_config.JobLifecycleHook.TaskEpilogs.clear();
+    g_config.StepId = 1;
+    auto spec =
+        MakeStepSpec(42, 1, crane::grpc::PRIMARY, directory_ / "default_cwd",
+                     1.0, {0}, Common::CgConstant::kCgMinMem);
+    spec.clear_nodelist();
+    spec.clear_task_node_list();
+    for (task_id_t i = 0; i <= node_task_id; ++i) {
+      spec.add_nodelist(i == node_task_id ? "node01"
+                                          : std::format("peer{}", i));
+      spec.add_task_node_list(i);
+    }
+    g_config.StepSpec = std::move(spec);
+
+    TaskManager manager;
+    absl::Cleanup stop_mgr = [&] { manager.Shutdown(); };
+    manager.m_step_.pwd = pwd_;
+    manager.m_step_.gids = {pwd_.Gid()};
+    manager.m_step_.GotNewStatus(StepStatus::Starting);
+    manager.m_step_.GotNewStatus(StepStatus::Running);
+    EXPECT_EQ(manager.m_step_.InitCriClient(), CraneErrCode::SUCCESS);
+
+    auto container =
+        std::make_unique<ContainerInstance>(&manager.m_step_, node_task_id);
+    EXPECT_EQ(container->Prepare(), CraneErrCode::SUCCESS);
+    const auto exec_id = container->GetExecId();
+    EXPECT_TRUE(exec_id.has_value());
+    const auto container_id = std::get<std::string>(*exec_id);
+    manager.m_step_.AddTaskInstance(node_task_id, std::move(container));
+    manager.m_exec_id_task_id_map_[container_id] = node_task_id;
+
+    // Keep a sentinel task in m_step_ so ResolveFinishedTask_ records the
+    // non-zero task result without triggering craned shutdown RPCs.
+    constexpr task_id_t kSentinelTaskId = 99;
+    auto sentinel =
+        std::make_unique<ContainerInstance>(&manager.m_step_, kSentinelTaskId);
+    manager.m_step_.AddTaskInstance(kSentinelTaskId, std::move(sentinel));
+
+    cri::api::ContainerStatus exit_status;
+    exit_status.set_id(container_id);
+    exit_status.set_state(cri::api::ContainerState::CONTAINER_EXITED);
+    exit_status.set_exit_code(exit_code);
+    manager.HandleCriEvents({exit_status});
+
+    // Wait until ResolveFinishedTask_ invokes ContainerInstance::Cleanup() ->
+    // RemoveContainer() on the manager thread, then perform one event-loop
+    // round-trip so RecordTaskResult() and EvCleanFinalizingTaskQueueCb_()
+    // have definitely returned before Shutdown() + Wait() joins the thread.
+    EXPECT_TRUE(service_.WaitForRemoveCalls(1, 2s));
+    crane::grpc::supervisor::CheckStatusReply reply;
+    manager.CheckStatusAsync(&reply);
+
+    manager.Shutdown();
+    manager.Wait();
+    return manager.GetFinalTerminationStatus();
   }
 
   decltype(g_config.Container) original_container_;
@@ -604,6 +685,97 @@ TEST_F(ContainerTerminationTest, TerminationPollRetriesFailedCriStop) {
   EXPECT_EQ(service_.remove_calls, 3);
   EXPECT_FALSE(step_->IsWaitingForTermination());
   EXPECT_EQ(task.GetFinalInfo()->cause, TaskFinalizeCause::DEADLINE);
+}
+
+TEST_F(ContainerTerminationTest,
+       KillPopulatesFallbackExitAndRealCriExitSupersedesFallback) {
+  auto container = MakeContainer(TaskFinalizeCause::CANCELLED_BY_USER);
+  auto& task = *container;
+  const auto container_id = std::get<std::string>(*task.GetExecId());
+  step_->AddTaskInstance(0, std::move(container));
+  ASSERT_TRUE(task.HasLiveProcesses());
+
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(
+      step_->BeginTermination(TaskFinalizeCause::CANCELLED_BY_USER, 30, start));
+  EXPECT_FALSE(step_->IsWaitingForTermination());
+  EXPECT_FALSE(task.HasLiveProcesses());
+  ASSERT_TRUE(task.GetFinalInfo()->raw_exit.has_value());
+  EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
+  EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGTERM);
+
+  // A placeholder CONTAINER_UNKNOWN status must NOT overwrite an existing
+  // Kill() cancellation fallback (nor lock out a real CONTAINER_EXITED).
+  cri::api::ContainerStatus unknown_status;
+  unknown_status.set_id(container_id);
+  unknown_status.set_state(cri::api::ContainerState::CONTAINER_UNKNOWN);
+  unknown_status.set_exit_code(255);
+  task.HandleContainerExited(unknown_status);
+  ASSERT_TRUE(task.GetFinalInfo()->raw_exit.has_value());
+  EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
+  EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGTERM);
+
+  // A subsequent real CONTAINER_EXITED status must replace the fallback and
+  // lock against duplicate or late follow-up events.
+  cri::api::ContainerStatus real_status;
+  real_status.set_id(container_id);
+  real_status.set_state(cri::api::ContainerState::CONTAINER_EXITED);
+  real_status.set_exit_code(137);
+  real_status.set_reason("OOMKilled");
+  real_status.set_message("memory limit");
+  task.HandleContainerExited(real_status);
+  ASSERT_TRUE(task.GetFinalInfo()->raw_exit.has_value());
+  EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
+  EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGKILL);
+  ASSERT_TRUE(task.GetFinalInfo()->oom_reason.has_value());
+
+  cri::api::ContainerStatus dup_status;
+  dup_status.set_id(container_id);
+  dup_status.set_state(cri::api::ContainerState::CONTAINER_EXITED);
+  dup_status.set_exit_code(0);
+  task.HandleContainerExited(dup_status);
+  EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
+  EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGKILL);
+}
+
+TEST_F(ContainerTerminationTest,
+       CriExitEventResolvesNonZeroTaskIdByContainerId) {
+  const auto final_status = RunCriExitForNonZeroTaskId(2, 42);
+  EXPECT_EQ(final_status.max_exit_code, 42u);
+  EXPECT_EQ(final_status.final_status_on_termination, StepStatus::Failed);
+}
+
+TEST_F(ContainerTerminationTest, RejectsHostNetworkWithUserNamespace) {
+  const auto cwd = directory_ / "host_net_userns_cwd";
+  ASSERT_TRUE(std::filesystem::create_directories(cwd));
+  g_config.JobId = 43;
+  g_config.StepId = 0;
+  g_config.JobCgStr = "job_43";
+
+  auto bad_spec = MakeStepSpec(43, 0, crane::grpc::DAEMON, cwd, 1.0, {0},
+                               Common::CgConstant::kCgMinMem);
+  bad_spec.mutable_pod_meta()->mutable_namespace_()->set_network(
+      crane::grpc::PodJobAdditionalMeta::NODE);
+  bad_spec.mutable_pod_meta()->set_userns(true);
+  bad_spec.mutable_pod_meta()->set_run_as_user(0);
+  bad_spec.mutable_pod_meta()->set_run_as_group(0);
+  auto bad_step = MakeStep(bad_spec);
+  PodInstance bad_pod(bad_step.get(), 0);
+  EXPECT_EQ(bad_pod.Prepare(), CraneErrCode::ERR_INVALID_PARAM);
+
+  auto ok_spec = bad_spec;
+  ok_spec.mutable_pod_meta()->set_userns(false);
+  ok_spec.mutable_pod_meta()->set_run_as_user(pwd_.Uid());
+  ok_spec.mutable_pod_meta()->set_run_as_group(pwd_.Gid());
+  auto ok_step = MakeStep(ok_spec);
+  PodInstance ok_pod(ok_step.get(), 0);
+  ASSERT_EQ(ok_pod.Prepare(), CraneErrCode::SUCCESS);
+  ASSERT_EQ(ok_pod.Spawn(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(service_.last_pod_config.linux()
+                .security_context()
+                .namespace_options()
+                .network(),
+            cri::api::NamespaceMode::NODE);
 }
 
 TEST_F(ContainerTerminationTest,
@@ -1262,6 +1434,7 @@ TEST(ContainerResourceConfigTest, AttributesContainerCriOomKilledStatus) {
     auto step = std::make_unique<StepInstance>(spec);
     ContainerInstance c(step.get(), 0);
     cri::api::ContainerStatus status;
+    status.set_state(cri::api::ContainerState::CONTAINER_EXITED);
     status.set_exit_code(exit_code);
     status.set_reason(cri_reason);
     status.set_message(cri_msg);
@@ -1300,12 +1473,14 @@ TEST(ContainerResourceConfigTest, AttributesContainerCriOomKilledStatus) {
     auto step = std::make_unique<StepInstance>(spec);
     ContainerInstance c(step.get(), 0);
     cri::api::ContainerStatus oom_status;
+    oom_status.set_state(cri::api::ContainerState::CONTAINER_EXITED);
     oom_status.set_exit_code(137);
     oom_status.set_reason("OOMKilled");
     oom_status.set_message("cgroup memory limit");
     c.HandleContainerExited(oom_status);
 
     cri::api::ContainerStatus deleted_status;
+    deleted_status.set_state(cri::api::ContainerState::CONTAINER_UNKNOWN);
     deleted_status.set_exit_code(137);
     c.HandleContainerExited(deleted_status);
 
