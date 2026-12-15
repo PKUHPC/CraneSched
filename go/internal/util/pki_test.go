@@ -841,11 +841,16 @@ func TestUpdateTLSConfigSurfacesDirSyncFailureAndRollsBackWithExistingKey(t *tes
 		if err != nil {
 			t.Fatalf("acquire exclusive lock: %v", err)
 		}
-		defer unlock()
+		released := false
+		defer func() {
+			if !released {
+				unlock()
+			}
+		}()
 
 		lockInfo, statErr := os.Stat(filepath.Join(dir, userCertLockFileName))
 		if statErr != nil || !lockInfo.Mode().IsRegular() {
-			t.Fatalf("expected regular lock file %s, got info=%v err=%v", userCertLockFileName, lockInfo, statErr)
+			t.Fatalf("expected regular lock file %s while locked, got info=%v err=%v", userCertLockFileName, lockInfo, statErr)
 		}
 
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
@@ -854,7 +859,44 @@ func TestUpdateTLSConfigSurfacesDirSyncFailureAndRollsBackWithExistingKey(t *tes
 		if !errors.Is(err, context.DeadlineExceeded) || tlsCfg != nil {
 			t.Fatalf("got tlsCfg=%v err=%v, want nil config and context.DeadlineExceeded", tlsCfg, err)
 		}
+
+		unlock()
+		released = true
+		if _, statErr := os.Stat(filepath.Join(dir, userCertLockFileName)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected %s to be removed on unlock, got err=%v", userCertLockFileName, statErr)
+		}
 	})
+}
+
+func TestUserCredentialLockFileRemovedAtRest(t *testing.T) {
+	config, _ := twoPhaseCertificateFixture(t)
+	dir := config.TlsConfig.UserTlsCertPath
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SignAndSaveUserCertificateContext(t.Context(), config); err != nil {
+		t.Fatalf("SignAndSaveUserCertificateContext: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	if len(names) != 3 || names[0] != "user.csr" || names[1] != "user.key" || names[2] != "user.pem" {
+		t.Fatalf("expected strictly [user.csr user.key user.pem], got %v", names)
+	}
+
+	// Subsequent read-only fast-path check must not recreate .cert.lock.
+	if _, err := ensureAndLoadUserCertificateContext(t.Context(), config); err != nil {
+		t.Fatalf("fast-path ensure: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, userCertLockFileName)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("fast-path read recreated %s: err=%v", userCertLockFileName, statErr)
+	}
 }
 
 func hasUsableUserCredentials(certPath, keyPath string) bool {

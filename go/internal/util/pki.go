@@ -106,22 +106,24 @@ func ensureAndLoadUserCertificateContext(ctx context.Context, config *Config) (t
 	certPath := filepath.Join(dir, "user.pem")
 	keyPath := filepath.Join(dir, "user.key")
 
-	// Hold a shared lock on the regular lock file around both usability check
-	// and keypair load so a concurrent caller (including across NFS clients)
-	// cannot observe and confirm a newly renamed user.pem before the installer's
-	// directory sync completes (or rolls back).
-	unlock, err := lockUserCredentialFileMode(ctx, dir, syscall.LOCK_SH)
-	if err == nil {
-		cert, usable := loadUsableUserCredentials(certPath, keyPath)
-		unlock()
-		if usable {
-			return cert, nil
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	// If a writer currently holds .cert.lock, take a shared flock on the same
+	// inode so a concurrent caller (including across NFS clients) cannot
+	// observe and confirm a newly renamed user.pem before the installer's
+	// directory sync completes or rolls back. When no writer is active,
+	// .cert.lock does not exist and readers take a lockless fast path.
+	unlock, err := lockExistingUserCredentialFileShared(ctx, dir)
+	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return tls.Certificate{}, err
 		}
 		return tls.Certificate{}, &LocalCredentialError{Err: fmt.Errorf("lock user credential directory %s: %w", dir, err)}
+	}
+	cert, usable := loadUsableUserCredentials(certPath, keyPath)
+	if unlock != nil {
+		unlock()
+	}
+	if usable {
+		return cert, nil
 	}
 
 	return signAndSaveUserCertificateLocked(ctx, config, true)
@@ -136,44 +138,92 @@ func DoSignAndSaveUserCertificateContext(ctx context.Context, config *Config) er
 	return err
 }
 
+// lockUserCredentialFile locks a regular file inside dir rather than the
+// directory FD itself, because Linux NFS directory operations have no
+// filesystem flock handler and would otherwise fall back to kernel-local locks.
+// It verifies the locked descriptor matches the live path inode and removes
+// .cert.lock on unlock (after all credential writes/rollbacks finish) so the
+// credential directory only holds user.key, user.csr, and user.pem at rest.
 func lockUserCredentialFile(ctx context.Context, dir string) (func(), error) {
-	return lockUserCredentialFileMode(ctx, dir, syscall.LOCK_EX)
+	lockPath := filepath.Join(dir, userCertLockFileName)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		lockFile, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0600)
+		if err != nil {
+			return nil, err
+		}
+		fd := int(lockFile.Fd())
+		if err := flockWithContext(ctx, fd, syscall.LOCK_EX); err != nil {
+			_ = lockFile.Close()
+			return nil, err
+		}
+		pathInfo, pathErr := os.Stat(lockPath)
+		fdInfo, fdErr := lockFile.Stat()
+		if pathErr == nil && fdErr == nil && os.SameFile(pathInfo, fdInfo) {
+			return func() {
+				_ = os.Remove(lockPath)
+				_ = syscall.Flock(fd, syscall.LOCK_UN)
+				_ = lockFile.Close()
+			}, nil
+		}
+		_ = syscall.Flock(fd, syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}
 }
 
-// lockUserCredentialFileMode locks a stable regular file inside dir rather than
-// the directory FD itself, because Linux NFS directory operations have no
-// filesystem flock handler and would otherwise fall back to kernel-local locks.
-func lockUserCredentialFileMode(ctx context.Context, dir string, how int) (func(), error) {
+func lockExistingUserCredentialFileShared(ctx context.Context, dir string) (func(), error) {
 	lockPath := filepath.Join(dir, userCertLockFileName)
-	var (
-		lockFile *os.File
-		err      error
-	)
-	if how == syscall.LOCK_SH {
-		lockFile, err = os.Open(lockPath)
-	} else {
-		lockFile, err = os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0600)
-	}
-	if err != nil {
-		return nil, err
-	}
-	fd := int(lockFile.Fd())
 	for {
-		err = syscall.Flock(fd, how|syscall.LOCK_NB)
-		if err == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		lockFile, err := os.Open(lockPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		fd := int(lockFile.Fd())
+		if err := flockWithContext(ctx, fd, syscall.LOCK_SH); err != nil {
+			_ = lockFile.Close()
+			return nil, err
+		}
+		pathInfo, pathErr := os.Stat(lockPath)
+		fdInfo, fdErr := lockFile.Stat()
+		if pathErr != nil {
+			_ = syscall.Flock(fd, syscall.LOCK_UN)
+			_ = lockFile.Close()
+			if errors.Is(pathErr, os.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, pathErr
+		}
+		if fdErr == nil && os.SameFile(pathInfo, fdInfo) {
 			return func() {
 				_ = syscall.Flock(fd, syscall.LOCK_UN)
 				_ = lockFile.Close()
 			}, nil
 		}
+		_ = syscall.Flock(fd, syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}
+}
+
+func flockWithContext(ctx context.Context, fd int, how int) error {
+	for {
+		err := syscall.Flock(fd, how|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
-			_ = lockFile.Close()
-			return nil, err
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			_ = lockFile.Close()
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
@@ -203,7 +253,6 @@ func signAndSaveUserCertificateLocked(ctx context.Context, config *Config, onlyI
 	committed := false
 	defer func() {
 		if !committed && len(createdDirs) > 0 {
-			_ = os.Remove(filepath.Join(dir, userCertLockFileName))
 			for _, d := range slices.Backward(createdDirs) {
 				_ = os.Remove(d)
 			}
