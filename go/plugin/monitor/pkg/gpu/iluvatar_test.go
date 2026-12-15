@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 package gpu
 
 import (
@@ -7,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // fakeIxsmi drives a manager without the binary or the wall clock, so the
@@ -350,6 +353,16 @@ func TestDescribeIxsmiExecErrorUsesStdout(t *testing.T) {
 	if !errors.Is(got, err) {
 		t.Error("wrapping must keep the original error inspectable")
 	}
+
+	timeoutCtx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	gotTimeout := describeIxsmiExecError(timeoutCtx, err, stdout)
+	if !errors.Is(gotTimeout, context.DeadlineExceeded) {
+		t.Errorf("timeout error = %v, want context.DeadlineExceeded in chain", gotTimeout)
+	}
+	if !strings.Contains(gotTimeout.Error(), "not a valid field to query") {
+		t.Errorf("timeout error = %q, want partial output detail preserved", gotTimeout)
+	}
 }
 
 func TestFirstLineTruncates(t *testing.T) {
@@ -363,6 +376,15 @@ func TestFirstLineTruncates(t *testing.T) {
 	long := strings.Repeat("x", 500)
 	if got := firstLine([]byte(long)); len(got) != 203 {
 		t.Errorf("firstLine length = %d, want 203", len(got))
+	}
+
+	multiByte := strings.Repeat("中", 250)
+	gotUTF8 := firstLine([]byte(multiByte))
+	if !utf8.ValidString(gotUTF8) {
+		t.Errorf("firstLine produced invalid UTF-8: %q", gotUTF8)
+	}
+	if gotRunes := utf8.RuneCountInString(gotUTF8); gotRunes != 203 {
+		t.Errorf("firstLine rune count = %d, want 203", gotRunes)
 	}
 }
 

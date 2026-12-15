@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 package gpu
 
 import (
@@ -27,9 +29,9 @@ const (
 	ixsmiTimeout     = 5 * time.Second
 	// ixsmi reports watts while the GPUDevice contract is milliwatts.
 	ixsmiPowerScale = 1000
-	// Matches validRange in monitor.go: a corrupted row must not drive the
-	// device-state allocation that Reader.init sizes from GetDeviceCount.
-	ixsmiMaxDevices = 128
+	// Matches MaxDevices so a corrupted row cannot drive the
+	// device-state allocation that Reader sizes from GetDeviceCount.
+	ixsmiMaxDevices = MaxDevices
 	// No utilization percentage, temperature or power reading comes near this,
 	// so the bound only rejects corrupted values, which would otherwise
 	// overflow uint on a 32-bit build once scaled to milliwatts.
@@ -121,34 +123,38 @@ func runIxsmiQuery(parent context.Context, binary string) (map[int]iluvatarSampl
 // fault or a permission problem failed is in the captured output, and a
 // cancelled context turns into the opaque "signal: killed".
 func describeIxsmiExecError(ctx context.Context, err error, stdout []byte) error {
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	detail := ""
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		// ixsmi reports an invalid field on stdout rather than stderr, so
 		// both streams have to be considered to explain a non-zero exit.
-		if detail := firstLine(exitErr.Stderr); detail != "" {
-			return fmt.Errorf("%w: %s", err, detail)
-		}
-		if detail := firstLine(stdout); detail != "" {
-			return fmt.Errorf("%w: %s", err, detail)
+		if detail = firstLine(exitErr.Stderr); detail == "" {
+			detail = firstLine(stdout)
 		}
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
+		if detail != "" {
+			return fmt.Errorf("%w: %w: %s", err, ctxErr, detail)
+		}
 		return fmt.Errorf("%w: %w", err, ctxErr)
+	}
+	if detail != "" {
+		return fmt.Errorf("%w: %s", err, detail)
 	}
 	return err
 }
 
 // firstLine keeps a diagnostic short enough to belong in a log line.
 func firstLine(out []byte) string {
-	const maxLen = 200
+	const maxRunes = 200
 
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		if len(line) > maxLen {
-			return line[:maxLen] + "..."
+		runes := []rune(line)
+		if len(runes) > maxRunes {
+			return string(runes[:maxRunes]) + "..."
 		}
 		return line
 	}
@@ -157,7 +163,7 @@ func firstLine(out []byte) string {
 
 func parseIxsmiOutput(out []byte) (map[int]iluvatarSample, error) {
 	samples := make(map[int]iluvatarSample)
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -301,6 +307,23 @@ func (m *IluvatarManager) snapshot() (map[int]iluvatarSample, error) {
 	m.samples, m.err = m.query()
 	m.sampledAt = m.clock()
 	return m.samples, m.err
+}
+
+func (m *IluvatarManager) sampleSnapshot() (map[int]DeviceSample, error) {
+	raw, err := m.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	samples := make(map[int]DeviceSample, len(raw))
+	for index, s := range raw {
+		samples[index] = DeviceSample{
+			PowerMw: s.powerMw,
+			Temp:    s.temp,
+			GPUUtil: s.gpuUtil,
+			MemUtil: s.memUtil,
+		}
+	}
+	return samples, nil
 }
 
 func (m *IluvatarManager) sample(index int) (iluvatarSample, error) {
