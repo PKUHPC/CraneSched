@@ -99,20 +99,13 @@ func (p *MailPlugin) body(t *protos.JobInfo) string {
 }
 
 func parseMailTypes(raw string) map[string]bool {
+	normalized, _, err := util.ParseSlurmMailType(raw)
+	if err != nil || normalized == "NONE" {
+		return nil
+	}
 	events := make(map[string]bool)
-	for part := range strings.SplitSeq(raw, ",") {
-		tok := strings.ToUpper(strings.TrimSpace(part))
-		if tok == "" {
-			continue
-		}
-		switch tok {
-		case "NONE":
-			return nil
-		case "TIME_LIMIT", "TIME_LIMIT_90", "TIME_LIMIT_80", "TIME_LIMIT_50":
-			events["TIMELIMIT"] = true
-		default:
-			events[tok] = true
-		}
+	for tok := range strings.SplitSeq(normalized, ",") {
+		events[tok] = true
 	}
 	return events
 }
@@ -133,27 +126,13 @@ func sanitizeSingleLine(s string) string {
 	}, s)
 }
 
-func (p *MailPlugin) send(subject, body, to, cc, bcc string) error {
+func (p *MailPlugin) send(subject, body, to string) error {
 	recipients, err := util.ParseMailUser(to)
 	if err != nil {
 		return fmt.Errorf("invalid mail recipient: %w", err)
 	}
-	var ccAddrs []string
-	if cc != "" {
-		ccAddrs, err = util.ParseMailUser(cc)
-		if err != nil {
-			return fmt.Errorf("invalid cc recipient: %w", err)
-		}
-	}
-	var bccAddrs []string
-	if bcc != "" {
-		bccAddrs, err = util.ParseMailUser(bcc)
-		if err != nil {
-			return fmt.Errorf("invalid bcc recipient: %w", err)
-		}
-	}
 
-	args := make([]string, 0, 8+len(recipients)+2*len(ccAddrs)+2*len(bccAddrs))
+	args := make([]string, 0, 4+len(recipients))
 	if p.SenderAddr != "" {
 		senderAddrs, err := util.ParseMailUser(p.SenderAddr)
 		if err != nil || len(senderAddrs) != 1 {
@@ -162,12 +141,6 @@ func (p *MailPlugin) send(subject, body, to, cc, bcc string) error {
 		args = append(args, "-r", senderAddrs[0])
 	}
 	args = append(args, "-s", sanitizeSingleLine(subject))
-	for _, addr := range ccAddrs {
-		args = append(args, "-c", addr)
-	}
-	for _, addr := range bccAddrs {
-		args = append(args, "-b", addr)
-	}
 	args = append(args, recipients...)
 
 	log.Tracef("Executing mail with args: %q", args)
@@ -227,14 +200,8 @@ func (p *MailPlugin) Unload(meta api.PluginMeta) error {
 	return nil
 }
 
-func (p *MailPlugin) StartHook(ctx *api.PluginContext) {
-	req, ok := ctx.Request().(*protos.StartHookRequest)
-	if !ok {
-		log.Errorln("Invalid request type, expected StartHookRequest.")
-		return
-	}
-
-	for _, job := range req.GetJobInfoList() {
+func (p *MailPlugin) notifyJobs(jobs []*protos.JobInfo, match func(*protos.JobInfo, map[string]bool) bool) {
+	for _, job := range jobs {
 		mailtype, mailuser, err := p.parseExtraAttrInJob(job)
 		if err != nil {
 			log.Tracef("Failed to parse extra attributes: %v", err)
@@ -242,7 +209,7 @@ func (p *MailPlugin) StartHook(ctx *api.PluginContext) {
 		}
 
 		events := parseMailTypes(mailtype)
-		if !events["ALL"] && !events["BEGIN"] {
+		if len(events) == 0 || !match(job, events) {
 			continue
 		}
 
@@ -258,10 +225,22 @@ func (p *MailPlugin) StartHook(ctx *api.PluginContext) {
 			body = p.body(job)
 		}
 
-		if err := p.send(subject, body, to, "", ""); err != nil {
+		if err := p.send(subject, body, to); err != nil {
 			log.Warnf("Failed to send mail: %v", err)
 		}
 	}
+}
+
+func (p *MailPlugin) StartHook(ctx *api.PluginContext) {
+	req, ok := ctx.Request().(*protos.StartHookRequest)
+	if !ok {
+		log.Errorln("Invalid request type, expected StartHookRequest.")
+		return
+	}
+
+	p.notifyJobs(req.GetJobInfoList(), func(_ *protos.JobInfo, events map[string]bool) bool {
+		return events["ALL"] || events["BEGIN"]
+	})
 }
 
 func (p *MailPlugin) EndHook(ctx *api.PluginContext) {
@@ -271,41 +250,11 @@ func (p *MailPlugin) EndHook(ctx *api.PluginContext) {
 		return
 	}
 
-	for _, job := range req.GetJobInfoList() {
-		mailtype, mailuser, err := p.parseExtraAttrInJob(job)
-		if err != nil {
-			log.Tracef("Failed to parse extra attributes: %v", err)
-			continue
-		}
-
-		events := parseMailTypes(mailtype)
-		if len(events) == 0 {
-			continue
-		}
-
-		shouldSend := events["ALL"] ||
+	p.notifyJobs(req.GetJobInfoList(), func(job *protos.JobInfo, events map[string]bool) bool {
+		return events["ALL"] ||
 			events["END"] ||
 			(events["FAIL"] && job.Status == protos.JobStatus_Failed) ||
 			(events["TIMELIMIT"] && job.Status == protos.JobStatus_ExceedTimeLimit) ||
 			(events["OOM"] && job.Status == protos.JobStatus_OutOfMemory)
-		if !shouldSend {
-			continue
-		}
-
-		to := resolveRecipient(job, mailuser)
-		if to == "" {
-			log.Tracef("Mail recipient not available in job %v", job.JobId)
-			continue
-		}
-
-		subject := p.subject(job, mailtype)
-		body := ""
-		if !p.SubjectOnly {
-			body = p.body(job)
-		}
-
-		if err := p.send(subject, body, to, "", ""); err != nil {
-			log.Warnf("Failed to send mail: %v", err)
-		}
-	}
+	})
 }

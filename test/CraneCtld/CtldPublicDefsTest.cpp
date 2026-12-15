@@ -2630,27 +2630,30 @@ TEST(CtldStepStateMachineTest,
   }
 }
 
-TEST_F(StepLifecycleTest, PrimaryStepStartHookSnapshot) {
+TEST(CtldStepStateMachineTest, PrimaryStepStartHookSnapshot) {
   struct PluginEnabledGuard {
     bool original{g_config.Plugin.Enabled};
     ~PluginEnabledGuard() { g_config.Plugin.Enabled = original; }
   } restore_plugin;
   g_config.Plugin.Enabled = true;
 
-  const std::vector<CranedId> craned_ids{"node-a", "node-b"};
-  Ctld::JobInCtld job;
-  job.type = crane::grpc::Batch;
-  job.SetJobId(62);
+  auto make_job = [](job_id_t id, const std::vector<CranedId>& nodes) {
+    Ctld::JobInCtld j;
+    j.type = crane::grpc::Batch;
+    j.SetJobId(id);
+    j.SetStatus(crane::grpc::JobStatus::Configuring);
+    SetupJobAllocation(j, nodes);
+    j.SetPrimaryStep(MakePrimaryStep(&j, nodes));
+    return j;
+  };
+
+  // Multi-node primary step snapshots StartHook once on the final node.
+  auto job = make_job(62, {"node-a", "node-b"});
   job.SetUsername("alice");
   job.name = "begin-mail";
   job.extra_attr = R"({"mail":{"type":"BEGIN"}})";
   job.allocated_craneds_regex = "node-[a-b]";
   job.SetStartTime(absl::FromUnixSeconds(700));
-  job.SetStatus(crane::grpc::JobStatus::Configuring);
-  SetupJobAllocation(job, craned_ids);
-  job.SetPrimaryStep(MakePrimaryStep(&job, craned_ids));
-
-  // Multi-node primary step snapshots StartHook exactly once on final node.
   {
     Ctld::StepStatusChangeContext ctx;
     job.PrimaryStep()->StepStatusChange(crane::grpc::JobStatus::Starting, 0U,
@@ -2678,35 +2681,23 @@ TEST_F(StepLifecycleTest, PrimaryStepStartHookSnapshot) {
     EXPECT_TRUE(ctx.started_jobs.empty());
   }
 
-  // Cancelled job during Configuring must not snapshot a StartHook.
+  // Cancelled job during Configuring or disabled plugin config skips snapshot.
   {
-    Ctld::JobInCtld cancelled_job;
-    cancelled_job.type = crane::grpc::Batch;
-    cancelled_job.SetJobId(63);
-    cancelled_job.SetStatus(crane::grpc::JobStatus::Configuring);
-    cancelled_job.SetCancelRequested(true);
-    SetupJobAllocation(cancelled_job, {"node-a"});
-    cancelled_job.SetPrimaryStep(MakePrimaryStep(&cancelled_job, {"node-a"}));
+    auto cancelled = make_job(63, {"node-a"});
+    cancelled.SetCancelRequested(true);
     Ctld::StepStatusChangeContext ctx;
-    cancelled_job.PrimaryStep()->StepStatusChange(
-        crane::grpc::JobStatus::Starting, 0U, "", "node-a", TimestampAt(704),
-        &ctx);
+    cancelled.PrimaryStep()->StepStatusChange(crane::grpc::JobStatus::Starting,
+                                              0U, "", "node-a",
+                                              TimestampAt(704), &ctx);
     EXPECT_TRUE(ctx.started_jobs.empty());
   }
-
-  // Disabled plugin config skips StartHook snapshotting.
   {
     g_config.Plugin.Enabled = false;
-    Ctld::JobInCtld disabled_job;
-    disabled_job.type = crane::grpc::Batch;
-    disabled_job.SetJobId(64);
-    disabled_job.SetStatus(crane::grpc::JobStatus::Configuring);
-    SetupJobAllocation(disabled_job, {"node-a"});
-    disabled_job.SetPrimaryStep(MakePrimaryStep(&disabled_job, {"node-a"}));
+    auto disabled = make_job(64, {"node-a"});
     Ctld::StepStatusChangeContext ctx;
-    disabled_job.PrimaryStep()->StepStatusChange(
-        crane::grpc::JobStatus::Starting, 0U, "", "node-a", TimestampAt(705),
-        &ctx);
+    disabled.PrimaryStep()->StepStatusChange(crane::grpc::JobStatus::Starting,
+                                             0U, "", "node-a", TimestampAt(705),
+                                             &ctx);
     EXPECT_TRUE(ctx.started_jobs.empty());
   }
 }

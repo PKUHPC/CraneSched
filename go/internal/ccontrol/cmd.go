@@ -362,11 +362,9 @@ func executeUpdateJobCommand(command *CControlCommand) error {
 			jobParamValuesMap[CommentTypeFlag] = value
 		case "mailuser":
 			if value != "" {
-				users, err := util.ParseMailUser(value)
-				if err != nil {
+				if _, err := util.ParseMailUser(value); err != nil {
 					return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid mailuser value to modify: %s\n", value))
 				}
-				value = strings.Join(users, ",")
 			}
 			jobParamFlags |= MailUserTypeFlag
 			jobParamValuesMap[MailUserTypeFlag] = value

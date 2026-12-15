@@ -1892,19 +1892,6 @@ func BuildNodeAliasMap(nodes []ConfigNodesList) (map[string]string, error) {
 // If there are overlapping keys, values from the second JSON take precedence;
 // nested JSON objects are merged recursively.
 func AmendJobExtraAttrs(origin, new string) string {
-	if origin == "" {
-		if _, ok := unmarshalJSONObject(new); ok {
-			return new
-		}
-		return ""
-	}
-	if new == "" {
-		if _, ok := unmarshalJSONObject(origin); ok {
-			return origin
-		}
-		return ""
-	}
-
 	origMap, okOrig := unmarshalJSONObject(origin)
 	patchMap, okPatch := unmarshalJSONObject(new)
 	if !okOrig {
@@ -1925,6 +1912,9 @@ func AmendJobExtraAttrs(origin, new string) string {
 }
 
 func unmarshalJSONObject(raw string) (map[string]any, bool) {
+	if raw == "" {
+		return nil, false
+	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
 	var obj map[string]any
@@ -1981,11 +1971,10 @@ func (j *JobExtraAttrs) Marshal(r *string) error {
 	}
 
 	if j.MailUser != "" || j.MailUserSet {
-		users, err := ParseMailUser(j.MailUser)
-		if err != nil {
+		if _, err := ParseMailUser(j.MailUser); err != nil {
 			return err
 		}
-		extra, err = sjson.Set(extra, "mail.user", strings.Join(users, ","))
+		extra, err = sjson.Set(extra, "mail.user", j.MailUser)
 		if err != nil {
 			return fmt.Errorf("invalid --mail-user: %v", err)
 		}

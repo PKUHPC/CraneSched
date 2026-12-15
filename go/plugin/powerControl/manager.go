@@ -22,9 +22,10 @@ import (
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 )
 
-const maxRetries = 3
-
-var retryInterval = 5 * time.Second
+const (
+	maxRetries    = 3
+	retryInterval = 5 * time.Second
+)
 
 type PowerManager struct {
 	config    *Config
@@ -35,9 +36,8 @@ type PowerManager struct {
 	notifyMutex    sync.Mutex
 	pendingEvents  []stateChangeEvent
 
-	ctldClientMutex sync.Mutex
-	ctldClient      protos.CraneCtldClient
-	newCtldClient   func() protos.CraneCtldClient
+	// Owned by notifyMutex after NewPowerManager initialization.
+	ctldClient protos.CraneCtldClient
 
 	stopChan chan struct{}
 }
@@ -180,15 +180,11 @@ func (c *PowerManager) SetNodeExclude(nodeID string, exclude bool) error {
 	}
 
 	info := value.(*NodeInfo)
-	jobs := make(map[string]struct{}, len(info.Jobs))
-	for id := range info.Jobs {
-		jobs[id] = struct{}{}
-	}
 	c.nodesInfo.Store(nodeID, &NodeInfo{
 		Exclude:             exclude,
 		State:               info.State,
 		LastStateChangeTime: info.LastStateChangeTime,
-		Jobs:                jobs,
+		Jobs:                info.Jobs,
 	})
 
 	if exclude {
@@ -220,14 +216,6 @@ func (c *PowerManager) StartAutoPowerManager() {
 
 func (c *PowerManager) StopAutoPowerManager() {
 	close(c.stopChan)
-}
-
-func (c *PowerManager) AddJobToNode(nodeID string, jobID string) bool {
-	return c.updateNodeJob(nodeID, jobID, true)
-}
-
-func (c *PowerManager) RemoveJobFromNode(nodeID string, jobID string) bool {
-	return c.updateNodeJob(nodeID, jobID, false)
 }
 
 func (c *PowerManager) SyncJobNodes(jobID string, activeNodes []string) {
@@ -279,35 +267,9 @@ func (c *PowerManager) GetNodesByState(states ...NodeState) []string {
 }
 
 func (c *PowerManager) initCtldClient() {
-	c.ctldClientMutex.Lock()
-	defer c.ctldClientMutex.Unlock()
-	c.initCtldClientLocked()
-}
-
-func (c *PowerManager) initCtldClientLocked() {
-	if c.newCtldClient != nil {
-		c.ctldClient = c.newCtldClient()
-		return
-	}
 	configPath := util.DefaultConfigPath
 	config := util.ParseConfig(configPath)
 	c.ctldClient = util.GetStubToCtldByConfig(config)
-}
-
-func (c *PowerManager) getCtldClient() protos.CraneCtldClient {
-	c.ctldClientMutex.Lock()
-	defer c.ctldClientMutex.Unlock()
-	if c.ctldClient == nil {
-		c.initCtldClientLocked()
-	}
-	return c.ctldClient
-}
-
-func (c *PowerManager) resetCtldClient() protos.CraneCtldClient {
-	c.ctldClientMutex.Lock()
-	defer c.ctldClientMutex.Unlock()
-	c.initCtldClientLocked()
-	return c.ctldClient
 }
 
 func (c *PowerManager) start() (int, int, int, int) {
@@ -355,26 +317,17 @@ func (c *PowerManager) start() (int, int, int, int) {
 		len(nodesToSleep), len(nodesToPowerOff)
 }
 
-func (c *PowerManager) updateNodeJob(nodeID string, jobID string, isAdd bool) bool {
-	c.nodesInfoMutex.Lock()
-	ok := c.updateNodeJobLocked(nodeID, jobID, isAdd)
-	c.nodesInfoMutex.Unlock()
-	c.drainStateChanges()
-	return ok
-}
-
-func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bool) bool {
+func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bool) {
 	value, exists := c.nodesInfo.Load(nodeID)
-
 	if !exists {
 		log.Errorf("Node %s not found in nodesInfo, please check the node registration", nodeID)
-		return false
+		return
 	}
 
 	info := value.(*NodeInfo)
 	if info.State != Active && info.State != Idle {
 		log.Errorf("Node %s is not in Active or Idle state, please check the node state", nodeID)
-		return false
+		return
 	}
 
 	jobs := make(map[string]struct{}, len(info.Jobs)+1)
@@ -382,33 +335,39 @@ func (c *PowerManager) updateNodeJobLocked(nodeID string, jobID string, isAdd bo
 		jobs[id] = struct{}{}
 	}
 
+	newState := info.State
 	if isAdd {
 		log.Debugf("Add job %s to node %s", jobID, nodeID)
 		jobs[jobID] = struct{}{}
-		c.nodesInfo.Store(nodeID, &NodeInfo{
-			Exclude:             info.Exclude,
-			State:               info.State,
-			LastStateChangeTime: info.LastStateChangeTime,
-			Jobs:                jobs,
-		})
-		if len(jobs) > 0 && info.State != Active {
+		if info.State != Active {
 			log.Debugf("Node %s has active job, set to Active", nodeID)
-			c.updateNodeStateLocked(nodeID, Active)
+			newState = Active
 		}
 	} else {
 		log.Debugf("Remove job %s from node %s", jobID, nodeID)
 		delete(jobs, jobID)
-		c.nodesInfo.Store(nodeID, &NodeInfo{
-			Exclude:             info.Exclude,
-			State:               info.State,
-			LastStateChangeTime: info.LastStateChangeTime,
-			Jobs:                jobs,
-		})
 		if len(jobs) == 0 && info.State != Idle {
-			c.updateNodeStateLocked(nodeID, Idle)
+			newState = Idle
 		}
 	}
-	return true
+
+	lastChange := info.LastStateChangeTime
+	if newState != info.State {
+		lastChange = time.Now()
+		log.Debugf("Node %s state changed from %s to %s", nodeID, info.State, newState)
+		c.pendingEvents = append(c.pendingEvents, stateChangeEvent{
+			nodeID:   nodeID,
+			oldState: info.State,
+			newState: newState,
+			at:       lastChange,
+		})
+	}
+	c.nodesInfo.Store(nodeID, &NodeInfo{
+		Exclude:             info.Exclude,
+		State:               newState,
+		LastStateChangeTime: lastChange,
+		Jobs:                jobs,
+	})
 }
 
 func (c *PowerManager) updateNodeState(nodeID string, newState NodeState) {
@@ -464,7 +423,9 @@ func (c *PowerManager) updateNodeStateLocked(nodeID string, newState NodeState) 
 }
 
 func (c *PowerManager) notifyCtldPowerStateChange(nodeID string, state NodeState) {
-	client := c.getCtldClient()
+	if c.ctldClient == nil {
+		c.initCtldClient()
+	}
 
 	var powerType protos.CranedPowerState
 	switch state {
@@ -499,16 +460,12 @@ func (c *PowerManager) notifyCtldPowerStateChange(nodeID string, state NodeState
 		if attempt > 1 {
 			log.Warnf("Retrying PowerStateChange for node %s, attempt %d/%d", nodeID, attempt, maxRetries)
 			time.Sleep(retryInterval)
-			client = c.resetCtldClient()
-		}
-		if client == nil {
-			log.Errorf("CraneCtld client is unavailable for node %s power state notification", nodeID)
-			continue
+			c.initCtldClient()
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 
-		reply, err := client.PowerStateChange(ctx, req)
+		reply, err := c.ctldClient.PowerStateChange(ctx, req)
 		cancel()
 
 		if err != nil {

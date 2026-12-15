@@ -1625,7 +1625,6 @@ class JobScheduler {
   friend class CforedStreamTest;
   friend class ArrayRequeueCancellationTest;
   friend class AccountMetaWallTimeTest;
-  friend class StartHookDispatchTest;
 
   struct ContainerStepTargetQuery {
     job_id_t job_id{0};

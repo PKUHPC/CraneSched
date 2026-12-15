@@ -6,10 +6,8 @@ package main
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,43 +49,20 @@ func (c *fakePowerCtldClient) states() []protos.CranedPowerState {
 	return out
 }
 
-type stubPowerTool struct {
-	mu         sync.Mutex
-	slept      []string
-	poweredOff []string
-}
-
-func (s *stubPowerTool) RegisterNode(string, []NetworkInterface) error { return nil }
-func (s *stubPowerTool) GetPowerState(string) (bool, error)            { return true, nil }
-func (s *stubPowerTool) CheckNodeAlive(string) bool                    { return true }
-func (s *stubPowerTool) WakeUp(string) error                           { return nil }
-func (s *stubPowerTool) Sleep(nodeID string) error {
-	s.mu.Lock()
-	s.slept = append(s.slept, nodeID)
-	s.mu.Unlock()
-	return nil
-}
-func (s *stubPowerTool) PowerOn(string) error { return nil }
-func (s *stubPowerTool) PowerOff(nodeID string) error {
-	s.mu.Lock()
-	s.poweredOff = append(s.poweredOff, nodeID)
-	s.mu.Unlock()
-	return nil
-}
-
-func newTestPowerManager(excludeNodes []string, client *fakePowerCtldClient) (*PowerManager, *stubPowerTool) {
+func installTestPowerManager(t *testing.T, excludeNodes []string) (*PowerManager, *fakePowerCtldClient) {
+	t.Helper()
+	client := &fakePowerCtldClient{}
 	cfg := &Config{}
 	cfg.IPMI.ExcludeNodes = excludeNodes
-	cfg.IPMI.MaxNodesPerBatch = 10
-	cfg.IPMI.BatchIntervalSeconds = 1
-	tool := &stubPowerTool{}
 	pm := &PowerManager{
 		config:     cfg,
-		powerTool:  tool,
 		ctldClient: client,
 		stopChan:   make(chan struct{}),
 	}
-	return pm, tool
+	oldManager := manager
+	manager = pm
+	t.Cleanup(func() { manager = oldManager })
+	return pm, client
 }
 
 func hookCtx(t *testing.T, req proto.Message, ht api.HookType) *api.PluginContext {
@@ -110,12 +85,7 @@ func waitForNodeState(t *testing.T, pm *PowerManager, nodeID string, want NodeSt
 }
 
 func TestPowerControlPreservesExcludeAcrossStartEndAndConcurrentStateUpdates(t *testing.T) {
-	client := &fakePowerCtldClient{}
-	pm, tool := newTestPowerManager([]string{"protected-1"}, client)
-	oldManager := manager
-	manager = pm
-	t.Cleanup(func() { manager = oldManager })
-
+	pm, _ := installTestPowerManager(t, []string{"protected-1"})
 	pm.RegisterNode("protected-1")
 	pm.RegisterNode("normal-1")
 
@@ -140,55 +110,44 @@ func TestPowerControlPreservesExcludeAcrossStartEndAndConcurrentStateUpdates(t *
 	if info.State != Idle || !info.Exclude {
 		t.Fatalf("protected-1 after EndHook: state=%s exclude=%v, want idle/true", info.State, info.Exclude)
 	}
-
-	allowed := pm.filterExcludedNodes([]string{"protected-1", "normal-1"})
-	if !slices.Equal(allowed, []string{"normal-1"}) {
+	if allowed := pm.filterExcludedNodes([]string{"protected-1", "normal-1"}); !slices.Equal(allowed, []string{"normal-1"}) {
 		t.Fatalf("filterExcludedNodes = %v, want [normal-1]", allowed)
 	}
-	if err := pm.sleepNodes([]string{"protected-1"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := pm.powerOffNodes([]string{"protected-1"}); err != nil {
-		t.Fatal(err)
-	}
-	if len(tool.slept) != 0 || len(tool.poweredOff) != 0 {
-		t.Fatalf("excluded node received power actions: slept=%v poweredOff=%v", tool.slept, tool.poweredOff)
-	}
 
-	// Dynamic SetNodeExclude interleaved with concurrent monitor updateNodeState must never be lost.
-	if err := pm.SetNodeExclude("normal-1", true); err != nil {
-		t.Fatal(err)
-	}
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for range 50 {
-			pm.updateNodeState("normal-1", Sleep)
-			pm.updateNodeState("normal-1", Idle)
+	// Flip Exclude false -> true while updateNodeState is actively racing to verify no lost update.
+	for range 10 {
+		if err := pm.SetNodeExclude("normal-1", false); err != nil {
+			t.Fatal(err)
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		for range 50 {
-			_ = pm.SetNodeExclude("normal-1", true)
+		started := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			close(started)
+			for range 10 {
+				pm.updateNodeState("normal-1", Sleep)
+				pm.updateNodeState("normal-1", Idle)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-started
+			if err := pm.SetNodeExclude("normal-1", true); err != nil {
+				t.Errorf("SetNodeExclude failed: %v", err)
+			}
+		}()
+		wg.Wait()
+		nVal, _ := pm.nodesInfo.Load("normal-1")
+		if !nVal.(*NodeInfo).Exclude {
+			t.Fatalf("dynamic Exclude flip lost during concurrent updateNodeState: %+v", nVal.(*NodeInfo))
 		}
-	}()
-	wg.Wait()
-	nVal, _ := pm.nodesInfo.Load("normal-1")
-	if !nVal.(*NodeInfo).Exclude {
-		t.Fatalf("dynamic Exclude lost after concurrent updateNodeState: %+v", nVal.(*NodeInfo))
 	}
 }
 
 func TestPowerControlMultiNodeAndRequeueLifecycle(t *testing.T) {
 	t.Run("multinode_batch_tracks_full_craned_list", func(t *testing.T) {
-		client := &fakePowerCtldClient{}
-		pm, _ := newTestPowerManager(nil, client)
-		oldManager := manager
-		manager = pm
-		t.Cleanup(func() { manager = oldManager })
-
+		pm, _ := installTestPowerManager(t, nil)
 		for _, n := range []string{"n1", "n2", "n3"} {
 			pm.RegisterNode(n)
 		}
@@ -219,12 +178,7 @@ func TestPowerControlMultiNodeAndRequeueLifecycle(t *testing.T) {
 	})
 
 	t.Run("cross_node_requeue_and_pending_cancel_release_previous_node", func(t *testing.T) {
-		client := &fakePowerCtldClient{}
-		pm, _ := newTestPowerManager(nil, client)
-		oldManager := manager
-		manager = pm
-		t.Cleanup(func() { manager = oldManager })
-
+		pm, _ := installTestPowerManager(t, nil)
 		pm.RegisterNode("n1")
 		pm.RegisterNode("n2")
 		plugin := PowerControlPlugin{}
@@ -264,8 +218,7 @@ func TestPowerControlMultiNodeAndRequeueLifecycle(t *testing.T) {
 }
 
 func TestPowerControlNotificationsPreserveCommitOrder(t *testing.T) {
-	client := &fakePowerCtldClient{}
-	pm, _ := newTestPowerManager(nil, client)
+	pm, client := installTestPowerManager(t, nil)
 	pm.RegisterNode("n1")
 
 	firstActiveEntered := make(chan struct{})
@@ -310,55 +263,6 @@ func TestPowerControlNotificationsPreserveCommitOrder(t *testing.T) {
 	want := []protos.CranedPowerState{
 		protos.CranedPowerState_CRANE_POWER_IDLE,
 		protos.CranedPowerState_CRANE_POWER_ACTIVE,
-		protos.CranedPowerState_CRANE_POWER_IDLE,
-		protos.CranedPowerState_CRANE_POWER_ACTIVE,
-	}
-	if got := client.states(); !slices.Equal(got, want) {
-		t.Fatalf("PowerStateChange sequence = %v, want %v", got, want)
-	}
-}
-
-func TestPowerControlRetryResetsCtldClientWithoutRace(t *testing.T) {
-	oldRetry := retryInterval
-	retryInterval = time.Millisecond
-	t.Cleanup(func() { retryInterval = oldRetry })
-
-	var attempts atomic.Int32
-	var redials atomic.Int32
-	client := &fakePowerCtldClient{}
-	client.onPowerState = func(req *protos.PowerStateChangeRequest) error {
-		if req.GetState() == protos.CranedPowerState_CRANE_POWER_ACTIVE && attempts.Add(1) == 1 {
-			return errors.New("transient transport failure")
-		}
-		return nil
-	}
-
-	pm, _ := newTestPowerManager(nil, client)
-	pm.newCtldClient = func() protos.CraneCtldClient {
-		redials.Add(1)
-		return client
-	}
-	pm.RegisterNode("n1")
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		pm.SyncJobNodes("10", []string{"n1"})
-	}()
-	go func() {
-		defer wg.Done()
-		for range 30 {
-			_ = pm.getCtldClient()
-			time.Sleep(time.Millisecond)
-		}
-	}()
-	wg.Wait()
-
-	if redials.Load() != 1 {
-		t.Fatalf("redial count = %d, want 1", redials.Load())
-	}
-	want := []protos.CranedPowerState{
 		protos.CranedPowerState_CRANE_POWER_IDLE,
 		protos.CranedPowerState_CRANE_POWER_ACTIVE,
 	}

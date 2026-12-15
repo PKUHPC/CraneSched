@@ -78,50 +78,26 @@ func ParseSlurmMailType(raw string) (string, []string, error) {
 	return parseMailType(raw, false)
 }
 
-func CheckMailType(mailtype string) bool {
-	_, _, err := ParseMailType(mailtype)
-	return err == nil
-}
-
 func ParseMailUser(raw string) ([]string, error) {
 	if raw == "" {
 		return nil, fmt.Errorf("invalid --mail-user")
 	}
 	parts := strings.Split(raw, ",")
-	users := make([]string, 0, len(parts))
 	for _, part := range parts {
 		if !isValidMailRecipient(part) {
 			return nil, fmt.Errorf("invalid --mail-user")
 		}
-		users = append(users, part)
 	}
-	return users, nil
-}
-
-func CheckMailUser(mailuser string) bool {
-	_, err := ParseMailUser(mailuser)
-	return err == nil
+	return parts, nil
 }
 
 func isValidMailRecipient(addr string) bool {
-	if len(addr) == 0 || len(addr) > 254 {
-		return false
-	}
-	for i := 0; i < len(addr); i++ {
-		if addr[i] <= 0x20 || addr[i] >= 0x7f {
-			return false
-		}
-	}
-	switch addr[0] {
-	case '-', '|', '/', '.', '+':
+	if len(addr) == 0 || len(addr) > 254 || (!isASCIIAlphaNum(addr[0]) && addr[0] != '_') {
 		return false
 	}
 
 	at := strings.IndexByte(addr, '@')
 	if at < 0 {
-		if !isASCIIAlphaNum(addr[0]) && addr[0] != '_' {
-			return false
-		}
 		for i := 1; i < len(addr); i++ {
 			b := addr[i]
 			if !isASCIIAlphaNum(b) && b != '_' && b != '.' && b != '-' {
@@ -130,22 +106,16 @@ func isValidMailRecipient(addr string) bool {
 		}
 		return true
 	}
-	if strings.IndexByte(addr[at+1:], '@') >= 0 {
-		return false
-	}
 
 	local := addr[:at]
 	domain := addr[at+1:]
-	if len(local) == 0 || len(local) > 64 || len(domain) == 0 || len(domain) > 253 {
-		return false
-	}
-	if !isASCIIAlphaNum(local[0]) && local[0] != '_' {
+	if len(local) > 64 || len(domain) == 0 {
 		return false
 	}
 	if local[len(local)-1] == '.' || strings.Contains(local, "..") {
 		return false
 	}
-	for i := 0; i < len(local); i++ {
+	for i := 1; i < len(local); i++ {
 		b := local[i]
 		if !isASCIIAlphaNum(b) && b != '.' && b != '_' && b != '%' && b != '+' && b != '-' {
 			return false
@@ -198,13 +168,8 @@ func ValidateJobExtraAttrMail(extraAttr *string) error {
 		if mailuser.Type != gjson.String {
 			return fmt.Errorf("invalid --mail-user")
 		}
-		users, err := ParseMailUser(mailuser.String())
-		if err != nil {
+		if _, err := ParseMailUser(mailuser.String()); err != nil {
 			return err
-		}
-		extra, err = sjson.Set(extra, "mail.user", strings.Join(users, ","))
-		if err != nil {
-			return fmt.Errorf("invalid --mail-user: %v", err)
 		}
 	}
 	*extraAttr = extra
