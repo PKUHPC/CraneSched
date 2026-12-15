@@ -32,6 +32,8 @@
 #include "Pmix/Transport/PmixGrpcClient.h"
 #include "Pmix/Transport/PmixGrpcServer.h"
 #ifdef HAVE_UCX
+#  include <unistd.h>
+
 #  include "Pmix/Transport/PmixUcxClient.h"
 #endif
 
@@ -54,7 +56,7 @@ class Stub final : public pmix::PmixStub {
   void PmixTreeUpwardForwardNoBlock(
       const crane::grpc::mpi::pmix::PmixTreeUpwardForwardReq&,
       pmix::AsyncCallback callback) override {
-    callback(true);
+    completion = std::move(callback);
   }
   void PmixTreeDownwardForwardNoBlock(
       const crane::grpc::mpi::pmix::PmixTreeDownwardForwardReq&,
@@ -137,39 +139,76 @@ TEST(PmixTransport, PublishesOneSnapshotAndCreatesOnlyRequestedPeers) {
   EXPECT_EQ(transport.creations, 1);
 }
 #ifdef HAVE_UCX
-TEST(PmixTransport, UcxClosesRetainedStubBeforeWorkerDestruction) {
-  ucp_params_t params{};
-  params.field_mask = UCP_PARAM_FIELD_FEATURES;
-  params.features = UCP_FEATURE_TAG | UCP_FEATURE_WAKEUP;
-  ucp_context_h context;
-  ASSERT_EQ(ucp_init(&params, nullptr, &context), UCS_OK);
-  ucp_worker_params_t options{};
-  options.field_mask = UCP_WORKER_PARAM_FIELD_THREAD_MODE;
-  options.thread_mode = UCS_THREAD_MODE_MULTI;
-  ucp_worker_h worker;
-  ASSERT_EQ(ucp_worker_create(context, &options, &worker), UCS_OK);
-  ucp_address_t* address;
-  size_t length;
-  ASSERT_EQ(ucp_worker_get_address(worker, &address, &length), UCS_OK);
-  std::string bytes(reinterpret_cast<const char*>(address), length);
-  ucp_worker_release_address(worker, address);
-  pmix::PmixUcxClient client(Step());
-  auto loop = uvw::loop::create();
-  // The single-node control client skips network registration. The remote
-  // worker supplies a real address for the local server's outbound endpoint.
-  mpi::StepControlClient control(42, 3, "node0", {"node0"},
+TEST(PmixTransport, UcxRepostsReceivesAndClosesRetainedStub) {
+  using namespace std::chrono_literals;
+  struct Craned final : crane::grpc::Craned::Service {
+    std::promise<std::string> address;
+    grpc::Status BroadcastMpiEndpoint(
+        grpc::ServerContext*,
+        const crane::grpc::mpi::BroadcastMpiEndpointRequest* request,
+        crane::grpc::mpi::BroadcastMpiEndpointReply* reply) override {
+      address.set_value(request->endpoint().address());
+      reply->set_ok(true);
+      return grpc::Status::OK;
+    }
+  } craned;
+  auto socket = "/tmp/crane-pmix-ucx-" + std::to_string(getpid()) + ".sock";
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort("unix://" + socket,
+                           grpc::InsecureServerCredentials());
+  builder.RegisterService(&craned);
+  auto rpc = builder.BuildAndStart();
+  ASSERT_TRUE(rpc);
+  auto step = Step();
+  mpi::StepControlClient control(42, 3, "node0", step.node_list,
                                  crane::grpc::mpi::PROTOCOL_PMIX);
-  pmix::PmixUcxServer server(nullptr, nullptr, &control, loop.get(), &client);
+  control.InitChannelAndStub(socket);
+  auto loop = uvw::loop::create();
+  pmix::PmixUcxClient receiver(step);
+  Transport transport;
+  Completion completion;
+  pmix::ModexManager manager(step, &transport, 5s);
+  pmix::PmixUcxServer server(&manager, nullptr, &control, loop.get(),
+                             &receiver);
   ASSERT_TRUE(server.Init({}));
-  ASSERT_TRUE(client.SetEndpoints({{"node1", bytes}}));
-  auto retained = client.GetPmixStub("node1");
+  step.craned_id = "node1";
+  step.node_id = 1;
+  mpi::StepControlClient local(42, 3, "node1", {"node1"},
+                               crane::grpc::mpi::PROTOCOL_PMIX);
+  pmix::PmixUcxClient client(step);
+  pmix::PmixUcxServer sender(nullptr, nullptr, &local, loop.get(), &client);
+  ASSERT_TRUE(sender.Init({}));
+  ASSERT_TRUE(
+      client.SetEndpoints({{"node0", craned.address.get_future().get()}}));
+  auto retained = client.GetPmixStub("node0");
   ASSERT_TRUE(retained);
-  EXPECT_EQ(client.GetPmixStub("node1"), retained);
+  EXPECT_EQ(client.GetPmixStub("node0"), retained);
+  // Send a burst larger than the posted receive window. Reposts may
+  // match messages already waiting in UCX and complete inline.
+  constexpr int count = 3 * pmix::kInflightPerType;
+  for (int i = 0; i < count; ++i) {
+    ASSERT_TRUE(manager.Get("42.3", 1, Completion::Callback, &completion));
+    crane::grpc::mpi::pmix::PmixDModexResponseReq response;
+    response.set_craned_id("node1");
+    response.set_seq_num(transport.stub->request.seq_num());
+    response.set_status(PMIX_SUCCESS);
+    response.set_data("reply");
+    retained->PmixDModexResponseNoBlock(response,
+                                        [](bool ok) { EXPECT_TRUE(ok); });
+  }
+  auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (completion.calls < count &&
+         std::chrono::steady_clock::now() < deadline) {
+    uv_run(loop->raw(), UV_RUN_NOWAIT);
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(completion.calls, count);
+  EXPECT_EQ(completion.data, "reply");
+  sender.Shutdown();
+  EXPECT_FALSE(client.GetPmixStub("node0"));
   server.Shutdown();
-  EXPECT_FALSE(client.GetPmixStub("node1"));
   loop->run();
-  ucp_worker_destroy(worker);
-  ucp_cleanup(context);
+  rpc->Shutdown();
   bool failed = false;
   retained->PmixDModexRequestNoBlock({}, [&](bool ok) { failed = !ok; });
   EXPECT_TRUE(failed);
@@ -359,6 +398,37 @@ TEST(PmixCallbacks, MissingServerRejectsWithoutTakingCallbackOwnership) {
             PMIX_ERR_INIT);
   EXPECT_EQ(completion.calls, 0);
 }
+TEST(PmixCollective, SubgroupFenceConnectsToItsOwnParent) {
+  auto step = Step();
+  step.node_list = {"node0", "node1", "node2", "node3",
+                    "node4", "node5", "node6"};
+  step.craned_id = "node6";
+  step.node_id = 6;
+  step.task_map = {0, 1, 2, 3, 4, 5, 6};
+  step.task_num = 7;
+  Transport transport(step);
+  ASSERT_TRUE(transport.SetEndpoints({{"node0", "0"},
+                                      {"node1", "1"},
+                                      {"node2", "2"},
+                                      {"node3", "3"},
+                                      {"node4", "4"},
+                                      {"node5", "5"}}));
+  pmix::CollectiveManager manager(step, &transport, nullptr);
+  std::vector<pmix_proc_t> processes(2);
+  PMIX_LOAD_PROCID(&processes[0], "42.3", 0);
+  PMIX_LOAD_PROCID(&processes[1], "42.3", 6);
+  auto tree = manager.GetCollective(pmix::CollectiveType::kTree, processes);
+  ASSERT_TRUE(tree);
+  EXPECT_EQ(transport.creations, 0);
+  ASSERT_TRUE(tree->Contribute("local", nullptr, nullptr));
+  ASSERT_TRUE(transport.stub->completion);
+  transport.stub->completion(true);
+  EXPECT_TRUE(tree->TreeCollectiveParent("node0", 0, "aggregate"));
+  EXPECT_EQ(transport.creations, 1);
+  EXPECT_TRUE(transport.GetPmixStub("node0"));
+  EXPECT_EQ(transport.creations, 1);
+}
+
 TEST(PmixCollective, AbortPreventsLateMessagesFromRecreatingState) {
   Transport transport;
   auto step = Step();

@@ -31,8 +31,6 @@
 #ifdef HAVE_UCX
 #  include <ucp/api/ucp.h>
 
-// Forward declaration so the constructor signature compiles without pulling in
-// the full PmixUcxClient header at this level.
 #endif
 
 #include <atomic>
@@ -49,6 +47,8 @@ struct PmixUcxReq {
   PmixUcxMsgType type{};
   std::string data;
   PmixUcxServer* self{nullptr};
+  void* handle{};
+  ucs_status_t status{};
 };
 #endif
 
@@ -105,7 +105,7 @@ class PmixUcxServer : public PmixAsyncServer {
 
   void EvCleanUcxProcessReqQueueCb_();
 
-  static PmixUcxMsgType TagToType_(uint64_t tag);
+  void DrainReceives_();
 
   ucp_context_h m_ucp_context_{nullptr};
   ucp_worker_h m_ucp_worker_{nullptr};
@@ -130,8 +130,9 @@ class PmixUcxServer : public PmixAsyncServer {
 
   moodycamel::ConcurrentQueue<PmixUcxReq*> m_req_queue_;
 
-  // Posted before the progress thread starts, then owned by its receive
-  // callbacks until shutdown joins the thread.
+  // Only the progress loop (or Init/Shutdown outside its lifetime) owns
+  // the handles. A completion may arrive before the post returns.
+  moodycamel::ConcurrentQueue<PmixUcxReq*> m_completed_;
   std::unordered_set<void*> m_receives_;
   std::atomic<bool> m_shutdown_{false};
 

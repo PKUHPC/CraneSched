@@ -26,11 +26,6 @@ namespace pmix {
 
 #ifdef HAVE_UCX
 
-/*static*/
-PmixUcxMsgType PmixUcxServer::TagToType_(uint64_t tag) {
-  return static_cast<PmixUcxMsgType>((tag & kTagTypeMask) >> kTagTypeShift);
-}
-
 static void FillProcs(const google::protobuf::RepeatedPtrField<
                           crane::grpc::mpi::ProcessIdentity>& pb,
                       std::vector<pmix_proc_t>& out) {
@@ -219,13 +214,7 @@ bool PmixUcxServer::Init(const Config& config) {
         m_ucx_stop_->close();
       });
 
-  {
-    ucs_status_t arm_st = ucp_worker_arm(m_ucp_worker_);
-    if (arm_st == UCS_ERR_BUSY) {
-      while (ucp_worker_progress(m_ucp_worker_) > 0) {}
-      ucp_worker_arm(m_ucp_worker_);
-    }
-  }
+  OnUcxReadable_();
 
   m_ucx_poll_->start(uvw::details::uvw_poll_event::READABLE);
 
@@ -269,12 +258,11 @@ void PmixUcxServer::Shutdown() {
     m_ucx_client_->SetNotifyFn({});
     m_ucx_client_->DrainSendCallbacks();
   }
-  // UCX may complete cancellation inline. RecvHandle_ owns both the UCP
-  // request and its buffer, and stops reposting once shutdown begins.
+  DrainReceives_();
+  for (void* request : m_receives_) ucp_request_cancel(m_ucp_worker_, request);
   while (!m_receives_.empty()) {
-    void* request = *m_receives_.begin();
-    ucp_request_cancel(m_ucp_worker_, request);
-    while (m_receives_.contains(request)) ucp_worker_progress(m_ucp_worker_);
+    ucp_worker_progress(m_ucp_worker_);
+    DrainReceives_();
   }
   if (m_pmix_async_) {
     m_pmix_async_->close();
@@ -305,6 +293,7 @@ void PmixUcxServer::Shutdown() {
 void PmixUcxServer::OnUcxReadable_() {
   while (true) {
     while (ucp_worker_progress(m_ucp_worker_) > 0) {}
+    DrainReceives_();
 
     ucs_status_t arm_st = ucp_worker_arm(m_ucp_worker_);
 
@@ -366,38 +355,29 @@ void PmixUcxServer::RecvHandle_(void* ucp_req, ucs_status_t status,
                                 const ucp_tag_recv_info_t* info,
                                 void* user_data) {
   auto* req = static_cast<PmixUcxReq*>(user_data);
-  PmixUcxServer* self = req->self;
-  const PmixUcxMsgType type = req->type;
+  // NO_IMM_CMPL permits inline callbacks. Defer freeing and reposting until
+  // the progress loop has registered the handle returned by ucp_tag_recv_nbx.
+  req->handle = ucp_req;
+  req->status = status;
+  if (status == UCS_OK) req->data.resize(info->length);
+  req->self->m_completed_.enqueue(req);
+}
 
-  self->m_receives_.erase(ucp_req);
-  if (UCS_PTR_IS_PTR(ucp_req)) ucp_request_free(ucp_req);
-
-  if (status == UCS_OK && info != nullptr) {
-    if (info->length <= req->data.size()) {
-      req->data.resize(info->length);
+void PmixUcxServer::DrainReceives_() {
+  PmixUcxReq* req;
+  while (m_completed_.try_dequeue(req)) {
+    m_receives_.erase(req->handle);
+    ucp_request_free(req->handle);
+    const auto type = req->type;
+    if (req->status == UCS_OK && !m_shutdown_) {
+      m_req_queue_.enqueue(req);
+      m_pmix_async_->send();
     } else {
-      CRANE_ERROR("RecvHandle_: received {} bytes > buffer {} bytes",
-                  info->length, req->data.size());
-      req->data.clear();
+      if (req->status != UCS_OK && req->status != UCS_ERR_CANCELED)
+        CRANE_ERROR("UCX recv failed: {}", ucs_status_string(req->status));
+      delete req;
     }
-
-    CRANE_TRACE("UCX RecvHandle_ OK: type={}, len={}", static_cast<int>(type),
-                info->length);
-
-    self->m_req_queue_.enqueue(req);
-
-    if (!self->m_shutdown_.load(std::memory_order_acquire)) {
-      self->m_pmix_async_->send();
-    }
-  } else {
-    if (status != UCS_ERR_CANCELED) {
-      CRANE_ERROR("UCX recv failed: {}", ucs_status_string(status));
-    }
-    delete req;
-  }
-
-  if (!self->m_shutdown_.load(std::memory_order_acquire)) {
-    self->RegisterReceivesForType_(type, 1);
+    if (!m_shutdown_) RegisterReceivesForType_(type, 1);
   }
 }
 
