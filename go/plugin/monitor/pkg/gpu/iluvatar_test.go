@@ -16,6 +16,7 @@ type fakeIxsmi struct {
 	samples map[int]iluvatarSample
 	err     error
 	now     time.Time
+	nodes   int
 }
 
 func newFakeManager(f *fakeIxsmi) *IluvatarManager {
@@ -26,6 +27,9 @@ func newFakeManager(f *fakeIxsmi) *IluvatarManager {
 			return f.samples, f.err
 		},
 		now: func() time.Time { return f.now },
+		// Hermetic by default: the host running the tests may well have its
+		// own /dev/iluvatar nodes.
+		nodeCountFn: func() int { return f.nodes },
 	}
 }
 
@@ -49,9 +53,8 @@ func TestDeviceNodeCountFromPaths(t *testing.T) {
 func TestInitSurvivesTransientQueryFailure(t *testing.T) {
 	// Reader decides once whether a node has GPUs, so a query that fails while
 	// the driver settles after boot must not disable collection for good.
-	fake := &fakeIxsmi{err: errors.New("ixsmi query failed: signal: killed")}
+	fake := &fakeIxsmi{err: errors.New("ixsmi query failed: signal: killed"), nodes: 4}
 	m := newFakeManager(fake)
-	m.nodeCountFn = func() int { return 4 }
 
 	if err := m.Init(); err != nil {
 		t.Fatalf("Init returned %v, want nil while device nodes are present", err)
@@ -81,8 +84,7 @@ func TestInitSurvivesTransientQueryFailure(t *testing.T) {
 
 func TestInitFailsWithoutDeviceNodes(t *testing.T) {
 	wantErr := errors.New("ixsmi query failed")
-	m := newFakeManager(&fakeIxsmi{err: wantErr})
-	m.nodeCountFn = func() int { return 0 }
+	m := newFakeManager(&fakeIxsmi{err: wantErr, nodes: 0})
 
 	if err := m.Init(); !errors.Is(err, wantErr) {
 		t.Fatalf("Init returned %v, want %v", err, wantErr)
@@ -224,6 +226,24 @@ func TestGetDeviceCountSpansHighestIndex(t *testing.T) {
 	}
 	if _, err := m.GetDevice(1); err == nil {
 		t.Error("expected the missing device to report an error")
+	}
+}
+
+func TestGetDeviceCountSpansDeviceNodes(t *testing.T) {
+	// The highest-index row is missing from the very first snapshot. Reader
+	// sizes its device list once, so the driver's inventory has to win or
+	// device 3 stays excluded for the lifetime of the plugin.
+	m := newFakeManager(&fakeIxsmi{
+		samples: map[int]iluvatarSample{0: {uuid: "GPU-0"}, 1: {uuid: "GPU-1"}},
+		nodes:   4,
+	})
+
+	count, err := m.GetDeviceCount()
+	if err != nil {
+		t.Fatalf("GetDeviceCount returned error: %v", err)
+	}
+	if count != 4 {
+		t.Fatalf("count = %d, want the 4 device nodes", count)
 	}
 }
 

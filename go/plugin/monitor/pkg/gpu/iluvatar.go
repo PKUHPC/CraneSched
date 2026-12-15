@@ -358,10 +358,13 @@ func (m *IluvatarManager) Close() error {
 	return nil
 }
 
-// GetDeviceCount spans the highest index ixsmi reported rather than counting
+// GetDeviceCount spans the highest device present rather than counting parsed
 // rows: callers enumerate 0..count-1 and map those onto /dev/iluvatar<N>, so a
-// row dropped mid-snapshot must not hide the physical devices behind it. The
-// gap itself surfaces as a per-device error that the next snapshot clears.
+// row dropped from a snapshot must not hide the physical devices behind it.
+// Reader sizes its device list once, which is why the driver's own inventory
+// is consulted even when the query succeeded: a row missing from the very
+// first snapshot would otherwise exclude that card for the plugin's lifetime.
+// A gap only surfaces as a per-device error that the next snapshot clears.
 func (m *IluvatarManager) GetDeviceCount() (int, error) {
 	samples, err := m.snapshot()
 	if err != nil {
@@ -371,13 +374,16 @@ func (m *IluvatarManager) GetDeviceCount() (int, error) {
 		return 0, err
 	}
 
-	highest := -1
+	count := 0
 	for index := range samples {
-		if index > highest {
-			highest = index
+		if index+1 > count {
+			count = index + 1
 		}
 	}
-	return highest + 1, nil
+	if nodes := m.deviceNodeCount(); nodes > count {
+		count = nodes
+	}
+	return count, nil
 }
 
 func (m *IluvatarManager) GetDevice(index int) (GPUDevice, error) {
