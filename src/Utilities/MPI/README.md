@@ -44,6 +44,8 @@ PMI validates the full address list and opens channels only to its parent and
 children. PMIx publishes all peer addresses first. Direct modex, tree and ring
 collectives create and reuse a gRPC stub or UCX endpoint on first access to
 each peer, including peers outside the full-step collective topology.
+The UCX loop creates endpoints and posts sends alongside receive progress.
+This keeps worker access serialized even on single-threaded UCX builds.
 
 PMI uses one local I/O loop and a separate collective thread per step, not one thread
 per rank. PMI-1 and PMI-2 handlers share the KVS, fence and finalization state. Ring and

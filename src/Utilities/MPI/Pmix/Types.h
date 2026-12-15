@@ -76,8 +76,6 @@ enum class PmixUcxMsgType : uint16_t {
 static constexpr int kTagTypeShift = 48;
 // Mask for the type field in the tag (upper 16 bits)
 static constexpr uint64_t kTagTypeMask = 0xFFFF000000000000ULL;
-// Mask for the lower 48 bits of the tag
-static constexpr uint64_t kTagLowMask = 0x0000FFFFFFFFFFFFULL;
 
 // Number of pre-posted recv buffers per message type (inflight count)
 static constexpr int kInflightPerType = 8;

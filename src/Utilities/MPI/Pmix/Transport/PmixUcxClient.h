@@ -27,6 +27,7 @@
 #  include <ucp/api/ucp.h>
 #endif
 
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -39,18 +40,30 @@ class PmixUcxClient;
 
 #ifdef HAVE_UCX
 
+class PmixUcxStub;
 struct PmixSendCtx {
+  PmixUcxStub* peer;
+  PmixUcxMsgType type;
+  std::string buffer;
   AsyncCallback callback;
-  std::string buffer;  // owned — valid until SendHandle_ fires
-  PmixUcxClient* client{nullptr};
 };
-#endif
+
+// Retained stubs may outlive the client. Stop accepting sends before the
+// progress loop exits and before releasing any of the cached peers.
+struct PmixUcxOutbox {
+  std::mutex mutex;
+  std::function<void()> wake;
+  std::deque<std::unique_ptr<PmixSendCtx>> pending;
+};
 
 class PmixUcxStub : public PmixStub {
  public:
-  explicit PmixUcxStub(PmixUcxClient* client);
+  PmixUcxStub(PmixUcxClient* client, std::shared_ptr<PmixUcxOutbox> outbox,
+              std::string address)
+      : m_client_(client),
+        m_outbox_(std::move(outbox)),
+        m_address_(std::move(address)) {}
 
-#ifdef HAVE_UCX
   ~PmixUcxStub() override;
 
   void SendPmixRingMsgNoBlock(
@@ -80,14 +93,16 @@ class PmixUcxStub : public PmixStub {
 
   static void SendHandle_(void* request, ucs_status_t status, void* user_data);
 
+  void Post_(PmixSendCtx* ctx);
   void Close();
-  std::mutex m_mutex_;
   PmixUcxClient* m_client_;  // non-owning
+  std::shared_ptr<PmixUcxOutbox> m_outbox_;
+  std::string m_address_;
   ucp_ep_h m_ep_{nullptr};
 
   friend class PmixUcxClient;
-#endif  // HAVE_UCX
 };
+#endif  // HAVE_UCX
 
 class PmixUcxClient : public PmixClient {
  public:
@@ -97,13 +112,20 @@ class PmixUcxClient : public PmixClient {
 #ifdef HAVE_UCX
   ~PmixUcxClient() override { CloseEndpoints(); }
   void CloseEndpoints() {
+    StopSending();
     // A modex callback can retain a stub past worker shutdown.
     ClearEndpoints(
         [](PmixStub& stub) { static_cast<PmixUcxStub&>(stub).Close(); });
     m_ucp_worker_ = nullptr;
   }
 
-  void InitUcxWorker(ucp_worker_h worker) { m_ucp_worker_ = worker; }
+  void InitUcxWorker(ucp_worker_h worker, std::function<void()> wake) {
+    m_ucp_worker_ = worker;
+    std::lock_guard lock(m_outbox_->mutex);
+    m_outbox_->wake = std::move(wake);
+  }
+  bool PostSends();
+  void StopSending();
 
   void SetNotifyFn(std::function<void()> fn) { m_notify_fn_ = std::move(fn); }
 
@@ -117,6 +139,7 @@ class PmixUcxClient : public PmixClient {
  private:
   std::shared_ptr<PmixStub> CreateStub(const CranedId& id,
                                        const std::string& addr_bytes) override;
+  std::shared_ptr<PmixUcxOutbox> m_outbox_ = std::make_shared<PmixUcxOutbox>();
   ucp_worker_h m_ucp_worker_{nullptr};
 
   moodycamel::ConcurrentQueue<std::pair<AsyncCallback, bool>> m_send_cb_queue_;

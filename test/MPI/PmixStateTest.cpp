@@ -204,7 +204,12 @@ TEST(PmixTransport, UcxRepostsReceivesAndClosesRetainedStub) {
   }
   EXPECT_EQ(completion.calls, count);
   EXPECT_EQ(completion.data, "reply");
+  // Shutdown must complete each queued or in-flight send exactly once.
+  int drained = 0;
+  for (int i = 0; i < pmix::kInflightPerType; ++i)
+    retained->PmixDModexResponseNoBlock({}, [&](bool) { ++drained; });
   sender.Shutdown();
+  EXPECT_EQ(drained, pmix::kInflightPerType);
   EXPECT_FALSE(client.GetPmixStub("node0"));
   server.Shutdown();
   loop->run();

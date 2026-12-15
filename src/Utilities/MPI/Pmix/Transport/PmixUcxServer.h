@@ -34,6 +34,7 @@
 #endif
 
 #include <atomic>
+#include <deque>
 #include <thread>
 #include <unordered_set>
 
@@ -124,7 +125,7 @@ class PmixUcxServer : public PmixAsyncServer {
   std::shared_ptr<uvw::loop> m_ucx_loop_;
   std::thread m_ucx_thread_;
   std::shared_ptr<uvw::poll_handle> m_ucx_poll_;
-  std::shared_ptr<uvw::async_handle> m_ucx_stop_;
+  std::shared_ptr<uvw::async_handle> m_ucx_async_;
 
   std::shared_ptr<uvw::async_handle> m_pmix_async_;
 
@@ -132,7 +133,7 @@ class PmixUcxServer : public PmixAsyncServer {
 
   // Only the progress loop (or Init/Shutdown outside its lifetime) owns
   // the handles. A completion may arrive before the post returns.
-  moodycamel::ConcurrentQueue<PmixUcxReq*> m_completed_;
+  std::deque<PmixUcxReq*> m_completed_;
   std::unordered_set<void*> m_receives_;
   std::atomic<bool> m_shutdown_{false};
 

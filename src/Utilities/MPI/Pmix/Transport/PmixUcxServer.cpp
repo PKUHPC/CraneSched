@@ -142,7 +142,9 @@ bool PmixUcxServer::Init(const Config& config) {
 
   ucp_worker_params_t wp{};
   wp.field_mask = UCP_WORKER_PARAM_FIELD_THREAD_MODE;
-  wp.thread_mode = UCS_THREAD_MODE_MULTI;
+  // Some builds silently downgrade MULTI to SINGLE. The UCX loop owns
+  // endpoint creation, sends and receive progress for the worker.
+  wp.thread_mode = UCS_THREAD_MODE_SINGLE;
 
   status = ucp_worker_create(m_ucp_context_, &wp, &m_ucp_worker_);
   if (status != UCS_OK) {
@@ -162,14 +164,7 @@ bool PmixUcxServer::Init(const Config& config) {
     goto err_addr;
   }
 
-  {
-    auto* ucx_client = m_ucx_client_;
-    if (!ucx_client) {
-      CRANE_ERROR("GetPmixClient() is not PmixUcxClient");
-      goto err_addr;
-    }
-    ucx_client->InitUcxWorker(m_ucp_worker_);
-  }
+  if (!m_ucx_client_) goto err_addr;
 
   {
     std::string addr_str(reinterpret_cast<const char*>(m_ucx_addr_),
@@ -186,14 +181,9 @@ bool PmixUcxServer::Init(const Config& config) {
         EvCleanUcxProcessReqQueueCb_();
       });
 
-  {
-    auto* ucx_client = m_ucx_client_;
-    if (ucx_client) {
-      ucx_client->SetNotifyFn([this]() {
-        if (m_pmix_async_) m_pmix_async_->send();
-      });
-    }
-  }
+  m_ucx_client_->SetNotifyFn([this]() {
+    if (!m_shutdown_) m_pmix_async_->send();
+  });
 
   RegisterReceivesAllTypes_();
 
@@ -203,17 +193,21 @@ bool PmixUcxServer::Init(const Config& config) {
   m_ucx_poll_->on<uvw::poll_event>(
       [this](const uvw::poll_event&, uvw::poll_handle&) { OnUcxReadable_(); });
 
-  m_ucx_stop_ = m_ucx_loop_->resource<uvw::async_handle>();
-  m_ucx_stop_->on<uvw::async_event>(
+  m_ucx_async_ = m_ucx_loop_->resource<uvw::async_handle>();
+  m_ucx_async_->on<uvw::async_event>(
       [this](const uvw::async_event&, uvw::async_handle&) {
-        // Received stop signal: close all handles in the UCX loop
+        if (m_ucx_client_->PostSends()) {
+          OnUcxReadable_();
+          return;
+        }
         if (m_ucx_poll_) {
           m_ucx_poll_->stop();
           m_ucx_poll_->close();
         }
-        m_ucx_stop_->close();
+        m_ucx_async_->close();
       });
 
+  m_ucx_client_->InitUcxWorker(m_ucp_worker_, [this] { m_ucx_async_->send(); });
   OnUcxReadable_();
 
   m_ucx_poll_->start(uvw::details::uvw_poll_event::READABLE);
@@ -245,9 +239,7 @@ void PmixUcxServer::Shutdown() {
 
   CRANE_INFO("PmixUcxServer shutting down...");
 
-  if (m_ucx_stop_) {
-    m_ucx_stop_->send();
-  }
+  if (m_ucx_async_) m_ucx_client_->StopSending();
   if (m_ucx_thread_.joinable()) {
     m_ucx_thread_.join();
   }
@@ -360,12 +352,13 @@ void PmixUcxServer::RecvHandle_(void* ucp_req, ucs_status_t status,
   req->handle = ucp_req;
   req->status = status;
   if (status == UCS_OK) req->data.resize(info->length);
-  req->self->m_completed_.enqueue(req);
+  req->self->m_completed_.push_back(req);
 }
 
 void PmixUcxServer::DrainReceives_() {
-  PmixUcxReq* req;
-  while (m_completed_.try_dequeue(req)) {
+  while (!m_completed_.empty()) {
+    auto* req = m_completed_.front();
+    m_completed_.pop_front();
     m_receives_.erase(req->handle);
     ucp_request_free(req->handle);
     const auto type = req->type;

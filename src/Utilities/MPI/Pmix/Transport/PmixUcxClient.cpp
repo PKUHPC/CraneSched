@@ -24,19 +24,15 @@ namespace pmix {
 
 #ifdef HAVE_UCX
 
-PmixUcxStub::PmixUcxStub(PmixUcxClient* client) : m_client_(client) {}
-
 PmixUcxStub::~PmixUcxStub() { Close(); }
 
 void PmixUcxStub::Close() {
-  std::lock_guard lock(m_mutex_);
   if (!m_ep_) return;
 
   ucp_request_param_t param{};
   param.op_attr_mask = UCP_OP_ATTR_FIELD_FLAGS;
   param.flags = UCP_EP_CLOSE_FLAG_FORCE;
 
-  // MULTI mode: no external lock required
   void* req = ucp_ep_close_nbx(m_ep_, &param);
 
   if (UCS_PTR_IS_PTR(req)) {
@@ -55,60 +51,78 @@ void PmixUcxStub::Close() {
 
 void PmixUcxStub::SendMessage_(PmixUcxMsgType type, std::string data,
                                AsyncCallback callback) {
-  std::unique_lock lock(m_mutex_);
-  if (!m_ep_) {
+  std::unique_lock lock(m_outbox_->mutex);
+  if (!m_outbox_->wake) {
     lock.unlock();
     callback(false);
     return;
   }
-  const ucp_tag_t tag =
-      (static_cast<uint64_t>(type) << kTagTypeShift) | (1ULL & kTagLowMask);
+  m_outbox_->pending.push_back(std::make_unique<PmixSendCtx>(
+      this, type, std::move(data), std::move(callback)));
+  m_outbox_->wake();
+}
 
-  auto* ctx = new PmixSendCtx{std::move(callback), std::move(data), m_client_};
-  const void* buf = ctx->buffer.data();
-  const size_t len = ctx->buffer.size();
+bool PmixUcxClient::PostSends() {
+  decltype(m_outbox_->pending) pending;
+  {
+    std::lock_guard lock(m_outbox_->mutex);
+    if (!m_outbox_->wake) return false;
+    pending.swap(m_outbox_->pending);
+  }
+  for (auto& ctx : pending) {
+    auto* peer = ctx->peer;
+    peer->Post_(ctx.release());
+  }
+  return true;
+}
 
+void PmixUcxClient::StopSending() {
+  std::lock_guard lock(m_outbox_->mutex);
+  // Wake while holding the lock so the loop cannot close the handle early.
+  if (m_outbox_->wake) m_outbox_->wake();
+  m_outbox_->wake = {};
+  for (auto& ctx : m_outbox_->pending)
+    m_send_cb_queue_.enqueue({std::move(ctx->callback), false});
+  m_outbox_->pending.clear();
+}
+
+void PmixUcxStub::Post_(PmixSendCtx* ctx) {
+  if (!m_ep_) {
+    ucp_ep_params_t ep_params{};
+    ep_params.field_mask = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS |
+                           UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE;
+    ep_params.err_mode = UCP_ERR_HANDLING_MODE_PEER;
+    ep_params.address =
+        reinterpret_cast<const ucp_address_t*>(m_address_.data());
+    auto status = ucp_ep_create(m_client_->m_ucp_worker_, &ep_params, &m_ep_);
+    if (status != UCS_OK) {
+      m_ep_ = nullptr;
+      SendHandle_(nullptr, status, ctx);
+      return;
+    }
+    m_address_.clear();
+  }
+  const ucp_tag_t tag = (static_cast<uint64_t>(ctx->type) << kTagTypeShift) | 1;
   ucp_request_param_t param{};
   param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
   param.cb.send = SendHandle_;
   param.user_data = ctx;
-
-  // MULTI mode: direct call, thread-safe
-  void* req = ucp_tag_send_nbx(m_ep_, buf, len, tag, &param);
-
-  ucp_worker_signal(m_client_->m_ucp_worker_);
-
-  if (req == nullptr || req == reinterpret_cast<void*>(UCS_OK)) {
-    m_client_->m_send_cb_queue_.enqueue({std::move(ctx->callback), true});
-    delete ctx;
-    if (m_client_->m_notify_fn_) m_client_->m_notify_fn_();
-  } else if (UCS_PTR_IS_ERR(req)) {
-    CRANE_ERROR("ucp_tag_send_nbx failed: {}",
-                ucs_status_string(UCS_PTR_STATUS(req)));
-    m_client_->m_send_cb_queue_.enqueue({std::move(ctx->callback), false});
-    delete ctx;
-    if (m_client_->m_notify_fn_) m_client_->m_notify_fn_();
-  }
-  // else: async — SendHandle_ is responsible for enqueuing + notification
+  void* request = ucp_tag_send_nbx(m_ep_, ctx->buffer.data(),
+                                   ctx->buffer.size(), tag, &param);
+  if (!UCS_PTR_IS_PTR(request))
+    SendHandle_(nullptr, UCS_PTR_STATUS(request), ctx);
 }
 
 void PmixUcxStub::SendHandle_(void* request, ucs_status_t status,
                               void* user_data) {
-  auto* ctx = static_cast<PmixSendCtx*>(user_data);
-  if (ctx) {
-    if (status != UCS_OK) {
-      CRANE_ERROR("UCX async send failed: {}", ucs_status_string(status));
-    }
-    if (ctx->client) {
-      ctx->client->m_send_cb_queue_.enqueue(
-          {std::move(ctx->callback), status == UCS_OK});
-      if (ctx->client->m_notify_fn_) ctx->client->m_notify_fn_();
-    } else {
-      ctx->callback(status == UCS_OK);
-    }
-    delete ctx;
-  }
-  if (UCS_PTR_IS_PTR(request)) ucp_request_free(request);
+  std::unique_ptr<PmixSendCtx> ctx(static_cast<PmixSendCtx*>(user_data));
+  if (status != UCS_OK)
+    CRANE_ERROR("UCX send failed: {}", ucs_status_string(status));
+  auto* client = ctx->peer->m_client_;
+  client->m_send_cb_queue_.enqueue(
+      {std::move(ctx->callback), status == UCS_OK});
+  if (client->m_notify_fn_) client->m_notify_fn_();
+  if (request) ucp_request_free(request);
 }
 
 #  define PMIX_STUB_SEND(msg_type, req_obj, cb)                  \
@@ -148,31 +162,8 @@ void PmixUcxStub::PmixDModexResponseNoBlock(
 #  undef PMIX_STUB_SEND
 
 std::shared_ptr<PmixStub> PmixUcxClient::CreateStub(
-    const CranedId& craned_id, const std::string& addr_bytes) {
-  if (m_ucp_worker_ == nullptr) {
-    CRANE_WARN("UCX worker not initialized yet for peer {}", craned_id);
-    return nullptr;
-  }
-
-  const auto* server_addr =
-      reinterpret_cast<const ucp_address_t*>(addr_bytes.data());
-
-  auto stub = std::make_shared<PmixUcxStub>(this);
-
-  ucp_ep_params_t ep_params{};
-  ep_params.field_mask =
-      UCP_EP_PARAM_FIELD_REMOTE_ADDRESS | UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE;
-  ep_params.err_mode = UCP_ERR_HANDLING_MODE_PEER;
-  ep_params.address = server_addr;
-
-  ucs_status_t status = ucp_ep_create(m_ucp_worker_, &ep_params, &stub->m_ep_);
-  if (status != UCS_OK) {
-    CRANE_ERROR("ucp_ep_create for {} failed: {}", craned_id,
-                ucs_status_string(status));
-    return nullptr;
-  }
-
-  return stub;
+    const CranedId&, const std::string& addr_bytes) {
+  return std::make_shared<PmixUcxStub>(this, m_outbox_, addr_bytes);
 }
 
 #endif
