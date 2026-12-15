@@ -8,6 +8,7 @@ import (
 
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"github.com/spf13/cobra"
+	"github.com/tidwall/gjson"
 )
 
 func TestBuildCbatchJobSignalOptions(t *testing.T) {
@@ -134,6 +135,61 @@ func TestBuildCbatchJobPreservesSubmittedLayout(t *testing.T) {
 			}
 			if job.NtasksPerNode != tc.effective {
 				t.Errorf("normalized tasks per node = %d, want %d", job.NtasksPerNode, tc.effective)
+			}
+		})
+	}
+}
+
+func TestBuildCbatchJobMailOptions(t *testing.T) {
+	oldMailType, oldMailUser, oldExtra := FlagMailType, FlagMailUser, FlagExtraAttr
+	t.Cleanup(func() {
+		FlagMailType, FlagMailUser, FlagExtraAttr = oldMailType, oldMailUser, oldExtra
+	})
+
+	for _, tc := range []struct {
+		name         string
+		directive    string
+		flags        []string
+		wantMailType string
+		wantMailUser string
+		wantError    string
+	}{
+		{name: "none_unpaired", flags: []string{"--mail-type=NONE"}, wantMailType: "NONE"},
+		{name: "time_limit_normalized_unpaired", flags: []string{"--mail-type=time_limit,end"}, wantMailType: "TIMELIMIT,END"},
+		{name: "user_only", flags: []string{"--mail-user=u@pku.edu.cn,alice"}, wantMailUser: "u@pku.edu.cn,alice"},
+		{name: "cli_overrides_script_mail_type", directive: "#CBATCH --mail-type=TIME_LIMIT_90\n", flags: []string{"--mail-type=END"}, wantMailType: "END"},
+		{name: "cli_mail_type_preserves_script_mail_user", directive: "#CBATCH --mail-user=team@pku.edu.cn\n", flags: []string{"--mail-type=END"}, wantMailType: "END", wantMailUser: "team@pku.edu.cn"},
+		{name: "cli_mail_user_preserves_script_mail_type", directive: "#CBATCH --mail-type=BEGIN\n", flags: []string{"--mail-user=team@pku.edu.cn"}, wantMailType: "BEGIN", wantMailUser: "team@pku.edu.cn"},
+		{name: "invalid_mail_user_rejected", flags: []string{"--mail-user=中文"}, wantError: "invalid --mail-user"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			FlagMailType, FlagMailUser, FlagExtraAttr = "", "", ""
+			cmd := &cobra.Command{}
+			cmd.Flags().StringVar(&FlagMailType, "mail-type", "", "")
+			cmd.Flags().StringVar(&FlagMailUser, "mail-user", "", "")
+			cmd.Flags().StringVar(&FlagExtraAttr, "extra-attr", "", "")
+			if err := cmd.ParseFlags(tc.flags); err != nil {
+				t.Fatal(err)
+			}
+			script := filepath.Join(t.TempDir(), "job.sh")
+			if err := os.WriteFile(script, []byte("#!/bin/sh\n"+tc.directive+"true\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			job, err := BuildCbatchJob(cmd, []string{script}, &util.Config{})
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("got error %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := gjson.Get(job.ExtraAttr, "mail.type").String(); got != tc.wantMailType {
+				t.Errorf("mail.type = %q, want %q", got, tc.wantMailType)
+			}
+			if got := gjson.Get(job.ExtraAttr, "mail.user").String(); got != tc.wantMailUser {
+				t.Errorf("mail.user = %q, want %q", got, tc.wantMailUser)
 			}
 		})
 	}

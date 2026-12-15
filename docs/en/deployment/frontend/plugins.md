@@ -232,7 +232,7 @@ echo "Test Mail Body" | mail -s "Test Mail Subject" recipient@example.com
 1. **Create mail plugin configuration** (e.g., `/etc/crane/mail.yaml`):
 
 ```yaml
-# Sender address for mail notifications
+# Sender address for mail notifications (optional; omit to use the default from /etc/s-nail.rc)
 SenderAddr: example@example.com
 
 # Send subject-only emails (no body)
@@ -275,11 +275,15 @@ cbatch --mail-type=ALL --mail-user=user@example.com test.job
 
 | Type | Description |
 |------|-------------|
+| `NONE` | Disable email notifications |
 | `BEGIN` | Job starts running (Pending → Running) |
-| `FAILED` | Job execution fails |
-| `TIMELIMIT` | Job exceeds time limit |
+| `FAIL` | Job execution fails |
+| `TIMELIMIT` / `TIME_LIMIT` | Job exceeds time limit (`TIME_LIMIT_50`/`80`/`90` degrade to `TIMELIMIT` with a frontend warning) |
+| `OOM` | Job is killed due to out-of-memory |
 | `END` | Job finishes (Running → Completed/Failed/Cancelled) |
 | `ALL` | All of the above events |
+
+Multiple event types can be combined with commas (for example, `--mail-type=END,FAIL`). `--mail-type` and `--mail-user` can be specified independently; when `--mail-user` is omitted, notifications default to the job owner's username (`JobInfo.username`). Additional Slurm event names (`REQUEUE`, `STAGE_OUT`, `INVALID_DEPEND`, `ARRAY_TASKS`) are accepted at submission with a frontend warning and ignored by the mail plugin.
 
 ### Parameter Priority
 

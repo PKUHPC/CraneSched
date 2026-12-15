@@ -233,7 +233,7 @@ echo "Test Mail Body" | mail -s "Test Mail Subject" recipient@example.com
 1. **创建邮件插件配置**（例如 `/etc/crane/mail.yaml`）：
 
 ```yaml
-# 邮件通知的发件人地址
+# 邮件通知的发件人地址（可选；留空时使用 /etc/s-nail.rc 中的默认发件人）
 SenderAddr: example@example.com
 
 # 仅发送主题的电子邮件（无正文）
@@ -276,11 +276,15 @@ cbatch --mail-type=ALL --mail-user=user@example.com test.job
 
 | 类型 | 描述 |
 |------|------|
+| `NONE` | 关闭邮件通知 |
 | `BEGIN` | 作业开始运行（Pending → Running）|
-| `FAILED` | 作业执行失败 |
-| `TIMELIMIT` | 作业超出时间限制 |
+| `FAIL` | 作业执行失败 |
+| `TIMELIMIT` / `TIME_LIMIT` | 作业超出时间限制（`TIME_LIMIT_50`/`80`/`90` 退化为 `TIMELIMIT` 并输出前端警告）|
+| `OOM` | 作业因内存超限终止 |
 | `END` | 作业完成（Running → Completed/Failed/Cancelled）|
 | `ALL` | 上述所有事件 |
+
+支持以逗号组合多个事件（如 `--mail-type=END,FAIL`）。`--mail-type` 与 `--mail-user` 可单独指定；省略 `--mail-user` 时默认投递给作业属主用户名（`JobInfo.username`）。其余 Slurm 事件名（`REQUEUE`、`STAGE_OUT`、`INVALID_DEPEND`、`ARRAY_TASKS`）提交时会输出前端警告并接受，邮件插件暂不触发。
 
 ### 参数优先级
 

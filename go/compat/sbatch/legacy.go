@@ -164,6 +164,9 @@ func translateForeign(marker string, words []string, existingExport string) ([]s
 						kinds = append(kinds, m.kind)
 					}
 				}
+				if len(kinds) == 0 {
+					continue
+				}
 				val = strings.Join(kinds, ",")
 			}
 		case "export":

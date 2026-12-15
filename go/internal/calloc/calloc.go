@@ -579,6 +579,7 @@ func MainCalloc(cmd *cobra.Command, args []string) error {
 	if err := util.CheckJobArgs(job); err != nil {
 		return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: %s", err))
 	}
+	util.WarnMailType(os.Stderr, "Warning: ", util.EffectiveMailType(structExtraFromCli.MailType, structExtraFromCli.ExtraAttr))
 	util.SetPropagatedEnviron(&job.Env, &job.GetUserEnv)
 
 	return StartCallocStream(job)

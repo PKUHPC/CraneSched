@@ -348,6 +348,7 @@ func executeUpdateJobCommand(command *CControlCommand) error {
 
 	var jobParamFlags UpdateJobParamFlags
 	jobParamValuesMap := make(map[UpdateJobParamFlags]string)
+	var rawMailType string
 	for key, value := range kvParams {
 		switch strings.ToLower(key) {
 		case "priority":
@@ -360,14 +361,23 @@ func executeUpdateJobCommand(command *CControlCommand) error {
 			jobParamFlags |= CommentTypeFlag
 			jobParamValuesMap[CommentTypeFlag] = value
 		case "mailuser":
+			if value != "" {
+				users, err := util.ParseMailUser(value)
+				if err != nil {
+					return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid mailuser value to modify: %s\n", value))
+				}
+				value = strings.Join(users, ",")
+			}
 			jobParamFlags |= MailUserTypeFlag
 			jobParamValuesMap[MailUserTypeFlag] = value
 		case "mailtype":
-			if !util.CheckMailType(value) {
+			normalized, _, err := util.ParseMailType(value)
+			if err != nil {
 				return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid mailtype value to modify: %s\n", value))
 			}
+			rawMailType = value
 			jobParamFlags |= MailTypeTypeFlag
-			jobParamValuesMap[MailTypeTypeFlag] = value
+			jobParamValuesMap[MailTypeTypeFlag] = normalized
 		case "deadline":
 			jobParamFlags |= DeadlineTypeFlag
 			jobParamValuesMap[DeadlineTypeFlag] = value
@@ -406,6 +416,8 @@ func executeUpdateJobCommand(command *CControlCommand) error {
 		if err != nil {
 			craneError.Message += fmt.Sprintf("change job ExtraAttrs failed: %s\n", err.Error())
 			craneError.Code = util.ErrorGeneric
+		} else {
+			util.WarnMailType(os.Stderr, "Warning: ", rawMailType)
 		}
 	}
 

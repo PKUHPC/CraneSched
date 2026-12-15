@@ -447,7 +447,11 @@ func ChangeJobExtraAttrs(jobStr string, valueMap map[UpdateJobParamFlags]string)
 		newJsonStr := origin
 		for flag, key := range extraAttrsKeyMap {
 			if newValue, exist := JobParamvalMap[flag]; exist {
-				newJsonStr, err = sjson.Set(newJsonStr, key, newValue)
+				if flag == MailUserTypeFlag && newValue == "" {
+					newJsonStr, err = sjson.Delete(newJsonStr, key)
+				} else {
+					newJsonStr, err = sjson.Set(newJsonStr, key, newValue)
+				}
 				if err != nil {
 					return "", fmt.Errorf("set %s failed: %w", key, err)
 				}

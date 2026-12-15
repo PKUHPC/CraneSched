@@ -10,7 +10,6 @@ import (
 	"maps"
 	"math"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -120,6 +119,14 @@ func validateOptionSyntax(name, v string, now time.Time, testOnly bool) error {
 	case "requeue":
 		_, err = parseRequeueMode(v)
 		return err
+	case "mail-type":
+		if _, _, err = util.ParseMailType(v); err != nil {
+			return invalidOption("Invalid --mail-type specification")
+		}
+	case "mail-user":
+		if _, err = util.ParseMailUser(v); err != nil {
+			return invalidOption("Invalid --mail-user specification")
+		}
 	case "array":
 		return validateArrayChars(v, testOnly)
 	case "signal":
@@ -162,6 +169,7 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 	meta := &pb.BatchJobAdditionalMeta{ScriptPath: &s.path, Arguments: slices.Clone(s.args)}
 	j := &pb.JobToCtld{Type: pb.JobType_Batch, Uid: uint32(os.Getuid()), Gids: gids, Name: s.name, SubmitDir: cwd, Cwd: cwd, SubmitHostname: host, ShScript: s.body, CmdLine: strings.Join(argv, " "), TimeLimit: util.InvalidDuration(), IoMeta: &pb.IoMeta{}, Payload: &pb.JobToCtld_BatchMeta{BatchMeta: meta}}
 	attrs := util.JobExtraAttrs{}
+	var mailWarnings []string
 	for _, name := range slices.Sorted(maps.Keys(o)) {
 		v := o.get(name)
 		switch name {
@@ -273,7 +281,12 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 		case "comment":
 			attrs.Comment = v
 		case "mail-type":
-			attrs.MailType = strings.ToUpper(v)
+			normalized, warns, e := util.ParseMailType(v)
+			if e != nil {
+				return nil, invalidOption("Invalid --mail-type specification")
+			}
+			attrs.MailType = normalized
+			mailWarnings = warns
 		case "mail-user":
 			attrs.MailUser = v
 		case "licenses":
@@ -395,13 +408,6 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 			j.IoMeta.OutputFilePattern = "slurm-%A_%a.out"
 		}
 	}
-	if attrs.MailType != "" && attrs.MailUser == "" {
-		u, e := user.Current()
-		if e != nil {
-			return nil, e
-		}
-		attrs.MailUser = u.Username
-	}
 	if err = attrs.Marshal(&j.ExtraAttr); err != nil {
 		return nil, err
 	}
@@ -438,6 +444,11 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 	}
 	if err := setGres(j, o); err != nil {
 		return nil, err
+	}
+	if !o.has("quiet") && stderr != nil {
+		for _, w := range mailWarnings {
+			fmt.Fprintf(stderr, "sbatch: warning: %s\n", w)
+		}
 	}
 	return j, nil
 }

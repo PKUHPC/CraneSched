@@ -204,6 +204,7 @@ func runExecute(cmd *cobra.Command, args []string) error {
 			return util.WrapCraneErr(util.ErrorCmdArg, "validation failed: %v", err)
 		}
 
+		util.WarnMailType(os.Stderr, "Warning: ", util.EffectiveMailType(f.Crane.MailType, f.Crane.ExtraAttr))
 		reply, errSubmit = submitContainerJob(job)
 	}
 

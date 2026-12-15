@@ -26,6 +26,8 @@ func TestForeignDirectivePrecedence(t *testing.T) {
 		{"#SBATCH -J s --ignore-pbs\n#PBS -N p\n#BSUB -J l", false, []string{"-J", "s", "--ignore-pbs"}},
 		{"#SBATCH --export=ALL\n#PBS -v FOO=bar\n#PBS -v BAZ=qux", false, []string{"--export=ALL", "--export=ALL,FOO=bar,BAZ=qux"}},
 		{"#PBS -v FOO=bar\n#PBS -v BAZ=qux", false, []string{"--export=FOO=bar,BAZ=qux"}},
+		{"#PBS -m p", false, nil},
+		{"#PBS -m bea", false, []string{"--mail-type=BEGIN,END,FAIL"}},
 		{"#BSUB -J -cwd -cwd /work", false, []string{"--job-name=-cwd", "--chdir=/work"}},
 		{"#BSUB -x -cwd -cwd", false, []string{"--exclusive", "--chdir=-cwd"}},
 		{"#BSUB -xJ -cwd -cwd /work", false, []string{"--exclusive", "--job-name=-cwd", "--chdir=/work"}},

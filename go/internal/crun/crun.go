@@ -2159,6 +2159,8 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 	ioMeta.OutputFilePattern = m.outputFlag
 	ioMeta.ErrorFilePattern = m.errorFlag
 
+	util.WarnMailType(os.Stderr, "Warning: ", util.EffectiveMailType(structExtraFromCli.MailType, structExtraFromCli.ExtraAttr))
+
 	m.Init(job, step)
 	defer m.Close()
 	m.Run()

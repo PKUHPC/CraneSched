@@ -19,14 +19,15 @@
 package main
 
 import (
-	"github.com/PKUHPC/CraneSched/go/api"
-	"github.com/PKUHPC/CraneSched/go/generated/protos"
-	"os"
-
 	"bytes"
 	"fmt"
+	"os"
 	"os/exec"
+	"strings"
 
+	"github.com/PKUHPC/CraneSched/go/api"
+	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"gopkg.in/yaml.v3"
@@ -45,23 +46,31 @@ type config struct {
 
 type MailPlugin struct {
 	config
+	runMail func(args []string, body string) error
 }
 
 func (p *MailPlugin) parseExtraAttrInJob(t *protos.JobInfo) (mailtype string, mailuser string, err error) {
-	// We treat "" as a valid JSON string
 	if t.ExtraAttr != "" && !gjson.Valid(t.ExtraAttr) {
 		return "", "", fmt.Errorf("invalid JSON string")
 	}
 
-	mailtype = gjson.Get(t.ExtraAttr, "mail.type").String()
-	mailuser = gjson.Get(t.ExtraAttr, "mail.user").String()
+	if mt := gjson.Get(t.ExtraAttr, "mail.type"); mt.Exists() {
+		if mt.Type != gjson.String {
+			return "", "", fmt.Errorf("invalid mail.type")
+		}
+		mailtype = mt.String()
+	}
+	if mu := gjson.Get(t.ExtraAttr, "mail.user"); mu.Exists() {
+		if mu.Type != gjson.String {
+			return "", "", fmt.Errorf("invalid mail.user")
+		}
+		mailuser = mu.String()
+	}
 
 	return mailtype, mailuser, nil
 }
 
-func (p *MailPlugin) subject(t *protos.JobInfo) string {
-	mailtype := gjson.Get(t.ExtraAttr, "mail.type").String()
-
+func (p *MailPlugin) subject(t *protos.JobInfo, mailtype string) string {
 	subject := fmt.Sprintf("[CraneSched] JobID=%v, Name=%v, MailType=%v, Status=%v",
 		t.JobId, t.Name, mailtype, t.Status.String())
 
@@ -74,7 +83,7 @@ func (p *MailPlugin) subject(t *protos.JobInfo) string {
 func (p *MailPlugin) body(t *protos.JobInfo) string {
 	body := fmt.Sprintf(
 		"Job ID: %v\nJob Name: %v\nState: %v\nWorking Dir: %v\nStart Time: %v\n",
-		t.JobId, t.Name, t.Status.String(), t.Cwd, t.StartTime.AsTime().Local())
+		t.JobId, sanitizeSingleLine(t.Name), t.Status.String(), sanitizeSingleLine(t.Cwd), t.StartTime.AsTime().Local())
 
 	if t.Status != protos.JobStatus_Running {
 		body += fmt.Sprintf("End Time: %v\nElapsed Time: %v\nExit Code: %v\n",
@@ -82,31 +91,99 @@ func (p *MailPlugin) body(t *protos.JobInfo) string {
 	}
 
 	body += fmt.Sprintf("Node Number: %d\nNodes List: %s\n",
-		t.NodeNum, t.GetCranedList())
+		t.NodeNum, sanitizeSingleLine(t.GetCranedList()))
 
 	body += "\nThis mail is automatically sent by CraneSched. Please do not reply.\n"
 
 	return body
 }
 
+func parseMailTypes(raw string) map[string]bool {
+	events := make(map[string]bool)
+	for part := range strings.SplitSeq(raw, ",") {
+		tok := strings.ToUpper(strings.TrimSpace(part))
+		if tok == "" {
+			continue
+		}
+		switch tok {
+		case "NONE":
+			return nil
+		case "TIME_LIMIT", "TIME_LIMIT_90", "TIME_LIMIT_80", "TIME_LIMIT_50":
+			events["TIMELIMIT"] = true
+		default:
+			events[tok] = true
+		}
+	}
+	return events
+}
+
+func resolveRecipient(job *protos.JobInfo, mailuser string) string {
+	if mailuser != "" {
+		return mailuser
+	}
+	return job.GetUsername()
+}
+
+func sanitizeSingleLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 func (p *MailPlugin) send(subject, body, to, cc, bcc string) error {
-	// Construct the mail command
-	command := fmt.Sprintf("mail -r %s -s \"%s\"", p.SenderAddr, subject)
+	recipients, err := util.ParseMailUser(to)
+	if err != nil {
+		return fmt.Errorf("invalid mail recipient: %w", err)
+	}
+	var ccAddrs []string
 	if cc != "" {
-		command += " -c " + cc
+		ccAddrs, err = util.ParseMailUser(cc)
+		if err != nil {
+			return fmt.Errorf("invalid cc recipient: %w", err)
+		}
 	}
+	var bccAddrs []string
 	if bcc != "" {
-		command += " -b " + bcc
+		bccAddrs, err = util.ParseMailUser(bcc)
+		if err != nil {
+			return fmt.Errorf("invalid bcc recipient: %w", err)
+		}
 	}
-	command += " " + to
 
-	log.Tracef("Generated mail command: `%v`.", command)
+	args := make([]string, 0, 8+len(recipients)+2*len(ccAddrs)+2*len(bccAddrs))
+	if p.SenderAddr != "" {
+		senderAddrs, err := util.ParseMailUser(p.SenderAddr)
+		if err != nil || len(senderAddrs) != 1 {
+			return fmt.Errorf("invalid SenderAddr")
+		}
+		args = append(args, "-r", senderAddrs[0])
+	}
+	args = append(args, "-s", sanitizeSingleLine(subject))
+	for _, addr := range ccAddrs {
+		args = append(args, "-c", addr)
+	}
+	for _, addr := range bccAddrs {
+		args = append(args, "-b", addr)
+	}
+	args = append(args, recipients...)
 
-	// Execute the mail command
-	cmd := exec.Command("sh", "-c", command)
+	log.Tracef("Executing mail with args: %q", args)
+	if p.runMail != nil {
+		return p.runMail(args, body)
+	}
+
+	cmd := exec.Command("mail", args...)
 	cmd.Stdin = bytes.NewBufferString(body)
-
-	return cmd.Run()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
 }
 
 func (p *MailPlugin) Name() string {
@@ -127,9 +204,17 @@ func (p *MailPlugin) Load(meta api.PluginMeta) error {
 		return err
 	}
 
-	if err := yaml.Unmarshal(content, &p.config); err != nil {
+	var cfg config
+	if err := yaml.Unmarshal(content, &cfg); err != nil {
 		return err
 	}
+	if cfg.SenderAddr != "" {
+		senderAddrs, err := util.ParseMailUser(cfg.SenderAddr)
+		if err != nil || len(senderAddrs) != 1 {
+			return fmt.Errorf("invalid SenderAddr")
+		}
+	}
+	p.config = cfg
 
 	log.Infoln("Mail plugin is initialized.")
 	log.Tracef("Mail plugin config: %v", p.config)
@@ -149,8 +234,6 @@ func (p *MailPlugin) StartHook(ctx *api.PluginContext) {
 		return
 	}
 
-	subject := ""
-	body := ""
 	for _, job := range req.GetJobInfoList() {
 		mailtype, mailuser, err := p.parseExtraAttrInJob(job)
 		if err != nil {
@@ -158,20 +241,25 @@ func (p *MailPlugin) StartHook(ctx *api.PluginContext) {
 			continue
 		}
 
-		if mailtype == "" || mailuser == "" {
-			log.Tracef("Mail type or mail user not specified in job %v", job.JobId)
+		events := parseMailTypes(mailtype)
+		if !events["ALL"] && !events["BEGIN"] {
 			continue
 		}
 
-		if mailtype == "ALL" || mailtype == "BEGIN" {
-			subject = p.subject(job)
-			if !p.SubjectOnly {
-				body = p.body(job)
-			}
+		to := resolveRecipient(job, mailuser)
+		if to == "" {
+			log.Tracef("Mail recipient not available in job %v", job.JobId)
+			continue
+		}
 
-			if err := p.send(subject, body, mailuser, "", ""); err != nil {
-				log.Warnf("Failed to send mail: %v", err)
-			}
+		subject := p.subject(job, mailtype)
+		body := ""
+		if !p.SubjectOnly {
+			body = p.body(job)
+		}
+
+		if err := p.send(subject, body, to, "", ""); err != nil {
+			log.Warnf("Failed to send mail: %v", err)
 		}
 	}
 }
@@ -183,8 +271,6 @@ func (p *MailPlugin) EndHook(ctx *api.PluginContext) {
 		return
 	}
 
-	subject := ""
-	body := ""
 	for _, job := range req.GetJobInfoList() {
 		mailtype, mailuser, err := p.parseExtraAttrInJob(job)
 		if err != nil {
@@ -192,23 +278,34 @@ func (p *MailPlugin) EndHook(ctx *api.PluginContext) {
 			continue
 		}
 
-		if mailtype == "" || mailuser == "" {
-			log.Tracef("Mail type or mail user not specified in job %v", job.JobId)
+		events := parseMailTypes(mailtype)
+		if len(events) == 0 {
 			continue
 		}
 
-		if mailtype == "ALL" || mailtype == "END" ||
-			(mailtype == "FAIL" && job.Status == protos.JobStatus_Failed) ||
-			(mailtype == "TIMELIMIT" && job.Status == protos.JobStatus_ExceedTimeLimit) ||
-			(mailtype == "OOM" && job.Status == protos.JobStatus_OutOfMemory) {
-			subject = p.subject(job)
-			if !p.SubjectOnly {
-				body = p.body(job)
-			}
+		shouldSend := events["ALL"] ||
+			events["END"] ||
+			(events["FAIL"] && job.Status == protos.JobStatus_Failed) ||
+			(events["TIMELIMIT"] && job.Status == protos.JobStatus_ExceedTimeLimit) ||
+			(events["OOM"] && job.Status == protos.JobStatus_OutOfMemory)
+		if !shouldSend {
+			continue
+		}
 
-			if err := p.send(subject, body, mailuser, "", ""); err != nil {
-				log.Warnf("Failed to send mail: %v", err)
-			}
+		to := resolveRecipient(job, mailuser)
+		if to == "" {
+			log.Tracef("Mail recipient not available in job %v", job.JobId)
+			continue
+		}
+
+		subject := p.subject(job, mailtype)
+		body := ""
+		if !p.SubjectOnly {
+			body = p.body(job)
+		}
+
+		if err := p.send(subject, body, to, "", ""); err != nil {
+			log.Warnf("Failed to send mail: %v", err)
 		}
 	}
 }

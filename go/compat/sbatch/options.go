@@ -189,6 +189,10 @@ func (o options) printDefined(w io.Writer, j *pb.JobToCtld) {
 			}
 		case "signal":
 			value, _, _ = strings.Cut(value, "@")
+		case "mail-type":
+			if normalized, _, err := util.ParseMailType(value); err == nil {
+				value = normalized
+			}
 		case "exclusive", "requeue", "no-requeue":
 			value = name
 		case "mem", "mem-per-cpu":
