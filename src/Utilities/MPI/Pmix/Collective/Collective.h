@@ -99,7 +99,6 @@ class Collective {
     return &m_procs_[index];
   }
 
-  const std::vector<pmix_proc_t>& GetProcs() const { return m_procs_; }
   CollectiveType GetType() const { return m_type_; }
 
   // Returns true when the collective has been active longer than timeout.

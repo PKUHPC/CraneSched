@@ -83,25 +83,8 @@ bool TreeCollective::Init(CollectiveType type,
                                              depth, &m_chldrn_ids_);
 
   if (m_parent_peerid_ == -1) {
-    /* if we are the root of the tree:
-     * - we don't have a parent;
-     * - we have large list of all_childrens (we don't want
-     * ourselves there)
-     */
-    m_parent_host_ = "";
-    for (const auto& host : craned_ids) {
-      if (host == m_step_info_.craned_id) continue;
-      m_all_chldrn_hl_.emplace_back(host);
-    }
-    // host[1-3]
-    m_chldrn_str_ =
-        util::HostNameListToStr<std::list<std::string>>(m_all_chldrn_hl_);
+    m_parent_host_.clear();
   } else {
-    /* for all other nodes in the tree we need to know:
-     * - nodename of our parent;
-     * - we don't need a list of all_childrens and hl anymore
-     */
-
     /*
      * setup parent id's
      */
@@ -112,11 +95,6 @@ bool TreeCollective::Init(CollectiveType type,
     }
     std::advance(it, m_parent_peerid_);
     m_parent_host_ = *it;
-
-    m_root_host_ = *craned_ids.begin();
-
-    m_all_chldrn_hl_.clear();
-    m_chldrn_str_.clear();
   }
 
   if (m_childrn_cnt_ >= static_cast<std::ptrdiff_t>(craned_ids.size())) {

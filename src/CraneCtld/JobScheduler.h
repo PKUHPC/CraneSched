@@ -1608,6 +1608,7 @@ class JobScheduler {
 
  private:
   JobInCtld* FindLiveJobNoLock_(job_id_t id);
+  void RegisterMpiEndpoints_(const StepInCtld& step);
   using QueryJobSteps =
       std::unordered_map<job_id_t, std::unordered_set<step_id_t>>;
   QueryJobSteps ResolveQuerySelectorsNoLock_(

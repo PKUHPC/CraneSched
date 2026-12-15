@@ -85,37 +85,35 @@ class Clients {
     return true;
   }
   void ExpectExit(int expected = 0) {
-    auto deadline = std::chrono::steady_clock::now() + 10s;
-    for (auto it = pids_.begin(); it != pids_.end();) {
-      int status{};
-      auto pid = waitpid(*it, &status, WNOHANG);
-      if (pid == 0 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(10ms);
-        continue;
-      }
-      ASSERT_EQ(pid, *it) << "PMI-2 client did not finish in time";
-      it = pids_.erase(it);
+    WaitAndReap_("PMI-2 client did not finish in time", [&](int status) {
       EXPECT_TRUE(WIFEXITED(status));
       if (WIFEXITED(status)) EXPECT_EQ(WEXITSTATUS(status), expected);
-    }
+    });
   }
   void ExpectFailure() {
-    auto deadline = std::chrono::steady_clock::now() + 10s;
-    for (auto it = pids_.begin(); it != pids_.end();) {
-      int status{};
-      auto pid = waitpid(*it, &status, WNOHANG);
-      if (pid == 0 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(10ms);
-        continue;
-      }
-      ASSERT_EQ(pid, *it) << "PMI client did not fail in time";
-      it = pids_.erase(it);
+    WaitAndReap_("PMI client did not fail in time", [](int status) {
       ASSERT_TRUE(WIFEXITED(status));
       EXPECT_NE(WEXITSTATUS(status), 0);
-    }
+    });
   }
 
  private:
+  template <typename Check>
+  void WaitAndReap_(const char* timeout_message, Check check) {
+    auto deadline = std::chrono::steady_clock::now() + 10s;
+    for (auto it = pids_.begin(); it != pids_.end();) {
+      int status{};
+      auto pid = waitpid(*it, &status, WNOHANG);
+      if (pid == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(10ms);
+        continue;
+      }
+      ASSERT_EQ(pid, *it) << timeout_message;
+      it = pids_.erase(it);
+      check(status);
+    }
+  }
+
   std::vector<pid_t> pids_;
 };
 
@@ -134,8 +132,39 @@ crane::grpc::StepToD Step(uint32_t id = 3) {
   step.add_task_node_list(0);
   return step;
 }
-bool WaitFor(const std::atomic<unsigned>& count, unsigned expected) {
-  auto deadline = std::chrono::steady_clock::now() + 5s;
+void StartCluster(const crane::grpc::StepToD& step,
+                  std::vector<std::unique_ptr<pmi::Server>>& servers,
+                  std::function<void()> on_failure = {},
+                  std::chrono::seconds timeout = 3s,
+                  bool check_peer_retries = false) {
+  mpi::Config config;
+  for (const auto& id : step.nodelist()) {
+    config.CranedIdToNodeHostname[id] = "localhost";
+    config.CranedIdToNodeAddr[id] = "127.0.0.1";
+  }
+  servers.clear();
+  for (const auto& id : step.nodelist()) {
+    config.CranedIdOfThisNode = id;
+    auto server = std::make_unique<pmi::Server>();
+    ASSERT_TRUE(server->Init(config, step, on_failure, timeout));
+    servers.push_back(std::move(server));
+  }
+  for (size_t i = 0; i < servers.size(); ++i) {
+    std::vector<std::pair<CranedId, std::string>> peers;
+    for (size_t j = 0; j < servers.size(); ++j)
+      if (i != j) peers.emplace_back(step.nodelist(j), servers[j]->Port());
+    ASSERT_TRUE(servers[i]->ReceivePeers(peers));
+    if (check_peer_retries) {
+      EXPECT_TRUE(servers[i]->ReceivePeers(peers));
+      auto changed = peers;
+      changed.front().second = changed.front().second == "1" ? "2" : "1";
+      EXPECT_FALSE(servers[i]->ReceivePeers(changed));
+    }
+  }
+}
+bool WaitFor(const std::atomic<unsigned>& count, unsigned expected,
+             std::chrono::milliseconds limit = 5s) {
+  auto deadline = std::chrono::steady_clock::now() + limit;
   while (count.load() < expected && std::chrono::steady_clock::now() < deadline)
     std::this_thread::sleep_for(10ms);
   return count.load() == expected;
@@ -264,36 +293,66 @@ TEST(Pmi2Server, RejectsMixedProtocolsOnOneNode) {
   step.add_task_node_list(0);
   std::atomic<unsigned> failures{};
   pmi::Server server;
-  ASSERT_TRUE(server.Init(Config(), step, [&] { ++failures; }, 3s));
+  // Keep server timeout far above the assertion window so an initialization
+  // timeout cannot mask a broken protocol-version check.
+  ASSERT_TRUE(server.Init(Config(), step, [&] { ++failures; }, 30s));
   auto pmi1_launch = server.PrepareTask(0);
   auto pmi2_launch = server.PrepareTask(1);
   ASSERT_TRUE(pmi1_launch);
   ASSERT_TRUE(pmi2_launch);
   Send(pmi1_launch->fd, "cmd=init pmi_version=1 pmi_subversion=1\n");
+  const auto init_reply = Read(pmi1_launch->fd);
+  ASSERT_NE(init_reply.find("cmd=response_to_init"), std::string::npos);
+  ASSERT_NE(init_reply.find("rc=0"), std::string::npos);
+  EXPECT_FALSE(server.Failed());
   Send(pmi2_launch->fd, "cmd=init pmi_version=2 pmi_subversion=0\n");
-  EXPECT_TRUE(WaitFor(failures, 1));
+  EXPECT_TRUE(WaitFor(failures, 1, 2s));
+  EXPECT_TRUE(server.Failed());
 }
 
 TEST(Pmi2Server, RejectsMixedProtocolsAcrossNodesAtFence) {
   auto step = Step(10);
   step.add_nodelist("node1");
   step.add_task_node_list(1);
-  mpi::Config config = Config();
-  config.CranedIdToNodeHostname["node1"] = "localhost";
-  config.CranedIdToNodeAddr["node1"] = "127.0.0.1";
+
+  // Isolate the parent-side Fence RPC rejection: negotiate PMI-1 locally
+  // first, then verify a PMI-2 child fence is rejected with
+  // FAILED_PRECONDITION immediately (well below the 30s server timeout).
+  {
+    auto config = Config();
+    config.CranedIdToNodeHostname["node1"] = "localhost";
+    config.CranedIdToNodeAddr["node1"] = "127.0.0.1";
+    pmi::Server parent;
+    ASSERT_TRUE(parent.Init(config, step, {}, 30s));
+    ASSERT_TRUE(parent.ReceivePeers({{"node1", "1"}}));
+    auto local_launch = parent.PrepareTask(0);
+    ASSERT_TRUE(local_launch);
+    Send(local_launch->fd, "cmd=init pmi_version=1 pmi_subversion=1\n");
+    const auto reply_line = Read(local_launch->fd);
+    ASSERT_NE(reply_line.find("cmd=response_to_init"), std::string::npos);
+    ASSERT_NE(reply_line.find("rc=0"), std::string::npos);
+
+    auto stub = crane::grpc::mpi::pmi::Pmi::NewStub(grpc::CreateChannel(
+        "127.0.0.1:" + parent.Port(), grpc::InsecureChannelCredentials()));
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + 2s);
+    crane::grpc::mpi::pmi::FenceRequest request;
+    crane::grpc::mpi::pmi::FenceReply reply;
+    request.set_job_id(step.job_id());
+    request.set_step_id(step.step_id());
+    request.set_craned_id("node1");
+    request.set_epoch(0);
+    request.set_pmi_version(2);
+    EXPECT_EQ(stub->Fence(&context, request, &reply).error_code(),
+              grpc::StatusCode::FAILED_PRECONDITION);
+  }
+
+  // End-to-end two-node check with the coalesced mapping "(vector,(0,2,1))"
+  // so the PMI-2 client passes startup validation and reaches the fence.
+  std::atomic<unsigned> failures{};
   std::vector<std::unique_ptr<pmi::Server>> servers;
-  for (const auto& id : step.nodelist()) {
-    config.CranedIdOfThisNode = id;
-    auto server = std::make_unique<pmi::Server>();
-    ASSERT_TRUE(server->Init(config, step, {}, 3s));
-    servers.push_back(std::move(server));
-  }
-  for (size_t i = 0; i < servers.size(); ++i) {
-    std::vector<std::pair<CranedId, std::string>> peers;
-    for (size_t j = 0; j < servers.size(); ++j)
-      if (i != j) peers.emplace_back(step.nodelist(j), servers[j]->Port());
-    ASSERT_TRUE(servers[i]->ReceivePeers(peers));
-  }
+  ASSERT_NO_FATAL_FAILURE(
+      StartCluster(step, servers, [&] { ++failures; }, 30s));
   auto pmi1_launch = servers[0]->PrepareTask(0);
   auto pmi2_launch = servers[1]->PrepareTask(1);
   ASSERT_TRUE(pmi1_launch);
@@ -301,9 +360,9 @@ TEST(Pmi2Server, RejectsMixedProtocolsAcrossNodesAtFence) {
   Clients clients;
   ASSERT_TRUE(clients.Start(std::move(*pmi1_launch), "unused", "normal",
                             PMI1_TEST_CLIENT));
-  ASSERT_TRUE(
-      clients.Start(std::move(*pmi2_launch), "(vector,(0,1,1),(1,1,1))"));
+  ASSERT_TRUE(clients.Start(std::move(*pmi2_launch), "(vector,(0,2,1))"));
   clients.ExpectFailure();
+  EXPECT_TRUE(WaitFor(failures, 2, 3s));
 }
 
 TEST(Pmi2Runtime, AnnouncesEndpointThroughCranedUnixSocket) {
@@ -374,28 +433,8 @@ TEST(Pmi2Server, ThreeNodeTreeExchangesNonuniformRankData) {
   step.set_step_id(4);
   for (const auto& id : {"node0", "node1", "node2"}) step.add_nodelist(id);
   for (auto node : rank_nodes) step.add_task_node_list(node);
-  mpi::Config config;
-  for (const auto& id : step.nodelist()) {
-    config.CranedIdToNodeHostname[id] = "localhost";
-    config.CranedIdToNodeAddr[id] = "127.0.0.1";
-  }
   std::vector<std::unique_ptr<pmi::Server>> servers;
-  for (const auto& id : step.nodelist()) {
-    config.CranedIdOfThisNode = id;
-    auto server = std::make_unique<pmi::Server>();
-    ASSERT_TRUE(server->Init(config, step, {}, std::chrono::seconds(3)));
-    servers.push_back(std::move(server));
-  }
-  for (size_t i = 0; i < servers.size(); ++i) {
-    std::vector<std::pair<CranedId, std::string>> peers;
-    for (size_t j = 0; j < servers.size(); ++j)
-      if (i != j) peers.emplace_back(step.nodelist(j), servers[j]->Port());
-    ASSERT_TRUE(servers[i]->ReceivePeers(peers));
-    EXPECT_TRUE(servers[i]->ReceivePeers(peers));
-    auto changed = peers;
-    changed.front().second = changed.front().second == "1" ? "2" : "1";
-    EXPECT_FALSE(servers[i]->ReceivePeers(changed));
-  }
+  ASSERT_NO_FATAL_FAILURE(StartCluster(step, servers, {}, 3s, true));
   Clients clients;
   for (uint32_t rank = 0; rank < rank_nodes.size(); ++rank) {
     auto launch = servers[rank_nodes[rank]]->PrepareTask(rank);
@@ -519,15 +558,19 @@ TEST(Pmi2Server, CompletedFenceRetryDoesNotExposeNextEpochPendingData) {
 }
 
 TEST(Pmi2Server, IncompleteInitializationHasBoundedLifetime) {
+  auto step = Step();
+  step.add_task_node_list(0);
   std::atomic<unsigned> failures{};
   pmi::Server server;
-  ASSERT_TRUE(server.Init(Config(), Step(), [&] { ++failures; }, 1s));
+  ASSERT_TRUE(server.Init(Config(), step, [&] { ++failures; }, 1s));
   auto launch = server.PrepareTask(0);
   ASSERT_TRUE(launch);
   Send(launch->fd, "cmd=init pmi_version=2 pmi_subversion=0\n");
   EXPECT_NE(Read(launch->fd).find("rc=0"), std::string::npos);
   EXPECT_TRUE(WaitFor(failures, 1));
-  EXPECT_FALSE(server.PrepareTask(0));
+  EXPECT_TRUE(server.Failed());
+  // Rank 1 was never prepared, so rejection proves failure blocks new tasks.
+  EXPECT_FALSE(server.PrepareTask(1));
 }
 
 TEST(Pmi2Server, FailedStepDoesNotPoisonAnotherStep) {
@@ -556,25 +599,9 @@ TEST(Pmi2Server, DisconnectPropagatesAcrossTree) {
   step.add_nodelist("node2");
   step.add_task_node_list(1);
   step.add_task_node_list(2);
-  auto config = Config();
   std::atomic<unsigned> failures{};
-  for (const auto& id : step.nodelist()) {
-    config.CranedIdToNodeHostname[id] = "localhost";
-    config.CranedIdToNodeAddr[id] = "127.0.0.1";
-  }
   std::vector<std::unique_ptr<pmi::Server>> servers;
-  for (const auto& id : step.nodelist()) {
-    config.CranedIdOfThisNode = id;
-    auto server = std::make_unique<pmi::Server>();
-    ASSERT_TRUE(server->Init(config, step, [&] { ++failures; }, 2s));
-    servers.push_back(std::move(server));
-  }
-  for (size_t i = 0; i < servers.size(); ++i) {
-    std::vector<std::pair<CranedId, std::string>> peers;
-    for (size_t j = 0; j < servers.size(); ++j)
-      if (i != j) peers.emplace_back(step.nodelist(j), servers[j]->Port());
-    ASSERT_TRUE(servers[i]->ReceivePeers(peers));
-  }
+  ASSERT_NO_FATAL_FAILURE(StartCluster(step, servers, [&] { ++failures; }, 2s));
   auto disconnected = servers[2]->PrepareTask(2);
   ASSERT_TRUE(disconnected);
   disconnected.reset();
@@ -724,24 +751,8 @@ TEST(Pmi2Server, RingUsesASeparateRoundAndHandlesNonuniformTrees) {
     for (uint32_t node = 1; node < nodes; ++node)
       step.add_nodelist("node" + std::to_string(node));
     for (auto node : rank_nodes) step.add_task_node_list(node);
-    auto config = Config();
-    for (const auto& id : step.nodelist()) {
-      config.CranedIdToNodeHostname[id] = "localhost";
-      config.CranedIdToNodeAddr[id] = "127.0.0.1";
-    }
     std::vector<std::unique_ptr<pmi::Server>> servers;
-    for (const auto& id : step.nodelist()) {
-      config.CranedIdOfThisNode = id;
-      auto server = std::make_unique<pmi::Server>();
-      ASSERT_TRUE(server->Init(config, step, {}, 3s));
-      servers.push_back(std::move(server));
-    }
-    for (size_t i = 0; i < servers.size(); ++i) {
-      std::vector<std::pair<CranedId, std::string>> peers;
-      for (size_t j = 0; j < servers.size(); ++j)
-        if (i != j) peers.emplace_back(step.nodelist(j), servers[j]->Port());
-      ASSERT_TRUE(servers[i]->ReceivePeers(peers));
-    }
+    ASSERT_NO_FATAL_FAILURE(StartCluster(step, servers));
     Clients clients;
     for (uint32_t rank = 0; rank < rank_nodes.size(); ++rank) {
       auto launch = servers[rank_nodes[rank]]->PrepareTask(rank);
@@ -840,12 +851,23 @@ TEST(Pmi2Server, SlurmRingWireFormatAndCompletedRetries) {
 }
 
 TEST(Pmi2Server, UnfinishedRingTimesOutOrFailsWhenARankExits) {
-  for (bool disconnect : {false, true}) {
+  struct Case {
+    const char* name;
+    bool disconnect;
+    std::chrono::seconds server_timeout;
+    std::chrono::milliseconds wait_budget;
+  };
+  // Keep the disconnect case's server timeout well beyond its assertion window
+  // so a missed disconnect cannot pass by timing out.
+  for (const Case& scenario :
+       {Case{"timeout", false, 1s, 5s}, Case{"disconnect", true, 30s, 2s}}) {
+    SCOPED_TRACE(scenario.name);
     auto step = Step();
     step.add_task_node_list(0);
     std::atomic<unsigned> failures{};
     pmi::Server server;
-    ASSERT_TRUE(server.Init(Config(), step, [&] { ++failures; }, 1s));
+    ASSERT_TRUE(server.Init(
+        Config(), step, [&] { ++failures; }, scenario.server_timeout));
     auto launch = server.PrepareTask(0);
     ASSERT_TRUE(launch);
     Send(launch->fd, "cmd=init pmi_version=2 pmi_subversion=0\n");
@@ -856,8 +878,9 @@ TEST(Pmi2Server, UnfinishedRingTimesOutOrFailsWhenARankExits) {
     auto header = std::to_string(ring.size());
     header.insert(0, 6 - header.size(), ' ');
     Send(launch->fd, header + ring);
-    if (disconnect) launch->Close();
-    EXPECT_TRUE(WaitFor(failures, 1));
+    if (scenario.disconnect) launch->Close();
+    EXPECT_TRUE(WaitFor(failures, 1, scenario.wait_budget));
+    EXPECT_TRUE(server.Failed());
   }
 }
 

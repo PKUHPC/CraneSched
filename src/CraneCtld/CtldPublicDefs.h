@@ -1185,18 +1185,6 @@ struct JobInCtld {
            job_to_ctld.interactive_meta().interactive_type() ==
                crane::grpc::InteractiveJobType::Calloc;
   }
-  bool IsPmix() const {
-    return type == crane::grpc::JobType::Interactive &&
-           job_to_ctld.interactive_meta().interactive_type() ==
-               crane::grpc::InteractiveJobType::Crun &&
-           job_to_ctld.interactive_meta().mpi() == kMpiTypePmix;
-  }
-  bool IsPmi2() const {
-    return type == crane::grpc::JobType::Interactive &&
-           job_to_ctld.interactive_meta().interactive_type() ==
-               crane::grpc::InteractiveJobType::Crun &&
-           job_to_ctld.interactive_meta().mpi() == kMpiTypePmi2;
-  }
 
   bool IsContainer() const { return type == crane::grpc::Container; }
   bool IsX11() const;

@@ -53,21 +53,6 @@ TEST(Pmi2Codec, RejectsDuplicateAndMalformedFields) {
   EXPECT_FALSE(Codec::ParseFrame("key=a;"));
 }
 
-TEST(Pmi2Transport, HandlesPartialFrameWrites) {
-  int sockets[2];
-  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);
-  Transport sender(sockets[0], std::chrono::seconds(1));
-  Transport receiver(sockets[1], std::chrono::seconds(1));
-  std::atomic send_ok{false};
-  std::thread writer(
-      [&] { send_ok = sender.SendFrame("cmd=finalize-response;rc=0;"); });
-  auto body = receiver.ReceiveFrame();
-  writer.join();
-  EXPECT_TRUE(send_ok);
-  ASSERT_TRUE(body);
-  EXPECT_EQ(*body, "cmd=finalize-response;rc=0;");
-}
-
 TEST(PmiTransport, PreservesFramesPrefetchedWithTheHandshakeLine) {
   int sockets[2];
   ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), 0);

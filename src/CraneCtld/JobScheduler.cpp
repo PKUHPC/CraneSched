@@ -2576,13 +2576,7 @@ void JobScheduler::StepScheduleThread_() {
           // Register before supervisors start. Endpoint announcements only
           // modify existing entries, so a late RPC cannot resurrect a step
           // after its terminal cleanup erases the rendezvous state.
-          if (step->IsPmi2() || step->IsPmix())
-            m_mpi_endpoints_.try_emplace(
-                std::pair{step->job_id, step->StepId()}, step->job_id,
-                step->StepId(),
-                step->IsPmi2() ? crane::grpc::mpi::PROTOCOL_PMI
-                               : crane::grpc::mpi::PROTOCOL_PMIX,
-                step->CranedIds());
+          RegisterMpiEndpoints_(*step);
           for (const auto& craned_id : step->CranedIds()) {
             craned_alloc_steps[craned_id].emplace_back(
                 step->GetStepToD(craned_id));
@@ -6710,14 +6704,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       // Standalone crun creates its primary step here, bypassing the pending
       // common-step scheduler. Both paths must register before AllocSteps so
       // endpoint announcements can only update a live rendezvous.
-      for (const auto* step : ptrs)
-        if (step->IsPmi2() || step->IsPmix())
-          m_mpi_endpoints_.try_emplace(std::pair{step->job_id, step->StepId()},
-                                       step->job_id, step->StepId(),
-                                       step->IsPmi2()
-                                           ? crane::grpc::mpi::PROTOCOL_PMI
-                                           : crane::grpc::mpi::PROTOCOL_PMIX,
-                                       step->CranedIds());
+      for (const auto* step : ptrs) RegisterMpiEndpoints_(*step);
     }
   }
 
@@ -10337,6 +10324,15 @@ double MultiFactorPriority::CalculatePriority_(PdJobInScheduler* job,
       g_config.PriorityConfig.WeightQoS * qos_factor;
 
   return priority;
+}
+
+void JobScheduler::RegisterMpiEndpoints_(const StepInCtld& step) {
+  if (!step.IsPmi2() && !step.IsPmix()) return;
+  m_mpi_endpoints_.try_emplace(std::pair{step.job_id, step.StepId()},
+                               step.job_id, step.StepId(),
+                               step.IsPmi2() ? crane::grpc::mpi::PROTOCOL_PMI
+                                             : crane::grpc::mpi::PROTOCOL_PMIX,
+                               step.CranedIds());
 }
 
 }  // namespace Ctld

@@ -82,8 +82,6 @@ class PmixServer {
     return m_step_client_ && m_step_client_->TerminationRequested();
   }
 
-  std::chrono::seconds GetTimeout() const { return m_timeout_; }
-
   std::string GetFenceType() const { return m_step_info_.fence_type; }
 
   mpi::StepControlClient* GetStepControlClient() const {
@@ -92,12 +90,9 @@ class PmixServer {
   PmixClient* GetPmixClient() const {
     return m_published_client_.load(std::memory_order_acquire);
   }
-  ModexManager* GetModexManager() const { return m_modex_manager_.get(); }
   CollectiveManager* GetCollectiveManager() const {
     return m_collective_manager_.get();
   }
-
-  uvw::loop* GetUvwLoop() const { return m_uvw_loop_.get(); }
 
  private:
   void Shutdown_();

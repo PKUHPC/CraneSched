@@ -106,9 +106,6 @@ class RingCollective : public Collective,
   static void RingReleaseFn(void* rel_data);
 
  private:
-  /* ring coll functions */
-  bool RingCollectiveInit_(const std::set<std::string>& hostset);
-
   CollRingCtx* CollRingCtxNew_();
 
   bool CollRingContrib_(CollRingCtx& coll_ring_ctx, uint32_t contrib_id,
@@ -128,7 +125,6 @@ class RingCollective : public Collective,
   PmixClient* m_pmix_client_{nullptr};              // injected, not owned
   mpi::StepControlClient* m_step_client_{nullptr};  // injected, not owned
 
-  int m_next_peerid_{};
   CranedId m_next_craned_id_;
   CranedId m_prev_craned_id_;
   std::array<CollRingCtx, PMIX_COLL_RING_CTX_NUM> m_ctx_array_;

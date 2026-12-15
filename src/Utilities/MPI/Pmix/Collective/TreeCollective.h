@@ -108,9 +108,6 @@ class TreeCollective : public Collective,
   static void TreeReleaseFn(void* rel_data);
 
  private:
-  /* tree coll functions */
-  bool TreeCollectiveInit_(const std::set<std::string>& hostset);
-
   void ProgressCollectTree_();
   bool ProgressCollect_();
   bool ProgressUpFwd_();
@@ -142,11 +139,7 @@ class TreeCollective : public Collective,
   std::string m_upfwd_buf_, m_downfwd_buf_;
   std::string m_parent_host_;
   int m_parent_peerid_;
-  std::string m_root_host_;
-  int m_root_peerid_;
   int m_childrn_cnt_;
-  std::list<std::string> m_all_chldrn_hl_;
-  std::string m_chldrn_str_;
   std::vector<int> m_chldrn_ids_;
   std::vector<std::string> m_childrn_hosts_;
 #endif

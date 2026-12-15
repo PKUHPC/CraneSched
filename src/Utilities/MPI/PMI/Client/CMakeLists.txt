@@ -1,5 +1,10 @@
+add_library(crane_pmi_transport_obj OBJECT Transport.cpp)
+set_target_properties(crane_pmi_transport_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(crane_pmi_transport_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(crane_pmi_transport_obj PRIVATE crane_pmi_wire)
+
 add_library(crane_pmi_client_internal STATIC EXCLUDE_FROM_ALL
-        Transport.cpp
+        $<TARGET_OBJECTS:crane_pmi_transport_obj>
         Pmi1Client.cpp
         Pmi2Client.cpp
 )
@@ -12,7 +17,7 @@ target_include_directories(crane_pmi_client_internal
         ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(crane_pmi_client_internal PUBLIC crane_pmi_wire PRIVATE Threads::Threads)
 
-add_library(crane_pmi1 SHARED Transport.cpp Pmi1Client.cpp)
+add_library(crane_pmi1 SHARED $<TARGET_OBJECTS:crane_pmi_transport_obj> Pmi1Client.cpp)
 target_include_directories(crane_pmi1
         PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -29,7 +34,7 @@ install(TARGETS crane_pmi1 LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/crane/pmi
 install(FILES include/crane/pmi1/pmi.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/crane/pmi1 COMPONENT cranedc)
 
-add_library(crane_pmi2 SHARED Transport.cpp Pmi2Client.cpp)
+add_library(crane_pmi2 SHARED $<TARGET_OBJECTS:crane_pmi_transport_obj> Pmi2Client.cpp)
 target_include_directories(crane_pmi2
         PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
