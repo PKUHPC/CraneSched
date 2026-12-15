@@ -77,6 +77,10 @@ var gpuConfigs = map[string]struct {
 		pattern:    regexp.MustCompile(`/dev/nvidia(\d+)`),
 		validRange: func(num int) bool { return num >= 0 && num < 128 },
 	},
+	"iluvatar": {
+		pattern:    regexp.MustCompile(`/dev/iluvatar(\d+)`),
+		validRange: func(num int) bool { return num >= 0 && num < 128 },
+	},
 }
 
 type GlobalMonitor struct {
