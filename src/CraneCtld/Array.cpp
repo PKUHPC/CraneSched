@@ -834,7 +834,8 @@ crane::grpc::JobInEmbeddedDb ArrayManager::BuildFinalParentRecord_(
 
 void ArrayManager::CallPluginHookForFinalParents_(
     const std::vector<FinalizedArrayParent>& parents) {
-  if (!g_config.Plugin.Enabled || parents.empty()) return;
+  if (!g_config.Plugin.Enabled || g_plugin_client == nullptr || parents.empty())
+    return;
 
   std::vector<crane::grpc::JobInfo> jobs_post_comp;
   jobs_post_comp.reserve(parents.size());

@@ -13,14 +13,13 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-func ParseMailType(raw string) (string, []string, error) {
+func parseMailType(raw string, strict bool) (string, []string, error) {
 	var (
 		tokens       []string
 		warnings     []string
 		seenTokens   = map[string]struct{}{}
 		seenWarnings = map[string]struct{}{}
 		hasNone      bool
-		count        int
 	)
 	addToken := func(tok string) {
 		if _, ok := seenTokens[tok]; !ok {
@@ -40,9 +39,11 @@ func ParseMailType(raw string) (string, []string, error) {
 		if tok == "" {
 			continue
 		}
-		count++
 		switch tok {
 		case "NONE":
+			if !strict {
+				return "NONE", nil, nil
+			}
 			hasNone = true
 		case "BEGIN", "END", "FAIL", "TIMELIMIT", "OOM", "ALL":
 			addToken(tok)
@@ -55,16 +56,26 @@ func ParseMailType(raw string) (string, []string, error) {
 			addToken(tok)
 			addWarning(fmt.Sprintf("--mail-type=%s notification is not supported and will be ignored", tok))
 		default:
-			return "", nil, fmt.Errorf("invalid --mail-type")
+			if strict {
+				return "", nil, fmt.Errorf("invalid --mail-type")
+			}
 		}
-	}
-	if count == 0 {
-		return "", nil, fmt.Errorf("invalid --mail-type")
 	}
 	if hasNone {
 		return "NONE", nil, nil
 	}
+	if len(tokens) == 0 {
+		return "", nil, fmt.Errorf("invalid --mail-type")
+	}
 	return strings.Join(tokens, ","), warnings, nil
+}
+
+func ParseMailType(raw string) (string, []string, error) {
+	return parseMailType(raw, true)
+}
+
+func ParseSlurmMailType(raw string) (string, []string, error) {
+	return parseMailType(raw, false)
 }
 
 func CheckMailType(mailtype string) bool {
@@ -128,7 +139,10 @@ func isValidMailRecipient(addr string) bool {
 	if len(local) == 0 || len(local) > 64 || len(domain) == 0 || len(domain) > 253 {
 		return false
 	}
-	if local[0] == '.' || local[len(local)-1] == '.' || strings.Contains(local, "..") {
+	if !isASCIIAlphaNum(local[0]) && local[0] != '_' {
+		return false
+	}
+	if local[len(local)-1] == '.' || strings.Contains(local, "..") {
 		return false
 	}
 	for i := 0; i < len(local); i++ {
@@ -163,7 +177,7 @@ func ValidateJobExtraAttrMail(extraAttr *string) error {
 	if extraAttr == nil || *extraAttr == "" {
 		return nil
 	}
-	if !gjson.Valid(*extraAttr) {
+	if _, ok := unmarshalJSONObject(*extraAttr); !ok {
 		return fmt.Errorf("invalid --extra-attr: invalid JSON string")
 	}
 	extra := *extraAttr

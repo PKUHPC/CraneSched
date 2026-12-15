@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"io"
 	"maps"
 	"math"
 	"net"
@@ -38,7 +39,6 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -1902,9 +1902,6 @@ func AmendJobExtraAttrs(origin, new string) string {
 	origMap, okOrig := unmarshalJSONObject(origin)
 	patchMap, okPatch := unmarshalJSONObject(new)
 	if !okOrig || !okPatch {
-		if gjson.Valid(new) {
-			return new
-		}
 		return origin
 	}
 	mergeJSONMaps(origMap, patchMap)
@@ -1920,6 +1917,10 @@ func unmarshalJSONObject(raw string) (map[string]any, bool) {
 	dec.UseNumber()
 	var obj map[string]any
 	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return nil, false
 	}
 	return obj, true
@@ -1938,21 +1939,25 @@ func mergeJSONMaps(dst, src map[string]any) {
 }
 
 type JobExtraAttrs struct {
-	ExtraAttr string
-	MailType  string
-	MailUser  string
-	Comment   string
+	ExtraAttr   string
+	MailType    string
+	MailTypeSet bool
+	MailUser    string
+	MailUserSet bool
+	Comment     string
 }
 
 func (j *JobExtraAttrs) Marshal(r *string) error {
 	var err error
 
 	extra := j.ExtraAttr
-	if extra != "" && !gjson.Valid(extra) {
-		return fmt.Errorf("invalid --extra-attr: invalid JSON string")
+	if extra != "" {
+		if _, ok := unmarshalJSONObject(extra); !ok {
+			return fmt.Errorf("invalid --extra-attr: invalid JSON string")
+		}
 	}
 
-	if j.MailType != "" {
+	if j.MailType != "" || j.MailTypeSet {
 		normalized, _, err := ParseMailType(j.MailType)
 		if err != nil {
 			return err
@@ -1963,7 +1968,7 @@ func (j *JobExtraAttrs) Marshal(r *string) error {
 		}
 	}
 
-	if j.MailUser != "" {
+	if j.MailUser != "" || j.MailUserSet {
 		users, err := ParseMailUser(j.MailUser)
 		if err != nil {
 			return err

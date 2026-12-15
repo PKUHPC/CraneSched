@@ -160,6 +160,12 @@ func TestBuildCbatchJobMailOptions(t *testing.T) {
 		{name: "cli_overrides_script_mail_type", directive: "#CBATCH --mail-type=TIME_LIMIT_90\n", flags: []string{"--mail-type=END"}, wantMailType: "END"},
 		{name: "cli_mail_type_preserves_script_mail_user", directive: "#CBATCH --mail-user=team@pku.edu.cn\n", flags: []string{"--mail-type=END"}, wantMailType: "END", wantMailUser: "team@pku.edu.cn"},
 		{name: "cli_mail_user_preserves_script_mail_type", directive: "#CBATCH --mail-type=BEGIN\n", flags: []string{"--mail-user=team@pku.edu.cn"}, wantMailType: "BEGIN", wantMailUser: "team@pku.edu.cn"},
+		{name: "strict_rejects_none_with_bogus", flags: []string{"--mail-type=NONE,BOGUS"}, wantError: "invalid --mail-type"},
+		{name: "strict_rejects_end_with_bogus", flags: []string{"--mail-type=END,BOGUS"}, wantError: "invalid --mail-type"},
+		{name: "explicit_empty_mail_type_rejected", flags: []string{"--mail-type="}, wantError: "invalid --mail-type"},
+		{name: "explicit_empty_mail_user_does_not_keep_script_user", directive: "#CBATCH --mail-user=team@pku.edu.cn\n", flags: []string{"--mail-user="}, wantError: "invalid --mail-user"},
+		{name: "script_empty_mail_type_rejected", directive: "#CBATCH --mail-type=\n", wantError: "invalid --mail-type"},
+		{name: "non_object_extra_attr_rejected", directive: "#CBATCH --mail-type=BEGIN\n", flags: []string{"--extra-attr=[]"}, wantError: "invalid --extra-attr: invalid JSON string"},
 		{name: "invalid_mail_user_rejected", flags: []string{"--mail-user=中文"}, wantError: "invalid --mail-user"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

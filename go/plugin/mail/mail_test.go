@@ -118,6 +118,13 @@ func TestMailPluginMultiEventAndDefaultUser(t *testing.T) {
 		if len(*sent) != 2 {
 			t.Fatalf("sent %d mails, want 2 (TIME_LIMIT_90 + OOM)", len(*sent))
 		}
+		for i, wantName := range []string{"Name=tl1", "Name=oom"} {
+			args := (*sent)[i].args
+			sIdx := slices.Index(args, "-s")
+			if sIdx < 0 || sIdx+1 >= len(args) || !strings.Contains(args[sIdx+1], wantName) || args[len(args)-1] != "alice" {
+				t.Fatalf("sent[%d].args = %v, want subject containing %q and recipient alice", i, args, wantName)
+			}
+		}
 	})
 
 	t.Run("multiple_recipients_passed_directly_without_double_dash", func(t *testing.T) {

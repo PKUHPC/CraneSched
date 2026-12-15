@@ -2,11 +2,15 @@
 // Changsha Institute for Computing and Digital Economy
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#include <absl/cleanup/cleanup.h>
+#include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +25,8 @@
 #include "JobScheduler.h"
 #include "Node/CranedMetaContainer.h"
 #include "RpcService/CranedKeeper.h"
+#include "crane/PluginClient.h"
+#include "protos/Plugin.grpc.pb.h"
 
 namespace {
 struct ArchivedJobRecord {
@@ -2057,5 +2063,182 @@ TEST_F(ArrayRequeueCancellationTest,
 TEST_F(ArrayRequeueCancellationTest,
        OnlineFinalizationUsesLatestConfirmedStepExit) {
   ExerciseOnlineFinalizationUsesLatestConfirmedStepExit();
+}
+
+class FakePluginDService final
+    : public crane::grpc::plugin::CranePluginD::Service {
+ public:
+  grpc::Status StartHook(
+      grpc::ServerContext* /*context*/,
+      const crane::grpc::plugin::StartHookRequest* request,
+      crane::grpc::plugin::StartHookReply* /*reply*/) override {
+    if (!notified_.exchange(true)) {
+      promise_.set_value(*request);
+    }
+    return grpc::Status::OK;
+  }
+
+  std::future<crane::grpc::plugin::StartHookRequest> WaitStartHook() {
+    return promise_.get_future();
+  }
+
+ private:
+  std::atomic<bool> notified_{false};
+  std::promise<crane::grpc::plugin::StartHookRequest> promise_;
+};
+
+class StartHookDispatchTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    orig_plugin_enabled_ = g_config.Plugin.Enabled;
+    orig_priority_type_ = g_config.PriorityConfig.Type;
+    orig_debug_level_ = g_config.CraneCtldDebugLevel;
+    g_config.Plugin.Enabled = true;
+    g_config.PriorityConfig.Type = Config::Priority::Basic;
+    g_config.CraneCtldDebugLevel = "off";
+
+    char path[] = "/tmp/crane-start-hook-test-XXXXXX";
+    ASSERT_NE(::mkdtemp(path), nullptr);
+    db_dir_ = path;
+
+    g_embedded_db_client = std::make_unique<RocksDbEmbeddedStore>();
+    ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
+    g_meta_container = std::make_unique<CranedMetaContainer>();
+    g_account_meta_container = std::make_unique<AccountMetaContainer>();
+    spdlog::drop("conn");
+    g_craned_keeper = std::make_unique<CranedKeeper>(0);
+    g_thread_pool = std::make_unique<BS::thread_pool>(2);
+    g_job_scheduler = std::make_unique<JobScheduler>();
+    loop_ = uvw::loop::create();
+    g_job_scheduler->m_job_status_change_async_handle_ =
+        loop_->resource<uvw::async_handle>();
+    g_job_scheduler->m_clean_job_status_change_handle_ =
+        loop_->resource<uvw::async_handle>();
+
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(),
+                             &port);
+    builder.RegisterService(&fake_plugind_);
+    server_ = builder.BuildAndStart();
+    ASSERT_NE(server_, nullptr);
+    ASSERT_GT(port, 0);
+
+    g_plugin_client = std::make_unique<plugin::PluginClient>();
+    g_plugin_client->InitChannelAndStub(fmt::format("127.0.0.1:{}", port));
+  }
+
+  void TearDown() override {
+    if (g_job_scheduler && g_job_scheduler->m_rpc_worker_pool_) {
+      g_job_scheduler->m_rpc_worker_pool_->wait();
+    }
+    if (g_thread_pool) {
+      g_thread_pool->wait();
+    }
+    if (g_plugin_client) {
+      g_plugin_client->Shutdown();
+      g_plugin_client.reset();
+    }
+    if (server_) {
+      server_->Shutdown();
+      server_->Wait();
+      server_.reset();
+    }
+    if (g_job_scheduler) {
+      if (g_job_scheduler->m_job_status_change_async_handle_) {
+        g_job_scheduler->m_job_status_change_async_handle_->close();
+      }
+      if (g_job_scheduler->m_clean_job_status_change_handle_) {
+        g_job_scheduler->m_clean_job_status_change_handle_->close();
+      }
+      loop_->run();
+    }
+    loop_.reset();
+    g_job_scheduler.reset();
+    g_thread_pool.reset();
+    g_craned_keeper.reset();
+    spdlog::drop("conn");
+    g_runtime_status.conn_logger.reset();
+    g_account_meta_container.reset();
+    g_meta_container.reset();
+    g_embedded_db_client.reset();
+    if (!db_dir_.empty()) std::filesystem::remove_all(db_dir_);
+    g_config.Plugin.Enabled = orig_plugin_enabled_;
+    g_config.PriorityConfig.Type = orig_priority_type_;
+    g_config.CraneCtldDebugLevel = std::move(orig_debug_level_);
+  }
+
+  void TriggerPrimaryStepStarting(std::unique_ptr<JobInCtld> job) {
+    auto& scheduler = *g_job_scheduler;
+    const job_id_t job_id = job->JobId();
+    scheduler.m_running_job_map_.emplace(job_id, std::move(job));
+    scheduler.m_job_status_change_pending_.push_back(
+        {.job_id = job_id,
+         .step_id = kPrimaryStepId,
+         .exit_code = 0,
+         .new_status = crane::grpc::JobStatus::Starting,
+         .craned_index = "node-a"});
+    scheduler.m_job_status_change_queue_size_ = 1;
+    scheduler.CleanJobStatusChangeQueueCb_();
+  }
+
+  FakePluginDService fake_plugind_;
+  std::unique_ptr<grpc::Server> server_;
+  std::shared_ptr<uvw::loop> loop_;
+  std::filesystem::path db_dir_;
+  bool orig_plugin_enabled_{false};
+  Config::Priority::TypeEnum orig_priority_type_{Config::Priority::Basic};
+  std::string orig_debug_level_;
+};
+
+TEST_F(StartHookDispatchTest,
+       PrimaryStepRunningDispatchesStartHookToPluginDaemon) {
+  auto job = std::make_unique<JobInCtld>();
+  job->type = crane::grpc::JobType::Batch;
+  job->SetUsername("alice");
+  job->name = "begin-job";
+  job->extra_attr = R"({"mail":{"type":"BEGIN,END"}})";
+  job->SetStatus(crane::grpc::JobStatus::Pending);
+  std::vector<JobInCtld*> batch{job.get()};
+  ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(batch));
+  const job_id_t job_id = job->JobId();
+  job->SetStatus(crane::grpc::JobStatus::Configuring);
+  job->SetCranedIds({"node-a"});
+  job->allocated_craneds_regex = "node-a";
+  job->executing_craned_ids = {"node-a"};
+  job->SetStartTime(absl::FromUnixSeconds(1000));
+  ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+      0, job->JobDbId(), job->RuntimeAttr()));
+
+  auto primary = std::make_unique<CommonStepInCtld>();
+  primary->job = job.get();
+  primary->job_id = job_id;
+  primary->type = crane::grpc::JobType::Batch;
+  primary->SetStepType(crane::grpc::StepType::PRIMARY);
+  primary->SetStepId(kPrimaryStepId);
+  primary->SetStatus(crane::grpc::JobStatus::Configuring);
+  primary->SetExecutionNodes({"node-a"});
+  primary->SetConfiguringNodes({"node-a"});
+  primary->SetRunningNodes({"node-a"});
+  primary->SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({primary.get()}));
+  primary->SetStepId(kPrimaryStepId);
+  ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+      0, primary->StepDbId(), primary->RuntimeAttr()));
+  job->SetPrimaryStep(std::move(primary));
+
+  auto future = fake_plugind_.WaitStartHook();
+  TriggerPrimaryStepStarting(std::move(job));
+
+  ASSERT_EQ(future.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  const auto req = future.get();
+  ASSERT_EQ(req.job_info_list_size(), 1);
+  const auto& info = req.job_info_list(0);
+  EXPECT_EQ(info.job_id(), job_id);
+  EXPECT_EQ(info.status(), crane::grpc::JobStatus::Running);
+  EXPECT_EQ(info.username(), "alice");
+  EXPECT_EQ(info.extra_attr(), R"({"mail":{"type":"BEGIN,END"}})");
+  EXPECT_EQ(info.craned_list(), "node-a");
 }
 }  // namespace Ctld

@@ -46,6 +46,7 @@ func TestParseMailType(t *testing.T) {
 		{"none_solo", "NONE", "NONE", nil, false},
 		{"none_overrides_and_suppresses_warnings", "TIME_LIMIT_90,NONE,REQUEUE", "NONE", nil, false},
 		{"none_with_invalid_still_fails", "NONE,BOGUS", "", nil, true},
+		{"end_with_invalid_still_fails", "END,BOGUS", "", nil, true},
 		{"empty_invalid", "", "", nil, true},
 		{"commas_only_invalid", " , , ", "", nil, true},
 		{"unknown_invalid", "BOGUS", "", nil, true},
@@ -70,6 +71,43 @@ func TestParseMailType(t *testing.T) {
 			}
 			if !CheckMailType(tc.raw) {
 				t.Fatalf("CheckMailType(%q) = false, want true", tc.raw)
+			}
+		})
+	}
+}
+
+func TestParseSlurmMailType(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		want      string
+		wantWarns []string
+		wantErr   bool
+	}{
+		{"none_with_bogus_after", "NONE,BOGUS", "NONE", nil, false},
+		{"bogus_before_none", "BOGUS,NONE", "NONE", nil, false},
+		{"end_with_bogus_drops_unknown", "END,BOGUS", "END", nil, false},
+		{"bogus_before_end_drops_unknown", "BOGUS,END", "END", nil, false},
+		{"time_limit_90_with_bogus_warns", "TIME_LIMIT_90,BOGUS", "TIMELIMIT", []string{
+			"--mail-type=TIME_LIMIT_90 is not supported as a percentage warning; degrading to TIMELIMIT",
+		}, false},
+		{"time_limit_90_before_none_suppresses_warning", "TIME_LIMIT_90,NONE", "NONE", nil, false},
+		{"only_bogus_fails", "BOGUS", "", nil, true},
+		{"empty_fails", "", "", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, warns, err := ParseSlurmMailType(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ParseSlurmMailType(%q) = (%q, %v, nil), want error", tc.raw, got, warns)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseSlurmMailType(%q) unexpected error: %v", tc.raw, err)
+			}
+			if got != tc.want || !slices.Equal(warns, tc.wantWarns) {
+				t.Fatalf("ParseSlurmMailType(%q) = (%q, %v), want (%q, %v)", tc.raw, got, warns, tc.want, tc.wantWarns)
 			}
 		})
 	}
@@ -109,6 +147,7 @@ func TestParseMailUser(t *testing.T) {
 		".hidden",
 		"+sent",
 		"+folder@pku.edu.cn",
+		"%leading@pku.edu.cn",
 		"a@b.com\nBcc:evil@x.com",
 		"a@b.com\r\n",
 		"$(id)@b.com",
@@ -172,6 +211,9 @@ func TestExtraAttrMailValidationUnpairedAndNormalized(t *testing.T) {
 	}
 
 	for _, badExtra := range []string{
+		`[]`,
+		`123`,
+		`{"mail":{"type":"END"}}{"x":1}`,
 		`{"mail":{"type":""}}`,
 		`{"mail":{"type":123}}`,
 		`{"mail":{"user":"中文"}}`,
@@ -183,6 +225,18 @@ func TestExtraAttrMailValidationUnpairedAndNormalized(t *testing.T) {
 		}
 		if err := CheckStepArgs(newStep(badExtra)); err == nil {
 			t.Fatalf("CheckStepArgs(%s) succeeded, want error", badExtra)
+		}
+	}
+
+	for _, badAttrs := range []JobExtraAttrs{
+		{ExtraAttr: `[]`},
+		{ExtraAttr: `{"a":1}{"b":2}`},
+		{MailTypeSet: true},
+		{MailUserSet: true},
+	} {
+		var raw string
+		if err := badAttrs.Marshal(&raw); err == nil {
+			t.Fatalf("Marshal(%+v) succeeded with %q, want error", badAttrs, raw)
 		}
 	}
 
@@ -215,5 +269,11 @@ func TestAmendJobExtraAttrsDeepMerge(t *testing.T) {
 
 	if got := AmendJobExtraAttrs(`{"mail":{"type":"END"}}`, ""); got != `{"mail":{"type":"END"}}` {
 		t.Fatalf("empty patch mutated origin to %q", got)
+	}
+	if got := AmendJobExtraAttrs(`{"mail":{"type":"END"}}`, `[]`); got != `{"mail":{"type":"END"}}` {
+		t.Fatalf("non-object array patch mutated origin to %q", got)
+	}
+	if got := AmendJobExtraAttrs(`{"mail":{"type":"END"}}`, `{"a":1}{"b":2}`); got != `{"mail":{"type":"END"}}` {
+		t.Fatalf("trailing JSON patch mutated origin to %q", got)
 	}
 }

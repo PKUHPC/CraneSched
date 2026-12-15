@@ -588,6 +588,27 @@ func TestMailOptions(t *testing.T) {
 			expectSubmit: true,
 		},
 		{
+			name:         "slurm_permissive_none_with_bogus",
+			args:         []string{"--mail-type=NONE,BOGUS", "--wrap=:"},
+			wantCode:     0,
+			wantMailType: "NONE",
+			expectSubmit: true,
+		},
+		{
+			name:         "slurm_permissive_bogus_before_none",
+			args:         []string{"--mail-type=BOGUS,NONE", "--wrap=:"},
+			wantCode:     0,
+			wantMailType: "NONE",
+			expectSubmit: true,
+		},
+		{
+			name:         "slurm_permissive_end_with_bogus",
+			args:         []string{"--mail-type=END,BOGUS", "--wrap=:"},
+			wantCode:     0,
+			wantMailType: "END",
+			expectSubmit: true,
+		},
+		{
 			name:         "quiet_suppresses_degradation_warning",
 			args:         []string{"-Q", "--mail-type=TIME_LIMIT_90", "--wrap=:"},
 			wantCode:     0,
@@ -623,6 +644,22 @@ func TestMailOptions(t *testing.T) {
 			wantCode:   1,
 			wantDiag:   "all memory",
 			forbidDiag: "degrading to TIMELIMIT",
+		},
+		{
+			name:       "test_only_emits_no_mail_warning",
+			args:       []string{"--test-only", "--mail-type=TIME_LIMIT_90", "--wrap=:"},
+			wantCode:   1,
+			wantDiag:   "not supported",
+			forbidDiag: "degrading to TIMELIMIT",
+		},
+		{
+			name:         "rpc_error_emits_no_mail_warning",
+			args:         []string{"-Jlost-response", "--mail-type=TIME_LIMIT_90", "--wrap=:"},
+			wantCode:     1,
+			wantDiag:     "could not be confirmed",
+			forbidDiag:   "degrading to TIMELIMIT",
+			wantMailType: "TIMELIMIT",
+			expectSubmit: true,
 		},
 		{
 			name:     "empty_mail_type_rejected",
@@ -717,6 +754,18 @@ func TestMailOptions(t *testing.T) {
 		}
 		if j := <-r.jobs; gjson.Get(j.ExtraAttr, "mail.type").String() != "END" {
 			t.Fatalf("mail.type=%q, want END", gjson.Get(j.ExtraAttr, "mail.type").String())
+		}
+	})
+
+	t.Run("pbs_unrecognized_mail_option_exits_255", func(t *testing.T) {
+		pbsScript := filepath.Join(dir, "pbs-mail.sh")
+		if err := os.WriteFile(pbsScript, []byte("#!/bin/sh\n#PBS -m p\ntrue\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, diag bytes.Buffer
+		code := execute(t.Context(), cfg, []string{"sbatch", pbsScript}, nil, strings.NewReader(""), &out, &diag)
+		if code != 255 || !strings.Contains(diag.String(), "Invalid --mail-type specification") || len(r.jobs) != 0 {
+			t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
 		}
 	})
 }

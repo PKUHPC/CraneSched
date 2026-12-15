@@ -508,11 +508,13 @@ func MainCalloc(cmd *cobra.Command, args []string) error {
 	if FlagExtraAttr != "" {
 		structExtraFromCli.ExtraAttr = FlagExtraAttr
 	}
-	if FlagMailType != "" {
+	if cmd.Flags().Changed("mail-type") || FlagMailType != "" {
 		structExtraFromCli.MailType = FlagMailType
+		structExtraFromCli.MailTypeSet = true
 	}
-	if FlagMailUser != "" {
+	if cmd.Flags().Changed("mail-user") || FlagMailUser != "" {
 		structExtraFromCli.MailUser = FlagMailUser
+		structExtraFromCli.MailUserSet = true
 	}
 	if FlagComment != "" {
 		structExtraFromCli.Comment = FlagComment

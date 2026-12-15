@@ -1692,6 +1692,11 @@ CommonStepInCtld::StepStatusChange(
           // Launch step execution
           for (const auto& node : this->ExecutionNodes())
             context->craned_step_exec_map[node][job_id].insert(step_id);
+          if (this->IsPrimaryStep() && g_config.Plugin.Enabled) {
+            crane::grpc::JobInfo info;
+            job->SetFieldsOfJobInfo(&info);
+            context->started_jobs.emplace_back(std::move(info));
+          }
         }
 
         context->rn_step_raw_ptrs.insert(this);

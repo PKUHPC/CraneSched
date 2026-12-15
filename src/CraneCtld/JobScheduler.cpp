@@ -6799,6 +6799,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     DispatchFreeSteps_(std::move(craned_id), std::move(steps));
   }
 
+  CallPluginHookForStartedJobs_(std::move(context.started_jobs));
+
   for (auto& [craned_id, steps] : context.craned_step_exec_map) {
     // Collect traceparents before moving steps into lambda
     std::unordered_map<job_id_t, std::string> tp_map;
@@ -6913,8 +6915,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   db_commit_span.SetAttribute("batch_size", static_cast<int64_t>(actual_size));
   db_commit_span.SetAttribute("state_machine_ms", state_machine_ms);
   db_commit_span.SetAttribute("rpc_fanout_enqueue_ms", rpc_fanout_enqueue_ms);
-  db_commit_span.SetAttribute("aggregation_pending_jobs",
-                              g_db_client->PendingJobAggregationCount());
+  db_commit_span.SetAttribute(
+      "aggregation_pending_jobs",
+      g_db_client != nullptr ? g_db_client->PendingJobAggregationCount() : 0);
   db_commit_span.SetAttribute(
       "step_update_count",
       static_cast<int64_t>(context.rn_step_raw_ptrs.size()));
@@ -7111,8 +7114,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     mongo_insert_span.SetAttribute("purge_ms", final_job_result.purge_ms);
     mongo_insert_span.SetAttribute("plugin_hook_enqueue_ms",
                                    final_job_result.plugin_hook_enqueue_ms);
-    mongo_insert_span.SetAttribute("aggregation_pending_jobs",
-                                   g_db_client->PendingJobAggregationCount());
+    mongo_insert_span.SetAttribute(
+        "aggregation_pending_jobs",
+        g_db_client != nullptr ? g_db_client->PendingJobAggregationCount() : 0);
     if (!final_job_result.ok)
       mongo_insert_span.SetStatus(crane::StatusCode::kError,
                                   final_job_result.failed_stage);
@@ -7171,8 +7175,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
                               final_job_result.mongo_insert_ms);
   db_commit_span.SetAttribute("mongo_bulk_upsert_ms",
                               final_job_result.mongo_insert_ms);
-  db_commit_span.SetAttribute("aggregation_pending_jobs",
-                              g_db_client->PendingJobAggregationCount());
+  db_commit_span.SetAttribute(
+      "aggregation_pending_jobs",
+      g_db_client != nullptr ? g_db_client->PendingJobAggregationCount() : 0);
   db_commit_span.SetAttribute("total_elapsed_ms", total_elapsed_ms);
   if (!final_step_result.ok || !final_job_result.ok) {
     db_commit_span.SetStatus(crane::StatusCode::kError,
@@ -8825,10 +8830,18 @@ void JobScheduler::SpliceFinalArrayParentsFromPendingMapNoLock_(
                                    std::memory_order::release);
 }
 
+void JobScheduler::CallPluginHookForStartedJobs_(
+    std::vector<crane::grpc::JobInfo> jobs) {
+  if (!g_config.Plugin.Enabled || g_plugin_client == nullptr || jobs.empty())
+    return;
+  g_plugin_client->StartHookAsync(std::move(jobs));
+}
+
 int64_t JobScheduler::CallPluginHookForFinalJobs_(
     std::unordered_set<JobInCtld*> const& jobs) {
   auto begin = std::chrono::steady_clock::now();
-  if (!g_config.Plugin.Enabled || jobs.empty()) return 0;
+  if (!g_config.Plugin.Enabled || g_plugin_client == nullptr || jobs.empty())
+    return 0;
 
   std::vector<crane::grpc::JobInfo> jobs_post_comp;
   jobs_post_comp.reserve(jobs.size());

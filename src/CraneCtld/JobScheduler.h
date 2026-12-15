@@ -1625,6 +1625,7 @@ class JobScheduler {
   friend class CforedStreamTest;
   friend class ArrayRequeueCancellationTest;
   friend class AccountMetaWallTimeTest;
+  friend class StartHookDispatchTest;
 
   struct ContainerStepTargetQuery {
     job_id_t job_id{0};
@@ -1669,6 +1670,8 @@ class JobScheduler {
       std::vector<ArrayManager::FinalizedArrayParent>& parents)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_pending_job_map_mtx_);
 
+  static void CallPluginHookForStartedJobs_(
+      std::vector<crane::grpc::JobInfo> jobs);
   static int64_t CallPluginHookForFinalJobs_(
       std::unordered_set<JobInCtld*> const& jobs);
 
