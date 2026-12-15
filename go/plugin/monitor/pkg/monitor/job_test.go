@@ -121,13 +121,22 @@ func TestJobMonitorSkipsGPUReader(t *testing.T) {
 }
 
 func TestJobSelfStopOnCgroupError(t *testing.T) {
+	release := make(chan struct{})
 	cfg := &config.MonitorConfig{SamplePeriod: "2ms", Enabled: config.Enabled{Job: true, GPU: true}}
-	jm := newTestJobMonitor(cfg, nil, &fakeCgroupReader{err: errors.New("cgroup vanished")})
+	jm := newTestJobMonitor(cfg, nil, &fakeCgroupReader{
+		err:    errors.New("cgroup vanished"),
+		onRead: func() { <-release },
+	})
 
 	jm.Start(401, "cg_401", ResourceRequest{ReqCPU: 1})
 	jm.mutex.RLock()
 	job := jm.jobs[401]
 	jm.mutex.RUnlock()
+	if job == nil {
+		close(release)
+		t.Fatal("expected job 401 to be registered before failing read is released")
+	}
+	close(release)
 
 	waitSignal(t, job.done, "job did not self-stop after cgroup error")
 	if jm.GetJobMetrics().JobCount != 0 {
@@ -147,7 +156,7 @@ func TestJobStopDropsLateSampleAndFreezesEndTime(t *testing.T) {
 
 	mgr := &fakeGPUManager{
 		devices: []fakeGPUDevice{{powerMw: 100000, util: 50, mem: 40, temp: 55}},
-		onGetDevice: func() {
+		onGetDevice: func(int) {
 			gpuReads.Add(1)
 		},
 	}
@@ -198,6 +207,23 @@ func TestJobStopDropsLateSampleAndFreezesEndTime(t *testing.T) {
 	}
 	if saved.EndTime.After(canceledAt) {
 		t.Errorf("EndTime %v is after cancel time %v, want frozen at stop", saved.EndTime, canceledAt)
+	}
+}
+
+func TestJobPostStopUpdatesDropped(t *testing.T) {
+	cfg := &config.MonitorConfig{SamplePeriod: "1h", Enabled: config.Enabled{Job: true, RAPL: true, GPU: true}}
+	job := newJobWithReaders(602, "cg_602", time.Hour, cfg, ResourceRequest{ReqCPU: 1}, &fakeCgroupReader{}, nil)
+	job.StartMonitor()
+	job.StopMonitor()
+
+	job.updateJobStats(
+		&types.CgroupStats{CPUStats: types.CPUStats{Utilization: 50}, MemoryStats: types.MemoryStats{UsageMB: 64}},
+		&types.GPUMetrics{Util: 80, Energy: 250},
+	)
+	job.updateEnergy(&types.NodeData{RAPL: types.RAPLMetrics{Package: 120}})
+
+	if job.sampleCount != 0 || job.data.GPUEnergy != 0 || job.data.CPUEnergy != 0 {
+		t.Fatalf("post-stop updates leaked: samples=%d gpu=%v cpu=%v", job.sampleCount, job.data.GPUEnergy, job.data.CPUEnergy)
 	}
 }
 

@@ -154,7 +154,7 @@ type Job struct {
 	resourceRequest ResourceRequest
 
 	data        *types.JobData
-	dataMu      sync.Mutex
+	mu          sync.Mutex
 	sampleCount int
 
 	cgroupReader  cgroup.CgroupReader
@@ -167,7 +167,6 @@ type Job struct {
 	subscriber   *NodeDataSubscriber
 	resourceDone chan struct{}
 	done         chan struct{}
-	stateMu      sync.Mutex
 	state        jobState
 	wasStarted   bool
 	stoppedAt    time.Time
@@ -237,9 +236,9 @@ func newJobWithReaders(
 }
 
 func (t *Job) start(parentWG *sync.WaitGroup) {
-	t.stateMu.Lock()
+	t.mu.Lock()
 	if t.state != jobIdle {
-		t.stateMu.Unlock()
+		t.mu.Unlock()
 		return
 	}
 	t.state = jobRunning
@@ -251,7 +250,7 @@ func (t *Job) start(parentWG *sync.WaitGroup) {
 	} else {
 		go t.collectData()
 	}
-	t.stateMu.Unlock()
+	t.mu.Unlock()
 }
 
 func (t *Job) StartMonitor() {
@@ -259,19 +258,19 @@ func (t *Job) StartMonitor() {
 }
 
 func (t *Job) cancelAndUnsubscribe() (didStop, wasStarted bool) {
-	t.stateMu.Lock()
+	t.mu.Lock()
 	if t.state == jobStopped {
 		started := t.wasStarted
-		t.stateMu.Unlock()
+		t.mu.Unlock()
 		return false, started
 	}
 	wasStarted = t.wasStarted
 	t.state = jobStopped
 	t.stoppedAt = time.Now()
-	t.stateMu.Unlock()
+	t.cancel()
+	t.mu.Unlock()
 
 	log.Infof("Stopping job monitor for job: %d", t.jobID)
-	t.cancel()
 	if wasStarted {
 		GetSubscriberManagerInstance().DeleteSubscriberIfMatch(t.jobID, t.subscriber)
 	}
@@ -347,8 +346,11 @@ func (t *Job) monitorResourceUsage() {
 }
 
 func (t *Job) updateJobStats(stats *types.CgroupStats, metrics *types.GPUMetrics) {
-	t.dataMu.Lock()
-	defer t.dataMu.Unlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.state == jobStopped {
+		return
+	}
 
 	// The resource usage in cgroup is cumulative, so no need to accumulate, just update directly
 	t.data.CgroupStats.CPUStats.UsageSeconds = stats.CPUStats.UsageSeconds
@@ -376,34 +378,37 @@ func (t *Job) updateJobStats(stats *types.CgroupStats, metrics *types.GPUMetrics
 func (t *Job) collectData() {
 	defer close(t.done)
 
-	for {
+	for t.ctx.Err() == nil {
 		select {
 		case data := <-t.subscriber.Ch:
 			t.updateEnergy(data)
 		case <-t.ctx.Done():
-			<-t.resourceDone
-			if !t.calculateStats() {
-				return
-			}
-			save := t.saveJobEnergy
-			if save == nil {
-				if dbInst := db.GetInstance(); dbInst != nil {
-					save = dbInst.SaveJobEnergy
-				}
-			}
-			if save != nil {
-				if err := save(t.data); err != nil {
-					log.Errorf("Error saving job energy data: %v", err)
-				}
-			}
-			return
+		}
+	}
+
+	<-t.resourceDone
+	if !t.calculateStats() {
+		return
+	}
+	save := t.saveJobEnergy
+	if save == nil {
+		if dbInst := db.GetInstance(); dbInst != nil {
+			save = dbInst.SaveJobEnergy
+		}
+	}
+	if save != nil {
+		if err := save(t.data); err != nil {
+			log.Errorf("Error saving job energy data: %v", err)
 		}
 	}
 }
 
 func (t *Job) updateEnergy(nodeData *types.NodeData) {
-	t.dataMu.Lock()
-	defer t.dataMu.Unlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.state == jobStopped {
+		return
+	}
 
 	// If IPMI is enabled, use IPMI energy data preferentially
 	if t.config.Enabled.IPMI {
@@ -414,8 +419,8 @@ func (t *Job) updateEnergy(nodeData *types.NodeData) {
 }
 
 func (t *Job) calculateStats() bool {
-	t.dataMu.Lock()
-	defer t.dataMu.Unlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
 
 	endTime := t.stoppedAt
 	if endTime.IsZero() {
