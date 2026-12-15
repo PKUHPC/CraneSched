@@ -1515,7 +1515,7 @@ CommonStepInCtld::StepStatusChange(
     const std::string& reason, const CranedId& craned_id,
     const google::protobuf::Timestamp& timestamp,
     StepStatusChangeContext* context,
-    std::optional<crane::grpc::JobStatus> final_status) {
+    std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure) {
   if (!m_execute_nodes_.contains(craned_id)) {
     CRANE_WARN("[Step #{}.{}] Ignoring status {} from non-execution node {}.",
                job_id, this->StepId(), util::StepStatusToString(new_status),
@@ -1544,7 +1544,8 @@ CommonStepInCtld::StepStatusChange(
   // A task-level MPI failure is a step failure. Record it once and let the
   // scheduler dispatch the same failure cause to every execution node after
   // the state-machine lock is released.
-  if (exit_code == ExitCode::EC_MPI_ERR &&
+  if ((exit_code == ExitCode::EC_MPI_ERR ||
+       (mpi_failure && final_status == crane::grpc::Failed)) &&
       (new_status == crane::grpc::JobStatus::Completing ||
        new_status == crane::grpc::JobStatus::Failed) &&
       this->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,

@@ -162,7 +162,7 @@ grpc::Status CtldForInternalServiceImpl::StepStatusChange(
   g_job_scheduler->StepStatusChangeAsync(
       request->job_id(), request->step_id(), request->craned_id(),
       request->new_status(), request->exit_code(), request->reason(),
-      request->timestamp(), final_status);
+      request->timestamp(), final_status, request->mpi_failure());
   response->set_ok(true);
   return grpc::Status::OK;
 }

@@ -86,21 +86,6 @@ class Clients {
     return true;
   }
   void ExpectExit(int expected = 0) {
-    WaitAndReap_("PMI-2 client did not finish in time", [&](int status) {
-      EXPECT_TRUE(WIFEXITED(status));
-      if (WIFEXITED(status)) EXPECT_EQ(WEXITSTATUS(status), expected);
-    });
-  }
-  void ExpectFailure() {
-    WaitAndReap_("PMI client did not fail in time", [](int status) {
-      ASSERT_TRUE(WIFEXITED(status));
-      EXPECT_NE(WEXITSTATUS(status), 0);
-    });
-  }
-
- private:
-  template <typename Check>
-  void WaitAndReap_(const char* timeout_message, Check check) {
     auto deadline = std::chrono::steady_clock::now() + 10s;
     for (auto it = pids_.begin(); it != pids_.end();) {
       int status{};
@@ -109,12 +94,14 @@ class Clients {
         std::this_thread::sleep_for(10ms);
         continue;
       }
-      ASSERT_EQ(pid, *it) << timeout_message;
+      ASSERT_EQ(pid, *it) << "PMI client did not finish in time";
       it = pids_.erase(it);
-      check(status);
+      ASSERT_TRUE(WIFEXITED(status));
+      EXPECT_EQ(WEXITSTATUS(status), expected);
     }
   }
 
+ private:
   std::vector<pid_t> pids_;
 };
 
@@ -262,18 +249,8 @@ TEST(Pmi1Client, NativeApiExchangesKvsAcrossNodesWithNoncontiguousCliques) {
   auto step = Step(18);
   step.add_nodelist("node1");
   for (uint32_t node : {1, 0, 1}) step.add_task_node_list(node);
-  auto config = Config();
-  config.CranedIdToNodeHostname["node1"] = "localhost";
-  config.CranedIdToNodeAddr["node1"] = "127.0.0.1";
   std::vector<std::unique_ptr<pmi::Server>> servers;
-  for (const auto& id : step.nodelist()) {
-    config.CranedIdOfThisNode = id;
-    auto server = std::make_unique<pmi::Server>();
-    ASSERT_TRUE(server->Init(config, step, {}, 3s));
-    servers.push_back(std::move(server));
-  }
-  ASSERT_TRUE(servers[0]->ReceivePeers({{"node1", servers[1]->Port()}}));
-  ASSERT_TRUE(servers[1]->ReceivePeers({{"node0", servers[0]->Port()}}));
+  ASSERT_NO_FATAL_FAILURE(StartCluster(step, servers));
   Clients clients;
   for (uint32_t rank = 0; rank < 4; ++rank) {
     auto launch = servers[rank % 2]->PrepareTask(rank);
@@ -355,13 +332,17 @@ TEST(Pmi2Server, RejectsMixedProtocolsAcrossNodesAtFence) {
     request.set_step_id(step.step_id());
     request.set_craned_id("node1");
     request.set_epoch(0);
+    grpc::ClientContext missing_version;
+    missing_version.set_deadline(std::chrono::system_clock::now() + 2s);
+    EXPECT_EQ(
+        ExchangeFence(*stub, missing_version, request, reply).error_code(),
+        grpc::StatusCode::INVALID_ARGUMENT);
     request.set_pmi_version(2);
     EXPECT_EQ(ExchangeFence(*stub, context, request, reply).error_code(),
               grpc::StatusCode::FAILED_PRECONDITION);
   }
 
-  // End-to-end two-node check with the coalesced mapping "(vector,(0,2,1))"
-  // so the PMI-2 client passes startup validation and reaches the fence.
+  // Confirm both handshakes before exercising the cross-node barrier.
   std::atomic<unsigned> failures{};
   std::vector<std::unique_ptr<pmi::Server>> servers;
   ASSERT_NO_FATAL_FAILURE(
@@ -370,11 +351,15 @@ TEST(Pmi2Server, RejectsMixedProtocolsAcrossNodesAtFence) {
   auto pmi2_launch = servers[1]->PrepareTask(1);
   ASSERT_TRUE(pmi1_launch);
   ASSERT_TRUE(pmi2_launch);
-  Clients clients;
-  ASSERT_TRUE(clients.Start(std::move(*pmi1_launch), "unused", "normal",
-                            PMI1_TEST_CLIENT));
-  ASSERT_TRUE(clients.Start(std::move(*pmi2_launch), "(vector,(0,2,1))"));
-  clients.ExpectFailure();
+  Send(pmi1_launch->fd, "cmd=init pmi_version=1 pmi_subversion=1\n");
+  ASSERT_NE(Read(pmi1_launch->fd).find("rc=0"), std::string::npos);
+  Send(pmi2_launch->fd, "cmd=init pmi_version=2 pmi_subversion=0\n");
+  ASSERT_NE(Read(pmi2_launch->fd).find("rc=0"), std::string::npos);
+  Send(pmi2_launch->fd, "23    cmd=fullinit;pmirank=1;");
+  ASSERT_NE(Read(pmi2_launch->fd).find("rank=1;"), std::string::npos);
+  ASSERT_EQ(failures.load(), 0U);
+  Send(pmi1_launch->fd, "cmd=barrier_in\n");
+  Send(pmi2_launch->fd, "14    cmd=kvs-fence;");
   EXPECT_TRUE(WaitFor(failures, 2, 3s));
 }
 
@@ -402,24 +387,13 @@ TEST(Pmi2Runtime, AnnouncesEndpointThroughCranedUnixSocket) {
       reply->set_ok(valid);
       return grpc::Status::OK;
     }
-    grpc::Status TerminateSteps(
-        grpc::ServerContext*, const crane::grpc::TerminateStepsRequest* request,
-        crane::grpc::TerminateStepsReply* reply) override {
-      if (request->terminate_source() ==
-              crane::grpc::TERMINATE_SOURCE_MPI_FAILURE &&
-          request->job_step_ids_map().contains(42) &&
-          request->job_step_ids_map().at(42).steps_size() == 1 &&
-          request->job_step_ids_map().at(42).steps(0) == 3)
-        ++failures;
-      reply->set_ok(true);
-      return grpc::Status::OK;
-    }
   } craned;
   char directory[] = "/tmp/crane-pmi2-runtime-XXXXXX";
   ASSERT_NE(mkdtemp(directory), nullptr);
   craned.directory = directory;
   auto config = Config();
   config.CranedUnixSocketPath = craned.directory / "craned.sock";
+  config.OnPmiFailure = [&] { ++craned.failures; };
   grpc::ServerBuilder builder;
   builder.AddListeningPort("unix://" + config.CranedUnixSocketPath.string(),
                            grpc::InsecureServerCredentials());
@@ -433,9 +407,12 @@ TEST(Pmi2Runtime, AnnouncesEndpointThroughCranedUnixSocket) {
   ASSERT_TRUE(runtime);
   ASSERT_TRUE(runtime->Init(config, step));
   EXPECT_TRUE(craned.announced);
+  craned.server->Shutdown();
+  craned.server.reset();
   auto launch = runtime->PrepareTask(0);
   ASSERT_TRUE(launch);
   runtime->TaskExited(0);
+  EXPECT_TRUE(runtime->Failed());
   EXPECT_TRUE(WaitFor(craned.failures, 1));
 }
 
@@ -659,9 +636,11 @@ TEST(Pmi2Server, IncompleteInitializationHasBoundedLifetime) {
   ASSERT_TRUE(server.Init(Config(), step, [&] { ++failures; }, 1s));
   auto launch = server.PrepareTask(0);
   ASSERT_TRUE(launch);
-  Send(launch->fd, "cmd=init pmi_version=2 pmi_subversion=0\n");
+  Send(launch->fd, "cmd=init pmi_version=2 ");
+  std::this_thread::sleep_for(600ms);
+  Send(launch->fd, "pmi_subversion=0\n");
   EXPECT_NE(Read(launch->fd).find("rc=0"), std::string::npos);
-  EXPECT_TRUE(WaitFor(failures, 1));
+  EXPECT_TRUE(WaitFor(failures, 1, 800ms));
   EXPECT_TRUE(server.Failed());
   // Rank 1 was never prepared, so rejection proves failure blocks new tasks.
   EXPECT_FALSE(server.PrepareTask(1));

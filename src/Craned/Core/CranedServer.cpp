@@ -705,10 +705,10 @@ grpc::Status CranedServiceImpl::StepStatusChange(
   }
   std::optional<crane::grpc::JobStatus> final_status;
   if (request->has_final_status()) final_status = request->final_status();
-  g_job_mgr->StepStatusChangeAsync(request->job_id(), request->step_id(),
-                                   request->new_status(), request->exit_code(),
-                                   request->reason(), final_status,
-                                   request->timestamp());
+  g_job_mgr->StepStatusChangeAsync(
+      request->job_id(), request->step_id(), request->new_status(),
+      request->exit_code(), request->reason(), final_status,
+      request->timestamp(), request->mpi_failure());
   response->set_ok(true);
   return Status::OK;
 }

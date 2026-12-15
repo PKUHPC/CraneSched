@@ -957,7 +957,8 @@ struct CommonStepInCtld : StepInCtld {
       const std::string& reason, const CranedId& craned_id,
       const google::protobuf::Timestamp& timestamp,
       StepStatusChangeContext* context,
-      std::optional<crane::grpc::JobStatus> final_status = std::nullopt);
+      std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
+      bool mpi_failure = false);
   void RecoverFromDb(const JobInCtld& job,
                      const crane::grpc::StepInEmbeddedDb& step_in_db) override;
   void SetFieldsOfStepInfo(

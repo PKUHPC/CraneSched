@@ -339,8 +339,7 @@ pmix_status_t PmixServer::FenceNb(const pmix_proc_t procs_v2[], size_t nprocs,
     return PMIX_ERROR;
   }
 
-  auto* srv = this;
-  CollectiveType type = ParseCollectiveType(srv->GetFenceType());
+  CollectiveType type = ParseCollectiveType(m_step_info_.fence_type);
   if (type == CollectiveType::kInvalid) {
     type =
         (collect && ndata > 0) ? CollectiveType::kRing : CollectiveType::kTree;
@@ -348,7 +347,7 @@ pmix_status_t PmixServer::FenceNb(const pmix_proc_t procs_v2[], size_t nprocs,
 
   CRANE_TRACE("FenceNb: selected collective type={}", ToString(type));
 
-  auto coll = srv->GetCollectiveManager()->GetCollective(type, procs);
+  auto coll = m_collective_manager_->GetCollective(type, procs);
   if (!coll) {
     CRANE_ERROR("FenceNb: failed to obtain collective object for type={}",
                 ToString(type));

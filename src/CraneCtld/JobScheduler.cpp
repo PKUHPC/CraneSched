@@ -6091,7 +6091,7 @@ void JobScheduler::StepStatusChangeAsync(
     job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
     crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
     google::protobuf::Timestamp timestamp,
-    std::optional<crane::grpc::JobStatus> final_status) {
+    std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure) {
   EnqueueStepStatus_({.job_id = job_id,
                       .step_id = step_id,
                       .exit_code = exit_code,
@@ -6099,7 +6099,8 @@ void JobScheduler::StepStatusChangeAsync(
                       .craned_index = craned_index,
                       .reason = std::move(reason),
                       .timestamp = std::move(timestamp),
-                      .final_status = final_status});
+                      .final_status = final_status,
+                      .mpi_failure = mpi_failure});
 }
 
 void JobScheduler::QueueMpiCancellation_(const CommonStepInCtld& step) {
@@ -6373,7 +6374,7 @@ JobScheduler::JobStatusChangeArg::ApplyTo(
     return std::nullopt;
   }
   return step.StepStatusChange(new_status, exit_code, reason, craned_index,
-                               timestamp, &context, final_status);
+                               timestamp, &context, final_status, mpi_failure);
 }
 
 void JobScheduler::CleanJobStatusChangeQueueCb_() {

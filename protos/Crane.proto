@@ -45,6 +45,8 @@ message StepStatusChangeRequest {
   google.protobuf.Timestamp timestamp = 7;
   optional JobStatus final_status = 8;
   bytes session_id = 9;
+  // A runtime failure can accompany a nonzero process exit code.
+  bool mpi_failure = 10;
 }
 
 message StepStatusChangeReply {

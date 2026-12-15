@@ -29,8 +29,7 @@ message FenceRequest {
   uint64 epoch = 3;
   string craned_id = 4;
   map<string, string> kvs = 5;
-  // 1 and 2 identify the PMI wire protocol negotiated by clients on this
-  // step. Zero remains valid for requests from older CraneSched versions.
+  // Negotiated PMI wire version (1 or 2).
   uint32 pmi_version = 6;
   // Only the final chunk commits this child contribution.
   bool more = 7;

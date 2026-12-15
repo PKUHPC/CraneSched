@@ -452,7 +452,10 @@ CraneErrCode StepInstance::Prepare() {
           .CranedIdOfThisNode = g_config.CranedIdOfThisNode,
           .CranedIdToNodeHostname = g_config.CranedIdToNodeHostname,
           .CranedIdToNodeAddr = g_config.CranedIdToNodeAddr,
-          .EnableSlurmCompatibleEnv = g_config.EnableSlurmCompatibleEnv};
+          .EnableSlurmCompatibleEnv = g_config.EnableSlurmCompatibleEnv,
+          .OnPmiFailure = [] {
+            g_task_mgr->TerminateStepAsync(TaskFinalizeCause::MPI_FAILURE);
+          }};
 
       if (!InitMpiRuntime(std::move(runtime), mpi_config)) {
         return CraneErrCode::ERR_GENERIC_FAILURE;
@@ -3802,7 +3805,9 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
 
   if (m_step_.AllTaskFinished()) {
     m_step_.FinalizeOomStatus();
-    if (m_step_.mpi_runtime && m_step_.mpi_runtime->Failed() &&
+    const bool mpi_failure =
+        m_step_.mpi_runtime && m_step_.mpi_runtime->Failed();
+    if (mpi_failure &&
         status.final_status_on_termination == StepStatus::Completed) {
       status.final_status_on_termination = StepStatus::Failed;
       status.max_exit_code = ExitCode::EC_MPI_ERR;
@@ -3825,7 +3830,7 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
       g_craned_client->StepStatusChangeAsync(
           StepStatus::Completing, status.max_exit_code,
           status.final_reason_on_termination,
-          status.final_status_on_termination);
+          status.final_status_on_termination, mpi_failure);
     }
 
     CRANE_DEBUG("[Step #{}.{}] Final result: {} (exit code: {}, reason: {}).",

@@ -1376,7 +1376,8 @@ class JobScheduler {
       job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
       crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
       google::protobuf::Timestamp timestamp,
-      std::optional<crane::grpc::JobStatus> final_status = std::nullopt);
+      std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
+      bool mpi_failure = false);
 
   void StepCompletingAndStatusChangeAsync(
       job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
@@ -1911,6 +1912,7 @@ class JobScheduler {
     google::protobuf::Timestamp timestamp;
     std::optional<crane::grpc::JobStatus> final_status{std::nullopt};
     bool mpi_cancel{false};
+    bool mpi_failure{false};
     std::optional<std::pair<crane::grpc::JobStatus, uint32_t>> ApplyTo(
         CommonStepInCtld& step, StepStatusChangeContext& context) const;
   };

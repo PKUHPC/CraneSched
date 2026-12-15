@@ -83,7 +83,7 @@ CraneErrCode CranedClient::PrepareStepTermination() {
 void CranedClient::StepStatusChangeAsync(
     crane::grpc::JobStatus new_status, uint32_t exit_code,
     std::optional<std::string> reason,
-    std::optional<crane::grpc::JobStatus> final_status) {
+    std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure) {
   const auto enqueue_steady_time = std::chrono::steady_clock::now();
   const auto enqueue_ts_ms = NowUnixMs();
   StepStatusChangeQueueElem elem{
@@ -91,6 +91,7 @@ void CranedClient::StepStatusChangeAsync(
       .exit_code = exit_code,
       .reason = std::move(reason),
       .final_status = final_status,
+      .mpi_failure = mpi_failure,
       .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime(),
       .enqueue_steady_time = enqueue_steady_time,
       .enqueue_ts_ms = enqueue_ts_ms};
@@ -192,6 +193,7 @@ void CranedClient::AsyncSendThread_() {
         if (elem.reason.has_value()) request.set_reason(elem.reason.value());
         if (elem.final_status.has_value())
           request.set_final_status(elem.final_status.value());
+        request.set_mpi_failure(elem.mpi_failure);
 
         const auto rpc_start = std::chrono::steady_clock::now();
         status = m_stub_->StepStatusChange(&context, request, &reply);

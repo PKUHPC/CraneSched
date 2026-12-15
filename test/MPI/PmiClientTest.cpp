@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cstdio>
 #include <string>
 #include <thread>
 
@@ -102,10 +103,13 @@ TEST(Pmi2Session, SingletonAbortExitsNonzeroAndAllowsExitCallbackReentry) {
         int c;
         int d;
         if (session.Initialize(&a, &b, &c, &d) != PMI2_SUCCESS) _exit(20);
-        atexit([] { crane::pmi2::GetSession().Finalize(); });
+        atexit([] {
+          crane::pmi2::GetSession().Finalize();
+          std::fputs("PMI2 exit callback returned\n", stderr);
+        });
         session.Abort(0, "singleton abort test");
       },
-      ::testing::ExitedWithCode(EXIT_FAILURE), "");
+      ::testing::ExitedWithCode(EXIT_FAILURE), "PMI2 exit callback returned");
 }
 
 namespace {
@@ -250,8 +254,11 @@ TEST(Pmi1Session, AbortExitsAfterUnlockingTheSession) {
         unsetenv("PMI_FD");
         int spawned;
         if (PMI_Init(&spawned) != PMI_SUCCESS) _exit(20);
-        atexit([] { PMI_Finalize(); });
+        atexit([] {
+          PMI_Finalize();
+          std::fputs("PMI1 exit callback returned\n", stderr);
+        });
         PMI_Abort(17, "singleton abort");
       },
-      ::testing::ExitedWithCode(17), "");
+      ::testing::ExitedWithCode(17), "PMI1 exit callback returned");
 }

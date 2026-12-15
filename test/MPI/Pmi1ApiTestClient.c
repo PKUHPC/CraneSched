@@ -17,7 +17,7 @@
     }                                         \
   } while (0)
 
-int main(int argc, char** argv) {
+int main(void) {
   int initialized, spawned, rank, size, local_size, appnum;
   CHECK(PMI_Initialized(&initialized));
   if (initialized) return 1;
@@ -32,8 +32,6 @@ int main(int argc, char** argv) {
   if (local_size != 2 || local[0] != rank % 2 || local[1] != rank % 2 + 2)
     return 2;
   free(local);
-  if (argc > 1 && strcmp(argv[1], "abort") == 0)
-    return PMI_Abort(17, "native PMI-1 abort");
   char name[256], alias[256], key[64], value[1024], expected[128];
   CHECK(PMI_KVS_Get_my_name(name, sizeof(name)));
   CHECK(PMI_Get_kvs_domain_id(alias, sizeof(alias)));

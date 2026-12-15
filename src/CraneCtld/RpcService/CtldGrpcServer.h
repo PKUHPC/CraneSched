@@ -20,6 +20,7 @@
 
 #include <grpcpp/server_context.h>
 
+#include <deque>
 #include <set>
 
 #include "CtldPublicDefs.h"
@@ -267,10 +268,12 @@ class StreamWriterProxy {
       writer_->WriteJobCancelRequest(job_id, step_id);
     for (auto it = completions_.begin(); it != completions_.end();) {
       if (writer_->WriteJobCompletionAckReply(it->first.first, it->first.second,
-                                              it->second))
+                                              it->second)) {
+        RememberAck_(it->first, it->second);
         it = completions_.erase(it);
-      else
+      } else {
         ++it;
+      }
     }
   }
 
@@ -312,28 +315,50 @@ class StreamWriterProxy {
   void Complete(job_id_t job_id, step_id_t step_id,
                 StepCompletionResult result = {}) {
     absl::MutexLock lock(&mtx_);
-    const std::pair<job_id_t, step_id_t> key{job_id, step_id};
-    if (!result.status.has_value()) {
+    const StepKey key{job_id, step_id};
+    if (!result.status) {
       if (auto it = completion_results_.find(key);
           it != completion_results_.end())
+        result = it->second;
+      else if (auto it = completions_.find(key); it != completions_.end())
+        result = it->second;
+      else if (auto it = recent_acks_.find(key); it != recent_acks_.end())
         result = it->second;
     }
     completion_results_.erase(key);
     if (!writer_ ||
-        !writer_->WriteJobCompletionAckReply(job_id, step_id, result))
+        !writer_->WriteJobCompletionAckReply(job_id, step_id, result)) {
       completions_[key] = result;
-    else
-      completions_.erase(key);
+      return;
+    }
+    RememberAck_(key, result);
+    completions_.erase(key);
   }
 
  private:
+  using StepKey = std::pair<job_id_t, step_id_t>;
+  // A successful write may be lost on disconnect. Retain the result for
+  // explicit retries only. Unsent ACKs are replayed separately by SetWriter.
+  void RememberAck_(StepKey key, StepCompletionResult result)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mtx_) {
+    constexpr size_t kRecentAckLimit = 4096;
+    if (!result.status || !recent_acks_.insert_or_assign(key, result).second)
+      return;
+    ack_order_.push_back(key);
+    if (ack_order_.size() > kRecentAckLimit) {
+      recent_acks_.erase(ack_order_.front());
+      ack_order_.pop_front();
+    }
+  }
+
   absl::Mutex mtx_;
   std::shared_ptr<CforedStreamWriter> writer_ ABSL_GUARDED_BY(mtx_);
-  std::set<std::pair<job_id_t, step_id_t>> cancellations_ ABSL_GUARDED_BY(mtx_);
-  std::map<std::pair<job_id_t, step_id_t>, StepCompletionResult> completions_
+  std::map<StepKey, StepCompletionResult> recent_acks_ ABSL_GUARDED_BY(mtx_);
+  std::deque<StepKey> ack_order_ ABSL_GUARDED_BY(mtx_);
+  std::set<StepKey> cancellations_ ABSL_GUARDED_BY(mtx_);
+  std::map<StepKey, StepCompletionResult> completions_ ABSL_GUARDED_BY(mtx_);
+  std::map<StepKey, StepCompletionResult> completion_results_
       ABSL_GUARDED_BY(mtx_);
-  std::map<std::pair<job_id_t, step_id_t>, StepCompletionResult>
-      completion_results_ ABSL_GUARDED_BY(mtx_);
 };
 
 class CtldServer;

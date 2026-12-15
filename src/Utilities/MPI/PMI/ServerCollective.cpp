@@ -92,6 +92,8 @@ grpc::Status Server::Impl::Fence(
   const auto epoch = request.epoch();
   const auto child = request.craned_id();
   const auto version = request.pmi_version();
+  if (version != 1 && version != 2)
+    return {grpc::StatusCode::INVALID_ARGUMENT, "invalid PMI version"};
   FenceContribution contribution{{}, version};
   for (;;) {
     if (!AppendDelta(contribution.kvs, request))
@@ -104,7 +106,7 @@ grpc::Status Server::Impl::Fence(
   }
 
   std::unique_lock lock(m_mutex_);
-  if (version != 0 && ProtocolVersion_() != 0 && version != ProtocolVersion_())
+  if (m_protocol_ && version != ProtocolVersion_())
     return {grpc::StatusCode::FAILED_PRECONDITION,
             "PMI protocol differs across step nodes"};
   if (epoch == m_epoch_) {
@@ -167,8 +169,7 @@ void Server::Impl::CollectiveLoop_() {
 
 void Server::Impl::CompleteFence_(std::unique_lock<std::mutex>& lock) {
   for (const auto& [id, contribution] : m_contributions_)
-    if (contribution.version != 0 &&
-        contribution.version != ProtocolVersion_()) {
+    if (contribution.version != ProtocolVersion_()) {
       Fail_("PMI protocol differs across step nodes");
       return;
     }
@@ -278,7 +279,9 @@ grpc::Status Server::Impl::Ring(
         }))
       Fail_("child ring timed out");
   }
-  if (m_failed_ || m_stopping_ || context->IsCancelled())
+  if (m_failed_ || context->IsCancelled() ||
+      (m_stopping_ &&
+       (m_terminating_ || m_ring_.completed != request->epoch())))
     return {grpc::StatusCode::CANCELLED, "step ring did not complete"};
   const auto& result = m_ring_.results.at(request->craned_id());
   reply->set_ok(true);

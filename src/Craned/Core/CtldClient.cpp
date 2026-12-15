@@ -1435,6 +1435,7 @@ bool CtldClient::SendStatusChanges_(
       request.set_reason(status_change.reason.value());
     if (status_change.final_status.has_value())
       request.set_final_status(status_change.final_status.value());
+    request.set_mpi_failure(status_change.mpi_failure);
 
     const auto rpc_start = std::chrono::steady_clock::now();
     status = m_stub_->StepStatusChange(&context, request, &reply);

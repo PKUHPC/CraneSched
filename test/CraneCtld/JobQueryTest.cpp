@@ -1206,9 +1206,9 @@ class CforedStreamTest : public ::testing::Test {
     scheduler.m_cancel_job_async_handle_ = handle;
     scheduler.m_job_status_change_async_handle_ = handle;
     if (failure_first)
-      scheduler.StepStatusChangeAsync(42, 2, "b", crane::grpc::Completing,
-                                      ExitCode::EC_MPI_ERR, "failed Fence", {},
-                                      crane::grpc::Failed);
+      scheduler.StepStatusChangeAsync(42, 2, "b", crane::grpc::Completing, 1,
+                                      "rank exited before Finalize", {},
+                                      crane::grpc::Failed, true);
     EXPECT_EQ(scheduler.TerminateRunningStep({{42, {2}}}),
               CraneErrCode::SUCCESS);
     handle->close();
@@ -1296,13 +1296,13 @@ TEST_F(CforedStreamTest, MpiCancelDistinguishesUnlaunchedNodeFromCleanExit) {
 
 TEST_F(CforedStreamTest, MpiCancelPreservesEarlierFailure) {
   auto* step = InstallConfiguringStep();
-  step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmix");
+  step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmi2");
   CancelRunningStep(step, true);
   StepStatusChangeContext ctx;
   step->StepStatusChange(crane::grpc::Completing, 0, "", "a", {}, &ctx,
                          crane::grpc::Cancelled);
   EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
-  EXPECT_EQ(step->PendingFinalExitCode(), ExitCode::EC_MPI_ERR);
+  EXPECT_EQ(step->PendingFinalExitCode(), 1U);
 }
 
 TEST_F(CforedStreamTest, RestoresRendezvousBeforeMpiStepLaunch) {
@@ -1590,6 +1590,26 @@ TEST_F(CforedStreamTest, CompletionAckCarriesRuntimeFailureAfterStepRemoval) {
 
   connection.TryCancel();
   stream->Finish();
+
+  // Simulate cfored retrying a completion whose ACK was lost after Write.
+  grpc::ClientContext retry;
+  retry.set_deadline(std::chrono::system_clock::now() +
+                     std::chrono::seconds(5));
+  auto reconnected = stub_->CforedStream(&retry);
+  ASSERT_TRUE(reconnected->Write(registration));
+  ASSERT_TRUE(reconnected->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  ASSERT_TRUE(reconnected->Write(completion));
+  ASSERT_TRUE(reconnected->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
+  EXPECT_TRUE(reply.payload_job_completion_ack().has_status());
+  EXPECT_EQ(reply.payload_job_completion_ack().status(), crane::grpc::Failed);
+  EXPECT_EQ(reply.payload_job_completion_ack().exit_code(),
+            ExitCode::EC_FILE_NOT_FOUND);
+  retry.TryCancel();
+  reconnected->Finish();
 }
 
 class InteractiveStepRecoveryTest : public CforedStreamTest,

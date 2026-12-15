@@ -82,16 +82,11 @@ class PmixServer {
     return m_step_client_ && m_step_client_->TerminationRequested();
   }
 
-  std::string GetFenceType() const { return m_step_info_.fence_type; }
-
   mpi::StepControlClient* GetStepControlClient() const {
     return m_step_client_.get();
   }
   PmixClient* GetPmixClient() const {
     return m_published_client_.load(std::memory_order_acquire);
-  }
-  CollectiveManager* GetCollectiveManager() const {
-    return m_collective_manager_.get();
   }
 
  private:

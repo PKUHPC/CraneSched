@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -47,6 +48,7 @@ struct Config {
   std::unordered_map<CranedId, std::string> CranedIdToNodeHostname;
   std::unordered_map<CranedId, std::string> CranedIdToNodeAddr;
   bool EnableSlurmCompatibleEnv{false};
+  std::function<void()> OnPmiFailure;
 };
 
 // Prepared before fork: the child must never acquire a runtime mutex inherited

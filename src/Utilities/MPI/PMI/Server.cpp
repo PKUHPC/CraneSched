@@ -247,8 +247,9 @@ Server::Impl::~Impl() {
   {
     std::lock_guard lock(m_mutex_);
     // The last local rank can finalize while a child is still reading its
-    // fence result. Let completed replies drain within the step's RPC budget.
-    if (!m_failed_ && !m_terminating_ && m_completed_delta_)
+    // collective result. Let completed replies drain within the RPC budget.
+    if (!m_failed_ && !m_terminating_ &&
+        (m_completed_delta_ || m_ring_.completed))
       deadline += m_timeout_;
     m_stopping_ = true;
     if (m_outgoing_context_) m_outgoing_context_->TryCancel();
@@ -325,8 +326,13 @@ void Server::Impl::IoLoop_() {
         char buffer[8192];
         auto bytes = recv(c.fd, buffer, sizeof(buffer), 0);
         if (bytes > 0) {
-          if (c.input.empty())
-            c.deadline = std::chrono::steady_clock::now() + m_timeout_;
+          const auto now = std::chrono::steady_clock::now();
+          if (!c.initialized && c.deadline && now >= *c.deadline) {
+            Fail_("client initialization timed out");
+            break;
+          }
+          if (c.input.empty() && (c.initialized || !c.deadline))
+            c.deadline = now + m_timeout_;
           c.input.append(buffer, bytes);
           Decode_(c);
         } else if (bytes == 0 || (errno != EINTR && errno != EAGAIN &&
@@ -361,6 +367,7 @@ void Server::Impl::IoLoop_() {
     report = m_failed_;
   }
   if (report) {
+    if (m_on_failure_) m_on_failure_();
     // Propagate only along tree edges. Each server reports failure once, so
     // cancellation reaches all ranks without an all-to-all RPC storm.
     std::vector<std::shared_ptr<crane::grpc::mpi::pmi::Pmi::Stub>> neighbors;
@@ -379,7 +386,6 @@ void Server::Impl::IoLoop_() {
       request.set_craned_id(m_config_.CranedIdOfThisNode);
       (void)stub->Abort(&context, request, &reply);
     }
-    if (m_on_failure_) m_on_failure_();
   }
 }
 
@@ -388,15 +394,13 @@ class PmiRuntime final : public mpi::Runtime {
  public:
   bool Init(const mpi::Config& config,
             const crane::grpc::StepToD& step) override {
-    m_step_client_ = std::make_unique<mpi::StepControlClient>(
+    if (!m_server_.Init(config, step, config.OnPmiFailure)) return false;
+    mpi::StepControlClient control(
         step.job_id(), step.step_id(), config.CranedIdOfThisNode,
         std::vector<CranedId>(step.nodelist().begin(), step.nodelist().end()),
         crane::grpc::mpi::PROTOCOL_PMI);
-    m_step_client_->InitChannelAndStub(config.CranedUnixSocketPath);
-    if (!m_server_.Init(config, step,
-                        [this] { m_step_client_->TerminateSteps(); }))
-      return false;
-    return m_step_client_->ReportEndpoint(m_server_.Port());
+    control.InitChannelAndStub(config.CranedUnixSocketPath);
+    return control.ReportEndpoint(m_server_.Port());
   }
   std::optional<mpi::LaunchInfo> PrepareTask(uint32_t rank) override {
     return m_server_.PrepareTask(rank);
@@ -407,14 +411,9 @@ class PmiRuntime final : public mpi::Runtime {
   }
   void BeginTermination() override { m_server_.BeginTermination(); }
   void TaskExited(uint32_t rank) override { m_server_.TaskExited(rank); }
-  bool Failed() const override {
-    return m_server_.Failed() ||
-           (m_step_client_ && m_step_client_->TerminationRequested());
-  }
+  bool Failed() const override { return m_server_.Failed(); }
 
  private:
-  // The server joins its callbacks before the step client is destroyed.
-  std::unique_ptr<mpi::StepControlClient> m_step_client_;
   Server m_server_;
 };
 }  // namespace
