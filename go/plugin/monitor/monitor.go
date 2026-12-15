@@ -32,6 +32,7 @@ import (
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/config"
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/db"
+	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/gpu"
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/monitor"
 
 	nested "github.com/antonfisher/nested-logrus-formatter"
@@ -69,18 +70,9 @@ var _ api.ResourceHooks = MonitorPlugin{}
 
 var PluginInstance = MonitorPlugin{}
 
-var gpuConfigs = map[string]struct {
-	pattern    *regexp.Regexp
-	validRange func(int) bool
-}{
-	"nvidia": {
-		pattern:    regexp.MustCompile(`/dev/nvidia(\d+)`),
-		validRange: func(num int) bool { return num >= 0 && num < 128 },
-	},
-	"iluvatar": {
-		pattern:    regexp.MustCompile(`/dev/iluvatar(\d+)`),
-		validRange: func(num int) bool { return num >= 0 && num < 128 },
-	},
+var gpuDevicePatterns = map[gpu.GPUType]*regexp.Regexp{
+	gpu.NVIDIA:   regexp.MustCompile(`^/dev/nvidia(\d+)$`),
+	gpu.ILUVATAR: regexp.MustCompile(`^/dev/iluvatar(\d+)$`),
 }
 
 type GlobalMonitor struct {
@@ -272,7 +264,8 @@ func setupLogging(logPath string) error {
 func getBoundGPUs(res *protos.DedicatedResourceInNode, gpuType string) []int {
 	boundGPUs := make([]int, 0)
 
-	gpuConfig, exists := gpuConfigs[gpuType]
+	normalizedType := gpu.NormalizeGPUType(gpuType)
+	pattern, exists := gpuDevicePatterns[normalizedType]
 	if !exists {
 		log.Errorf("Unsupported GPU type: %s", gpuType)
 		return boundGPUs
@@ -283,13 +276,13 @@ func getBoundGPUs(res *protos.DedicatedResourceInNode, gpuType string) []int {
 			continue
 		}
 
-		for typeName, slots := range typeSlotMap.TypeSlotsMap {
+		for typeName, slots := range typeSlotMap.GetTypeSlotsMap() {
 			log.Infof("Device type: %s", typeName)
 
-			for _, slot := range slots.Slots {
-				matches := gpuConfig.pattern.FindStringSubmatch(slot)
+			for _, slot := range slots.GetSlots() {
+				matches := pattern.FindStringSubmatch(slot)
 				if len(matches) != 2 {
-					log.Errorf("Invalid %s GPU device path format: %s", gpuType, slot)
+					log.Errorf("Invalid %s GPU device path format: %s", normalizedType, slot)
 					continue
 				}
 
@@ -299,11 +292,11 @@ func getBoundGPUs(res *protos.DedicatedResourceInNode, gpuType string) []int {
 					continue
 				}
 
-				if gpuConfig.validRange(deviceNum) {
-					log.Infof("Bound %s GPU device number: %d", gpuType, deviceNum)
+				if gpu.ValidDeviceIndex(deviceNum) {
+					log.Infof("Bound %s GPU device number: %d", normalizedType, deviceNum)
 					boundGPUs = append(boundGPUs, deviceNum)
 				} else {
-					log.Warnf("Invalid %s GPU device number: %d", gpuType, deviceNum)
+					log.Warnf("Invalid %s GPU device number: %d", normalizedType, deviceNum)
 				}
 			}
 		}

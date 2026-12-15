@@ -1,6 +1,7 @@
 Monitor:
   SamplePeriod: 5s
   LogPath: "/var/log/crane/monitor.log"
+  # Supported values: nvidia, iluvatar (case-insensitive)
   GPUType: "nvidia"
 
   Enabled:

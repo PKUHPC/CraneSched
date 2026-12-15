@@ -242,7 +242,7 @@ Create `/etc/crane/energy.yaml` with the following reference content:
       SamplePeriod: 60s
       # Log output file path
       LogPath: "/var/crane/craned/energy.log"
-      # GPU type (required for collecting GPU energy consumption data)
+      # GPU type (required for collecting GPU energy consumption data; supported: nvidia, iluvatar)
       GPUType: "nvidia"
       Enabled:
         # Enable job energy consumption and load monitoring
