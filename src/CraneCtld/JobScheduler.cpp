@@ -6500,7 +6500,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         CRANE_TRACE(
             "[Step #{}.{}] Daemon step status change received, status: {}.",
             job->JobId(), step_id, new_status);
-        if (craned_index != kCtldPrologInternalNodeIndex &&
+        if (job->type == crane::grpc::Batch && job->RequeueEligible() &&
+            craned_index != kCtldPrologInternalNodeIndex &&
             !IsFinishedStepStatus(job->PrimaryStepStatus()) &&
             new_status == crane::grpc::JobStatus::Failed &&
             (exit_code == ExitCode::EC_SPAWN_FAILED ||

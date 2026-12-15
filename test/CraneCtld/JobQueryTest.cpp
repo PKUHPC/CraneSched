@@ -1466,7 +1466,7 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
   g_config.NodeOrder.clear();
   g_config.CranedIdByAlias.clear();
   g_config.Partitions.clear();
-  for (const char* name : {"node0", "node1", "node2", "peer"}) {
+  for (const char* name : {"node0", "node1", "node2", "node3", "peer"}) {
     auto node = std::make_shared<Config::Node>();
     node->cpu = 4;
     node->memory_bytes = 4096ULL * 1024 * 1024;
@@ -1479,7 +1479,7 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
 
   g_meta_container = std::make_unique<CranedMetaContainer>();
   g_meta_container->InitFromConfig(g_config);
-  for (const char* name : {"node0", "node1", "node2", "peer"}) {
+  for (const char* name : {"node0", "node1", "node2", "node3", "peer"}) {
     g_meta_container->CranedUp(name, {});
   }
   g_account_meta_container = std::make_unique<AccountMetaContainer>();
@@ -1492,9 +1492,10 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
   // Use a 2-node completing daemon step (reporting node + "peer") so the
   // callback exercises the full CleanJobStatusChangeQueueCb_ isolation path
   // without requiring a live MongoDB server for final job archival.
-  auto install_completing_daemon_job = [&](const std::string& node_name) {
+  auto install_completing_daemon_job = [&](const std::string& node_name,
+                                           crane::grpc::JobType job_type) {
     auto job = std::make_unique<JobInCtld>();
-    job->type = crane::grpc::Batch;
+    job->type = job_type;
     job->SetUsername("u1");
     job->account = "acct1";
     job->account_chain = {"acct1", "root"};
@@ -1530,9 +1531,14 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
     return job_id;
   };
 
-  const job_id_t job0 = install_completing_daemon_job("node0");
-  const job_id_t job1 = install_completing_daemon_job("node1");
-  const job_id_t job2 = install_completing_daemon_job("node2");
+  const job_id_t job0 =
+      install_completing_daemon_job("node0", crane::grpc::Batch);
+  const job_id_t job1 =
+      install_completing_daemon_job("node1", crane::grpc::Batch);
+  const job_id_t job2 =
+      install_completing_daemon_job("node2", crane::grpc::Batch);
+  const job_id_t job3 =
+      install_completing_daemon_job("node3", crane::grpc::Container);
 
   auto now_ts = google::protobuf::util::TimeUtil::GetCurrentTime();
   PushStatusChange(
@@ -1544,6 +1550,9 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
   PushStatusChange(job2, kDaemonStepId, ExitCode::EC_EXEC_ERR,
                    crane::grpc::Failed, "node2",
                    "Container is not enabled in this craned.", now_ts);
+  PushStatusChange(job3, kDaemonStepId, ExitCode::EC_SPAWN_FAILED,
+                   crane::grpc::Failed, "node3",
+                   "RunPodSandbox failed: UNAVAILABLE", now_ts);
   FlushStatusChanges();
 
   auto node0 = g_meta_container->GetCranedMetaPtr("node0");
@@ -1560,6 +1569,12 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
   auto node2 = g_meta_container->GetCranedMetaPtr("node2");
   ASSERT_TRUE(static_cast<bool>(node2));
   EXPECT_FALSE(node2->drain);
+
+  // Container pod sandbox failures on Step 0 are not requeueable batch launch
+  // failures and must not trigger controller-side node draining.
+  auto node3 = g_meta_container->GetCranedMetaPtr("node3");
+  ASSERT_TRUE(static_cast<bool>(node3));
+  EXPECT_FALSE(node3->drain);
 
   auto peer = g_meta_container->GetCranedMetaPtr("peer");
   ASSERT_TRUE(static_cast<bool>(peer));
