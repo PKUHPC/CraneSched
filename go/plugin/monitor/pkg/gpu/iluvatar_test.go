@@ -31,6 +31,64 @@ func newFakeManager(f *fakeIxsmi) *IluvatarManager {
 
 func (f *fakeIxsmi) advance(d time.Duration) { f.now = f.now.Add(d) }
 
+func TestDeviceNodeCountFromPaths(t *testing.T) {
+	paths := []string{
+		"/dev/iluvatar0",
+		"/dev/iluvatar3",
+		"/dev/iluvatarctl",
+		"/dev/iluvatar999",
+	}
+	if got := deviceNodeCountFromPaths(paths); got != 4 {
+		t.Errorf("count = %d, want 4 (highest valid minor is 3)", got)
+	}
+	if got := deviceNodeCountFromPaths(nil); got != 0 {
+		t.Errorf("count = %d, want 0", got)
+	}
+}
+
+func TestInitSurvivesTransientQueryFailure(t *testing.T) {
+	// Reader decides once whether a node has GPUs, so a query that fails while
+	// the driver settles after boot must not disable collection for good.
+	fake := &fakeIxsmi{err: errors.New("ixsmi query failed: signal: killed")}
+	m := newFakeManager(fake)
+	m.nodeCountFn = func() int { return 4 }
+
+	if err := m.Init(); err != nil {
+		t.Fatalf("Init returned %v, want nil while device nodes are present", err)
+	}
+
+	count, err := m.GetDeviceCount()
+	if err != nil {
+		t.Fatalf("GetDeviceCount returned error: %v", err)
+	}
+	if count != 4 {
+		t.Fatalf("count = %d, want the 4 device nodes", count)
+	}
+
+	// Once ixsmi recovers, the next poll past the TTL must start reporting.
+	fake.advance(ixsmiCacheTTL)
+	fake.err = nil
+	fake.samples = map[int]iluvatarSample{0: {uuid: "GPU-0", temp: 42}}
+
+	device, err := m.GetDevice(0)
+	if err != nil {
+		t.Fatalf("GetDevice after recovery: %v", err)
+	}
+	if temp, err := device.GetTemperature(); err != nil || temp != 42 {
+		t.Errorf("GetTemperature() = (%d, %v), want (42, nil)", temp, err)
+	}
+}
+
+func TestInitFailsWithoutDeviceNodes(t *testing.T) {
+	wantErr := errors.New("ixsmi query failed")
+	m := newFakeManager(&fakeIxsmi{err: wantErr})
+	m.nodeCountFn = func() int { return 0 }
+
+	if err := m.Init(); !errors.Is(err, wantErr) {
+		t.Fatalf("Init returned %v, want %v", err, wantErr)
+	}
+}
+
 func TestParseIxsmiOutput(t *testing.T) {
 	// Captured from `ixsmi --query-gpu=... --format=csv,noheader,nounits`
 	// on a 4x MR-V100 node.

@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,9 @@ const (
 	// so the bound only rejects corrupted values, which would otherwise
 	// overflow uint on a 32-bit build once scaled to milliwatts.
 	ixsmiMaxMetric = 1e6
+	// The driver names each node after the minor_number ixsmi reports, so the
+	// nodes give a device count even while a query is failing.
+	ixsmiDeviceNodePrefix = "/dev/iluvatar"
 )
 
 // ixsmiFallbackPaths covers installations whose corex bin directory is missing
@@ -65,9 +69,10 @@ type IluvatarManager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// Test hooks: nil means the real ixsmi and the real clock.
-	queryFn func() (map[int]iluvatarSample, error)
-	now     func() time.Time
+	// Test hooks: nil means the real ixsmi, clock and device nodes.
+	queryFn     func() (map[int]iluvatarSample, error)
+	now         func() time.Time
+	nodeCountFn func() int
 }
 
 type IluvatarDevice struct {
@@ -248,6 +253,34 @@ func (m *IluvatarManager) query() (map[int]iluvatarSample, error) {
 	return runIxsmiQuery(ctx, m.binary)
 }
 
+func (m *IluvatarManager) deviceNodeCount() int {
+	if m.nodeCountFn != nil {
+		return m.nodeCountFn()
+	}
+
+	matches, err := filepath.Glob(ixsmiDeviceNodePrefix + "*")
+	if err != nil {
+		return 0
+	}
+	return deviceNodeCountFromPaths(matches)
+}
+
+// deviceNodeCountFromPaths spans the highest minor number present, matching
+// how GetDeviceCount treats sample indices.
+func deviceNodeCountFromPaths(paths []string) int {
+	highest := -1
+	for _, path := range paths {
+		minor, err := strconv.Atoi(strings.TrimPrefix(path, ixsmiDeviceNodePrefix))
+		if err != nil || minor < 0 || minor >= ixsmiMaxDevices {
+			continue
+		}
+		if minor > highest {
+			highest = minor
+		}
+	}
+	return highest + 1
+}
+
 func (m *IluvatarManager) clock() time.Time {
 	if m.now != nil {
 		return m.now()
@@ -294,8 +327,20 @@ func (m *IluvatarManager) Init() error {
 		m.mu.Unlock()
 	}
 
-	_, err := m.snapshot()
-	return err
+	if _, err := m.snapshot(); err != nil {
+		// A query can fail while the driver is still settling after boot, and
+		// Reader decides once whether a node has GPUs without ever revisiting
+		// it. Falling back to the device nodes keeps collection enabled, and
+		// the cached-failure TTL retries the query on the next poll, so the
+		// node starts reporting again as soon as ixsmi recovers.
+		count := m.deviceNodeCount()
+		if count == 0 {
+			return err
+		}
+		log.Warnf("ixsmi query failed during init but %d Iluvatar device nodes are present, "+
+			"retrying on the next poll: %v", count, err)
+	}
+	return nil
 }
 
 func (m *IluvatarManager) Close() error {
@@ -320,6 +365,9 @@ func (m *IluvatarManager) Close() error {
 func (m *IluvatarManager) GetDeviceCount() (int, error) {
 	samples, err := m.snapshot()
 	if err != nil {
+		if count := m.deviceNodeCount(); count > 0 {
+			return count, nil
+		}
 		return 0, err
 	}
 
