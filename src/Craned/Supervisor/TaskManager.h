@@ -77,6 +77,11 @@ class StepInstance {
  public:
   std::shared_ptr<uvw::timer_handle> termination_timer{nullptr};
   std::vector<std::shared_ptr<uvw::timer_handle>> signal_timers;
+  // Wall-clock time when step execution actually started on this node.
+  // Anchoring time_limit to this timestamp preserves the full configured
+  // execution window (excluding scheduling/prolog latency) while keeping
+  // initial timers and live constraint updates on one origin.
+  std::optional<absl::Time> exec_start_time;
   PasswordEntry pwd;
 
   job_id_t job_id{};

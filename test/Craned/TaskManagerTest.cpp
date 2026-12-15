@@ -1049,6 +1049,33 @@ TEST_F(SuspendTimerTest,
   run_case(true);
   run_case(false);
 
+  // When exec_start_time is recorded (actual execution start), a stale
+  // controller start_time (e.g. due to scheduling/prolog latency) must not
+  // steal time_limit budget during subsequent live constraint updates.
+  {
+    const absl::Time exec_start = absl::Now();
+    const int64_t stale_ctld_start_sec = absl::ToUnixSeconds(exec_start) - 5;
+    g_config.StepSpec.mutable_start_time()->set_seconds(stale_ctld_start_sec);
+    g_config.StepSpec.mutable_time_limit()->set_seconds(2);
+    g_config.StepSpec.clear_deadline_time();
+    manager_ = std::make_unique<TaskManager>();
+    ObservedTermination obs;
+    Step().AddTaskInstance(0, std::make_unique<RecordingTask>(&Step(), &obs));
+    Step().exec_start_time = exec_start;
+    Step().GotNewStatus(StepStatus::Starting);
+    Step().GotNewStatus(StepStatus::Running);
+
+    const int64_t far_deadline_sec = absl::ToUnixSeconds(exec_start) + 60;
+    Change(std::nullopt, far_deadline_sec);
+
+    std::unique_lock lock(obs.mu);
+    ASSERT_TRUE(obs.cv.wait_for(lock, 4000ms, [&] { return obs.fired; }));
+    EXPECT_EQ(obs.cause, TaskFinalizeCause::TIMEOUT);
+    EXPECT_GE(obs.observed_at, exec_start + absl::Seconds(2));
+    manager_->Shutdown();
+    manager_.reset();
+  }
+
   g_craned_client->Shutdown();
   g_craned_client = std::move(old_client);
   server->Shutdown();

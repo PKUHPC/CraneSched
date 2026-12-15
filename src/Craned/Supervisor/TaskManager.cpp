@@ -4817,8 +4817,8 @@ void TaskManager::EvCleanChangeStepTimeConstraintQueueCb_() {
     DelSignalTimers_();
     CRANE_TRACE("Delete the old timer.");
 
-    const absl::Time start_time =
-        absl::FromUnixSeconds(step.start_time().seconds());
+    const absl::Time start_time = m_step_.exec_start_time.value_or(
+        absl::FromUnixSeconds(step.start_time().seconds()));
     const absl::Duration new_time_limit =
         absl::Seconds(step.time_limit().seconds());
     const absl::Time time_limit_end_time = start_time + new_time_limit;
@@ -4957,17 +4957,15 @@ void TaskManager::EvGrpcExecuteStepCb_() {
     }
 
     // Add a timer to limit the execution time of a task.
-    // Use the same step start_time origin as live constraint updates so
-    // resending constraints after preparation cannot shift the time_limit
-    // endpoint or flip the winning termination cause.
+    // Anchor time_limit to actual execution start so scheduling/prolog
+    // latency does not shorten tight time_limit jobs (e.g., --time 32s for a
+    // 31s task). Live constraint updates reuse exec_start_time so resending
+    // constraints cannot shift the time_limit endpoint or flip the cause.
     const absl::Time now = absl::Now();
+    m_step_.exec_start_time = now;
     const auto& step = m_step_.GetStep();
-    const absl::Time start_time =
-        step.has_start_time() && step.start_time().seconds() > 0
-            ? absl::FromUnixSeconds(step.start_time().seconds())
-            : now;
     const absl::Time time_limit_end_time =
-        start_time + absl::Seconds(step.time_limit().seconds());
+        now + absl::Seconds(step.time_limit().seconds());
     std::optional<absl::Time> deadline_time;
     if (step.has_deadline_time() &&
         step.deadline_time().seconds() != kJobMaxTimeStampSec) {
