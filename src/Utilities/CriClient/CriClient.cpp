@@ -597,7 +597,7 @@ CraneExpectedRich<api::PodSandboxStatus> CriClient::GetPodSandboxStatus(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   if (!response.has_status()) {
@@ -605,7 +605,7 @@ CraneExpectedRich<api::PodSandboxStatus> CriClient::GetPodSandboxStatus(
         "Empty status returned for pod sandbox '{}'", pod_sandbox_id);
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   return response.status();
@@ -630,7 +630,7 @@ CraneExpectedRich<std::vector<api::PodSandbox>> CriClient::ListPodSandbox()
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   std::vector<api::PodSandbox> sandboxes;
@@ -669,7 +669,7 @@ CraneExpectedRich<std::vector<api::PodSandbox>> CriClient::ListPodSandbox(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   std::vector<api::PodSandbox> sandboxes;

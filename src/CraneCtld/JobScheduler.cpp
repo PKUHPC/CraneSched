@@ -4171,6 +4171,12 @@ CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
     if (step->type == crane::grpc::Interactive &&
         common_step->ia_meta.has_value()) {
       common_step->ia_meta->has_been_cancelled_on_front_end = true;
+      if (terminate_source ==
+          crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT) {
+        // cfored has already cleaned up this session in kCleanData.
+        common_step->ia_meta->cb_step_cancel = nullptr;
+        common_step->ia_meta->cb_step_completed = nullptr;
+      }
     }
     if (step->job != nullptr) {
       if (auto erased = step->job->EraseStep(step->StepId())) {

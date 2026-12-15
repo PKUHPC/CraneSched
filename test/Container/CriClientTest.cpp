@@ -82,10 +82,24 @@ TEST(CriClientTest, EnforcesRuntimeCompatibilityAndTrustedLabels) {
       return grpc::Status::OK;
     }
 
+    grpc::Status PodSandboxStatus(
+        grpc::ServerContext*, const cri::api::PodSandboxStatusRequest*,
+        cri::api::PodSandboxStatusResponse*) override {
+      return pod_status_rpc_status;
+    }
+
+    grpc::Status ListPodSandbox(grpc::ServerContext*,
+                                const cri::api::ListPodSandboxRequest*,
+                                cri::api::ListPodSandboxResponse*) override {
+      return list_pods_rpc_status;
+    }
+
     grpc::Status version_status{grpc::Status::OK};
     std::string runtime_name{"containerd"};
     std::string runtime_version{"2.3.2"};
     grpc::Status status{grpc::Status::OK};
+    grpc::Status pod_status_rpc_status{grpc::Status::OK};
+    grpc::Status list_pods_rpc_status{grpc::Status::OK};
     bool include_linux{true};
     cri::api::CgroupDriver driver{cri::api::CgroupDriver::CGROUPFS};
     std::string pod_sandbox_id{"pod-123"};
@@ -180,6 +194,27 @@ TEST(CriClientTest, EnforcesRuntimeCompatibilityAndTrustedLabels) {
   EXPECT_EQ(service.last_container_config.labels().at(
                 std::string(cri::kCriDefaultLabel)),
             "true");
+
+  service.pod_status_rpc_status = grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                                               "status unavailable {vendor}");
+  auto status_rpc_err = client.GetPodSandboxStatus("pod-123");
+  ASSERT_FALSE(status_rpc_err.has_value());
+  EXPECT_NE(
+      status_rpc_err.error().description().find("status unavailable {vendor}"),
+      std::string::npos);
+
+  service.list_pods_rpc_status =
+      grpc::Status(grpc::StatusCode::UNAVAILABLE, "list unavailable {vendor}");
+  auto list_rpc_err = client.ListPodSandbox();
+  ASSERT_FALSE(list_rpc_err.has_value());
+  EXPECT_NE(
+      list_rpc_err.error().description().find("list unavailable {vendor}"),
+      std::string::npos);
+  auto list_label_rpc_err = client.GetPodSandboxId({{"job_id", "42"}});
+  ASSERT_FALSE(list_label_rpc_err.has_value());
+  EXPECT_NE(list_label_rpc_err.error().description().find(
+                "list unavailable {vendor}"),
+            std::string::npos);
 }
 
 }  // namespace

@@ -3714,13 +3714,30 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
 
   if (m_step_.AllTaskFinished()) {
     m_step_.FinalizeOomStatus();
+    DelTerminationTimer_();
+    DelSignalTimers_();
+    m_step_.StopCforedClient();
+
+    {
+      std::lock_guard<std::mutex> lk(m_daemon_lifecycle_mtx_);
+      if (m_step_.IsDaemon() &&
+          status.final_status_on_termination == StepStatus::Completed &&
+          m_daemon_init_failure_.has_value()) {
+        status.final_status_on_termination = StepStatus::Failed;
+        status.max_exit_code = m_daemon_init_failure_->exit_code;
+        status.final_reason_on_termination = m_daemon_init_failure_->reason;
+      }
+      m_step_.GotNewStatus(StepStatus::Completing);
+      g_craned_client->StepStatusChangeAsync(
+          StepStatus::Completing, status.max_exit_code,
+          status.final_reason_on_termination,
+          status.final_status_on_termination);
+    }
+
     CRANE_DEBUG("[Step #{}.{}] Final result: {} (exit code: {}, reason: {}).",
                 m_step_.job_id, m_step_.step_id,
                 status.final_status_on_termination, status.max_exit_code,
                 status.final_reason_on_termination);
-    DelTerminationTimer_();
-    DelSignalTimers_();
-    m_step_.StopCforedClient();
 
     // End the execute span now that all tasks have finished
     if (m_step_.ExecuteSpan().IsActive()) {
@@ -3740,21 +3757,7 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
       if (status.final_status_on_termination != StepStatus::Completed)
         finish_span.SetStatus(crane::StatusCode::kError, "task_failed");
     }
-    {
-      std::lock_guard<std::mutex> lk(m_daemon_lifecycle_mtx_);
-      if (m_step_.IsDaemon() &&
-          status.final_status_on_termination == StepStatus::Completed &&
-          m_daemon_init_failure_.has_value()) {
-        status.final_status_on_termination = StepStatus::Failed;
-        status.max_exit_code = m_daemon_init_failure_->exit_code;
-        status.final_reason_on_termination = m_daemon_init_failure_->reason;
-      }
-      m_step_.GotNewStatus(StepStatus::Completing);
-      g_craned_client->StepStatusChangeAsync(
-          StepStatus::Completing, status.max_exit_code,
-          status.final_reason_on_termination,
-          status.final_status_on_termination);
-    }
+
     ShutdownSupervisorAsync(status.final_status_on_termination,
                             status.max_exit_code,
                             status.final_reason_on_termination);

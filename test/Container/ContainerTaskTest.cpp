@@ -10,10 +10,12 @@
 #include <sys/stat.h>
 
 #include <array>
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <latch>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <tuple>
@@ -353,8 +355,17 @@ class ContainerTerminationTest : public ::testing::Test {
                                 const cri::api::StopPodSandboxRequest*,
                                 cri::api::StopPodSandboxResponse*) override {
       ++pod_stop_calls;
-      if (on_stop_pod_sandbox) on_stop_pod_sandbox();
+      std::function<void()> hook;
+      {
+        std::lock_guard<std::mutex> lk(hook_mtx_);
+        hook = std::move(on_stop_pod_sandbox_);
+      }
+      if (hook) hook();
       return grpc::Status::OK;
+    }
+    void SetOneShotStopPodSandboxHook(std::function<void()> hook) {
+      std::lock_guard<std::mutex> lk(hook_mtx_);
+      on_stop_pod_sandbox_ = std::move(hook);
     }
     grpc::Status RemovePodSandbox(
         grpc::ServerContext*, const cri::api::RemovePodSandboxRequest* request,
@@ -373,7 +384,8 @@ class ContainerTerminationTest : public ::testing::Test {
     int create_calls{0};
     int pod_stop_calls{0};
     int pod_remove_calls{0};
-    std::function<void()> on_stop_pod_sandbox;
+    std::mutex hook_mtx_;
+    std::function<void()> on_stop_pod_sandbox_;
     bool fail_stop{false};
     bool fail_remove{false};
     bool fail_pod_remove{false};
@@ -1080,14 +1092,22 @@ TEST_F(
     // Deterministic race: ShutdownSupervisor starts Pod teardown first, and
     // FailDaemonInitAsync registers Prolog failure while StopPodSandbox is in
     // flight. ResolveFinishedTask_ must still commit Failed/EC_PROLOG_ERR.
-    std::latch stop_entered(1);
-    std::latch release_stop(1);
-    service_.on_stop_pod_sandbox = [&] {
-      stop_entered.count_down();
-      release_stop.wait();
+    struct StopRaceState {
+      std::latch stop_entered{1};
+      std::latch release_stop{1};
+      std::atomic_bool released{false};
+      void Release() {
+        if (!released.exchange(true)) release_stop.count_down();
+      }
     };
+    auto race = std::make_shared<StopRaceState>();
+    service_.SetOneShotStopPodSandboxHook([race] {
+      race->stop_entered.count_down();
+      race->release_stop.wait();
+    });
     absl::Cleanup clear_stop_hook = [&] {
-      service_.on_stop_pod_sandbox = nullptr;
+      service_.SetOneShotStopPodSandboxHook(nullptr);
+      race->Release();
     };
 
     grpc::Status rpc_status;
@@ -1098,10 +1118,10 @@ TEST_F(
       crane::grpc::supervisor::ShutdownSupervisorReply reply;
       rpc_status = supv_service.ShutdownSupervisor(&rpc_ctx, &req, &reply);
     });
-    stop_entered.wait();
+    race->stop_entered.wait();
     g_task_mgr->FailDaemonInitAsync(ExitCode::EC_PROLOG_ERR,
                                     "Prolog failed status=3:0");
-    release_stop.count_down();
+    race->Release();
     rpc_thread.join();
     ASSERT_TRUE(rpc_status.ok());
     g_task_mgr->Wait();

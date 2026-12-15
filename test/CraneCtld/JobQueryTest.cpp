@@ -1804,6 +1804,8 @@ TEST_F(InteractiveStepCompletionTest,
     disconnected->ntasks_per_node_min = 1;
     disconnected->job = &job;
     disconnected->ia_meta.emplace();
+    disconnected->ia_meta->cb_step_cancel = [](auto const&) {};
+    disconnected->ia_meta->cb_step_completed = [](auto const&) {};
     job.AddStep(std::move(disconnected));
     ASSERT_NE(job.GetStep(disconnected_step_id), nullptr);
     EXPECT_EQ(g_job_scheduler->TerminateRunningStep(
@@ -1819,6 +1821,8 @@ TEST_F(InteractiveStepCompletionTest,
     EXPECT_EQ(pending_step->type, crane::grpc::Interactive);
     ASSERT_TRUE(pending_step->ia_meta.has_value());
     EXPECT_TRUE(pending_step->ia_meta->has_been_cancelled_on_front_end);
+    EXPECT_FALSE(pending_step->ia_meta->cb_step_cancel);
+    EXPECT_FALSE(pending_step->ia_meta->cb_step_completed);
   }
   {
     auto cancelled_container = std::make_unique<CommonStepInCtld>();
