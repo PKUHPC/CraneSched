@@ -171,7 +171,8 @@ python3 "$crane_upgrade_tool" \
 
 脚本会拒绝不完整备份以及最大 ID、下一 ID 不一致的清单。继续前必须看到两条
 `[INFO] Completed: restore ... ID`、`SUCCESS: Job ID counters restored`，以及脚本
-打印的两个下一 ID。
+打印的两个下一 ID。如需手动调用 `ccontrol reset next-job-db-id`，新值应大于历史最大
+`job_db_id` 且不要省略数值参数，详见 [ccontrol 命令手册](../command/ccontrol.md)。
 
 然后启动每个计算节点的 `craned` 和交互前端：
 

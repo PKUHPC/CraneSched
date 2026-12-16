@@ -720,6 +720,8 @@ func executeResetNextJobIdCommand(command *CControlCommand) error {
 	return nil
 }
 
+// Advanced admin command for initial setup or special maintenance; omitting the
+// value defaults to 1. next_job_db_id should not be lowered when job data exists.
 func executeResetNextJobDbIdCommand(command *CControlCommand) error {
 	var value int64 = 1
 	if id := command.GetID(); id != "" {

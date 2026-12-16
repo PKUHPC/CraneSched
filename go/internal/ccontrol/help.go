@@ -41,6 +41,7 @@ ACTIONS:
   release   - Release previously held entities
   create    - Create entities
   delete    - Delete entities
+  reset     - Reset internal counters/state (advanced admin only)
 
 ENTITIES:
   node        - Compute nodes
@@ -146,6 +147,15 @@ COMMANDS:
 
   delete reservation <name>
     Delete an existing reservation.
+
+  reset <target> [<value>]
+    Advanced admin maintenance commands (for initial setup or special recovery):
+      next-job-id [<value>]     Set next job ID (default 1) and reset step ID counters.
+      next-job-db-id [<value>]  Set next job_db_id (default 1). Should not be decreased on clusters
+                                with existing jobs/history; lowering is retained for special maintenance only.
+      next-step-db-id           Reset next step DB ID to 1 and clear per-job step ID counters.
+      partition-acl             Restore partition ACLs to the loaded configuration defaults.
+      job-history               Clear job/step records in EmbeddedDB (does not affect MongoDB).
 
 GLOBAL OPTIONS:
   --help, -h     Display this help message

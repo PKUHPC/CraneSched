@@ -192,7 +192,10 @@ python3 "$crane_upgrade_tool" \
 
 The script rejects incomplete backups and manifests whose maximum and next IDs
 are inconsistent. Continue only after it prints both `[INFO] Completed: restore
-... ID` messages, `SUCCESS: Job ID counters restored`, and both next IDs.
+... ID` messages, `SUCCESS: Job ID counters restored`, and both next IDs. If
+invoking `ccontrol reset next-job-db-id` manually, keep the value above the
+historical maximum `job_db_id` and do not omit the value argument; see
+[ccontrol](../command/ccontrol.md).
 
 Then start `craned` on every compute node and start the interactive frontend:
 

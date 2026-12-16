@@ -57,6 +57,9 @@ class EmbeddedDbClient {
 
   virtual bool Init(std::string const& db_path) = 0;
 
+  // Sets next_job_id and/or next_job_db_id (0 = unchanged; next_job_id > 0 also
+  // resets step counters). Does not check existing jobs; lowering
+  // next_job_db_id is retained only for initial setup or special maintenance.
   virtual bool ResetNextJobId(job_id_t next_job_id, db_id_t next_job_db_id) = 0;
 
   virtual bool ResetNextStepDbId() = 0;
