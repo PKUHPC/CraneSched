@@ -1639,7 +1639,8 @@ class JobScheduler {
 
   CraneExpectedRich<CranedId> ResolveContainerStepTarget_(
       const ContainerStepTargetQuery& query,
-      const std::function<bool(uint32_t, const std::string&)>& has_perm);
+      const std::function<bool(uint32_t, const std::string&)>& has_perm,
+      std::optional<crane::grpc::JobStatus>* current_status = nullptr);
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
   void HandleFailToRecoverRngJob_(job_id_t job_id);

@@ -1107,11 +1107,11 @@ CraneExpectedRich<std::string> CriClient::GetContainerId(
   }
 
   const auto& containers = containers_expt.value();
-  if (containers.size() == 0) {
+  if (containers.empty()) {
     std::string error_msg = "No container found matching labels";
-    CRANE_ERROR("{}", error_msg);
+    CRANE_DEBUG("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY, error_msg));
   }
 
   if (containers.size() > 1) {
@@ -1122,7 +1122,21 @@ CraneExpectedRich<std::string> CriClient::GetContainerId(
         FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
   }
 
-  return containers.front().id();
+  const auto& container = containers.front();
+  if (container.state() == api::CONTAINER_CREATED) {
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
+        std::format("Container '{}' is created but not running yet",
+                    container.id())));
+  }
+  if (container.state() != api::CONTAINER_RUNNING) {
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_CRI_CONTAINER_EXITED,
+        std::format("Container '{}' is no longer running (state: {})",
+                    container.id(), static_cast<int>(container.state()))));
+  }
+
+  return container.id();
 }
 
 }  // namespace cri

@@ -1535,6 +1535,7 @@ message AttachContainerStepReply {
   bool ok = 1;
   RichError status = 2;
   string url = 3;
+  optional JobStatus current_status = 4;
 }
 
 message ExecInContainerStepRequest {
@@ -1869,8 +1870,9 @@ service CraneCtld {
   /* RPCS called from ccon */
 
   // Possible ErrCodes in reply.status.code: ERR_INVALID_PARAM, ERR_NON_EXISTENT,
-  // ERR_CRI_CONTAINER_NOT_READY, ERR_CRI_MULTIPLE_NODES, ERR_PERMISSION_USER,
-  // ERR_RPC_FAILURE, ERR_CRI_GENERIC
+  // ERR_CRI_CONTAINER_NOT_READY, ERR_CRI_CONTAINER_EXITED,
+  // ERR_CRI_MULTIPLE_NODES, ERR_PERMISSION_USER, ERR_RPC_FAILURE,
+  // ERR_CRI_GENERIC
   rpc AttachContainerStep(AttachContainerStepRequest) returns (AttachContainerStepReply);
 
   // Possible ErrCodes in reply.status.code: ERR_INVALID_PARAM, ERR_NON_EXISTENT,

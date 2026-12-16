@@ -1823,6 +1823,21 @@ class AccountMetaWallTimeTest : public ::testing::Test {
     return *g_job_scheduler->m_running_job_map_.at(id);
   }
 
+  static CraneExpectedRich<CranedId> ResolveAttachTarget(
+      const crane::grpc::AttachContainerStepRequest& req,
+      const std::function<bool(uint32_t, const std::string&)>& has_perm,
+      std::optional<crane::grpc::JobStatus>* current_status = nullptr) {
+    return g_job_scheduler->ResolveContainerStepTarget_(
+        {.job_id = req.job_id(),
+         .step_id = req.step_id(),
+         .uid = req.uid(),
+         .node_name = req.node_name(),
+         .is_exec = false,
+         .req_tty = req.tty(),
+         .req_stdin = req.stdin()},
+        has_perm, current_status);
+  }
+
   static CraneExpectedRich<CranedId> ResolveExecTarget(
       const crane::grpc::ExecInContainerStepRequest& req,
       const std::function<bool(uint32_t, const std::string&)>& has_perm) {
@@ -2000,18 +2015,26 @@ TEST_F(AccountMetaWallTimeTest,
 
   InsertRunningJob(10, std::move(job));
 
-  // Attach still rejects stdin/tty when the main container was created without
-  // them.
+  auto allow_perm = [](uint32_t, const std::string&) { return true; };
+  auto deny_perm = [](uint32_t, const std::string&) { return false; };
+
+  // Attach enforces authorization before revealing TTY/STDIN mismatch, and
+  // still rejects stdin/tty for authorized callers when the main container was
+  // created without them.
   crane::grpc::AttachContainerStepRequest attach_req;
   attach_req.set_uid(1000);
   attach_req.set_job_id(10);
   attach_req.set_step_id(1);
   attach_req.set_stdin(true);
   attach_req.set_tty(true);
-  auto attach_reply = g_job_scheduler->AttachContainerStep(attach_req);
-  EXPECT_FALSE(attach_reply.ok());
-  EXPECT_EQ(attach_reply.status().code(), CraneErrCode::ERR_INVALID_PARAM);
-  EXPECT_NE(attach_reply.status().description().find("TTY not enabled"),
+  auto attach_denied = ResolveAttachTarget(attach_req, deny_perm);
+  ASSERT_FALSE(attach_denied.has_value());
+  EXPECT_EQ(attach_denied.error().code(), CraneErrCode::ERR_PERMISSION_USER);
+
+  auto attach_tty = ResolveAttachTarget(attach_req, allow_perm);
+  ASSERT_FALSE(attach_tty.has_value());
+  EXPECT_EQ(attach_tty.error().code(), CraneErrCode::ERR_INVALID_PARAM);
+  EXPECT_NE(attach_tty.error().description().find("TTY not enabled"),
             std::string::npos);
 
   // Exec spawns a new process whose stdin/tty are independent of the main
@@ -2027,8 +2050,6 @@ TEST_F(AccountMetaWallTimeTest,
   exec_req.set_tty(true);
   exec_req.set_stdout(true);
   exec_req.set_stderr(false);
-  auto allow_perm = [](uint32_t, const std::string&) { return true; };
-  auto deny_perm = [](uint32_t, const std::string&) { return false; };
 
   auto resolved = ResolveExecTarget(exec_req, allow_perm);
   ASSERT_TRUE(resolved.has_value());
@@ -2047,6 +2068,143 @@ TEST_F(AccountMetaWallTimeTest,
   EXPECT_NE(multi_node.error().description().find(
                 "Cannot exec in container running on multiple nodes"),
             std::string::npos);
+}
+
+TEST_F(AccountMetaWallTimeTest,
+       ResolveAttachTargetReportsPhaseStatusAndPreservesExecCodes) {
+  auto allow_perm = [](uint32_t, const std::string&) { return true; };
+  auto make_attach_req = [](job_id_t job_id, step_id_t step_id) {
+    crane::grpc::AttachContainerStepRequest req;
+    req.set_uid(1000);
+    req.set_job_id(job_id);
+    req.set_step_id(step_id);
+    return req;
+  };
+  auto make_exec_req = [](job_id_t job_id, step_id_t step_id) {
+    crane::grpc::ExecInContainerStepRequest req;
+    req.set_uid(1000);
+    req.set_job_id(job_id);
+    req.set_step_id(step_id);
+    req.add_command("echo");
+    return req;
+  };
+
+  // Absent job -> ERR_CRI_CONTAINER_EXITED (unset status) for attach,
+  // ERR_INVALID_PARAM unchanged for exec.
+  std::optional<crane::grpc::JobStatus> st;
+  auto missing_attach =
+      ResolveAttachTarget(make_attach_req(999, 1), allow_perm, &st);
+  ASSERT_FALSE(missing_attach.has_value());
+  EXPECT_EQ(missing_attach.error().code(),
+            CraneErrCode::ERR_CRI_CONTAINER_EXITED);
+  EXPECT_FALSE(st.has_value());
+  auto missing_exec = ResolveExecTarget(make_exec_req(999, 1), allow_perm);
+  ASSERT_FALSE(missing_exec.has_value());
+  EXPECT_EQ(missing_exec.error().code(), CraneErrCode::ERR_INVALID_PARAM);
+
+  // Pending job -> ERR_CRI_CONTAINER_NOT_READY with Pending status for
+  // authorized callers, ERR_PERMISSION_USER without leaking status otherwise.
+  auto deny_perm = [](uint32_t, const std::string&) { return false; };
+  auto pend_job = MakeJob(20, absl::Hours(1), cpu_t{1}, 1024);
+  pend_job->type = crane::grpc::JobType::Container;
+  pend_job->SetStatus(crane::grpc::Pending);
+  InsertPendingJob(20, std::move(pend_job));
+  st.reset();
+  auto pend_denied =
+      ResolveAttachTarget(make_attach_req(20, 1), deny_perm, &st);
+  ASSERT_FALSE(pend_denied.has_value());
+  EXPECT_EQ(pend_denied.error().code(), CraneErrCode::ERR_PERMISSION_USER);
+  EXPECT_FALSE(st.has_value());
+  st.reset();
+  auto pend_res = ResolveAttachTarget(make_attach_req(20, 1), allow_perm, &st);
+  ASSERT_FALSE(pend_res.has_value());
+  EXPECT_EQ(pend_res.error().code(), CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
+  ASSERT_TRUE(st.has_value());
+  EXPECT_EQ(*st, crane::grpc::Pending);
+
+  // Configuring job before primary step 1 exists -> NOT_READY + Configuring
+  // for attach, ERR_INVALID_PARAM unchanged for exec.
+  auto cfg_job = MakeJob(21, absl::Hours(1), cpu_t{1}, 1024);
+  cfg_job->type = crane::grpc::JobType::Container;
+  cfg_job->SetStatus(crane::grpc::Configuring);
+  InsertRunningJob(21, std::move(cfg_job));
+  st.reset();
+  auto cfg_res = ResolveAttachTarget(make_attach_req(21, 1), allow_perm, &st);
+  ASSERT_FALSE(cfg_res.has_value());
+  EXPECT_EQ(cfg_res.error().code(), CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
+  ASSERT_TRUE(st.has_value());
+  EXPECT_EQ(*st, crane::grpc::Configuring);
+  auto cfg_exec = ResolveExecTarget(make_exec_req(21, 1), allow_perm);
+  ASSERT_FALSE(cfg_exec.has_value());
+  EXPECT_EQ(cfg_exec.error().code(), CraneErrCode::ERR_INVALID_PARAM);
+
+  // Released primary step with terminal PrimaryStepStatus takes precedence over
+  // Configuring.
+  RunningJob(21).SetPrimaryStepStatus(crane::grpc::Failed);
+  st.reset();
+  auto primary_done =
+      ResolveAttachTarget(make_attach_req(21, 1), allow_perm, &st);
+  ASSERT_FALSE(primary_done.has_value());
+  EXPECT_EQ(primary_done.error().code(),
+            CraneErrCode::ERR_CRI_CONTAINER_EXITED);
+  ASSERT_TRUE(st.has_value());
+  EXPECT_EQ(*st, crane::grpc::Failed);
+
+  // Allocation cleanup (Completing daemon) takes precedence over Configuring
+  // even for non-primary steps.
+  auto cleanup_job = MakeJob(22, absl::Hours(1), cpu_t{1}, 1024);
+  cleanup_job->type = crane::grpc::JobType::Container;
+  cleanup_job->SetStatus(crane::grpc::Configuring);
+  auto daemon = std::make_unique<DaemonStepInCtld>();
+  daemon->SetStatus(crane::grpc::Completing);
+  cleanup_job->SetDaemonStep(std::move(daemon));
+  InsertRunningJob(22, std::move(cleanup_job));
+  for (step_id_t step_id : {kPrimaryStepId, kPrimaryStepId + 1}) {
+    st.reset();
+    auto cleanup_res =
+        ResolveAttachTarget(make_attach_req(22, step_id), allow_perm, &st);
+    ASSERT_FALSE(cleanup_res.has_value());
+    EXPECT_EQ(cleanup_res.error().code(),
+              CraneErrCode::ERR_CRI_CONTAINER_EXITED);
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(*st, crane::grpc::Completing);
+  }
+
+  // Suspended running job -> NOT_READY + Suspended.
+  auto susp_job = MakeJob(23, absl::Hours(1), cpu_t{1}, 1024);
+  susp_job->type = crane::grpc::JobType::Container;
+  susp_job->SetStatus(crane::grpc::Suspended);
+  auto susp_step = std::make_unique<CommonStepInCtld>();
+  susp_step->job_id = 23;
+  susp_step->SetStepId(1);
+  susp_step->type = crane::grpc::JobType::Container;
+  susp_step->SetStatus(crane::grpc::Running);
+  susp_step->SetExecutionNodes({"node0"});
+  auto* ca = susp_step->MutableStepToCtld()->mutable_container_meta();
+  susp_step->container_meta = ContainerMetaInJob(*ca);
+  auto* susp_step_ptr = susp_step.get();
+  susp_job->SetPrimaryStep(std::move(susp_step));
+  InsertRunningJob(23, std::move(susp_job));
+  st.reset();
+  auto susp_res = ResolveAttachTarget(make_attach_req(23, 1), allow_perm, &st);
+  ASSERT_FALSE(susp_res.has_value());
+  EXPECT_EQ(susp_res.error().code(), CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
+  ASSERT_TRUE(st.has_value());
+  EXPECT_EQ(*st, crane::grpc::Suspended);
+
+  // Completing step -> EXITED + Completing for attach, NOT_READY for exec.
+  RunningJob(23).SetStatus(crane::grpc::Running);
+  susp_step_ptr->SetStatus(crane::grpc::Completing);
+  st.reset();
+  auto comp_res = ResolveAttachTarget(make_attach_req(23, 1), allow_perm, &st);
+  ASSERT_FALSE(comp_res.has_value());
+  EXPECT_EQ(comp_res.error().code(), CraneErrCode::ERR_CRI_CONTAINER_EXITED);
+  ASSERT_TRUE(st.has_value());
+  EXPECT_EQ(*st, crane::grpc::Completing);
+  auto comp_exec = ResolveExecTarget(make_exec_req(23, 1), allow_perm);
+  ASSERT_FALSE(comp_exec.has_value());
+  EXPECT_EQ(comp_exec.error().code(),
+            CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
 }
 
 TEST_F(ArrayRequeueCancellationTest,
