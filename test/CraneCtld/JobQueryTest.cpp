@@ -1263,7 +1263,9 @@ class CforedStreamTest : public ::testing::Test {
                         crane::grpc::JobStatus new_status,
                         const std::string& craned_index,
                         const std::string& reason,
-                        const google::protobuf::Timestamp& timestamp) {
+                        const google::protobuf::Timestamp& timestamp,
+                        bool node_launch_fault = false,
+                        std::string node_drain_reason = {}) {
     auto& scheduler = *g_job_scheduler;
     scheduler.m_job_status_change_pending_.push_back(
         {.job_id = job_id,
@@ -1272,8 +1274,35 @@ class CforedStreamTest : public ::testing::Test {
          .new_status = new_status,
          .craned_index = craned_index,
          .reason = reason,
-         .timestamp = timestamp});
+         .timestamp = timestamp,
+         .node_launch_fault = node_launch_fault,
+         .node_drain_reason = std::move(node_drain_reason)});
     ++scheduler.m_job_status_change_queue_size_;
+  }
+
+  void ReportAllocStepsRejected(const CranedId& craned_id,
+                                const crane::grpc::AllocStepsReply& reply,
+                                uint32_t default_exit_code,
+                                const char* default_reason,
+                                const google::protobuf::Timestamp& timestamp) {
+    g_job_scheduler->ReportAllocStepsRejected_(
+        craned_id, reply, default_exit_code, default_reason, timestamp);
+  }
+
+  Ctld::JobInCtld* FindPendingJob(job_id_t job_id) {
+    auto& scheduler = *g_job_scheduler;
+    absl::MutexLock guard(&scheduler.m_pending_job_map_mtx_);
+    auto it = scheduler.m_pending_job_map_.find(job_id);
+    return it == scheduler.m_pending_job_map_.end() ? nullptr
+                                                    : it->second.get();
+  }
+
+  Ctld::JobInCtld* FindRunningJob(job_id_t job_id) {
+    auto& scheduler = *g_job_scheduler;
+    absl::MutexLock guard(&scheduler.m_running_job_map_mtx_);
+    auto it = scheduler.m_running_job_map_.find(job_id);
+    return it == scheduler.m_running_job_map_.end() ? nullptr
+                                                    : it->second.get();
   }
 
   void FlushStatusChanges() { g_job_scheduler->CleanJobStatusChangeQueueCb_(); }
@@ -1466,7 +1495,10 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
   g_config.NodeOrder.clear();
   g_config.CranedIdByAlias.clear();
   g_config.Partitions.clear();
-  for (const char* name : {"node0", "node1", "node2", "node3", "peer"}) {
+  const char* const kTestNodes[] = {"node0", "node1", "node2", "node3",
+                                    "node4", "node5", "node6", "node7",
+                                    "node8", "stale"};
+  for (const char* name : kTestNodes) {
     auto node = std::make_shared<Config::Node>();
     node->cpu = 4;
     node->memory_bytes = 4096ULL * 1024 * 1024;
@@ -1479,7 +1511,7 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
 
   g_meta_container = std::make_unique<CranedMetaContainer>();
   g_meta_container->InitFromConfig(g_config);
-  for (const char* name : {"node0", "node1", "node2", "node3", "peer"}) {
+  for (const char* name : kTestNodes) {
     g_meta_container->CranedUp(name, {});
   }
   g_account_meta_container = std::make_unique<AccountMetaContainer>();
@@ -1489,96 +1521,260 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
   ASSERT_TRUE(g_meta_container->UpdateNodeDrainState(
       "node1", true, "Supervisor launch failed (not ready)"));
 
-  // Use a 2-node completing daemon step (reporting node + "peer") so the
-  // callback exercises the full CleanJobStatusChangeQueueCb_ isolation path
-  // without requiring a live MongoDB server for final job archival.
-  auto install_completing_daemon_job = [&](const std::string& node_name,
-                                           crane::grpc::JobType job_type) {
-    auto job = std::make_unique<JobInCtld>();
-    job->type = job_type;
-    job->SetUsername("u1");
-    job->account = "acct1";
-    job->account_chain = {"acct1", "root"};
-    job->qos = "normal";
-    job->partition_id = "CPU";
-    job->SetTimeLimit(absl::Minutes(5));
-    job->SetCranedIds({node_name, "peer"});
-    job->SetStatus(crane::grpc::Pending);
-    std::vector<JobInCtld*> batch{job.get()};
-    EXPECT_TRUE(
-        g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(batch));
-    const job_id_t job_id = job->JobId();
-    job->SetStatus(crane::grpc::Running);
-    job->SetStartTime(absl::Now());
-    job->SetEndTime(job->StartTime() + job->time_limit);
-    EXPECT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-        0, job->JobDbId(), job->RuntimeAttr()));
+  auto install_single_node_daemon_job =
+      [&](const std::string& node_name, crane::grpc::JobType job_type,
+          crane::grpc::JobStatus daemon_status) {
+        auto job = std::make_unique<JobInCtld>();
+        job->type = job_type;
+        job->SetUsername("u1");
+        job->account = "acct1";
+        job->account_chain = {"acct1", "root"};
+        job->qos = "normal";
+        job->partition_id = "CPU";
+        job->SetTimeLimit(absl::Minutes(5));
+        job->SetCranedIds({node_name});
+        job->SetStatus(crane::grpc::Pending);
+        std::vector<JobInCtld*> batch{job.get()};
+        EXPECT_TRUE(
+            g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(batch));
+        const job_id_t job_id = job->JobId();
+        job->SetStatus(crane::grpc::Running);
+        job->SetStartTime(absl::Now());
+        job->SetEndTime(job->StartTime() + job->time_limit);
+        EXPECT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+            0, job->JobDbId(), job->RuntimeAttr()));
 
-    auto daemon = std::make_unique<DaemonStepInCtld>();
-    daemon->job = job.get();
-    daemon->job_id = job_id;
-    daemon->SetStepId(kDaemonStepId);
-    daemon->SetStepType(crane::grpc::DAEMON);
-    daemon->SetExecutionNodes({node_name, "peer"});
-    daemon->SetRunningNodes({node_name, "peer"});
-    daemon->SetStatus(crane::grpc::Completing);
-    EXPECT_TRUE(g_embedded_db_client->AppendSteps({daemon.get()}));
-    job->SetDaemonStep(std::move(daemon));
+        auto daemon = std::make_unique<DaemonStepInCtld>();
+        daemon->job = job.get();
+        daemon->job_id = job_id;
+        daemon->SetStepId(kDaemonStepId);
+        daemon->SetStepType(crane::grpc::DAEMON);
+        daemon->SetExecutionNodes({node_name});
+        if (daemon_status == crane::grpc::Configuring) {
+          daemon->SetConfiguringNodes({node_name});
+          daemon->SetRunningNodes({node_name});
+        } else {
+          daemon->SetRunningNodes({node_name});
+        }
+        daemon->SetStatus(daemon_status);
+        EXPECT_TRUE(g_embedded_db_client->AppendSteps({daemon.get()}));
+        job->SetDaemonStep(std::move(daemon));
 
-    TrackRunningNodeJob(node_name, job_id);
-    TrackRunningNodeJob("peer", job_id);
-    InstallJob(std::move(job));
-    return job_id;
-  };
-
-  const job_id_t job0 =
-      install_completing_daemon_job("node0", crane::grpc::Batch);
-  const job_id_t job1 =
-      install_completing_daemon_job("node1", crane::grpc::Batch);
-  const job_id_t job2 =
-      install_completing_daemon_job("node2", crane::grpc::Batch);
-  const job_id_t job3 =
-      install_completing_daemon_job("node3", crane::grpc::Container);
+        TrackRunningNodeJob(node_name, job_id);
+        InstallJob(std::move(job));
+        return job_id;
+      };
 
   auto now_ts = google::protobuf::util::TimeUtil::GetCurrentTime();
+
+  // 1. Single-node Batch Step 0 launch failure with explicit node_launch_fault
+  //    must drain node0 BEFORE ResetAndRequeueJobs_ persists and re-inserts the
+  //    job into m_pending_job_map_ with requeue_count == 1.
+  const job_id_t job0 = install_single_node_daemon_job(
+      "node0", crane::grpc::Batch, crane::grpc::Completing);
+  // Pre-drained node1 keeps its original craned-supplied reason.
+  const job_id_t job1 = install_single_node_daemon_job(
+      "node1", crane::grpc::Batch, crane::grpc::Completing);
+  // Single transient NSS failure (EC_SPAWN_FAILED, node_launch_fault=false):
+  // requeues the job WITHOUT draining node2.
+  const job_id_t job2 = install_single_node_daemon_job(
+      "node2", crane::grpc::Batch, crane::grpc::Completing);
+  // Container pod sandbox failure (EC_SPAWN_FAILED, node_launch_fault=false):
+  // does NOT drain node3 and does NOT requeue.
+  const job_id_t job3 = install_single_node_daemon_job(
+      "node3", crane::grpc::Container, crane::grpc::Completing);
+  // Disconnected node4 receives an accepted Step 0 launch fault; drain must
+  // persist across CranedUp reconnect.
+  const job_id_t job4 = install_single_node_daemon_job(
+      "node4", crane::grpc::Batch, crane::grpc::Completing);
+  g_meta_container->CranedDown("node4");
+
+  auto* fault = InjectFault();
+  bool observed_requeue_write = false;
+  bool node0_drained_before_requeue_write = false;
+  fault->before_store = [&] {
+    if (!observed_requeue_write) {
+      auto n0 = g_meta_container->GetCranedMetaPtr("node0");
+      if (n0 && n0->drain) {
+        observed_requeue_write = true;
+        node0_drained_before_requeue_write = true;
+      }
+    }
+  };
+
+  // Stale report from a non-execution node ("stale") against job0 must be
+  // rejected without draining "stale".
+  PushStatusChange(job0, kDaemonStepId, ExitCode::EC_SPAWN_FAILED,
+                   crane::grpc::Failed, "stale", "stale report", now_ts,
+                   /*node_launch_fault=*/true, "Stale node fault");
   PushStatusChange(
       job0, kDaemonStepId, ExitCode::EC_SPAWN_FAILED, crane::grpc::Failed,
-      "node0", "Cannot spawn a new process inside the instance of job", now_ts);
+      "node0", "Cannot spawn a new process inside the instance of job", now_ts,
+      /*node_launch_fault=*/true, "Supervisor launch failed (not ready)");
   PushStatusChange(job1, kDaemonStepId, ExitCode::EC_CGROUP_ERR,
                    crane::grpc::Failed, "node1", "Failed to get cgroup for job",
-                   now_ts);
-  PushStatusChange(job2, kDaemonStepId, ExitCode::EC_EXEC_ERR,
+                   now_ts, /*node_launch_fault=*/true,
+                   "Job cgroup creation failed");
+  PushStatusChange(job2, kDaemonStepId, ExitCode::EC_SPAWN_FAILED,
                    crane::grpc::Failed, "node2",
-                   "Container is not enabled in this craned.", now_ts);
+                   "user lookup NSS error: Input/output error", now_ts,
+                   /*node_launch_fault=*/false);
   PushStatusChange(job3, kDaemonStepId, ExitCode::EC_SPAWN_FAILED,
                    crane::grpc::Failed, "node3",
-                   "RunPodSandbox failed: UNAVAILABLE", now_ts);
+                   "RunPodSandbox failed: UNAVAILABLE", now_ts,
+                   /*node_launch_fault=*/false);
+  PushStatusChange(job4, kDaemonStepId, ExitCode::EC_CGROUP_ERR,
+                   crane::grpc::Failed, "node4", "Step cgroup creation failed",
+                   now_ts, /*node_launch_fault=*/true,
+                   "Step cgroup creation failed");
+  FlushStatusChanges();
+  fault->before_store = nullptr;
+
+  EXPECT_TRUE(node0_drained_before_requeue_write);
+
+  {
+    auto node0 = g_meta_container->GetCranedMetaPtr("node0");
+    ASSERT_TRUE(static_cast<bool>(node0));
+    EXPECT_TRUE(node0->drain);
+    EXPECT_EQ(node0->state_reason, "Supervisor launch failed (not ready)");
+  }
+  EXPECT_EQ(FindRunningJob(job0), nullptr);
+  auto* requeued0 = FindPendingJob(job0);
+  ASSERT_NE(requeued0, nullptr);
+  EXPECT_EQ(requeued0->Status(), crane::grpc::Pending);
+  EXPECT_EQ(requeued0->RequeueCount(), 1);
+
+  {
+    auto node1 = g_meta_container->GetCranedMetaPtr("node1");
+    ASSERT_TRUE(static_cast<bool>(node1));
+    EXPECT_TRUE(node1->drain);
+    EXPECT_EQ(node1->state_reason, "Supervisor launch failed (not ready)");
+  }
+  ASSERT_NE(FindPendingJob(job1), nullptr);
+  EXPECT_EQ(FindPendingJob(job1)->RequeueCount(), 1);
+
+  // Single transient NSS failure requeues without draining node2.
+  {
+    auto node2 = g_meta_container->GetCranedMetaPtr("node2");
+    ASSERT_TRUE(static_cast<bool>(node2));
+    EXPECT_FALSE(node2->drain);
+  }
+  auto* requeued2 = FindPendingJob(job2);
+  ASSERT_NE(requeued2, nullptr);
+  EXPECT_EQ(requeued2->RequeueCount(), 1);
+
+  // Container pod sandbox failure does not drain node3 and does not requeue.
+  {
+    auto node3 = g_meta_container->GetCranedMetaPtr("node3");
+    ASSERT_TRUE(static_cast<bool>(node3));
+    EXPECT_FALSE(node3->drain);
+  }
+  EXPECT_EQ(FindRunningJob(job3), nullptr);
+  EXPECT_EQ(FindPendingJob(job3), nullptr);
+
+  // Stale non-execution sender stays un-drained.
+  {
+    auto stale = g_meta_container->GetCranedMetaPtr("stale");
+    ASSERT_TRUE(static_cast<bool>(stale));
+    EXPECT_FALSE(stale->drain);
+  }
+
+  // Down node4 was drained for fault and stays drained after CranedUp.
+  {
+    auto node4_down = g_meta_container->GetCranedMetaPtr("node4");
+    ASSERT_TRUE(static_cast<bool>(node4_down));
+    EXPECT_FALSE(node4_down->alive);
+    EXPECT_TRUE(node4_down->drain);
+    EXPECT_EQ(node4_down->state_reason, "Step cgroup creation failed");
+  }
+  g_meta_container->CranedUp("node4", {});
+  {
+    auto node4_up = g_meta_container->GetCranedMetaPtr("node4");
+    ASSERT_TRUE(static_cast<bool>(node4_up));
+    EXPECT_TRUE(node4_up->alive);
+    EXPECT_TRUE(node4_up->drain);
+    EXPECT_EQ(node4_up->state_reason, "Step cgroup creation failed");
+  }
+
+  // 2. AllocSteps rejection boundary preserves per-step exit codes and
+  //    node_launch_fault dispositions.
+  const job_id_t job5 = install_single_node_daemon_job(
+      "node5", crane::grpc::Batch, crane::grpc::Configuring);
+  const job_id_t job6 = install_single_node_daemon_job(
+      "node6", crane::grpc::Batch, crane::grpc::Configuring);
+  const job_id_t job7 = install_single_node_daemon_job(
+      "node7", crane::grpc::Batch, crane::grpc::Configuring);
+  const job_id_t job8 = install_single_node_daemon_job(
+      "node8", crane::grpc::Batch, crane::grpc::Configuring);
+
+  auto make_alloc_reply = [](job_id_t jid, uint32_t exit_code,
+                             const std::string& reason, bool node_launch_fault,
+                             const std::string& drain_reason) {
+    crane::grpc::AllocStepsReply reply;
+    (*reply.mutable_failed_job_step_ids_map())[jid].add_steps(kDaemonStepId);
+    auto* f = reply.add_step_failures();
+    f->set_job_id(jid);
+    f->set_step_id(kDaemonStepId);
+    f->set_exit_code(exit_code);
+    f->set_reason(reason);
+    f->set_node_launch_fault(node_launch_fault);
+    if (!drain_reason.empty()) f->set_node_drain_reason(drain_reason);
+    return reply;
+  };
+
+  // Non-NSS authorization rejection -> EC_PERMISSION_DENIED: fails without
+  // requeue and without draining node5.
+  ReportAllocStepsRejected(
+      "node5",
+      make_alloc_reply(job5, ExitCode::EC_PERMISSION_DENIED,
+                       "PRIMARY_GID_NOT_AUTHORIZED", false, ""),
+      ExitCode::EC_RPC_ERR, "AllocStepsRejected", now_ts);
+  // Single transient NSS rejection -> EC_SPAWN_FAILED, node_launch_fault=false:
+  // requeues without draining node6.
+  ReportAllocStepsRejected(
+      "node6",
+      make_alloc_reply(job6, ExitCode::EC_SPAWN_FAILED,
+                       "user lookup NSS error: EIO", false, ""),
+      ExitCode::EC_RPC_ERR, "AllocStepsRejected", now_ts);
+  // Threshold-met NSS rejection -> EC_SPAWN_FAILED, node_launch_fault=true:
+  // drains node7 and requeues job7.
+  ReportAllocStepsRejected(
+      "node7",
+      make_alloc_reply(job7, ExitCode::EC_SPAWN_FAILED,
+                       "getgrouplist failed: EIO", true,
+                       "NSS lookup failed: getgrouplist failed: EIO"),
+      ExitCode::EC_RPC_ERR, "AllocStepsRejected", now_ts);
+  // Legacy craned reply without step_failures falls back to EC_RPC_ERR
+  // (requeues without draining node8).
+  crane::grpc::AllocStepsReply legacy_reply;
+  (*legacy_reply.mutable_failed_job_step_ids_map())[job8].add_steps(
+      kDaemonStepId);
+  ReportAllocStepsRejected("node8", legacy_reply, ExitCode::EC_RPC_ERR,
+                           "AllocStepsRejected", now_ts);
+
   FlushStatusChanges();
 
-  auto node0 = g_meta_container->GetCranedMetaPtr("node0");
-  ASSERT_TRUE(static_cast<bool>(node0));
-  EXPECT_TRUE(node0->drain);
-  EXPECT_NE(node0->state_reason.find("Step 0 launch failed:"),
-            std::string::npos);
+  EXPECT_FALSE(g_meta_container->GetCranedMetaPtr("node5")->drain);
+  EXPECT_EQ(FindRunningJob(job5), nullptr);
+  EXPECT_EQ(FindPendingJob(job5), nullptr);
 
-  auto node1 = g_meta_container->GetCranedMetaPtr("node1");
-  ASSERT_TRUE(static_cast<bool>(node1));
-  EXPECT_TRUE(node1->drain);
-  EXPECT_EQ(node1->state_reason, "Supervisor launch failed (not ready)");
+  EXPECT_FALSE(g_meta_container->GetCranedMetaPtr("node6")->drain);
+  ASSERT_NE(FindPendingJob(job6), nullptr);
+  EXPECT_EQ(FindPendingJob(job6)->RequeueCount(), 1);
 
-  auto node2 = g_meta_container->GetCranedMetaPtr("node2");
-  ASSERT_TRUE(static_cast<bool>(node2));
-  EXPECT_FALSE(node2->drain);
+  {
+    auto node7 = g_meta_container->GetCranedMetaPtr("node7");
+    ASSERT_TRUE(static_cast<bool>(node7));
+    EXPECT_TRUE(node7->drain);
+    EXPECT_EQ(node7->state_reason,
+              "NSS lookup failed: getgrouplist failed: EIO");
+  }
+  ASSERT_NE(FindPendingJob(job7), nullptr);
+  EXPECT_EQ(FindPendingJob(job7)->RequeueCount(), 1);
 
-  // Container pod sandbox failures on Step 0 are not requeueable batch launch
-  // failures and must not trigger controller-side node draining.
-  auto node3 = g_meta_container->GetCranedMetaPtr("node3");
-  ASSERT_TRUE(static_cast<bool>(node3));
-  EXPECT_FALSE(node3->drain);
-
-  auto peer = g_meta_container->GetCranedMetaPtr("peer");
-  ASSERT_TRUE(static_cast<bool>(peer));
-  EXPECT_FALSE(peer->drain);
+  EXPECT_FALSE(g_meta_container->GetCranedMetaPtr("node8")->drain);
+  ASSERT_NE(FindPendingJob(job8), nullptr);
+  EXPECT_EQ(FindPendingJob(job8)->RequeueCount(), 1);
 }
 
 TEST_F(CforedStreamTest, CompletionRetryRequiresDurableCleanup) {

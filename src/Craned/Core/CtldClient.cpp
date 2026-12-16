@@ -1444,6 +1444,11 @@ bool CtldClient::SendStatusChanges_(
     if (status_change.final_status.has_value())
       request.set_final_status(status_change.final_status.value());
     request.set_mpi_failure(status_change.mpi_failure);
+    if (status_change.node_launch_fault) {
+      request.set_node_launch_fault(true);
+      if (!status_change.node_drain_reason.empty())
+        request.set_node_drain_reason(status_change.node_drain_reason);
+    }
 
     const auto rpc_start = std::chrono::steady_clock::now();
     status = m_stub_->StepStatusChange(&context, request, &reply);

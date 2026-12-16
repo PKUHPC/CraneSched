@@ -1377,12 +1377,14 @@ class JobScheduler {
       crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
       google::protobuf::Timestamp timestamp,
       std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
-      bool mpi_failure = false, bool clamp_to_expected_end = false);
+      bool mpi_failure = false, bool clamp_to_expected_end = false,
+      bool node_launch_fault = false, std::string node_drain_reason = {});
 
   void StepCompletingAndStatusChangeAsync(
       job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
       crane::grpc::JobStatus terminal_status, uint32_t exit_code,
-      std::string reason, google::protobuf::Timestamp timestamp);
+      std::string reason, google::protobuf::Timestamp timestamp,
+      bool node_launch_fault = false, std::string node_drain_reason = {});
 
   void TerminateJobsOnCraned(const CranedId& craned_id, uint32_t exit_code);
 
@@ -1711,6 +1713,11 @@ class JobScheduler {
   void HandleExecuteStepsFailure_(
       const CranedId& failed_craned_id,
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps);
+  void ReportAllocStepsRejected_(const CranedId& craned_id,
+                                 const crane::grpc::AllocStepsReply& reply,
+                                 uint32_t default_exit_code,
+                                 const char* default_reason,
+                                 const google::protobuf::Timestamp& timestamp);
   void RetryCompletingSteps_();
 
   CraneErrCode SetHoldForJobInRamAndDb_(job_id_t job_id, bool hold,
@@ -1914,6 +1921,8 @@ class JobScheduler {
     bool mpi_cancel{false};
     bool mpi_failure{false};
     bool clamp_to_expected_end{false};
+    bool node_launch_fault{false};
+    std::string node_drain_reason;
     std::optional<std::pair<crane::grpc::JobStatus, uint32_t>> ApplyTo(
         CommonStepInCtld& step, StepStatusChangeContext& context) const;
   };

@@ -584,7 +584,9 @@ bool MongodbClient::RunRequeueAwareWrite_(
     int32_t requeue_count,
     const mongocxx::client_session::with_transaction_cb& callback) {
   if (requeue_count <= 0) {
-    callback(GetSession_());
+    auto* session = GetSession_();
+    if (!session) return false;
+    callback(session);
     return true;
   }
   return CommitTransaction(callback);
@@ -597,6 +599,7 @@ bool MongodbClient::InsertRecoveredJob(
   const int32_t requeue_count = attr.requeue_count();
 
   try {
+    if (!GetClient_() || !GetSession_()) return false;
     mongocxx::options::bulk_write bulk_options;
     auto exec_upsert = [&](mongocxx::client_session* session) {
       const bool is_latest =
@@ -641,6 +644,7 @@ bool MongodbClient::InsertJob(JobInCtld* job) {
   job_doc.append(kvp("is_latest", true));
 
   try {
+    if (!GetClient_() || !GetSession_()) return false;
     mongocxx::options::bulk_write bulk_options;
     auto exec_upsert = [&](mongocxx::client_session* session) {
       auto bulk =
@@ -669,6 +673,7 @@ bool MongodbClient::InsertJobs(const std::unordered_set<JobInCtld*>& jobs) {
   if (jobs.empty()) return false;
   size_t inserted_count = 0;
   try {
+    if (!GetClient_() || !GetSession_()) return false;
     struct RequeueJobEntry {
       job_id_t job_id;
       int32_t requeue_count;
@@ -1526,6 +1531,7 @@ bool MongodbClient::InsertRecoveredStep(
   };
 
   try {
+    if (!GetClient_() || !GetSession_()) return false;
     mongocxx::options::bulk_write bulk_options;
     auto exec_upsert = [&](mongocxx::client_session* session) {
       const bool is_latest =
@@ -1613,6 +1619,7 @@ bool MongodbClient::InsertSteps(const std::unordered_set<StepInCtld*>& steps) {
   mongocxx::options::bulk_write bulk_options;
 
   try {
+    if (!GetClient_() || !GetSession_()) return false;
     if (!fresh_keys.empty()) {
       auto bulk =
           (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(

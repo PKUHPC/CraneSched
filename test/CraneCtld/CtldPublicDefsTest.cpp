@@ -1765,13 +1765,23 @@ TEST(CtldStepStateMachineTest, DaemonIgnoresCompletingFromNonExecutionNode) {
   Ctld::StepStatusChangeContext context;
   auto* daemon_step = job.DaemonStep();
 
-  auto result =
-      daemon_step->StepStatusChange(crane::grpc::JobStatus::Completing, 0U, "",
-                                    "node-foreign", TimestampAt(512), &context);
+  auto result = daemon_step->StepStatusChange(
+      crane::grpc::JobStatus::Completing, 0U, "", "node-foreign",
+      TimestampAt(512), &context, /*is_synthetic=*/false,
+      /*node_launch_fault=*/true, "Stale foreign launch fault");
   EXPECT_FALSE(result.has_value());
   EXPECT_EQ(daemon_step->Status(), crane::grpc::JobStatus::Running);
   EXPECT_TRUE(context.craned_step_free_map.empty());
   EXPECT_TRUE(context.rn_step_raw_ptrs.empty());
+  EXPECT_TRUE(context.node_launch_fault_drains.empty());
+
+  result = daemon_step->StepStatusChange(
+      crane::grpc::JobStatus::Failed, ExitCode::EC_SPAWN_FAILED,
+      "Stale foreign failure", "node-foreign", TimestampAt(512), &context,
+      /*is_synthetic=*/false, /*node_launch_fault=*/true,
+      "Stale foreign launch fault");
+  EXPECT_FALSE(result.has_value());
+  EXPECT_TRUE(context.node_launch_fault_drains.empty());
 
   daemon_step->StepStatusChange(crane::grpc::JobStatus::Completing, 0U, "",
                                 "node-a", TimestampAt(513), &context);
@@ -1780,6 +1790,22 @@ TEST(CtldStepStateMachineTest, DaemonIgnoresCompletingFromNonExecutionNode) {
   EXPECT_EQ(daemon_step->Status(), crane::grpc::JobStatus::Completing);
   ExpectStepFreeRequested(context, "node-a", kJobId, kDaemonStepId);
   ExpectStepFreeRequested(context, "node-b", kJobId, kDaemonStepId);
+
+  // Finish the step, then verify a late launch-fault report against a finished
+  // step is ignored and records no node drain.
+  daemon_step->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
+                                "node-a", TimestampAt(515), &context);
+  daemon_step->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
+                                "node-b", TimestampAt(516), &context);
+  EXPECT_EQ(daemon_step->Status(), crane::grpc::JobStatus::Completed);
+  EXPECT_TRUE(context.node_launch_fault_drains.empty());
+
+  result = daemon_step->StepStatusChange(
+      crane::grpc::JobStatus::Failed, ExitCode::EC_SPAWN_FAILED, "Late failure",
+      "node-a", TimestampAt(517), &context, /*is_synthetic=*/false,
+      /*node_launch_fault=*/true, "Late launch fault");
+  EXPECT_FALSE(result.has_value());
+  EXPECT_TRUE(context.node_launch_fault_drains.empty());
 }
 
 TEST(CtldStepStateMachineTest, CommonIgnoresStatusFromNonExecutionNode) {

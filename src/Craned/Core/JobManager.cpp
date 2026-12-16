@@ -809,13 +809,28 @@ bool JobManager::FreeJobs(std::set<job_id_t>&& job_ids) {
 
 void JobManager::AllocSteps(std::vector<StepToD>&& steps,
                             crane::grpc::AllocStepsReply* reply) {
-  auto fail_step = [reply](job_id_t job_id, step_id_t step_id) {
+  auto fail_step = [reply](job_id_t job_id, step_id_t step_id,
+                           uint32_t exit_code, std::string reason,
+                           bool node_launch_fault = false,
+                           std::string node_drain_reason = {}) {
     (*reply->mutable_failed_job_step_ids_map())[job_id].add_steps(step_id);
+    auto* failure = reply->add_step_failures();
+    failure->set_job_id(job_id);
+    failure->set_step_id(step_id);
+    failure->set_exit_code(exit_code);
+    failure->set_reason(std::move(reason));
+    failure->set_node_launch_fault(node_launch_fault);
+    if (!node_drain_reason.empty()) {
+      failure->set_node_drain_reason(std::move(node_drain_reason));
+    }
   };
 
   if (m_is_ending_now_.load(std::memory_order_acquire)) {
     CRANE_TRACE("JobManager is ending now, rejecting AllocSteps request.");
-    for (const auto& step : steps) fail_step(step.job_id(), step.step_id());
+    for (const auto& step : steps) {
+      fail_step(step.job_id(), step.step_id(), ExitCode::EC_RPC_ERR,
+                "Craned is shutting down");
+    }
     return;
   }
 
@@ -830,7 +845,8 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
     if (accepted_steps[job_id].contains(step_id)) {
       CRANE_WARN("[Step #{}.{}] Duplicate step in AllocSteps request.", job_id,
                  step_id);
-      fail_step(job_id, step_id);
+      fail_step(job_id, step_id, ExitCode::EC_RPC_ERR,
+                "Duplicate step in AllocSteps request");
       continue;
     }
 
@@ -838,7 +854,8 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
     if (!job_ptr) {
       CRANE_WARN("Try to allocate step for nonexistent job#{}, ignoring it.",
                  step.job_id());
-      fail_step(job_id, step_id);
+      fail_step(job_id, step_id, ExitCode::EC_RPC_ERR,
+                "Job allocation not found on craned");
     } else {
       {
         absl::MutexLock lk(job_ptr->step_map_mtx.get());
@@ -846,7 +863,8 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
           CRANE_WARN(
               "[Step #{}.{}] Try to allocate existing step, ignoring it.",
               job_id, step_id);
-          fail_step(job_id, step_id);
+          fail_step(job_id, step_id, ExitCode::EC_RPC_ERR,
+                    "Step already exists on craned");
           continue;
         }
       }
@@ -864,7 +882,8 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
               "[Step #{}.{}] Container identity validation failed during "
               "allocation: {}",
               job_id, step_id, valid.error());
-          fail_step(job_id, step_id);
+          fail_step(job_id, step_id, ExitCode::EC_PERMISSION_DENIED,
+                    valid.error());
           continue;
         }
       }
@@ -879,9 +898,18 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
             "[Step #{}.{}] Group validation failed during allocation: {}",
             job_id, step_id, resolved.error());
         if (IsNodeNssLookupFailure_(resolved.error())) {
-          RecordNssLookupResult_(false, resolved.error());
+          const bool should_drain =
+              RecordNssLookupResult_(false, resolved.error());
+          std::string drain_reason =
+              should_drain
+                  ? fmt::format("NSS lookup failed: {}", resolved.error())
+                  : std::string{};
+          fail_step(job_id, step_id, ExitCode::EC_SPAWN_FAILED,
+                    resolved.error(), should_drain, std::move(drain_reason));
+        } else {
+          fail_step(job_id, step_id, ExitCode::EC_PERMISSION_DENIED,
+                    resolved.error());
         }
-        fail_step(job_id, step_id);
         continue;
       }
       RecordNssLookupResult_(true, {});
@@ -1247,12 +1275,15 @@ bool JobManager::EvCheckSupervisorRunning_() {
         if (step->pending_terminal_status.has_value() &&
             !step->silent_cleanup) {
           auto& pt = step->pending_terminal_status.value();
-          terminal = StepStatusChangeQueueElem{.job_id = step->job_id,
-                                               .step_id = step->step_id,
-                                               .new_status = pt.final_status,
-                                               .exit_code = pt.exit_code,
-                                               .reason = pt.reason,
-                                               .timestamp = pt.timestamp};
+          terminal = StepStatusChangeQueueElem{
+              .job_id = step->job_id,
+              .step_id = step->step_id,
+              .new_status = pt.final_status,
+              .exit_code = pt.exit_code,
+              .reason = pt.reason,
+              .timestamp = pt.timestamp,
+              .node_launch_fault = pt.node_launch_fault,
+              .node_drain_reason = pt.node_drain_reason};
         }
         daemon_cleanup_requests.emplace_back(
             DaemonCleanupRequest{.job_id = step->job_id,
@@ -1816,7 +1847,9 @@ void JobManager::FreeStepAllocation_(
                                     .new_status = pt.final_status,
                                     .exit_code = pt.exit_code,
                                     .reason = pt.reason,
-                                    .timestamp = pt.timestamp});
+                                    .timestamp = pt.timestamp,
+                                    .node_launch_fault = pt.node_launch_fault,
+                                    .node_drain_reason = pt.node_drain_reason});
     }
     ResolveStepCleanupWaiters_(StepKey{job_id, step_id}, CraneErrCode::SUCCESS);
   }
@@ -1899,27 +1932,26 @@ std::optional<std::string> JobManager::FormatSpawnDrainReason_(
 // compute node regardless of step ID, so craned requests node drain for any
 // step to prevent black-holing subsequent jobs. Automatic batch requeue in
 // CraneCtld remains restricted to Step 0 failures before Step 1 completes.
-bool JobManager::DrainNodeForLaunchFailure_(const std::string& reason) {
+void JobManager::DrainNodeForLaunchFailure_(const std::string& reason) {
   CRANE_ERROR("Node-level step launch failure; requesting node drain: {}.",
               reason);
-  if (!g_ctld_client) return false;
-  if (g_ctld_client->UpdateNodeDrainState(true, reason)) return true;
-  CRANE_ERROR(
-      "Failed to confirm node drain with CraneCtld for launch failure: {}.",
-      reason);
-  return false;
+  if (g_ctld_client) {
+    g_ctld_client->UpdateNodeDrainState(true, reason);
+  }
 }
 
-void JobManager::RecordNssLookupResult_(bool ok, std::string_view reason) {
+bool JobManager::RecordNssLookupResult_(bool ok, std::string_view reason) {
   if (ok) {
     m_consecutive_nss_failures_.store(0, std::memory_order_relaxed);
-    return;
+    return false;
   }
   const uint32_t failures =
       m_consecutive_nss_failures_.fetch_add(1, std::memory_order_relaxed) + 1;
   if (failures >= kConsecutiveNssFailureDrainThreshold) {
     DrainNodeForLaunchFailure_(fmt::format("NSS lookup failed: {}", reason));
+    return true;
   }
+  return false;
 }
 
 void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
@@ -1980,11 +2012,13 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
     } else {
       CRANE_ERROR("Failed to get cgroup for job#{}", job_id);
       step_ptr->err_before_supv_start = true;
-      DrainNodeForLaunchFailure_("Job cgroup creation failed");
+      const std::string drain_reason = "Job cgroup creation failed";
+      DrainNodeForLaunchFailure_(drain_reason);
       SendCompletingAndTerminal_(
           job_id, step_id, crane::grpc::JobStatus::Failed,
           ExitCode::EC_CGROUP_ERR,
-          fmt::format("Failed to get cgroup for job#{} ", job_id));
+          fmt::format("Failed to get cgroup for job#{} ", job_id),
+          /*node_launch_fault=*/true, drain_reason);
       return;
     }
   }
@@ -2005,10 +2039,14 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
       return;
     case StepInstance::PrepareFailureKind::kGroupResolutionFailed:
       if (IsNodeNssLookupFailure_(prepare_reason)) {
-        RecordNssLookupResult_(false, prepare_reason);
-        SendCompletingAndTerminal_(job_id, step_id,
-                                   crane::grpc::JobStatus::Failed,
-                                   ExitCode::EC_SPAWN_FAILED, prepare_reason);
+        const bool should_drain = RecordNssLookupResult_(false, prepare_reason);
+        std::string drain_reason =
+            should_drain ? fmt::format("NSS lookup failed: {}", prepare_reason)
+                         : std::string{};
+        SendCompletingAndTerminal_(
+            job_id, step_id, crane::grpc::JobStatus::Failed,
+            ExitCode::EC_SPAWN_FAILED, prepare_reason,
+            /*node_launch_fault=*/should_drain, std::move(drain_reason));
       } else {
         SendCompletingAndTerminal_(
             job_id, step_id, crane::grpc::JobStatus::Failed,
@@ -2016,8 +2054,9 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
       }
       return;
     case StepInstance::PrepareFailureKind::kCgroupError:
-    case StepInstance::PrepareFailureKind::kNone:
-      DrainNodeForLaunchFailure_("Step cgroup creation failed");
+    case StepInstance::PrepareFailureKind::kNone: {
+      const std::string drain_reason = "Step cgroup creation failed";
+      DrainNodeForLaunchFailure_(drain_reason);
       SendCompletingAndTerminal_(
           job_id, step_id, crane::grpc::JobStatus::Failed,
           ExitCode::EC_CGROUP_ERR,
@@ -2025,8 +2064,10 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
               ? fmt::format(
                     "Cannot create cgroup for the instance of step {}.{}",
                     job_id, step_id)
-              : prepare_reason);
+              : prepare_reason,
+          /*node_launch_fault=*/true, drain_reason);
       return;
+    }
     }
   }
   RecordNssLookupResult_(true, {});
@@ -2043,7 +2084,9 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
     SendCompletingAndTerminal_(
         job_id, step_id, crane::grpc::JobStatus::Failed, spawn_exit_code,
         fmt::format("Cannot spawn a new process inside the instance of job #{}",
-                    job_id));
+                    job_id),
+        /*node_launch_fault=*/drain_reason.has_value(),
+        drain_reason.value_or(""));
   } else {
     // kOk means that SpawnSupervisor_ has successfully forked a child
     // process.
@@ -2072,13 +2115,17 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
           .final_status = status_change.final_status.value(),
           .exit_code = status_change.exit_code,
           .reason = status_change.reason.value_or(""),
-          .timestamp = status_change.timestamp};
+          .timestamp = status_change.timestamp,
+          .node_launch_fault = status_change.node_launch_fault,
+          .node_drain_reason = status_change.node_drain_reason};
     } else if (daemon_terminal) {
       pending_terminal = StepInstance::PendingTerminalStatus{
           .final_status = status_change.new_status,
           .exit_code = status_change.exit_code,
           .reason = status_change.reason.value_or(""),
-          .timestamp = status_change.timestamp};
+          .timestamp = status_change.timestamp,
+          .node_launch_fault = status_change.node_launch_fault,
+          .node_drain_reason = status_change.node_drain_reason};
     }
 
     // Lambda to update step fields once we have the pointer.
@@ -2149,14 +2196,18 @@ void JobManager::ActivateStepStatusChangeAsync_(
     job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus new_status,
     uint32_t exit_code, std::optional<std::string> reason,
     std::optional<crane::grpc::JobStatus> final_status,
-    const google::protobuf::Timestamp& timestamp, bool mpi_failure) {
-  StepStatusChangeQueueElem status_change{.job_id = job_id,
-                                          .step_id = step_id,
-                                          .new_status = new_status,
-                                          .exit_code = exit_code,
-                                          .final_status = final_status,
-                                          .mpi_failure = mpi_failure,
-                                          .timestamp = std::move(timestamp)};
+    const google::protobuf::Timestamp& timestamp, bool mpi_failure,
+    bool node_launch_fault, std::string node_drain_reason) {
+  StepStatusChangeQueueElem status_change{
+      .job_id = job_id,
+      .step_id = step_id,
+      .new_status = new_status,
+      .exit_code = exit_code,
+      .final_status = final_status,
+      .mpi_failure = mpi_failure,
+      .timestamp = std::move(timestamp),
+      .node_launch_fault = node_launch_fault,
+      .node_drain_reason = std::move(node_drain_reason)};
   if (reason.has_value()) status_change.reason = std::move(reason);
 
   m_step_status_change_queue_.enqueue(std::move(status_change));
@@ -2165,14 +2216,19 @@ void JobManager::ActivateStepStatusChangeAsync_(
 
 void JobManager::SendCompletingAndTerminal_(
     job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus terminal_status,
-    uint32_t exit_code, std::string reason) {
+    uint32_t exit_code, std::string reason, bool node_launch_fault,
+    std::string node_drain_reason) {
   auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
   // Completing (drives AllNodesCompleting → FreeSteps)
   ActivateStepStatusChangeAsync_(job_id, step_id, StepStatus::Completing,
-                                 exit_code, reason, terminal_status, now);
+                                 exit_code, reason, terminal_status, now,
+                                 /*mpi_failure=*/false, node_launch_fault,
+                                 node_drain_reason);
   // Terminal (drives AllNodesFinished → release/FreeJobs)
   ActivateStepStatusChangeAsync_(job_id, step_id, terminal_status, exit_code,
-                                 std::move(reason), std::nullopt, now);
+                                 std::move(reason), std::nullopt, now,
+                                 /*mpi_failure=*/false, node_launch_fault,
+                                 std::move(node_drain_reason));
 }
 
 /**

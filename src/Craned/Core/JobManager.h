@@ -174,7 +174,9 @@ class JobManager {
   // drive both AllNodesCompleting and AllNodesFinished on CraneCtld.
   void SendCompletingAndTerminal_(job_id_t job_id, step_id_t step_id,
                                   crane::grpc::JobStatus terminal_status,
-                                  uint32_t exit_code, std::string reason);
+                                  uint32_t exit_code, std::string reason,
+                                  bool node_launch_fault = false,
+                                  std::string node_drain_reason = {});
 
   void StepStatusChangeAsync(job_id_t job_id, step_id_t step_id,
                              crane::grpc::JobStatus new_status,
@@ -258,8 +260,8 @@ class JobManager {
   static bool IsNodeNssLookupFailure_(std::string_view reason);
   static std::optional<std::string> FormatSpawnDrainReason_(
       StepInstance::SpawnFailureKind kind);
-  bool DrainNodeForLaunchFailure_(const std::string& reason);
-  void RecordNssLookupResult_(bool ok, std::string_view reason);
+  void DrainNodeForLaunchFailure_(const std::string& reason);
+  bool RecordNssLookupResult_(bool ok, std::string_view reason);
 
   /**
    * Inform CraneCtld of the status change of a job.
@@ -274,7 +276,8 @@ class JobManager {
       job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus new_status,
       uint32_t exit_code, std::optional<std::string> reason,
       std::optional<crane::grpc::JobStatus> final_status,
-      const google::protobuf::Timestamp& timestamp, bool mpi_failure = false);
+      const google::protobuf::Timestamp& timestamp, bool mpi_failure = false,
+      bool node_launch_fault = false, std::string node_drain_reason = {});
 
   // Contains all the jobs that are running on this Craned node.
   JobMap m_job_map_;

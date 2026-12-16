@@ -72,6 +72,8 @@ struct StepInstance {
     uint32_t exit_code;
     std::string reason;
     google::protobuf::Timestamp timestamp;
+    bool node_launch_fault{false};
+    std::string node_drain_reason;
   };
   std::optional<PendingTerminalStatus> pending_terminal_status;
 
