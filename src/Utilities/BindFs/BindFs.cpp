@@ -103,6 +103,28 @@ std::string IdMappedBindFs::GetHashedMountPoint_() noexcept {
   return std::format("{:016x}", h);  // 16 hex chars, lowercase
 }
 
+std::vector<std::string> IdMappedBindFs::BuildMountArgs(
+    const std::filesystem::path& bindfs_bin,
+    const std::filesystem::path& source, const std::filesystem::path& target,
+    uid_t uid_offset, gid_t gid_offset, const std::string& user, uid_t kuid,
+    const std::string& group, gid_t kgid) {
+  return {
+      bindfs_bin.string(),
+      std::format("--uid-offset={}", uid_offset),
+      std::format("--gid-offset={}", gid_offset),
+      std::format("--create-for-user={}",
+                  user.empty() ? std::to_string(kuid) : user),
+      std::format("--create-for-group={}",
+                  group.empty() ? std::to_string(kgid) : group),
+      "--chown-ignore",
+      "--chgrp-ignore",
+      "-o",
+      "allow_other",
+      source.string(),
+      target.string(),
+  };
+}
+
 std::expected<int, std::string> IdMappedBindFs::Mount_() noexcept {
   /*
  bindfs \
@@ -110,30 +132,18 @@ std::expected<int, std::string> IdMappedBindFs::Mount_() noexcept {
    --gid-offset=523288 \
    --create-for-user=leo \
    --create-for-group=leo \
+   --chown-ignore \
+   --chgrp-ignore \
    -o allow_other \
    /home/leo/test /mnt/test
  */
-  std::string uid_offset = std::format("--uid-offset={}", m_uid_offset_);
-  std::string gid_offset = std::format("--gid-offset={}", m_gid_offset_);
-  std::string user_opt =
-      std::format("--create-for-user={}",
-                  m_user_.empty() ? std::to_string(m_kuid_) : m_user_);
-  std::string group_opt =
-      std::format("--create-for-group={}",
-                  m_group_.empty() ? std::to_string(m_kgid_) : m_group_);
-
-  // clang-format off
-  std::vector<const char*> args{
-    m_bindfs_bin_.c_str(),
-    uid_offset.c_str(),
-    gid_offset.c_str(),
-    user_opt.c_str(),
-    group_opt.c_str(),
-    "-o", "allow_other",
-    m_source_.c_str(),  m_target_.c_str(),
-    nullptr,
-  };
-  // clang-format on
+  const auto arg_storage =
+      BuildMountArgs(m_bindfs_bin_, m_source_, m_target_, m_uid_offset_,
+                     m_gid_offset_, m_user_, m_kuid_, m_group_, m_kgid_);
+  std::vector<const char*> args;
+  args.reserve(arg_storage.size() + 1);
+  for (const auto& arg : arg_storage) args.push_back(arg.c_str());
+  args.push_back(nullptr);
 
   subprocess_s subprocess{};
   int result = subprocess_create(args.data(), 0, &subprocess);
