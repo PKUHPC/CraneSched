@@ -2632,7 +2632,6 @@ void JobInCtld::SetFieldsByRuntimeAttrOfJob(
         absl::Seconds(dur.seconds()) + absl::Nanoseconds(dur.nanos());
     accumulated_suspended_duration =
         parsed > absl::ZeroDuration() ? parsed : absl::ZeroDuration();
-    legacy_time_constraints_need_resync = false;
   } else {
     // Recover a lower bound for prior suspension time from legacy records
     // before any deadline-clipped write overwrites end_time.
@@ -2642,8 +2641,12 @@ void JobInCtld::SetFieldsByRuntimeAttrOfJob(
       if (inferred < absl::ZeroDuration()) inferred = absl::ZeroDuration();
     }
     accumulated_suspended_duration = inferred;
-    legacy_time_constraints_need_resync = true;
   }
+  // A recovered running/suspended job may have had an unacknowledged
+  // time-constraint update (or a pre-upgrade clipped node limit) before
+  // restart, so force a full constraint sync on its next edit.
+  legacy_time_constraints_need_resync =
+      (status != crane::grpc::JobStatus::Pending);
 }
 
 void JobInCtld::SetFieldsOfJobInfo(crane::grpc::JobInfo* job_info) const {

@@ -2178,6 +2178,9 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
     crane::grpc::JobToCtld submission;
     submission.set_uid(1001);
     submission.set_type(crane::grpc::Batch);
+    submission.set_account("acct1");
+    submission.set_qos("normal");
+    submission.set_partition_name("batch");
     submission.mutable_time_limit()->set_seconds(time_limit_sec);
     if (deadline_time) {
       submission.mutable_deadline_time()->set_seconds(
@@ -2200,6 +2203,20 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
         g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
     auto* raw = job.get();
     g_job_scheduler->m_running_job_map_.emplace(raw->JobId(), std::move(job));
+    return raw;
+  }
+
+  JobInCtld* ReloadRunningJobFromDb(job_id_t job_id, job_db_id_t job_db_id) {
+    crane::grpc::JobInEmbeddedDb persisted;
+    EXPECT_TRUE(
+        g_embedded_db_client->FetchJobDataInDb(0, job_db_id, &persisted));
+    EXPECT_TRUE(persisted.runtime_attr().has_accumulated_suspended_duration());
+    auto reloaded = std::make_unique<JobInCtld>();
+    reloaded->SetFieldsByJobToCtld(persisted.job_to_ctld());
+    reloaded->SetFieldsByRuntimeAttrOfJob(persisted.runtime_attr());
+    reloaded->account_chain = {"acct1", "root"};
+    auto* raw = reloaded.get();
+    g_job_scheduler->m_running_job_map_[job_id] = std::move(reloaded);
     return raw;
   }
 
@@ -2315,12 +2332,13 @@ TEST_F(RunningDeadlineUpdateTest,
   const absl::Duration suspended = job->AccumulatedSuspendedDuration();
   fake_craned_.ClearRequests();
 
-  // Verify RuntimeAttr round-trip preserves accumulated_suspended_duration.
+  // Verify RuntimeAttr round-trip preserves accumulated_suspended_duration and
+  // arms full constraint resync for recovered running jobs.
   JobInCtld recovered;
   recovered.SetFieldsByJobToCtld(job->JobToCtld());
   recovered.SetFieldsByRuntimeAttrOfJob(job->RuntimeAttr());
   EXPECT_EQ(recovered.AccumulatedSuspendedDuration(), suspended);
-  EXPECT_FALSE(recovered.NeedsLegacyTimeConstraintResync());
+  EXPECT_TRUE(recovered.NeedsLegacyTimeConstraintResync());
 
   // Place a future reservation on n1 starting at start + 35s (after
   // un-suspended start + 30s, but before the node's resumed time_limit endpoint
@@ -2507,27 +2525,36 @@ TEST_F(RunningDeadlineUpdateTest,
        ResendsUnacknowledgedTimeLimitOnSubsequentDeadlineEdit) {
   const absl::Time start = absl::Now() - absl::Seconds(5);
   JobInCtld* job = InstallRunningJob(start, 30, std::nullopt);
+  const job_id_t job_id = job->JobId();
+  const job_db_id_t job_db_id = job->JobDbId();
   EXPECT_FALSE(job->NeedsLegacyTimeConstraintResync());
 
   // 1. Time-limit increase commits on the controller, but the node RPC fails.
   fake_craned_.FailNextChange();
-  auto err =
-      g_job_scheduler->ChangeJobTimeConstraint(job->JobId(), 60, std::nullopt);
+  auto err = g_job_scheduler->ChangeJobTimeConstraint(job_id, 60, std::nullopt);
   EXPECT_NE(err.code(), CraneErrCode::SUCCESS);
   EXPECT_EQ(job->time_limit, absl::Seconds(60));
   EXPECT_TRUE(job->NeedsLegacyTimeConstraintResync());
   fake_craned_.ClearRequests();
 
-  // 2. A subsequent deadline-only edit resends both the unacknowledged 60s
+  // 2. Simulate a cranectld restart by reloading the job from its persisted
+  //    checkpoint before the next edit. Even though the checkpoint already
+  //    carries accumulated_suspended_duration, recovery must keep the running
+  //    job armed for a full sync so the unacknowledged 60s limit is not lost.
+  job = ReloadRunningJobFromDb(job_id, job_db_id);
+  ASSERT_EQ(job->time_limit, absl::Seconds(60));
+  EXPECT_TRUE(job->NeedsLegacyTimeConstraintResync());
+
+  // 3. A subsequent deadline-only edit resends both the unacknowledged 60s
   //    time limit and the new deadline, then clears pending resync on success.
   err = g_job_scheduler->ChangeJobTimeConstraint(
-      job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 45);
+      job_id, std::nullopt, absl::ToUnixSeconds(start) + 50);
   ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
   EXPECT_FALSE(job->NeedsLegacyTimeConstraintResync());
 
-  // 3. Once acknowledged, a later deadline-only edit omits time_limit_seconds.
+  // 4. Once acknowledged, a later deadline-only edit omits time_limit_seconds.
   err = g_job_scheduler->ChangeJobTimeConstraint(
-      job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 50);
+      job_id, std::nullopt, absl::ToUnixSeconds(start) + 55);
   ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
 
   const auto requests = fake_craned_.Requests();
@@ -2535,9 +2562,9 @@ TEST_F(RunningDeadlineUpdateTest,
   ASSERT_TRUE(requests[0].has_time_limit_seconds());
   EXPECT_EQ(requests[0].time_limit_seconds(), 60);
   ASSERT_TRUE(requests[0].has_deadline_time());
-  EXPECT_EQ(requests[0].deadline_time(), absl::ToUnixSeconds(start) + 45);
+  EXPECT_EQ(requests[0].deadline_time(), absl::ToUnixSeconds(start) + 50);
   EXPECT_FALSE(requests[1].has_time_limit_seconds());
   ASSERT_TRUE(requests[1].has_deadline_time());
-  EXPECT_EQ(requests[1].deadline_time(), absl::ToUnixSeconds(start) + 50);
+  EXPECT_EQ(requests[1].deadline_time(), absl::ToUnixSeconds(start) + 55);
 }
 }  // namespace Ctld

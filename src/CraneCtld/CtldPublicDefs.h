@@ -1178,9 +1178,11 @@ struct JobInCtld {
   // Cumulative duration spent suspended across prior resume cycles, preserved
   // independently of any deadline-clipped end_time.
   absl::Duration accumulated_suspended_duration{absl::ZeroDuration()};
-  // True when recovered from a legacy RuntimeAttr without
-  // accumulated_suspended_duration, where a pre-upgrade controller may have
-  // clipped the node-side time_limit to an earlier deadline.
+  // True when a running/suspended job may have diverged from node-side time
+  // constraints (e.g., after an unacknowledged time-constraint RPC failure,
+  // controller restart recovery, or recovery from a legacy pre-upgrade
+  // RuntimeAttr where node-side time_limit may have been clipped). Forces the
+  // next edit to resend both authoritative constraints until acknowledged.
   bool legacy_time_constraints_need_resync{false};
 
   bool array_parent_started{false};
