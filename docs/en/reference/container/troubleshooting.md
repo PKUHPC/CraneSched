@@ -225,6 +225,27 @@ User namespace mapping failure prevents container user from accessing mounted ho
 
 ---
 
+### UserNS Startup Fails: overlayfs Does Not Support ID-Mapped Mounts
+
+**Symptom**
+
+A container job submitted with `--userns` (Fake Root) fails to start, and node `containerd` or `csupervisor` logs report:
+
+```text
+snapshotter "overlayfs" doesn't support idmap mounts on this host, configure `slow_chown` to allow a slower and expensive fallback
+```
+
+**Possible Cause**
+
+The compute node's host kernel does not support `overlayfs` ID Mapped Mounts (for example, RHEL/Rocky Linux 9.3 default `5.14` kernels, older than upstream Linux 5.19). Note that this affects the container image rootfs layer and is separate from `BindFs`, which handles mounted host volume directories.
+
+**Solutions**
+
+1. Temporary workaround: disable user namespaces with `--userns=false` (or `cbatch --pod --pod-userns=false`).
+2. Administrator fix: upgrade the node kernel to a version supporting `overlayfs` ID Mapped Mounts, or enable `slow_chown = true` in containerd as documented in [Container Deployment - Containerd OverlayFS (slow_chown)](../../deployment/container.md#containerd-overlayfs-slow_chown).
+
+---
+
 ### GPU Device Unavailable
 
 **Symptom**
