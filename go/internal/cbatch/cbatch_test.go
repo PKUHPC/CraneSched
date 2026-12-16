@@ -1,7 +1,7 @@
 package cbatch
 
 import (
-	"io"
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,23 +153,26 @@ func TestBuildCbatchJobMailOptions(t *testing.T) {
 		flags        []string
 		wantMailType string
 		wantMailUser string
-		wantNoStderr bool
+		wantStderr   string
 		wantError    string
 	}{
 		{name: "time_limit_normalized_unpaired", flags: []string{"--mail-type=time_limit,end"}, wantMailType: "TIMELIMIT,END"},
+		{name: "time_limit_90_emits_warning", directive: "#CBATCH --mail-type=TIME_LIMIT_90\n", wantMailType: "TIMELIMIT", wantStderr: "Warning: --mail-type=TIME_LIMIT_90"},
 		{name: "user_only", flags: []string{"--mail-user=u@pku.edu.cn,alice"}, wantMailUser: "u@pku.edu.cn,alice"},
-		{name: "cli_overrides_script_mail_type", directive: "#CBATCH --mail-type=TIME_LIMIT_90\n", flags: []string{"--mail-type=END"}, wantMailType: "END", wantNoStderr: true},
+		{name: "cli_overrides_script_mail_type", directive: "#CBATCH --mail-type=TIME_LIMIT_90\n", flags: []string{"--mail-type=END"}, wantMailType: "END"},
 		{name: "cli_mail_type_preserves_script_mail_user", directive: "#CBATCH --mail-user=team@pku.edu.cn\n", flags: []string{"--mail-type=END"}, wantMailType: "END", wantMailUser: "team@pku.edu.cn"},
 		{name: "cli_mail_user_preserves_script_mail_type", directive: "#CBATCH --mail-type=BEGIN\n", flags: []string{"--mail-user=team@pku.edu.cn"}, wantMailType: "BEGIN", wantMailUser: "team@pku.edu.cn"},
 		{name: "strict_rejects_none_with_bogus", flags: []string{"--mail-type=NONE,BOGUS"}, wantError: "invalid --mail-type"},
 		{name: "explicit_empty_mail_type_rejected", flags: []string{"--mail-type="}, wantError: "invalid --mail-type"},
 		{name: "explicit_empty_mail_user_does_not_keep_script_user", directive: "#CBATCH --mail-user=team@pku.edu.cn\n", flags: []string{"--mail-user="}, wantError: "invalid --mail-user"},
 		{name: "script_empty_mail_type_rejected", directive: "#CBATCH --mail-type=\n", wantError: "invalid --mail-type"},
-		{name: "cli_null_mail_clears_script_mail_without_warning", directive: "#CBATCH --mail-type=TIME_LIMIT_90\n", flags: []string{`--extra-attr={"mail":null}`}, wantNoStderr: true},
+		{name: "cli_null_mail_clears_script_mail_without_warning", directive: "#CBATCH --mail-type=TIME_LIMIT_90\n", flags: []string{`--extra-attr={"mail":null}`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			FlagMailType, FlagMailUser, FlagExtraAttr = "", "", ""
+			var stderr bytes.Buffer
 			cmd := &cobra.Command{}
+			cmd.SetErr(&stderr)
 			cmd.Flags().StringVar(&FlagMailType, "mail-type", "", "")
 			cmd.Flags().StringVar(&FlagMailUser, "mail-user", "", "")
 			cmd.Flags().StringVar(&FlagExtraAttr, "extra-attr", "", "")
@@ -180,28 +183,7 @@ func TestBuildCbatchJobMailOptions(t *testing.T) {
 			if err := os.WriteFile(script, []byte("#!/bin/sh\n"+tc.directive+"true\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			var (
-				stderrBytes []byte
-				rPipe       *os.File
-				wPipe       *os.File
-				origStderr  *os.File
-			)
-			if tc.wantNoStderr {
-				var pipeErr error
-				rPipe, wPipe, pipeErr = os.Pipe()
-				if pipeErr != nil {
-					t.Fatal(pipeErr)
-				}
-				origStderr = os.Stderr
-				os.Stderr = wPipe
-			}
 			job, err := BuildCbatchJob(cmd, []string{script}, &util.Config{})
-			if tc.wantNoStderr {
-				_ = wPipe.Close()
-				os.Stderr = origStderr
-				stderrBytes, _ = io.ReadAll(rPipe)
-				_ = rPipe.Close()
-			}
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("got error %v, want %q", err, tc.wantError)
@@ -211,8 +193,11 @@ func TestBuildCbatchJobMailOptions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.wantNoStderr && len(stderrBytes) != 0 {
-				t.Fatalf("expected no stale mail warning, got stderr=%q", string(stderrBytes))
+			if tc.wantStderr == "" && stderr.Len() != 0 {
+				t.Fatalf("unexpected stderr=%q", stderr.String())
+			}
+			if tc.wantStderr != "" && !strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Fatalf("stderr=%q missing %q", stderr.String(), tc.wantStderr)
 			}
 			if got := gjson.Get(job.ExtraAttr, "mail.type").String(); got != tc.wantMailType {
 				t.Errorf("mail.type = %q, want %q", got, tc.wantMailType)

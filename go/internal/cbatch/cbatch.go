@@ -364,7 +364,7 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 			rawMailType = util.EffectiveMailType(structExtraFromScript.MailType, structExtraFromScript.ExtraAttr)
 		}
 	}
-	util.WarnMailType(os.Stderr, "Warning: ", rawMailType)
+	util.WarnMailType(cmd.ErrOrStderr(), "Warning: ", rawMailType)
 
 	return job, nil
 }

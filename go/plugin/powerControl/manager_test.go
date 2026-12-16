@@ -224,6 +224,10 @@ func TestPowerControlNotificationsPreserveCommitOrder(t *testing.T) {
 	firstActiveEntered := make(chan struct{})
 	releaseFirstActive := make(chan struct{})
 	var blockedOnce sync.Once
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseFirstActive) })
+	}
 	client.mu.Lock()
 	client.onPowerState = func(req *protos.PowerStateChangeRequest) error {
 		if req.GetState() == protos.CranedPowerState_CRANE_POWER_ACTIVE {
@@ -237,27 +241,38 @@ func TestPowerControlNotificationsPreserveCommitOrder(t *testing.T) {
 	client.mu.Unlock()
 
 	var wg sync.WaitGroup
-	wg.Add(3)
+	t.Cleanup(func() {
+		release()
+		wg.Wait()
+	})
+
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		pm.SyncJobNodes("1", []string{"n1"})
 	}()
-	<-firstActiveEntered
+	select {
+	case <-firstActiveEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first Active PowerStateChange RPC")
+	}
 
 	// While the first Active RPC is blocked, commit Idle then Active in memory.
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		pm.RemoveJobFromAllNodes("1")
 	}()
 	waitForNodeState(t, pm, "n1", Idle)
 
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		pm.SyncJobNodes("2", []string{"n1"})
 	}()
 	waitForNodeState(t, pm, "n1", Active)
 
-	close(releaseFirstActive)
+	release()
 	wg.Wait()
 
 	want := []protos.CranedPowerState{
