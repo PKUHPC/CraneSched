@@ -6350,16 +6350,14 @@ void JobScheduler::JobStatusChangeAsyncCb_() {
 
 std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
 JobScheduler::JobStatusChangeArg::ApplyTo(
-    CommonStepInCtld& step, StepStatusChangeContext& context,
-    const google::protobuf::Timestamp* effective_timestamp) const {
+    CommonStepInCtld& step, StepStatusChangeContext& context) const {
   if (mpi_cancel) {
     if (step.RecordMpiCancellation()) context.rn_step_raw_ptrs.insert(&step);
     return std::nullopt;
   }
-  return step.StepStatusChange(
-      new_status, exit_code, reason, craned_index,
-      effective_timestamp != nullptr ? *effective_timestamp : timestamp,
-      &context, final_status, mpi_failure, clamp_to_expected_end);
+  return step.StepStatusChange(new_status, exit_code, reason, craned_index,
+                               timestamp, &context, final_status, mpi_failure,
+                               clamp_to_expected_end);
 }
 
 void JobScheduler::CleanJobStatusChangeQueueCb_() {
@@ -6429,14 +6427,14 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     LockGuard running_guard(&m_running_job_map_mtx_);
     LockGuard indexes_guard(&m_job_indexes_mtx_);
 
-    for (const auto& arg : args) {
+    for (auto& arg : args) {
       const job_id_t job_id = arg.job_id;
       const step_id_t step_id = arg.step_id;
       const uint32_t exit_code = arg.exit_code;
       const auto new_status = arg.new_status;
       const CranedId& craned_index = arg.craned_index;
       const std::string& reason = arg.reason;
-      const google::protobuf::Timestamp& timestamp = arg.timestamp;
+      auto& timestamp = arg.timestamp;
       if (new_status == crane::grpc::JobStatus::Running) {
         ++running_transition_count;
       }
@@ -6454,7 +6452,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
 
       std::unique_ptr<JobInCtld>& job = iter->second;
 
-      google::protobuf::Timestamp effective_timestamp = timestamp;
       if (arg.clamp_to_expected_end) {
         const absl::Time event_time =
             absl::FromUnixSeconds(timestamp.seconds()) +
@@ -6474,8 +6471,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         }
         if (synthetic_bound > absl::UnixEpoch() &&
             event_time > synthetic_bound) {
-          effective_timestamp.set_seconds(ToUnixSeconds(synthetic_bound));
-          effective_timestamp.set_nanos(0);
+          timestamp.set_seconds(ToUnixSeconds(synthetic_bound));
+          timestamp.set_nanos(0);
           CRANE_DEBUG(
               "[Job #{}] Clamping synthetic step {}.{} timestamp {} to "
               "expected bound {}.",
@@ -6499,8 +6496,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
             job->JobId(), step_id, new_status);
         auto* step = job->DaemonStep();
         job_finished_status = step->StepStatusChange(
-            new_status, exit_code, reason, craned_index, effective_timestamp,
-            &context, arg.clamp_to_expected_end);
+            new_status, exit_code, reason, craned_index, timestamp, &context,
+            arg.clamp_to_expected_end);
       } else {
         CommonStepInCtld* step = job->GetStep(step_id);
         if (step == nullptr) {
@@ -6512,7 +6509,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
           continue;
         }
 
-        job_finished_status = arg.ApplyTo(*step, context, &effective_timestamp);
+        job_finished_status = arg.ApplyTo(*step, context);
       }
 
       if (job_finished_status.has_value()) {
@@ -6537,8 +6534,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         const absl::Time end_time =
             job->LastStepEndTime() != absl::InfinitePast()
                 ? job->LastStepEndTime()
-                : absl::FromUnixSeconds(effective_timestamp.seconds()) +
-                      absl::Nanoseconds(effective_timestamp.nanos());
+                : absl::FromUnixSeconds(timestamp.seconds()) +
+                      absl::Nanoseconds(timestamp.nanos());
         job->SetEndTime(end_time);
 
         for (const auto& craned_id : job->CranedIds()) {

@@ -1915,8 +1915,7 @@ class JobScheduler {
     bool mpi_failure{false};
     bool clamp_to_expected_end{false};
     std::optional<std::pair<crane::grpc::JobStatus, uint32_t>> ApplyTo(
-        CommonStepInCtld& step, StepStatusChangeContext& context,
-        const google::protobuf::Timestamp* effective_timestamp = nullptr) const;
+        CommonStepInCtld& step, StepStatusChangeContext& context) const;
   };
 
   void QueueMpiCancellation_(const CommonStepInCtld& step);

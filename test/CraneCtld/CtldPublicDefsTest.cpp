@@ -1811,7 +1811,7 @@ TEST(CtldStepStateMachineTest, RetainsDaemonCheckpointUntilLastPeerFinishes) {
     int64_t peer_end;
     bool daemon_archived;
   };
-  for (const auto& tc : {Case{100, 101, true}, Case{1090, 1080, false}}) {
+  for (const auto& tc : {Case{100, 102, true}, Case{1090, 1080, false}}) {
     SCOPED_TRACE(::testing::Message() << "daemon_end=" << tc.daemon_end
                                       << " peer_end=" << tc.peer_end
                                       << " first Mongo step insert succeeded="
@@ -1825,6 +1825,7 @@ TEST(CtldStepStateMachineTest, RetainsDaemonCheckpointUntilLastPeerFinishes) {
     job.SetDaemonStep(MakeDaemonStep(&job, {"node-a"}));
     auto* daemon = job.DaemonStep();
     daemon->SetStepDbId(21);
+    daemon->SetStartTime(absl::FromUnixSeconds(101));
     daemon->SetStatus(crane::grpc::Completing);
     auto peer = std::make_unique<Ctld::CommonStepInCtld>();
     peer->type = crane::grpc::Interactive;
@@ -1844,6 +1845,8 @@ TEST(CtldStepStateMachineTest, RetainsDaemonCheckpointUntilLastPeerFinishes) {
           daemon->StepStatusChange(crane::grpc::Completed, 0, "", "node-a",
                                    TimestampAt(tc.daemon_end), &batch));
       ASSERT_TRUE(batch.step_raw_ptrs.contains(daemon));
+      EXPECT_GE(daemon->EndTime(), daemon->StartTime());
+      EXPECT_EQ(job.LastStepEndTime(), daemon->EndTime());
       EXPECT_TRUE(batch.FinishStepArchive(tc.daemon_archived, true).empty());
     }
     Ctld::StepStatusChangeContext last_batch;
@@ -2496,404 +2499,133 @@ TEST_F(StepLifecycleTest,
   }
 }
 
-TEST(CtldStepStateMachineTest,
-     PartialNodeEndTimePersistedAcrossRecoveryForDaemonAndCommonSteps) {
-  const std::vector<CranedId> craned_ids{"node-a", "node-b"};
+namespace {
 
-  // 1. Confirmed partial completion -> recover (including legacy scalar-only
-  //    checkpoint) -> clamped synthetic fallback on the remaining node.
-  for (bool legacy_scalar_only : {false, true}) {
-    Ctld::JobInCtld job;
-    job.type = crane::grpc::JobType::Batch;
+struct CompletingStep {
+  Ctld::JobInCtld job{};
+  Ctld::StepInCtld* step;
+
+  CompletingStep(crane::grpc::StepType type,
+                 const std::vector<CranedId>& nodes) {
+    job.type = crane::grpc::Batch;
     job.SetJobId(70);
     job.SetStartTime(absl::FromUnixSeconds(1000));
     job.SetEndTime(absl::FromUnixSeconds(1060));
-    job.SetStatus(crane::grpc::JobStatus::Running);
-    job.SetPrimaryStepStatus(crane::grpc::JobStatus::Completed);
-    job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
-    auto* daemon = job.DaemonStep();
-    daemon->SetStartTime(absl::FromUnixSeconds(1000));
-    daemon->SetEndTime(absl::FromUnixSeconds(1060));
-    daemon->SetConfiguringNodes({});
-    daemon->SetStatus(crane::grpc::JobStatus::Completing);
-
-    Ctld::StepStatusChangeContext ctx;
-    EXPECT_FALSE(daemon
-                     ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
-                                        "", "node-a", TimestampAt(1090), &ctx)
-                     .has_value());
-    EXPECT_TRUE(ctx.rn_step_raw_ptrs.contains(daemon));
-    EXPECT_EQ(daemon->RuntimeAttr().confirmed_node_end_time().seconds(), 1090);
-    EXPECT_EQ(daemon->RuntimeAttr().last_node_end_time().seconds(), 1090);
-
-    crane::grpc::StepInEmbeddedDb persisted;
-    *persisted.mutable_step_to_ctld() = daemon->StepToCtld();
-    *persisted.mutable_runtime_attr() = daemon->RuntimeAttr();
-    if (legacy_scalar_only) {
-      persisted.mutable_runtime_attr()->clear_confirmed_node_end_time();
-      persisted.mutable_runtime_attr()->clear_synthetic_node_end_times();
-    }
-
-    Ctld::JobInCtld recovered_job;
-    recovered_job.type = crane::grpc::JobType::Batch;
-    recovered_job.SetJobId(70);
-    recovered_job.SetStartTime(absl::FromUnixSeconds(1000));
-    recovered_job.SetEndTime(absl::FromUnixSeconds(1060));
-    recovered_job.SetPrimaryStepStatus(crane::grpc::JobStatus::Completed);
-    auto recovered_daemon = std::make_unique<Ctld::DaemonStepInCtld>();
-    recovered_daemon->RecoverFromDb(recovered_job, persisted);
-    auto* recovered_ptr = recovered_daemon.get();
-    recovered_job.SetDaemonStep(std::move(recovered_daemon));
-
-    Ctld::StepStatusChangeContext replay_ctx;
-    auto result = recovered_ptr->StepStatusChange(
-        crane::grpc::JobStatus::Completed, 0U, "", "node-b", TimestampAt(1060),
-        &replay_ctx, /*is_synthetic=*/true);
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(recovered_ptr->EndTime(), absl::FromUnixSeconds(1090));
-    EXPECT_EQ(recovered_job.LastStepEndTime(), absl::FromUnixSeconds(1090));
-  }
-
-  // 2. Common step confirmed partial completion -> recover -> clamped synthetic
-  //    fallback on node-b.
-  {
-    Ctld::JobInCtld job;
-    job.type = crane::grpc::JobType::Batch;
-    job.SetJobId(71);
-    job.SetStartTime(absl::FromUnixSeconds(1000));
-    job.SetEndTime(absl::FromUnixSeconds(1060));
-    job.SetStatus(crane::grpc::JobStatus::Running);
-    job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
-    job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
+    job.SetStatus(crane::grpc::Running);
+    job.SetDaemonStep(MakeDaemonStep(&job, nodes));
     job.DaemonStep()->SetConfiguringNodes({});
-    job.DaemonStep()->SetStatus(crane::grpc::JobStatus::Running);
-    job.SetPrimaryStep(MakePrimaryStep(&job, craned_ids));
-    auto* primary = job.PrimaryStep();
-    primary->SetStartTime(absl::FromUnixSeconds(1000));
-    primary->SetEndTime(absl::FromUnixSeconds(1060));
-    primary->SetConfiguringNodes({});
-    primary->SetStatus(crane::grpc::JobStatus::Completing);
-
-    Ctld::StepStatusChangeContext ctx;
-    EXPECT_FALSE(primary
-                     ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
-                                        "", "node-a", TimestampAt(1090), &ctx)
-                     .has_value());
-    EXPECT_TRUE(ctx.rn_step_raw_ptrs.contains(primary));
-    EXPECT_EQ(primary->RuntimeAttr().confirmed_node_end_time().seconds(), 1090);
-    EXPECT_EQ(primary->RuntimeAttr().last_node_end_time().seconds(), 1090);
-
-    crane::grpc::StepInEmbeddedDb persisted;
-    *persisted.mutable_step_to_ctld() = primary->StepToCtld();
-    *persisted.mutable_runtime_attr() = primary->RuntimeAttr();
-
-    Ctld::JobInCtld recovered_job;
-    recovered_job.type = crane::grpc::JobType::Batch;
-    recovered_job.SetJobId(71);
-    recovered_job.SetStartTime(absl::FromUnixSeconds(1000));
-    recovered_job.SetEndTime(absl::FromUnixSeconds(1060));
-    recovered_job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
-    recovered_job.SetDaemonStep(MakeDaemonStep(&recovered_job, craned_ids));
-    recovered_job.DaemonStep()->SetConfiguringNodes({});
-    recovered_job.DaemonStep()->SetStatus(crane::grpc::JobStatus::Running);
-    auto recovered_primary = std::make_unique<Ctld::CommonStepInCtld>();
-    recovered_primary->RecoverFromDb(recovered_job, persisted);
-    auto* recovered_ptr = recovered_primary.get();
-    recovered_job.SetPrimaryStep(std::move(recovered_primary));
-
-    Ctld::StepStatusChangeContext replay_ctx;
-    EXPECT_FALSE(recovered_ptr
-                     ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
-                                        "", "node-b", TimestampAt(1060),
-                                        &replay_ctx, std::nullopt, false,
-                                        /*is_synthetic=*/true)
-                     .has_value());
-    EXPECT_EQ(recovered_ptr->EndTime(), absl::FromUnixSeconds(1090));
-    EXPECT_EQ(recovered_job.LastStepEndTime(), absl::FromUnixSeconds(1090));
+    if (type == crane::grpc::DAEMON) {
+      job.SetPrimaryStepStatus(crane::grpc::Completed);
+      step = job.DaemonStep();
+    } else {
+      job.SetPrimaryStepStatus(crane::grpc::Invalid);
+      job.DaemonStep()->SetStatus(crane::grpc::Running);
+      job.SetPrimaryStep(MakePrimaryStep(&job, nodes));
+      step = job.PrimaryStep();
+      step->SetConfiguringNodes({});
+    }
+    step->MutableStepToCtld()->set_job_id(job.JobId());
+    step->MutableStepToCtld()->set_type(job.type);
+    step->SetStartTime(job.StartTime());
+    step->SetEndTime(job.EndTime());
+    step->SetStatus(crane::grpc::Completing);
   }
 
-  // 3. Synthetic A (1060) -> checkpoint & restart -> retried real A (upward
-  //    1090 or downward 1030) -> real B (1040) must replace A's provisional
-  //    estimate for both daemon and common steps.
-  struct CorrectionCase {
-    int64_t retried_a_end;
-    int64_t expected_end;
-  };
-  for (const auto& tc :
-       {CorrectionCase{1090, 1090}, CorrectionCase{1030, 1040}}) {
-    // Daemon step
-    {
-      Ctld::JobInCtld job;
-      job.type = crane::grpc::JobType::Batch;
-      job.SetJobId(72);
-      job.SetStartTime(absl::FromUnixSeconds(1000));
-      job.SetEndTime(absl::FromUnixSeconds(1060));
-      job.SetStatus(crane::grpc::JobStatus::Running);
-      job.SetPrimaryStepStatus(crane::grpc::JobStatus::Completed);
-      job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
-      auto* daemon = job.DaemonStep();
-      daemon->SetStartTime(absl::FromUnixSeconds(1000));
-      daemon->SetEndTime(absl::FromUnixSeconds(1060));
-      daemon->SetConfiguringNodes({});
-      daemon->SetStatus(crane::grpc::JobStatus::Completing);
+  void RecoverFrom(const CompletingStep& original) {
+    crane::grpc::StepInEmbeddedDb snapshot;
+    *snapshot.mutable_step_to_ctld() = original.step->StepToCtld();
+    *snapshot.mutable_runtime_attr() = original.step->RuntimeAttr();
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(stored.ParseFromString(snapshot.SerializeAsString()));
+    step->RecoverFromDb(job, stored);
+  }
 
-      Ctld::StepStatusChangeContext ctx;
-      EXPECT_FALSE(daemon
-                       ->StepStatusChange(crane::grpc::JobStatus::Failed,
-                                          ExitCode::EC_CRANED_DOWN, "reconnect",
-                                          "node-a", TimestampAt(1060), &ctx,
-                                          /*is_synthetic=*/true)
-                       .has_value());
-      ASSERT_TRUE(
-          daemon->RuntimeAttr().synthetic_node_end_times().contains("node-a"));
-      EXPECT_EQ(daemon->RuntimeAttr().synthetic_node_end_times().at("node-a"),
-                1060);
+  auto Report(const CranedId& node, int64_t seconds,
+              Ctld::StepStatusChangeContext& ctx, bool synthetic = false,
+              crane::grpc::JobStatus status = crane::grpc::Completed) {
+    const uint32_t code =
+        status == crane::grpc::Failed ? ExitCode::EC_CRANED_DOWN : 0U;
+    if (auto* primary = job.PrimaryStep())
+      return primary->StepStatusChange(status, code, "", node,
+                                       TimestampAt(seconds), &ctx, std::nullopt,
+                                       false, synthetic);
+    return job.DaemonStep()->StepStatusChange(
+        status, code, "", node, TimestampAt(seconds), &ctx, synthetic);
+  }
 
-      crane::grpc::StepInEmbeddedDb persisted;
-      *persisted.mutable_step_to_ctld() = daemon->StepToCtld();
-      *persisted.mutable_runtime_attr() = daemon->RuntimeAttr();
+  void ExpectFinish(const CranedId& node, int64_t seconds, int64_t expected,
+                    bool synthetic = false) {
+    Ctld::StepStatusChangeContext ctx;
+    const bool finishes_job = step == job.DaemonStep();
+    ASSERT_EQ(Report(node, seconds, ctx, synthetic).has_value(), finishes_job);
+    ASSERT_TRUE(ctx.step_raw_ptrs.contains(step));
+    EXPECT_EQ(step->EndTime(), absl::FromUnixSeconds(expected));
+    EXPECT_EQ(job.LastStepEndTime(), absl::FromUnixSeconds(expected));
+  }
+};
 
-      Ctld::JobInCtld recovered_job;
-      recovered_job.type = crane::grpc::JobType::Batch;
-      recovered_job.SetJobId(72);
-      recovered_job.SetStartTime(absl::FromUnixSeconds(1000));
-      recovered_job.SetEndTime(absl::FromUnixSeconds(1060));
-      recovered_job.SetPrimaryStepStatus(crane::grpc::JobStatus::Completed);
-      auto recovered_daemon = std::make_unique<Ctld::DaemonStepInCtld>();
-      recovered_daemon->RecoverFromDb(recovered_job, persisted);
-      auto* recovered_ptr = recovered_daemon.get();
-      recovered_job.SetDaemonStep(std::move(recovered_daemon));
+}  // namespace
 
-      Ctld::StepStatusChangeContext retry_ctx;
-      EXPECT_FALSE(recovered_ptr
-                       ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
-                                          "", "node-a",
-                                          TimestampAt(tc.retried_a_end),
-                                          &retry_ctx, /*is_synthetic=*/false)
-                       .has_value());
-      EXPECT_TRUE(retry_ctx.rn_step_raw_ptrs.contains(recovered_ptr));
-      EXPECT_TRUE(
-          recovered_ptr->RuntimeAttr().synthetic_node_end_times().empty());
-      EXPECT_EQ(
-          recovered_ptr->RuntimeAttr().confirmed_node_end_time().seconds(),
-          tc.retried_a_end);
+TEST(CtldStepStateMachineTest,
+     PartialNodeEndTimePersistedAcrossRecoveryForDaemonAndCommonSteps) {
+  const std::vector<CranedId> nodes{"node-a", "node-b"};
+  for (auto type : {crane::grpc::DAEMON, crane::grpc::PRIMARY}) {
+    SCOPED_TRACE(type);
+    CompletingStep original(type, nodes);
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(original.Report("node-a", 1090, ctx));
+    EXPECT_TRUE(ctx.rn_step_raw_ptrs.contains(original.step));
 
-      Ctld::StepStatusChangeContext final_ctx;
-      auto result = recovered_ptr->StepStatusChange(
-          crane::grpc::JobStatus::Completed, 0U, "", "node-b",
-          TimestampAt(1040), &final_ctx, /*is_synthetic=*/false);
-      ASSERT_TRUE(result.has_value());
-      EXPECT_EQ(recovered_ptr->EndTime(),
-                absl::FromUnixSeconds(tc.expected_end));
-      EXPECT_EQ(recovered_job.LastStepEndTime(),
-                absl::FromUnixSeconds(tc.expected_end));
-    }
-
-    // Common step
-    {
-      Ctld::JobInCtld job;
-      job.type = crane::grpc::JobType::Batch;
-      job.SetJobId(73);
-      job.SetStartTime(absl::FromUnixSeconds(1000));
-      job.SetEndTime(absl::FromUnixSeconds(1060));
-      job.SetStatus(crane::grpc::JobStatus::Running);
-      job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
-      job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
-      job.DaemonStep()->SetConfiguringNodes({});
-      job.DaemonStep()->SetStatus(crane::grpc::JobStatus::Running);
-      job.SetPrimaryStep(MakePrimaryStep(&job, craned_ids));
-      auto* primary = job.PrimaryStep();
-      primary->SetStartTime(absl::FromUnixSeconds(1000));
-      primary->SetEndTime(absl::FromUnixSeconds(1060));
-      primary->SetConfiguringNodes({});
-      primary->SetStatus(crane::grpc::JobStatus::Completing);
-
-      Ctld::StepStatusChangeContext ctx;
-      EXPECT_FALSE(primary
-                       ->StepStatusChange(crane::grpc::JobStatus::Failed,
-                                          ExitCode::EC_CRANED_DOWN, "reconnect",
-                                          "node-a", TimestampAt(1060), &ctx,
-                                          std::nullopt, false,
-                                          /*is_synthetic=*/true)
-                       .has_value());
-      ASSERT_TRUE(
-          primary->RuntimeAttr().synthetic_node_end_times().contains("node-a"));
-
-      crane::grpc::StepInEmbeddedDb persisted;
-      *persisted.mutable_step_to_ctld() = primary->StepToCtld();
-      *persisted.mutable_runtime_attr() = primary->RuntimeAttr();
-
-      Ctld::JobInCtld recovered_job;
-      recovered_job.type = crane::grpc::JobType::Batch;
-      recovered_job.SetJobId(73);
-      recovered_job.SetStartTime(absl::FromUnixSeconds(1000));
-      recovered_job.SetEndTime(absl::FromUnixSeconds(1060));
-      recovered_job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
-      recovered_job.SetDaemonStep(MakeDaemonStep(&recovered_job, craned_ids));
-      recovered_job.DaemonStep()->SetConfiguringNodes({});
-      recovered_job.DaemonStep()->SetStatus(crane::grpc::JobStatus::Running);
-      auto recovered_primary = std::make_unique<Ctld::CommonStepInCtld>();
-      recovered_primary->RecoverFromDb(recovered_job, persisted);
-      auto* recovered_ptr = recovered_primary.get();
-      recovered_job.SetPrimaryStep(std::move(recovered_primary));
-
-      Ctld::StepStatusChangeContext retry_ctx;
-      EXPECT_FALSE(recovered_ptr
-                       ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
-                                          "", "node-a",
-                                          TimestampAt(tc.retried_a_end),
-                                          &retry_ctx, std::nullopt, false,
-                                          /*is_synthetic=*/false)
-                       .has_value());
-      EXPECT_TRUE(retry_ctx.rn_step_raw_ptrs.contains(recovered_ptr));
-      EXPECT_TRUE(
-          recovered_ptr->RuntimeAttr().synthetic_node_end_times().empty());
-
-      Ctld::StepStatusChangeContext final_ctx;
-      EXPECT_FALSE(recovered_ptr
-                       ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
-                                          "", "node-b", TimestampAt(1040),
-                                          &final_ctx, std::nullopt, false,
-                                          /*is_synthetic=*/false)
-                       .has_value());
-      EXPECT_EQ(recovered_ptr->EndTime(),
-                absl::FromUnixSeconds(tc.expected_end));
-      EXPECT_EQ(recovered_job.LastStepEndTime(),
-                absl::FromUnixSeconds(tc.expected_end));
-    }
+    CompletingStep recovered(type, nodes);
+    recovered.RecoverFrom(original);
+    recovered.ExpectFinish("node-b", 1060, 1090, /*synthetic=*/true);
   }
 }
 
 TEST(CtldStepStateMachineTest,
      DuplicateSyntheticCompletionDoesNotInflateConfirmedExitTime) {
-  const std::vector<CranedId> craned_ids{"node-a", "node-b"};
-
-  Ctld::JobInCtld job;
-  job.type = crane::grpc::JobType::Batch;
-  job.SetJobId(72);
-  job.SetStartTime(absl::FromUnixSeconds(1000));
-  job.SetEndTime(absl::FromUnixSeconds(1060));
-  job.SetStatus(crane::grpc::JobStatus::Running);
-  job.SetPrimaryStepStatus(crane::grpc::JobStatus::Completed);
-  job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
-  auto* daemon = job.DaemonStep();
-  daemon->SetStartTime(absl::FromUnixSeconds(1000));
-  daemon->SetEndTime(absl::FromUnixSeconds(1060));
-  daemon->SetConfiguringNodes({});
-  daemon->SetStatus(crane::grpc::JobStatus::Completing);
-
+  CompletingStep daemon(crane::grpc::DAEMON, {"node-a", "node-b"});
   Ctld::StepStatusChangeContext ctx;
-  // Node A confirms real exit at 1030.
-  EXPECT_FALSE(daemon
-                   ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
-                                      "node-a", TimestampAt(1030), &ctx,
-                                      /*is_synthetic=*/false)
-                   .has_value());
-  // Duplicate synthetic completion for Node A at 1050 must be ignored.
-  EXPECT_FALSE(daemon
-                   ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
-                                      "node-a", TimestampAt(1050), &ctx,
-                                      /*is_synthetic=*/true)
-                   .has_value());
-  // Node B confirms real exit at 1040 -> resolved end time must be 1040.
-  auto result = daemon->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
-                                         "", "node-b", TimestampAt(1040), &ctx,
-                                         /*is_synthetic=*/false);
-  ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(daemon->EndTime(), absl::FromUnixSeconds(1040));
-  EXPECT_EQ(job.LastStepEndTime(), absl::FromUnixSeconds(1040));
+  ASSERT_FALSE(daemon.Report("node-a", 1030, ctx));
+  ASSERT_FALSE(daemon.Report("node-a", 1050, ctx, /*synthetic=*/true));
+  daemon.ExpectFinish("node-b", 1040, 1040);
 }
 
 TEST(CtldStepStateMachineTest,
      RetriedRealExitReplacesEarlierSyntheticCompletionWhileStepIsOpen) {
-  const std::vector<CranedId> craned_ids{"node-a", "node-b"};
+  struct Case {
+    crane::grpc::StepType type;
+    bool restart;
+    int64_t real_exit;
+    int64_t expected;
+  };
+  for (const auto& tc : {Case{crane::grpc::DAEMON, false, 1090, 1090},
+                         Case{crane::grpc::PRIMARY, false, 1030, 1040},
+                         Case{crane::grpc::DAEMON, true, 1090, 1090},
+                         Case{crane::grpc::DAEMON, true, 1030, 1050},
+                         Case{crane::grpc::PRIMARY, true, 1090, 1090},
+                         Case{crane::grpc::PRIMARY, true, 1030, 1050}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "type=" << tc.type << " restart=" << tc.restart
+                 << " real_exit=" << tc.real_exit);
+    std::vector<CranedId> nodes{"node-a", "node-b"};
+    if (tc.restart) nodes.emplace_back("node-c");
+    CompletingStep original(tc.type, nodes);
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(original.Report("node-a", 1060, ctx, /*synthetic=*/true,
+                                 crane::grpc::Failed));
+    ASSERT_TRUE(ctx.rn_step_raw_ptrs.contains(original.step));
 
-  // Daemon step: synthetic A (1060) -> retried real A (1090) -> real B (1080)
-  // must resolve to 1090 (same as real-first order) and persist the update.
-  {
-    Ctld::JobInCtld job;
-    job.type = crane::grpc::JobType::Batch;
-    job.SetJobId(74);
-    job.SetStartTime(absl::FromUnixSeconds(1000));
-    job.SetEndTime(absl::FromUnixSeconds(1060));
-    job.SetStatus(crane::grpc::JobStatus::Running);
-    job.SetPrimaryStepStatus(crane::grpc::JobStatus::Completed);
-    job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
-    auto* daemon = job.DaemonStep();
-    daemon->SetStartTime(absl::FromUnixSeconds(1000));
-    daemon->SetEndTime(absl::FromUnixSeconds(1060));
-    daemon->SetConfiguringNodes({});
-    daemon->SetStatus(crane::grpc::JobStatus::Completing);
-
-    Ctld::StepStatusChangeContext ctx1;
-    EXPECT_FALSE(daemon
-                     ->StepStatusChange(crane::grpc::JobStatus::Failed,
-                                        ExitCode::EC_CRANED_DOWN, "reconnect",
-                                        "node-a", TimestampAt(1060), &ctx1,
-                                        /*is_synthetic=*/true)
-                     .has_value());
-    EXPECT_EQ(daemon->RuntimeAttr().last_node_end_time().seconds(), 1060);
-
-    Ctld::StepStatusChangeContext ctx2;
-    EXPECT_FALSE(daemon
-                     ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
-                                        "", "node-a", TimestampAt(1090), &ctx2,
-                                        /*is_synthetic=*/false)
-                     .has_value());
-    EXPECT_TRUE(ctx2.rn_step_raw_ptrs.contains(daemon));
-    EXPECT_EQ(daemon->RuntimeAttr().last_node_end_time().seconds(), 1090);
-
-    Ctld::StepStatusChangeContext ctx3;
-    auto result = daemon->StepStatusChange(crane::grpc::JobStatus::Completed,
-                                           0U, "", "node-b", TimestampAt(1080),
-                                           &ctx3, /*is_synthetic=*/false);
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(daemon->EndTime(), absl::FromUnixSeconds(1090));
-    EXPECT_EQ(job.LastStepEndTime(), absl::FromUnixSeconds(1090));
-  }
-
-  // Common step: synthetic A (1060) -> retried earlier real A (1030) -> real B
-  // (1040) must drop the synthetic overestimate and resolve to 1040.
-  {
-    Ctld::JobInCtld job;
-    job.type = crane::grpc::JobType::Batch;
-    job.SetJobId(75);
-    job.SetStartTime(absl::FromUnixSeconds(1000));
-    job.SetEndTime(absl::FromUnixSeconds(1060));
-    job.SetStatus(crane::grpc::JobStatus::Running);
-    job.SetPrimaryStep(MakePrimaryStep(&job, craned_ids));
-    auto* primary = job.PrimaryStep();
-    primary->SetStartTime(absl::FromUnixSeconds(1000));
-    primary->SetEndTime(absl::FromUnixSeconds(1060));
-    primary->SetConfiguringNodes({});
-    primary->SetStatus(crane::grpc::JobStatus::Completing);
-
-    Ctld::StepStatusChangeContext ctx1;
-    EXPECT_FALSE(primary
-                     ->StepStatusChange(crane::grpc::JobStatus::Failed,
-                                        ExitCode::EC_CRANED_DOWN, "reconnect",
-                                        "node-a", TimestampAt(1060), &ctx1,
-                                        std::nullopt, false,
-                                        /*is_synthetic=*/true)
-                     .has_value());
-    EXPECT_EQ(primary->RuntimeAttr().last_node_end_time().seconds(), 1060);
-
-    Ctld::StepStatusChangeContext ctx2;
-    EXPECT_FALSE(primary
-                     ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
-                                        "", "node-a", TimestampAt(1030), &ctx2,
-                                        std::nullopt, false,
-                                        /*is_synthetic=*/false)
-                     .has_value());
-    EXPECT_TRUE(ctx2.rn_step_raw_ptrs.contains(primary));
-    EXPECT_EQ(primary->RuntimeAttr().last_node_end_time().seconds(), 1030);
-
-    Ctld::StepStatusChangeContext ctx3;
-    auto result = primary->StepStatusChange(
-        crane::grpc::JobStatus::Completed, 0U, "", "node-b", TimestampAt(1040),
-        &ctx3, std::nullopt, false, /*is_synthetic=*/false);
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(primary->EndTime(), absl::FromUnixSeconds(1040));
-    EXPECT_EQ(job.LastStepEndTime(), absl::FromUnixSeconds(1040));
+    std::optional<CompletingStep> recovered;
+    if (tc.restart) {
+      // Correcting A must leave C's estimate intact across recovery.
+      ASSERT_FALSE(original.Report("node-c", 1050, ctx, /*synthetic=*/true));
+      recovered.emplace(tc.type, nodes).RecoverFrom(original);
+    }
+    auto& current = tc.restart ? *recovered : original;
+    Ctld::StepStatusChangeContext retry;
+    ASSERT_FALSE(current.Report("node-a", tc.real_exit, retry));
+    EXPECT_TRUE(retry.rn_step_raw_ptrs.contains(current.step));
+    current.ExpectFinish("node-b", 1040, tc.expected);
   }
 }

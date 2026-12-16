@@ -2,7 +2,6 @@
 // Changsha Institute for Computing and Digital Economy
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-#include <absl/cleanup/cleanup.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -1532,134 +1531,92 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
             .peer_step_id = peer_step_id};
   }
 
+  void ExpectArchivedJob(const TestArchiveCapture& capture, job_id_t job_id,
+                         crane::grpc::JobStatus status, uint32_t exit_code,
+                         int64_t end_sec) {
+    ASSERT_TRUE(capture.jobs.contains(job_id));
+    const auto& archived = capture.jobs.at(job_id);
+    EXPECT_EQ(archived.status, status);
+    EXPECT_EQ(archived.exit_code, exit_code);
+    EXPECT_EQ(archived.end_time_sec, end_sec);
+
+    JobScheduler::DependencyEvent event;
+    ASSERT_TRUE(g_job_scheduler->m_dependency_event_queue_.try_dequeue(event));
+    EXPECT_EQ(event.dependent_job_id, 901U);
+    EXPECT_EQ(event.dependee_job_id, job_id);
+    EXPECT_EQ(event.event_time, absl::FromUnixSeconds(end_sec));
+  }
+
   void ExerciseCleanJobStatusChangePreservesActualExitTime() {
     ScopedArchiveClient archive;
     auto& scheduler = *g_job_scheduler;
+    const auto report_lost_daemon = [&](job_id_t job_id, int64_t seconds) {
+      google::protobuf::Timestamp reconnect_ts;
+      reconnect_ts.set_seconds(seconds);
+      scheduler.StepCompletingAndStatusChangeAsync(
+          job_id, kDaemonStepId, "n1", crane::grpc::Failed,
+          ExitCode::EC_CRANED_DOWN, "Craned re-registered but step lost.",
+          reconnect_ts);
+      scheduler.CleanJobStatusChangeQueueCb_();
+      scheduler.m_rpc_worker_pool_->wait();
+    };
     const auto expect_archived = [&](job_id_t job_id,
                                      crane::grpc::JobStatus status,
                                      uint32_t exit_code, int64_t end_sec) {
-      ASSERT_TRUE(archive.capture.jobs.contains(job_id));
-      const auto& archived = archive.capture.jobs.at(job_id);
-      EXPECT_EQ(archived.status, status);
-      EXPECT_EQ(archived.exit_code, exit_code);
-      EXPECT_EQ(archived.end_time_sec, end_sec);
+      ExpectArchivedJob(archive.capture, job_id, status, exit_code, end_sec);
       ASSERT_EQ(archive.capture.steps.size(), 1U);
       EXPECT_EQ(archive.capture.steps.back().step_id, kDaemonStepId);
       EXPECT_EQ(archive.capture.steps.back().end_time_sec, end_sec);
-
-      JobScheduler::DependencyEvent event;
-      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-      EXPECT_EQ(event.dependent_job_id, 901U);
-      EXPECT_EQ(event.dependee_job_id, job_id);
-      EXPECT_EQ(event.event_time, absl::FromUnixSeconds(end_sec));
+      archive.capture = {};
     };
 
-    // 1. Genuine KillWait exit reported by craned after expected end_time
-    //    must preserve the reported exit timestamp in archive and dependencies.
-    {
-      const auto fixture =
-          InstallRunningJobWithDaemon(scheduler, crane::grpc::ExceedTimeLimit,
-                                      325, crane::grpc::Completing);
-      google::protobuf::Timestamp exit_ts;
-      exit_ts.set_seconds(1090);
-      scheduler.StepStatusChangeAsync(fixture.job_id, kDaemonStepId, "n1",
-                                      crane::grpc::Completed, 0, "", exit_ts);
-      scheduler.CleanJobStatusChangeQueueCb_();
+    const auto timeout = InstallRunningJobWithDaemon(
+        scheduler, crane::grpc::ExceedTimeLimit, 325, crane::grpc::Completing);
+    google::protobuf::Timestamp exit_ts;
+    exit_ts.set_seconds(1090);
+    scheduler.StepStatusChangeAsync(timeout.job_id, kDaemonStepId, "n1",
+                                    crane::grpc::Completed, 0, "", exit_ts);
+    scheduler.CleanJobStatusChangeQueueCb_();
+    expect_archived(timeout.job_id, crane::grpc::ExceedTimeLimit, 325U, 1090);
+    crane::grpc::JobInEmbeddedDb saved;
+    EXPECT_FALSE(
+        g_embedded_db_client->FetchJobDataInDb(0, timeout.job_db_id, &saved));
 
-      expect_archived(fixture.job_id, crane::grpc::ExceedTimeLimit, 325U, 1090);
+    const auto lost = InstallRunningJobWithDaemon(
+        scheduler, crane::grpc::Invalid, 0, crane::grpc::Running);
+    report_lost_daemon(lost.job_id, 7200);
+    expect_archived(lost.job_id, crane::grpc::Failed, ExitCode::EC_CRANED_DOWN,
+                    1060);
 
-      crane::grpc::JobInEmbeddedDb saved;
-      EXPECT_FALSE(
-          g_embedded_db_client->FetchJobDataInDb(0, fixture.job_db_id, &saved));
-    }
+    const auto deadline = absl::FromUnixSeconds(1300);
+    const auto lost_after_deadline = InstallRunningJobWithDaemon(
+        scheduler, crane::grpc::Invalid, 0, crane::grpc::Running,
+        /*add_peer_step=*/false, /*time_limit_sec=*/3600, deadline);
+    report_lost_daemon(lost_after_deadline.job_id, 3700);
+    expect_archived(lost_after_deadline.job_id, crane::grpc::Failed,
+                    ExitCode::EC_CRANED_DOWN, 1300);
 
-    // 2. Synthetic lost-allocation event on late reconnect (without a reported
-    //    process exit) must clamp to expected end_time in archive,
-    //    dependencies, and persisted step recovery records.
-    {
-      archive.capture.jobs.clear();
-      archive.capture.steps.clear();
-      const auto fixture = InstallRunningJobWithDaemon(
-          scheduler, crane::grpc::Invalid, 0, crane::grpc::Running);
-      google::protobuf::Timestamp reconnect_ts;
-      reconnect_ts.set_seconds(7200);
-      scheduler.StepCompletingAndStatusChangeAsync(
-          fixture.job_id, kDaemonStepId, "n1", crane::grpc::Failed,
-          ExitCode::EC_CRANED_DOWN, "Craned re-registered but step lost.",
-          reconnect_ts);
-      scheduler.CleanJobStatusChangeQueueCb_();
-      scheduler.m_rpc_worker_pool_->wait();
+    const auto real_exit = InstallRunningJobWithDaemon(
+        scheduler, crane::grpc::Deadline, ExitCode::EC_REACHED_DEADLINE,
+        crane::grpc::Completing, /*add_peer_step=*/false,
+        /*time_limit_sec=*/3600, deadline);
+    exit_ts.set_seconds(1330);
+    scheduler.StepStatusChangeAsync(real_exit.job_id, kDaemonStepId, "n1",
+                                    crane::grpc::Completed, 0, "", exit_ts);
+    scheduler.CleanJobStatusChangeQueueCb_();
+    expect_archived(real_exit.job_id, crane::grpc::Deadline,
+                    ExitCode::EC_REACHED_DEADLINE, 1330);
 
-      expect_archived(fixture.job_id, crane::grpc::Failed,
-                      ExitCode::EC_CRANED_DOWN, 1060);
-    }
-
-    // 2b. When a configured absolute deadline is earlier than the planned
-    //     time-limit end, a synthetic reconnect loss must clamp to the
-    //     deadline in both archive and dependency notifications, while a
-    //     genuine KillWait exit past the deadline still retains its exit time.
-    {
-      archive.capture.jobs.clear();
-      archive.capture.steps.clear();
-      const auto fixture = InstallRunningJobWithDaemon(
-          scheduler, crane::grpc::Invalid, 0, crane::grpc::Running,
-          /*add_peer_step=*/false, /*time_limit_sec=*/3600,
-          /*deadline_time=*/absl::FromUnixSeconds(1300));
-      google::protobuf::Timestamp reconnect_ts;
-      reconnect_ts.set_seconds(3700);
-      scheduler.StepCompletingAndStatusChangeAsync(
-          fixture.job_id, kDaemonStepId, "n1", crane::grpc::Failed,
-          ExitCode::EC_CRANED_DOWN, "Craned re-registered but step lost.",
-          reconnect_ts);
-      scheduler.CleanJobStatusChangeQueueCb_();
-      scheduler.m_rpc_worker_pool_->wait();
-
-      expect_archived(fixture.job_id, crane::grpc::Failed,
-                      ExitCode::EC_CRANED_DOWN, 1300);
-    }
-
-    {
-      archive.capture.jobs.clear();
-      archive.capture.steps.clear();
-      const auto fixture = InstallRunningJobWithDaemon(
-          scheduler, crane::grpc::Deadline, ExitCode::EC_REACHED_DEADLINE,
-          crane::grpc::Completing, /*add_peer_step=*/false,
-          /*time_limit_sec=*/3600,
-          /*deadline_time=*/absl::FromUnixSeconds(1300));
-      google::protobuf::Timestamp exit_ts;
-      exit_ts.set_seconds(1330);
-      scheduler.StepStatusChangeAsync(fixture.job_id, kDaemonStepId, "n1",
-                                      crane::grpc::Completed, 0, "", exit_ts);
-      scheduler.CleanJobStatusChangeQueueCb_();
-
-      expect_archived(fixture.job_id, crane::grpc::Deadline,
-                      ExitCode::EC_REACHED_DEADLINE, 1330);
-    }
-
-    // 3. When a peer keeps the allocation alive after a late reconnect daemon
-    //    loss, the persisted EmbeddedDB daemon step must retain the clamped
-    //    timestamp so crash recovery does not bill downtime.
-    {
-      archive.capture.jobs.clear();
-      archive.capture.steps.clear();
-      const auto fixture = InstallRunningJobWithDaemon(
-          scheduler, crane::grpc::ExceedTimeLimit, 325, crane::grpc::Running,
-          /*add_peer_step=*/true);
-      google::protobuf::Timestamp reconnect_ts;
-      reconnect_ts.set_seconds(7200);
-      scheduler.StepCompletingAndStatusChangeAsync(
-          fixture.job_id, kDaemonStepId, "n1", crane::grpc::Failed,
-          ExitCode::EC_CRANED_DOWN, "Craned re-registered but step lost.",
-          reconnect_ts);
-      scheduler.CleanJobStatusChangeQueueCb_();
-      scheduler.m_rpc_worker_pool_->wait();
-
-      EXPECT_TRUE(archive.capture.jobs.empty());
-      crane::grpc::StepInEmbeddedDb stored_daemon;
-      ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(
-          0, fixture.daemon_db_id, &stored_daemon));
-      EXPECT_EQ(stored_daemon.runtime_attr().end_time().seconds(), 1060);
-    }
+    // A live peer keeps the daemon checkpoint available for recovery.
+    const auto active = InstallRunningJobWithDaemon(
+        scheduler, crane::grpc::ExceedTimeLimit, 325, crane::grpc::Running,
+        /*add_peer_step=*/true);
+    report_lost_daemon(active.job_id, 7200);
+    EXPECT_TRUE(archive.capture.jobs.empty());
+    crane::grpc::StepInEmbeddedDb stored_daemon;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, active.daemon_db_id,
+                                                        &stored_daemon));
+    EXPECT_EQ(stored_daemon.runtime_attr().end_time().seconds(), 1060);
   }
 
   void ExerciseOnlineFinalizationUsesLatestConfirmedStepExit() {
@@ -1684,17 +1641,8 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
                                     crane::grpc::Completed, 0, "", peer_ts);
     scheduler.CleanJobStatusChangeQueueCb_();
 
-    ASSERT_TRUE(archive.capture.jobs.contains(fixture.job_id));
-    const auto& archived = archive.capture.jobs.at(fixture.job_id);
-    EXPECT_EQ(archived.status, crane::grpc::ExceedTimeLimit);
-    EXPECT_EQ(archived.exit_code, 325U);
-    EXPECT_EQ(archived.end_time_sec, 1090);
-
-    JobScheduler::DependencyEvent event;
-    ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-    EXPECT_EQ(event.dependent_job_id, 901U);
-    EXPECT_EQ(event.dependee_job_id, fixture.job_id);
-    EXPECT_EQ(event.event_time, absl::FromUnixSeconds(1090));
+    ExpectArchivedJob(archive.capture, fixture.job_id,
+                      crane::grpc::ExceedTimeLimit, 325U, 1090);
   }
 
   void SetUp() override {
