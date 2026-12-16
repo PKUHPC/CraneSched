@@ -94,12 +94,24 @@ TEST(CriClientTest, EnforcesRuntimeCompatibilityAndTrustedLabels) {
       return list_pods_rpc_status;
     }
 
+    grpc::Status ListContainers(
+        grpc::ServerContext*, const cri::api::ListContainersRequest*,
+        cri::api::ListContainersResponse* resp) override {
+      if (!list_containers_rpc_status.ok()) return list_containers_rpc_status;
+      for (const auto& c : containers) {
+        *resp->add_containers() = c;
+      }
+      return grpc::Status::OK;
+    }
+
     grpc::Status version_status{grpc::Status::OK};
     std::string runtime_name{"containerd"};
     std::string runtime_version{"2.3.2"};
     grpc::Status status{grpc::Status::OK};
     grpc::Status pod_status_rpc_status{grpc::Status::OK};
     grpc::Status list_pods_rpc_status{grpc::Status::OK};
+    grpc::Status list_containers_rpc_status{grpc::Status::OK};
+    std::vector<cri::api::Container> containers;
     bool include_linux{true};
     cri::api::CgroupDriver driver{cri::api::CgroupDriver::CGROUPFS};
     std::string pod_sandbox_id{"pod-123"};
@@ -214,6 +226,55 @@ TEST(CriClientTest, EnforcesRuntimeCompatibilityAndTrustedLabels) {
   ASSERT_FALSE(list_label_rpc_err.has_value());
   EXPECT_NE(list_label_rpc_err.error().description().find(
                 "list unavailable {vendor}"),
+            std::string::npos);
+
+  // GetContainerId must gate on CONTAINER_RUNNING and distinguish not-ready,
+  // exited, and CRI/duplicate lookup failures.
+  service.containers.clear();
+  auto empty_ctr = client.GetContainerId({{"job_id", "42"}});
+  ASSERT_FALSE(empty_ctr.has_value());
+  EXPECT_EQ(empty_ctr.error().code(),
+            CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
+
+  cri::api::Container ctr;
+  ctr.set_id("ctr-{1}");
+  ctr.set_state(cri::api::CONTAINER_CREATED);
+  service.containers = {ctr};
+  auto created_ctr = client.GetContainerId({{"job_id", "42"}});
+  ASSERT_FALSE(created_ctr.has_value());
+  EXPECT_EQ(created_ctr.error().code(),
+            CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
+  EXPECT_NE(created_ctr.error().description().find("ctr-{1}"),
+            std::string::npos);
+
+  ctr.set_state(cri::api::CONTAINER_RUNNING);
+  service.containers = {ctr};
+  auto running_ctr = client.GetContainerId({{"job_id", "42"}});
+  ASSERT_TRUE(running_ctr.has_value());
+  EXPECT_EQ(running_ctr.value(), "ctr-{1}");
+
+  ctr.set_state(cri::api::CONTAINER_EXITED);
+  service.containers = {ctr};
+  auto exited_ctr = client.GetContainerId({{"job_id", "42"}});
+  ASSERT_FALSE(exited_ctr.has_value());
+  EXPECT_EQ(exited_ctr.error().code(), CraneErrCode::ERR_CRI_CONTAINER_EXITED);
+  EXPECT_NE(exited_ctr.error().description().find("ctr-{1}"),
+            std::string::npos);
+
+  ctr.set_state(cri::api::CONTAINER_RUNNING);
+  cri::api::Container ctr2 = ctr;
+  ctr2.set_id("ctr-2");
+  service.containers = {ctr, ctr2};
+  auto dup_ctr = client.GetContainerId({{"job_id", "42"}});
+  ASSERT_FALSE(dup_ctr.has_value());
+  EXPECT_EQ(dup_ctr.error().code(), CraneErrCode::ERR_CRI_GENERIC);
+
+  service.list_containers_rpc_status =
+      grpc::Status(grpc::StatusCode::UNAVAILABLE, "cri down {vendor}");
+  auto rpc_ctr_err = client.GetContainerId({{"job_id", "42"}});
+  ASSERT_FALSE(rpc_ctr_err.has_value());
+  EXPECT_EQ(rpc_ctr_err.error().code(), CraneErrCode::ERR_CRI_GENERIC);
+  EXPECT_NE(rpc_ctr_err.error().description().find("cri down {vendor}"),
             std::string::npos);
 }
 

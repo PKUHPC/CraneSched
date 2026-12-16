@@ -548,16 +548,19 @@ grpc::Status CranedServiceImpl::AttachContainerStep(
   auto container_expt = g_cri_client->GetContainerId(label_selector);
   if (!container_expt) {
     const auto &rich_err = container_expt.error();
-    CRANE_ERROR("Failed to find container for step #{} in job #{}: {}",
-                request->step_id(), request->job_id(), rich_err.description());
-
-    // NOTE: This could because the container is creating/starting.
-    // The caller should retry later.
-    auto *err = response->mutable_status();
-    err->set_code(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
-    err->set_description(
-        std::format("Container not found, possibly initializing or exited: {}",
-                    rich_err.description()));
+    if (rich_err.code() == CraneErrCode::ERR_CRI_CONTAINER_NOT_READY) {
+      CRANE_DEBUG("Container not ready for step #{} in job #{}: {}",
+                  request->step_id(), request->job_id(),
+                  rich_err.description());
+    } else {
+      CRANE_ERROR(
+          "Failed to find running container for step #{} in job #{}: {}",
+          request->step_id(), request->job_id(), rich_err.description());
+    }
+    *response->mutable_status() = rich_err;
+    if (rich_err.code() == CraneErrCode::ERR_CRI_CONTAINER_EXITED) {
+      response->set_current_status(crane::grpc::JobStatus::Completing);
+    }
     response->set_ok(false);
     return Status::OK;
   }
@@ -628,16 +631,13 @@ grpc::Status CranedServiceImpl::ExecInContainerStep(
   auto container_expt = g_cri_client->GetContainerId(label_selector);
   if (!container_expt) {
     const auto &rich_err = container_expt.error();
-    CRANE_ERROR("Failed to find container for step #{} in job #{}: {}",
+    CRANE_ERROR("Failed to find running container for step #{} in job #{}: {}",
                 request->step_id(), request->job_id(), rich_err.description());
-
-    // NOTE: This could because the container is creating/starting.
-    // The caller should retry later. Fix this after we add CONFIGURING state.
     auto *err = response->mutable_status();
-    err->set_code(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
-    err->set_description(
-        std::format("Container not found, possibly initializing or exited: {}",
-                    rich_err.description()));
+    err->CopyFrom(rich_err);
+    if (err->code() == CraneErrCode::ERR_CRI_CONTAINER_EXITED) {
+      err->set_code(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY);
+    }
     response->set_ok(false);
     return Status::OK;
   }
