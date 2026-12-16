@@ -448,8 +448,6 @@ class AccountManager {
       User* user, const std::function<bool(const std::string&)>& revoke_fn);
   static bool IsSerialPendingRevocation(const User& user,
                                         const std::string& serial);
-
-  friend class AccountCertificatePolicyTestPeer;
 };
 
 }  // namespace Ctld
