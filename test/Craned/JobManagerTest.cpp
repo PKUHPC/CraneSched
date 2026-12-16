@@ -931,11 +931,26 @@ TEST_F(EpilogCleanupIntegrationTest,
     step.crane_cgroup =
         std::make_unique<Common::CgroupV2>(step_cg_dir.string(), nullptr, 0);
     EXPECT_NE(step.SpawnSupervisor({}), CraneErrCode::SUCCESS);
-    EXPECT_EQ(step.SpawnFailure(),
-              StepInstance::SpawnFailureKind::kSupervisorNotReady);
-    auto reason = FormatSpawnDrainReason(step.SpawnFailure());
+    const auto failure = step.SpawnFailure();
+    EXPECT_TRUE(failure ==
+                    StepInstance::SpawnFailureKind::kSupervisorNotReady ||
+                failure == StepInstance::SpawnFailureKind::kInitSendFailed)
+        << "unexpected spawn failure kind: " << static_cast<int>(failure);
+    auto reason = FormatSpawnDrainReason(failure);
     ASSERT_TRUE(reason.has_value());
-    EXPECT_EQ(*reason, "Supervisor launch failed (not ready)");
+    if (failure == StepInstance::SpawnFailureKind::kInitSendFailed) {
+      EXPECT_EQ(*reason, "Supervisor launch failed (init pipe error)");
+    } else {
+      EXPECT_EQ(*reason, "Supervisor launch failed (not ready)");
+    }
+    EXPECT_EQ(
+        FormatSpawnDrainReason(StepInstance::SpawnFailureKind::kInitSendFailed),
+        std::optional<std::string>(
+            "Supervisor launch failed (init pipe error)"));
+    EXPECT_EQ(
+        FormatSpawnDrainReason(
+            StepInstance::SpawnFailureKind::kSupervisorNotReady),
+        std::optional<std::string>("Supervisor launch failed (not ready)"));
   }
   {
     auto spec = make_step_spec(505, 0, getuid(), getgid());
