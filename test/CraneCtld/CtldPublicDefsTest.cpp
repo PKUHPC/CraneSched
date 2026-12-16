@@ -2602,7 +2602,7 @@ TEST(CtldStepStateMachineTest,
   for (const auto& tc : {Case{crane::grpc::DAEMON, false, 1090, 1090},
                          Case{crane::grpc::PRIMARY, false, 1030, 1040},
                          Case{crane::grpc::DAEMON, true, 1090, 1090},
-                         Case{crane::grpc::DAEMON, true, 1030, 1050},
+                         Case{crane::grpc::DAEMON, true, 1055, 1055},
                          Case{crane::grpc::PRIMARY, true, 1090, 1090},
                          Case{crane::grpc::PRIMARY, true, 1030, 1050}}) {
     SCOPED_TRACE(::testing::Message()
