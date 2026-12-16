@@ -2038,7 +2038,8 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
                 status_change.new_status);
 
     if (should_forward) {
-      status_change.final_status = std::nullopt;
+      if (status_change.new_status != StepStatus::Completing)
+        status_change.final_status = std::nullopt;
       g_ctld_client->StepStatusChangeAsync(std::move(status_change));
     } else {
       CRANE_DEBUG(
@@ -2053,12 +2054,13 @@ void JobManager::ActivateStepStatusChangeAsync_(
     job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus new_status,
     uint32_t exit_code, std::optional<std::string> reason,
     std::optional<crane::grpc::JobStatus> final_status,
-    const google::protobuf::Timestamp& timestamp) {
+    const google::protobuf::Timestamp& timestamp, bool mpi_failure) {
   StepStatusChangeQueueElem status_change{.job_id = job_id,
                                           .step_id = step_id,
                                           .new_status = new_status,
                                           .exit_code = exit_code,
                                           .final_status = final_status,
+                                          .mpi_failure = mpi_failure,
                                           .timestamp = std::move(timestamp)};
   if (reason.has_value()) status_change.reason = std::move(reason);
 
@@ -2676,55 +2678,33 @@ void JobManager::StepStatusChangeAsync(
     job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus new_status,
     uint32_t exit_code, std::optional<std::string> reason,
     std::optional<crane::grpc::JobStatus> final_status,
-    const google::protobuf::Timestamp& timestamp) {
+    const google::protobuf::Timestamp& timestamp, bool mpi_failure) {
   CRANE_INFO("[Step #{}.{}] is doing StepStatusChange, new status: {}", job_id,
              step_id, new_status);
   ActivateStepStatusChangeAsync_(job_id, step_id, new_status, exit_code,
                                  std::move(reason), std::move(final_status),
-                                 std::move(timestamp));
+                                 timestamp, mpi_failure);
 }
 
-bool JobManager::ReceivePmixPort(
-    const std::vector<std::pair<CranedId, std::string>>& pmix_ports,
-    job_id_t job_id, step_id_t step_id) {
-  auto job = m_job_map_.GetValueExclusivePtr(job_id);
-  if (!job) {
-    CRANE_ERROR(
-        "[Step #{}.{}] Failed to find job allocation when receiving PMIx ports",
-        job_id, step_id);
-    return false;
+bool JobManager::ReceiveMpiEndpoints(
+    const crane::grpc::mpi::ReceiveMpiEndpointsRequest& request) {
+  std::shared_ptr<SupervisorStub> supervisor;
+  {
+    auto job = m_job_map_.GetValueExclusivePtr(request.job_id());
+    if (!job) return false;
+    absl::MutexLock lock(job->step_map_mtx.get());
+    auto step = job->step_map.find(request.step_id());
+    if (step == job->step_map.end() || !step->second->supervisor_stub)
+      return false;
+    const auto& protocol = step->second->step_to_d.interactive_meta().mpi();
+    if (!((request.protocol() == crane::grpc::mpi::PROTOCOL_PMI &&
+           protocol == kMpiTypePmi2) ||
+          (request.protocol() == crane::grpc::mpi::PROTOCOL_PMIX &&
+           protocol == kMpiTypePmix)))
+      return false;
+    supervisor = step->second->supervisor_stub;
   }
-
-  absl::MutexLock lk(job->step_map_mtx.get());
-  auto step_it = job->step_map.find(step_id);
-  if (step_it == job->step_map.end()) {
-    CRANE_ERROR(
-        "[Step #{}.{}] Failed to find step allocation when receiving PMIx "
-        "ports",
-        job_id, step_id);
-    return false;
-  }
-
-  auto& stub = step_it->second->supervisor_stub;
-  if (!stub) {
-    CRANE_ERROR(
-        "[Step #{}.{}] Supervisor stub is null when receiving PMIx ports",
-        job_id, step_id);
-    return false;
-  }
-
-  auto result = stub->ReceivePmixPort(pmix_ports);
-  if (result != CraneErrCode::SUCCESS) {
-    CRANE_ERROR("[Step #{}.{}] Failed to deliver PMIx ports to supervisor: {}",
-                job_id, step_id, CraneErrStr(result));
-    return false;
-  }
-
-  CRANE_TRACE(
-      "[Step #{}.{}] Successfully delivered {} PMIx ports to supervisor",
-      job_id, step_id, pmix_ports.size());
-
-  return true;
+  return supervisor->ReceiveMpiEndpoints(request) == CraneErrCode::SUCCESS;
 }
 
 }  // namespace Craned

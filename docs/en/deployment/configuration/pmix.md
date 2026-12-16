@@ -46,6 +46,8 @@ Use `-DCRANE_ENABLE_PMIX=OFF` to disable the feature explicitly. A path hint is 
 UCX transport defaults to OFF. After installing its SDK, opt in with `-DCRANE_ENABLE_UCX=ON`; PMIx must also be enabled,
 and pkg-config must find UCX 1.12 or newer. Merely installing UCX does not change the selected product features.
 
+> **Upgrade note**: This release replaces the previous internal `BroadcastPmixPort` RPC with unified MPI endpoint RPCs. Mixed-version `cranectld` and `craned`/`csupervisor` nodes are not wire compatible for PMIx steps during a rolling upgrade; drain active MPI steps before upgrading, then upgrade the controller, compute daemons/supervisors, and `crun` together to matching versions.
+
 ---
 
 ## 2. Quick Start

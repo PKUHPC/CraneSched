@@ -1107,23 +1107,20 @@ void CtldClient::StepStatusChangeAsync(
       static_cast<int64_t>(m_step_status_change_list_.size());
 }
 
-void CtldClient::BroadcastPmixPort(
-    const crane::grpc::BroadcastPmixPortRequest& request,
-    crane::grpc::BroadcastPmixPortReply* response) {
+void CtldClient::BroadcastMpiEndpoint(
+    const crane::grpc::mpi::BroadcastMpiEndpointRequest& request,
+    crane::grpc::mpi::BroadcastMpiEndpointReply* response) {
   grpc::ClientContext context;
   context.set_deadline(std::chrono::system_clock::now() +
                        std::chrono::seconds(kCranedRpcTimeoutSeconds));
-
   auto session = g_ctld_client_sm->GetSession();
-  if (request.craned_id() != session.craned_id) return;
+  if (request.endpoint().craned_id() != session.craned_id) return;
   auto authenticated_request = request;
   authenticated_request.set_session_id(session.session_id);
-  grpc::Status status =
-      m_stub_->BroadcastPmixPort(&context, authenticated_request, response);
-  if (!status.ok()) {
-    CRANE_ERROR("BroadcastPmixPort failed: {}, {}",
-                static_cast<int>(status.error_code()), status.error_message());
-  }
+  auto status =
+      m_stub_->BroadcastMpiEndpoint(&context, authenticated_request, response);
+  if (!status.ok())
+    CRANE_ERROR("MPI endpoint relay failed: {}", status.error_message());
 }
 
 void CtldClient::StepStatusChangeAsync(job_id_t job_id, step_id_t step_id,
@@ -1438,6 +1435,7 @@ bool CtldClient::SendStatusChanges_(
       request.set_reason(status_change.reason.value());
     if (status_change.final_status.has_value())
       request.set_final_status(status_change.final_status.value());
+    request.set_mpi_failure(status_change.mpi_failure);
 
     const auto rpc_start = std::chrono::steady_clock::now();
     status = m_stub_->StepStatusChange(&context, request, &reply);

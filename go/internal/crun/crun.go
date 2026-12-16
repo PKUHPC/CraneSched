@@ -70,6 +70,7 @@ const (
 	FlagIOForwardNONE string = "none"
 
 	MpiTypePmix string = "pmix"
+	MpiTypePmi2 string = "pmi2"
 )
 
 type GlobalVariables struct {
@@ -661,7 +662,8 @@ func (m *StateMachineOfCrun) StateForwarding() {
 					m.state = JobKilling
 
 				case protos.StreamCrunReply_STEP_COMPLETION_ACK_REPLY:
-					log.Debug("Job completed.")
+					m.applyStepCompletionAck(cforedReply.GetPayloadStepCompletionAckReply())
+					m.cforedReplyReceiver.MarkExpectedClose()
 					m.state = End
 				}
 			}
@@ -804,6 +806,27 @@ func (m *StateMachineOfCrun) handleTaskExitStatus(exitStatus *protos.StreamCrunR
 	}
 }
 
+func (m *StateMachineOfCrun) applyStepCompletionAck(ack *protos.StreamCrunReply_StepCompletionAckReply) {
+	if !ack.GetOk() {
+		log.Errorln("Failed to notify server of job completion")
+		m.err = util.ErrorBackend
+		return
+	}
+	// Preserve the main process's zero exit code when a job ends due to
+	// signal-based termination (Cancelled / ExceedTimeLimit / Deadline) whose
+	// main task handled SIGTERM cleanly. Only step-level runtime failures
+	// (JobStatus_Failed) override an all-zero task exit code.
+	if ack.Status != nil && ack.GetStatus() == protos.JobStatus_Failed {
+		if m.taskExitCode == 0 {
+			log.Errorf("Step ended with status %s (exit code %d).",
+				ack.GetStatus().String(), ack.GetExitCode())
+			m.err = util.ErrorBackend
+		}
+		return
+	}
+	log.Debug("Job completed.")
+}
+
 func (m *StateMachineOfCrun) resultError() error {
 	if m.err != util.ErrorSuccess {
 		return &util.CraneError{Code: m.err}
@@ -898,11 +921,7 @@ func (m *StateMachineOfCrun) StateWaitAck() {
 		return
 
 	case protos.StreamCrunReply_STEP_COMPLETION_ACK_REPLY:
-		if cforedReply.GetPayloadStepCompletionAckReply().GetOk() {
-			log.Debug("Job completed.")
-		} else {
-			log.Error("Cfored reported job completion failure.")
-		}
+		m.applyStepCompletionAck(cforedReply.GetPayloadStepCompletionAckReply())
 		m.cforedReplyReceiver.MarkExpectedClose()
 		m.state = End
 	default:
@@ -910,13 +929,6 @@ func (m *StateMachineOfCrun) StateWaitAck() {
 		m.err = util.ErrorBackend
 		m.state = End
 		return
-	}
-
-	if cforedReply.GetPayloadStepCompletionAckReply().Ok {
-		log.Debug("Job completed.")
-	} else {
-		log.Errorln("Failed to notify server of job completion")
-		m.err = util.ErrorBackend
 	}
 
 	if len(m.jobLifecycleHook.CrunEpilog) > 0 {
@@ -2107,7 +2119,7 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		log.Debugf("X11 forwarding enabled (%v:%d). ", target, port)
 	}
 
-	if FlagMpi != "" && FlagMpi != MpiTypePmix {
+	if FlagMpi != "" && FlagMpi != MpiTypePmix && FlagMpi != MpiTypePmi2 {
 		return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: unsupported MPI type %s.", FlagMpi))
 	}
 

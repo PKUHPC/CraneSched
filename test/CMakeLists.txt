@@ -7,13 +7,14 @@ set(CRANE_SUPERVISOR_TEST_LIBS
     craned_common
     Utility_CriClient
     Utility_BindFs
-    Utility_Pmix
+    Utility_Mpi
 )
 
 add_subdirectory(Container)
 add_subdirectory(CraneCtld)
 add_subdirectory(Craned)
 add_subdirectory(Utilities)
+add_subdirectory(MPI)
 add_subdirectory(Misc)
 # Tests are intentionally excluded from the default build.  Keep one explicit
 # aggregate target so CI can build every registered unit-test executable
@@ -34,14 +35,18 @@ set(CRANE_UNIT_TEST_TARGETS
     container_test
     misc_cgroup_v2_fs_test
     misc_pam_util_test
+    mpi_test
 )
+if (CRANE_ENABLE_PMI2)
+    list(APPEND CRANE_UNIT_TEST_TARGETS pmi_test)
+endif ()
+if (CRANE_ENABLE_PMIX)
+    list(APPEND CRANE_UNIT_TEST_TARGETS pmix_test pmix_event_handler_test)
+endif ()
 if (TARGET misc_bpf_device_test)
     list(APPEND CRANE_UNIT_TEST_TARGETS misc_bpf_device_test)
 endif ()
 if (TARGET misc_tracer_manager_test)
     list(APPEND CRANE_UNIT_TEST_TARGETS misc_tracer_manager_test)
-endif ()
-if (TARGET pmix_test)
-    list(APPEND CRANE_UNIT_TEST_TARGETS pmix_test)
 endif ()
 add_custom_target(crane_unit_tests DEPENDS ${CRANE_UNIT_TEST_TARGETS})

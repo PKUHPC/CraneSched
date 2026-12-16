@@ -19,6 +19,7 @@
 #pragma once
 #include <sched.h>
 
+#include <condition_variable>
 #include <mutex>
 
 #include "PublicDefs.pb.h"
@@ -27,7 +28,7 @@
 
 #include "CforedClient.h"
 #include "OomMonitor.h"
-#include "Pmix.h"
+#include "Runtime.h"
 #include "Supervisor.grpc.pb.h"
 #include "crane/BindFs.h"
 #include "crane/CriClient.h"
@@ -54,7 +55,8 @@ enum class TaskFinalizeCause : uint8_t {
   DAEMON_PROLOG_FAILED,
   INTERACTIVE_NO_PROCESS,
   TIMEOUT,
-  DEADLINE
+  DEADLINE,
+  MPI_FAILURE
 };
 
 class ITaskInstance;
@@ -105,7 +107,8 @@ class StepInstance {
 
   crane::ManualSpan execute_span_;
   crane::ManualSpan& ExecuteSpan() { return execute_span_; }
-  std::unique_ptr<pmix::PmixServer> pmix_server;
+  std::unique_ptr<mpi::Runtime> mpi_runtime;
+  bool mpi_init_failed{false};
 
   explicit StepInstance(const StepToSupv& step)
       : m_step_to_supv_(step),
@@ -138,6 +141,12 @@ class StepInstance {
   CraneErrCode Prepare();
   void CleanUp();
 
+  // Synchronize MPI runtime lifetime with concurrent gRPC endpoint deliveries.
+  bool InitMpiRuntime(std::unique_ptr<mpi::Runtime> runtime,
+                      const mpi::Config& config);
+  bool DeliverMpiEndpoints(
+      const std::vector<std::pair<CranedId, std::string>>& peers);
+
   /*
   A Step can be classified from multiple perspectives:
 
@@ -164,7 +173,6 @@ class StepInstance {
   // Perspective 3: Container support
   [[nodiscard]] bool IsPod() const noexcept;
   [[nodiscard]] bool IsContainer() const noexcept;
-  [[nodiscard]] bool IsPmix() const noexcept;
 
   [[nodiscard]] StepStatus GetStatus() const noexcept { return m_status_; }
 
@@ -267,6 +275,9 @@ class StepInstance {
   void FinalizeOomStatus();
 
  private:
+  void PublishMpiRuntime(std::unique_ptr<mpi::Runtime> runtime);
+  void ResetMpiRuntime();
+
   bool m_residual_processes_cleaned_{false};
   std::optional<TaskFinalizeCause> m_termination_cause_;
   bool m_termination_started_{false};
@@ -279,6 +290,10 @@ class StepInstance {
   crane::grpc::StepToD m_step_to_supv_;
   std::unique_ptr<cri::CriClient> m_cri_client_;
   std::unique_ptr<CforedClient> m_cfored_client_;
+  std::mutex m_mpi_runtime_mutex_;
+  std::condition_variable m_mpi_runtime_cv_;
+  size_t m_mpi_endpoint_deliveries_{0};
+  bool m_mpi_runtime_closing_{false};
   std::unordered_map<task_id_t, std::unique_ptr<ITaskInstance>> m_task_map_;
 };
 
@@ -601,6 +616,7 @@ class ProcInstance : public ITaskInstance {
   std::unique_ptr<ProcInstanceMeta> m_meta_;
   pid_t m_pid_{0};  // forked pid
   std::optional<CpuAffinityState> m_cpu_affinity_;
+  std::optional<mpi::LaunchInfo> m_mpi_launch_;
 };
 
 class TaskManager {
@@ -619,8 +635,8 @@ class TaskManager {
 
   void SupervisorFinishInit(StepStatus status);
 
-  bool ReceivePmixPort(
-      const crane::grpc::supervisor::ReceivePmixPortRequest& request);
+  bool ReceiveMpiEndpoints(
+      const crane::grpc::mpi::ReceiveMpiEndpointsRequest& request);
 
   void Wait();
   // Shutdown supervisor asynchronously with given status, exit code and reason.

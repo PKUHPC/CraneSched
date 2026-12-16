@@ -45,6 +45,8 @@ cmake --build build --parallel 4
 UCX 传输默认关闭；安装 UCX 开发包后，通过 `-DCRANE_ENABLE_UCX=ON` 显式启用，要求 PMIx 同时开启
 且 pkg-config 能找到 UCX 1.12 或更新版本。仅安装 UCX 不会自动改变构建功能。
 
+> **升级提示**：本版本已用统一的 MPI 端点 RPC 替换旧版内部 `BroadcastPmixPort` RPC，不支持控制端与计算端跨版本混部运行 PMIx step。升级前请先排空运行中的 MPI step，再协调升级 `cranectld`、`craned`/`csupervisor` 与 `crun` 至同一版本。
+
 ---
 ## 二、快速上手
 以下示例在 2 个节点、每节点 4 个 MPI 进程（共 8 个 rank）上运行 MPI 程序：

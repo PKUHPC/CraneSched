@@ -1134,6 +1134,10 @@ class CforedStreamTest : public ::testing::Test {
     g_job_scheduler->m_running_job_map_.emplace(job->JobId(), std::move(job));
   }
 
+  void RestoreSteps(JobInCtld& job) {
+    g_job_scheduler->RestoreStepServices_(job, controller_);
+  }
+
   void InvalidateWriter() {
     controller_.GetStreamProxy("login")->WithWriter(
         [](CforedStreamWriter& writer) { writer.Invalidate(); });
@@ -1192,6 +1196,44 @@ class CforedStreamTest : public ::testing::Test {
     return current;
   }
 
+  void CancelRunningStep(CommonStepInCtld* step, bool failure_first = false) {
+    step->SetStatus(crane::grpc::Running);
+    step->SetConfiguringNodes({});
+    step->SetRunningNodes({"a", "b"});
+    auto loop = uvw::loop::create();
+    auto& scheduler = *g_job_scheduler;
+    auto handle = loop->resource<uvw::async_handle>();
+    scheduler.m_cancel_job_async_handle_ = handle;
+    scheduler.m_job_status_change_async_handle_ = handle;
+    if (failure_first)
+      scheduler.StepStatusChangeAsync(42, 2, "b", crane::grpc::Completing, 1,
+                                      "rank exited before Finalize", {},
+                                      crane::grpc::Failed, true);
+    EXPECT_EQ(scheduler.TerminateRunningStep({{42, {2}}}),
+              CraneErrCode::SUCCESS);
+    handle->close();
+    loop->run();
+    scheduler.m_cancel_job_async_handle_.reset();
+    scheduler.m_job_status_change_async_handle_.reset();
+    // Apply the real queue in FIFO order without dispatching RPCs to fake
+    // nodes.
+    StepStatusChangeContext ctx;
+    decltype(scheduler.m_job_status_change_incoming_) incoming;
+    {
+      absl::MutexLock lock(&scheduler.m_job_status_change_queue_mtx_);
+      incoming.swap(scheduler.m_job_status_change_incoming_);
+      scheduler.m_job_status_change_queue_size_ = 0;
+    }
+    ASSERT_EQ(incoming.size(), failure_first ? 2U : 1U);
+    for (const auto& report : incoming) {
+      EXPECT_EQ(report.job_id, step->job_id);
+      EXPECT_EQ(report.step_id, step->StepId());
+      EXPECT_FALSE(report.ApplyTo(*step, ctx));
+    }
+    if (failure_first)
+      EXPECT_TRUE(ctx.craned_mpi_failure_steps.at("a").at(42).contains(2));
+  }
+
   void PersistPartialStatus() {
     auto& scheduler = *g_job_scheduler;
     scheduler.m_job_status_change_pending_.push_back(
@@ -1219,6 +1261,95 @@ class CforedStreamTest : public ::testing::Test {
   std::unique_ptr<grpc::Server> server_;
   std::unique_ptr<crane::grpc::CraneCtldForInternal::Stub> stub_;
 };
+
+TEST_F(CforedStreamTest, MpiCancelPrecedesRemoteFenceFailure) {
+  auto* step = InstallConfiguringStep();
+  step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmi2");
+  CancelRunningStep(step);
+  StepStatusChangeContext ctx;
+  step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_MPI_ERR,
+                         "parent cancelled Fence", "b", {}, &ctx,
+                         crane::grpc::Failed);
+  EXPECT_TRUE(ctx.craned_mpi_failure_steps.empty());
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Cancelled);
+  constexpr auto code = ExitCode::kTerminationSignalBase + SIGTERM;
+  step->StepStatusChange(crane::grpc::Completing, code, "", "a", {}, &ctx,
+                         crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalExitCode(), code);
+}
+
+TEST_F(CforedStreamTest, MpiCancelDistinguishesUnlaunchedNodeFromCleanExit) {
+  auto* step = InstallConfiguringStep();
+  step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmix");
+  CancelRunningStep(step);
+  StepStatusChangeContext ctx;
+  step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_TERMINATED,
+                         "before launch", "a", {}, &ctx,
+                         crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
+  step->StepStatusChange(crane::grpc::Completing, 0, "", "b", {}, &ctx,
+                         crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalExitCode(), 0);
+}
+
+TEST_F(CforedStreamTest, MpiCancelPreservesEarlierFailure) {
+  auto* step = InstallConfiguringStep();
+  step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmi2");
+  CancelRunningStep(step, true);
+  StepStatusChangeContext ctx;
+  step->StepStatusChange(crane::grpc::Completing, 0, "", "a", {}, &ctx,
+                         crane::grpc::Cancelled);
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
+  EXPECT_EQ(step->PendingFinalExitCode(), 1U);
+}
+
+TEST_F(CforedStreamTest, RestoresRendezvousBeforeMpiStepLaunch) {
+  JobInCtld job;
+  job.SetJobId(42);
+  job.type = crane::grpc::Batch;
+  for (const auto& [id, protocol] :
+       {std::pair{2, "pmi2"}, std::pair{3, "pmix"}}) {
+    crane::grpc::StepInEmbeddedDb record;
+    auto* spec = record.mutable_step_to_ctld();
+    spec->set_job_id(42);
+    spec->set_type(crane::grpc::Interactive);
+    spec->mutable_interactive_meta()->set_interactive_type(crane::grpc::Crun);
+    spec->mutable_interactive_meta()->set_mpi(protocol);
+    spec->mutable_interactive_meta()->set_cfored_name("login");
+    auto* attr = record.mutable_runtime_attr();
+    attr->set_step_id(id);
+    attr->set_step_type(crane::grpc::COMMON);
+    attr->set_status(crane::grpc::Configuring);
+    attr->set_pending_final_status(crane::grpc::Invalid);
+    attr->add_craned_ids("a");
+    attr->add_craned_ids("b");
+    auto step = std::make_unique<CommonStepInCtld>();
+    step->RecoverFromDb(job, record);
+    job.AddStep(std::move(step));
+  }
+  RestoreSteps(job);
+  auto& endpoints = g_job_scheduler->GetMpiEndpointsMap();
+  for (int id : {2, 3}) {
+    crane::grpc::mpi::BroadcastMpiEndpointRequest report;
+    report.set_job_id(42);
+    report.set_step_id(id);
+    report.set_protocol(id == 2 ? crane::grpc::mpi::PROTOCOL_PMI
+                                : crane::grpc::mpi::PROTOCOL_PMIX);
+    report.add_craned_ids("a");
+    report.add_craned_ids("b");
+    report.mutable_endpoint()->set_address("1234");
+    ASSERT_TRUE(endpoints.modify_if({42, id}, [&](auto& entry) {
+      report.mutable_endpoint()->set_craned_id("a");
+      ASSERT_TRUE(entry.second.Accept(report));
+      report.mutable_endpoint()->set_craned_id("b");
+      auto result = entry.second.Accept(report);
+      ASSERT_TRUE(result && *result);
+      EXPECT_EQ((**result).endpoints_size(), 2);
+    }));
+  }
+}
 
 TEST_F(CforedStreamTest, CompletionWaitsForOlderStatusWrite) {
   auto* step = InstallConfiguringStep();
@@ -1382,6 +1513,103 @@ TEST_F(CforedStreamTest, ReplaysFailedCompletionAckOnce) {
     connection.TryCancel();
     stream->Finish();
   }
+}
+
+TEST_F(CforedStreamTest, CompletionAckCarriesRuntimeFailureAfterStepRemoval) {
+  auto job = std::make_unique<Ctld::JobInCtld>();
+  job->type = crane::grpc::Batch;
+  job->SetJobId(42);
+  crane::grpc::StepInEmbeddedDb snapshot;
+  auto* request = snapshot.mutable_step_to_ctld();
+  request->set_job_id(42);
+  request->set_type(crane::grpc::Interactive);
+  request->mutable_interactive_meta()->set_cfored_name("login");
+  request->mutable_interactive_meta()->set_interactive_type(crane::grpc::Crun);
+  auto* runtime = snapshot.mutable_runtime_attr();
+  runtime->set_step_id(2);
+  runtime->set_step_type(crane::grpc::COMMON);
+  runtime->set_status(crane::grpc::Running);
+  runtime->add_execution_nodes("node");
+  runtime->add_running_nodes("node");
+  runtime->set_pending_final_status(crane::grpc::Invalid);
+  auto step = std::make_unique<Ctld::CommonStepInCtld>();
+  step->job = job.get();
+  step->RecoverFromDb(*job, snapshot);
+  auto* current = step.get();
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({current}));
+  current->SetStepId(2);
+  ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+      0, current->StepDbId(), current->RuntimeAttr()));
+  job->AddStep(std::move(step));
+  InstallJob(std::move(job));
+  controller_.RestoreInteractiveStep(current);
+
+  crane::grpc::StreamCforedRequest registration;
+  registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+  registration.mutable_payload_cfored_reg()->set_cfored_name("login");
+  grpc::ClientContext connection;
+  connection.set_deadline(std::chrono::system_clock::now() +
+                          std::chrono::seconds(5));
+  auto stream = stub_->CforedStream(&connection);
+  ASSERT_TRUE(stream->Write(registration));
+  crane::grpc::StreamCtldReply reply;
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+
+  // Completing with final_status=Failed (e.g. step prepare failure) must record
+  // the failure and preserve it even if the step finishes and is removed before
+  // cfored sends JOB_COMPLETION_REQUEST.
+  StepStatusChangeContext completing_ctx;
+  current->StepStatusChange(crane::grpc::Completing,
+                            ExitCode::EC_FILE_NOT_FOUND, "prepare failed",
+                            "node", {}, &completing_ctx, crane::grpc::Failed);
+  EXPECT_EQ(current->PendingFinalStatus(), crane::grpc::Failed);
+  EXPECT_EQ(current->PendingFinalExitCode(), ExitCode::EC_FILE_NOT_FOUND);
+
+  StepStatusChangeContext finished_ctx;
+  current->StepStatusChange(crane::grpc::Failed, ExitCode::EC_FILE_NOT_FOUND,
+                            "prepare failed", "node", {}, &finished_ctx);
+  EXPECT_EQ(finished_ctx.step_ptrs.size(), 1u);
+
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_CANCEL_REQUEST);
+
+  crane::grpc::StreamCforedRequest completion;
+  completion.set_type(crane::grpc::StreamCforedRequest::JOB_COMPLETION_REQUEST);
+  completion.mutable_payload_job_complete_req()->set_job_id(42);
+  completion.mutable_payload_job_complete_req()->set_step_id(2);
+  ASSERT_TRUE(stream->Write(completion));
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
+  const auto& ack = reply.payload_job_completion_ack();
+  EXPECT_TRUE(ack.has_status());
+  EXPECT_EQ(ack.status(), crane::grpc::Failed);
+  EXPECT_EQ(ack.exit_code(), ExitCode::EC_FILE_NOT_FOUND);
+
+  connection.TryCancel();
+  stream->Finish();
+
+  // Simulate cfored retrying a completion whose ACK was lost after Write.
+  grpc::ClientContext retry;
+  retry.set_deadline(std::chrono::system_clock::now() +
+                     std::chrono::seconds(5));
+  auto reconnected = stub_->CforedStream(&retry);
+  ASSERT_TRUE(reconnected->Write(registration));
+  ASSERT_TRUE(reconnected->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  ASSERT_TRUE(reconnected->Write(completion));
+  ASSERT_TRUE(reconnected->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
+  EXPECT_TRUE(reply.payload_job_completion_ack().has_status());
+  EXPECT_EQ(reply.payload_job_completion_ack().status(), crane::grpc::Failed);
+  EXPECT_EQ(reply.payload_job_completion_ack().exit_code(),
+            ExitCode::EC_FILE_NOT_FOUND);
+  retry.TryCancel();
+  reconnected->Finish();
 }
 
 class InteractiveStepRecoveryTest : public CforedStreamTest,

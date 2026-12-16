@@ -44,8 +44,6 @@
 #include "CforedClient.h"
 #include "CgroupManager.h"
 #include "CranedClient.h"
-#include "Pmix.h"
-#include "PmixCommon.h"
 #include "SupervisorPublicDefs.h"
 #include "SupervisorServer.h"
 #include "crane/CriClient.h"
@@ -139,7 +137,21 @@ std::expected<void, std::string> ValidatePodSandboxStatus_(
 bool UsesKillWait_(TaskFinalizeCause cause) {
   return cause == TaskFinalizeCause::CANCELLED_BY_USER ||
          cause == TaskFinalizeCause::TIMEOUT ||
-         cause == TaskFinalizeCause::DEADLINE;
+         cause == TaskFinalizeCause::DEADLINE ||
+         cause == TaskFinalizeCause::MPI_FAILURE;
+}
+
+StepInstance::TerminationStatus TerminationBeforeLaunch_(
+    const StepInstance& step, TaskFinalizeCause cause) {
+  if (cause == TaskFinalizeCause::MPI_FAILURE)
+    return {ExitCode::EC_MPI_ERR, StepStatus::Failed, "MPI runtime failure"};
+
+  // The MPI runtime is created only after Starting. Use the step spec here
+  // so an unlaunched node cannot mask a running peer's process exit status.
+  if (cause == TaskFinalizeCause::CANCELLED_BY_USER &&
+      !step.GetStep().interactive_meta().mpi().empty())
+    return {ExitCode::EC_TERMINATED, StepStatus::Cancelled, {}};
+  return {0, StepStatus::Cancelled, {}};
 }
 
 std::chrono::seconds KillWaitDuration_(uint32_t seconds) {
@@ -425,9 +437,11 @@ CraneErrCode StepInstance::Prepare() {
       this->x11_meta = std::move(x11_meta);
       close(xauth_fd);
     }
-    if (!IsDaemon() && IsPmix()) {
-      pmix_server = std::make_unique<pmix::PmixServer>();
-      pmix::Config pmix_config{
+    if (!IsDaemon() && !m_step_to_supv_.interactive_meta().mpi().empty()) {
+      auto runtime =
+          mpi::CreateRuntime(m_step_to_supv_.interactive_meta().mpi());
+      if (!runtime) return CraneErrCode::ERR_INVALID_PARAM;
+      mpi::Config mpi_config{
           .UseTls = g_config.CforedListenConf.TlsConfig.Enabled,
           .TlsCerts = g_config.CforedListenConf.TlsConfig.TlsCerts,
           .DomainSuffix = g_config.CforedListenConf.TlsConfig.DomainSuffix,
@@ -438,20 +452,74 @@ CraneErrCode StepInstance::Prepare() {
           .CranedIdOfThisNode = g_config.CranedIdOfThisNode,
           .CranedIdToNodeHostname = g_config.CranedIdToNodeHostname,
           .CranedIdToNodeAddr = g_config.CranedIdToNodeAddr,
-          .EnableSlurmCompatibleEnv = g_config.EnableSlurmCompatibleEnv};
+          .EnableSlurmCompatibleEnv = g_config.EnableSlurmCompatibleEnv,
+          .OnPmiFailure = [] {
+            g_task_mgr->TerminateStepAsync(TaskFinalizeCause::MPI_FAILURE);
+          }};
 
-      if (!pmix_server->Init(pmix_config, m_step_to_supv_)) {
-        // Init() already cleaned up PMIx internals on failure.
-        // Reset here so ~PmixServer() does not attempt a second finalize.
-        pmix_server.reset();
-        return CraneErrCode::ERR_PMIX_ERR;
+      if (!InitMpiRuntime(std::move(runtime), mpi_config)) {
+        return CraneErrCode::ERR_GENERIC_FAILURE;
       }
     }
   }
   return CraneErrCode::SUCCESS;
 }
 
+bool StepInstance::InitMpiRuntime(std::unique_ptr<mpi::Runtime> runtime,
+                                  const mpi::Config& config) {
+  auto* runtime_ptr = runtime.get();
+  PublishMpiRuntime(std::move(runtime));
+  if (!runtime_ptr->Init(config, m_step_to_supv_)) {
+    ResetMpiRuntime();
+    mpi_init_failed = true;
+    return false;
+  }
+  return true;
+}
+
+void StepInstance::PublishMpiRuntime(std::unique_ptr<mpi::Runtime> runtime) {
+  std::lock_guard lock(m_mpi_runtime_mutex_);
+  m_mpi_runtime_closing_ = false;
+  mpi_runtime = std::move(runtime);
+}
+
+bool StepInstance::DeliverMpiEndpoints(
+    const std::vector<std::pair<CranedId, std::string>>& peers) {
+  mpi::Runtime* runtime = nullptr;
+  {
+    std::lock_guard lock(m_mpi_runtime_mutex_);
+    if (m_mpi_runtime_closing_ || !mpi_runtime) return false;
+    runtime = mpi_runtime.get();
+    ++m_mpi_endpoint_deliveries_;
+  }
+  struct DeliveryGuard {
+    StepInstance* self;
+    ~DeliveryGuard() {
+      std::lock_guard lock(self->m_mpi_runtime_mutex_);
+      --self->m_mpi_endpoint_deliveries_;
+      if (self->m_mpi_endpoint_deliveries_ == 0 &&
+          self->m_mpi_runtime_closing_) {
+        self->m_mpi_runtime_cv_.notify_all();
+      }
+    }
+  } guard{this};
+  return runtime->ReceivePeers(peers);
+}
+
+void StepInstance::ResetMpiRuntime() {
+  std::unique_ptr<mpi::Runtime> runtime;
+  {
+    std::unique_lock lock(m_mpi_runtime_mutex_);
+    m_mpi_runtime_closing_ = true;
+    m_mpi_runtime_cv_.wait(lock,
+                           [this] { return m_mpi_endpoint_deliveries_ == 0; });
+    runtime = std::move(mpi_runtime);
+  }
+  runtime.reset();
+}
+
 void StepInstance::CleanUp() {
+  ResetMpiRuntime();
   if (script_path.has_value()) util::os::DeleteFile(script_path.value());
   if (x11_meta.has_value()) {
     auto x11_auth_path = x11_meta.value().x11_auth_path;
@@ -516,10 +584,6 @@ bool StepInstance::IsPod() const noexcept {
 
 bool StepInstance::IsContainer() const noexcept {
   return m_step_to_supv_.has_container_meta();
-}
-
-bool StepInstance::IsPmix() const noexcept {
-  return m_step_to_supv_.interactive_meta().mpi() == kMpiTypePmix;
 }
 
 bool StepInstance::IsDaemon() const noexcept {
@@ -839,6 +903,8 @@ TaskFinalizeCause StepInstance::RequestTermination(TaskFinalizeCause cause) {
   if (!m_termination_cause_) {
     CRANE_ASSERT(UsesKillWait_(cause));
     m_termination_cause_ = cause;
+    if (mpi_runtime && cause != TaskFinalizeCause::MPI_FAILURE)
+      mpi_runtime->BeginTermination();
     for (const auto& [task_id, task] : m_task_map_)
       task->GetFinalInfo()->cause = cause;
   }
@@ -1060,23 +1126,7 @@ void ProcInstance::InitEnvMap() {
   if (g_config.EnableSlurmCompatibleEnv)
     m_env_.insert_or_assign("SLURM_TASK_PID", std::to_string(getpid()));
 
-  if (m_parent_step_inst_->IsCrun() &&
-      m_parent_step_inst_->GetStep().interactive_meta().mpi() == kMpiTypePmix) {
-    // SetupFork() is called in the forked child process.  On failure use
-    // _exit() rather than abort() to avoid flushing stdio buffers or running
-    // parent-process destructors, and to prevent generating a core dump.
-    auto result = m_parent_step_inst_->pmix_server->SetupFork(task_id);
-    if (!result) {
-      fmt::print(stderr,
-                 "[Craned Subprocess] Pmix Server SetupFork() failed for "
-                 "task_id={}. Terminating child process.\n",
-                 task_id);
-      _exit(EXIT_FAILURE);
-    }
-    for (const auto& [k, v] : result.value()) {
-      m_env_.insert_or_assign(k, v);
-    }
-  }
+  if (m_mpi_launch_) mpi::MergeLaunchEnvironment(m_env_, *m_mpi_launch_);
 }
 
 std::string ProcInstance::ParseFilePathPattern_(const std::string& pattern,
@@ -3095,6 +3145,11 @@ CraneErrCode ProcInstance::Spawn() {
   using crane::grpc::supervisor::CanStartMessage;
   using crane::grpc::supervisor::ChildProcessReady;
 
+  if (m_parent_step_inst_->mpi_runtime) {
+    m_mpi_launch_ = m_parent_step_inst_->mpi_runtime->PrepareTask(task_id);
+    if (!m_mpi_launch_) return CraneErrCode::ERR_GENERIC_FAILURE;
+  }
+
   // NOLINTNEXTLINE(hicpp-avoid-c-arrays, modernize-avoid-c-arrays)
   int ctrl_sock_pair[2];  // Socket pair for passing control messages.
 
@@ -3124,6 +3179,9 @@ CraneErrCode ProcInstance::Spawn() {
   }
 
   if (child_pid > 0) {  // Parent proc
+    // Without this close the server would never observe EOF from an exited
+    // rank.
+    if (m_mpi_launch_) m_mpi_launch_->Close();
     m_pid_ = child_pid;
     CRANE_DEBUG("Subprocess was created for task #{} pid: {}", task_id, m_pid_);
 
@@ -3286,7 +3344,15 @@ CraneErrCode ProcInstance::Spawn() {
     }
 
     close(ctrl_fd);
-    util::os::CloseFdFrom(3);
+    if (m_mpi_launch_ && m_mpi_launch_->fd >= 0) {
+      if (!util::os::CloseFdFromExcept(3, {m_mpi_launch_->fd})) {
+        fmt::print(stderr,
+                   "Cannot preserve the PMI-2 channel during fd cleanup\n");
+        _exit(EXIT_FAILURE);
+      }
+    } else {
+      util::os::CloseFdFrom(3);
+    }
 
     if (m_parent_step_inst_->IsCrun() && m_parent_step_inst_->x11) {
       SetupChildProcCrunX11_();
@@ -3360,6 +3426,14 @@ CraneErrCode ProcInstance::Spawn() {
                      std::ranges::to<std::vector<const char*>>();
     argv_ptrs.push_back(nullptr);
 
+    if (m_mpi_launch_ && m_mpi_launch_->fd >= 0) {
+      // Prologs must not inherit the application channel. Clear CLOEXEC only
+      // after all hooks finish, immediately before executing the MPI rank.
+      auto fd = m_mpi_launch_->fd;
+      auto flags = fcntl(fd, F_GETFD);
+      if (flags < 0 || fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) < 0)
+        _exit(EXIT_FAILURE);
+    }
     // Exec
     execv(argv_ptrs[0], const_cast<char* const*>(argv_ptrs.data()));
 
@@ -3639,41 +3713,24 @@ void TaskManager::SupervisorFinishInit(StepStatus status) {
   g_craned_client->StepStatusChangeAsync(status, 0, std::nullopt);
 }
 
-bool TaskManager::ReceivePmixPort(
-    const crane::grpc::supervisor::ReceivePmixPortRequest& request) {
-  if (!m_step_.pmix_server) {
-    CRANE_ERROR(
-        "[Step#{}.{}] PMIx server is not initialized when receiving "
-        "pmix ports.",
-        g_config.JobId, g_config.StepId);
+bool TaskManager::ReceiveMpiEndpoints(
+    const crane::grpc::mpi::ReceiveMpiEndpointsRequest& request) {
+  const auto& step = m_step_.GetStep();
+  if (request.job_id() != step.job_id() || request.step_id() != step.step_id())
     return false;
-  }
-
-  auto* pmix_client = m_step_.pmix_server->GetPmixClient();
-  if (!pmix_client) {
-    CRANE_ERROR("[Step#{}.{}] PMIx client is null when receiving pmix ports.",
-                g_config.JobId, g_config.StepId);
+  const auto& protocol = step.interactive_meta().mpi();
+  if (!((request.protocol() == crane::grpc::mpi::PROTOCOL_PMI &&
+         protocol == kMpiTypePmi2) ||
+        (request.protocol() == crane::grpc::mpi::PROTOCOL_PMIX &&
+         protocol == kMpiTypePmix)))
     return false;
+  std::vector<std::pair<CranedId, std::string>> peers;
+  peers.reserve(request.endpoints_size());
+  for (const auto& endpoint : request.endpoints()) {
+    if (endpoint.craned_id() != g_config.CranedIdOfThisNode)
+      peers.emplace_back(endpoint.craned_id(), endpoint.address());
   }
-
-  CRANE_DEBUG("[Step#{}.{}] Receiving {} PMIx port(s).", g_config.JobId,
-              g_config.StepId, request.pmix_ports().size());
-
-  for (const auto& pmix_port : request.pmix_ports()) {
-    if (pmix_port.craned_id() == g_config.CranedIdOfThisNode ||
-        !g_config.CranedIdToNodeHostname.contains(pmix_port.craned_id()) ||
-        !g_config.CranedIdToNodeAddr.contains(pmix_port.craned_id())) {
-      CRANE_ERROR("[Step#{}.{}] Unexpected PMIx peer ID: {}", g_config.JobId,
-                  g_config.StepId, pmix_port.craned_id());
-      return false;
-    }
-    CRANE_TRACE("[Step#{}.{}] Emplacing PMIx stub: craned_id={}, port={}",
-                g_config.JobId, g_config.StepId, pmix_port.craned_id(),
-                pmix_port.port());
-    pmix_client->EmplacePmixStub(pmix_port.craned_id(), pmix_port.port());
-  }
-
-  return true;
+  return m_step_.DeliverMpiEndpoints(peers);
 }
 
 void TaskManager::Wait() {
@@ -3725,6 +3782,8 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
     return;
   }
 
+  if (m_step_.mpi_runtime) m_step_.mpi_runtime->TaskExited(task_id);
+
   // One-shot model: nothing to stop, just proceed to cleanup.
   CraneErrCode err;
   {
@@ -3746,6 +3805,14 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
 
   if (m_step_.AllTaskFinished()) {
     m_step_.FinalizeOomStatus();
+    const bool mpi_failure =
+        m_step_.mpi_runtime && m_step_.mpi_runtime->Failed();
+    if (mpi_failure &&
+        status.final_status_on_termination == StepStatus::Completed) {
+      status.final_status_on_termination = StepStatus::Failed;
+      status.max_exit_code = ExitCode::EC_MPI_ERR;
+      status.final_reason_on_termination = "MPI runtime failure";
+    }
     DelTerminationTimer_();
     DelSignalTimers_();
     m_step_.StopCforedClient();
@@ -3763,7 +3830,7 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
       g_craned_client->StepStatusChangeAsync(
           StepStatus::Completing, status.max_exit_code,
           status.final_reason_on_termination,
-          status.final_status_on_termination);
+          status.final_status_on_termination, mpi_failure);
     }
 
     CRANE_DEBUG("[Step #{}.{}] Final result: {} (exit code: {}, reason: {}).",
@@ -4360,6 +4427,10 @@ void TaskManager::EvCleanFinalizingTaskQueueCb_() {
       ResolveFinishedTask_(task_id, crane::grpc::JobStatus::ExceedTimeLimit,
                            ExitCode::EC_EXCEED_TIME_LIMIT, fi->reason);
       continue;
+    case TaskFinalizeCause::MPI_FAILURE:
+      ResolveFinishedTask_(task_id, crane::grpc::JobStatus::Failed,
+                           ExitCode::EC_MPI_ERR, "MPI runtime failure");
+      continue;
     case TaskFinalizeCause::CANCELLED_BY_USER: {
       uint32_t exit_code = fi->raw_exit.has_value()
                                ? raw_exit_code(*fi->raw_exit)
@@ -4558,9 +4629,7 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
       m_step_.GotNewStatus(StepStatus::Completing);
 
       auto& final_status = m_step_.final_termination_status;
-      final_status.max_exit_code = 0U;
-      final_status.final_status_on_termination = StepStatus::Cancelled;
-      final_status.final_reason_on_termination.clear();
+      final_status = TerminationBeforeLaunch_(m_step_, elem.cause);
 
       if (elem.cause != TaskFinalizeCause::NORMAL) {
         g_craned_client->StepStatusChangeAsync(
@@ -4569,7 +4638,9 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
             final_status.final_status_on_termination);
       }
 
-      g_task_mgr->ShutdownSupervisorAsync(StepStatus::Cancelled, 0U, "");
+      g_task_mgr->ShutdownSupervisorAsync(
+          final_status.final_status_on_termination, final_status.max_exit_code,
+          final_status.final_reason_on_termination);
       continue;
     }
 
@@ -4597,6 +4668,11 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
 
     for (task_id_t task_id : m_step_.GetTaskIds()) {
       auto* task = m_step_.GetTaskInstance(task_id);
+      // Closing channels while cancelling or timing out a task can report an
+      // MPI failure. Preserve the cause that initiated that shutdown.
+      if (elem.cause == TaskFinalizeCause::MPI_FAILURE &&
+          task->GetFinalInfo()->cause != TaskFinalizeCause::NORMAL)
+        continue;
       task->GetFinalInfo()->cause = elem.cause;
 
       if (auto exec_id = task->GetExecId(); exec_id.has_value()) {
@@ -4846,9 +4922,12 @@ void TaskManager::EvGrpcExecuteStepCb_() {
         prep_span.SetStatus(crane::StatusCode::kError, "prepare_failed");
         m_step_.ExecuteSpan().SetStatus(crane::StatusCode::kError,
                                         "prepare_failed");
+        const auto cause = m_step_.mpi_init_failed
+                               ? TaskFinalizeCause::MPI_FAILURE
+                               : TaskFinalizeCause::STEP_PREPARE_FAILED;
         for (auto task_id : m_step_.task_ids) {
           g_task_mgr->FinalizeTaskAsync(
-              task_id, TaskFinalizeCause::STEP_PREPARE_FAILED,
+              task_id, cause,
               std::format("Failed to prepare step, code: {}",
                           static_cast<int>(err)));
         }

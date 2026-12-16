@@ -75,6 +75,7 @@ option(CRANE_ENABLE_SCHED_ALGO_TRACE_LOG "Enable verbose scheduler algorithm tra
 option(CRANE_ENABLE_LUA "Enable lua support" ON)
 
 option(CRANE_ENABLE_PMIX "Enable PMIx support" ON)
+option(CRANE_ENABLE_PMI2 "Enable native PMI runtime with PMI-1.1 compatibility" ON)
 option(CRANE_ENABLE_UCX "Enable UCX transport for PMIx" OFF)
 
 option(CRANE_ENABLE_TESTS "Enable test targets" OFF)
