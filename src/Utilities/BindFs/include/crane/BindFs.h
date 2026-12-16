@@ -22,6 +22,8 @@
 
 #include <expected>
 #include <filesystem>
+#include <string>
+#include <vector>
 
 #include "crane/PasswordEntry.h"
 
@@ -51,6 +53,12 @@ class IdMappedBindFs {
 
   std::filesystem::path GetMountedPath() { return m_target_; }
   bool ValidateMetadata(const BindFsMetadata& metadata) const;
+
+  [[nodiscard]] static std::vector<std::string> BuildMountArgs(
+      const std::filesystem::path& bindfs_bin,
+      const std::filesystem::path& source, const std::filesystem::path& target,
+      uid_t uid_offset, gid_t gid_offset, const std::string& user, uid_t kuid,
+      const std::string& group, gid_t kgid);
 
  private:
   static bool CheckMountValid_(const std::filesystem::path& mount_path);
