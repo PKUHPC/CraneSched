@@ -361,7 +361,7 @@ configure `DeviceCniPipeline`.
 
 CraneSched container features include some advanced capabilities that require additional configuration:
 
-- **Fake Root (User Namespace)**: Use user namespaces to provide "fake root" isolation inside containers; this requires **SubID**. If you need to mount directories and the underlying filesystem does not support ID Mapped Mounts, install **BindFs**.
+- **Fake Root (User Namespace)**: Use user namespaces to provide "fake root" isolation inside containers; this requires **SubID**. If the host kernel does not support `overlayfs` ID Mapped Mounts, enable **`slow_chown`** in containerd. If you need to mount host directories whose underlying filesystem does not support ID Mapped Mounts, install **BindFs**.
 
 #### SubID
 
@@ -375,6 +375,38 @@ In "Unmanaged" mode, CraneSched only reads SubID information from the system via
 Some systems can obtain SubID information from an LDAP server via sssd. Refer to documentation for FreeIPA, OpenLDAP, and similar solutions for configuration guidance.
 
 To switch SubID management modes or configure the explicit mappings used by Managed mode, see the [Container Configuration](#container-configuration) section below.
+
+#### Containerd OverlayFS (slow_chown)
+
+!!! note
+    `slow_chown` and `BindFs` below address two different layers and do not replace each other:
+
+    - **`slow_chown = true`**: Addresses **container image rootfs (`overlayfs`)** when the host kernel does not support ID Mapped Mounts on `overlayfs`.
+    - **`BindFs`**: Addresses **mounted host volume directories** (such as NFS or other backing filesystems) that do not support ID Mapped Mounts.
+
+!!! warning
+    Enabling `slow_chown = true` causes containerd to fall back to recursively `chown`ing image layers for UID/GID mapping, which adds noticeable startup latency, disk I/O, and storage overhead. **Enable it only on hosts whose kernel does not support `overlayfs` ID Mapped Mounts.**
+
+When running containers with containerd and `--userns` (Fake Root) on a host kernel that does not support `overlayfs` ID Mapped Mounts (upstream Linux added native support in 5.19; for example, RHEL/Rocky Linux 9.3 default `5.14` kernels—check containerd logs on your node to confirm), the containerd 2.x `overlayfs` snapshotter refuses to start the container with:
+
+```text
+snapshotter "overlayfs" doesn't support idmap mounts on this host, configure `slow_chown` to allow a slower and expensive fallback
+```
+
+In that case, enable `slow_chown` in `/etc/containerd/config.toml` (`version = 3`) on compute nodes:
+
+```toml
+version = 3
+
+[plugins.'io.containerd.snapshotter.v1.overlayfs']
+  slow_chown = true
+```
+
+Restart `containerd` to apply the change:
+
+```bash
+systemctl restart containerd
+```
 
 #### BindFs
 

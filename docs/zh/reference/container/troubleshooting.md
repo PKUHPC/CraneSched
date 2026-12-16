@@ -225,6 +225,27 @@ Permission denied: '/data/file'
 
 ---
 
+### 开启 UserNS 时报错 overlayfs 不支持 idmap mounts
+
+**错误现象**
+
+启用 `--userns`（Fake Root）提交容器作业时启动失败，节点 `containerd` 或 `csupervisor` 日志中出现：
+
+```text
+snapshotter "overlayfs" doesn't support idmap mounts on this host, configure `slow_chown` to allow a slower and expensive fallback
+```
+
+**可能原因**
+
+计算节点宿主机内核不支持 `overlayfs` ID Mapped Mounts（例如 RHEL/Rocky Linux 9.3 默认 `5.14` 内核，低于上游 Linux 5.19）。注意此限制位于容器镜像 rootfs 层，与宿主机挂载卷所需的 `BindFs` 不同。
+
+**解决方案**
+
+1. 临时规避：提交作业时显式添加 `--userns=false`（或 `cbatch --pod --pod-userns=false`）关闭用户命名空间。
+2. 管理员修复：升级节点内核至支持 `overlayfs` ID Mapped Mounts 的版本，或参考[容器功能部署 - Containerd OverlayFS (slow_chown)](../../deployment/container.md#containerd-overlayfs-slow_chown) 在 containerd 配置中启用 `slow_chown = true`。
+
+---
+
 ### GPU 设备不可用
 
 **错误现象**
