@@ -1,25 +1,70 @@
-# Upgrade from v1.1.3
+# Upgrade from v1.1.3 to v2.0
 
 This runbook is for control-plane administrators upgrading CraneSched v1.1.3
-to the current release.
+to v2.0. Clusters running post-v1.1.3 builds that still use legacy embedded
+databases (UnQLite or BerkeleyDB) follow the same procedure when upgrading to
+the RocksDB-only v2.0 release.
 
 !!! warning
-    The current release does not guarantee forward compatibility for pending
-    or running jobs. Drain or cancel every active job before stopping
-    CraneCtld. This procedure does not restore active runtime state from the
-    v1.1.3 EmbeddedDB. See
+    v2.0 does not guarantee forward compatibility for pending or running jobs,
+    and removes the UnQLite and BerkeleyDB embedded database backends. Drain or
+    cancel every active job before stopping CraneCtld. This procedure does not
+    restore active runtime state from the legacy EmbeddedDB, and an empty
+    RocksDB must never be opened for submissions against an existing MongoDB
+    history without restoring the job ID counters. See
     [issue #950](https://github.com/PKUHPC/CraneSched/issues/950) for the
     planned compatibility work.
 
 ## Preparation
 
-Craned creates new log files with mode `0600`, including new files after rotation.
-Reopening existing logs preserves their owner, group, and permissions, including
-access granted to log collectors. Existing `0644` logs are not tightened automatically;
-administrators can restrict them as needed. Supervisor log permissions are unchanged.
+### Breaking Changes and Pre-upgrade Checklist
 
-Before the maintenance window, copy `scripts/upgrade_data.py` from the
-target release source tree to the v1.1.3 control node, for example as
+Review these key differences from v1.1.3 before starting v2.0:
+
+1. **RocksDB is the only EmbeddedDB backend**: v2.0 removes `Unqlite` and
+   `BerkeleyDB`. If `database.yaml` still sets `CraneEmbeddedDbBackend: Unqlite`
+   or `BerkeleyDB`, v2.0 `cranectld` exits at startup with
+   `Unsupported CraneEmbeddedDbBackend; expected RocksDB.`. Change the value to
+   `RocksDB` (or remove the key to use the default) before starting v2.0; see
+   [Database Configuration](configuration/database.md).
+2. **MongoDB requirements and automatic migration (`v0 -> v1 -> v2`)**: MongoDB
+   must run in replica set mode (`>= 4.4` is recommended to enable `creport`
+   summary queries; `>= 4.2` is required for pipeline updates during migration).
+   On its first start, v2.0 `cranectld` automatically runs:
+   - `v0 -> v1`: copy-migrate-swap from `task_table` to `job_table`, retaining
+     the original collection as `task_table_backup_v0`. Ensure free disk space
+     at least equal to the current `task_table` size on the MongoDB data volume.
+   - `v1 -> v2`: idempotent in-place backfill of `is_latest`, dropping obsolete
+     indexes and building `latest_*` partial indexes plus
+     `(job_db_id, requeue_count)`. On large historical collections, the initial
+     index build adds one-time startup latency. If duplicate
+     `(job_id, requeue_count)` documents exist, migration aborts before
+     modifying any document so duplicates can be resolved first.
+3. **`/etc/crane/config.yaml` changes**:
+   - If TLS was enabled in v1.1.3, migrate the flat keys (`UseTls`,
+     `ServerCertFilePath`, `ServerKeyFilePath`, `CaCertFilePath`,
+     `DomainSuffix`) to the structured `TLS:` block; see
+     [PKI Security Configuration](configuration/pki.md).
+   - The priority weight typo `PriorityWeightQ0S` (digit `0`) has been fixed to
+     `PriorityWeightQoS` (letter `o`).
+   - `cranectld` adds an internal listen port `CraneCtldForInternalListenPort`
+     (default `10013`); allow it in firewall rules if applicable. See
+     [Configuration Reference](configuration/config.md).
+4. **Compute-node systemd unit and log permissions**:
+   - The v2.0 `craned.service` unit adds `KillMode=process`, `Delegate=yes`,
+     `LimitMEMLOCK=infinity`, `LimitSTACK=infinity`, and
+     `EnvironmentFile=-/etc/sysconfig/craned`. If you previously customized or
+     overrode `craned.service`, reconcile it and run `systemctl daemon-reload`.
+   - Craned creates new log files with mode `0600`, including new files after
+     rotation. Reopening existing logs preserves their owner, group, and
+     permissions, including access granted to log collectors. Existing `0644`
+     logs are not tightened automatically; administrators can restrict them as
+     needed. Supervisor log permissions are unchanged.
+
+### Upgrade Tool Setup
+
+Before the maintenance window, copy `scripts/upgrade_data.py` from the v2.0
+source tree to the control node, for example as
 `/root/crane-upgrade/upgrade_data.py`. The script is not installed by the
 CraneSched RPM/DEB. Install `python3-pyyaml` on RHEL-compatible systems or
 `python3-yaml` on Debian-based systems. The control node must also provide
@@ -152,10 +197,23 @@ runtime directory:` and `SUCCESS: CraneCtld runtime directory cleared:`, both
 followed by the same path. Do not restore the old EmbeddedDB before starting
 the upgraded release.
 
-### 5. Install and start the release
+### 5. Install, update configuration, and start v2.0
 
-Install the target packages or binaries while retaining the backed-up site
-configuration. Start only the plugin service and CraneCtld first:
+Install the v2.0 packages or binaries while retaining the backed-up site
+configuration, and apply the required configuration updates **before** starting
+`cranectld`:
+
+1. In `/etc/crane/database.yaml` (or the file pointed to by `DbConfigPath`),
+   set `CraneEmbeddedDbBackend` to `RocksDB` (or remove the key) so v2.0 does
+   not reject a legacy backend value. Optionally tune `RocksDb` settings as
+   described in [Database Configuration](configuration/database.md).
+2. Review `/etc/crane/config.yaml` for the `TLS:` block, `PriorityWeightQoS`,
+   and firewall access for `CraneCtldForInternalListenPort` (default `10013`).
+3. Run `sudo systemctl daemon-reload` on control and compute nodes (if
+   `craned.service` was previously customized, verify `KillMode=process` and
+   `Delegate=yes` are present).
+
+Start only the plugin service and `cranectld` first:
 
 ```bash
 sudo systemctl daemon-reload
@@ -164,9 +222,10 @@ sudo systemctl start cranectld
 systemctl is-active cranectld
 ```
 
-On its first start, CraneCtld automatically upgrades the historical job
-database when required. Inspect the service state and the complete log from the
-current boot:
+On its first start, v2.0 `cranectld` automatically upgrades the historical job
+database (`v0 -> v1 -> v2`) and builds the new indexes (allow extra startup
+time on large historical collections). Inspect the service state and the
+complete log from the current boot:
 
 ```bash
 systemctl is-active cranectld
@@ -174,9 +233,10 @@ journalctl -u cranectld -b --no-pager
 ```
 
 `cranectld` must remain `active`, and the log must contain no database
-initialization or upgrade error. Successful historical reads through `cacct` in
-step 7 are the final acceptance criterion. Keep the backup from step 3 through
-acceptance and the required retention period.
+initialization, migration, or index creation error. Successful historical reads
+through `cacct` and passing the canary check in step 7 are the final acceptance
+criteria. Keep the backup from step 3 through acceptance and the required
+retention period.
 
 ### 6. Restore next-job IDs
 

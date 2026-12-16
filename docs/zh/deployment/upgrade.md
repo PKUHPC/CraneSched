@@ -1,25 +1,59 @@
-# 从 v1.1.3 升级
+# 从 v1.1.3 升级到 v2.0
 
-本文是控制节点管理员从 CraneSched v1.1.3 升级到当前版本的操作规程。
+本文是控制节点管理员从 CraneSched v1.1.3 升级到 v2.0 的操作规程。若集群运行的是
+v1.1.3 之后但仍使用旧版嵌入式数据库（UnQLite 或 BerkeleyDB）的版本，升级到仅支持
+RocksDB 的 v2.0 时同样遵循本流程。
 
 !!! warning
-    当前版本不能保证 pending 或 running 作业的前向兼容。停止 CraneCtld 前必须
-    排空或取消所有活动作业。本流程不会把 v1.1.3 EmbeddedDB 中的活动作业状态
-    恢复到新版本。后续兼容性工作见
+    v2.0 不能保证 pending 或 running 作业的前向兼容，且已移除 UnQLite 与
+    BerkeleyDB 嵌入式数据库后端。停止 CraneCtld 前必须排空或取消所有活动作业。
+    本流程不会把旧 EmbeddedDB 中的活动作业状态恢复到新版本，也不能在不恢复作业
+    ID 计数器的情况下直接用空 RocksDB 接管已有 MongoDB 历史库。后续兼容性工作见
     [issue #950](https://github.com/PKUHPC/CraneSched/issues/950)。
 
 ## 准备
 
-Craned 新建日志文件时使用 `0600` 权限，包括轮转后创建的新文件。重新打开已有日志时保留
-其属主、属组和权限，包括管理员为日志采集程序授予的访问权限。已有 `0644` 日志不会自动
-收紧权限，管理员可按需调整。Supervisor 的日志权限策略保持不变。
+### 关键变更与前置检查
 
-升级前，把目标版本源码中的 `scripts/upgrade_data.py` 单独复制到 v1.1.3
-控制节点，例如保存为 `/root/crane-upgrade/upgrade_data.py`。该脚本不随
-CraneSched RPM/DEB 安装。控制节点需要安装 `python3-pyyaml`（RHEL 系）或
-`python3-yaml`（Debian 系），并且必须能执行 `mongosh`、`mongodump`、
-`mongorestore` 和 `ccontrol`。以下命令块使用 Bash 语法，并假定在同一个 root
-shell 中执行：
+启动 v2.0 前请先核对以下与 v1.1.3 的关键差异：
+
+1. **嵌入式数据库仅支持 RocksDB**：v2.0 已移除 `Unqlite` 和 `BerkeleyDB`。若
+   `database.yaml` 中仍保留 `CraneEmbeddedDbBackend: Unqlite` 或 `BerkeleyDB`，
+   v2.0 `cranectld` 会直接报错退出（`Unsupported CraneEmbeddedDbBackend; expected RocksDB.`）。
+   升级启动前必须将其改为 `RocksDB`（或删除该键以使用默认值），详见
+   [数据库配置](configuration/database.md)。
+2. **MongoDB 版本与自动迁移（`v0 → v1 → v2`）**：MongoDB 须运行在副本集模式
+   （建议 `>= 4.4` 以启用 `creport` 汇总查询，最低需 `>= 4.2` 支持迁移更新管道）。
+   v2.0 `cranectld` 首次启动会自动依次完成：
+   - `v0 → v1`：以 copy-migrate-swap 将 `task_table` 迁移为 `job_table`，原表保留为
+     `task_table_backup_v0`。迁移期间 MongoDB 数据目录需预留至少相当于原 `task_table`
+     体积的额外空闲磁盘空间。
+   - `v1 → v2`：原地幂等回填 `is_latest` 标记，随后删除旧索引并新建 `latest_*`
+     partial indexes 与 `(job_db_id, requeue_count)` 索引。大历史表首次建索引会带来
+     一次性启动耗时；若历史库存在重复 `(job_id, requeue_count)` 文档，迁移会在修改
+     任何数据前中止报错，需先排查去重后再启动。
+3. **`/etc/crane/config.yaml` 配置变化**：
+   - 若 v1.1.3 启用了 TLS，需将旧扁平键（`UseTls`、`ServerCertFilePath`、
+     `ServerKeyFilePath`、`CaCertFilePath`、`DomainSuffix`）迁移为 v2.0 的结构化
+     `TLS:` 配置块，详见 [PKI 安全配置](configuration/pki.md)。
+   - 优先级权重键名已由 `PriorityWeightQ0S`（数字 `0`）修正为 `PriorityWeightQoS`（字母 `o`）。
+   - `cranectld` 新增内部监听端口 `CraneCtldForInternalListenPort`（默认 `10013`），
+     如有防火墙策略需放通，完整配置参考 [配置文件说明](configuration/config.md)。
+4. **计算节点 systemd unit 与日志权限**：
+   - v2.0 的 `craned.service` 新增了 `KillMode=process`、`Delegate=yes`、
+     `LimitMEMLOCK=infinity`、`LimitSTACK=infinity` 与 `EnvironmentFile=-/etc/sysconfig/craned`。
+     若此前手工覆盖过 `craned.service`，安装后需同步更新并执行 `systemctl daemon-reload`。
+   - `craned` 新建日志文件时使用 `0600` 权限（包括轮转后创建的新文件）。重新打开已有日志
+     时保留其属主、属组和权限，包括管理员为日志采集程序授予的访问权限。已有 `0644` 日志
+     不会自动收紧权限，管理员可按需调整。Supervisor 的日志权限策略保持不变。
+
+### 升级工具准备
+
+升级前，把 v2.0 源码中的 `scripts/upgrade_data.py` 单独复制到控制节点，例如保存为
+`/root/crane-upgrade/upgrade_data.py`。该脚本不随 CraneSched RPM/DEB 安装。控制节点
+需要安装 `python3-pyyaml`（RHEL 系）或 `python3-yaml`（Debian 系），并且必须能执行
+`mongosh`、`mongodump`、`mongorestore` 和 `ccontrol`。以下命令块使用 Bash 语法，并
+假定在同一个 root shell 中执行：
 
 ```bash
 crane_upgrade_tool=/root/crane-upgrade/upgrade_data.py
@@ -135,10 +169,20 @@ python3 "$crane_upgrade_tool" \
 `SUCCESS: CraneCtld runtime directory cleared: <路径>`。不要在启动新版本前恢复
 旧 EmbeddedDB。
 
-### 5. 安装并启动新版本
+### 5. 安装、更新配置并启动 v2.0
 
-安装目标版本软件包或二进制，保留已备份的现场配置。先只启动插件服务和
-CraneCtld：
+安装 v2.0 软件包或二进制，保留已备份的现场配置，并在启动 `cranectld` **之前**完成
+必要配置更新：
+
+1. 在 `/etc/crane/database.yaml`（或 `DbConfigPath` 指向的文件）中，将
+   `CraneEmbeddedDbBackend` 修改为 `RocksDB`（或删除该键），避免 v2.0 拒绝旧后端值；
+   按需补充 `RocksDb` 参数，详见 [数据库配置](configuration/database.md)。
+2. 核对 `/etc/crane/config.yaml` 中的 `TLS:` 配置块、`PriorityWeightQoS` 键名及
+   `CraneCtldForInternalListenPort`（默认 `10013`）端口放通情况。
+3. 在控制节点和计算节点执行 `sudo systemctl daemon-reload`（若此前手工覆盖过
+   `craned.service`，确认已包含 `KillMode=process` 和 `Delegate=yes`）。
+
+随后先只启动插件服务和 `cranectld`：
 
 ```bash
 sudo systemctl daemon-reload
@@ -147,17 +191,17 @@ sudo systemctl start cranectld
 systemctl is-active cranectld
 ```
 
-CraneCtld 首次启动时会按需自动升级历史作业数据库。检查服务状态和本次启动的
-完整日志：
+v2.0 `cranectld` 首次启动时会按需自动执行 MongoDB schema 升级（`v0 → v1 → v2`）并
+构建新索引（大历史表请等待初始化完成）。检查服务状态和本次启动的完整日志：
 
 ```bash
 systemctl is-active cranectld
 journalctl -u cranectld -b --no-pager
 ```
 
-`cranectld` 必须保持 `active`，日志中不能出现数据库初始化或升级错误。最终是否
-升级成功，以第 7 步能够通过 `cacct` 读取升级前历史作业为准。验收和备份保留期
-结束前不要删除第 3 步生成的备份目录。
+`cranectld` 必须保持 `active`，日志中不能出现数据库初始化、迁移或建索引错误。最终
+是否升级成功，以第 7 步能够通过 `cacct` 读取升级前历史作业并通过 canary 校验为准。
+验收和备份保留期结束前不要删除第 3 步生成的备份目录。
 
 ### 6. 恢复下一作业 ID
 
