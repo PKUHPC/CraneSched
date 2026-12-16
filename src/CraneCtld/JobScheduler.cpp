@@ -2818,9 +2818,15 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
       !CheckIfTimeLimitSecIsValid(time_limit_seconds.value()))
     return FormatRichErr(CraneErrCode::ERR_INVALID_PARAM, "");
 
-  std::vector<std::tuple<job_id_t, std::vector<CranedId>,
-                         std::optional<int64_t>, std::optional<int64_t>, bool>>
-      running_jobs_craneds;
+  struct RunningConstraintSyncTarget {
+    job_id_t job_id;
+    std::vector<CranedId> craned_ids;
+    std::optional<int64_t> node_time_limit_seconds;
+    std::optional<int64_t> node_deadline_time;
+    absl::Duration committed_time_limit;
+    absl::Time committed_deadline;
+  };
+  std::vector<RunningConstraintSyncTarget> running_jobs_craneds;
 
   {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
@@ -2937,20 +2943,23 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
             err.code() != CraneErrCode::SUCCESS)
           return err;
         end_time_updates.emplace_back(target, new_end_time, suspended_duration);
-        const bool resync_legacy = target->NeedsLegacyTimeConstraintResync();
+        const bool resync = target->NeedsLegacyTimeConstraintResync();
         std::optional<int64_t> node_time_limit_seconds;
-        if (time_limit_seconds || resync_legacy) {
+        if (time_limit_seconds || resync) {
           node_time_limit_seconds =
               absl::ToInt64Seconds(new_time_limit + suspended_duration);
         }
         std::optional<int64_t> node_deadline_time = deadline_time;
-        if (!node_deadline_time && resync_legacy &&
-            new_deadline != absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
+        if (!node_deadline_time && resync) {
           node_deadline_time = absl::ToUnixSeconds(new_deadline);
         }
-        running_jobs_craneds.emplace_back(
-            target->JobId(), target->executing_craned_ids,
-            node_time_limit_seconds, node_deadline_time, resync_legacy);
+        running_jobs_craneds.push_back(
+            {.job_id = target->JobId(),
+             .craned_ids = target->executing_craned_ids,
+             .node_time_limit_seconds = node_time_limit_seconds,
+             .node_deadline_time = node_deadline_time,
+             .committed_time_limit = new_time_limit,
+             .committed_deadline = new_deadline});
       }
     }
 
@@ -3030,6 +3039,10 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
         target->SetAccumulatedSuspendedDuration(suspended_duration);
       }
       target->SetEndTime(end_time);
+      // Mark pending node resync on every committed running-job edit so a
+      // failed RPC causes subsequent edits (e.g., deadline-only) to resend
+      // both authoritative constraints until all executing nodes acknowledge.
+      target->MarkLegacyTimeConstraintResync();
     }
 
     if (absl_deadline_time) {
@@ -3045,36 +3058,35 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
     }
   }
 
-  for (const auto& [target_job_id, target_craned_ids,
-                    effective_time_limit_seconds, target_deadline_time,
-                    resync_legacy] : running_jobs_craneds) {
-    for (const CranedId& craned_id : target_craned_ids) {
+  for (const auto& sync_target : running_jobs_craneds) {
+    for (const CranedId& craned_id : sync_target.craned_ids) {
       auto stub = g_craned_keeper->GetCranedStub(craned_id);
       if (!stub || stub->Invalid()) {
         CRANE_ERROR(
             "Failed to get valid stub for craned {} when changing time "
             "constraint of job #{}.",
-            craned_id, target_job_id);
+            craned_id, sync_target.job_id);
         // TODO: Expose partial-applied time-constraint updates to users.
         return FormatRichErr(CraneErrCode::ERR_RPC_FAILURE, "");
       }
 
       CraneErrCode err = stub->ChangeJobTimeConstraint(
-          target_job_id, effective_time_limit_seconds, target_deadline_time);
+          sync_target.job_id, sync_target.node_time_limit_seconds,
+          sync_target.node_deadline_time);
       if (err != CraneErrCode::SUCCESS) {
         CRANE_ERROR(
             "Failed to change time limit or deadline of job #{} on Node {}: {}",
-            target_job_id, craned_id, CraneErrStr(err));
+            sync_target.job_id, craned_id, CraneErrStr(err));
         // TODO: Expose partial-applied time-constraint updates to users.
         return FormatRichErr(err, "");
       }
     }
-    if (resync_legacy) {
-      LockGuard running_guard(&m_running_job_map_mtx_);
-      if (auto iter = m_running_job_map_.find(target_job_id);
-          iter != m_running_job_map_.end()) {
-        iter->second->ClearLegacyTimeConstraintResync();
-      }
+    LockGuard running_guard(&m_running_job_map_mtx_);
+    if (auto iter = m_running_job_map_.find(sync_target.job_id);
+        iter != m_running_job_map_.end() &&
+        iter->second->time_limit == sync_target.committed_time_limit &&
+        iter->second->deadline_time == sync_target.committed_deadline) {
+      iter->second->ClearLegacyTimeConstraintResync();
     }
   }
 

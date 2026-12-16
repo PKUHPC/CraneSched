@@ -2502,4 +2502,42 @@ TEST_F(RunningDeadlineUpdateTest,
       job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 50);
   EXPECT_NE(err.code(), CraneErrCode::SUCCESS);
 }
+
+TEST_F(RunningDeadlineUpdateTest,
+       ResendsUnacknowledgedTimeLimitOnSubsequentDeadlineEdit) {
+  const absl::Time start = absl::Now() - absl::Seconds(5);
+  JobInCtld* job = InstallRunningJob(start, 30, std::nullopt);
+  EXPECT_FALSE(job->NeedsLegacyTimeConstraintResync());
+
+  // 1. Time-limit increase commits on the controller, but the node RPC fails.
+  fake_craned_.FailNextChange();
+  auto err =
+      g_job_scheduler->ChangeJobTimeConstraint(job->JobId(), 60, std::nullopt);
+  EXPECT_NE(err.code(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(job->time_limit, absl::Seconds(60));
+  EXPECT_TRUE(job->NeedsLegacyTimeConstraintResync());
+  fake_craned_.ClearRequests();
+
+  // 2. A subsequent deadline-only edit resends both the unacknowledged 60s
+  //    time limit and the new deadline, then clears pending resync on success.
+  err = g_job_scheduler->ChangeJobTimeConstraint(
+      job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 45);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
+  EXPECT_FALSE(job->NeedsLegacyTimeConstraintResync());
+
+  // 3. Once acknowledged, a later deadline-only edit omits time_limit_seconds.
+  err = g_job_scheduler->ChangeJobTimeConstraint(
+      job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 50);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
+
+  const auto requests = fake_craned_.Requests();
+  ASSERT_EQ(requests.size(), 2U);
+  ASSERT_TRUE(requests[0].has_time_limit_seconds());
+  EXPECT_EQ(requests[0].time_limit_seconds(), 60);
+  ASSERT_TRUE(requests[0].has_deadline_time());
+  EXPECT_EQ(requests[0].deadline_time(), absl::ToUnixSeconds(start) + 45);
+  EXPECT_FALSE(requests[1].has_time_limit_seconds());
+  ASSERT_TRUE(requests[1].has_deadline_time());
+  EXPECT_EQ(requests[1].deadline_time(), absl::ToUnixSeconds(start) + 50);
+}
 }  // namespace Ctld

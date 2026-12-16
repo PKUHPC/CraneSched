@@ -1296,6 +1296,9 @@ struct JobInCtld {
   bool NeedsLegacyTimeConstraintResync() const {
     return legacy_time_constraints_need_resync;
   }
+  void MarkLegacyTimeConstraintResync() {
+    legacy_time_constraints_need_resync = true;
+  }
   void ClearLegacyTimeConstraintResync() {
     legacy_time_constraints_need_resync = false;
   }
