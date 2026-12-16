@@ -1147,6 +1147,7 @@ class CforedStreamTest : public ::testing::Test {
    public:
     bool fail_write{false};
     std::function<void()> before_store;
+    std::function<void(const crane::grpc::RuntimeAttrOfJob&)> before_job_store;
     bool UpdateRuntimeAttrOfStep(
         txn_id_t txn, db_id_t id,
         const crane::grpc::RuntimeAttrOfStep& attr) override {
@@ -1159,6 +1160,12 @@ class CforedStreamTest : public ::testing::Test {
       if (fail_write) return false;
       return RocksDbEmbeddedStore::UpdateRuntimeAttrOfStepIfExists(txn, id,
                                                                    attr);
+    }
+    bool UpdateRuntimeAttrOfJob(
+        txn_id_t txn, db_id_t id,
+        const crane::grpc::RuntimeAttrOfJob& attr) override {
+      if (before_job_store) before_job_store(attr);
+      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfJob(txn, id, attr);
     }
   };
 
@@ -1592,13 +1599,12 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
   auto* fault = InjectFault();
   bool observed_requeue_write = false;
   bool node0_drained_before_requeue_write = false;
-  fault->before_store = [&] {
-    if (!observed_requeue_write) {
+  fault->before_job_store = [&](const crane::grpc::RuntimeAttrOfJob& attr) {
+    if (attr.job_id() == job0 && attr.status() == crane::grpc::Pending &&
+        attr.requeue_count() == 1) {
+      observed_requeue_write = true;
       auto n0 = g_meta_container->GetCranedMetaPtr("node0");
-      if (n0 && n0->drain) {
-        observed_requeue_write = true;
-        node0_drained_before_requeue_write = true;
-      }
+      node0_drained_before_requeue_write = n0 && n0->drain;
     }
   };
 
@@ -1628,8 +1634,9 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
                    now_ts, /*node_launch_fault=*/true,
                    "Step cgroup creation failed");
   FlushStatusChanges();
-  fault->before_store = nullptr;
+  fault->before_job_store = nullptr;
 
+  EXPECT_TRUE(observed_requeue_write);
   EXPECT_TRUE(node0_drained_before_requeue_write);
 
   {
