@@ -1351,15 +1351,16 @@ TEST_F(CforedStreamTest, RestoresRendezvousBeforeMpiStepLaunch) {
   }
 }
 
+std::unique_ptr<MongodbClient> TakeSharedTestMongodbClient();
+void ReturnSharedTestMongodbClient(std::unique_ptr<MongodbClient> client);
+
 TEST_F(CforedStreamTest, CompletionWaitsForOlderStatusWrite) {
   auto* step = InstallConfiguringStep();
   auto* fault = InjectFault();
   auto old_level = std::exchange(g_config.CraneCtldDebugLevel, "off");
-  g_db_client = std::make_unique<MongodbClient>();
+  g_db_client = TakeSharedTestMongodbClient();
   absl::Cleanup cleanup = [&] {
-    g_db_client.reset();
-    spdlog::drop("mongodb");
-    g_runtime_status.db_logger.reset();
+    ReturnSharedTestMongodbClient(std::move(g_db_client));
     g_config.CraneCtldDebugLevel = std::move(old_level);
   };
   std::promise<void> writing, release, requested;

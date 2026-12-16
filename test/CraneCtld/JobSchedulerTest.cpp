@@ -8,16 +8,115 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "Accounting/AccountMetaContainer.h"
 #include "Array.h"
+#include "Database/DbClient.h"
 #include "Database/EmbeddedDbClient.h"
 #include "Database/RocksDbEmbeddedStore.h"
 #include "JobScheduler.h"
+#include "Node/CranedMetaContainer.h"
+#include "RpcService/CranedKeeper.h"
+
+namespace {
+struct ArchivedJobRecord {
+  crane::grpc::JobStatus status{crane::grpc::Invalid};
+  uint32_t exit_code{0};
+  int64_t end_time_sec{0};
+};
+
+struct ArchivedStepRecord {
+  step_id_t step_id{0};
+  int64_t end_time_sec{0};
+};
+
+struct TestArchiveCapture {
+  std::unordered_map<job_id_t, ArchivedJobRecord> jobs;
+  std::vector<ArchivedStepRecord> steps;
+};
+
+TestArchiveCapture* g_test_archive_capture = nullptr;
+}  // namespace
+
+extern "C" bool
+__real__ZN4Ctld13MongodbClient10InsertJobsERKSt13unordered_setIPNS_9JobInCtldESt4hashIS3_ESt8equal_toIS3_ESaIS3_EE(
+    Ctld::MongodbClient* self,
+    const std::unordered_set<Ctld::JobInCtld*>& jobs);
+
+extern "C" bool
+__wrap__ZN4Ctld13MongodbClient10InsertJobsERKSt13unordered_setIPNS_9JobInCtldESt4hashIS3_ESt8equal_toIS3_ESaIS3_EE(
+    Ctld::MongodbClient* self,
+    const std::unordered_set<Ctld::JobInCtld*>& jobs) {
+  if (g_test_archive_capture == nullptr) {
+    return __real__ZN4Ctld13MongodbClient10InsertJobsERKSt13unordered_setIPNS_9JobInCtldESt4hashIS3_ESt8equal_toIS3_ESaIS3_EE(
+        self, jobs);
+  }
+  for (const Ctld::JobInCtld* job : jobs) {
+    g_test_archive_capture->jobs[job->JobId()] = {
+        .status = job->Status(),
+        .exit_code = job->ExitCode(),
+        .end_time_sec = job->EndTimeInUnixSecond()};
+  }
+  return true;
+}
+
+extern "C" bool
+__real__ZN4Ctld13MongodbClient11InsertStepsERKSt13unordered_setIPNS_10StepInCtldESt4hashIS3_ESt8equal_toIS3_ESaIS3_EE(
+    Ctld::MongodbClient* self,
+    const std::unordered_set<Ctld::StepInCtld*>& steps);
+
+extern "C" bool
+__wrap__ZN4Ctld13MongodbClient11InsertStepsERKSt13unordered_setIPNS_10StepInCtldESt4hashIS3_ESt8equal_toIS3_ESaIS3_EE(
+    Ctld::MongodbClient* self,
+    const std::unordered_set<Ctld::StepInCtld*>& steps) {
+  if (g_test_archive_capture == nullptr) {
+    return __real__ZN4Ctld13MongodbClient11InsertStepsERKSt13unordered_setIPNS_10StepInCtldESt4hashIS3_ESt8equal_toIS3_ESaIS3_EE(
+        self, steps);
+  }
+  for (const Ctld::StepInCtld* step : steps) {
+    g_test_archive_capture->steps.push_back(
+        {.step_id = step->StepId(),
+         .end_time_sec = step->RuntimeAttr().end_time().seconds()});
+  }
+  return true;
+}
 
 namespace Ctld {
+
+namespace {
+std::unique_ptr<MongodbClient>& SharedTestMongodbClientStorage() {
+  static std::unique_ptr<MongodbClient> client;
+  return client;
+}
+
+class SharedTestMongodbClientCleanup : public ::testing::Environment {
+ public:
+  void TearDown() override {
+    SharedTestMongodbClientStorage().reset();
+    spdlog::drop("mongodb");
+    g_runtime_status.db_logger.reset();
+  }
+};
+
+const ::testing::Environment* const kSharedTestMongodbClientEnv =
+    ::testing::AddGlobalTestEnvironment(new SharedTestMongodbClientCleanup());
+}  // namespace
+
+std::unique_ptr<MongodbClient> TakeSharedTestMongodbClient() {
+  auto& storage = SharedTestMongodbClientStorage();
+  if (!storage) {
+    storage = std::make_unique<MongodbClient>();
+  }
+  return std::move(storage);
+}
+
+void ReturnSharedTestMongodbClient(std::unique_ptr<MongodbClient> client) {
+  SharedTestMongodbClientStorage() = std::move(client);
+}
 
 TEST(SchedulerAlgoTest, PreemptionTrialMatchesCommittedNumaRelease) {
   const auto at = [](int seconds) { return absl::FromUnixSeconds(seconds); };
@@ -1333,6 +1432,219 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
   }
 
+  struct ScopedArchiveClient {
+    TestArchiveCapture capture;
+    std::string old_log_level;
+
+    ScopedArchiveClient()
+        : old_log_level(std::exchange(g_config.CraneCtldDebugLevel, "off")) {
+      g_test_archive_capture = &capture;
+      g_db_client = TakeSharedTestMongodbClient();
+      g_meta_container = std::make_unique<CranedMetaContainer>();
+      g_craned_keeper = std::make_unique<CranedKeeper>(1);
+    }
+    ~ScopedArchiveClient() {
+      if (g_job_scheduler && g_job_scheduler->m_rpc_worker_pool_) {
+        g_job_scheduler->m_rpc_worker_pool_->wait();
+      }
+      g_test_archive_capture = nullptr;
+      g_craned_keeper.reset();
+      spdlog::drop("conn");
+      g_runtime_status.conn_logger.reset();
+      g_meta_container.reset();
+      ReturnSharedTestMongodbClient(std::move(g_db_client));
+      g_config.CraneCtldDebugLevel = std::move(old_log_level);
+    }
+  };
+
+  struct RunningJobFixture {
+    job_id_t job_id{0};
+    job_db_id_t job_db_id{0};
+    step_db_id_t daemon_db_id{0};
+    step_id_t peer_step_id{0};
+  };
+
+  RunningJobFixture InstallRunningJobWithDaemon(
+      JobScheduler& scheduler, crane::grpc::JobStatus primary_status,
+      uint32_t primary_exit_code, crane::grpc::JobStatus daemon_status,
+      bool add_peer_step = false, int64_t time_limit_sec = 60,
+      absl::Time deadline_time = absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
+    auto job = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld submission;
+    submission.set_uid(::getuid());
+    submission.set_type(crane::grpc::Batch);
+    submission.set_no_requeue(true);
+    submission.mutable_time_limit()->set_seconds(time_limit_sec);
+    if (deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
+      submission.mutable_deadline_time()->set_seconds(
+          ToUnixSeconds(deadline_time));
+    }
+    job->SetFieldsByJobToCtld(submission);
+    job->account_chain.emplace_back("test-account");
+    job->SetStatus(crane::grpc::Running);
+    job->SetStartTime(absl::FromUnixSeconds(1000));
+    job->SetEndTime(absl::FromUnixSeconds(1000 + time_limit_sec));
+    job->SetPrimaryStepStatus(primary_status);
+    job->SetPrimaryStepExitCode(primary_exit_code);
+    job->AddDependent(crane::grpc::AFTER_ANY, 901);
+    EXPECT_TRUE(
+        g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+
+    const job_id_t job_id = job->JobId();
+    const job_db_id_t job_db_id = job->JobDbId();
+    g_account_meta_container->MallocMetaSubmitResource(*job, 1);
+    g_account_meta_container->UserAddJob(job->Username(), 1);
+
+    auto daemon = std::make_unique<DaemonStepInCtld>();
+    daemon->job = job.get();
+    daemon->job_id = job_id;
+    daemon->type = crane::grpc::Batch;
+    daemon->SetStepType(crane::grpc::DAEMON);
+    daemon->SetStepId(kDaemonStepId);
+    daemon->SetExecutionNodes({"n1"});
+    daemon->SetRunningNodes({"n1"});
+    daemon->SetStatus(daemon_status);
+    EXPECT_TRUE(g_embedded_db_client->AppendSteps({daemon.get()}));
+    const step_db_id_t daemon_db_id = daemon->StepDbId();
+    job->SetDaemonStep(std::move(daemon));
+
+    step_id_t peer_step_id = 0;
+    if (add_peer_step) {
+      auto peer = std::make_unique<CommonStepInCtld>();
+      peer->job = job.get();
+      peer->job_id = job_id;
+      peer->type = crane::grpc::Interactive;
+      peer->SetStepType(crane::grpc::COMMON);
+      peer->SetExecutionNodes({"n1"});
+      peer->SetRunningNodes({"n1"});
+      peer->SetPendingFinalStatus(crane::grpc::Invalid);
+      peer->SetStatus(crane::grpc::Completing);
+      EXPECT_TRUE(g_embedded_db_client->AppendSteps({peer.get()}));
+      peer_step_id = peer->StepId();
+      job->AddStep(std::move(peer));
+    }
+
+    scheduler.m_running_job_map_.emplace(job_id, std::move(job));
+    return {.job_id = job_id,
+            .job_db_id = job_db_id,
+            .daemon_db_id = daemon_db_id,
+            .peer_step_id = peer_step_id};
+  }
+
+  void ExpectArchivedJob(const TestArchiveCapture& capture, job_id_t job_id,
+                         crane::grpc::JobStatus status, uint32_t exit_code,
+                         int64_t end_sec) {
+    ASSERT_TRUE(capture.jobs.contains(job_id));
+    const auto& archived = capture.jobs.at(job_id);
+    EXPECT_EQ(archived.status, status);
+    EXPECT_EQ(archived.exit_code, exit_code);
+    EXPECT_EQ(archived.end_time_sec, end_sec);
+
+    JobScheduler::DependencyEvent event;
+    ASSERT_TRUE(g_job_scheduler->m_dependency_event_queue_.try_dequeue(event));
+    EXPECT_EQ(event.dependent_job_id, 901U);
+    EXPECT_EQ(event.dependee_job_id, job_id);
+    EXPECT_EQ(event.event_time, absl::FromUnixSeconds(end_sec));
+  }
+
+  void ExerciseCleanJobStatusChangePreservesActualExitTime() {
+    ScopedArchiveClient archive;
+    auto& scheduler = *g_job_scheduler;
+    const auto report_lost_daemon = [&](job_id_t job_id, int64_t seconds) {
+      google::protobuf::Timestamp reconnect_ts;
+      reconnect_ts.set_seconds(seconds);
+      scheduler.StepCompletingAndStatusChangeAsync(
+          job_id, kDaemonStepId, "n1", crane::grpc::Failed,
+          ExitCode::EC_CRANED_DOWN, "Craned re-registered but step lost.",
+          reconnect_ts);
+      scheduler.CleanJobStatusChangeQueueCb_();
+      scheduler.m_rpc_worker_pool_->wait();
+    };
+    const auto expect_archived = [&](job_id_t job_id,
+                                     crane::grpc::JobStatus status,
+                                     uint32_t exit_code, int64_t end_sec) {
+      ExpectArchivedJob(archive.capture, job_id, status, exit_code, end_sec);
+      ASSERT_EQ(archive.capture.steps.size(), 1U);
+      EXPECT_EQ(archive.capture.steps.back().step_id, kDaemonStepId);
+      EXPECT_EQ(archive.capture.steps.back().end_time_sec, end_sec);
+      archive.capture = {};
+    };
+
+    const auto timeout = InstallRunningJobWithDaemon(
+        scheduler, crane::grpc::ExceedTimeLimit, 325, crane::grpc::Completing);
+    google::protobuf::Timestamp exit_ts;
+    exit_ts.set_seconds(1090);
+    scheduler.StepStatusChangeAsync(timeout.job_id, kDaemonStepId, "n1",
+                                    crane::grpc::Completed, 0, "", exit_ts);
+    scheduler.CleanJobStatusChangeQueueCb_();
+    expect_archived(timeout.job_id, crane::grpc::ExceedTimeLimit, 325U, 1090);
+    crane::grpc::JobInEmbeddedDb saved;
+    EXPECT_FALSE(
+        g_embedded_db_client->FetchJobDataInDb(0, timeout.job_db_id, &saved));
+
+    const auto lost = InstallRunningJobWithDaemon(
+        scheduler, crane::grpc::Invalid, 0, crane::grpc::Running);
+    report_lost_daemon(lost.job_id, 7200);
+    expect_archived(lost.job_id, crane::grpc::Failed, ExitCode::EC_CRANED_DOWN,
+                    1060);
+
+    const auto deadline = absl::FromUnixSeconds(1300);
+    const auto lost_after_deadline = InstallRunningJobWithDaemon(
+        scheduler, crane::grpc::Invalid, 0, crane::grpc::Running,
+        /*add_peer_step=*/false, /*time_limit_sec=*/3600, deadline);
+    report_lost_daemon(lost_after_deadline.job_id, 3700);
+    expect_archived(lost_after_deadline.job_id, crane::grpc::Failed,
+                    ExitCode::EC_CRANED_DOWN, 1300);
+
+    const auto real_exit = InstallRunningJobWithDaemon(
+        scheduler, crane::grpc::Deadline, ExitCode::EC_REACHED_DEADLINE,
+        crane::grpc::Completing, /*add_peer_step=*/false,
+        /*time_limit_sec=*/3600, deadline);
+    exit_ts.set_seconds(1330);
+    scheduler.StepStatusChangeAsync(real_exit.job_id, kDaemonStepId, "n1",
+                                    crane::grpc::Completed, 0, "", exit_ts);
+    scheduler.CleanJobStatusChangeQueueCb_();
+    expect_archived(real_exit.job_id, crane::grpc::Deadline,
+                    ExitCode::EC_REACHED_DEADLINE, 1330);
+
+    // A live peer keeps the daemon checkpoint available for recovery.
+    const auto active = InstallRunningJobWithDaemon(
+        scheduler, crane::grpc::ExceedTimeLimit, 325, crane::grpc::Running,
+        /*add_peer_step=*/true);
+    report_lost_daemon(active.job_id, 7200);
+    EXPECT_TRUE(archive.capture.jobs.empty());
+    crane::grpc::StepInEmbeddedDb stored_daemon;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, active.daemon_db_id,
+                                                        &stored_daemon));
+    EXPECT_EQ(stored_daemon.runtime_attr().end_time().seconds(), 1060);
+  }
+
+  void ExerciseOnlineFinalizationUsesLatestConfirmedStepExit() {
+    ScopedArchiveClient archive;
+    auto& scheduler = *g_job_scheduler;
+    const auto fixture = InstallRunningJobWithDaemon(
+        scheduler, crane::grpc::ExceedTimeLimit, 325, crane::grpc::Completing,
+        /*add_peer_step=*/true);
+
+    google::protobuf::Timestamp daemon_ts;
+    daemon_ts.set_seconds(1090);
+    scheduler.StepStatusChangeAsync(fixture.job_id, kDaemonStepId, "n1",
+                                    crane::grpc::Completed, 0, "", daemon_ts);
+    scheduler.CleanJobStatusChangeQueueCb_();
+    EXPECT_TRUE(archive.capture.jobs.empty());
+
+    // A late peer report with an earlier timestamp must not move job end_time
+    // backward from the daemon's confirmed exit at 1090.
+    google::protobuf::Timestamp peer_ts;
+    peer_ts.set_seconds(1080);
+    scheduler.StepStatusChangeAsync(fixture.job_id, fixture.peer_step_id, "n1",
+                                    crane::grpc::Completed, 0, "", peer_ts);
+    scheduler.CleanJobStatusChangeQueueCb_();
+
+    ExpectArchivedJob(archive.capture, fixture.job_id,
+                      crane::grpc::ExceedTimeLimit, 325U, 1090);
+  }
+
   void SetUp() override {
     char path[] = "/tmp/crane-array-requeue-XXXXXX";
     ASSERT_NE(::mkdtemp(path), nullptr);
@@ -1344,10 +1656,16 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     loop_ = uvw::loop::create();
     g_job_scheduler->m_cancel_job_async_handle_ =
         loop_->resource<uvw::async_handle>();
+    g_job_scheduler->m_job_status_change_async_handle_ =
+        loop_->resource<uvw::async_handle>();
+    g_job_scheduler->m_clean_job_status_change_handle_ =
+        loop_->resource<uvw::async_handle>();
   }
   void TearDown() override {
     if (g_job_scheduler) {
       g_job_scheduler->m_cancel_job_async_handle_->close();
+      g_job_scheduler->m_job_status_change_async_handle_->close();
+      g_job_scheduler->m_clean_job_status_change_handle_->close();
       loop_->run();
     }
     g_job_scheduler.reset();
@@ -1729,5 +2047,15 @@ TEST_F(AccountMetaWallTimeTest,
   EXPECT_NE(multi_node.error().description().find(
                 "Cannot exec in container running on multiple nodes"),
             std::string::npos);
+}
+
+TEST_F(ArrayRequeueCancellationTest,
+       CleanJobStatusChangePreservesActualExitTime) {
+  ExerciseCleanJobStatusChangePreservesActualExitTime();
+}
+
+TEST_F(ArrayRequeueCancellationTest,
+       OnlineFinalizationUsesLatestConfirmedStepExit) {
+  ExerciseOnlineFinalizationUsesLatestConfirmedStepExit();
 }
 }  // namespace Ctld

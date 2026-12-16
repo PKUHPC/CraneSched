@@ -71,10 +71,6 @@ constexpr uint32_t kJobAggregationPollIntervalMs = 200;
 constexpr uint32_t kJobAggregationRetryBackoffMs = 500;
 constexpr uint32_t kJobAggregationMaxRetryBackoffMs = 10000;
 
-// Validate and adjust end_time to prevent it from exceeding time_limit
-// by too much. Allow 5 seconds of floating tolerance.
-constexpr int64_t kEndTimeToleranceSec = 5;
-
 //*********************************************************
 
 // CranedKeeper Constants
@@ -752,6 +748,9 @@ struct StepInCtld {
 
   bool m_held_{false};
 
+  void FinalizeEndTime_(const google::protobuf::Timestamp& timestamp,
+                        StepStatusChangeContext* context);
+
  private:
   /* ------ duplicate of the fields [1] above just for convenience ----- */
   crane::grpc::StepToCtld m_step_to_ctld_;
@@ -817,14 +816,19 @@ struct StepInCtld {
   void SetConfiguringNodes(const std::unordered_set<CranedId>& nodes);
   void NodeConfigured(const CranedId& node);
   void NodeConfiguredWithCleanupIntent(const CranedId& node);
-  void NodeConfiguredWithTerminal(const CranedId& node);
+  bool NodeConfiguredWithTerminal(const CranedId& node,
+                                  const google::protobuf::Timestamp& timestamp,
+                                  bool is_synthetic);
   bool AllNodesConfigured() const { return m_configuring_nodes_.empty(); }
 
   void SetRunningNodes(const std::unordered_set<CranedId>& nodes);
   const std::unordered_set<CranedId>& RunningNodes() const {
     return m_running_nodes_;
   }
-  void StepOnNodeFinish(const CranedId& node);
+  bool StepOnNodeFinish(const CranedId& node);
+  bool StepOnNodeFinish(const CranedId& node,
+                        const google::protobuf::Timestamp& timestamp,
+                        bool is_synthetic);
   bool AllNodesFinished() const { return m_running_nodes_.empty(); }
 
   void StepOnNodeCompleting(const CranedId& node);
@@ -911,7 +915,7 @@ struct DaemonStepInCtld : StepInCtld {
   StepStatusChange(crane::grpc::JobStatus new_status, uint32_t exit_code,
                    const std::string& reason, const CranedId& craned_id,
                    const google::protobuf::Timestamp& timestamp,
-                   StepStatusChangeContext* context);
+                   StepStatusChangeContext* context, bool is_synthetic = false);
   void RequestCleanupFromPrimaryFinish(StepStatusChangeContext* context);
 
   void RecoverFromDb(const JobInCtld& job,
@@ -958,7 +962,7 @@ struct CommonStepInCtld : StepInCtld {
       const google::protobuf::Timestamp& timestamp,
       StepStatusChangeContext* context,
       std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
-      bool mpi_failure = false);
+      bool mpi_failure = false, bool is_synthetic = false);
   void RecoverFromDb(const JobInCtld& job,
                      const crane::grpc::StepInEmbeddedDb& step_in_db) override;
   void SetFieldsOfStepInfo(
@@ -1170,6 +1174,7 @@ struct JobInCtld {
   // does not count toward the execution timeout (matching Slurm behavior).
   // Persisted to the database via RuntimeAttr.
   absl::Time suspend_time{absl::InfinitePast()};
+  absl::Time last_step_end_time{absl::InfinitePast()};
 
   bool array_parent_started{false};
 
@@ -1269,6 +1274,10 @@ struct JobInCtld {
   void SetEndTimeByUnixSecond(uint64_t val);
   absl::Time const& EndTime() const { return end_time; }
   int64_t EndTimeInUnixSecond() const { return ToUnixSeconds(end_time); }
+  bool RecordStepEndTime(absl::Time end_time);
+  [[nodiscard]] absl::Time LastStepEndTime() const {
+    return last_step_end_time;
+  }
 
   void SetSuspendTime(absl::Time const& val);
   absl::Time const& SuspendTime() const { return suspend_time; }

@@ -26,7 +26,11 @@ class FutureNodeTest : public ::testing::Test {
     g_config.CraneCtldDebugLevel = "off";
     g_craned_keeper = std::make_unique<Ctld::CranedKeeper>(0);
   }
-  static void TearDownTestSuite() { g_craned_keeper.reset(); }
+  static void TearDownTestSuite() {
+    g_craned_keeper.reset();
+    spdlog::drop("conn");
+    g_runtime_status.conn_logger.reset();
+  }
 
   void SetUp() override {
     original_config_ = std::move(g_config);

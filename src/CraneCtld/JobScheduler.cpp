@@ -5601,8 +5601,6 @@ void JobScheduler::CleanCancelJobQueueCb_() {
   }
 
   auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-  absl::Time current_time =
-      absl::FromUnixSeconds(now.seconds()) + absl::Nanoseconds(now.nanos());
 
   // Process offline craned nodes with timeout check
   for (auto&& [craned_id, terminate_batches] : running_job_craned_id_map) {
@@ -5610,31 +5608,10 @@ void JobScheduler::CleanCancelJobQueueCb_() {
       for (auto&& [terminate_source, steps] : terminate_batches) {
         (void)terminate_source;
         for (auto [job_id, step_ids] : steps) {
-          google::protobuf::Timestamp end_timestamp = now;
-
-          {
-            LockGuard running_guard_for_cancel(&m_running_job_map_mtx_);
-            auto job_it = m_running_job_map_.find(job_id);
-            if (job_it != m_running_job_map_.end()) {
-              JobInCtld* job = job_it->second.get();
-              absl::Time expected_end_time = job->EndTime();
-
-              if (current_time > expected_end_time) {
-                end_timestamp.set_seconds(ToUnixSeconds(expected_end_time));
-                end_timestamp.set_nanos(0);
-                CRANE_DEBUG(
-                    "[Job #{}] Job reached expected end_time during craned {} "
-                    "offline. "
-                    "Using expected end_time {} instead of cancel time {}.",
-                    job_id, craned_id, absl::FormatTime(expected_end_time),
-                    absl::FormatTime(current_time));
-              }
-            }
-          }
           for (auto step_id : step_ids)
             StepCompletingAndStatusChangeAsync(
                 job_id, step_id, craned_id, crane::grpc::JobStatus::Cancelled,
-                ExitCode::EC_TERMINATED, "", end_timestamp);
+                ExitCode::EC_TERMINATED, "", now);
         }
       }
       continue;
@@ -6091,7 +6068,8 @@ void JobScheduler::StepStatusChangeAsync(
     job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
     crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
     google::protobuf::Timestamp timestamp,
-    std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure) {
+    std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure,
+    bool clamp_to_expected_end) {
   EnqueueStepStatus_({.job_id = job_id,
                       .step_id = step_id,
                       .exit_code = exit_code,
@@ -6100,7 +6078,8 @@ void JobScheduler::StepStatusChangeAsync(
                       .reason = std::move(reason),
                       .timestamp = std::move(timestamp),
                       .final_status = final_status,
-                      .mpi_failure = mpi_failure});
+                      .mpi_failure = mpi_failure,
+                      .clamp_to_expected_end = clamp_to_expected_end});
 }
 
 void JobScheduler::QueueMpiCancellation_(const CommonStepInCtld& step) {
@@ -6139,7 +6118,8 @@ void JobScheduler::StepCompletingAndStatusChangeAsync(
          .craned_index = craned_index,
          .reason = std::move(reason),
          .timestamp = timestamp,
-         .final_status = terminal_status});
+         .final_status = terminal_status,
+         .clamp_to_expected_end = true});
     m_job_status_change_incoming_.push_back(
         {.job_id = job_id,
          .step_id = step_id,
@@ -6147,7 +6127,8 @@ void JobScheduler::StepCompletingAndStatusChangeAsync(
          .new_status = terminal_status,
          .craned_index = craned_index,
          .reason = std::move(terminal_reason),
-         .timestamp = std::move(timestamp)});
+         .timestamp = std::move(timestamp),
+         .clamp_to_expected_end = true});
     m_job_status_change_queue_size_.fetch_add(2, std::memory_order_relaxed);
   }
   m_job_status_change_async_handle_->send();
@@ -6171,7 +6152,8 @@ bool JobScheduler::SynthesizeStepStatusIfCranedDown_(
   for (const auto& [job_id, step_ids] : steps) {
     for (step_id_t step_id : step_ids) {
       StepStatusChangeAsync(job_id, step_id, craned_id, new_status, exit_code,
-                            reason, now);
+                            reason, now, std::nullopt, false,
+                            /*clamp_to_expected_end=*/true);
     }
   }
 
@@ -6374,7 +6356,8 @@ JobScheduler::JobStatusChangeArg::ApplyTo(
     return std::nullopt;
   }
   return step.StepStatusChange(new_status, exit_code, reason, craned_index,
-                               timestamp, &context, final_status, mpi_failure);
+                               timestamp, &context, final_status, mpi_failure,
+                               clamp_to_expected_end);
 }
 
 void JobScheduler::CleanJobStatusChangeQueueCb_() {
@@ -6444,14 +6427,14 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     LockGuard running_guard(&m_running_job_map_mtx_);
     LockGuard indexes_guard(&m_job_indexes_mtx_);
 
-    for (const auto& arg : args) {
+    for (auto& arg : args) {
       const job_id_t job_id = arg.job_id;
       const step_id_t step_id = arg.step_id;
       const uint32_t exit_code = arg.exit_code;
       const auto new_status = arg.new_status;
       const CranedId& craned_index = arg.craned_index;
       const std::string& reason = arg.reason;
-      const google::protobuf::Timestamp& timestamp = arg.timestamp;
+      auto& timestamp = arg.timestamp;
       if (new_status == crane::grpc::JobStatus::Running) {
         ++running_transition_count;
       }
@@ -6469,6 +6452,35 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
 
       std::unique_ptr<JobInCtld>& job = iter->second;
 
+      if (arg.clamp_to_expected_end) {
+        const absl::Time event_time =
+            absl::FromUnixSeconds(timestamp.seconds()) +
+            absl::Nanoseconds(timestamp.nanos());
+        absl::Time synthetic_bound = job->EndTime();
+        if (job->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec) &&
+            job->deadline_time > absl::UnixEpoch()) {
+          if (synthetic_bound <= absl::UnixEpoch() ||
+              job->deadline_time < synthetic_bound) {
+            synthetic_bound = job->deadline_time;
+          }
+        }
+        if (synthetic_bound > absl::UnixEpoch() &&
+            job->StartTime() > absl::UnixEpoch() &&
+            synthetic_bound < job->StartTime()) {
+          synthetic_bound = job->StartTime();
+        }
+        if (synthetic_bound > absl::UnixEpoch() &&
+            event_time > synthetic_bound) {
+          timestamp.set_seconds(ToUnixSeconds(synthetic_bound));
+          timestamp.set_nanos(0);
+          CRANE_DEBUG(
+              "[Job #{}] Clamping synthetic step {}.{} timestamp {} to "
+              "expected bound {}.",
+              job_id, job_id, step_id, absl::FormatTime(event_time),
+              absl::FormatTime(synthetic_bound));
+        }
+      }
+
       CRANE_TRACE_SCOPE_FROM_REMOTE(sc_job_span, "job/status_change",
                                     job->Traceparent());
       sc_job_span.SetAttribute("job_id", job_id);
@@ -6484,7 +6496,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
             job->JobId(), step_id, new_status);
         auto* step = job->DaemonStep();
         job_finished_status = step->StepStatusChange(
-            new_status, exit_code, reason, craned_index, timestamp, &context);
+            new_status, exit_code, reason, craned_index, timestamp, &context,
+            arg.clamp_to_expected_end);
       } else {
         CommonStepInCtld* step = job->GetStep(step_id);
         if (step == nullptr) {
@@ -6518,19 +6531,11 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         job->SetStatus(job_finished_status.value().first);
         job->SetExitCode(job_finished_status.value().second);
 
-        absl::Time end_time = absl::FromUnixSeconds(timestamp.seconds()) +
-                              absl::Nanoseconds(timestamp.nanos());
-        absl::Time expected_end_time = job->EndTime();
-
-        if (end_time >
-            expected_end_time + absl::Seconds(kEndTimeToleranceSec)) {
-          CRANE_WARN(
-              "[Job #{}] Reported end_time {} exceeds expected end_time {} by "
-              "more than {}s. Adjusting to expected end_time.",
-              job->JobId(), absl::FormatTime(end_time),
-              absl::FormatTime(expected_end_time), kEndTimeToleranceSec);
-          end_time = expected_end_time;
-        }
+        const absl::Time end_time =
+            job->LastStepEndTime() != absl::InfinitePast()
+                ? job->LastStepEndTime()
+                : absl::FromUnixSeconds(timestamp.seconds()) +
+                      absl::Nanoseconds(timestamp.nanos());
         job->SetEndTime(end_time);
 
         for (const auto& craned_id : job->CranedIds()) {
@@ -6592,7 +6597,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         } else {
           // Normal completion path
           if (!job->IsArrayChild()) {
-            job->TriggerTerminalDependencyEvents(end_time);
+            job->TriggerTerminalDependencyEvents(job->EndTime());
           }
 
           g_account_meta_container->FreeMetaResource(*job);
@@ -7129,8 +7134,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   // Requeue jobs: archive to MongoDB then reset to Pending in EmbeddedDB.
   // Must run after the batch EmbeddedDB write (first write with terminal
   // status) and outside of running_guard scope.
-  for (const auto& job : context.requeue_jobs)
+  for (const auto& job : context.requeue_jobs) {
     g_db_client->InsertJob(job.get());
+  }
   auto requeue_final_parents = ResetAndRequeueJobs_(context.requeue_jobs);
   final_array_parents.insert(
       final_array_parents.end(),
