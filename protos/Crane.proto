@@ -450,10 +450,13 @@ message ModifyJobsExtraAttrsReply {
   repeated string not_modified_reasons = 3;
 }
 
+// Advanced admin RPC for initial setup or special maintenance.
+// 0 leaves a counter unchanged; >0 sets it. next_job_db_id should not be
+// lowered when job data exists (not blocked server-side for special maintenance).
 message ResetNextJobIdRequest {
   uint32 uid = 1;
-  uint32 next_job_id = 2;    // Reset to this value (0 = default to 1)
-  int64 next_job_db_id = 3;  // Reset to this value (0 = default to 1)
+  uint32 next_job_id = 2;    // Set to this value (0 = unchanged)
+  int64 next_job_db_id = 3;  // Set to this value (0 = unchanged)
 }
 
 message ResetNextJobIdReply {

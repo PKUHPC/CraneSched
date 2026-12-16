@@ -35,6 +35,7 @@ ccontrol <操作> <实体> [选项]
 - **release** - 释放先前暂挂的实体
 - **create** - 创建新实体
 - **delete** - 删除现有实体
+- **reset** - 重置内部计数器或状态（高级运维命令，仅管理员）
 
 ### 实体类型
 
@@ -591,6 +592,25 @@ ERRO[0000]
 ERRO[0000] command execution failed
 ```
 
+### Reset 命令（高级运维）
+
+仅管理员可用，主要用于集群初次安装、升级恢复等运维场景，一般不在日常运行中使用。
+
+```bash
+ccontrol reset <子命令> [值]
+```
+
+| 子命令 | 说明 |
+| --- | --- |
+| `next-job-id [值]` | 设置下一个作业 ID（省略时默认为 `1`），同时重置作业步 ID 计数器 |
+| `next-job-db-id [值]` | 设置下一个内部作业数据库 ID（省略时默认为 `1`） |
+| `next-step-db-id` | 将全局作业步数据库 ID 重置为 `1`，并清空各作业的步 ID 计数器 |
+| `partition-acl` | 将所有分区的允许/拒绝账户列表恢复为已加载配置的默认值 |
+| `job-history` | 清空嵌入式数据库（EmbeddedDB）中的作业与作业步记录（不影响 MongoDB） |
+
+!!! note "关于 `next-job-db-id` 的说明"
+    `next-job-db-id` 主要用于初次安装或重建空白嵌入式数据库后恢复计数。在已有活跃作业或历史记录的集群中，原则上**不应将其调小**（新值应大于已有最大 `job_db_id`），否则可能引起记录冲突或历史查询异常；省略数值参数会默认重置为 `1`。服务端保留调小能力仅面向极特殊运维场景。
+
 ## JSON 输出
 
 所有命令都支持使用 `--json` 标志输出JSON格式：
@@ -617,6 +637,7 @@ ccontrol --json show job 12345
 | Hold/Release job | 作业所有者或管理员 |
 | Create reservation | 管理员或授权用户 |
 | Delete reservation | 预留创建者或管理员 |
+| Reset 命令 | 仅管理员（高级运维） |
 
 ## 使用场景
 

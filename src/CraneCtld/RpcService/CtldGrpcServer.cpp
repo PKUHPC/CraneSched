@@ -999,7 +999,9 @@ grpc::Status CraneCtldServiceImpl::ResetNextJobId(
     return grpc::Status::OK;
   }
 
-  // Field value 0 means "don't change"; >0 means "reset to this value"
+  // Field value 0 means "don't change"; >0 means "reset to this value".
+  // Lowering is intentionally not blocked so special maintenance remains
+  // possible.
   job_id_t next_job_id = request->next_job_id();
   int64_t next_job_db_id = request->next_job_db_id();
 

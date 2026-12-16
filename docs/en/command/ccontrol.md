@@ -41,6 +41,7 @@ ccontrol <ACTION> <ENTITY> [OPTIONS]
 - **release** - Release previously held entities
 - **create** - Create new entities
 - **delete** - Delete existing entities
+- **reset** - Reset internal counters or state (advanced operations, administrator only)
 
 ### Entities
 
@@ -612,6 +613,25 @@ ERRO[0000]
 ERRO[0000] command execution failed
 ```
 
+### Reset Commands (Advanced Operations)
+
+Administrator-only maintenance commands intended for initial cluster installation, upgrade recovery, and other special operational scenarios.
+
+```bash
+ccontrol reset <target> [<value>]
+```
+
+| Target | Description |
+| --- | --- |
+| `next-job-id [<value>]` | Set the next job ID (defaults to `1`) and reset step ID counters |
+| `next-job-db-id [<value>]` | Set the next internal job database ID (defaults to `1`) |
+| `next-step-db-id` | Reset the global step database ID to `1` and clear per-job step ID counters |
+| `partition-acl` | Restore all partition ACLs to the loaded configuration defaults |
+| `job-history` | Clear job and step records in EmbeddedDB (does not affect MongoDB) |
+
+!!! note "Note on `next-job-db-id`"
+    `next-job-db-id` is intended for initial installation or restoring counters into an empty EmbeddedDB. On a cluster with active or historical jobs, it should **not be decreased** (the new value should stay above existing `job_db_id` values) to avoid record collisions or accounting query issues; omitting `<value>` resets it to `1`. Lowering remains permitted only for rare maintenance scenarios.
+
 ## JSON Output
 
 All commands support JSON output format using the `--json` flag:
@@ -638,6 +658,7 @@ Different operations require different permission levels:
 | Hold/Release job | Job owner or administrator |
 | Create reservation | Administrator or authorized user |
 | Delete reservation | Reservation creator or administrator |
+| Reset commands | Administrator only (advanced operations) |
 
 ## Use Cases
 
