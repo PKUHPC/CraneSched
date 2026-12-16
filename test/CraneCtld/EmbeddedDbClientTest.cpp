@@ -237,7 +237,7 @@ TEST_F(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
   primary->SetStepType(PRIMARY);
   primary->SetStatus(Failed);
   primary->SetExitCode(7);
-  primary->SetEndTime(absl::FromUnixSeconds(100));
+  primary->SetEndTime(absl::FromUnixSeconds(110));
   auto common = MakeStep(job.get(), "worker");
   common->SetStatus(Failed);
   common->SetExitCode(3);
@@ -298,7 +298,7 @@ TEST_F(EmbeddedDbClientTest, ReplaysTerminalStepsAfterFailedJobCheckpoint) {
   restart(finished);
   EXPECT_EQ(finished.Status(), Failed);
   EXPECT_EQ(finished.ExitCode(), 7U);
-  EXPECT_EQ(finished.EndTimeInUnixSecond(), 109);
+  EXPECT_EQ(finished.EndTimeInUnixSecond(), 110);
   Ctld::EmbeddedDbClient::DbSnapshot snapshot;
   ASSERT_TRUE(db->RetrieveLastSnapshot(&snapshot));
   EXPECT_TRUE(snapshot.running_queue.empty());

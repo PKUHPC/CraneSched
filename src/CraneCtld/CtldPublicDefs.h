@@ -747,15 +747,13 @@ struct StepInCtld {
   uint32_t m_exit_code_{};
 
   bool m_held_{false};
-  struct NodeEndTimeRecord {
-    absl::Time end_time{absl::InfinitePast()};
-    bool synthetic{false};
-  };
-  absl::Time m_recovered_node_end_time_{absl::InfinitePast()};
-  std::unordered_map<CranedId, NodeEndTimeRecord> m_node_end_times_;
+  absl::Time m_confirmed_node_end_time_{absl::InfinitePast()};
+  std::unordered_map<CranedId, absl::Time> m_synthetic_node_end_times_;
   absl::Time m_last_node_end_time_{absl::InfinitePast()};
 
-  void RecomputeLastNodeEndTime_();
+  bool RecordNodeEndTime_(const CranedId& craned_id, absl::Time end_time,
+                          bool is_synthetic, bool allow_insert);
+  void SyncLastNodeEndTimeAttr_();
 
  private:
   /* ------ duplicate of the fields [1] above just for convenience ----- */
@@ -822,14 +820,19 @@ struct StepInCtld {
   void SetConfiguringNodes(const std::unordered_set<CranedId>& nodes);
   void NodeConfigured(const CranedId& node);
   void NodeConfiguredWithCleanupIntent(const CranedId& node);
-  void NodeConfiguredWithTerminal(const CranedId& node);
+  bool NodeConfiguredWithTerminal(const CranedId& node,
+                                  const google::protobuf::Timestamp& timestamp,
+                                  bool is_synthetic);
   bool AllNodesConfigured() const { return m_configuring_nodes_.empty(); }
 
   void SetRunningNodes(const std::unordered_set<CranedId>& nodes);
   const std::unordered_set<CranedId>& RunningNodes() const {
     return m_running_nodes_;
   }
-  void StepOnNodeFinish(const CranedId& node);
+  bool StepOnNodeFinish(const CranedId& node);
+  bool StepOnNodeFinish(const CranedId& node,
+                        const google::protobuf::Timestamp& timestamp,
+                        bool is_synthetic);
   bool AllNodesFinished() const { return m_running_nodes_.empty(); }
 
   void StepOnNodeCompleting(const CranedId& node);
@@ -844,8 +847,6 @@ struct StepInCtld {
 
   void SetEndTime(absl::Time end_time);
   absl::Time EndTime() const { return m_end_time_; }
-  bool RecordNodeEndTime(const CranedId& craned_id, absl::Time end_time,
-                         bool is_synthetic, bool allow_insert);
   [[nodiscard]] absl::Time ResolvedEndTime(absl::Time end_time) const;
 
   void SetPendingFinalStatus(crane::grpc::JobStatus pending_final_status);

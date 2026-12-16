@@ -31,9 +31,7 @@ struct ArchivedJobRecord {
 };
 
 struct ArchivedStepRecord {
-  job_id_t job_id{0};
   step_id_t step_id{0};
-  crane::grpc::JobStatus status{crane::grpc::Invalid};
   int64_t end_time_sec{0};
 };
 
@@ -82,9 +80,7 @@ __wrap__ZN4Ctld13MongodbClient11InsertStepsERKSt13unordered_setIPNS_10StepInCtld
   }
   for (const Ctld::StepInCtld* step : steps) {
     g_test_archive_capture->steps.push_back(
-        {.job_id = step->job_id,
-         .step_id = step->StepId(),
-         .status = step->Status(),
+        {.step_id = step->StepId(),
          .end_time_sec = step->RuntimeAttr().end_time().seconds()});
   }
   return true;
@@ -1539,6 +1535,24 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
   void ExerciseCleanJobStatusChangePreservesActualExitTime() {
     ScopedArchiveClient archive;
     auto& scheduler = *g_job_scheduler;
+    const auto expect_archived = [&](job_id_t job_id,
+                                     crane::grpc::JobStatus status,
+                                     uint32_t exit_code, int64_t end_sec) {
+      ASSERT_TRUE(archive.capture.jobs.contains(job_id));
+      const auto& archived = archive.capture.jobs.at(job_id);
+      EXPECT_EQ(archived.status, status);
+      EXPECT_EQ(archived.exit_code, exit_code);
+      EXPECT_EQ(archived.end_time_sec, end_sec);
+      ASSERT_EQ(archive.capture.steps.size(), 1U);
+      EXPECT_EQ(archive.capture.steps.back().step_id, kDaemonStepId);
+      EXPECT_EQ(archive.capture.steps.back().end_time_sec, end_sec);
+
+      JobScheduler::DependencyEvent event;
+      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+      EXPECT_EQ(event.dependent_job_id, 901U);
+      EXPECT_EQ(event.dependee_job_id, job_id);
+      EXPECT_EQ(event.event_time, absl::FromUnixSeconds(end_sec));
+    };
 
     // 1. Genuine KillWait exit reported by craned after expected end_time
     //    must preserve the reported exit timestamp in archive and dependencies.
@@ -1552,20 +1566,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
                                       crane::grpc::Completed, 0, "", exit_ts);
       scheduler.CleanJobStatusChangeQueueCb_();
 
-      ASSERT_TRUE(archive.capture.jobs.contains(fixture.job_id));
-      const auto& archived = archive.capture.jobs.at(fixture.job_id);
-      EXPECT_EQ(archived.status, crane::grpc::ExceedTimeLimit);
-      EXPECT_EQ(archived.exit_code, 325U);
-      EXPECT_EQ(archived.end_time_sec, 1090);
-      ASSERT_EQ(archive.capture.steps.size(), 1U);
-      EXPECT_EQ(archive.capture.steps.back().step_id, kDaemonStepId);
-      EXPECT_EQ(archive.capture.steps.back().end_time_sec, 1090);
-
-      JobScheduler::DependencyEvent event;
-      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-      EXPECT_EQ(event.dependent_job_id, 901U);
-      EXPECT_EQ(event.dependee_job_id, fixture.job_id);
-      EXPECT_EQ(event.event_time, absl::FromUnixSeconds(1090));
+      expect_archived(fixture.job_id, crane::grpc::ExceedTimeLimit, 325U, 1090);
 
       crane::grpc::JobInEmbeddedDb saved;
       EXPECT_FALSE(
@@ -1589,20 +1590,8 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       scheduler.CleanJobStatusChangeQueueCb_();
       scheduler.m_rpc_worker_pool_->wait();
 
-      ASSERT_TRUE(archive.capture.jobs.contains(fixture.job_id));
-      const auto& archived = archive.capture.jobs.at(fixture.job_id);
-      EXPECT_EQ(archived.status, crane::grpc::Failed);
-      EXPECT_EQ(archived.exit_code, ExitCode::EC_CRANED_DOWN);
-      EXPECT_EQ(archived.end_time_sec, 1060);
-      ASSERT_EQ(archive.capture.steps.size(), 1U);
-      EXPECT_EQ(archive.capture.steps.back().step_id, kDaemonStepId);
-      EXPECT_EQ(archive.capture.steps.back().end_time_sec, 1060);
-
-      JobScheduler::DependencyEvent event;
-      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-      EXPECT_EQ(event.dependent_job_id, 901U);
-      EXPECT_EQ(event.dependee_job_id, fixture.job_id);
-      EXPECT_EQ(event.event_time, absl::FromUnixSeconds(1060));
+      expect_archived(fixture.job_id, crane::grpc::Failed,
+                      ExitCode::EC_CRANED_DOWN, 1060);
     }
 
     // 2b. When a configured absolute deadline is earlier than the planned
@@ -1625,20 +1614,8 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       scheduler.CleanJobStatusChangeQueueCb_();
       scheduler.m_rpc_worker_pool_->wait();
 
-      ASSERT_TRUE(archive.capture.jobs.contains(fixture.job_id));
-      const auto& archived = archive.capture.jobs.at(fixture.job_id);
-      EXPECT_EQ(archived.status, crane::grpc::Failed);
-      EXPECT_EQ(archived.exit_code, ExitCode::EC_CRANED_DOWN);
-      EXPECT_EQ(archived.end_time_sec, 1300);
-      ASSERT_EQ(archive.capture.steps.size(), 1U);
-      EXPECT_EQ(archive.capture.steps.back().step_id, kDaemonStepId);
-      EXPECT_EQ(archive.capture.steps.back().end_time_sec, 1300);
-
-      JobScheduler::DependencyEvent event;
-      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-      EXPECT_EQ(event.dependent_job_id, 901U);
-      EXPECT_EQ(event.dependee_job_id, fixture.job_id);
-      EXPECT_EQ(event.event_time, absl::FromUnixSeconds(1300));
+      expect_archived(fixture.job_id, crane::grpc::Failed,
+                      ExitCode::EC_CRANED_DOWN, 1300);
     }
 
     {
@@ -1655,19 +1632,8 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
                                       crane::grpc::Completed, 0, "", exit_ts);
       scheduler.CleanJobStatusChangeQueueCb_();
 
-      ASSERT_TRUE(archive.capture.jobs.contains(fixture.job_id));
-      const auto& archived = archive.capture.jobs.at(fixture.job_id);
-      EXPECT_EQ(archived.status, crane::grpc::Deadline);
-      EXPECT_EQ(archived.exit_code, ExitCode::EC_REACHED_DEADLINE);
-      EXPECT_EQ(archived.end_time_sec, 1330);
-      ASSERT_EQ(archive.capture.steps.size(), 1U);
-      EXPECT_EQ(archive.capture.steps.back().end_time_sec, 1330);
-
-      JobScheduler::DependencyEvent event;
-      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-      EXPECT_EQ(event.dependent_job_id, 901U);
-      EXPECT_EQ(event.dependee_job_id, fixture.job_id);
-      EXPECT_EQ(event.event_time, absl::FromUnixSeconds(1330));
+      expect_archived(fixture.job_id, crane::grpc::Deadline,
+                      ExitCode::EC_REACHED_DEADLINE, 1330);
     }
 
     // 3. When a peer keeps the allocation alive after a late reconnect daemon

@@ -431,8 +431,14 @@ message RuntimeAttrOfStep {
 
   // Normalized query request, retained for recovery archival.
   GresMap requested_gres = 36;
-  // Latest recorded per-node terminal timestamp for partial step completion.
+  // Latest recorded per-node terminal timestamp for partial step completion
+  // (scalar fallback for checkpoints written before confirmed/provisional split).
   google.protobuf.Timestamp last_node_end_time = 37;
+  // Latest confirmed (non-synthetic) per-node terminal timestamp for open steps.
+  google.protobuf.Timestamp confirmed_node_end_time = 38;
+  // Provisional (synthetic) per-node terminal timestamps (unix seconds) for open
+  // steps, replaceable if a retried real terminal report arrives before step close.
+  map<string, int64> synthetic_node_end_times = 39;
 }
 
 message StepNextIdInEmbeddedDb {
