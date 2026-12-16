@@ -105,25 +105,71 @@ func ensureAndLoadUserCertificateContext(ctx context.Context, config *Config) (t
 	dir := config.TlsConfig.UserTlsCertPath
 	certPath := filepath.Join(dir, "user.pem")
 	keyPath := filepath.Join(dir, "user.key")
+	lockPath := filepath.Join(dir, userCertLockFileName)
 
-	// If a writer currently holds .cert.lock, take a shared flock on the same
-	// inode so a concurrent caller (including across NFS clients) cannot
-	// observe and confirm a newly renamed user.pem before the installer's
-	// directory sync completes or rolls back. When no writer is active,
-	// .cert.lock does not exist and readers take a lockless fast path.
-	unlock, err := lockExistingUserCredentialFileShared(ctx, dir)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	for {
+		if err := ctx.Err(); err != nil {
 			return tls.Certificate{}, err
 		}
-		return tls.Certificate{}, &LocalCredentialError{Err: fmt.Errorf("lock user credential directory %s: %w", dir, err)}
-	}
-	cert, usable := loadUsableUserCredentials(certPath, keyPath)
-	if unlock != nil {
-		unlock()
-	}
-	if usable {
-		return cert, nil
+		// If a writer currently holds .cert.lock, take a shared flock on the
+		// same inode so a concurrent caller (including across NFS clients)
+		// cannot observe a newly renamed user.pem before the installer's
+		// directory sync completes or rolls back.
+		unlock, err := lockExistingUserCredentialFileShared(ctx, dir)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return tls.Certificate{}, err
+			}
+			return tls.Certificate{}, &LocalCredentialError{Err: fmt.Errorf("lock user credential directory %s: %w", dir, err)}
+		}
+		if unlock != nil {
+			cert, usable := loadUsableUserCredentials(certPath, keyPath)
+			unlock()
+			if usable {
+				return cert, nil
+			}
+			break
+		}
+
+		// Lockless fast path: verify credential files exist before confirming
+		// no writer lock is present, load the pair, then confirm neither file
+		// inode changed and no writer lock appeared during the read. Because
+		// writers create .cert.lock before renaming user.pem and keep it until
+		// directory sync or atomic rollback finishes, an unsynced commit
+		// cannot pass both checks.
+		pemBefore, pemErr := os.Stat(certPath)
+		keyBefore, keyErr := os.Stat(keyPath)
+		if pemErr != nil || keyErr != nil {
+			if _, lockErr := os.Stat(lockPath); lockErr == nil {
+				continue
+			}
+			break
+		}
+		if _, lockErr := os.Stat(lockPath); lockErr == nil {
+			continue
+		} else if !errors.Is(lockErr, os.ErrNotExist) {
+			return tls.Certificate{}, &LocalCredentialError{Err: fmt.Errorf("stat user credential lock %s: %w", lockPath, lockErr)}
+		}
+
+		cert, usable := loadUsableUserCredentials(certPath, keyPath)
+		pemAfter, pemAfterErr := os.Stat(certPath)
+		keyAfter, keyAfterErr := os.Stat(keyPath)
+		_, lockAfterErr := os.Stat(lockPath)
+		if lockAfterErr == nil {
+			continue
+		}
+		if !errors.Is(lockAfterErr, os.ErrNotExist) {
+			return tls.Certificate{}, &LocalCredentialError{Err: fmt.Errorf("stat user credential lock %s: %w", lockPath, lockAfterErr)}
+		}
+		if usable && pemAfterErr == nil && keyAfterErr == nil &&
+			os.SameFile(pemBefore, pemAfter) && os.SameFile(keyBefore, keyAfter) {
+			return cert, nil
+		}
+		if pemAfterErr != nil || keyAfterErr != nil ||
+			!os.SameFile(pemBefore, pemAfter) || !os.SameFile(keyBefore, keyAfter) {
+			continue
+		}
+		break
 	}
 
 	return signAndSaveUserCertificateLocked(ctx, config, true)
@@ -670,7 +716,12 @@ func (s *userCredentialStage) commit(ctx context.Context, certificate []byte) er
 	}
 	restoreFile := func(dest string, hadPrev bool, prev []byte, perm os.FileMode) error {
 		if hadPrev {
-			if err := os.WriteFile(dest, prev, perm); err != nil {
+			tmpPath, err := writeSyncedTempFile(s.dir, "."+filepath.Base(dest)+".rollback-*", perm, prev)
+			if err != nil {
+				return fmt.Errorf("restore %s during rollback: %w", dest, err)
+			}
+			if err := os.Rename(tmpPath, dest); err != nil {
+				_ = os.Remove(tmpPath)
 				return fmt.Errorf("restore %s during rollback: %w", dest, err)
 			}
 			return nil
