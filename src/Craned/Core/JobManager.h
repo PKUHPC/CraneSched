@@ -277,7 +277,8 @@ class JobManager {
       uint32_t exit_code, std::optional<std::string> reason,
       std::optional<crane::grpc::JobStatus> final_status,
       const google::protobuf::Timestamp& timestamp, bool mpi_failure = false,
-      bool node_launch_fault = false, std::string node_drain_reason = {});
+      bool node_launch_fault = false, std::string node_drain_reason = {},
+      bool provisional = false);
 
   // Contains all the jobs that are running on this Craned node.
   JobMap m_job_map_;
@@ -379,6 +380,8 @@ class JobManager {
   bool m_sigchld_started_{false};
   bool m_sigchld_reaper_active_{false};
   ChildExitWatcher m_exit_watcher_;
+
+  friend class JobManagerReportedStateTest;
 };
 }  // namespace Craned
 
