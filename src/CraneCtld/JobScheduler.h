@@ -32,6 +32,7 @@
 #include "Database/EmbeddedDbClient.h"
 #include "EndpointRendezvous.h"
 #include "Node/CranedMetaContainer.h"
+#include "absl/functional/function_ref.h"
 #include "crane/AffinityManager.h"
 #include "protos/Crane.pb.h"
 
@@ -1416,6 +1417,17 @@ class JobScheduler {
                              std::unordered_map<CranedId, std::set<task_id_t>>*
                                  craned_task_map = nullptr);
 
+  using TerminateStepsBySource =
+      std::unordered_map<crane::grpc::TerminateSource,
+                         std::unordered_map<job_id_t, std::set<step_id_t>>,
+                         absl::Hash<crane::grpc::TerminateSource>>;
+
+  struct CranedRegisterCommitResult {
+    bool accepted{false};
+    std::unordered_map<job_id_t, std::set<step_id_t>> steps_to_free;
+    TerminateStepsBySource steps_to_terminate;
+  };
+
   void QueryRnJobOnCtldForNodeConfig(const CranedId& craned_id,
                                      crane::grpc::ConfigureCranedRequest* req);
 
@@ -1425,6 +1437,17 @@ class JobScheduler {
 
   // Nodes required by the nodelist of pending jobs.
   std::unordered_set<CranedId> GetPendingJobIncludedNodes();
+
+  CranedRegisterCommitResult ReconcileAndCommitCranedRegister(
+      const CranedId& craned_id,
+      const crane::grpc::CranedRegisterRequest& request,
+      const std::unordered_map<job_id_t, std::set<step_id_t>>& orphaned_steps,
+      absl::FunctionRef<bool()> on_commit);
+
+  void DispatchPostRegisterCleanup(
+      const CranedId& craned_id,
+      std::unordered_map<job_id_t, std::set<step_id_t>> steps_to_free,
+      TerminateStepsBySource steps_to_terminate);
 
   void TerminateStepsOnOtherNodes(
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
@@ -1538,6 +1561,7 @@ class JobScheduler {
       std::unordered_map<job_id_t, std::unordered_set<step_id_t>> job_steps,
       crane::grpc::TerminateSource terminate_source =
           crane::grpc::TERMINATE_SOURCE_USER_CANCEL) {
+    std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
 
     std::vector<CommonStepInCtld*> steps;
@@ -1562,11 +1586,14 @@ class JobScheduler {
       }
     }
 
+    CraneErrCode first_err = CraneErrCode::SUCCESS;
     for (auto* step : steps) {
       auto err = TerminateRunningStepNoLock_(step, terminate_source);
-      if (err != CraneErrCode::SUCCESS) return err;
+      if (err != CraneErrCode::SUCCESS && first_err == CraneErrCode::SUCCESS) {
+        first_err = err;
+      }
     }
-    return CraneErrCode::SUCCESS;
+    return first_err;
   }
 
   static CraneExpected<void> HandleUnsetOptionalInJobToCtld(JobInCtld* job);
@@ -1628,6 +1655,7 @@ class JobScheduler {
   friend class ArrayRequeueCancellationTest;
   friend class AccountMetaWallTimeTest;
   friend class RunningDeadlineUpdateTest;
+  friend class NodeReconnectReconcileTest;
 
   struct ContainerStepTargetQuery {
     job_id_t job_id{0};
@@ -1691,18 +1719,40 @@ class JobScheduler {
                                                  bool terminate_children)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_pending_job_map_mtx_);
 
+  // Requires m_step_runtime_mtx_ and m_running_job_map_mtx_ held.
+  bool PersistStepRuntimeAttrNoLock_(StepInCtld* step, const char* intent_desc);
+  // Requires m_step_runtime_mtx_ and m_running_job_map_mtx_ held.
   CraneErrCode TerminateRunningStepNoLock_(
       CommonStepInCtld* step, crane::grpc::TerminateSource terminate_source =
                                   crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  // Requires m_step_runtime_mtx_ and m_running_job_map_mtx_ held.
   void CancelRunningJobNoLock_(JobInCtld* job,
                                crane::grpc::TerminateSource terminate_source =
                                    crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
 
-  bool SynthesizeStepStatusIfCranedDown_(
+  void EnqueueStepStatusChangeAsync_(
+      job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
+      crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
+      google::protobuf::Timestamp timestamp,
+      std::optional<uint64_t> synthetic_down_epoch = std::nullopt,
+      bool clamp_to_expected_end = false);
+  void EnqueueStepCompletingAndStatusChangeAsync_(
+      job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
+      crane::grpc::JobStatus terminal_status, uint32_t exit_code,
+      std::string reason, google::protobuf::Timestamp timestamp,
+      std::optional<uint64_t> synthetic_down_epoch = std::nullopt,
+      bool node_launch_fault = false, std::string node_drain_reason = {});
+  enum class OfflineSynthesisState : uint8_t {
+    Online,
+    DeferredReconfiguring,
+    Synthesized,
+  };
+
+  OfflineSynthesisState SynthesizeStepStatusIfCranedDown_(
       const CranedId& craned_id,
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
-      crane::grpc::JobStatus new_status, uint32_t exit_code,
-      const char* reason);
+      crane::grpc::JobStatus new_status, uint32_t exit_code, const char* reason,
+      bool include_completing = false);
   void DispatchFreeSteps_(
       CranedId craned_id,
       std::unordered_map<job_id_t, std::set<step_id_t>> steps);
@@ -1733,8 +1783,9 @@ class JobScheduler {
 
   std::unique_ptr<SchedulerAlgo> m_node_selection_algo_;
 
-  // Acquire before job-map locks. Order status snapshots/commits with frontend
-  // completion writes so an older snapshot cannot overwrite durable intent.
+  // Acquire before job-map locks. Order status snapshots/commits with
+  // step-runtime intent writes (frontend completion, termination intent) so an
+  // older snapshot cannot overwrite durable intent.
   std::mutex m_step_runtime_mtx_;
 
   // Ordered by job id. Those who comes earlier are in the head,
@@ -1748,6 +1799,7 @@ class JobScheduler {
   HashMap<job_id_t, std::unique_ptr<JobInCtld>> m_running_job_map_
       ABSL_GUARDED_BY(m_running_job_map_mtx_);
   Mutex m_running_job_map_mtx_ ABSL_ACQUIRED_AFTER(m_pending_job_map_mtx_);
+  // Compact retry index of steps in Completing or with TerminationRequested().
   std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
       m_completing_step_ids_ ABSL_GUARDED_BY(m_running_job_map_mtx_);
 
@@ -1924,6 +1976,9 @@ class JobScheduler {
     bool clamp_to_expected_end{false};
     bool node_launch_fault{false};
     std::string node_drain_reason;
+    // Set only for events synthesized while a node is down; real Craned
+    // status reports leave this unset and are never filtered by online_epoch.
+    std::optional<uint64_t> synthetic_down_epoch{std::nullopt};
     std::optional<std::pair<crane::grpc::JobStatus, uint32_t>> ApplyTo(
         CommonStepInCtld& step, StepStatusChangeContext& context) const;
   };

@@ -77,6 +77,7 @@ struct CranedMeta {
   std::shared_ptr<const CpuNumaMap> cpu_numa_map;
 
   bool alive{false};
+  uint64_t online_epoch{0};
   bool has_registered{false};
   // For a FUTURE node, true once a craned has been mapped to it. An unmapped
   // FUTURE node is not schedulable and counts only towards the partition's

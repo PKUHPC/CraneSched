@@ -74,6 +74,7 @@ struct StepInstance {
     google::protobuf::Timestamp timestamp;
     bool node_launch_fault{false};
     std::string node_drain_reason;
+    bool provisional{false};
   };
   std::optional<PendingTerminalStatus> pending_terminal_status;
 

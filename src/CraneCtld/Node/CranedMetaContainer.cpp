@@ -62,6 +62,78 @@ bool NaturalLess(std::string_view a, std::string_view b) {
 std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
     const CranedId& craned_id,
     const crane::grpc::CranedRemoteMeta& remote_meta) {
+  auto committed = TryCranedUp(craned_id, remote_meta, [] { return true; });
+  if (committed.has_value()) {
+    return std::move(*committed);
+  }
+  auto node_meta = craned_meta_map_[craned_id];
+  if (!node_meta) return nullptr;
+  return node_meta->cpu_numa_map;
+}
+
+std::optional<std::shared_ptr<const CpuNumaMap>>
+CranedMetaContainer::TryCranedUp(
+    const CranedId& craned_id, const crane::grpc::CranedRemoteMeta& remote_meta,
+    absl::FunctionRef<bool()> can_commit_online) {
+  std::vector<NumaNodeInfo> numa_nodes;
+  numa_nodes.reserve(remote_meta.node_topo_info().numa_nodes_size());
+  for (const auto& node : remote_meta.node_topo_info().numa_nodes())
+    numa_nodes.emplace_back(node);
+  auto cpu_numa_map = AffinityManager::BuildCpuNumaMap(numa_nodes);
+
+  {
+    auto part_ids = GetNodePartitions_(craned_id);
+
+    std::vector<util::Synchronized<PartitionMeta>::ExclusivePtr> part_meta_ptrs;
+    part_meta_ptrs.reserve(part_ids.size());
+
+    auto raw_part_metas_map_ = partition_meta_map_.GetMapSharedPtr();
+
+    // Acquire all partition locks first.
+    for (PartitionId const& part_id : part_ids)
+      part_meta_ptrs.emplace_back(
+          raw_part_metas_map_->at(part_id).GetExclusivePtr());
+
+    // Then acquire craned meta lock.
+    auto node_meta = craned_meta_map_[craned_id];
+    if (!node_meta) return std::nullopt;
+    if (node_meta->alive) {
+      CRANE_TRACE("Craned {} is trying to up, but it's already alive, skip it.",
+                  craned_id);
+      return std::nullopt;
+    }
+
+    if (!can_commit_online()) {
+      return std::nullopt;
+    }
+
+    node_meta->alive = true;
+    ++node_meta->online_epoch;
+    node_meta->has_registered = true;
+    if (!node_meta->drain) node_meta->outage.reset();
+
+    node_meta->remote_meta = CranedRemoteMeta(remote_meta);
+    if (remote_meta.has_node_topo_info() &&
+        remote_meta.node_topo_info().sockets() != 0) {
+      uint32_t reported = remote_meta.node_topo_info().sockets();
+      if (reported != node_meta->static_meta.node_topo_info.sockets) {
+        CRANE_WARN(
+            "Craned {} reports sockets={} but config has sockets={}; "
+            "using reported value.",
+            craned_id, reported, node_meta->static_meta.node_topo_info.sockets);
+      }
+      node_meta->static_meta.node_topo_info.sockets = reported;
+    }
+    node_meta->static_meta.node_topo_info.numa_nodes = std::move(numa_nodes);
+    node_meta->cpu_numa_map = cpu_numa_map;
+    for (auto& partition_meta : part_meta_ptrs) {
+      PartitionGlobalMeta& part_global_meta =
+          partition_meta->partition_global_meta;
+      part_global_meta.res_avail += node_meta->res_avail;
+      part_global_meta.alive_craned_cnt++;
+    }
+  }
+
   if (g_config.Plugin.Enabled && g_plugin_client != nullptr) {
     std::vector<crane::NetworkInterface> interfaces;
     for (const auto& interface : remote_meta.network_interfaces()) {
@@ -70,63 +142,16 @@ std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
     g_plugin_client->RegisterCranedHookAsync(craned_id, interfaces);
   }
 
-  std::vector<NumaNodeInfo> numa_nodes;
-  numa_nodes.reserve(remote_meta.node_topo_info().numa_nodes_size());
-  for (const auto& node : remote_meta.node_topo_info().numa_nodes())
-    numa_nodes.emplace_back(node);
-  auto cpu_numa_map = AffinityManager::BuildCpuNumaMap(numa_nodes);
-
-  auto part_ids = GetNodePartitions_(craned_id);
-
-  std::vector<util::Synchronized<PartitionMeta>::ExclusivePtr> part_meta_ptrs;
-  part_meta_ptrs.reserve(part_ids.size());
-
-  auto raw_part_metas_map_ = partition_meta_map_.GetMapSharedPtr();
-
-  // Acquire all partition locks first.
-  for (PartitionId const& part_id : part_ids)
-    part_meta_ptrs.emplace_back(
-        raw_part_metas_map_->at(part_id).GetExclusivePtr());
-
-  // Then acquire craned meta lock.
-  auto node_meta = craned_meta_map_[craned_id];
-  if (!node_meta) return nullptr;
-  if (node_meta->alive) {
-    CRANE_TRACE("Craned {} is trying to up, but it's already alive, skip it.",
-                craned_id);
-    return node_meta->cpu_numa_map;
-  }
-
-  node_meta->alive = true;
-  node_meta->has_registered = true;
-  if (!node_meta->drain) node_meta->outage.reset();
-
-  node_meta->remote_meta = CranedRemoteMeta(remote_meta);
-  if (remote_meta.has_node_topo_info() &&
-      remote_meta.node_topo_info().sockets() != 0) {
-    uint32_t reported = remote_meta.node_topo_info().sockets();
-    if (reported != node_meta->static_meta.node_topo_info.sockets) {
-      CRANE_WARN(
-          "Craned {} reports sockets={} but config has sockets={}; "
-          "using reported value.",
-          craned_id, reported, node_meta->static_meta.node_topo_info.sockets);
-    }
-    node_meta->static_meta.node_topo_info.sockets = reported;
-  }
-  node_meta->static_meta.node_topo_info.numa_nodes = std::move(numa_nodes);
-  node_meta->cpu_numa_map = cpu_numa_map;
-  for (auto& partition_meta : part_meta_ptrs) {
-    PartitionGlobalMeta& part_global_meta =
-        partition_meta->partition_global_meta;
-    part_global_meta.res_avail += node_meta->res_avail;
-    part_global_meta.alive_craned_cnt++;
-  }
-
   CRANE_INFO("Craned {} is up now.", craned_id);
   return cpu_numa_map;
 }
 
 void CranedMetaContainer::CranedDown(const CranedId& craned_id) {
+  CranedDown(craned_id, [] {});
+}
+
+void CranedMetaContainer::CranedDown(
+    const CranedId& craned_id, absl::FunctionRef<void()> on_node_meta_locked) {
   auto part_ids = GetNodePartitions_(craned_id);
 
   std::vector<util::Synchronized<PartitionMeta>::ExclusivePtr> part_meta_ptrs;
@@ -144,13 +169,21 @@ void CranedMetaContainer::CranedDown(const CranedId& craned_id) {
 
   // Then acquire craned meta lock.
   auto node_meta = craned_meta_map_[craned_id];
-  if (!node_meta || !node_meta->alive) {
+  if (!node_meta) {
+    UnlockResReduceEvents();
+    CRANE_TRACE("Craned {} trying to down, but node does not exist, skip.",
+                craned_id);
+    return;
+  }
+  on_node_meta_locked();
+  if (!node_meta->alive) {
     UnlockResReduceEvents();
     CRANE_TRACE("Craned {} trying to down, but it's not alive, skip clean.",
                 craned_id);
     return;
   }
   node_meta->alive = false;
+  ++node_meta->online_epoch;
   node_meta->craned_down_time = absl::Now();
   if (node_meta->power_state == crane::grpc::CRANE_POWER_ACTIVE ||
       node_meta->power_state == crane::grpc::CRANE_POWER_IDLE)
@@ -173,6 +206,17 @@ void CranedMetaContainer::CranedDown(const CranedId& craned_id) {
 bool CranedMetaContainer::CheckCranedOnline(const CranedId& craned_id) {
   auto craned_meta_ptr = craned_meta_map_.GetValueExclusivePtr(craned_id);
   return craned_meta_ptr && craned_meta_ptr->alive;
+}
+
+CranedMetaContainer::CranedOnlineState
+CranedMetaContainer::GetCranedOnlineState(const CranedId& craned_id) {
+  auto craned_meta_ptr = craned_meta_map_.GetValueExclusivePtr(craned_id);
+  if (!craned_meta_ptr) {
+    return CranedOnlineState{.alive = false, .epoch = 0};
+  }
+
+  return CranedOnlineState{.alive = craned_meta_ptr->alive,
+                           .epoch = craned_meta_ptr->online_epoch};
 }
 
 int CranedMetaContainer::GetOnlineCranedCount() {

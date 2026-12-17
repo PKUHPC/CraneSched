@@ -50,11 +50,27 @@ class CranedStub {
     absl::MutexLock l(&m_lock_);
     m_token_ = token;
     m_session_id_ = session_id;
+    // Preserve the initial handshake start time across repeated registration
+    // retries so a reject loop cannot indefinitely extend the grace window.
+    if (!m_handshake_start_time_.has_value()) {
+      m_handshake_start_time_ = std::chrono::steady_clock::now();
+    }
   }
 
   [[nodiscard]] bool CheckSession(const std::string &session_id) {
     absl::MutexLock l(&m_lock_);
     return !session_id.empty() && m_session_id_ == session_id;
+  }
+
+  [[nodiscard]] bool IsReconfiguring(std::chrono::steady_clock::time_point now =
+                                         std::chrono::steady_clock::now()) {
+    if (m_disconnected_.load(std::memory_order_acquire)) return false;
+    absl::MutexLock l(&m_lock_);
+    if (!m_token_.has_value() || !m_handshake_start_time_.has_value())
+      return false;
+    const auto grace_sec =
+        std::max<uint32_t>(1, g_config.CtldConf.CranedTimeout);
+    return (now - *m_handshake_start_time_) < std::chrono::seconds(grace_sec);
   }
 
   [[nodiscard]] bool CheckToken(const RegToken &token) {
@@ -72,11 +88,19 @@ class CranedStub {
   CraneErrCode UpdateTraceConfig(
       const crane::grpc::RuntimeTraceConfig &trace_config);
 
-  void SetReady() {
+  [[nodiscard]] bool TrySetReady(const RegToken &expected_token) {
+    absl::MutexLock l(&m_lock_);
+    if (m_disconnected_.load(std::memory_order_acquire) ||
+        !m_token_.has_value() || m_token_.value() != expected_token) {
+      return false;
+    }
     CRANE_LOGGER_TRACE(g_runtime_status.conn_logger, "Craned {} stub ready.",
                        m_craned_id_);
     m_registered_.store(true, std::memory_order_release);
     UpdateLastActiveTime();
+    m_token_.reset();
+    m_handshake_start_time_.reset();
+    return true;
   }
 
   CraneExpected<crane::grpc::AllocJobsReply> AllocJobs(
@@ -153,6 +177,8 @@ class CranedStub {
   absl::Mutex m_lock_;
   std::optional<RegToken> m_token_ ABSL_GUARDED_BY(m_lock_){std::nullopt};
   std::string m_session_id_ ABSL_GUARDED_BY(m_lock_);
+  std::optional<std::chrono::steady_clock::time_point> m_handshake_start_time_
+      ABSL_GUARDED_BY(m_lock_){std::nullopt};
   std::atomic<std::chrono::time_point<std::chrono::steady_clock>>
       m_last_active_time_;
 
@@ -162,6 +188,7 @@ class CranedStub {
 
   friend class CranedKeeper;
   friend class RunningDeadlineUpdateTest;
+  friend class NodeReconnectReconcileTest;
 };
 
 class CranedKeeper {
@@ -197,6 +224,8 @@ class CranedKeeper {
   uint32_t AvailableCranedCount();
 
   bool IsCranedConnected(const CranedId &craned_id);
+
+  bool IsCranedReconfiguring(const CranedId &craned_id);
 
   /**
    * Get the pointer to CranedStub.
@@ -290,6 +319,7 @@ class CranedKeeper {
   std::atomic_uint64_t m_channel_count_{0};
 
   friend class RunningDeadlineUpdateTest;
+  friend class NodeReconnectReconcileTest;
 };
 
 }  // namespace Ctld

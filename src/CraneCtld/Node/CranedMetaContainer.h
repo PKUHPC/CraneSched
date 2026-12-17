@@ -21,7 +21,10 @@
 #include "CtldPublicDefs.h"
 // Precompiled header comes first!
 
+#include <optional>
+
 #include "Node/NodeDefs.h"
+#include "absl/functional/function_ref.h"
 #include "crane/AtomicHashMap.h"
 #include "crane/Lock.h"
 #include "crane/Pointer.h"
@@ -123,13 +126,36 @@ class CranedMetaContainer final {
   CraneExpected<void> CheckIfAccountIsAllowedInPartition(
       const std::string& partition_name, const std::string& account_name);
 
+  struct CranedOnlineState {
+    bool alive{false};
+    uint64_t epoch{0};
+  };
+
   std::shared_ptr<const CpuNumaMap> CranedUp(
       const CranedId& craned_id,
       const crane::grpc::CranedRemoteMeta& remote_meta);
 
+  // Atomically validates `can_commit_online` while holding the partition and
+  // node metadata locks before marking `craned_id` online. Returns std::nullopt
+  // without mutating node/partition state if the node is already online or
+  // `can_commit_online()` returns false.
+  std::optional<std::shared_ptr<const CpuNumaMap>> TryCranedUp(
+      const CranedId& craned_id,
+      const crane::grpc::CranedRemoteMeta& remote_meta,
+      absl::FunctionRef<bool()> can_commit_online);
+
   void CranedDown(const CranedId& craned_id);
 
+  // Invokes `on_node_meta_locked` while holding the resource-reduce, partition,
+  // and node metadata locks (even if the node is already offline) before
+  // marking an online node offline. Callers must only acquire leaf locks lower
+  // in the hierarchy (such as CranedKeeper / CranedStub locks).
+  void CranedDown(const CranedId& craned_id,
+                  absl::FunctionRef<void()> on_node_meta_locked);
+
   bool CheckCranedOnline(const CranedId& craned_id);
+
+  CranedOnlineState GetCranedOnlineState(const CranedId& craned_id);
 
   int GetOnlineCranedCount();
 

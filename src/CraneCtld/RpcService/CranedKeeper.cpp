@@ -88,6 +88,10 @@ void CranedStub::ConfigureCraned(const CranedId &craned_id,
         g_runtime_status.conn_logger,
         "ConfigureCraned RPC for Node {} returned with status not ok: {}.",
         craned_id, status.error_message());
+    absl::MutexLock lock(&m_lock_);
+    if (m_token_.has_value() && m_token_.value() == token) {
+      m_token_.reset();
+    }
   }
 }
 
@@ -945,6 +949,17 @@ bool CranedKeeper::IsCranedConnected(const CranedId &craned_id) {
   return m_connected_craned_id_stub_map_.contains(craned_id);
 }
 
+bool CranedKeeper::IsCranedReconfiguring(const CranedId &craned_id) {
+  ReaderLock lock(&m_connect_craned_mtx_);
+  if (m_connecting_craned_set_.contains(craned_id)) return true;
+  if (auto iter = m_connected_craned_id_stub_map_.find(craned_id);
+      iter != m_connected_craned_id_stub_map_.end()) {
+    return iter->second && iter->second->IsReconfiguring();
+  }
+  util::lock_guard unavail_guard(m_unavail_craned_set_mtx_);
+  return m_unavail_craned_set_.contains(craned_id);
+}
+
 std::shared_ptr<CranedStub> CranedKeeper::GetCranedStub(
     const CranedId &craned_id) {
   ReaderLock lock(&m_connect_craned_mtx_);
@@ -997,14 +1012,22 @@ bool CranedKeeper::PutNodeIntoUnavailSet(const std::string &crane_id,
     return false;
   }
   RetireCraned(crane_id);
-  if (g_meta_container->CheckCranedOnline(crane_id))
-    g_meta_container->CranedDown(crane_id);
-
   CRANE_TRACE("Put craned {} into unavail. Token: {}.", crane_id,
               ProtoTimestampToString(token));
-  util::lock_guard guard(m_unavail_craned_set_mtx_);
-  m_unavail_craned_set_.emplace(crane_id,
-                                Session{token, std::move(session_id)});
+  auto enqueue_unavail = [&] {
+    util::lock_guard guard(m_unavail_craned_set_mtx_);
+    m_unavail_craned_set_.emplace(crane_id,
+                                  Session{token, std::move(session_id)});
+  };
+  if (g_meta_container != nullptr) {
+    // Atomically mark the node reconfiguring in m_unavail_craned_set_ before
+    // flipping alive=false under CranedMeta (ResReduceEvents -> PartitionMeta
+    // -> CranedMeta -> m_unavail_craned_set_mtx_), eliminating any window where
+    // the node appears offline without being reconfiguring.
+    g_meta_container->CranedDown(crane_id, enqueue_unavail);
+  } else {
+    enqueue_unavail();
+  }
   return true;
 }
 
