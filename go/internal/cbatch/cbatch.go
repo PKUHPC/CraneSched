@@ -267,11 +267,13 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 	if FlagExtraAttr != "" {
 		structExtraFromCli.ExtraAttr = FlagExtraAttr
 	}
-	if FlagMailType != "" {
+	if cmd.Flags().Changed("mail-type") || FlagMailType != "" {
 		structExtraFromCli.MailType = FlagMailType
+		structExtraFromCli.MailTypeSet = true
 	}
-	if FlagMailUser != "" {
+	if cmd.Flags().Changed("mail-user") || FlagMailUser != "" {
 		structExtraFromCli.MailUser = FlagMailUser
+		structExtraFromCli.MailUserSet = true
 	}
 	if FlagComment != "" {
 		structExtraFromCli.Comment = FlagComment
@@ -355,6 +357,14 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 	if err := util.CheckJobArgs(job); err != nil {
 		return nil, fmt.Errorf("invalid argument: %w", err)
 	}
+	var rawMailType string
+	if util.EffectiveMailType("", job.ExtraAttr) != "" {
+		rawMailType = util.EffectiveMailType(structExtraFromCli.MailType, structExtraFromCli.ExtraAttr)
+		if rawMailType == "" {
+			rawMailType = util.EffectiveMailType(structExtraFromScript.MailType, structExtraFromScript.ExtraAttr)
+		}
+	}
+	util.WarnMailType(cmd.ErrOrStderr(), "Warning: ", rawMailType)
 
 	return job, nil
 }
@@ -489,8 +499,10 @@ func applyScriptArgs(cmd *cobra.Command, cbatchArgs []CbatchArg, job *protos.Job
 			extraFromScript.ExtraAttr = arg.val
 		case "--mail-type":
 			extraFromScript.MailType = arg.val
+			extraFromScript.MailTypeSet = true
 		case "--mail-user":
 			extraFromScript.MailUser = arg.val
+			extraFromScript.MailUserSet = true
 		case "--comment":
 			extraFromScript.Comment = arg.val
 		case "--open-mode":

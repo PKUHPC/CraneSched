@@ -1672,6 +1672,8 @@ class JobScheduler {
       std::vector<ArrayManager::FinalizedArrayParent>& parents)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_pending_job_map_mtx_);
 
+  static void CallPluginHookForStartedJobs_(
+      std::vector<crane::grpc::JobInfo> jobs);
   static int64_t CallPluginHookForFinalJobs_(
       std::unordered_set<JobInCtld*> const& jobs);
 

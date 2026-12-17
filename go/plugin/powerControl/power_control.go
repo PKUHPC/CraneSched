@@ -266,12 +266,8 @@ func (p PowerControlPlugin) StartHook(ctx *api.PluginContext) {
 	for _, job := range req.JobInfoList {
 		jobID := strconv.FormatUint(uint64(job.JobId), 10)
 		log.Debugf("Start hook for job %v", jobID)
-		log.Debugf("job.GetExecutionNode(): %v", job.GetExecutionNode())
-		nodes := job.GetExecutionNode()
-
-		for _, node := range nodes {
-			manager.AddJobToNode(node, jobID)
-		}
+		log.Debugf("job.GetCranedList(): %v, job.GetExecutionNode(): %v", job.GetCranedList(), job.GetExecutionNode())
+		manager.SyncJobNodes(jobID, allocatedNodesForJob(job))
 	}
 }
 
@@ -285,11 +281,7 @@ func (p PowerControlPlugin) EndHook(ctx *api.PluginContext) {
 		jobID := strconv.FormatUint(uint64(job.JobId), 10)
 		log.Debugf("End hook for job %v", jobID)
 		log.Debugf("job.GetExecutionNode(): %v", job.GetExecutionNode())
-		nodes := job.GetExecutionNode()
-
-		for _, node := range nodes {
-			manager.RemoveJobFromNode(node, jobID)
-		}
+		manager.RemoveJobFromAllNodes(jobID)
 	}
 }
 

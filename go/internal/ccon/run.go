@@ -204,6 +204,7 @@ func runExecute(cmd *cobra.Command, args []string) error {
 			return util.WrapCraneErr(util.ErrorCmdArg, "validation failed: %v", err)
 		}
 
+		util.WarnMailType(os.Stderr, "Warning: ", util.EffectiveMailType(f.Crane.MailType, f.Crane.ExtraAttr))
 		reply, errSubmit = submitContainerJob(job)
 	}
 
@@ -438,11 +439,13 @@ func applySchedulingOptions(cmd *cobra.Command, f *Flags, job *protos.JobToCtld)
 	if f.Crane.ExtraAttr != "" {
 		structExtraFromCli.ExtraAttr = f.Crane.ExtraAttr
 	}
-	if f.Crane.MailType != "" {
+	if flagChanged(cmd, "mail-type") || f.Crane.MailType != "" {
 		structExtraFromCli.MailType = f.Crane.MailType
+		structExtraFromCli.MailTypeSet = true
 	}
-	if f.Crane.MailUser != "" {
+	if flagChanged(cmd, "mail-user") || f.Crane.MailUser != "" {
 		structExtraFromCli.MailUser = f.Crane.MailUser
+		structExtraFromCli.MailUserSet = true
 	}
 	if f.Crane.Comment != "" {
 		structExtraFromCli.Comment = f.Crane.Comment

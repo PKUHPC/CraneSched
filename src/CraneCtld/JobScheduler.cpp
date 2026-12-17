@@ -6918,6 +6918,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     DispatchFreeSteps_(std::move(craned_id), std::move(steps));
   }
 
+  CallPluginHookForStartedJobs_(std::move(context.started_jobs));
+
   for (auto& [craned_id, steps] : context.craned_step_exec_map) {
     // Collect traceparents before moving steps into lambda
     std::unordered_map<job_id_t, std::string> tp_map;
@@ -8944,10 +8946,18 @@ void JobScheduler::SpliceFinalArrayParentsFromPendingMapNoLock_(
                                    std::memory_order::release);
 }
 
+void JobScheduler::CallPluginHookForStartedJobs_(
+    std::vector<crane::grpc::JobInfo> jobs) {
+  if (!g_config.Plugin.Enabled || g_plugin_client == nullptr || jobs.empty())
+    return;
+  g_plugin_client->StartHookAsync(std::move(jobs));
+}
+
 int64_t JobScheduler::CallPluginHookForFinalJobs_(
     std::unordered_set<JobInCtld*> const& jobs) {
   auto begin = std::chrono::steady_clock::now();
-  if (!g_config.Plugin.Enabled || jobs.empty()) return 0;
+  if (!g_config.Plugin.Enabled || g_plugin_client == nullptr || jobs.empty())
+    return 0;
 
   std::vector<crane::grpc::JobInfo> jobs_post_comp;
   jobs_post_comp.reserve(jobs.size());

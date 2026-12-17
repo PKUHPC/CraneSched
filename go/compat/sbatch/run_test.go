@@ -19,6 +19,7 @@ import (
 
 	"github.com/PKUHPC/CraneSched/go/compat/utils"
 	pb "github.com/PKUHPC/CraneSched/go/generated/protos"
+	"github.com/tidwall/gjson"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -524,6 +525,159 @@ func TestScriptDirectivesChdirAndSignal(t *testing.T) {
 		j = <-r.jobs
 		if j.Env["CLI"] != "1" || j.Env["TOKEN"] != "" || j.Env["FOO"] != "" {
 			t.Fatalf("CLI --export must override script directives, got %v", j.Env)
+		}
+	})
+}
+
+func TestMailOptions(t *testing.T) {
+	r := &recorder{jobs: make(chan *pb.JobToCtld, 4)}
+	cfg := serveController(t, r)
+	dir := t.TempDir()
+
+	for _, tc := range []struct {
+		name         string
+		args         []string
+		wantCode     int
+		wantDiag     string
+		forbidDiag   string
+		wantMailType string
+		wantMailUser string
+		expectSubmit bool
+	}{
+		{
+			name:         "multi_event_without_user_leaves_mail_user_empty",
+			args:         []string{"--mail-type=end,fail", "--wrap=:"},
+			wantMailType: "END,FAIL",
+			expectSubmit: true,
+		},
+		{
+			name:         "user_only_without_type",
+			args:         []string{"--mail-user=u@pku.edu.cn,alice", "--wrap=:"},
+			wantMailUser: "u@pku.edu.cn,alice",
+			expectSubmit: true,
+		},
+		{
+			name:         "time_limit_90_degrades_with_warning",
+			args:         []string{"--mail-type=TIME_LIMIT_90", "--wrap=:"},
+			wantDiag:     "sbatch: warning: --mail-type=TIME_LIMIT_90",
+			wantMailType: "TIMELIMIT",
+			expectSubmit: true,
+		},
+		{
+			name:         "quiet_suppresses_degradation_warning",
+			args:         []string{"-Q", "--mail-type=TIME_LIMIT_90", "--wrap=:"},
+			wantMailType: "TIMELIMIT",
+			expectSubmit: true,
+		},
+		{
+			name:         "slurm_permissive_ignores_unknown_alongside_valid",
+			args:         []string{"--mail-type=END,BOGUS", "--wrap=:"},
+			wantMailType: "END",
+			expectSubmit: true,
+		},
+		{
+			name:         "verbose_prints_normalized_mail_type",
+			args:         []string{"-v", "--mail-type=time_limit,end", "--wrap=:"},
+			wantDiag:     "sbatch: mail-type           : TIMELIMIT,END\n",
+			wantMailType: "TIMELIMIT,END",
+			expectSubmit: true,
+		},
+		{
+			name:         "rpc_error_emits_no_mail_warning",
+			args:         []string{"-Jlost-response", "--mail-type=TIME_LIMIT_90", "--wrap=:"},
+			wantCode:     1,
+			wantDiag:     "could not be confirmed",
+			forbidDiag:   "degrading to TIMELIMIT",
+			wantMailType: "TIMELIMIT",
+			expectSubmit: true,
+		},
+		{
+			name:     "invalid_mail_user_rejected",
+			args:     []string{"--mail-user=-Ssendmail=/bin/sh", "--wrap=:"},
+			wantCode: 255,
+			wantDiag: "Invalid --mail-user specification",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() {
+				for len(r.jobs) > 0 {
+					<-r.jobs
+				}
+			})
+			var out, diag bytes.Buffer
+			code := execute(t.Context(), cfg, append([]string{"sbatch"}, tc.args...), nil, strings.NewReader(""), &out, &diag)
+			if code != tc.wantCode {
+				t.Fatalf("code=%d, want %d; stdout=%q stderr=%q", code, tc.wantCode, out.String(), diag.String())
+			}
+			if tc.wantDiag == "" && diag.Len() != 0 {
+				t.Fatalf("unexpected stderr=%q", diag.String())
+			}
+			if tc.wantDiag != "" && !strings.Contains(diag.String(), tc.wantDiag) {
+				t.Fatalf("stderr=%q missing %q", diag.String(), tc.wantDiag)
+			}
+			if tc.forbidDiag != "" && strings.Contains(diag.String(), tc.forbidDiag) {
+				t.Fatalf("stderr=%q must not contain %q", diag.String(), tc.forbidDiag)
+			}
+			if !tc.expectSubmit {
+				if len(r.jobs) != 0 {
+					t.Fatal("rejected command submitted a job")
+				}
+				return
+			}
+			if len(r.jobs) != 1 {
+				t.Fatalf("got %d submissions, want 1", len(r.jobs))
+			}
+			j := <-r.jobs
+			if got := gjson.Get(j.ExtraAttr, "mail.type").String(); got != tc.wantMailType {
+				t.Errorf("mail.type=%q, want %q (extra=%s)", got, tc.wantMailType, j.ExtraAttr)
+			}
+			if got := gjson.Get(j.ExtraAttr, "mail.user").String(); got != tc.wantMailUser {
+				t.Errorf("mail.user=%q, want %q (extra=%s)", got, tc.wantMailUser, j.ExtraAttr)
+			}
+		})
+	}
+
+	t.Run("overridden_invalid_script_mail_type_rejected_early", func(t *testing.T) {
+		badScript := filepath.Join(dir, "bad-mail.sh")
+		if err := os.WriteFile(badScript, []byte("#!/bin/sh\n#SBATCH --mail-type=bogus\ntrue\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, diag bytes.Buffer
+		code := execute(t.Context(), cfg, []string{"sbatch", "--mail-type=END", badScript}, nil, strings.NewReader(""), &out, &diag)
+		if code != 255 || !strings.Contains(diag.String(), "Invalid --mail-type specification") || len(r.jobs) != 0 {
+			t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+		}
+	})
+
+	t.Run("cli_override_suppresses_script_degradation_warning", func(t *testing.T) {
+		t.Cleanup(func() {
+			for len(r.jobs) > 0 {
+				<-r.jobs
+			}
+		})
+		warnScript := filepath.Join(dir, "warn-mail.sh")
+		if err := os.WriteFile(warnScript, []byte("#!/bin/sh\n#SBATCH --mail-type=TIME_LIMIT_90\ntrue\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, diag bytes.Buffer
+		code := execute(t.Context(), cfg, []string{"sbatch", "--mail-type=END", warnScript}, nil, strings.NewReader(""), &out, &diag)
+		if code != 0 || diag.Len() != 0 || len(r.jobs) != 1 {
+			t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+		}
+		if j := <-r.jobs; gjson.Get(j.ExtraAttr, "mail.type").String() != "END" {
+			t.Fatalf("mail.type=%q, want END", gjson.Get(j.ExtraAttr, "mail.type").String())
+		}
+	})
+
+	t.Run("pbs_unrecognized_mail_option_exits_255", func(t *testing.T) {
+		pbsScript := filepath.Join(dir, "pbs-mail.sh")
+		if err := os.WriteFile(pbsScript, []byte("#!/bin/sh\n#PBS -m p\ntrue\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, diag bytes.Buffer
+		code := execute(t.Context(), cfg, []string{"sbatch", pbsScript}, nil, strings.NewReader(""), &out, &diag)
+		if code != 255 || !strings.Contains(diag.String(), "Invalid --mail-type specification") || len(r.jobs) != 0 {
+			t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
 		}
 	})
 }
