@@ -71,6 +71,7 @@ struct StepStatusChangeQueueElem {
   CranedId craned_id;
   bool node_launch_fault{false};
   std::string node_drain_reason;
+  bool supervisor_unexpected_exit{false};
 };
 
 struct JobInfoOfUid {

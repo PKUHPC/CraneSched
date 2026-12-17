@@ -60,6 +60,25 @@ void StepInstance::CleanUp(bool async) {
   auto* cgroup = crane_cgroup.release();
   if (cgroup == nullptr) return;
 
+  // If a non-daemon supervisor exited unexpectedly before cleaning up its
+  // user cgroup subtree, kill and remove step_N/user synchronously before
+  // returning so delayed async cleanup cannot touch a requeued attempt that
+  // reuses the same cgroup path after terminal status is reported.
+  constexpr std::string_view kSystemSuffix = "/system";
+  if (!IsDaemonStep() && cg_str.ends_with(kSystemSuffix)) {
+    const std::string user_cg_str =
+        cg_str.substr(0, cg_str.size() - kSystemSuffix.size()) + "/user";
+    if (auto user_cg_expt =
+            CgroupManager::CreateOrOpenCgroup(user_cg_str, true);
+        user_cg_expt && *user_cg_expt) {
+      CRANE_WARN(
+          "[Step #{}.{}] Cleaning residual user cgroup {} after supervisor "
+          "exit.",
+          job_id, step_id, user_cg_str);
+      CgroupManager::KillAndDestroyCgroup(std::move(*user_cg_expt));
+    }
+  }
+
   auto clean_step_cgroup = [job_id = job_id, step_id = step_id, cgroup,
                             step_cg_str = this->cg_str] {
     CgroupManager::KillAndDestroyCgroup(

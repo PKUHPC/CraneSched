@@ -348,6 +348,7 @@ message RuntimeAttrOfJob {
   google.protobuf.Timestamp last_step_end_time = 36;
   // Total duration the job spent suspended across prior suspend/resume cycles.
   google.protobuf.Duration accumulated_suspended_duration = 37;
+  bool cancel_requested = 38;
 }
 
 message StepToCtld {
@@ -439,6 +440,8 @@ message RuntimeAttrOfStep {
   // Provisional (synthetic) per-node terminal timestamps (unix seconds) for open
   // steps, replaceable if a retried real terminal report arrives before step close.
   map<string, int64> synthetic_node_end_times = 39;
+  bool supervisor_unexpected_exit = 40;
+  bool cancel_requested = 41;
 }
 
 message StepNextIdInEmbeddedDb {

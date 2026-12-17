@@ -633,6 +633,158 @@ TEST_F(JobSchedulerTest,
 }
 
 TEST_F(JobSchedulerTest,
+       RecoveryPreservesDeferredDaemonCleanupWhileCommonStepStillActive) {
+  SetJobAllocation(1);
+  auto common = MakeStep(Request(1, 1), 2);
+  ASSERT_TRUE(Admit(common.get()).has_value());
+  job_.AddStep(std::move(common));
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 1);
+  ASSERT_EQ(scheduled.size(), 1);
+  scheduled.front()->SetStatus(crane::grpc::Completing);
+  auto common_record = SaveStep(*scheduled.front());
+
+  Ctld::DaemonStepInCtld daemon;
+  daemon.InitFromJob(job_);
+  daemon.SetStepDbId(10);
+  daemon.SetConfiguringNodes({});
+  daemon.SetStatus(crane::grpc::Running);
+  daemon.SetPendingFinalResultForSupervisorUnexpectedExit(
+      crane::grpc::Failed, ExitCode::kTerminationSignalBase + 7,
+      /*cancel_requested=*/false);
+  auto daemon_record = SaveStep(daemon);
+
+  auto primary_record = common_record;
+  primary_record.mutable_runtime_attr()->set_step_id(kPrimaryStepId);
+  primary_record.mutable_runtime_attr()->set_step_db_id(11);
+  primary_record.mutable_runtime_attr()->set_step_type(crane::grpc::PRIMARY);
+  primary_record.mutable_runtime_attr()->set_status(crane::grpc::Cancelled);
+  primary_record.mutable_runtime_attr()->set_exit_code(ExitCode::EC_TERMINATED);
+
+  Ctld::JobInCtld recovered;
+  recovered.SetFieldsByJobToCtld(job_.JobToCtld());
+  recovered.SetJobId(job_.JobId());
+  recovered.SetCranedIds({"node0"});
+  recovered.SetAllocatedRes(ResourceV3(job_.AllocatedRes()));
+  recovered.SetReqTotalResView(job_.req_total_res_view);
+  recovered.SetPrimaryStepStatus(crane::grpc::Cancelled);
+  recovered.SetPrimaryStepExitCode(ExitCode::EC_TERMINATED);
+
+  std::vector<crane::grpc::StepInEmbeddedDb> records{
+      daemon_record, primary_record, common_record};
+  std::vector<Ctld::step_db_id_t> rejected;
+  Ctld::JobScheduler::RecoverJobSteps(recovered, records, rejected);
+  EXPECT_TRUE(rejected.empty());
+  ASSERT_NE(recovered.DaemonStep(), nullptr);
+  ASSERT_NE(recovered.GetStep(2), nullptr);
+  EXPECT_TRUE(recovered.DaemonStep()->HasSupervisorUnexpectedExit());
+  // Daemon cleanup must remain deferred (Running) until CommonStep 2 finishes.
+  EXPECT_EQ(recovered.DaemonStep()->Status(), crane::grpc::Running);
+}
+
+TEST_F(JobSchedulerTest,
+       RecoveryRetainsAllocationWhenTerminalDaemonHasActivePrimary) {
+  SetJobAllocation(1);
+  job_.executing_craned_ids = {"node0"};
+  constexpr uint32_t kSigbusExitCode = ExitCode::kTerminationSignalBase + 7;
+
+  Ctld::DaemonStepInCtld daemon;
+  daemon.InitFromJob(job_);
+  daemon.SetStepId(kDaemonStepId);
+  daemon.SetStepDbId(10);
+  daemon.SetStatus(crane::grpc::Failed);
+  daemon.SetExitCode(kSigbusExitCode);
+  daemon.SetPendingFinalResultForSupervisorUnexpectedExit(
+      crane::grpc::Failed, kSigbusExitCode, /*cancel_requested=*/false);
+  daemon.SetEndTime(absl::FromUnixSeconds(120));
+  auto daemon_record = SaveStep(daemon);
+
+  Ctld::CommonStepInCtld primary;
+  primary.InitPrimaryStepFromJob(job_);
+  primary.SetStepId(kPrimaryStepId);
+  primary.SetStepDbId(11);
+  primary.SetStatus(crane::grpc::Running);
+  primary.SetPendingFinalStatus(crane::grpc::Invalid);
+  auto primary_record = SaveStep(primary);
+
+  Ctld::JobInCtld recovered;
+  recovered.SetFieldsByJobToCtld(job_.JobToCtld());
+  recovered.SetJobId(job_.JobId());
+  recovered.SetCranedIds({"node0"});
+  recovered.SetAllocatedRes(ResourceV3(job_.AllocatedRes()));
+  recovered.SetReqTotalResView(job_.req_total_res_view);
+  recovered.SetStatus(crane::grpc::Running);
+  recovered.SetPrimaryStepStatus(crane::grpc::Invalid);
+  recovered.SetEndTimeByUnixSecond(1000);
+
+  std::vector<crane::grpc::StepInEmbeddedDb> records{daemon_record,
+                                                     primary_record};
+  std::vector<Ctld::step_db_id_t> rejected;
+  EXPECT_TRUE(
+      Ctld::JobScheduler::RecoverJobSteps(recovered, records, rejected));
+  EXPECT_TRUE(rejected.empty());
+  EXPECT_EQ(recovered.Status(), crane::grpc::Running);
+  EXPECT_EQ(recovered.LastStepEndTime(), absl::FromUnixSeconds(120));
+  ASSERT_NE(recovered.DaemonStep(), nullptr);
+  EXPECT_EQ(recovered.DaemonStep()->Status(), crane::grpc::Failed);
+  ASSERT_NE(recovered.PrimaryStep(), nullptr);
+  EXPECT_EQ(recovered.PrimaryStep()->Status(), crane::grpc::Running);
+  EXPECT_TRUE(
+      Ctld::JobScheduler::StepNeedsPeriodicRetry(recovered.DaemonStep()));
+}
+
+TEST_F(JobSchedulerTest,
+       RecoveryFinalizesAllNodesFinishedUnexpectedDaemonWhenNonDaemonDone) {
+  SetJobAllocation(1);
+  job_.executing_craned_ids = {"node0"};
+  constexpr uint32_t kSigbusExitCode = ExitCode::kTerminationSignalBase + 7;
+
+  Ctld::DaemonStepInCtld daemon;
+  daemon.InitFromJob(job_);
+  daemon.SetStepId(kDaemonStepId);
+  daemon.SetStepDbId(10);
+  daemon.SetStatus(crane::grpc::Running);
+  daemon.SetRunningNodes({});
+  daemon.SetPendingFinalResultForSupervisorUnexpectedExit(
+      crane::grpc::Failed, kSigbusExitCode, /*cancel_requested=*/false);
+  daemon.SetEndTime(absl::FromUnixSeconds(120));
+  auto daemon_record = SaveStep(daemon);
+
+  Ctld::CommonStepInCtld primary;
+  primary.InitPrimaryStepFromJob(job_);
+  primary.SetStepId(kPrimaryStepId);
+  primary.SetStepDbId(11);
+  primary.SetStatus(crane::grpc::Cancelled);
+  primary.SetExitCode(ExitCode::EC_TERMINATED);
+  primary.SetEndTime(absl::FromUnixSeconds(125));
+  auto primary_record = SaveStep(primary);
+
+  Ctld::JobInCtld recovered;
+  recovered.SetFieldsByJobToCtld(job_.JobToCtld());
+  recovered.SetJobId(job_.JobId());
+  recovered.SetCranedIds({"node0"});
+  recovered.SetAllocatedRes(ResourceV3(job_.AllocatedRes()));
+  recovered.SetReqTotalResView(job_.req_total_res_view);
+  recovered.SetStatus(crane::grpc::Running);
+  recovered.SetPrimaryStepStatus(crane::grpc::Invalid);
+  recovered.SetEndTimeByUnixSecond(1000);
+
+  std::vector<crane::grpc::StepInEmbeddedDb> records{daemon_record,
+                                                     primary_record};
+  std::vector<Ctld::step_db_id_t> rejected;
+  EXPECT_TRUE(
+      Ctld::JobScheduler::RecoverJobSteps(recovered, records, rejected));
+  EXPECT_TRUE(rejected.empty());
+  ASSERT_NE(recovered.DaemonStep(), nullptr);
+  EXPECT_EQ(recovered.DaemonStep()->Status(), crane::grpc::Failed);
+  EXPECT_EQ(recovered.DaemonStep()->ExitCode(), kSigbusExitCode);
+  EXPECT_EQ(records[0].runtime_attr().status(), crane::grpc::Failed);
+  EXPECT_EQ(records[0].runtime_attr().exit_code(), kSigbusExitCode);
+  EXPECT_EQ(recovered.Status(), crane::grpc::Failed);
+  EXPECT_EQ(recovered.ExitCode(), kSigbusExitCode);
+}
+
+TEST_F(JobSchedulerTest,
        RecoveryRejectsInvalidAllocationsWithoutPartialCharges) {
   SetJobAllocation(2);
   auto job_allocation = job_.AllocatedRes();
@@ -2566,5 +2718,113 @@ TEST_F(RunningDeadlineUpdateTest,
   EXPECT_FALSE(requests[1].has_time_limit_seconds());
   ASSERT_TRUE(requests[1].has_deadline_time());
   EXPECT_EQ(requests[1].deadline_time(), absl::ToUnixSeconds(start) + 55);
+}
+
+TEST(JobSchedulerRetryTest,
+     CollectStepRetryActionsReplaysCascadeTerminationForUnexpectedExits) {
+  constexpr job_id_t kJobId = 96;
+  constexpr uint32_t kSigbusExitCode = ExitCode::kTerminationSignalBase + 7;
+
+  JobInCtld job;
+  job.type = crane::grpc::Interactive;
+  job.SetJobId(kJobId);
+  job.SetCranedIds({"node0", "node1"});
+  job.SetStatus(crane::grpc::Running);
+
+  auto daemon = std::make_unique<DaemonStepInCtld>();
+  daemon->job = &job;
+  daemon->job_id = kJobId;
+  daemon->SetStepId(kDaemonStepId);
+  daemon->SetStepType(crane::grpc::StepType::DAEMON);
+  daemon->SetExecutionNodes({"node0", "node1"});
+  daemon->SetRunningNodes({"node0", "node1"});
+  daemon->SetStatus(crane::grpc::Running);
+  ASSERT_TRUE(daemon->SetPendingFinalResultForSupervisorUnexpectedExit(
+      crane::grpc::Failed, kSigbusExitCode, /*cancel_requested=*/false));
+  daemon->StepOnNodeCompleting("node0");
+  job.SetDaemonStep(std::move(daemon));
+
+  auto primary = std::make_unique<CommonStepInCtld>();
+  primary->job = &job;
+  primary->job_id = kJobId;
+  primary->type = crane::grpc::Interactive;
+  primary->SetStepId(kPrimaryStepId);
+  primary->SetStepType(crane::grpc::StepType::PRIMARY);
+  primary->SetExecutionNodes({"node0", "node1"});
+  primary->SetRunningNodes({"node0", "node1"});
+  primary->SetStatus(crane::grpc::Running);
+  primary->StepOnNodeCompleting("node0");
+  StepInteractiveMeta ia_meta;
+  std::optional<StepInteractiveMeta::StepCancelArgs> delivered_cancel;
+  ia_meta.cb_step_cancel =
+      [&](const StepInteractiveMeta::StepCancelArgs& args) {
+        delivered_cancel = args;
+      };
+  primary->ia_meta = std::move(ia_meta);
+  job.SetPrimaryStep(std::move(primary));
+
+  auto common = std::make_unique<CommonStepInCtld>();
+  common->job = &job;
+  common->job_id = kJobId;
+  common->type = crane::grpc::Interactive;
+  common->SetStepId(2);
+  common->SetStepType(crane::grpc::StepType::COMMON);
+  common->SetExecutionNodes({"node0", "node1"});
+  common->SetRunningNodes({"node0", "node1"});
+  common->SetStatus(crane::grpc::Running);
+  job.AddStep(std::move(common));
+
+  EXPECT_TRUE(JobScheduler::StepNeedsPeriodicRetry(job.DaemonStep()));
+  EXPECT_FALSE(JobScheduler::StepNeedsPeriodicRetry(job.PrimaryStep()));
+  EXPECT_FALSE(JobScheduler::StepNeedsPeriodicRetry(job.GetStep(2)));
+
+  // Daemon unexpected exit replays TerminateSteps to every non-completing node
+  // of Running peer steps and notifies an un-notified interactive primary once.
+  JobScheduler::StepRetryActions actions;
+  ASSERT_TRUE(
+      JobScheduler::CollectStepRetryActions(&job, kDaemonStepId, &actions));
+  EXPECT_TRUE(actions.free_steps_by_craned.empty());
+  EXPECT_EQ(actions.terminate_steps_by_craned["node0"][kJobId],
+            (std::set<step_id_t>{2}));
+  EXPECT_EQ(actions.terminate_steps_by_craned["node1"][kJobId],
+            (std::set<step_id_t>{kPrimaryStepId, 2}));
+  ASSERT_EQ(actions.interactive_cancels.size(), 1U);
+  actions.interactive_cancels[0].first(actions.interactive_cancels[0].second);
+  ASSERT_TRUE(delivered_cancel.has_value());
+  EXPECT_EQ(delivered_cancel->final_status, crane::grpc::Failed);
+  EXPECT_EQ(delivered_cancel->final_exit_code, kSigbusExitCode);
+
+  // Second retry does not duplicate the frontend cancel callback.
+  JobScheduler::StepRetryActions second_actions;
+  ASSERT_TRUE(JobScheduler::CollectStepRetryActions(&job, kDaemonStepId,
+                                                    &second_actions));
+  EXPECT_TRUE(second_actions.interactive_cancels.empty());
+
+  // Common step unexpected exit replays TerminateSteps only to non-completing
+  // peer nodes until it transitions to Completing.
+  auto* common_ptr = job.GetStep(2);
+  ASSERT_NE(common_ptr, nullptr);
+  ASSERT_TRUE(common_ptr->SetPendingFinalResultForSupervisorUnexpectedExit(
+      crane::grpc::Failed, kSigbusExitCode, /*cancel_requested=*/false));
+  common_ptr->StepOnNodeCompleting("node0");
+  EXPECT_TRUE(JobScheduler::StepNeedsPeriodicRetry(common_ptr));
+
+  JobScheduler::StepRetryActions common_actions;
+  ASSERT_TRUE(JobScheduler::CollectStepRetryActions(&job, 2, &common_actions));
+  EXPECT_TRUE(common_actions.free_steps_by_craned.empty());
+  EXPECT_FALSE(common_actions.terminate_steps_by_craned.contains("node0"));
+  EXPECT_EQ(common_actions.terminate_steps_by_craned["node1"][kJobId],
+            (std::set<step_id_t>{2}));
+
+  // Once Completing, retry switches back to FreeSteps on RunningNodes().
+  common_ptr->SetStatus(crane::grpc::Completing);
+  JobScheduler::StepRetryActions completing_actions;
+  ASSERT_TRUE(
+      JobScheduler::CollectStepRetryActions(&job, 2, &completing_actions));
+  EXPECT_TRUE(completing_actions.terminate_steps_by_craned.empty());
+  EXPECT_EQ(completing_actions.free_steps_by_craned["node0"][kJobId],
+            (std::set<step_id_t>{2}));
+  EXPECT_EQ(completing_actions.free_steps_by_craned["node1"][kJobId],
+            (std::set<step_id_t>{2}));
 }
 }  // namespace Ctld

@@ -164,7 +164,7 @@ grpc::Status CtldForInternalServiceImpl::StepStatusChange(
       request->new_status(), request->exit_code(), request->reason(),
       request->timestamp(), final_status, request->mpi_failure(),
       /*clamp_to_expected_end=*/false, request->node_launch_fault(),
-      request->node_drain_reason());
+      request->node_drain_reason(), request->supervisor_unexpected_exit());
   response->set_ok(true);
   return grpc::Status::OK;
 }
@@ -3697,11 +3697,8 @@ void CtldServer::RestoreInteractiveStep(CommonStepInCtld* step) {
   // Re-issue the idempotent cancellation even if cfored has not registered yet.
   if (step->Status() == crane::grpc::Completing) {
     step->ia_meta->has_been_cancelled_on_front_end = true;
-    const auto final_status =
-        step->PendingFinalStatus().value_or(crane::grpc::JobStatus::Completed);
-    const uint32_t final_exit_code = step->PendingFinalStatus().has_value()
-                                         ? step->PendingFinalExitCode()
-                                         : 0U;
+    const auto [final_status, final_exit_code] =
+        step->ResolveInteractiveFinalResult();
     step->ia_meta->cb_step_cancel(
         {step->job_id, step->StepId(), final_status, final_exit_code});
     step->ia_meta->cb_step_completed({step->job_id, step->StepId(), false,

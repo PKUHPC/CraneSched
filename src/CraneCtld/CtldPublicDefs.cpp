@@ -59,6 +59,37 @@ void CancelPendingSteps_(JobInCtld* job, absl::Time cancel_time,
   }
 }
 
+bool CascadeTerminateStepsForDaemonFailure_(JobInCtld* job,
+                                            absl::Time event_time,
+                                            StepStatusChangeContext* context) {
+  CancelPendingSteps_(job, event_time, context);
+
+  auto terminate_step = [job, context](CommonStepInCtld* step) {
+    if (step == nullptr || IsFinishedStepStatus(step->Status()) ||
+        step->Status() == crane::grpc::JobStatus::Completing ||
+        step->Status() == crane::grpc::JobStatus::Configuring) {
+      return;
+    }
+    if (step->RecordMpiCancellation()) {
+      context->rn_step_raw_ptrs.insert(step);
+    }
+    if (auto cancel_args = step->TakeInteractiveDaemonFailureCancelArgs();
+        cancel_args.has_value()) {
+      step->ia_meta->cb_step_cancel(*cancel_args);
+    }
+    for (const auto& node : step->ExecutionNodes()) {
+      context->craned_cancel_steps[node][job->JobId()].insert(step->StepId());
+    }
+  };
+
+  for (const auto& comm_step : job->Steps() | std::views::values) {
+    terminate_step(comm_step.get());
+  }
+  terminate_step(job->PrimaryStep());
+
+  return job->HasActiveNonDaemonSteps();
+}
+
 void SetStepToDNodelist(const std::vector<CranedId>& craned_ids,
                         crane::grpc::StepToD* step_to_d) {
   auto nodes = g_meta_container->GetCranedMetaMapConstPtr();
@@ -387,6 +418,10 @@ void StepInCtld::SetPendingFinalStatus(
                    std::format("Invalid pending final step status: {}",
                                StepStatusToString(pending_final_status)));
   m_pending_final_status_ = pending_final_status;
+  if (pending_final_status == crane::grpc::JobStatus::Invalid) {
+    m_has_supervisor_unexpected_exit_ = false;
+    this->m_runtime_attr_.set_supervisor_unexpected_exit(false);
+  }
   this->m_runtime_attr_.set_pending_final_status(pending_final_status);
 }
 
@@ -398,6 +433,25 @@ void StepInCtld::SetPendingFinalExitCode(uint32_t exit_code) {
 bool StepInCtld::SetPendingFinalResultIfUnset(crane::grpc::JobStatus status,
                                               uint32_t exit_code) {
   if (PendingFinalStatus().has_value()) return false;
+
+  SetPendingFinalStatus(status);
+  SetPendingFinalExitCode(exit_code);
+  return true;
+}
+
+bool StepInCtld::SetPendingFinalResultForSupervisorUnexpectedExit(
+    crane::grpc::JobStatus status, uint32_t exit_code, bool cancel_requested) {
+  const bool first_unexpected_exit = !m_has_supervisor_unexpected_exit_;
+  m_has_supervisor_unexpected_exit_ = true;
+  this->m_runtime_attr_.set_supervisor_unexpected_exit(true);
+  if (cancel_requested) {
+    // Explicit cancellation takes precedence even if no node has reported its
+    // terminal status yet; keep the unexpected-exit marker so cascade retries
+    // remain eligible if a peer RPC fails.
+    return SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Cancelled,
+                                        ExitCode::EC_TERMINATED);
+  }
+  if (!first_unexpected_exit) return false;
 
   SetPendingFinalStatus(status);
   SetPendingFinalExitCode(exit_code);
@@ -513,6 +567,8 @@ void StepInCtld::RecoverFromDb(
 
   SetPendingFinalStatus(runtime_attr.pending_final_status());
   SetPendingFinalExitCode(runtime_attr.pending_final_exit_code());
+  m_has_supervisor_unexpected_exit_ = runtime_attr.supervisor_unexpected_exit();
+  m_cancel_requested_ = runtime_attr.cancel_requested();
   SetStatus(runtime_attr.status());
   SetExitCode(runtime_attr.exit_code());
   SetHeld(runtime_attr.held());
@@ -762,14 +818,12 @@ crane::grpc::StepToD DaemonStepInCtld::GetStepToD(
 }
 
 std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
-DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
-                                   uint32_t exit_code,
-                                   const std::string& reason,
-                                   const CranedId& craned_id,
-                                   const google::protobuf::Timestamp& timestamp,
-                                   StepStatusChangeContext* context,
-                                   bool is_synthetic, bool node_launch_fault,
-                                   const std::string& node_drain_reason) {
+DaemonStepInCtld::StepStatusChange(
+    crane::grpc::JobStatus new_status, uint32_t exit_code,
+    const std::string& reason, const CranedId& craned_id,
+    const google::protobuf::Timestamp& timestamp,
+    StepStatusChangeContext* context, bool is_synthetic, bool node_launch_fault,
+    const std::string& node_drain_reason, bool supervisor_unexpected_exit) {
   if (IsFinishedStepStatus(Status())) return std::nullopt;
   const bool is_ctld_prolog_event = craned_id == kCtldPrologInternalNodeIndex;
   if (!is_ctld_prolog_event && !m_execute_nodes_.contains(craned_id)) {
@@ -789,6 +843,7 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     None,
     ConfiguringFinished,
     AllDaemonNodesCompleting,
+    UnexpectedSupervisorExit,
   };
 
   DaemonStepAction action{DaemonStepAction::None};
@@ -818,6 +873,15 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
     case crane::grpc::JobStatus::Completing:
       if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
+        if (supervisor_unexpected_exit) {
+          this->SetPendingFinalResultForSupervisorUnexpectedExit(
+              crane::grpc::JobStatus::Failed, exit_code,
+              job->CancelRequested() || this->CancelRequested());
+          CRANE_ERROR(
+              "[Step #{}.{}] Daemon supervisor exited unexpectedly during "
+              "Configuring on node {} (exit_code={}, reason={}).",
+              job_id, this->StepId(), craned_id, exit_code, reason);
+        }
         this->NodeConfiguredWithCleanupIntent(craned_id);
         context->rn_step_raw_ptrs.insert(this);
       }
@@ -825,7 +889,17 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
     case crane::grpc::JobStatus::Failed:
     case crane::grpc::JobStatus::Cancelled:
-      this->SetPendingFinalResultIfUnset(new_status, exit_code);
+      if (supervisor_unexpected_exit) {
+        this->SetPendingFinalResultForSupervisorUnexpectedExit(
+            crane::grpc::JobStatus::Failed, exit_code,
+            job->CancelRequested() || this->CancelRequested());
+        CRANE_ERROR(
+            "[Step #{}.{}] Daemon supervisor terminated unexpectedly during "
+            "Configuring on node {} (status={}, exit_code={}, reason={}).",
+            job_id, this->StepId(), craned_id, new_status, exit_code, reason);
+      } else {
+        this->SetPendingFinalResultIfUnset(new_status, exit_code);
+      }
       [[fallthrough]];
     case crane::grpc::JobStatus::Completed:
       if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
@@ -845,10 +919,6 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       if (this->PendingFinalStatus()) {
         action = DaemonStepAction::StartCleanup;
         cleanup_reason = DaemonCleanupReason::ConfiguringFinished;
-      } else if (cleanup_requested_while_configuring ||
-                 !m_completing_nodes_.empty()) {
-        action = DaemonStepAction::StartCleanup;
-        cleanup_reason = DaemonCleanupReason::ConfiguringFinished;
       } else if (job->CancelRequested()) {
         // User cancelled the job while daemon step was being configured.
         // Treat it as a user-initiated cancellation rather than transitioning
@@ -859,6 +929,10 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
             job_id, this->StepId());
         this->SetPendingFinalStatus(crane::grpc::JobStatus::Cancelled);
         this->SetPendingFinalExitCode(ExitCode::EC_TERMINATED);
+        action = DaemonStepAction::StartCleanup;
+        cleanup_reason = DaemonCleanupReason::ConfiguringFinished;
+      } else if (cleanup_requested_while_configuring ||
+                 !m_completing_nodes_.empty()) {
         action = DaemonStepAction::StartCleanup;
         cleanup_reason = DaemonCleanupReason::ConfiguringFinished;
       } else {
@@ -909,14 +983,37 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     if (new_status == crane::grpc::JobStatus::Completing) {
       // First report: processes dead, supervisor exiting.
       // Track completing nodes and trigger daemon cleanup only after every
-      // daemon node has reached Completing.
+      // daemon node has reached Completing, unless a daemon supervisor exited
+      // unexpectedly and must cascade-terminate active job steps first.
       this->StepOnNodeCompleting(craned_id);
       context->rn_step_raw_ptrs.insert(this);
       const bool cleanup_already_requested =
           this->Status() == crane::grpc::JobStatus::Completing;
-      if (!cleanup_already_requested && this->AllNodesCompleting()) {
-        action = DaemonStepAction::StartCleanup;
-        cleanup_reason = DaemonCleanupReason::AllDaemonNodesCompleting;
+      if (supervisor_unexpected_exit) {
+        this->SetPendingFinalResultForSupervisorUnexpectedExit(
+            crane::grpc::JobStatus::Failed, exit_code,
+            job->CancelRequested() || this->CancelRequested());
+        CRANE_ERROR(
+            "[Step #{}.{}] Daemon supervisor exited unexpectedly on node {} "
+            "(exit_code={}, reason={}).",
+            job_id, this->StepId(), craned_id, exit_code, reason);
+      }
+      if (!cleanup_already_requested) {
+        if (supervisor_unexpected_exit) {
+          const absl::Time event_time =
+              absl::FromUnixSeconds(timestamp.seconds()) +
+              absl::Nanoseconds(timestamp.nanos());
+          if (!CascadeTerminateStepsForDaemonFailure_(job, event_time,
+                                                      context)) {
+            action = DaemonStepAction::StartCleanup;
+            cleanup_reason = DaemonCleanupReason::UnexpectedSupervisorExit;
+          }
+        } else if (this->AllNodesCompleting() &&
+                   (!this->HasSupervisorUnexpectedExit() ||
+                    !job->HasActiveNonDaemonSteps())) {
+          action = DaemonStepAction::StartCleanup;
+          cleanup_reason = DaemonCleanupReason::AllDaemonNodesCompleting;
+        }
       }
       break;
     }
@@ -927,7 +1024,11 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       return std::nullopt;
     }
     // Terminal report: cleanup done on this node.
-    if (new_status != crane::grpc::JobStatus::Completed) {
+    if (supervisor_unexpected_exit) {
+      this->SetPendingFinalResultForSupervisorUnexpectedExit(
+          crane::grpc::JobStatus::Failed, exit_code,
+          job->CancelRequested() || this->CancelRequested());
+    } else if (new_status != crane::grpc::JobStatus::Completed) {
       this->SetPendingFinalResultIfUnset(new_status, exit_code);
     }
 
@@ -935,7 +1036,26 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       this->StepOnNodeCompleting(craned_id);
       this->StepOnNodeFinish(craned_id, timestamp, is_synthetic);
       context->rn_step_raw_ptrs.insert(this);
-      if (this->AllNodesCompleting()) {
+      if (supervisor_unexpected_exit) {
+        CRANE_ERROR(
+            "[Step #{}.{}] Daemon supervisor terminated unexpectedly on node "
+            "{} (status={}, exit_code={}, reason={}).",
+            job_id, this->StepId(), craned_id, new_status, exit_code, reason);
+        const absl::Time event_time =
+            absl::FromUnixSeconds(timestamp.seconds()) +
+            absl::Nanoseconds(timestamp.nanos());
+        if (!CascadeTerminateStepsForDaemonFailure_(job, event_time, context)) {
+          if (this->AllNodesFinished()) {
+            allow_release_on_terminal = true;
+            action = DaemonStepAction::ReleaseAndReturnFinalStatus;
+          } else {
+            action = DaemonStepAction::StartCleanup;
+            cleanup_reason = DaemonCleanupReason::UnexpectedSupervisorExit;
+          }
+        }
+      } else if (this->AllNodesCompleting() &&
+                 (!this->HasSupervisorUnexpectedExit() ||
+                  !job->HasActiveNonDaemonSteps())) {
         action = DaemonStepAction::StartCleanup;
         cleanup_reason = DaemonCleanupReason::AllDaemonNodesCompleting;
       } else {
@@ -1001,6 +1121,13 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       CRANE_INFO(
           "[Step #{}.{}] Configuring failed with status {}, triggering "
           "daemon cleanup.",
+          job_id, this->StepId(),
+          this->PendingFinalStatus().value_or(crane::grpc::JobStatus::Failed));
+    } else if (cleanup_reason ==
+               DaemonCleanupReason::UnexpectedSupervisorExit) {
+      CRANE_INFO(
+          "[Step #{}.{}] Daemon supervisor exited unexpectedly with status {}, "
+          "triggering daemon cleanup across all nodes.",
           job_id, this->StepId(),
           this->PendingFinalStatus().value_or(crane::grpc::JobStatus::Failed));
     } else {
@@ -1074,13 +1201,10 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
     CancelPendingSteps_(job, EndTime(), context);
     // Keep the terminal daemon on the allocation while another step still
     // owns cleanup work. Its checkpoint must survive a controller restart.
-    if (IsFinishedStepStatus(job->PrimaryStepStatus()) &&
-        !job->AllStepsFinished())
-      return std::nullopt;
+    if (!job->AllStepsFinished()) return std::nullopt;
+    auto final_result = job->ResolveFinalJobResult();
     context->step_ptrs.emplace(job->ReleaseDaemonStep());
-    if (!IsFinishedStepStatus(job->PrimaryStepStatus()))
-      return std::pair{Status(), ExitCode()};
-    return std::pair{job->PrimaryStepStatus(), job->PrimaryStepExitCode()};
+    return final_result;
   }
   }
 
@@ -1088,7 +1212,8 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 }
 
 void DaemonStepInCtld::RequestCleanupFromPrimaryFinish(
-    StepStatusChangeContext* context) {
+    StepStatusChangeContext* context,
+    const google::protobuf::Timestamp* timestamp) {
   if (this->Status() == crane::grpc::JobStatus::Completing ||
       IsFinishedStepStatus(this->Status())) {
     CRANE_DEBUG(
@@ -1105,11 +1230,47 @@ void DaemonStepInCtld::RequestCleanupFromPrimaryFinish(
         job_id, this->StepId(), this->Status());
   }
 
+  if (this->AllNodesFinished()) {
+    google::protobuf::Timestamp fallback_ts;
+    if (timestamp != nullptr) {
+      fallback_ts = *timestamp;
+    } else {
+      fallback_ts.set_seconds(absl::ToUnixSeconds(absl::Now()));
+    }
+    FinalizeEndTime_(fallback_ts, context);
+    if (std::optional pending_final_status = this->PendingFinalStatus();
+        pending_final_status) {
+      this->SetStatus(pending_final_status.value());
+      this->SetExitCode(this->PendingFinalExitCode());
+    } else {
+      this->SetStatus(crane::grpc::JobStatus::Completed);
+      this->SetExitCode(0U);
+    }
+    context->step_raw_ptrs.insert(this);
+    CRANE_INFO(
+        "[Step #{}.{}] all daemon nodes already finished when primary "
+        "completed; finalizing daemon with status {}.",
+        job_id, this->StepId(), this->Status());
+    return;
+  }
+
   this->SetStatus(crane::grpc::JobStatus::Completing);
   for (const auto& node : this->ExecutionNodes()) {
     context->craned_step_free_map[node][job->JobId()].insert(kDaemonStepId);
   }
   context->rn_step_raw_ptrs.insert(this);
+}
+
+std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
+DaemonStepInCtld::UnexpectedExitFailureResult() const {
+  if (!HasSupervisorUnexpectedExit()) return std::nullopt;
+  if (Status() == crane::grpc::JobStatus::Failed) {
+    return std::pair{Status(), ExitCode()};
+  }
+  if (PendingFinalStatus() == crane::grpc::JobStatus::Failed) {
+    return std::pair{PendingFinalStatus().value(), PendingFinalExitCode()};
+  }
+  return std::nullopt;
 }
 
 void DaemonStepInCtld::RecoverFromDb(
@@ -1352,6 +1513,44 @@ bool CommonStepInCtld::IsPrimaryStep() const noexcept {
   return step_type == crane::grpc::StepType::PRIMARY;
 }
 
+std::pair<crane::grpc::JobStatus, uint32_t>
+CommonStepInCtld::ResolveInteractiveFinalResult() const {
+  auto final_status =
+      PendingFinalStatus().value_or(crane::grpc::JobStatus::Completed);
+  uint32_t final_exit_code =
+      PendingFinalStatus().has_value() ? PendingFinalExitCode() : 0U;
+  if (IsPrimaryStep() && final_status == crane::grpc::JobStatus::Cancelled &&
+      job != nullptr && !job->CancelRequested() &&
+      job->DaemonStep() != nullptr) {
+    if (auto daemon_fail = job->DaemonStep()->UnexpectedExitFailureResult();
+        daemon_fail.has_value()) {
+      return *daemon_fail;
+    }
+  }
+  return {final_status, final_exit_code};
+}
+
+std::optional<StepInteractiveMeta::StepCancelArgs>
+CommonStepInCtld::TakeInteractiveDaemonFailureCancelArgs() {
+  if (!IsPrimaryStep() || !ia_meta.has_value()) return std::nullopt;
+  auto& meta = ia_meta.value();
+  if (meta.has_been_cancelled_on_front_end || !meta.cb_step_cancel) {
+    return std::nullopt;
+  }
+  meta.has_been_cancelled_on_front_end = true;
+  StepInteractiveMeta::StepCancelArgs cancel_args{.job_id = job_id,
+                                                  .step_id = StepId()};
+  if (job != nullptr && !job->CancelRequested() &&
+      job->DaemonStep() != nullptr) {
+    if (auto daemon_fail = job->DaemonStep()->UnexpectedExitFailureResult();
+        daemon_fail.has_value()) {
+      cancel_args.final_status = daemon_fail->first;
+      cancel_args.final_exit_code = daemon_fail->second;
+    }
+  }
+  return cancel_args;
+}
+
 void CommonStepInCtld::SetFieldsByStepToCtld(
     const crane::grpc::StepToCtld& step_to_ctld) {
   /*Fields in StepInCtld*/
@@ -1573,7 +1772,7 @@ CommonStepInCtld::StepStatusChange(
     StepStatusChangeContext* context,
     std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure,
     bool is_synthetic, bool node_launch_fault,
-    const std::string& node_drain_reason) {
+    const std::string& node_drain_reason, bool supervisor_unexpected_exit) {
   if (IsFinishedStepStatus(Status())) return std::nullopt;
   if (!m_execute_nodes_.contains(craned_id)) {
     CRANE_WARN("[Step #{}.{}] Ignoring status {} from non-execution node {}.",
@@ -1617,7 +1816,8 @@ CommonStepInCtld::StepStatusChange(
     }
   }
 
-  if (new_status == crane::grpc::JobStatus::Completing &&
+  if (!supervisor_unexpected_exit &&
+      new_status == crane::grpc::JobStatus::Completing &&
       final_status.has_value() && IsFinishedStepStatus(*final_status) &&
       *final_status != crane::grpc::JobStatus::Completed) {
     this->SetPendingFinalResultIfUnset(*final_status, exit_code);
@@ -1636,10 +1836,23 @@ CommonStepInCtld::StepStatusChange(
     if (new_status == crane::grpc::JobStatus::Starting) {
       this->NodeConfigured(craned_id);
     } else if (new_status == crane::grpc::JobStatus::Completing) {
+      if (supervisor_unexpected_exit) {
+        this->SetPendingFinalResultForSupervisorUnexpectedExit(
+            crane::grpc::JobStatus::Failed, exit_code,
+            job->CancelRequested() || this->CancelRequested());
+        CRANE_ERROR(
+            "[Step #{}.{}] Supervisor exited unexpectedly during Configuring "
+            "on node {} (exit_code={}, reason={}).",
+            job_id, step_id, craned_id, exit_code, reason);
+      }
       this->NodeConfiguredWithCleanupIntent(craned_id);
       context->rn_step_raw_ptrs.insert(this);
     } else if (IsFinishedStepStatus(new_status)) {
-      if (new_status != crane::grpc::JobStatus::Completed) {
+      if (supervisor_unexpected_exit) {
+        this->SetPendingFinalResultForSupervisorUnexpectedExit(
+            crane::grpc::JobStatus::Failed, exit_code,
+            job->CancelRequested() || this->CancelRequested());
+      } else if (new_status != crane::grpc::JobStatus::Completed) {
         this->SetPendingFinalResultIfUnset(new_status, exit_code);
       }
       this->NodeConfiguredWithTerminal(craned_id, timestamp, is_synthetic);
@@ -1695,10 +1908,16 @@ CommonStepInCtld::StepStatusChange(
           context->rn_job_raw_ptrs.insert(job);
         }
 
-        if (job->CancelRequested()) {
+        const bool daemon_failed =
+            job->DaemonStep() != nullptr &&
+            (job->DaemonStep()->PendingFinalStatus().has_value() ||
+             job->DaemonStep()->Status() ==
+                 crane::grpc::JobStatus::Completing ||
+             IsFinishedStepStatus(job->DaemonStep()->Status()));
+        if (job->CancelRequested() || daemon_failed) {
           CRANE_INFO(
-              "[Step #{}.{}] Cancel was requested during Configuring. "
-              "Cancelling without launching step execution.",
+              "[Step #{}.{}] Cancel or daemon failure was recorded during "
+              "Configuring. Cancelling without launching step execution.",
               job_id, step_id);
           this->SetPendingFinalStatus(crane::grpc::JobStatus::Cancelled);
           this->SetPendingFinalExitCode(ExitCode::EC_TERMINATED);
@@ -1715,15 +1934,36 @@ CommonStepInCtld::StepStatusChange(
     }
     break;
   case crane::grpc::JobStatus::Running:
-  case crane::grpc::JobStatus::Completing:
+  case crane::grpc::JobStatus::Completing: {
+    auto cancel_remaining_nodes = [&] {
+      for (const auto& node : this->ExecutionNodes()) {
+        if (!m_completing_nodes_.contains(node)) {
+          context->craned_cancel_steps[node][job_id].insert(step_id);
+        }
+      }
+    };
     if (new_status == crane::grpc::JobStatus::Completing) {
       this->StepOnNodeCompleting(craned_id);
       context->rn_step_raw_ptrs.insert(this);
+      if (supervisor_unexpected_exit) {
+        this->SetPendingFinalResultForSupervisorUnexpectedExit(
+            crane::grpc::JobStatus::Failed, exit_code,
+            job->CancelRequested() || this->CancelRequested());
+        CRANE_ERROR(
+            "[Step #{}.{}] Supervisor exited unexpectedly on node {} "
+            "(exit_code={}, reason={}).",
+            job_id, step_id, craned_id, exit_code, reason);
+      }
       step_all_completing = this->AllNodesCompleting();
       if (!step_all_completing) {
-        CRANE_DEBUG("[Step #{}.{}] got Completing, waiting for {} more nodes.",
-                    job_id, step_id,
-                    this->ExecutionNodes().size() - m_completing_nodes_.size());
+        if (supervisor_unexpected_exit) {
+          cancel_remaining_nodes();
+        } else {
+          CRANE_DEBUG(
+              "[Step #{}.{}] got Completing, waiting for {} more nodes.",
+              job_id, step_id,
+              this->ExecutionNodes().size() - m_completing_nodes_.size());
+        }
       }
     } else {
       if (!IsFinishedStepStatus(new_status)) {
@@ -1732,7 +1972,11 @@ CommonStepInCtld::StepStatusChange(
             craned_id, util::StepStatusToString(new_status));
         return std::nullopt;
       }
-      if (new_status != crane::grpc::JobStatus::Completed) {
+      if (supervisor_unexpected_exit) {
+        this->SetPendingFinalResultForSupervisorUnexpectedExit(
+            crane::grpc::JobStatus::Failed, exit_code,
+            job->CancelRequested() || this->CancelRequested());
+      } else if (new_status != crane::grpc::JobStatus::Completed) {
         this->SetPendingFinalResultIfUnset(new_status, exit_code);
       }
       if (this->Status() == crane::grpc::JobStatus::Running) {
@@ -1744,11 +1988,20 @@ CommonStepInCtld::StepStatusChange(
         step_all_completing = this->AllNodesCompleting();
         if (step_all_completing) step_finished = this->AllNodesFinished();
         if (!step_all_completing) {
-          CRANE_WARN(
-              "[Step #{}.{}] got terminal {} from {} before cleanup intent, "
-              "waiting for {} more nodes to reach Completing.",
-              job_id, step_id, new_status, craned_id,
-              this->ExecutionNodes().size() - m_completing_nodes_.size());
+          if (supervisor_unexpected_exit) {
+            CRANE_ERROR(
+                "[Step #{}.{}] Supervisor terminated unexpectedly on node {} "
+                "(status={}, exit_code={}, reason={}); cancelling remaining "
+                "nodes.",
+                job_id, step_id, craned_id, new_status, exit_code, reason);
+            cancel_remaining_nodes();
+          } else {
+            CRANE_WARN(
+                "[Step #{}.{}] got terminal {} from {} before cleanup intent, "
+                "waiting for {} more nodes to reach Completing.",
+                job_id, step_id, new_status, craned_id,
+                this->ExecutionNodes().size() - m_completing_nodes_.size());
+          }
         }
       } else {
         // Terminal report while Completing: cleanup done on this node.
@@ -1766,6 +2019,7 @@ CommonStepInCtld::StepStatusChange(
       }
     }
     break;
+  }
   default:
     std::unreachable();
     CRANE_ASSERT_MSG(
@@ -1797,11 +2051,8 @@ CommonStepInCtld::StepStatusChange(
     // Notify frontend (interactive steps)
     if (this->ia_meta.has_value()) {
       auto& meta = this->ia_meta.value();
-      const auto step_final_status = this->PendingFinalStatus().value_or(
-          crane::grpc::JobStatus::Completed);
-      const uint32_t step_final_exit_code =
-          this->PendingFinalStatus().has_value() ? this->PendingFinalExitCode()
-                                                 : 0U;
+      const auto [step_final_status, step_final_exit_code] =
+          this->ResolveInteractiveFinalResult();
       if (!meta.has_been_cancelled_on_front_end) {
         meta.has_been_cancelled_on_front_end = true;
         meta.cb_step_cancel({.job_id = job_id,
@@ -1871,14 +2122,6 @@ CommonStepInCtld::StepStatusChange(
     CRANE_INFO("[Step #{}.{}] FINISHED with status {}.", job_id, step_id,
                this->Status());
 
-    // Primary step: trigger daemon FreeSteps for job-level cleanup. The daemon
-    // terminal is sent by Craned only after local job resources are gone.
-    if (this->IsPrimaryStep()) {
-      if (auto* daemon_step = job->DaemonStep(); daemon_step != nullptr) {
-        daemon_step->RequestCleanupFromPrimaryFinish(context);
-      }
-    }
-
     // A crun step leaves the live query as soon as it finishes. Keep its
     // process outcome on the allocation before releasing the step.
     if ((!IsPrimaryStep() || job->IsCrun()) &&
@@ -1899,12 +2142,29 @@ CommonStepInCtld::StepStatusChange(
       CancelPendingSteps_(job, this->EndTime(), context);
     }
 
+    // Trigger daemon FreeSteps for job-level cleanup. During an unexpected
+    // daemon supervisor exit, wait until all non-daemon steps finish so strict
+    // step free order (non-daemon -> daemon) is preserved.
+    if (auto* daemon_step = job->DaemonStep(); daemon_step != nullptr) {
+      const bool non_daemon_empty = !job->HasActiveNonDaemonSteps();
+      const bool should_trigger_daemon_cleanup =
+          (this->IsPrimaryStep() &&
+           (!daemon_step->HasSupervisorUnexpectedExit() || non_daemon_empty)) ||
+          (!this->IsPrimaryStep() && non_daemon_empty &&
+           (daemon_step->HasSupervisorUnexpectedExit() ||
+            daemon_step->AllNodesCompleting() ||
+            IsFinishedStepStatus(job->PrimaryStepStatus())));
+      if (should_trigger_daemon_cleanup) {
+        daemon_step->RequestCleanupFromPrimaryFinish(context, &timestamp);
+      }
+    }
+
     if (this->IsPmi2() || this->IsPmix())
       g_job_scheduler->GetMpiEndpointsMap().erase({job_id, step_id});
   }
 
   if (job->AllStepsFinished())
-    return std::make_pair(job->PrimaryStepStatus(), job->PrimaryStepExitCode());
+    return job->ResolveFinalJobResult();
   else
     return std::nullopt;
 }
@@ -2068,6 +2328,22 @@ void JobInCtld::SetStatus(crane::grpc::JobStatus val) {
 void JobInCtld::SetPrimaryStepExitCode(uint32_t val) {
   primary_exit_code = val;
   runtime_attr.set_primary_step_exit_code(val);
+}
+
+std::pair<crane::grpc::JobStatus, uint32_t> JobInCtld::ResolveFinalJobResult()
+    const {
+  const auto* daemon = DaemonStep();
+  if (!IsFinishedStepStatus(PrimaryStepStatus())) {
+    if (daemon != nullptr) return {daemon->Status(), daemon->ExitCode()};
+    return {Status(), ExitCode()};
+  }
+  if (daemon != nullptr &&
+      PrimaryStepStatus() == crane::grpc::JobStatus::Cancelled &&
+      !CancelRequested() && daemon->HasSupervisorUnexpectedExit() &&
+      daemon->Status() == crane::grpc::JobStatus::Failed) {
+    return {daemon->Status(), daemon->ExitCode()};
+  }
+  return {PrimaryStepStatus(), PrimaryStepExitCode()};
 }
 
 void JobInCtld::SetExitCode(uint32_t val) {
@@ -2271,11 +2547,20 @@ bool JobInCtld::RecoverTerminalStepOutcomes(
   }
   if (!daemon) return changed;
   const bool primary_finished = IsFinishedStepStatus(PrimaryStepStatus());
-  if (active_peer && primary_finished) return changed;
+  if (active_peer) return changed;
 
-  // The daemon reports the allocation result if the primary never finished.
-  SetStatus(primary_finished ? PrimaryStepStatus() : daemon->status());
-  SetExitCode(primary_finished ? PrimaryStepExitCode() : daemon->exit_code());
+  // The daemon reports the allocation result if the primary never finished,
+  // or if an unexpected daemon supervisor exit cancelled the primary step.
+  if (primary_finished &&
+      !(PrimaryStepStatus() == crane::grpc::JobStatus::Cancelled &&
+        !CancelRequested() && daemon->supervisor_unexpected_exit() &&
+        daemon->status() == crane::grpc::JobStatus::Failed)) {
+    SetStatus(PrimaryStepStatus());
+    SetExitCode(PrimaryStepExitCode());
+  } else {
+    SetStatus(daemon->status());
+    SetExitCode(daemon->exit_code());
+  }
   SetEndTime(LastStepEndTime());
   if (ShouldRequeue()) SetRequeueRequested(true);
   return true;
@@ -2314,7 +2599,7 @@ void JobInCtld::ResetForRequeue() {
 
   requeue_requested = false;
   runtime_attr.set_requeue_requested(false);
-  cancel_requested = false;
+  SetCancelRequested(false);
 
   m_daemon_step_.reset();
   m_primary_step_.reset();
@@ -2607,6 +2892,7 @@ void JobInCtld::SetFieldsByRuntimeAttrOfJob(
 
   requeue_count = runtime_attr.requeue_count();
   requeue_requested = runtime_attr.requeue_requested();
+  cancel_requested = runtime_attr.cancel_requested();
 
   primary_status = runtime_attr.primary_step_status();
   status = runtime_attr.status();
