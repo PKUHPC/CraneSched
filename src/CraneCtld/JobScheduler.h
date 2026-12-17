@@ -32,6 +32,7 @@
 #include "Database/EmbeddedDbClient.h"
 #include "EndpointRendezvous.h"
 #include "Node/CranedMetaContainer.h"
+#include "absl/functional/function_ref.h"
 #include "crane/AffinityManager.h"
 #include "protos/Crane.pb.h"
 
@@ -352,6 +353,9 @@ class SchedulerAlgo {
    */
   using TimeAvailResMap = std::map<absl::Time, ResourceView>;
 
+  using QosPreemptMap =
+      absl::flat_hash_map<std::string, std::vector<std::string>>;
+
   SchedulerAlgo(IPrioritySorter* priority_sorter)
       : m_priority_sorter_(priority_sorter) {}
 
@@ -367,12 +371,14 @@ class SchedulerAlgo {
   void NodeSelect(
       const absl::Time& now,
       const std::vector<std::unique_ptr<RnJobInScheduler>>& running_jobs,
-      const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs);
+      const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs,
+      const QosPreemptMap& qos_preempt_map,
+      absl::FunctionRef<
+          std::expected<void, std::string>(const PdJobInScheduler&)>
+          check_resources,
+      absl::FunctionRef<void(std::vector<job_id_t>)> cancel_preempted);
 
  private:
-  friend class
-      SchedulerAlgoTest_PreemptionTrialMatchesCommittedNumaRelease_Test;
-
   static constexpr bool kAlgoTraceOutput =
 #ifdef CRANE_ENABLE_SCHED_ALGO_TRACE_LOG
       true;
@@ -802,19 +808,16 @@ class SchedulerAlgo {
 
     bool CalculateRunningNodesAndStartTime_(
         const absl::Time& now, PdJobInScheduler* job,
-        const absl::flat_hash_map<std::string, std::vector<std::string>>&
-            qos_preempt_map,
+        const QosPreemptMap& qos_preempt_map,
         const absl::flat_hash_set<job_id_t>& preempting_set);
 
     bool GetNodesAndTrySchedule_(const absl::Time& now, PdJobInScheduler* job,
                                  std::vector<NodeState*>* nodes_to_sched);
 
-    bool TryPreempt_(
-        const absl::Time& now, PdJobInScheduler* job,
-        const std::vector<NodeState*>& nodes_to_sched,
-        const absl::flat_hash_map<std::string, std::vector<std::string>>&
-            qos_preempt_map,
-        const absl::flat_hash_set<job_id_t>& preempting_set);
+    bool TryPreempt_(const absl::Time& now, PdJobInScheduler* job,
+                     const std::vector<NodeState*>& nodes_to_sched,
+                     const QosPreemptMap& qos_preempt_map,
+                     const absl::flat_hash_set<job_id_t>& preempting_set);
 
     bool Backfill_(const absl::Time& now, PdJobInScheduler* job,
                    const std::vector<NodeState*>& nodes_to_sched);
@@ -1641,8 +1644,7 @@ class JobScheduler {
   };
 
   CraneExpectedRich<CranedId> ResolveContainerStepTarget_(
-      const ContainerStepTargetQuery& query,
-      const std::function<bool(uint32_t, const std::string&)>& has_perm);
+      const ContainerStepTargetQuery& query);
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
   void HandleFailToRecoverRngJob_(job_id_t job_id);

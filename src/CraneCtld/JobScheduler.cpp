@@ -190,6 +190,24 @@ absl::Time EffectiveJobEndTimeAfterTimeConstraintChange_(
   return end_time;
 }
 
+SchedulerAlgo::QosPreemptMap SnapshotPreemptionRules(
+    const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs) {
+  SchedulerAlgo::QosPreemptMap rules;
+  if (g_config.Preempt.PreemptType != crane::grpc::PreemptType::PREEMPT_QOS)
+    return rules;
+
+  for (const auto& job : pending_jobs) rules.try_emplace(job->qos);
+  auto qos = g_account_manager->GetAllQosInfo();
+  if (!qos) return rules;
+  for (auto& [name, targets] : rules) {
+    auto it = qos->find(name);
+    if (it == qos->end() || !it->second || it->second->deleted) continue;
+    const auto& preempt = it->second->preempt;
+    targets.assign(preempt.begin(), preempt.end());
+  }
+  return rules;
+}
+
 using Resolution = ArrayManager::JobIdSelectorResolution;
 using Resolved = Resolution::Resolved;
 using Unresolved = ArrayManager::UnresolvedSelector;
@@ -1717,7 +1735,15 @@ void JobScheduler::ScheduleThread_() {
         CRANE_TRACE_CHILD_NAMED(ns_span, sched_cycle, "scheduling/node_select");
         ns_span.SetAttribute("pending_count",
                              static_cast<int64_t>(pending_jobs.size()));
-        m_node_selection_algo_->NodeSelect(now, running_jobs, pending_jobs);
+        m_node_selection_algo_->NodeSelect(
+            now, running_jobs, pending_jobs,
+            SnapshotPreemptionRules(pending_jobs),
+            [](const PdJobInScheduler& job) {
+              return g_account_meta_container->CheckMetaResource(job);
+            },
+            [this](std::vector<job_id_t> ids) {
+              EnqueuePreemptCancel(std::move(ids));
+            });
       }
 
       end = std::chrono::steady_clock::now();
@@ -4785,8 +4811,7 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
 }
 
 CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
-    const ContainerStepTargetQuery& query,
-    const std::function<bool(uint32_t, const std::string&)>& has_perm) {
+    const ContainerStepTargetQuery& query) {
   LockGuard pending_guard(&m_pending_job_map_mtx_);
   LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -4849,7 +4874,8 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
     }
   }
 
-  if (!has_perm(query.uid, job->Username())) {
+  if (!g_account_manager->CheckIfUidHasPermOnUser(query.uid, job->Username(),
+                                                  false)) {
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_PERMISSION_USER,
                       query.is_exec ? "Insufficient permission to exec."
@@ -4883,18 +4909,13 @@ crane::grpc::AttachContainerStepReply JobScheduler::AttachContainerStep(
     const crane::grpc::AttachContainerStepRequest& request) {
   crane::grpc::AttachContainerStepReply response;
 
-  auto target = ResolveContainerStepTarget_(
-      {.job_id = request.job_id(),
-       .step_id = request.step_id(),
-       .uid = request.uid(),
-       .node_name = request.node_name(),
-       .is_exec = false,
-       .req_tty = request.tty(),
-       .req_stdin = request.stdin()},
-      [](uint32_t uid, const std::string& username) {
-        return g_account_manager->CheckIfUidHasPermOnUser(uid, username, false)
-            .has_value();
-      });
+  auto target = ResolveContainerStepTarget_({.job_id = request.job_id(),
+                                             .step_id = request.step_id(),
+                                             .uid = request.uid(),
+                                             .node_name = request.node_name(),
+                                             .is_exec = false,
+                                             .req_tty = request.tty(),
+                                             .req_stdin = request.stdin()});
   if (!target.has_value()) {
     *response.mutable_status() = std::move(target.error());
     response.set_ok(false);
@@ -4918,17 +4939,13 @@ crane::grpc::ExecInContainerStepReply JobScheduler::ExecInContainerStep(
     const crane::grpc::ExecInContainerStepRequest& request) {
   crane::grpc::ExecInContainerStepReply response;
 
-  auto target = ResolveContainerStepTarget_(
-      {.job_id = request.job_id(),
-       .step_id = request.step_id(),
-       .uid = request.uid(),
-       .node_name = request.node_name(),
-       .is_exec = true,
-       .has_command = request.command_size() > 0},
-      [](uint32_t uid, const std::string& username) {
-        return g_account_manager->CheckIfUidHasPermOnUser(uid, username, false)
-            .has_value();
-      });
+  auto target =
+      ResolveContainerStepTarget_({.job_id = request.job_id(),
+                                   .step_id = request.step_id(),
+                                   .uid = request.uid(),
+                                   .node_name = request.node_name(),
+                                   .is_exec = true,
+                                   .has_command = request.command_size() > 0});
   if (!target.has_value()) {
     *response.mutable_status() = std::move(target.error());
     response.set_ok(false);
@@ -7960,8 +7977,7 @@ void SchedulerAlgo::NodeState::UpdateResource(absl::Time start_time,
 
 bool SchedulerAlgo::LocalScheduler::CalculateRunningNodesAndStartTime_(
     const absl::Time& now, PdJobInScheduler* job,
-    const absl::flat_hash_map<std::string, std::vector<std::string>>&
-        qos_preempt_map,
+    const QosPreemptMap& qos_preempt_map,
     const absl::flat_hash_set<job_id_t>& preempting_set) {
   std::vector<NodeState*> nodes_to_sched;
   if (GetNodesAndTrySchedule_(now, job, &nodes_to_sched)) {
@@ -7973,7 +7989,7 @@ bool SchedulerAlgo::LocalScheduler::CalculateRunningNodesAndStartTime_(
         nodes_to_sched.size(), job->job_id, job->node_num);
     return false;
   }
-  if (g_config.Preempt.PreemptType != crane::grpc::PreemptType::PREEMPT_NONE &&
+  if (!qos_preempt_map.empty() &&
       TryPreempt_(now, job, nodes_to_sched, qos_preempt_map, preempting_set)) {
     return true;
   }
@@ -8285,8 +8301,7 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
 bool SchedulerAlgo::LocalScheduler::TryPreempt_(
     const absl::Time& now, PdJobInScheduler* job,
     const std::vector<NodeState*>& nodes_to_sched,
-    const absl::flat_hash_map<std::string, std::vector<std::string>>&
-        qos_preempt_map,
+    const QosPreemptMap& qos_preempt_map,
     const absl::flat_hash_set<job_id_t>& preempting_set) {
   auto qit = qos_preempt_map.find(job->qos);
   if (qit == qos_preempt_map.end() || qit->second.empty()) return false;
@@ -8514,7 +8529,11 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
 void SchedulerAlgo::NodeSelect(
     const absl::Time& now,
     const std::vector<std::unique_ptr<RnJobInScheduler>>& running_jobs,
-    const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs) {
+    const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs,
+    const QosPreemptMap& qos_preempt_map,
+    absl::FunctionRef<std::expected<void, std::string>(const PdJobInScheduler&)>
+        check_resources,
+    absl::FunctionRef<void(std::vector<job_id_t>)> cancel_preempted) {
   // FIXME: Model active suspension explicitly in scheduler predictions instead
   // of treating the stored end_time as a deterministic release time.
   for (const auto& rn : running_jobs)
@@ -8526,26 +8545,10 @@ void SchedulerAlgo::NodeSelect(
   absl::flat_hash_map<ResvId, std::vector<PdJobInScheduler*>>
       resv_pd_job_ptr_map;
 
-  absl::flat_hash_map<std::string, std::vector<std::string>> qos_preempt_map;
-
   for (const auto& job : pending_jobs) {
     part_pd_job_ptr_map[job->partition_id].emplace_back(job.get());
     if (!job->reservation.empty())
       resv_pd_job_ptr_map[job->reservation].emplace_back(job.get());
-    qos_preempt_map[job->qos];
-  }
-
-  if (g_config.Preempt.PreemptType == crane::grpc::PreemptType::PREEMPT_QOS) {
-    auto qos_meta_map = g_account_manager->GetAllQosInfo();
-    if (qos_meta_map) {
-      for (auto& [qos_name, preempt_list] : qos_preempt_map) {
-        auto it = qos_meta_map->find(qos_name);
-        if (it == qos_meta_map->end() || !it->second || it->second->deleted)
-          continue;
-        preempt_list.reserve(it->second->preempt.size());
-        for (const auto& p : it->second->preempt) preempt_list.push_back(p);
-      }
-    }
   }
 
   {
@@ -8780,8 +8783,7 @@ void SchedulerAlgo::NodeSelect(
       scheduler = &it->second;
     }
 
-    if (auto result = g_account_meta_container->CheckMetaResource(*job);
-        !result) {
+    if (auto result = check_resources(*job); !result) {
       job->reason = result.error();
       continue;
     }
@@ -8824,7 +8826,8 @@ void SchedulerAlgo::NodeSelect(
           preempted_rn_jobs.push_back(rn->job_id);
         }
         // TODO(preempt): dispatch to REQUEUE / SUSPEND queue when supported.
-        g_job_scheduler->EnqueuePreemptCancel(std::move(preempted_rn_jobs));
+        if (!preempted_rn_jobs.empty())
+          cancel_preempted(std::move(preempted_rn_jobs));
 
         scheduler->UpdateNodeSelectorWithScheduledJob(now, job);
       }
