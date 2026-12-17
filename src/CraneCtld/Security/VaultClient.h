@@ -67,7 +67,9 @@ class VaultClient {
   // was revoked, so log in again and retry the request once.
   std::optional<Vault::HttpResponse> Request_(
       HttpMethod method, const Vault::Url& url,
-      const std::optional<nlohmann::json>& body = std::nullopt);
+      const std::optional<nlohmann::json>& body = std::nullopt,
+      bool* cert_not_found = nullptr,
+      std::string_view expected_not_found_serial = {});
 
   std::optional<Vault::HttpResponse> Send_(
       HttpMethod method, const Vault::Url& url,
@@ -96,6 +98,9 @@ class VaultClient {
   static absl::Duration TokenTtl_(const nlohmann::json& auth);
 
   static void LogResponseError_(const Vault::HttpResponse& resp);
+
+  static bool IsCertNotFoundResponse_(const Vault::HttpResponse& resp,
+                                      std::string_view expected_serial);
 
   std::unique_ptr<UserPassStrategy> m_auth_strategy_;
   std::unique_ptr<Vault::Client> m_root_client_;
