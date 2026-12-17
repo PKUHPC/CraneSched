@@ -190,22 +190,16 @@ absl::Time EffectiveJobEndTimeAfterTimeConstraintChange_(
   return end_time;
 }
 
-SchedulerAlgo::QosPreemptMap SnapshotPreemptionRules(
-    const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs) {
-  SchedulerAlgo::QosPreemptMap rules;
-  if (g_config.Preempt.PreemptType != crane::grpc::PreemptType::PREEMPT_QOS)
-    return rules;
-
-  for (const auto& job : pending_jobs) rules.try_emplace(job->qos);
+void SnapshotPreemptionRules(SchedulerAlgo::QosPreemptMap& rules) {
+  if (rules.empty()) return;
   auto qos = g_account_manager->GetAllQosInfo();
-  if (!qos) return rules;
+  if (!qos) return;
   for (auto& [name, targets] : rules) {
     auto it = qos->find(name);
     if (it == qos->end() || !it->second || it->second->deleted) continue;
     const auto& preempt = it->second->preempt;
     targets.assign(preempt.begin(), preempt.end());
   }
-  return rules;
 }
 
 using Resolution = ArrayManager::JobIdSelectorResolution;
@@ -1735,9 +1729,12 @@ void JobScheduler::ScheduleThread_() {
         CRANE_TRACE_CHILD_NAMED(ns_span, sched_cycle, "scheduling/node_select");
         ns_span.SetAttribute("pending_count",
                              static_cast<int64_t>(pending_jobs.size()));
+        SchedulerAlgo::PendingJobGroups pending(
+            pending_jobs,
+            g_config.Preempt.PreemptType == crane::grpc::PREEMPT_QOS);
+        SnapshotPreemptionRules(pending.qos_preempt_map);
         m_node_selection_algo_->NodeSelect(
-            now, running_jobs, pending_jobs,
-            SnapshotPreemptionRules(pending_jobs),
+            now, running_jobs, pending,
             [](const PdJobInScheduler& job) {
               return g_account_meta_container->CheckMetaResource(job);
             },
@@ -8526,11 +8523,22 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
   return true;
 }
 
+SchedulerAlgo::PendingJobGroups::PendingJobGroups(
+    const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs,
+    bool collect_qos)
+    : jobs(pending_jobs) {
+  for (const auto& job : jobs) {
+    partitions.insert(job->partition_id);
+    if (!job->reservation.empty())
+      reservations[job->reservation].push_back(job.get());
+    if (collect_qos) qos_preempt_map.try_emplace(job->qos);
+  }
+}
+
 void SchedulerAlgo::NodeSelect(
     const absl::Time& now,
     const std::vector<std::unique_ptr<RnJobInScheduler>>& running_jobs,
-    const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs,
-    const QosPreemptMap& qos_preempt_map,
+    const PendingJobGroups& pending,
     absl::FunctionRef<std::expected<void, std::string>(const PdJobInScheduler&)>
         check_resources,
     absl::FunctionRef<void(std::vector<job_id_t>)> cancel_preempted) {
@@ -8538,18 +8546,6 @@ void SchedulerAlgo::NodeSelect(
   // of treating the stored end_time as a deterministic release time.
   for (const auto& rn : running_jobs)
     rn->end_time = std::max(rn->end_time, now + absl::Seconds(1));
-
-  // Split pending jobs by partition and reservation
-  absl::flat_hash_map<PartitionId, std::vector<PdJobInScheduler*>>
-      part_pd_job_ptr_map;
-  absl::flat_hash_map<ResvId, std::vector<PdJobInScheduler*>>
-      resv_pd_job_ptr_map;
-
-  for (const auto& job : pending_jobs) {
-    part_pd_job_ptr_map[job->partition_id].emplace_back(job.get());
-    if (!job->reservation.empty())
-      resv_pd_job_ptr_map[job->reservation].emplace_back(job.get());
-  }
 
   {
     absl::flat_hash_map<job_id_t, RnJobInScheduler*> rn_job_id_map;
@@ -8580,7 +8576,7 @@ void SchedulerAlgo::NodeSelect(
         g_meta_container->GetAllPartitionsMetaMapConstPtr();
 
     for (auto& [partition_id, partition_metas] : *all_partitions_meta_map) {
-      if (!part_pd_job_ptr_map.contains(partition_id)) {
+      if (!pending.partitions.contains(partition_id)) {
         continue;  // no pending jobs, skip
       }
       auto part_meta_ptr = partition_metas.GetExclusivePtr();
@@ -8710,8 +8706,8 @@ void SchedulerAlgo::NodeSelect(
       node.part_node_state->resv_node_states.push_back(&node);
       node.res_avail = node.GetTimeAvailResView().begin()->second;
     }
-    auto jobs = resv_pd_job_ptr_map.find(resv_id);
-    if (jobs == resv_pd_job_ptr_map.end()) continue;
+    auto jobs = pending.reservations.find(resv_id);
+    if (jobs == pending.reservations.end()) continue;
     for (const auto* job : jobs->second) {
       auto [it, inserted] = resv_node_state_ptrs_map.try_emplace(
           std::make_pair(job->partition_id, resv_id));
@@ -8748,7 +8744,7 @@ void SchedulerAlgo::NodeSelect(
   }
 
   std::vector<PdJobInScheduler*> job_ptr_vec;
-  m_priority_sorter_->GetOrderedJobPtrVec(now, pending_jobs, running_jobs,
+  m_priority_sorter_->GetOrderedJobPtrVec(now, pending.jobs, running_jobs,
                                           g_config.ScheduledBatchSize,
                                           job_ptr_vec);
 
@@ -8789,7 +8785,7 @@ void SchedulerAlgo::NodeSelect(
     }
 
     bool ok = scheduler->CalculateRunningNodesAndStartTime_(
-        now, job, qos_preempt_map, m_preempting_set_);
+        now, job, pending.qos_preempt_map, m_preempting_set_);
 
     if (job->start_time == now) {
       job->reason.clear();

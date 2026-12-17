@@ -359,20 +359,22 @@ class SchedulerAlgo {
   SchedulerAlgo(IPrioritySorter* priority_sorter)
       : m_priority_sorter_(priority_sorter) {}
 
-  /**
-   * Do node selection for all pending jobs.
-   * Note: After this function call, events reduce resources should be
-   * handled.
-   * @param[in,out] running_jobs Const reference to the vector of running
-   jobs.
-   * @param[in,out] pending_jobs Const reference to the vector of pending jobs;
-   * results of scheduling are stored in JobInScheduler.
-   */
+  // Non-owning view of a single scheduling cycle. The job list must stay
+  // intact until node selection finishes.
+  struct PendingJobGroups {
+    PendingJobGroups(const std::vector<std::unique_ptr<PdJobInScheduler>>& jobs,
+                     bool collect_qos);
+
+    const std::vector<std::unique_ptr<PdJobInScheduler>>& jobs;
+    absl::flat_hash_set<PartitionId> partitions;
+    absl::flat_hash_map<ResvId, std::vector<PdJobInScheduler*>> reservations;
+    QosPreemptMap qos_preempt_map;
+  };
+
   void NodeSelect(
       const absl::Time& now,
       const std::vector<std::unique_ptr<RnJobInScheduler>>& running_jobs,
-      const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs,
-      const QosPreemptMap& qos_preempt_map,
+      const PendingJobGroups& pending,
       absl::FunctionRef<
           std::expected<void, std::string>(const PdJobInScheduler&)>
           check_resources,

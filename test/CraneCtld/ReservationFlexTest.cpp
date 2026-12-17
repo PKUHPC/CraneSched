@@ -144,11 +144,15 @@ class ReservationFlexTest : public ::testing::Test {
     running_.push_back(std::make_unique<RnJobInScheduler>(&source));
   }
 
-  void Schedule(const SchedulerAlgo::QosPreemptMap& rules = {}) {
+  void Schedule() {
+    Schedule(SchedulerAlgo::PendingJobGroups(pending_, /*collect_qos=*/false));
+  }
+
+  void Schedule(const SchedulerAlgo::PendingJobGroups& groups) {
     BasicPriority priority;
     SchedulerAlgo algo(&priority);
     algo.NodeSelect(
-        At(100), running_, pending_, rules,
+        At(100), running_, groups,
         [](const PdJobInScheduler&) {
           return std::expected<void, std::string>{};
         },
@@ -186,8 +190,10 @@ TEST_F(ReservationFlexTest, RejectedJobDoesNotReserveCpusOrPreempt) {
   auto& eligible = Pending("", 10);
   BasicPriority priority;
   SchedulerAlgo algo(&priority);
+  SchedulerAlgo::PendingJobGroups groups(pending_, /*collect_qos=*/true);
+  groups.qos_preempt_map.at("high") = {"low"};
   algo.NodeSelect(
-      At(100), running_, pending_, {{"high", {"low"}}},
+      At(100), running_, groups,
       [&](const PdJobInScheduler& job) -> std::expected<void, std::string> {
         if (job.job_id == denied.job_id) return std::unexpected("QosLimit");
         return {};
@@ -213,7 +219,9 @@ TEST_F(ReservationFlexTest, PreemptionReleasesNumaCpusForTheNextJob) {
   high.qos = "high";
   auto& next = Pending("", 10, "n2", 1);
 
-  Schedule({{"high", {"low"}}});
+  SchedulerAlgo::PendingJobGroups groups(pending_, /*collect_qos=*/true);
+  groups.qos_preempt_map.at("high") = {"low"};
+  Schedule(groups);
 
   EXPECT_EQ(cancelled_, (std::vector<job_id_t>{victim.job_id}));
   ASSERT_EQ(high.start_time, At(100));
