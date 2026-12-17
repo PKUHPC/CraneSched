@@ -2658,6 +2658,70 @@ struct CompletingStep {
   }
 };
 
+constexpr uint32_t kSigbusExitCode = ExitCode::kTerminationSignalBase + 7;
+
+void InitRunningJob(Ctld::JobInCtld* job, job_id_t job_id,
+                    const std::vector<CranedId>& daemon_nodes,
+                    const std::vector<CranedId>& primary_nodes,
+                    crane::grpc::JobType type = crane::grpc::Batch) {
+  job->type = type;
+  job->SetJobId(job_id);
+  job->SetCranedIds(std::vector<CranedId>(daemon_nodes));
+  job->SetStatus(crane::grpc::Running);
+  job->SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  job->SetDaemonStep(MakeDaemonStep(job, daemon_nodes));
+  job->DaemonStep()->SetConfiguringNodes({});
+  job->DaemonStep()->SetStatus(crane::grpc::JobStatus::Running);
+  if (!primary_nodes.empty()) {
+    job->SetPrimaryStep(MakePrimaryStep(job, primary_nodes));
+    job->PrimaryStep()->type = type;
+    job->PrimaryStep()->SetConfiguringNodes({});
+    job->PrimaryStep()->SetStatus(crane::grpc::JobStatus::Running);
+  }
+}
+
+Ctld::CommonStepInCtld* AddCommonStep(
+    Ctld::JobInCtld* job, step_id_t step_id, const std::vector<CranedId>& nodes,
+    crane::grpc::JobStatus status = crane::grpc::JobStatus::Running) {
+  auto step = std::make_unique<Ctld::CommonStepInCtld>();
+  step->type = crane::grpc::Interactive;
+  step->job_id = job->JobId();
+  step->SetStepType(crane::grpc::COMMON);
+  step->SetStepId(step_id);
+  if (!nodes.empty()) {
+    std::unordered_set<CranedId> node_set(nodes.begin(), nodes.end());
+    step->SetExecutionNodes(node_set);
+    step->SetRunningNodes(node_set);
+    step->SetConfiguringNodes({});
+  }
+  step->SetStatus(status);
+  auto* raw = step.get();
+  job->AddStep(std::move(step));
+  return raw;
+}
+
+crane::grpc::StepInEmbeddedDb SnapshotStep(const Ctld::StepInCtld& step) {
+  crane::grpc::StepInEmbeddedDb record;
+  *record.mutable_step_to_ctld() = step.StepToCtld();
+  *record.mutable_runtime_attr() = step.RuntimeAttr();
+  record.mutable_step_to_ctld()->set_job_id(step.job_id);
+  record.mutable_step_to_ctld()->set_type(step.type);
+  return record;
+}
+
+crane::grpc::StepInEmbeddedDb MakeDaemonDbRecord(crane::grpc::JobStatus status,
+                                                 uint32_t exit_code,
+                                                 bool unexpected) {
+  crane::grpc::StepInEmbeddedDb record;
+  auto* attr = record.mutable_runtime_attr();
+  attr->set_step_type(crane::grpc::DAEMON);
+  attr->set_status(status);
+  attr->set_exit_code(exit_code);
+  attr->set_supervisor_unexpected_exit(unexpected);
+  attr->mutable_end_time()->set_seconds(1000);
+  return record;
+}
+
 }  // namespace
 
 TEST(CtldStepStateMachineTest,
@@ -2721,5 +2785,659 @@ TEST(CtldStepStateMachineTest,
     ASSERT_FALSE(current.Report("node-a", tc.real_exit, retry));
     EXPECT_TRUE(retry.rn_step_raw_ptrs.contains(current.step));
     current.ExpectFinish("node-b", 1040, tc.expected);
+  }
+}
+
+TEST(CtldStepStateMachineTest,
+     DaemonUnexpectedSupervisorExitCascadesAndPreservesSigbus) {
+  // 1) Multi-node job with running + pending common steps.
+  {
+    constexpr job_id_t kJobId = 80;
+    Ctld::JobInCtld job;
+    InitRunningJob(&job, kJobId, {"node-a", "node-b"}, {"node-a"});
+    auto* daemon = job.DaemonStep();
+    auto* primary = job.PrimaryStep();
+    auto* step2 = AddCommonStep(&job, 2, {"node-a", "node-b"});
+    auto* pending_ptr =
+        AddCommonStep(&job, 3, {}, crane::grpc::JobStatus::Pending);
+
+    Ctld::StepStatusChangeContext ctx;
+    auto res = daemon->StepStatusChange(
+        crane::grpc::JobStatus::Completing, kSigbusExitCode, "SIGBUS", "node-b",
+        TimestampAt(900), &ctx, /*is_synthetic=*/false,
+        /*node_launch_fault=*/false, /*node_drain_reason=*/{},
+        /*supervisor_unexpected_exit=*/true);
+    EXPECT_FALSE(res.has_value());
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Running);
+    EXPECT_EQ(daemon->PendingFinalStatus(), crane::grpc::JobStatus::Failed);
+    EXPECT_EQ(daemon->PendingFinalExitCode(), kSigbusExitCode);
+    EXPECT_TRUE(ctx.craned_step_free_map.empty());
+    EXPECT_EQ(job.GetStep(3), nullptr);
+    EXPECT_EQ(pending_ptr->Status(), crane::grpc::JobStatus::Cancelled);
+    EXPECT_TRUE(
+        ctx.craned_cancel_steps["node-a"][kJobId].contains(kPrimaryStepId));
+    EXPECT_TRUE(ctx.craned_cancel_steps["node-a"][kJobId].contains(2));
+    EXPECT_TRUE(ctx.craned_cancel_steps["node-b"][kJobId].contains(2));
+
+    for (const auto& node : {"node-a", "node-b"}) {
+      EXPECT_FALSE(step2
+                       ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                          ExitCode::EC_TERMINATED, "", node,
+                                          TimestampAt(901), &ctx)
+                       .has_value());
+    }
+    for (const auto& node : {"node-a", "node-b"}) {
+      EXPECT_FALSE(step2
+                       ->StepStatusChange(crane::grpc::JobStatus::Cancelled,
+                                          ExitCode::EC_TERMINATED, "", node,
+                                          TimestampAt(902), &ctx)
+                       .has_value());
+    }
+    EXPECT_EQ(job.GetStep(2), nullptr);
+
+    EXPECT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(903), &ctx)
+                     .has_value());
+    EXPECT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Cancelled,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(904), &ctx)
+                     .has_value());
+    EXPECT_EQ(job.PrimaryStep(), nullptr);
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Completing);
+    ExpectStepFreeRequested(ctx, "node-a", kJobId, kDaemonStepId);
+    ExpectStepFreeRequested(ctx, "node-b", kJobId, kDaemonStepId);
+
+    EXPECT_FALSE(daemon
+                     ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
+                                        "", "node-a", TimestampAt(905), &ctx)
+                     .has_value());
+    res = daemon->StepStatusChange(
+        crane::grpc::JobStatus::Failed, kSigbusExitCode, "SIGBUS", "node-b",
+        TimestampAt(906), &ctx, /*is_synthetic=*/false,
+        /*node_launch_fault=*/false, /*node_drain_reason=*/{},
+        /*supervisor_unexpected_exit=*/true);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Failed);
+    EXPECT_EQ(daemon->ExitCode(), kSigbusExitCode);
+    EXPECT_EQ(*res,
+              (std::pair{crane::grpc::JobStatus::Failed, kSigbusExitCode}));
+    EXPECT_EQ(job.DaemonStep(), nullptr);
+  }
+
+  // 2) Single-node job still defers FreeSteps(daemon) until primary finishes.
+  {
+    constexpr job_id_t kJobId = 81;
+    Ctld::JobInCtld job;
+    InitRunningJob(&job, kJobId, {"node-a"}, {"node-a"});
+    auto* daemon = job.DaemonStep();
+    auto* primary = job.PrimaryStep();
+
+    Ctld::StepStatusChangeContext ctx;
+    EXPECT_FALSE(daemon
+                     ->StepStatusChange(
+                         crane::grpc::JobStatus::Completing, kSigbusExitCode,
+                         "SIGBUS", "node-a", TimestampAt(910), &ctx,
+                         /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                         /*node_drain_reason=*/{},
+                         /*supervisor_unexpected_exit=*/true)
+                     .has_value());
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Running);
+    EXPECT_TRUE(ctx.craned_step_free_map.empty());
+    EXPECT_TRUE(
+        ctx.craned_cancel_steps["node-a"][kJobId].contains(kPrimaryStepId));
+
+    EXPECT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(911), &ctx)
+                     .has_value());
+    EXPECT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Cancelled,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(912), &ctx)
+                     .has_value());
+    ExpectStepFreeRequested(ctx, "node-a", kJobId, kDaemonStepId);
+
+    auto res = daemon->StepStatusChange(
+        crane::grpc::JobStatus::Failed, kSigbusExitCode, "SIGBUS", "node-a",
+        TimestampAt(913), &ctx, /*is_synthetic=*/false,
+        /*node_launch_fault=*/false, /*node_drain_reason=*/{},
+        /*supervisor_unexpected_exit=*/true);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res,
+              (std::pair{crane::grpc::JobStatus::Failed, kSigbusExitCode}));
+  }
+}
+
+TEST(CtldStepStateMachineTest,
+     MultiNodeDaemonUnexpectedExitCancelsConfiguringPrimaryWithoutLaunching) {
+  constexpr job_id_t kJobId = 82;
+  Ctld::JobInCtld job;
+  InitRunningJob(&job, kJobId, {"node-a", "node-b"}, {"node-a"});
+  job.SetStatus(crane::grpc::Configuring);
+  auto* daemon = job.DaemonStep();
+  auto* primary = job.PrimaryStep();
+  primary->SetConfiguringNodes({"node-a"});
+  primary->SetStatus(crane::grpc::JobStatus::Configuring);
+
+  Ctld::StepStatusChangeContext ctx;
+  EXPECT_FALSE(daemon
+                   ->StepStatusChange(
+                       crane::grpc::JobStatus::Completing, kSigbusExitCode,
+                       "SIGBUS", "node-b", TimestampAt(920), &ctx,
+                       /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                       /*node_drain_reason=*/{},
+                       /*supervisor_unexpected_exit=*/true)
+                   .has_value());
+  EXPECT_TRUE(ctx.craned_step_free_map.empty());
+  EXPECT_EQ(daemon->PendingFinalStatus(), crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(daemon->PendingFinalExitCode(), kSigbusExitCode);
+
+  EXPECT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Starting, 0U, "",
+                                      "node-a", TimestampAt(921), &ctx)
+                   .has_value());
+  EXPECT_TRUE(ctx.craned_step_exec_map.empty());
+  EXPECT_TRUE(
+      ctx.craned_cancel_steps["node-a"][kJobId].contains(kPrimaryStepId));
+}
+
+TEST(CtldStepStateMachineTest,
+     MultiNodeNonDaemonUnexpectedExitCancelsPeersWhileNormalUserExitDoesNot) {
+  // 1) Multi-node CommonStep and PrimaryStep unexpected supervisor exit both
+  //    cancel peer nodes immediately and preserve SIGBUS.
+  for (const bool is_primary : {false, true}) {
+    const job_id_t job_id = is_primary ? 85 : 83;
+    const step_id_t step_id = is_primary ? kPrimaryStepId : 2;
+    Ctld::JobInCtld job;
+    InitRunningJob(&job, job_id, {"node-a", "node-b"},
+                   is_primary ? std::vector<CranedId>{"node-a", "node-b"}
+                              : std::vector<CranedId>{"node-a"},
+                   is_primary ? crane::grpc::Interactive : crane::grpc::Batch);
+    auto* step = is_primary ? job.PrimaryStep()
+                            : AddCommonStep(&job, 2, {"node-a", "node-b"});
+
+    Ctld::StepStatusChangeContext ctx;
+    EXPECT_FALSE(
+        step->StepStatusChange(
+                crane::grpc::JobStatus::Completing, kSigbusExitCode, "SIGBUS",
+                "node-b", TimestampAt(930), &ctx, std::nullopt, false,
+                /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                /*node_drain_reason=*/{}, /*supervisor_unexpected_exit=*/true)
+            .has_value());
+    EXPECT_EQ(step->Status(), crane::grpc::JobStatus::Running);
+    EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::JobStatus::Failed);
+    EXPECT_EQ(step->PendingFinalExitCode(), kSigbusExitCode);
+    EXPECT_TRUE(ctx.craned_step_free_map.empty());
+    EXPECT_TRUE(ctx.craned_cancel_steps["node-a"][job_id].contains(step_id));
+    EXPECT_FALSE(ctx.craned_cancel_steps["node-b"][job_id].contains(step_id));
+
+    EXPECT_FALSE(step->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(931), &ctx)
+                     .has_value());
+    EXPECT_EQ(step->Status(), crane::grpc::JobStatus::Completing);
+    ExpectStepFreeRequested(ctx, "node-a", job_id, step_id);
+    ExpectStepFreeRequested(ctx, "node-b", job_id, step_id);
+
+    EXPECT_FALSE(step->StepStatusChange(crane::grpc::JobStatus::Cancelled,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(932), &ctx)
+                     .has_value());
+    EXPECT_FALSE(
+        step->StepStatusChange(
+                crane::grpc::JobStatus::Failed, kSigbusExitCode, "SIGBUS",
+                "node-b", TimestampAt(933), &ctx, std::nullopt, false,
+                /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                /*node_drain_reason=*/{}, /*supervisor_unexpected_exit=*/true)
+            .has_value());
+    EXPECT_EQ(step->Status(), crane::grpc::JobStatus::Failed);
+    EXPECT_EQ(step->ExitCode(), kSigbusExitCode);
+
+    if (is_primary) {
+      EXPECT_EQ(job.PrimaryStepStatus(), crane::grpc::JobStatus::Failed);
+      EXPECT_EQ(job.PrimaryStepExitCode(), kSigbusExitCode);
+      EXPECT_FALSE(job.DaemonStep()
+                       ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
+                                          "", "node-a", TimestampAt(934), &ctx)
+                       .has_value());
+      auto job_res = job.DaemonStep()->StepStatusChange(
+          crane::grpc::JobStatus::Completed, 0U, "", "node-b", TimestampAt(935),
+          &ctx);
+      ASSERT_TRUE(job_res.has_value());
+      EXPECT_EQ(*job_res,
+                (std::pair{crane::grpc::JobStatus::Failed, kSigbusExitCode}));
+    } else {
+      EXPECT_EQ(job.GetStep(2), nullptr);
+    }
+  }
+
+  // 2) Negative control: user task killed by SIGBUS (not unexpected supervisor
+  //    exit) must NOT cascade-terminate peer nodes.
+  {
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Batch;
+    job.SetJobId(84);
+    job.SetStatus(crane::grpc::Running);
+    auto* step2 = AddCommonStep(&job, 2, {"node-a", "node-b"});
+
+    Ctld::StepStatusChangeContext ctx;
+    EXPECT_FALSE(step2
+                     ->StepStatusChange(
+                         crane::grpc::JobStatus::Completing, kSigbusExitCode,
+                         "user task SIGBUS", "node-a", TimestampAt(940), &ctx,
+                         std::nullopt, false,
+                         /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                         /*node_drain_reason=*/{},
+                         /*supervisor_unexpected_exit=*/false)
+                     .has_value());
+    EXPECT_TRUE(ctx.craned_cancel_steps.empty());
+    EXPECT_TRUE(ctx.craned_step_free_map.empty());
+    EXPECT_FALSE(step2->PendingFinalStatus().has_value());
+  }
+}
+
+TEST(CtldStepStateMachineTest,
+     DaemonFailurePreservesSigbusAcrossRecoveryWithoutOverridingUserCancel) {
+  auto make_cancelled_job = [](job_id_t job_id, bool requeue) {
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Batch;
+    job.requeue_if_failed = requeue;
+    job.SetJobId(job_id);
+    job.SetCranedIds({"node-a"});
+    job.SetStartTimeByUnixSecond(900);
+    job.SetEndTimeByUnixSecond(1000);
+    job.SetStatus(crane::grpc::Running);
+    job.SetPrimaryStepStatus(crane::grpc::JobStatus::Cancelled);
+    job.SetPrimaryStepExitCode(ExitCode::EC_TERMINATED);
+    return job;
+  };
+
+  // Cascade-cancelled primary + unexpected daemon failure -> Failed(SIGBUS).
+  {
+    auto job = make_cancelled_job(86, false);
+    ASSERT_TRUE(job.RecoverTerminalStepOutcomes(
+        {MakeDaemonDbRecord(crane::grpc::JobStatus::Failed, kSigbusExitCode,
+                            /*unexpected=*/true)}));
+    EXPECT_EQ(job.Status(), crane::grpc::JobStatus::Failed);
+    EXPECT_EQ(job.ExitCode(), kSigbusExitCode);
+  }
+
+  // Persisted user cancel_requested survives recovery and keeps Cancelled.
+  {
+    auto original = make_cancelled_job(87, true);
+    original.SetCancelRequested(true);
+    Ctld::JobInCtld recovered;
+    recovered.type = crane::grpc::Batch;
+    recovered.requeue_if_failed = true;
+    recovered.SetFieldsByRuntimeAttrOfJob(original.RuntimeAttr());
+    EXPECT_TRUE(recovered.CancelRequested());
+    ASSERT_TRUE(recovered.RecoverTerminalStepOutcomes(
+        {MakeDaemonDbRecord(crane::grpc::JobStatus::Failed, kSigbusExitCode,
+                            /*unexpected=*/true)}));
+    EXPECT_EQ(recovered.Status(), crane::grpc::JobStatus::Cancelled);
+    EXPECT_EQ(recovered.ExitCode(), ExitCode::EC_TERMINATED);
+    EXPECT_FALSE(recovered.RequeueRequested());
+  }
+
+  // Non-unexpected daemon failure never flips Cancelled primary into Failed.
+  {
+    auto job = make_cancelled_job(88, true);
+    ASSERT_TRUE(job.RecoverTerminalStepOutcomes(
+        {MakeDaemonDbRecord(crane::grpc::JobStatus::Failed,
+                            ExitCode::EC_RPC_ERR, /*unexpected=*/false)}));
+    EXPECT_EQ(job.Status(), crane::grpc::JobStatus::Cancelled);
+    EXPECT_EQ(job.ExitCode(), ExitCode::EC_TERMINATED);
+    EXPECT_FALSE(job.RequeueRequested());
+  }
+}
+
+TEST(CtldStepStateMachineTest,
+     CommonStepUnexpectedExitOverrideAndPersistenceAcrossRecovery) {
+  constexpr uint32_t kSighupExitCode = ExitCode::kTerminationSignalBase + 1;
+  constexpr uint32_t kSigsegvExitCode = ExitCode::kTerminationSignalBase + 11;
+
+  // 1) Root-cause SIGBUS overrides earlier collateral peer SIGHUP.
+  {
+    Ctld::JobInCtld job;
+    InitRunningJob(&job, 88, {"node-a", "node-b"}, {"node-a"});
+    auto* step = AddCommonStep(&job, 2, {"node-a", "node-b"});
+
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(step->StepStatusChange(crane::grpc::JobStatus::Failed,
+                                        kSighupExitCode, "SIGHUP", "node-a",
+                                        TimestampAt(960), &ctx)
+                     .has_value());
+    EXPECT_EQ(step->PendingFinalExitCode(), kSighupExitCode);
+
+    ASSERT_FALSE(
+        step->StepStatusChange(
+                crane::grpc::JobStatus::Completing, kSigbusExitCode, "SIGBUS",
+                "node-b", TimestampAt(961), &ctx, std::nullopt, false,
+                /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                /*node_drain_reason=*/{}, /*supervisor_unexpected_exit=*/true)
+            .has_value());
+    EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::JobStatus::Failed);
+    EXPECT_EQ(step->PendingFinalExitCode(), kSigbusExitCode);
+
+    EXPECT_FALSE(
+        step->StepStatusChange(
+                crane::grpc::JobStatus::Failed, kSigbusExitCode, "SIGBUS",
+                "node-b", TimestampAt(962), &ctx, std::nullopt, false,
+                /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                /*node_drain_reason=*/{}, /*supervisor_unexpected_exit=*/true)
+            .has_value());
+    EXPECT_EQ(step->Status(), crane::grpc::JobStatus::Failed);
+    EXPECT_EQ(step->ExitCode(), kSigbusExitCode);
+  }
+
+  // 2) Explicit job cancel is not overridden by subsequent unexpected exit.
+  {
+    Ctld::JobInCtld job;
+    InitRunningJob(&job, 89, {"node-a", "node-b"}, {"node-a"});
+    job.SetCancelRequested(true);
+    auto* step = AddCommonStep(&job, 2, {"node-a", "node-b"});
+    step->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Cancelled,
+                                       ExitCode::EC_TERMINATED);
+
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(
+        step->StepStatusChange(
+                crane::grpc::JobStatus::Completing, kSigbusExitCode, "SIGBUS",
+                "node-b", TimestampAt(963), &ctx, std::nullopt, false,
+                /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                /*node_drain_reason=*/{}, /*supervisor_unexpected_exit=*/true)
+            .has_value());
+    EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::JobStatus::Cancelled);
+    EXPECT_EQ(step->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
+  }
+
+  // 3) Per-step cancel_requested persists across RecoverFromDb and locks
+  //    Cancelled even before any node reports terminal status.
+  {
+    Ctld::JobInCtld job;
+    InitRunningJob(&job, 95, {"node-a", "node-b"}, {"node-a"});
+    auto* step = AddCommonStep(&job, 2, {"node-a", "node-b"});
+    step->SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
+    step->SetCancelRequested(true);
+
+    Ctld::JobInCtld recovered_job;
+    InitRunningJob(&recovered_job, 95, {"node-a", "node-b"}, {"node-a"});
+    auto recovered_step = std::make_unique<Ctld::CommonStepInCtld>();
+    recovered_step->RecoverFromDb(recovered_job, SnapshotStep(*step));
+    EXPECT_TRUE(recovered_step->CancelRequested());
+    auto* raw = recovered_step.get();
+    recovered_job.AddStep(std::move(recovered_step));
+
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(
+        raw->StepStatusChange(
+               crane::grpc::JobStatus::Completing, kSigbusExitCode, "SIGBUS",
+               "node-b", TimestampAt(964), &ctx, std::nullopt, false,
+               /*is_synthetic=*/false, /*node_launch_fault=*/false,
+               /*node_drain_reason=*/{}, /*supervisor_unexpected_exit=*/true)
+            .has_value());
+    EXPECT_FALSE(recovered_job.CancelRequested());
+    EXPECT_EQ(raw->PendingFinalStatus(), crane::grpc::JobStatus::Cancelled);
+    EXPECT_EQ(raw->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
+  }
+
+  // 4) supervisor_unexpected_exit persists across RecoverFromDb so a second
+  //    unexpected exit after restart does not overwrite the original SIGBUS.
+  {
+    Ctld::JobInCtld job;
+    InitRunningJob(&job, 92, {"node-a", "node-b"}, {"node-a"});
+    auto* step = AddCommonStep(&job, 2, {"node-a", "node-b"});
+
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(
+        step->StepStatusChange(
+                crane::grpc::JobStatus::Completing, kSigbusExitCode, "SIGBUS",
+                "node-a", TimestampAt(990), &ctx, std::nullopt, false,
+                /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                /*node_drain_reason=*/{}, /*supervisor_unexpected_exit=*/true)
+            .has_value());
+    EXPECT_TRUE(step->HasSupervisorUnexpectedExit());
+    EXPECT_TRUE(step->RuntimeAttr().supervisor_unexpected_exit());
+
+    Ctld::JobInCtld recovered_job;
+    InitRunningJob(&recovered_job, 92, {"node-a", "node-b"}, {"node-a"});
+    auto recovered_step = std::make_unique<Ctld::CommonStepInCtld>();
+    recovered_step->RecoverFromDb(recovered_job, SnapshotStep(*step));
+    EXPECT_TRUE(recovered_step->HasSupervisorUnexpectedExit());
+    auto* raw = recovered_step.get();
+    recovered_job.AddStep(std::move(recovered_step));
+
+    Ctld::StepStatusChangeContext ctx2;
+    ASSERT_FALSE(
+        raw->StepStatusChange(
+               crane::grpc::JobStatus::Completing, kSigsegvExitCode, "SIGSEGV",
+               "node-b", TimestampAt(991), &ctx2, std::nullopt, false,
+               /*is_synthetic=*/false, /*node_launch_fault=*/false,
+               /*node_drain_reason=*/{}, /*supervisor_unexpected_exit=*/true)
+            .has_value());
+    EXPECT_EQ(raw->PendingFinalStatus(), crane::grpc::JobStatus::Failed);
+    EXPECT_EQ(raw->PendingFinalExitCode(), kSigbusExitCode);
+  }
+}
+
+TEST(CtldStepStateMachineTest,
+     DaemonCrashPreservesStrictFreeOrderWhenPrimaryFinishesBeforeCommonStep) {
+  constexpr job_id_t kJobId = 90;
+  Ctld::JobInCtld job;
+  InitRunningJob(&job, kJobId, {"node-a", "node-b"}, {"node-a"});
+  auto* daemon = job.DaemonStep();
+  auto* primary = job.PrimaryStep();
+  auto* step2 = AddCommonStep(&job, 2, {"node-a", "node-b"});
+
+  Ctld::StepStatusChangeContext ctx;
+  ASSERT_FALSE(daemon
+                   ->StepStatusChange(
+                       crane::grpc::JobStatus::Completing, kSigbusExitCode,
+                       "SIGBUS", "node-b", TimestampAt(970), &ctx,
+                       /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                       /*node_drain_reason=*/{},
+                       /*supervisor_unexpected_exit=*/true)
+                   .has_value());
+  EXPECT_TRUE(ctx.craned_step_free_map.empty());
+
+  // Healthy peer daemon reaching Completing must still wait for active steps.
+  ASSERT_FALSE(daemon
+                   ->StepStatusChange(crane::grpc::JobStatus::Completing, 0U,
+                                      "", "node-a", TimestampAt(971), &ctx)
+                   .has_value());
+  EXPECT_TRUE(ctx.craned_step_free_map.empty());
+  EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Running);
+
+  // Primary finishes before Step 2 -> FreeSteps(0) still waits for Step 2.
+  ASSERT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                      ExitCode::EC_TERMINATED, "", "node-a",
+                                      TimestampAt(972), &ctx)
+                   .has_value());
+  ctx.craned_step_free_map.clear();
+  ASSERT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Cancelled,
+                                      ExitCode::EC_TERMINATED, "", "node-a",
+                                      TimestampAt(973), &ctx)
+                   .has_value());
+  EXPECT_EQ(job.PrimaryStep(), nullptr);
+  EXPECT_TRUE(ctx.craned_step_free_map.empty());
+  EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Running);
+
+  // Step 2 finishes -> FreeSteps(0) dispatched to both nodes.
+  for (const auto& node : {"node-a", "node-b"}) {
+    ASSERT_FALSE(step2
+                     ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                        ExitCode::EC_TERMINATED, "", node,
+                                        TimestampAt(974), &ctx)
+                     .has_value());
+  }
+  ctx.craned_step_free_map.clear();
+  for (const auto& node : {"node-a", "node-b"}) {
+    ASSERT_FALSE(step2
+                     ->StepStatusChange(crane::grpc::JobStatus::Cancelled,
+                                        ExitCode::EC_TERMINATED, "", node,
+                                        TimestampAt(976), &ctx)
+                     .has_value());
+  }
+  EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Completing);
+  ExpectStepFreeRequested(ctx, "node-a", kJobId, kDaemonStepId);
+  ExpectStepFreeRequested(ctx, "node-b", kJobId, kDaemonStepId);
+
+  ASSERT_FALSE(daemon
+                   ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
+                                      "node-a", TimestampAt(978), &ctx)
+                   .has_value());
+  auto job_res = daemon->StepStatusChange(
+      crane::grpc::JobStatus::Failed, kSigbusExitCode, "SIGBUS", "node-b",
+      TimestampAt(979), &ctx, /*is_synthetic=*/false,
+      /*node_launch_fault=*/false, /*node_drain_reason=*/{},
+      /*supervisor_unexpected_exit=*/true);
+  ASSERT_TRUE(job_res.has_value());
+  EXPECT_EQ(*job_res,
+            (std::pair{crane::grpc::JobStatus::Failed, kSigbusExitCode}));
+}
+
+TEST(CtldStepStateMachineTest,
+     DaemonCrashCascadeRecordsMpiCancellationAndNotifiesInteractiveFrontend) {
+  constexpr job_id_t kJobId = 91;
+  Ctld::JobInCtld job;
+  InitRunningJob(&job, kJobId, {"node-a", "node-b"}, {"node-a", "node-b"},
+                 crane::grpc::Interactive);
+  auto* daemon = job.DaemonStep();
+  auto* primary = job.PrimaryStep();
+  crane::grpc::StepToCtld primary_spec;
+  primary_spec.set_type(crane::grpc::Interactive);
+  primary_spec.mutable_interactive_meta()->set_interactive_type(
+      crane::grpc::InteractiveJobType::Crun);
+  primary_spec.mutable_interactive_meta()->set_mpi(kMpiTypePmi2);
+  primary->SetStepToCtld(std::move(primary_spec));
+
+  std::optional<Ctld::StepInteractiveMeta::StepCancelArgs> cancel_args;
+  std::optional<Ctld::StepInteractiveMeta::StepCompeteArgs> completed_args;
+  Ctld::StepInteractiveMeta ia_meta;
+  ia_meta.cfored_name = "login";
+  ia_meta.cb_step_cancel = [&](Ctld::StepInteractiveMeta::StepCancelArgs args) {
+    cancel_args = std::move(args);
+  };
+  ia_meta.cb_step_completed =
+      [&](Ctld::StepInteractiveMeta::StepCompeteArgs args) {
+        completed_args = std::move(args);
+      };
+  primary->ia_meta = std::move(ia_meta);
+
+  Ctld::StepStatusChangeContext ctx;
+  ASSERT_FALSE(daemon
+                   ->StepStatusChange(
+                       crane::grpc::JobStatus::Completing, kSigbusExitCode,
+                       "SIGBUS", "node-b", TimestampAt(980), &ctx,
+                       /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                       /*node_drain_reason=*/{},
+                       /*supervisor_unexpected_exit=*/true)
+                   .has_value());
+  EXPECT_EQ(primary->PendingFinalStatus(), crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(primary->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
+  ASSERT_TRUE(cancel_args.has_value());
+  EXPECT_EQ(cancel_args->final_status, crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(cancel_args->final_exit_code, kSigbusExitCode);
+
+  ASSERT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                      ExitCode::EC_MPI_ERR, "fence broken",
+                                      "node-a", TimestampAt(981), &ctx,
+                                      crane::grpc::JobStatus::Failed,
+                                      /*mpi_failure=*/true)
+                   .has_value());
+  ASSERT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                      ExitCode::EC_TERMINATED, "", "node-b",
+                                      TimestampAt(982), &ctx)
+                   .has_value());
+  ASSERT_TRUE(completed_args.has_value());
+  EXPECT_EQ(completed_args->final_status, crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(completed_args->final_exit_code, kSigbusExitCode);
+
+  // Recovered interactive primary in Completing preserves the daemon override,
+  // unless explicit user cancellation was recorded.
+  Ctld::JobInCtld recovered_job;
+  recovered_job.type = crane::grpc::Interactive;
+  recovered_job.SetJobId(kJobId);
+  recovered_job.SetCranedIds({"node-a", "node-b"});
+  recovered_job.SetStatus(crane::grpc::Running);
+  auto recovered_daemon = std::make_unique<Ctld::DaemonStepInCtld>();
+  recovered_daemon->RecoverFromDb(recovered_job, SnapshotStep(*daemon));
+  recovered_job.SetDaemonStep(std::move(recovered_daemon));
+  auto recovered_primary = std::make_unique<Ctld::CommonStepInCtld>();
+  recovered_primary->RecoverFromDb(recovered_job, SnapshotStep(*primary));
+  recovered_job.SetPrimaryStep(std::move(recovered_primary));
+
+  EXPECT_EQ(recovered_job.PrimaryStep()->ResolveInteractiveFinalResult(),
+            (std::pair{crane::grpc::JobStatus::Failed, kSigbusExitCode}));
+  recovered_job.SetCancelRequested(true);
+  EXPECT_EQ(
+      recovered_job.PrimaryStep()->ResolveInteractiveFinalResult(),
+      (std::pair{crane::grpc::JobStatus::Cancelled, ExitCode::EC_TERMINATED}));
+}
+
+TEST(CtldStepStateMachineTest,
+     DaemonStepConfiguringUnexpectedExitAndUserCancelPrecedence) {
+  auto make_configuring = [](Ctld::JobInCtld* job, job_id_t job_id,
+                             bool cancel_requested) {
+    job->type = crane::grpc::Batch;
+    job->SetJobId(job_id);
+    job->SetCranedIds({"node-a", "node-b"});
+    job->SetStatus(crane::grpc::Configuring);
+    if (cancel_requested) job->SetCancelRequested(true);
+    job->SetDaemonStep(MakeDaemonStep(job, {"node-a", "node-b"}));
+    job->DaemonStep()->SetConfiguringNodes({"node-a", "node-b"});
+    job->DaemonStep()->SetStatus(crane::grpc::JobStatus::Configuring);
+    return job->DaemonStep();
+  };
+
+  // 1) Normal failure on node-a, unexpected SIGBUS terminal on node-b -> SIGBUS
+  {
+    Ctld::JobInCtld job;
+    auto* daemon = make_configuring(&job, 93, false);
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(daemon
+                     ->StepStatusChange(crane::grpc::JobStatus::Failed, 1U,
+                                        "config err", "node-a",
+                                        TimestampAt(1000), &ctx)
+                     .has_value());
+    ASSERT_FALSE(daemon
+                     ->StepStatusChange(
+                         crane::grpc::JobStatus::Failed, kSigbusExitCode,
+                         "SIGBUS", "node-b", TimestampAt(1001), &ctx,
+                         /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                         /*node_drain_reason=*/{},
+                         /*supervisor_unexpected_exit=*/true)
+                     .has_value());
+    EXPECT_EQ(daemon->PendingFinalStatus(), crane::grpc::JobStatus::Failed);
+    EXPECT_EQ(daemon->PendingFinalExitCode(), kSigbusExitCode);
+  }
+
+  // 2) Explicit user cancel during Configuring is not overridden by SIGBUS.
+  {
+    Ctld::JobInCtld job;
+    auto* daemon = make_configuring(&job, 94, true);
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(daemon
+                     ->StepStatusChange(
+                         crane::grpc::JobStatus::Completing, kSigbusExitCode,
+                         "SIGBUS", "node-a", TimestampAt(1002), &ctx,
+                         /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                         /*node_drain_reason=*/{},
+                         /*supervisor_unexpected_exit=*/true)
+                     .has_value());
+    ASSERT_FALSE(daemon
+                     ->StepStatusChange(crane::grpc::JobStatus::Running, 0U, "",
+                                        "node-b", TimestampAt(1003), &ctx)
+                     .has_value());
+    EXPECT_EQ(daemon->PendingFinalStatus(), crane::grpc::JobStatus::Cancelled);
+    EXPECT_EQ(daemon->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
   }
 }

@@ -56,6 +56,24 @@ bool ViolatesContainerStepTaskLimit_(const StepInCtld& step) {
          step.ntasks > step.node_num;
 }
 
+void PersistJobCancelRequested_(JobInCtld* job) {
+  if (job == nullptr || job->CancelRequested()) return;
+  job->SetCancelRequested(true);
+  if (g_embedded_db_client) {
+    g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job->JobDbId(),
+                                                 job->RuntimeAttr());
+  }
+}
+
+void PersistStepCancelRequested_(CommonStepInCtld* step) {
+  if (step == nullptr || step->CancelRequested()) return;
+  step->SetCancelRequested(true);
+  if (g_embedded_db_client) {
+    g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(0, step->StepDbId(),
+                                                          step->RuntimeAttr());
+  }
+}
+
 std::expected<void, std::string> CheckMpiProtocol(std::string_view protocol) {
   if (!protocol.empty() && protocol != kMpiTypePmix && protocol != kMpiTypePmi2)
     return std::unexpected("Unsupported MPI protocol.");
@@ -1402,8 +1420,7 @@ void JobScheduler::PutRecoveredJobIntoRunningQueueLock_(
 
   const job_id_t job_id = job->JobId();
   auto index_completing_step = [this, job_id](const StepInCtld* step) {
-    if (step != nullptr &&
-        step->Status() == crane::grpc::JobStatus::Completing) {
+    if (StepNeedsPeriodicRetry(step)) {
       m_completing_step_ids_[job_id].insert(step->StepId());
     }
   };
@@ -4313,6 +4330,16 @@ CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
   }
 
   if (need_to_be_terminated) {
+    const bool daemon_unexpected_exit =
+        step->job != nullptr && step->job->DaemonStep() != nullptr &&
+        step->job->DaemonStep()->HasSupervisorUnexpectedExit();
+    if (!daemon_unexpected_exit &&
+        (terminate_source == crane::grpc::TERMINATE_SOURCE_USER_CANCEL ||
+         terminate_source ==
+             crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT)) {
+      PersistStepCancelRequested_(step);
+      if (step->IsPrimaryStep()) PersistJobCancelRequested_(step->job);
+    }
     if (terminate_source == crane::grpc::TERMINATE_SOURCE_USER_CANCEL)
       QueueMpiCancellation_(*step);
     for (CranedId const& craned_id : step->ExecutionNodes()) {
@@ -4331,11 +4358,11 @@ CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
 void JobScheduler::CancelRunningJobNoLock_(
     JobInCtld* job, crane::grpc::TerminateSource terminate_source) {
   job_id_t job_id = job->JobId();
+  PersistJobCancelRequested_(job);
   if (job->Status() == crane::grpc::JobStatus::Configuring) {
     // Daemon step is still being configured on Craned nodes.
     // Record the cancel intent; DaemonStepInCtld::StepStatusChange will
     // act on it once all nodes have reported their configuring status.
-    job->SetCancelRequested(true);
     CRANE_INFO(
         "[Job #{}] Cancel requested during Configuring state. Deferring until "
         "all nodes finish configuring.",
@@ -4583,6 +4610,8 @@ crane::grpc::CancelJobReply JobScheduler::CancelPendingOrRunningJob(
     auto* cancelled_entry = add_cancelled(job_id);
     for (CommonStepInCtld* step : cancel_steps) {
       const step_id_t step_id = step->StepId();
+      PersistStepCancelRequested_(step);
+      if (step->IsPrimaryStep()) PersistJobCancelRequested_(job);
       if (step->type == crane::grpc::Interactive) {
         auto& meta = step->ia_meta.value();
         if (!meta.has_been_cancelled_on_front_end) {
@@ -4626,6 +4655,7 @@ crane::grpc::CancelJobReply JobScheduler::CancelPendingOrRunningJob(
   };
 
   {
+    std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -4700,6 +4730,7 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
   crane::grpc::RequeueJobReply reply;
   uid_t operator_uid = request.operator_uid();
 
+  std::lock_guard persistence_guard(m_step_runtime_mtx_);
   LockGuard pending_guard(&m_pending_job_map_mtx_);
   LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -5634,6 +5665,7 @@ void JobScheduler::CleanCancelJobQueueCb_() {
 
   std::vector<ArrayManager::FinalizedArrayParent> final_array_parents;
   if (!array_parents_to_cancel.empty()) {
+    std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -6131,19 +6163,21 @@ void JobScheduler::StepStatusChangeAsync(
     google::protobuf::Timestamp timestamp,
     std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure,
     bool clamp_to_expected_end, bool node_launch_fault,
-    std::string node_drain_reason) {
-  EnqueueStepStatus_({.job_id = job_id,
-                      .step_id = step_id,
-                      .exit_code = exit_code,
-                      .new_status = new_status,
-                      .craned_index = craned_index,
-                      .reason = std::move(reason),
-                      .timestamp = std::move(timestamp),
-                      .final_status = final_status,
-                      .mpi_failure = mpi_failure,
-                      .clamp_to_expected_end = clamp_to_expected_end,
-                      .node_launch_fault = node_launch_fault,
-                      .node_drain_reason = std::move(node_drain_reason)});
+    std::string node_drain_reason, bool supervisor_unexpected_exit) {
+  EnqueueStepStatus_(
+      {.job_id = job_id,
+       .step_id = step_id,
+       .exit_code = exit_code,
+       .new_status = new_status,
+       .craned_index = craned_index,
+       .reason = std::move(reason),
+       .timestamp = std::move(timestamp),
+       .final_status = final_status,
+       .mpi_failure = mpi_failure,
+       .clamp_to_expected_end = clamp_to_expected_end,
+       .node_launch_fault = node_launch_fault,
+       .node_drain_reason = std::move(node_drain_reason),
+       .supervisor_unexpected_exit = supervisor_unexpected_exit});
 }
 
 void JobScheduler::QueueMpiCancellation_(const CommonStepInCtld& step) {
@@ -6394,10 +6428,73 @@ void JobScheduler::HandleExecuteStepsFailure_(
   }
 }
 
+bool JobScheduler::StepNeedsPeriodicRetry(const StepInCtld* step) {
+  if (step == nullptr) return false;
+  if (step->Status() == crane::grpc::JobStatus::Completing) return true;
+  if (!step->HasSupervisorUnexpectedExit()) return false;
+  return step->Status() == crane::grpc::JobStatus::Running ||
+         (step->StepId() == kDaemonStepId &&
+          IsFinishedStepStatus(step->Status()));
+}
+
+bool JobScheduler::CollectStepRetryActions(JobInCtld* job, step_id_t step_id,
+                                           StepRetryActions* actions) {
+  if (job == nullptr || actions == nullptr) return false;
+  StepInCtld* step = step_id == kDaemonStepId
+                         ? static_cast<StepInCtld*>(job->DaemonStep())
+                         : static_cast<StepInCtld*>(job->GetStep(step_id));
+  if (!StepNeedsPeriodicRetry(step)) return false;
+
+  if (step->Status() == crane::grpc::JobStatus::Completing) {
+    for (const CranedId& craned_id : step->RunningNodes()) {
+      actions->free_steps_by_craned[craned_id][job->JobId()].insert(step_id);
+    }
+    return true;
+  }
+
+  // Step has an unexpected supervisor exit while peer steps/nodes may still be
+  // Running: replay cascade termination until they reach Completing.
+  if (step_id == kDaemonStepId) {
+    if (IsFinishedStepStatus(step->Status()) &&
+        !job->HasActiveNonDaemonSteps()) {
+      return false;
+    }
+    auto collect_peer = [&](CommonStepInCtld* peer) {
+      if (peer == nullptr || IsFinishedStepStatus(peer->Status()) ||
+          peer->Status() == crane::grpc::JobStatus::Completing ||
+          peer->Status() == crane::grpc::JobStatus::Configuring) {
+        return;
+      }
+      if (auto cancel_args = peer->TakeInteractiveDaemonFailureCancelArgs();
+          cancel_args.has_value()) {
+        actions->interactive_cancels.emplace_back(peer->ia_meta->cb_step_cancel,
+                                                  *cancel_args);
+      }
+      for (const CranedId& craned_id : peer->ExecutionNodes()) {
+        if (!peer->IsNodeCompleting(craned_id)) {
+          actions->terminate_steps_by_craned[craned_id][job->JobId()].insert(
+              peer->StepId());
+        }
+      }
+    };
+    for (const auto& comm_step : job->Steps() | std::views::values) {
+      collect_peer(comm_step.get());
+    }
+    collect_peer(job->PrimaryStep());
+    return true;
+  }
+
+  for (const CranedId& craned_id : step->ExecutionNodes()) {
+    if (!step->IsNodeCompleting(craned_id)) {
+      actions->terminate_steps_by_craned[craned_id][job->JobId()].insert(
+          step_id);
+    }
+  }
+  return true;
+}
+
 void JobScheduler::RetryCompletingSteps_() {
-  std::unordered_map<CranedId,
-                     std::unordered_map<job_id_t, std::set<step_id_t>>>
-      steps_by_craned;
+  StepRetryActions actions;
 
   {
     LockGuard running_guard(&m_running_job_map_mtx_);
@@ -6412,20 +6509,10 @@ void JobScheduler::RetryCompletingSteps_() {
       JobInCtld* job = running_job_it->second.get();
       auto& step_ids = job_it->second;
       for (auto step_it = step_ids.begin(); step_it != step_ids.end();) {
-        StepInCtld* step = nullptr;
-        if (*step_it == kDaemonStepId)
-          step = job->DaemonStep();
-        else
-          step = job->GetStep(*step_it);
-
-        if (step == nullptr ||
-            step->Status() != crane::grpc::JobStatus::Completing) {
+        if (!CollectStepRetryActions(job, *step_it, &actions)) {
           step_it = step_ids.erase(step_it);
           continue;
         }
-
-        for (const CranedId& craned_id : step->RunningNodes())
-          steps_by_craned[craned_id][job_it->first].insert(*step_it);
         ++step_it;
       }
 
@@ -6436,12 +6523,25 @@ void JobScheduler::RetryCompletingSteps_() {
     }
   }
 
-  if (steps_by_craned.empty()) return;
+  for (const auto& [cb, args] : actions.interactive_cancels) {
+    cb(args);
+  }
 
-  CRANE_DEBUG("Retrying FreeSteps for Completing steps on {} Craned nodes.",
-              steps_by_craned.size());
-  for (auto& [craned_id, steps] : steps_by_craned)
-    DispatchFreeSteps_(std::move(craned_id), std::move(steps));
+  if (!actions.free_steps_by_craned.empty()) {
+    CRANE_DEBUG("Retrying FreeSteps for Completing steps on {} Craned nodes.",
+                actions.free_steps_by_craned.size());
+    for (auto& [craned_id, steps] : actions.free_steps_by_craned)
+      DispatchFreeSteps_(std::move(craned_id), std::move(steps));
+  }
+
+  if (!actions.terminate_steps_by_craned.empty()) {
+    CRANE_DEBUG(
+        "Retrying cascade TerminateSteps for unexpected supervisor exits on {} "
+        "Craned nodes.",
+        actions.terminate_steps_by_craned.size());
+    for (auto& [craned_id, steps] : actions.terminate_steps_by_craned)
+      DispatchTerminateSteps_(std::move(craned_id), std::move(steps));
+  }
 }
 
 void JobScheduler::JobStatusChangeTimerCb_() {
@@ -6465,7 +6565,7 @@ JobScheduler::JobStatusChangeArg::ApplyTo(
   return step.StepStatusChange(new_status, exit_code, reason, craned_index,
                                timestamp, &context, final_status, mpi_failure,
                                clamp_to_expected_end, node_launch_fault,
-                               node_drain_reason);
+                               node_drain_reason, supervisor_unexpected_exit);
 }
 
 void JobScheduler::CleanJobStatusChangeQueueCb_() {
@@ -6606,7 +6706,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         job_finished_status = step->StepStatusChange(
             new_status, exit_code, reason, craned_index, timestamp, &context,
             arg.clamp_to_expected_end, arg.node_launch_fault,
-            arg.node_drain_reason);
+            arg.node_drain_reason, arg.supervisor_unexpected_exit);
       } else {
         CommonStepInCtld* step = job->GetStep(step_id);
         if (step == nullptr) {
@@ -6751,7 +6851,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     // job. Both sets keep their pointed-to steps alive until this callback
     // ends.
     for (const StepInCtld* step : context.rn_step_raw_ptrs) {
-      if (step->Status() == crane::grpc::JobStatus::Completing) {
+      if (StepNeedsPeriodicRetry(step)) {
         m_completing_step_ids_[step->job_id].insert(step->StepId());
       } else if (auto it = m_completing_step_ids_.find(step->job_id);
                  it != m_completing_step_ids_.end()) {
@@ -6760,6 +6860,11 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       }
     }
     for (const StepInCtld* step : context.step_raw_ptrs) {
+      if (StepNeedsPeriodicRetry(step) &&
+          m_running_job_map_.contains(step->job_id)) {
+        m_completing_step_ids_[step->job_id].insert(step->StepId());
+        continue;
+      }
       auto it = m_completing_step_ids_.find(step->job_id);
       if (it == m_completing_step_ids_.end()) continue;
       it->second.erase(step->StepId());
@@ -6836,6 +6941,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
                   ptrs.size());
       google::protobuf::Timestamp now_ts;
       now_ts.set_seconds(absl::ToUnixSeconds(absl::Now()));
+      LockGuard running_guard(&m_running_job_map_mtx_);
       for (auto* job : context.pending_append_steps_jobs) {
         auto* daemon_step = job->DaemonStep();
         for (const auto& node_id : job->CranedIds()) {
@@ -6845,14 +6951,20 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
               "Batch AppendSteps failed", now_ts);
         }
 
-        auto* primary = job->PrimaryStep();
-        for (const auto& node_id : primary->ExecutionNodes()) {
-          auto it = context.craned_step_alloc_map.find(node_id);
-          if (it == context.craned_step_alloc_map.end()) continue;
-          std::erase_if(it->second, [job_id = job->JobId()](const auto& s) {
-            return s.job_id() == job_id;
-          });
-          if (it->second.empty()) context.craned_step_alloc_map.erase(it);
+        if (auto* primary = job->PrimaryStep(); primary != nullptr) {
+          for (const auto& node_id : primary->ExecutionNodes()) {
+            auto it = context.craned_step_alloc_map.find(node_id);
+            if (it == context.craned_step_alloc_map.end()) continue;
+            std::erase_if(it->second, [job_id = job->JobId()](const auto& s) {
+              return s.job_id() == job_id;
+            });
+            if (it->second.empty()) context.craned_step_alloc_map.erase(it);
+          }
+          // Destroy the unallocated, unpersisted primary step so the
+          // synthesized daemon failure can finish and release the allocation
+          // without leaking the released pointer.
+          std::unique_ptr<CommonStepInCtld> unallocated_primary(
+              job->ReleasePrimaryStep());
         }
       }
     } else {
@@ -7099,7 +7211,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       }
     }
   }
-  persistence_guard.unlock();
   auto step_txn_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - step_txn_begin)
                          .count();
@@ -7170,6 +7281,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       }
     }
   }
+  persistence_guard.unlock();
   auto job_txn_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - job_txn_begin)
                         .count();
@@ -9918,11 +10030,35 @@ bool JobScheduler::RecoverJobSteps(
     }
     return false;
   });
-  const bool changed = job.RecoverTerminalStepOutcomes(records);
+  bool changed = job.RecoverTerminalStepOutcomes(records);
   if (auto* daemon = job.DaemonStep();
       daemon && !IsFinishedStepStatus(daemon->Status()) &&
-      IsFinishedStepStatus(job.PrimaryStepStatus()))
-    daemon->SetStatus(crane::grpc::Completing);
+      ((IsFinishedStepStatus(job.PrimaryStepStatus()) &&
+        (!daemon->HasSupervisorUnexpectedExit() || job.Steps().empty())) ||
+       (daemon->Status() == crane::grpc::JobStatus::Running &&
+        daemon->HasSupervisorUnexpectedExit() &&
+        !job.HasActiveNonDaemonSteps()))) {
+    if (daemon->AllNodesFinished()) {
+      if (daemon->PendingFinalStatus().has_value()) {
+        daemon->SetStatus(daemon->PendingFinalStatus().value());
+        daemon->SetExitCode(daemon->PendingFinalExitCode());
+      } else {
+        daemon->SetStatus(crane::grpc::JobStatus::Completed);
+        daemon->SetExitCode(0U);
+      }
+      for (auto& rec : records) {
+        const auto& attr = rec.runtime_attr();
+        if (attr.requeue_count() == job.RequeueCount() &&
+            attr.step_type() == crane::grpc::DAEMON) {
+          *rec.mutable_runtime_attr() = daemon->RuntimeAttr();
+          break;
+        }
+      }
+      changed |= job.RecoverTerminalStepOutcomes(records);
+    } else {
+      daemon->SetStatus(crane::grpc::Completing);
+    }
+  }
   return changed;
 }
 

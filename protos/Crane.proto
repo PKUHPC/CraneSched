@@ -49,6 +49,7 @@ message StepStatusChangeRequest {
   bool mpi_failure = 10;
   bool node_launch_fault = 11;
   string node_drain_reason = 12;
+  bool supervisor_unexpected_exit = 13;
 }
 
 message StepStatusChangeReply {

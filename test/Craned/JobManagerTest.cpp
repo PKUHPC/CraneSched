@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <poll.h>
 #include <spdlog/sinks/null_sink.h>
+#include <sys/resource.h>
 
 // Exercise the same polling path as JobManager without starting its event
 // loop or requiring a controller, root privileges, or a writable cgroup.
@@ -572,6 +573,52 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
     jm.EvCleanFreeStepsQueueCb_();
   }
 
+  static void DrainTerminateStepQueue(JobManager& jm) {
+    jm.EvCleanTerminateStepQueueCb_();
+  }
+
+  static void RecordUnexpectedExitInCompletingMap(JobManager& jm,
+                                                  StepInstance* step, pid_t pid,
+                                                  int status) {
+    {
+      absl::MutexLock lk(&jm.m_free_job_step_mtx_);
+      jm.m_completing_step_retry_map_[{step->job_id, step->step_id}] =
+          CompletingStepState{.step = step};
+    }
+    jm.RecordUnexpectedSupervisorExit_(pid, status);
+    for (int i = 0; i < kUnexpectedSupervisorExitGraceRetryCount; ++i) {
+      jm.HandleUnexpectedSupervisorExits_();
+    }
+    {
+      absl::MutexLock lk(&jm.m_free_job_step_mtx_);
+      jm.m_completing_step_retry_map_.clear();
+    }
+  }
+
+  static StepInstance* InstallStepInJob(JobManager& jm,
+                                        std::unique_ptr<StepInstance> step) {
+    const job_id_t job_id = step->job_id;
+    const step_id_t step_id = step->step_id;
+    auto* raw = step.get();
+    InstallJobWithoutCgroup(jm, job_id);
+    auto job_ptr = jm.m_job_map_.GetValueExclusivePtr(job_id);
+    absl::MutexLock lk(job_ptr->step_map_mtx.get());
+    job_ptr->step_map.emplace(step_id, std::move(step));
+    return raw;
+  }
+
+  static void RecordUnexpectedExit(JobManager& jm, pid_t pid, int status) {
+    jm.RecordUnexpectedSupervisorExit_(pid, status);
+  }
+
+  static bool HasNonZeroUnexpectedExit(JobManager& jm, job_id_t job_id,
+                                       step_id_t step_id, StepInstance* step) {
+    return jm
+        .TryConsumeUnexpectedSupervisorExitForStep_(job_id, step_id, step,
+                                                    /*non_zero_only=*/true)
+        .has_value();
+  }
+
   static bool CheckSupervisorRunning(JobManager& jm) {
     return jm.EvCheckSupervisorRunning_();
   }
@@ -1020,6 +1067,187 @@ TEST_F(EpilogCleanupIntegrationTest,
     EXPECT_TRUE(job506_changes[1].node_launch_fault());
     EXPECT_EQ(job506_changes[1].node_drain_reason(),
               "Job cgroup creation failed");
+  }
+}
+
+namespace {
+
+void DisableCoreDumpsInChild() {
+  struct rlimit rl{0, 0};
+  (void)setrlimit(RLIMIT_CORE, &rl);
+}
+
+std::pair<pid_t, int> SpawnAndReapSignal(int sig) {
+  pid_t child = fork();
+  EXPECT_GE(child, 0);
+  if (child == 0) {
+    DisableCoreDumpsInChild();
+    signal(sig, SIG_DFL);
+    raise(sig);
+    _exit(0);
+  }
+  int status = 0;
+  EXPECT_EQ(waitpid(child, &status, 0), child);
+  return {child, status};
+}
+
+pid_t SpawnZombie(int sig) {
+  pid_t child = fork();
+  EXPECT_GE(child, 0);
+  if (child == 0) {
+    DisableCoreDumpsInChild();
+    if (sig > 0) {
+      signal(sig, SIG_DFL);
+      raise(sig);
+    }
+    _exit(0);
+  }
+  siginfo_t siginfo{};
+  EXPECT_EQ(
+      waitid(P_PID, static_cast<id_t>(child), &siginfo, WEXITED | WNOWAIT), 0);
+  return child;
+}
+
+std::unique_ptr<StepInstance> MakeTestStep(
+    job_id_t job_id, step_id_t step_id, crane::grpc::StepType step_type,
+    crane::grpc::JobType job_type, pid_t supv_pid,
+    StepStatus status = StepStatus::Running) {
+  crane::grpc::StepToD spec;
+  spec.set_job_id(job_id);
+  spec.set_step_id(step_id);
+  spec.set_step_type(step_type);
+  spec.set_type(job_type);
+  auto step = std::make_unique<StepInstance>(spec);
+  step->supv_pid = supv_pid;
+  step->status = status;
+  return step;
+}
+
+}  // namespace
+
+TEST(JobManagerLifecycleTest, FormatsSigbusSignalNameAndExitCode) {
+  const auto [child, status] = SpawnAndReapSignal(SIGBUS);
+  auto info = BuildUnexpectedSupervisorExitInfo_(child, status);
+  ASSERT_TRUE(info.has_value());
+  EXPECT_EQ(info->first,
+            static_cast<uint32_t>(ExitCode::kTerminationSignalBase + SIGBUS));
+  EXPECT_NE(info->second.find("SIGBUS"), std::string::npos);
+  EXPECT_NE(info->second.find("signal 7"), std::string::npos);
+}
+
+TEST(JobManagerLifecycleTest,
+     CheckSupervisorCompletionTreatsClearedPidAsAlreadyExited) {
+  auto step = MakeTestStep(47, 1, crane::grpc::PRIMARY, crane::grpc::Batch, 0);
+  step->pending_terminal_status = StepInstance::PendingTerminalStatus{
+      .final_status = StepStatus::Completed,
+      .exit_code = 0,
+      .reason = "",
+      .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime()};
+
+  CompletingStepState state{
+      .step = step.get(),
+      .completion_started_at =
+          std::chrono::steady_clock::now() - std::chrono::seconds(600),
+      .status_wait_count = 0,
+      .sigkill_sent = false};
+  EXPECT_TRUE(
+      CheckSupervisorCompletion_(state, std::chrono::steady_clock::now()));
+  EXPECT_FALSE(state.sigkill_sent);
+}
+
+TEST_F(EpilogCleanupIntegrationTest,
+       UnexpectedSupervisorExitDuringCleanupPreservesSigbus) {
+  JobManager jm;
+  const auto [child, status] = SpawnAndReapSignal(SIGBUS);
+  auto step = MakeTestStep(42, 1, crane::grpc::PRIMARY, crane::grpc::Batch,
+                           child, StepStatus::Completing);
+  step->pending_terminal_status.reset();
+
+  RecordUnexpectedExitInCompletingMap(jm, step.get(), child, status);
+
+  ASSERT_TRUE(step->pending_terminal_status.has_value());
+  EXPECT_EQ(step->pending_terminal_status->final_status, StepStatus::Failed);
+  EXPECT_EQ(step->pending_terminal_status->exit_code,
+            static_cast<uint32_t>(ExitCode::kTerminationSignalBase + SIGBUS));
+  EXPECT_TRUE(step->pending_terminal_status->supervisor_unexpected_exit);
+  EXPECT_NE(step->pending_terminal_status->reason.find("SIGBUS"),
+            std::string::npos);
+}
+
+TEST_F(EpilogCleanupIntegrationTest,
+       TerminateStepConsumesUnexpectedExitAndIgnoresDuplicateBatchTerminate) {
+  JobManager jm;
+  constexpr uint32_t kSigbusExitCode =
+      static_cast<uint32_t>(ExitCode::kTerminationSignalBase + SIGBUS);
+
+  // 1) Recorded unexpected exit + duplicate TerminateStepAsync in the same
+  //    batch must report Failed(SIGBUS, supervisor_unexpected_exit=true) once
+  //    and must not fall through to a dead stub or overwrite with Cancelled.
+  auto* step43 = [&] {
+    const auto [child, status] = SpawnAndReapSignal(SIGBUS);
+    auto* raw =
+        InstallStepInJob(jm, MakeTestStep(43, 2, crane::grpc::COMMON,
+                                          crane::grpc::Interactive, child));
+    RecordUnexpectedExit(jm, child, status);
+    EXPECT_EQ(raw->supv_pid, 0);
+    jm.TerminateStepAsync(43, 2, crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+    jm.TerminateStepAsync(43, 2, crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+    DrainTerminateStepQueue(jm);
+    DrainStepStatusQueue(jm);
+    return raw;
+  }();
+  ASSERT_TRUE(step43->pending_terminal_status.has_value());
+  EXPECT_EQ(step43->pending_terminal_status->final_status, StepStatus::Failed);
+  EXPECT_EQ(step43->pending_terminal_status->exit_code, kSigbusExitCode);
+  EXPECT_TRUE(step43->pending_terminal_status->supervisor_unexpected_exit);
+
+  // 2) Unreaped zombie SIGBUS child is reaped and reported via TerminateStep.
+  auto* step44 = [&] {
+    const pid_t child = SpawnZombie(SIGBUS);
+    auto* raw =
+        InstallStepInJob(jm, MakeTestStep(44, 2, crane::grpc::COMMON,
+                                          crane::grpc::Interactive, child));
+    jm.TerminateStepAsync(44, 2, crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+    DrainTerminateStepQueue(jm);
+    DrainStepStatusQueue(jm);
+    return raw;
+  }();
+  EXPECT_EQ(step44->supv_pid, 0);
+  ASSERT_TRUE(step44->pending_terminal_status.has_value());
+  EXPECT_EQ(step44->pending_terminal_status->final_status, StepStatus::Failed);
+  EXPECT_EQ(step44->pending_terminal_status->exit_code, kSigbusExitCode);
+  EXPECT_TRUE(step44->pending_terminal_status->supervisor_unexpected_exit);
+
+  // 3) Healthy _exit(0) zombie is deferred to grace handling, not consumed.
+  {
+    const pid_t child = SpawnZombie(0);
+    auto step45 = MakeTestStep(45, 2, crane::grpc::COMMON,
+                               crane::grpc::Interactive, child);
+    EXPECT_FALSE(HasNonZeroUnexpectedExit(jm, 45, 2, step45.get()));
+    EXPECT_EQ(step45->supv_pid, 0);
+    EXPECT_FALSE(HasNonZeroUnexpectedExit(jm, 45, 2, step45.get()));
+  }
+
+  // Ensure the lazy gRPC channel is READY before Shutdown() flushes queued
+  // status changes over gRPC to MockController.
+  ASSERT_TRUE(g_ctld_client->UpdateNodeDrainState(false, ""));
+  g_ctld_client->Shutdown();
+  g_ctld_client->StartGrpcCtldConnection();
+  g_ctld_client->Wait();
+  g_ctld_client.reset();
+
+  auto changes = controller_.TakeStatusChanges();
+  for (const job_id_t job_id : {job_id_t{43}, job_id_t{44}}) {
+    std::vector<crane::grpc::StepStatusChangeRequest> job_changes;
+    for (const auto& req : changes) {
+      if (req.job_id() == job_id && req.step_id() == 2U) {
+        job_changes.push_back(req);
+      }
+    }
+    ASSERT_EQ(job_changes.size(), 1U);
+    EXPECT_EQ(job_changes[0].new_status(), crane::grpc::Completing);
+    EXPECT_EQ(job_changes[0].exit_code(), kSigbusExitCode);
+    EXPECT_TRUE(job_changes[0].supervisor_unexpected_exit());
   }
 }
 

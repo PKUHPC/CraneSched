@@ -176,7 +176,8 @@ class JobManager {
                                   crane::grpc::JobStatus terminal_status,
                                   uint32_t exit_code, std::string reason,
                                   bool node_launch_fault = false,
-                                  std::string node_drain_reason = {});
+                                  std::string node_drain_reason = {},
+                                  bool supervisor_unexpected_exit = false);
 
   void StepStatusChangeAsync(job_id_t job_id, step_id_t step_id,
                              crane::grpc::JobStatus new_status,
@@ -277,7 +278,8 @@ class JobManager {
       uint32_t exit_code, std::optional<std::string> reason,
       std::optional<crane::grpc::JobStatus> final_status,
       const google::protobuf::Timestamp& timestamp, bool mpi_failure = false,
-      bool node_launch_fault = false, std::string node_drain_reason = {});
+      bool node_launch_fault = false, std::string node_drain_reason = {},
+      bool supervisor_unexpected_exit = false);
 
   // Contains all the jobs that are running on this Craned node.
   JobMap m_job_map_;
@@ -300,6 +302,12 @@ class JobManager {
   void EvCleanTerminateStepQueueCb_();
 
   void RecordUnexpectedSupervisorExit_(pid_t pid, int status);
+  std::optional<UnexpectedSupervisorExitInfo> TakeUnexpectedSupervisorExit_(
+      job_id_t job_id, step_id_t step_id, bool non_zero_only = false);
+  std::optional<UnexpectedSupervisorExitInfo>
+  TryConsumeUnexpectedSupervisorExitForStep_(job_id_t job_id, step_id_t step_id,
+                                             StepInstance* step,
+                                             bool non_zero_only);
   void HandleUnexpectedSupervisorExits_();
 
   std::shared_ptr<uvw::loop> m_uvw_loop_;
