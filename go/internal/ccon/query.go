@@ -428,36 +428,40 @@ func GetContainerJob(jobId uint32, includeCompleted bool) (*protos.JobInfo, erro
 	return reply.JobInfoList[0], nil
 }
 
-// GetContainerStep queries exact 1 specific container step and returns the job and step info.
-func GetContainerStep(jobID, stepID uint32, includeCompleted bool) (*protos.JobInfo, *protos.StepInfo, error) {
-	req := protos.QueryJobsInfoRequest{
+// queryContainerStep fetches a single container job and exact step ID.
+// Non-container or absent jobs yield (nil, nil, nil), and a missing step yields (job, nil, nil).
+func queryContainerStep(ctx context.Context, client protos.CraneCtldClient, jobID, stepID uint32, includeCompleted bool) (*protos.JobInfo, *protos.StepInfo, error) {
+	req := &protos.QueryJobsInfoRequest{
 		FilterJobIds:               []*protos.JobIdSelector{{JobId: jobID, Steps: []uint32{stepID}}},
 		FilterJobTypes:             []protos.JobType{protos.JobType_Container},
 		OptionIncludeCompletedJobs: includeCompleted,
 	}
+	reply, err := util.QueryJobsInfo(ctx, client, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(reply.JobInfoList) == 0 {
+		return nil, nil, nil
+	}
+	job := reply.JobInfoList[0]
+	if job.GetType() != protos.JobType_Container {
+		return nil, nil, nil
+	}
+	for _, step := range job.StepInfoList {
+		if step.GetStepId() == stepID {
+			return job, step, nil
+		}
+	}
+	return job, nil, nil
+}
 
-	reply, err := util.QueryJobsInfo(context.Background(), stub, &req)
+// GetContainerStep queries exact 1 specific container step and returns the job and step info.
+func GetContainerStep(jobID, stepID uint32, includeCompleted bool) (*protos.JobInfo, *protos.StepInfo, error) {
+	job, targetStep, err := queryContainerStep(context.Background(), stub, jobID, stepID, includeCompleted)
 	if err != nil {
 		return nil, nil, util.NewCraneErrFromGrpc(util.ErrorNetwork, err, "Failed to query container step")
 	}
-	if !reply.GetOk() {
-		return nil, nil, util.NewCraneErr(util.ErrorBackend, "")
-	}
-
-	if len(reply.JobInfoList) == 0 {
-		return nil, nil, util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("container %d.%d not found", jobID, stepID))
-	}
-
-	job := reply.JobInfoList[0]
-	var targetStep *protos.StepInfo
-	for _, step := range job.StepInfoList {
-		if step.StepId == stepID {
-			targetStep = step
-			break
-		}
-	}
-
-	if targetStep == nil {
+	if job == nil || targetStep == nil {
 		return nil, nil, util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("container %d.%d not found", jobID, stepID))
 	}
 
