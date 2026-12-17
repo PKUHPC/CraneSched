@@ -96,6 +96,11 @@ class CranedMetaContainer final {
   bool UpdateNodeDrainState(const std::string& craned_id, bool is_drain,
                             const std::string& reason);
 
+  // Isolate a node after a confirmed node-level launch fault even if craned is
+  // currently disconnected so the drain persists across CranedUp reconnects.
+  bool DrainNodeForFault(const std::string& craned_id,
+                         const std::string& reason);
+
   std::expected<CranedId, std::string> MatchFutureNode(
       const crane::grpc::FutureNodeCandidate& request,
       const std::string& craned_addr);

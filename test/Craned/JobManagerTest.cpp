@@ -384,15 +384,30 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
       reply->set_ok(!reject);
       return grpc::Status::OK;
     }
+    grpc::Status StepStatusChange(
+        grpc::ServerContext*, const crane::grpc::StepStatusChangeRequest* req,
+        crane::grpc::StepStatusChangeReply* reply) override {
+      std::lock_guard<std::mutex> lock(mu);
+      status_changes.push_back(*req);
+      reply->set_ok(true);
+      return grpc::Status::OK;
+    }
     std::vector<std::pair<bool, std::string>> TakeRequests() {
       std::lock_guard<std::mutex> lock(mu);
       auto out = std::move(requests);
       requests.clear();
       return out;
     }
+    std::vector<crane::grpc::StepStatusChangeRequest> TakeStatusChanges() {
+      std::lock_guard<std::mutex> lock(mu);
+      auto out = std::move(status_changes);
+      status_changes.clear();
+      return out;
+    }
     std::mutex mu;
     bool reject{false};
     std::vector<std::pair<bool, std::string>> requests;
+    std::vector<crane::grpc::StepStatusChangeRequest> status_changes;
   };
 
   void SetUp() override {
@@ -514,6 +529,74 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
   void RunCleanup(job_id_t job_id) {
     StepInstance::DaemonJobCleanupCtx ctx{};
     manager_->CleanUpJobEnvironment_(job_id, std::move(ctx), true);
+  }
+
+  static void LaunchStep(JobManager& jm, std::unique_ptr<StepInstance> step) {
+    jm.LaunchStepMt_(std::move(step));
+  }
+
+  static void InstallJob(JobManager& jm, job_id_t job_id,
+                         const std::filesystem::path& cg_dir) {
+    crane::grpc::JobToD job_spec;
+    job_spec.set_job_id(job_id);
+    JobInD job(job_spec);
+    std::filesystem::create_directories(cg_dir);
+    job.cgroup =
+        std::make_unique<Common::CgroupV2>(cg_dir.string(), nullptr, 0);
+    auto map_ptr = jm.m_job_map_.GetMapExclusivePtr();
+    map_ptr->emplace(job_id, std::move(job));
+  }
+
+  static void InstallJobWithoutCgroup(JobManager& jm, job_id_t job_id) {
+    crane::grpc::JobToD job_spec;
+    job_spec.set_job_id(job_id);
+    JobInD job(job_spec);
+    auto map_ptr = jm.m_job_map_.GetMapExclusivePtr();
+    map_ptr->emplace(job_id, std::move(job));
+  }
+
+  static bool IsNodeNssLookupFailure(std::string_view reason) {
+    return JobManager::IsNodeNssLookupFailure_(reason);
+  }
+
+  static bool RecordNssLookupResult(JobManager& jm, bool ok,
+                                    std::string_view reason) {
+    return jm.RecordNssLookupResult_(ok, reason);
+  }
+
+  static void DrainStepStatusQueue(JobManager& jm) {
+    jm.EvCleanStepStatusChangeQueueCb_();
+  }
+
+  static void DrainFreeStepsQueue(JobManager& jm) {
+    jm.EvCleanFreeStepsQueueCb_();
+  }
+
+  static bool CheckSupervisorRunning(JobManager& jm) {
+    return jm.EvCheckSupervisorRunning_();
+  }
+
+  static void ExpectPendingStepFailure(
+      JobManager& jm, job_id_t job_id, step_id_t step_id,
+      uint32_t expected_exit_code, bool expected_node_launch_fault = false) {
+    auto job_ptr = jm.m_job_map_.GetValueExclusivePtr(job_id);
+    ASSERT_TRUE(static_cast<bool>(job_ptr));
+    absl::MutexLock lk(job_ptr->step_map_mtx.get());
+    auto it = job_ptr->step_map.find(step_id);
+    ASSERT_NE(it, job_ptr->step_map.end());
+    EXPECT_TRUE(it->second->err_before_supv_start.load());
+    ASSERT_TRUE(it->second->pending_terminal_status.has_value());
+    EXPECT_EQ(it->second->pending_terminal_status->final_status,
+              StepStatus::Failed);
+    EXPECT_EQ(it->second->pending_terminal_status->exit_code,
+              expected_exit_code);
+    EXPECT_EQ(it->second->pending_terminal_status->node_launch_fault,
+              expected_node_launch_fault);
+  }
+
+  static std::optional<std::string> FormatSpawnDrainReason(
+      StepInstance::SpawnFailureKind kind) {
+    return JobManager::FormatSpawnDrainReason_(kind);
   }
 
   void ExpectSingleDrain(std::string_view expected_reason) {
@@ -703,6 +786,241 @@ TEST_F(EpilogCleanupIntegrationTest, ShutdownInFlightAndPostStopNoDeadlock) {
   g_config.JobLifecycleHook.Epilogs = {WriteScript("post_e3.sh", "exit 3")};
   RunCleanup(302);
   ExpectSingleDrain("Epilog failed (exit 3)");
+}
+
+TEST_F(EpilogCleanupIntegrationTest,
+       StepLaunchFaultsDrainOnNssThresholdAndSupervisorFailure) {
+  const auto saved_supv_path = g_config.Supervisor.Path;
+  const auto old_cg_ver = CgroupManager::GetCgroupVersion();
+  CgroupManager::SetCgroupVersion(Common::CgConstant::CgroupVersion::CGROUP_V2);
+  absl::Cleanup restore = [&] {
+    g_config.Supervisor.Path = saved_supv_path;
+    CgroupManager::SetCgroupVersion(old_cg_ver);
+  };
+
+  // Use an unstarted JobManager so AllocSteps/LaunchStepMt_ run
+  // deterministically without background event-loop races.
+  JobManager jm;
+  auto install_job = [&](job_id_t job_id) {
+    InstallJob(jm, job_id, dir_ / ("job_" + std::to_string(job_id)));
+  };
+
+  auto make_step_spec = [&](job_id_t job_id, step_id_t step_id, uint32_t uid,
+                            uint32_t gid) {
+    crane::grpc::StepToD spec;
+    spec.set_job_id(job_id);
+    spec.set_step_id(step_id);
+    spec.set_step_type(step_id == kDaemonStepId ? crane::grpc::DAEMON
+                                                : crane::grpc::COMMON);
+    spec.set_type(crane::grpc::Batch);
+    spec.set_uid(uid);
+    spec.add_gids(gid);
+    return spec;
+  };
+
+  // 1. Confirmed NSS errors classify as node failures; nonexistent UID and
+  //    unauthorized primary GID rejections through AllocSteps must NEVER drain
+  //    a healthy node.
+  EXPECT_TRUE(
+      IsNodeNssLookupFailure("user lookup NSS error: Input/output error"));
+  EXPECT_TRUE(
+      IsNodeNssLookupFailure("getgrouplist failed: Input/output error"));
+  EXPECT_FALSE(IsNodeNssLookupFailure("user lookup failed: not found"));
+  EXPECT_FALSE(IsNodeNssLookupFailure(
+      "PRIMARY_GID_NOT_AUTHORIZED: gid 999999 is absent from node groups"));
+
+  install_job(501);
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    crane::grpc::AllocStepsReply reply;
+    jm.AllocSteps(
+        {make_step_spec(501, 0, std::numeric_limits<uint32_t>::max(), 0)},
+        &reply);
+    EXPECT_TRUE(reply.failed_job_step_ids_map().contains(501));
+    ASSERT_EQ(reply.step_failures_size(), 1);
+    EXPECT_EQ(reply.step_failures(0).job_id(), 501U);
+    EXPECT_EQ(reply.step_failures(0).step_id(), 0U);
+    EXPECT_EQ(reply.step_failures(0).exit_code(),
+              ExitCode::EC_PERMISSION_DENIED);
+    EXPECT_FALSE(reply.step_failures(0).node_launch_fault());
+  }
+  EXPECT_TRUE(controller_.TakeRequests().empty());
+
+  const uint32_t unauthorized_gid = std::numeric_limits<uint32_t>::max() - 1;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    crane::grpc::AllocStepsReply reply;
+    jm.AllocSteps({make_step_spec(501, 0, getuid(), unauthorized_gid)}, &reply);
+    EXPECT_TRUE(reply.failed_job_step_ids_map().contains(501));
+    ASSERT_EQ(reply.step_failures_size(), 1);
+    EXPECT_EQ(reply.step_failures(0).exit_code(),
+              ExitCode::EC_PERMISSION_DENIED);
+    EXPECT_FALSE(reply.step_failures(0).node_launch_fault());
+  }
+  EXPECT_TRUE(controller_.TakeRequests().empty());
+
+  // Consecutive confirmed NSS errors drain at threshold 2, and a successful
+  // lookup resets the streak.
+  EXPECT_FALSE(RecordNssLookupResult(
+      jm, false, "user lookup NSS error: Input/output error"));
+  EXPECT_TRUE(controller_.TakeRequests().empty());
+  {
+    crane::grpc::AllocStepsReply reply;
+    jm.AllocSteps({make_step_spec(501, 0, getuid(), getgid())}, &reply);
+    EXPECT_TRUE(reply.failed_job_step_ids_map().empty());
+    EXPECT_TRUE(reply.step_failures().empty());
+    EXPECT_TRUE(controller_.TakeRequests().empty());
+  }
+  EXPECT_FALSE(RecordNssLookupResult(
+      jm, false, "user lookup NSS error: Input/output error"));
+  EXPECT_TRUE(controller_.TakeRequests().empty());
+  EXPECT_TRUE(RecordNssLookupResult(jm, false,
+                                    "getgrouplist failed: Input/output error"));
+  {
+    auto reqs = controller_.TakeRequests();
+    ASSERT_EQ(reqs.size(), 1U);
+    EXPECT_TRUE(reqs.front().first);
+    EXPECT_NE(reqs.front().second.find("NSS lookup failed:"),
+              std::string::npos);
+  }
+
+  // 2. Invalid container identity through the production AllocSteps entry point
+  //    must return EC_PERMISSION_DENIED and never drain the node.
+  install_job(503);
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    auto bad_pod = make_step_spec(503, 0, getuid(), getgid());
+    auto* pod = bad_pod.mutable_pod_meta();
+    pod->set_userns(false);
+    pod->set_run_as_user(getuid() + 1);
+    pod->set_run_as_group(getgid());
+    crane::grpc::AllocStepsReply reply;
+    jm.AllocSteps({bad_pod}, &reply);
+    EXPECT_TRUE(reply.failed_job_step_ids_map().contains(503));
+    ASSERT_EQ(reply.step_failures_size(), 1);
+    EXPECT_EQ(reply.step_failures(0).exit_code(),
+              ExitCode::EC_PERMISSION_DENIED);
+    EXPECT_FALSE(reply.step_failures(0).node_launch_fault());
+  }
+  EXPECT_TRUE(controller_.TakeRequests().empty());
+
+  // 3. Disabled container support and non-drainable SpawnSupervisor errors
+  //    (e.g. missing peer endpoint) report EC_EXEC_ERR (not EC_SPAWN_FAILED),
+  //    keep node_launch_fault=false, and do not drain the node.
+  {
+    const bool saved_container_enabled = g_config.Container.Enabled;
+    g_config.Container.Enabled = false;
+    absl::Cleanup restore_container = [&] {
+      g_config.Container.Enabled = saved_container_enabled;
+    };
+    install_job(507);
+    auto spec = make_step_spec(507, 0, getuid(), getgid());
+    spec.set_type(crane::grpc::Container);
+    spec.mutable_container_meta();
+    LaunchStep(jm, std::make_unique<StepInstance>(spec));
+    EXPECT_TRUE(controller_.TakeRequests().empty());
+    DrainStepStatusQueue(jm);
+    ExpectPendingStepFailure(jm, 507, 0, ExitCode::EC_EXEC_ERR, false);
+  }
+
+  // 4. Supervisor spawn failure (missing csupervisor binary) classifies as a
+  //    node-drainable launch failure, whereas missing peer endpoint does not.
+  {
+    g_config.Supervisor.Path = (dir_ / "missing-csupervisor").string();
+    auto spec = make_step_spec(504, 0, getuid(), getgid());
+    StepInstance step(spec);
+    auto step_cg_dir = dir_ / "step_504_0";
+    std::filesystem::create_directories(step_cg_dir);
+    step.crane_cgroup =
+        std::make_unique<Common::CgroupV2>(step_cg_dir.string(), nullptr, 0);
+    EXPECT_NE(step.SpawnSupervisor({}), CraneErrCode::SUCCESS);
+    const auto failure = step.SpawnFailure();
+    EXPECT_TRUE(failure ==
+                    StepInstance::SpawnFailureKind::kSupervisorNotReady ||
+                failure == StepInstance::SpawnFailureKind::kInitSendFailed)
+        << "unexpected spawn failure kind: " << static_cast<int>(failure);
+    auto reason = FormatSpawnDrainReason(failure);
+    ASSERT_TRUE(reason.has_value());
+    if (failure == StepInstance::SpawnFailureKind::kInitSendFailed) {
+      EXPECT_EQ(*reason, "Supervisor launch failed (init pipe error)");
+    } else {
+      EXPECT_EQ(*reason, "Supervisor launch failed (not ready)");
+    }
+    EXPECT_EQ(
+        FormatSpawnDrainReason(StepInstance::SpawnFailureKind::kInitSendFailed),
+        std::optional<std::string>(
+            "Supervisor launch failed (init pipe error)"));
+    EXPECT_EQ(
+        FormatSpawnDrainReason(
+            StepInstance::SpawnFailureKind::kSupervisorNotReady),
+        std::optional<std::string>("Supervisor launch failed (not ready)"));
+  }
+  {
+    auto spec = make_step_spec(505, 0, getuid(), getgid());
+    spec.add_nodelist("missing-peer");
+    StepInstance step(spec);
+    EXPECT_NE(step.SpawnSupervisor({}), CraneErrCode::SUCCESS);
+    EXPECT_EQ(step.SpawnFailure(),
+              StepInstance::SpawnFailureKind::kMissingNodeEndpoint);
+    EXPECT_FALSE(FormatSpawnDrainReason(step.SpawnFailure()).has_value());
+  }
+
+  // 5. Job cgroup creation failure in LaunchStepMt_ must drain the node, finish
+  //    FreeSteps cleanup cleanly with a null job cgroup, and actually deliver
+  //    both Completing and Failed(EC_CGROUP_ERR, node_launch_fault=true) to
+  //    CraneCtld over gRPC.
+  {
+    auto saved_pool = std::move(g_thread_pool);
+    g_thread_pool = std::make_unique<BS::thread_pool>(2);
+    absl::Cleanup restore_pool = [&] {
+      g_thread_pool.reset();
+      g_thread_pool = std::move(saved_pool);
+    };
+
+    CgroupManager::SetCgroupVersion(
+        Common::CgConstant::CgroupVersion::UNDEFINED);
+    InstallJobWithoutCgroup(jm, 506);
+    auto spec = make_step_spec(506, 0, getuid(), getgid());
+    spec.add_nodelist("crnd-test");
+    LaunchStep(jm, std::make_unique<StepInstance>(spec));
+    ExpectSingleDrain("Job cgroup creation failed");
+
+    DrainStepStatusQueue(jm);
+    ExpectPendingStepFailure(jm, 506, 0, ExitCode::EC_CGROUP_ERR, true);
+
+    auto futures = jm.FreeSteps({{506, {0}}});
+    DrainFreeStepsQueue(jm);
+    EXPECT_TRUE(CheckSupervisorRunning(jm));
+    ASSERT_EQ(futures.at(506).at(0).wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(futures.at(506).at(0).get(), CraneErrCode::SUCCESS);
+    CgroupManager::SetCgroupVersion(
+        Common::CgConstant::CgroupVersion::CGROUP_V2);
+
+    // Flush CtldClient's outbound status queue over gRPC to MockController and
+    // verify the controller receives Completing followed by
+    // Failed(EC_CGROUP_ERR) carrying node_launch_fault=true and the explicit
+    // drain reason.
+    g_ctld_client->Shutdown();
+    g_ctld_client->StartGrpcCtldConnection();
+    g_ctld_client->Wait();
+    g_ctld_client.reset();
+
+    auto changes = controller_.TakeStatusChanges();
+    std::vector<crane::grpc::StepStatusChangeRequest> job506_changes;
+    for (const auto& req : changes) {
+      if (req.job_id() == 506U && req.step_id() == 0U) {
+        job506_changes.push_back(req);
+      }
+    }
+    ASSERT_EQ(job506_changes.size(), 2U);
+    EXPECT_EQ(job506_changes[0].new_status(), crane::grpc::Completing);
+    EXPECT_EQ(job506_changes[0].exit_code(), ExitCode::EC_CGROUP_ERR);
+    EXPECT_TRUE(job506_changes[0].node_launch_fault());
+    EXPECT_EQ(job506_changes[0].node_drain_reason(),
+              "Job cgroup creation failed");
+    EXPECT_EQ(job506_changes[1].new_status(), crane::grpc::Failed);
+    EXPECT_EQ(job506_changes[1].exit_code(), ExitCode::EC_CGROUP_ERR);
+    EXPECT_TRUE(job506_changes[1].node_launch_fault());
+    EXPECT_EQ(job506_changes[1].node_drain_reason(),
+              "Job cgroup creation failed");
+  }
 }
 
 }  // namespace Craned

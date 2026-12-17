@@ -663,6 +663,11 @@ struct StepStatusChangeContext {
   // Jobs whose primary steps need batch AppendSteps after the main loop.
   std::vector<JobInCtld*> pending_append_steps_jobs;
 
+  // Nodes that reported a confirmed node-level launch fault on an accepted
+  // step status transition. Drained after releasing job-map locks and before
+  // requeue.
+  std::unordered_map<CranedId, std::string> node_launch_fault_drains;
+
   // Jobs to requeue (collected during status change, processed after lock
   // release)
   std::vector<std::unique_ptr<JobInCtld>> requeue_jobs;
@@ -915,7 +920,9 @@ struct DaemonStepInCtld : StepInCtld {
   StepStatusChange(crane::grpc::JobStatus new_status, uint32_t exit_code,
                    const std::string& reason, const CranedId& craned_id,
                    const google::protobuf::Timestamp& timestamp,
-                   StepStatusChangeContext* context, bool is_synthetic = false);
+                   StepStatusChangeContext* context, bool is_synthetic = false,
+                   bool node_launch_fault = false,
+                   const std::string& node_drain_reason = {});
   void RequestCleanupFromPrimaryFinish(StepStatusChangeContext* context);
 
   void RecoverFromDb(const JobInCtld& job,
@@ -962,7 +969,9 @@ struct CommonStepInCtld : StepInCtld {
       const google::protobuf::Timestamp& timestamp,
       StepStatusChangeContext* context,
       std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
-      bool mpi_failure = false, bool is_synthetic = false);
+      bool mpi_failure = false, bool is_synthetic = false,
+      bool node_launch_fault = false,
+      const std::string& node_drain_reason = {});
   void RecoverFromDb(const JobInCtld& job,
                      const crane::grpc::StepInEmbeddedDb& step_in_db) override;
   void SetFieldsOfStepInfo(

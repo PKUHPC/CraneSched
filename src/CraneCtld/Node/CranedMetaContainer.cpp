@@ -955,6 +955,48 @@ bool CranedMetaContainer::UpdateNodeDrainState(const std::string& craned_id,
   return true;
 }
 
+bool CranedMetaContainer::DrainNodeForFault(const std::string& craned_id,
+                                            const std::string& reason) {
+  LockResReduceEvents();
+
+  CRANE_DEBUG("Draining node '{}' for launch fault, reason: {}.", craned_id,
+              reason);
+
+  if (!craned_meta_map_.Contains(craned_id)) {
+    CRANE_ERROR("Unknown craned_id '{}', cannot drain for launch fault.",
+                craned_id);
+    UnlockResReduceEvents();
+    return false;
+  }
+
+  auto craned_meta = craned_meta_map_[craned_id];
+  if (!craned_meta) {
+    UnlockResReduceEvents();
+    return false;
+  }
+
+  if (craned_meta->drain) {
+    UnlockResReduceEvents();
+    return true;
+  }
+
+  craned_meta->drain = true;
+  craned_meta->state_reason = reason;
+  craned_meta->state_reason_uid.reset();
+  craned_meta->state_reason_time =
+      reason.empty() ? absl::UnixEpoch() : absl::Now();
+
+  if (craned_meta->alive) {
+    craned_meta->outage.reset();
+    AddResReduceEventsAndUnlock({std::make_pair(
+        absl::InfinitePast(), std::vector<CranedId>{craned_id})});
+  } else {
+    UnlockResReduceEvents();
+  }
+
+  return true;
+}
+
 std::list<PartitionId> CranedMetaContainer::GetNodePartitions_(
     const CranedId& node_id) {
   auto node = craned_meta_map_[node_id];

@@ -60,8 +60,10 @@ TEST(ExecutionGroups, ContainerIdentityDoesNotRequireHostNssAccount) {
 TEST(ExecutionGroups, RejectsUnknownHostUser) {
   PasswordEntry current(getuid());
   ASSERT_TRUE(current.Valid());
-  EXPECT_FALSE(
-      ResolveGroups(std::numeric_limits<uint32_t>::max(), {current.Gid()}));
+  auto result =
+      ResolveGroups(std::numeric_limits<uint32_t>::max(), {current.Gid()});
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error(), "user lookup failed: not found");
 }
 
 TEST(ExecutionGroups, UsernsRejectsGroupsThatNssWouldDiscard) {
