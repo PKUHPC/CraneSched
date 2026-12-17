@@ -1,6 +1,11 @@
+// Copyright (c) 2026 Peking University and Peking University
+// Changsha Institute for Computing and Digital Economy
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 package monitor
 
 import (
+	"sync"
 	"time"
 
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/config"
@@ -22,11 +27,14 @@ type NodeMonitor struct {
 	sysLoadReader *sysload.SystemLoadReader
 	jobMonitor    *JobMonitor
 
-	stopCh chan struct{}
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 func (r *NodeMonitor) Start() {
-	go r.collectNodeEnergy()
+	r.wg.Go(r.collectNodeEnergy)
 }
 
 func (r *NodeMonitor) collectNodeEnergy() {
@@ -43,32 +51,24 @@ func (r *NodeMonitor) collectNodeEnergy() {
 			if raplData := r.raplReader.GetMetrics(); raplData != nil {
 				data.RAPL = *raplData
 			}
-		} else {
-			r.config.Enabled.RAPL = false
 		}
 
 		if r.ipmiReader != nil {
 			if ipmiData := r.ipmiReader.GetMetrics(); ipmiData != nil {
 				data.IPMI = *ipmiData
 			}
-		} else {
-			r.config.Enabled.IPMI = false
 		}
 
 		if r.gpuReader != nil {
 			if gpuData := r.gpuReader.GetMetrics(); gpuData != nil {
 				data.GPU = *gpuData
 			}
-		} else {
-			r.config.Enabled.GPU = false
 		}
 
 		if r.sysLoadReader != nil {
 			if sysData := r.sysLoadReader.GetMetrics(); sysData != nil {
 				data.SystemLoad = *sysData
 			}
-		} else {
-			r.config.Enabled.System = false
 		}
 
 		if r.jobMonitor != nil {
@@ -94,10 +94,17 @@ func (r *NodeMonitor) collectNodeEnergy() {
 	for {
 		select {
 		case <-ticker.C:
+			select {
+			case <-r.stopCh:
+				return
+			default:
+			}
 			data := metricsCollector()
 			r.broadcastNodeData(data)
-			if err := db.GetInstance().SaveNodeEnergy(data); err != nil {
-				log.Errorf("Error saving node energy data: %v", err)
+			if dbInst := db.GetInstance(); dbInst != nil {
+				if err := dbInst.SaveNodeEnergy(data); err != nil {
+					log.Errorf("Error saving node energy data: %v", err)
+				}
 			}
 		case <-r.stopCh:
 			return
@@ -107,7 +114,7 @@ func (r *NodeMonitor) collectNodeEnergy() {
 
 func (r *NodeMonitor) broadcastNodeData(data *types.NodeData) {
 	subscriberManager := GetSubscriberManagerInstance()
-	subscriberManager.subscribers.Range(func(key, value interface{}) bool {
+	subscriberManager.subscribers.Range(func(key, value any) bool {
 		if sub, ok := value.(*NodeDataSubscriber); ok {
 			if data.Timestamp.After(sub.StartTime) {
 				select {
@@ -121,31 +128,36 @@ func (r *NodeMonitor) broadcastNodeData(data *types.NodeData) {
 	})
 }
 
+func (r *NodeMonitor) requestStop() {
+	r.stopOnce.Do(func() {
+		if r.stopCh != nil {
+			close(r.stopCh)
+		}
+	})
+}
+
 func (r *NodeMonitor) Close() {
-	if r.raplReader != nil {
-		if err := r.raplReader.Close(); err != nil {
-			log.Errorf("error closing RAPL reader: %v", err)
+	r.closeOnce.Do(func() {
+		r.requestStop()
+		r.wg.Wait()
+
+		if r.raplReader != nil {
+			if err := r.raplReader.Close(); err != nil {
+				log.Errorf("error closing RAPL reader: %v", err)
+			}
 		}
-	}
-
-	if r.ipmiReader != nil {
-		if err := r.ipmiReader.Close(); err != nil {
-			log.Errorf("error closing IPMI reader: %v", err)
+		if r.ipmiReader != nil {
+			if err := r.ipmiReader.Close(); err != nil {
+				log.Errorf("error closing IPMI reader: %v", err)
+			}
 		}
-	}
-
-	if r.gpuReader != nil {
-		if err := r.gpuReader.Close(); err != nil {
-			log.Errorf("error closing GPU reader: %v", err)
+		if r.gpuReader != nil {
+			if err := r.gpuReader.Close(); err != nil {
+				log.Errorf("error closing GPU reader: %v", err)
+			}
 		}
-	}
-
-	if r.sysLoadReader != nil {
-		r.sysLoadReader.Close()
-	}
-
-	subscriberManager := GetSubscriberManagerInstance()
-	subscriberManager.Close()
-
-	close(r.stopCh)
+		if r.sysLoadReader != nil {
+			r.sysLoadReader.Close()
+		}
+	})
 }

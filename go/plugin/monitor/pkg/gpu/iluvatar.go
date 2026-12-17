@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 package gpu
 
 import (
@@ -27,9 +29,9 @@ const (
 	ixsmiTimeout     = 5 * time.Second
 	// ixsmi reports watts while the GPUDevice contract is milliwatts.
 	ixsmiPowerScale = 1000
-	// Matches validRange in monitor.go: a corrupted row must not drive the
-	// device-state allocation that Reader.init sizes from GetDeviceCount.
-	ixsmiMaxDevices = 128
+	// Matches MaxDevices so a corrupted row cannot drive the
+	// device-state allocation that Reader sizes from GetDeviceCount.
+	ixsmiMaxDevices = MaxDevices
 	// No utilization percentage, temperature or power reading comes near this,
 	// so the bound only rejects corrupted values, which would otherwise
 	// overflow uint on a 32-bit build once scaled to milliwatts.
@@ -47,19 +49,10 @@ var ixsmiFallbackPaths = []string{
 	"/usr/local/corex/bin/ixsmi",
 }
 
-type iluvatarSample struct {
-	uuid     string
-	pciBusID string
-	gpuUtil  uint
-	memUtil  uint
-	temp     uint
-	powerMw  uint
-}
-
 type IluvatarManager struct {
 	mu        sync.Mutex
 	binary    string
-	samples   map[int]iluvatarSample
+	samples   map[int]deviceSample
 	err       error
 	sampledAt time.Time
 
@@ -70,7 +63,7 @@ type IluvatarManager struct {
 	cancel context.CancelFunc
 
 	// Test hooks: nil means the real ixsmi, clock and device nodes.
-	queryFn     func() (map[int]iluvatarSample, error)
+	queryFn     func() (map[int]deviceSample, error)
 	now         func() time.Time
 	nodeCountFn func() int
 }
@@ -103,13 +96,15 @@ func resolveIxsmiBinary() (string, error) {
 		ixsmiBinary, ixsmiFallbackPaths, exec.ErrNotFound)
 }
 
-func runIxsmiQuery(parent context.Context, binary string) (map[int]iluvatarSample, error) {
+func runIxsmiQuery(parent context.Context, binary string) (map[int]deviceSample, error) {
 	ctx, cancel := context.WithTimeout(parent, ixsmiTimeout)
 	defer cancel()
 
-	out, err := exec.CommandContext(ctx, binary,
+	cmd := exec.CommandContext(ctx, binary,
 		"--query-gpu="+ixsmiQueryFields,
-		"--format="+ixsmiQueryFormat).Output()
+		"--format="+ixsmiQueryFormat)
+	cmd.WaitDelay = 500 * time.Millisecond
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("ixsmi query failed: %w", describeIxsmiExecError(ctx, err, out))
 	}
@@ -121,43 +116,47 @@ func runIxsmiQuery(parent context.Context, binary string) (map[int]iluvatarSampl
 // fault or a permission problem failed is in the captured output, and a
 // cancelled context turns into the opaque "signal: killed".
 func describeIxsmiExecError(ctx context.Context, err error, stdout []byte) error {
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	detail := ""
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		// ixsmi reports an invalid field on stdout rather than stderr, so
 		// both streams have to be considered to explain a non-zero exit.
-		if detail := firstLine(exitErr.Stderr); detail != "" {
-			return fmt.Errorf("%w: %s", err, detail)
-		}
-		if detail := firstLine(stdout); detail != "" {
-			return fmt.Errorf("%w: %s", err, detail)
+		if detail = firstLine(exitErr.Stderr); detail == "" {
+			detail = firstLine(stdout)
 		}
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
+		if detail != "" {
+			return fmt.Errorf("%w: %w: %s", err, ctxErr, detail)
+		}
 		return fmt.Errorf("%w: %w", err, ctxErr)
+	}
+	if detail != "" {
+		return fmt.Errorf("%w: %s", err, detail)
 	}
 	return err
 }
 
 // firstLine keeps a diagnostic short enough to belong in a log line.
 func firstLine(out []byte) string {
-	const maxLen = 200
+	const maxRunes = 200
 
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		if len(line) > maxLen {
-			return line[:maxLen] + "..."
+		runes := []rune(line)
+		if len(runes) > maxRunes {
+			return string(runes[:maxRunes]) + "..."
 		}
 		return line
 	}
 	return ""
 }
 
-func parseIxsmiOutput(out []byte) (map[int]iluvatarSample, error) {
-	samples := make(map[int]iluvatarSample)
-	for _, line := range strings.Split(string(out), "\n") {
+func parseIxsmiOutput(out []byte) (map[int]deviceSample, error) {
+	samples := make(map[int]deviceSample)
+	for line := range strings.SplitSeq(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -182,7 +181,7 @@ func parseIxsmiOutput(out []byte) (map[int]iluvatarSample, error) {
 			continue
 		}
 
-		samples[index] = iluvatarSample{
+		samples[index] = deviceSample{
 			uuid:     fields[1],
 			pciBusID: fields[2],
 			gpuUtil:  ixsmiMetricToUint(parseIxsmiMetric(fields[3])),
@@ -241,7 +240,7 @@ func ixsmiMetricToUint(value float64) uint {
 	return uint(math.Round(value))
 }
 
-func (m *IluvatarManager) query() (map[int]iluvatarSample, error) {
+func (m *IluvatarManager) query() (map[int]deviceSample, error) {
 	if m.queryFn != nil {
 		return m.queryFn()
 	}
@@ -288,7 +287,7 @@ func (m *IluvatarManager) clock() time.Time {
 	return time.Now()
 }
 
-func (m *IluvatarManager) snapshot() (map[int]iluvatarSample, error) {
+func (m *IluvatarManager) snapshot() (map[int]deviceSample, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -303,14 +302,14 @@ func (m *IluvatarManager) snapshot() (map[int]iluvatarSample, error) {
 	return m.samples, m.err
 }
 
-func (m *IluvatarManager) sample(index int) (iluvatarSample, error) {
+func (m *IluvatarManager) sample(index int) (deviceSample, error) {
 	samples, err := m.snapshot()
 	if err != nil {
-		return iluvatarSample{}, err
+		return deviceSample{}, err
 	}
 	s, ok := samples[index]
 	if !ok {
-		return iluvatarSample{}, fmt.Errorf("no ixsmi sample for device %d", index)
+		return deviceSample{}, fmt.Errorf("no ixsmi sample for device %d", index)
 	}
 	return s, nil
 }
@@ -328,11 +327,10 @@ func (m *IluvatarManager) Init() error {
 	}
 
 	if _, err := m.snapshot(); err != nil {
-		// A query can fail while the driver is still settling after boot, and
-		// Reader decides once whether a node has GPUs without ever revisiting
-		// it. Falling back to the device nodes keeps collection enabled, and
-		// the cached-failure TTL retries the query on the next poll, so the
-		// node starts reporting again as soon as ixsmi recovers.
+		// A query can fail while the driver is still settling after boot.
+		// Falling back to the device nodes keeps collection enabled immediately,
+		// and the cached-failure TTL retries on the next poll so the node starts
+		// reporting as soon as ixsmi recovers.
 		count := m.deviceNodeCount()
 		if count == 0 {
 			return err
@@ -343,12 +341,16 @@ func (m *IluvatarManager) Init() error {
 	return nil
 }
 
-func (m *IluvatarManager) Close() error {
-	// Cancelled outside the lock: snapshot holds mu for the whole query, so a
-	// hung ixsmi would otherwise keep shutdown waiting for its timeout.
+func (m *IluvatarManager) cancelInFlight() {
 	if m.cancel != nil {
 		m.cancel()
 	}
+}
+
+func (m *IluvatarManager) Close() error {
+	// Cancelled outside the lock: snapshot holds mu for the whole query, so a
+	// hung ixsmi would otherwise keep shutdown waiting for its timeout.
+	m.cancelInFlight()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

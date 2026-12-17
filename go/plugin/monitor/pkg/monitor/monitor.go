@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Peking University and Peking University
+// Changsha Institute for Computing and Digital Economy
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 package monitor
 
 import (
@@ -18,6 +22,7 @@ var log = logrus.WithField("component", "Monitor")
 type Monitor struct {
 	NodeMonitor *NodeMonitor
 	JobMonitor  *JobMonitor
+	gpuBackend  *gpu.Backend
 }
 
 func NewMonitor(config config.MonitorConfig) *Monitor {
@@ -29,6 +34,7 @@ func NewMonitor(config config.MonitorConfig) *Monitor {
 
 	var raplReader *rapl.RAPLReader
 	var ipmiReader *ipmi.IPMIReader
+	var gpuBackend *gpu.Backend
 	var gpuReader *gpu.Reader
 	var sysLoadReader *sysload.SystemLoadReader
 
@@ -37,9 +43,13 @@ func NewMonitor(config config.MonitorConfig) *Monitor {
 	}
 	if config.Enabled.IPMI {
 		ipmiReader = ipmi.NewIPMIReader()
+		if ipmiReader == nil {
+			config.Enabled.IPMI = false
+		}
 	}
 	if config.Enabled.GPU {
-		gpuReader = gpu.NewGPUReader(config.GPUType)
+		gpuBackend = gpu.NewBackend(config.GPUType)
+		gpuReader = gpu.NewReaderFromBackend(gpuBackend)
 	}
 	if config.Enabled.System {
 		sysLoadReader = sysload.NewSystemLoadReader()
@@ -48,6 +58,7 @@ func NewMonitor(config config.MonitorConfig) *Monitor {
 	jobMonitor := &JobMonitor{
 		samplePeriod: duration,
 		config:       &config,
+		gpuBackend:   gpuBackend,
 		jobs:         make(map[uint32]*Job),
 		mutex:        sync.RWMutex{},
 	}
@@ -64,10 +75,30 @@ func NewMonitor(config config.MonitorConfig) *Monitor {
 			stopCh:        make(chan struct{}),
 		},
 		JobMonitor: jobMonitor,
+		gpuBackend: gpuBackend,
 	}
 }
 
 func (sm *Monitor) Close() {
-	sm.NodeMonitor.Close()
-	sm.JobMonitor.Close()
+	if sm.gpuBackend != nil {
+		sm.gpuBackend.Cancel()
+	}
+	if sm.NodeMonitor != nil {
+		sm.NodeMonitor.requestStop()
+	}
+	if sm.JobMonitor != nil {
+		sm.JobMonitor.cancelAll()
+	}
+	if sm.NodeMonitor != nil {
+		sm.NodeMonitor.Close()
+	}
+	if sm.JobMonitor != nil {
+		sm.JobMonitor.Close()
+	}
+	GetSubscriberManagerInstance().Close()
+	if sm.gpuBackend != nil {
+		if err := sm.gpuBackend.Close(); err != nil {
+			log.Errorf("error closing GPU backend: %v", err)
+		}
+	}
 }

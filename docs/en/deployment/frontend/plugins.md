@@ -146,31 +146,26 @@ Access the web UI at `http://<Host IP>:8086` and complete the setup wizard. Reco
 
 ### Configuration
 
-1. **Create plugin configuration file** (e.g., `/etc/crane/monitor.yaml`):
+1. **Create plugin configuration file** (e.g., `/etc/crane/monitor.yaml`, based on `etc/plugins/monitor.yaml`):
 
 ```yaml
-# Cgroup path pattern (%j is replaced with job's cgroup path)
-Cgroup:
-  CPU: "/sys/fs/cgroup/cpuacct/%j/cpuacct.usage"
-  Memory: "/sys/fs/cgroup/memory/%j/memory.usage_in_bytes"
-  ProcList: "/sys/fs/cgroup/memory/%j/cgroup.procs"
-
-# InfluxDB Configuration
-Database:
-  Username: "your_username"
-  Bucket: "your_bucket_name"
-  Org: "your_organization"
-  Token: "your_token"
-  Measurement: "ResourceUsage"
-  Url: "http://localhost:8086"
-
-# Sampling interval in milliseconds
-Interval: 1000
-# Buffer size for batch writes
-BufferSize: 32
+Monitor:
+  SamplePeriod: 5s
+  LogPath: "/var/log/crane/monitor.log"
+  # Supported values: nvidia, iluvatar (case-insensitive)
+  GPUType: "nvidia"
+  Enabled:
+    Job: true
+    Ipmi: true
+    Gpu: true
+    Rapl: true
+    System: true
+    Event: true
+# Configure Cgroup (v1 paths) and Database.Type="influxdb" / Database.Influxdb
+# following etc/plugins/monitor.yaml.
 ```
 
-**Note**: For cgroup v2, update paths accordingly.
+**Note**: For Iluvatar CoreX nodes (`GPUType: "iluvatar"`), `monitor.so` locates `ixsmi` via `PATH` and falls back to `/usr/bin/ixsmi`, `/usr/local/bin/ixsmi`, and `/usr/local/corex/bin/ixsmi`. Cgroup v1 paths are currently required (`cgroup v2` is not implemented yet).
 
 2. **Register plugin in plugin configuration** (`/etc/crane/plugin.yaml`):
 
