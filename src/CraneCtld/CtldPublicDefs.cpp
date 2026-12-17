@@ -962,29 +962,8 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
         primary_step->InitPrimaryStepFromJob(*job);
         primary_step->SetStepId(kPrimaryStepId);
 
-        if (primary_step->type == crane::grpc::Interactive) {
-          const auto& meta = primary_step->ia_meta.value();
-          auto arg = StepInteractiveMeta::StepResAllocArgs{
-              .job_id = primary_step->job_id,
-              .step_id = primary_step->StepId(),
-              .res_allocate_expt{
-                  StepInteractiveMeta::StepResAllocArgs::ResAllocInfo{
-                      .allocated_craned_regex = job->allocated_craneds_regex,
-                      .allocated_craned_ids = job->CranedIds(),
-                      .craned_task_map = primary_step->craned_task_map,
-                      .ntasks_total = static_cast<uint32_t>(
-                          primary_step->task_res_map.size())}}};
-          context->Notify(meta.cb_step_res_allocated, std::move(arg));
-        }
-
         job->SetPrimaryStep(std::move(primary_step));
-        for (const auto& node_id : job->PrimaryStep()->ExecutionNodes()) {
-          context->craned_step_alloc_map[node_id].emplace_back(
-              job->PrimaryStep()->GetStepToD(node_id));
-        }
-
-        // Defer DB persistence to batch after the main loop
-        context->new_primaries.push_back(job->PrimaryStep());
+        context->new_primaries.insert(job->PrimaryStep());
       }
     }
 
@@ -1103,12 +1082,15 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
           kDaemonStepId);
     }
     context->rn_step_raw_ptrs.insert(this);
-    // InteractiveMeta callbacks are moved from job->meta to the
-    // PrimaryStep during InitPrimaryStepFromJob. If PrimaryStep was
-    // created, it handles frontend notification in its own
-    // StepStatusChange before being released. Only early Configuring
-    // failures (before PrimaryStep creation) still have valid callbacks
-    // in job->meta.
+    // A DAEMON can become ready and start cleanup in the same batch.
+    // Keep the unlaunched PRIMARY alive for rollback only.
+    if (auto* primary = job->PrimaryStep();
+        primary && primary->Status() == crane::grpc::Configuring &&
+        context->new_primaries.erase(primary)) {
+      context->rn_step_raw_ptrs.erase(primary);
+      if (primary->ia_meta) job->meta = std::move(*primary->ia_meta);
+      context->step_ptrs.emplace(job->ReleasePrimaryStep());
+    }
     if (job->IsInteractive()) {
       auto& meta = std::get<InteractiveMeta>(job->meta);
       if (meta.cb_step_cancel) {
@@ -1439,6 +1421,23 @@ void CommonStepInCtld::InitPrimaryStepFromJob(JobInCtld& job) {
         absl::ToUnixSeconds(deadline_time));
   }
   *MutableStepToCtld() = std::move(step);
+}
+
+void CommonStepInCtld::PreparePrimaryLaunch(
+    StepStatusChangeContext& context) const {
+  if (ia_meta) {
+    auto arg = StepInteractiveMeta::StepResAllocArgs{
+        .job_id = job_id,
+        .step_id = StepId(),
+        .res_allocate_expt{StepInteractiveMeta::StepResAllocArgs::ResAllocInfo{
+            .allocated_craned_regex = job->allocated_craneds_regex,
+            .allocated_craned_ids = job->CranedIds(),
+            .craned_task_map = craned_task_map,
+            .ntasks_total = static_cast<uint32_t>(task_res_map.size())}}};
+    context.Notify(ia_meta->cb_step_res_allocated, std::move(arg));
+  }
+  for (const auto& node_id : ExecutionNodes())
+    context.craned_step_alloc_map[node_id].emplace_back(GetStepToD(node_id));
 }
 
 bool CommonStepInCtld::IsPrimaryStep() const noexcept {

@@ -1875,7 +1875,19 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     }
     job->SetFieldsByJobToCtld(submission);
     job->account_chain.emplace_back("test-account");
-    job->SetStatus(crane::grpc::Running);
+    if (daemon_status == crane::grpc::Configuring) {
+      job->SetStatus(crane::grpc::Configuring);
+      job->SetCranedIds({"n1"});
+      job->executing_craned_ids = {"n1"};
+      job->ntasks = job->node_num = 1;
+      ResourceInNodeV3 node;
+      node.GetCpuSet().cpu_count = cpu_t{1};
+      ResourceV3 allocation;
+      allocation.AddResourceInNode("n1", node);
+      job->SetAllocatedRes(std::move(allocation));
+    } else {
+      job->SetStatus(crane::grpc::Running);
+    }
     job->SetStartTime(absl::FromUnixSeconds(1000));
     job->SetEndTime(absl::FromUnixSeconds(1000 + time_limit_sec));
     job->SetPrimaryStepStatus(primary_status);
@@ -1890,15 +1902,11 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     g_account_meta_container->UserAddJob(job->Username(), 1);
 
     auto daemon = std::make_unique<DaemonStepInCtld>();
-    daemon->job = job.get();
-    daemon->job_id = job_id;
-    daemon->MutableStepToCtld()->set_job_id(job_id);
-    daemon->SetJobDbId(job_db_id);
-    daemon->type = crane::grpc::Batch;
-    daemon->SetStepType(crane::grpc::DAEMON);
-    daemon->SetStepId(kDaemonStepId);
-    daemon->SetExecutionNodes({"n1"});
-    daemon->SetRunningNodes({"n1"});
+    daemon->InitFromJob(*job);
+    if (daemon_status != crane::grpc::Configuring) {
+      daemon->SetExecutionNodes({"n1"});
+      daemon->SetRunningNodes({"n1"});
+    }
     daemon->SetStatus(daemon_status);
     EXPECT_TRUE(g_embedded_db_client->AppendSteps({daemon.get()}));
     const step_db_id_t daemon_db_id = daemon->StepDbId();
@@ -1944,6 +1952,85 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_EQ(event.dependent_job_id, 901U);
     EXPECT_EQ(event.dependee_job_id, job_id);
     EXPECT_EQ(event.event_time, absl::FromUnixSeconds(end_sec));
+  }
+
+  void CheckPrimaryAdmissionOnDaemonFailure(bool requeue) {
+    ScopedArchiveClient archive;
+    auto& scheduler = *g_job_scheduler;
+    auto& store = static_cast<FailingStore&>(*g_embedded_db_client);
+    const auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
+    auto ready = [&](bool allow_requeue) {
+      auto fixture = InstallRunningJobWithDaemon(
+          scheduler, crane::grpc::Invalid, 0, crane::grpc::Configuring);
+      auto& job = *scheduler.m_running_job_map_.at(fixture.job_id);
+      job.MutableJobToCtld()->set_no_requeue(!allow_requeue);
+      job.requeue_if_failed = allow_requeue;
+      scheduler.m_node_to_jobs_map_["n1"].insert(job.JobId());
+      g_account_meta_container->DoMallocResource_(
+          job.JobId(), job.Username(), job.account_chain, job.qos,
+          job.partition_id,
+          MetaResource{.jobs_count = 1,
+                       .submit_jobs_count = 0,
+                       .wall_time = job.time_limit});
+      scheduler.StepStatusChangeAsync(fixture.job_id, kDaemonStepId, "n1",
+                                      crane::grpc::Running, 0, "", now);
+      return fixture;
+    };
+
+    const auto failed = ready(requeue);
+    const auto live = ready(false);
+    scheduler.StepCompletingAndStatusChangeAsync(
+        failed.job_id, kDaemonStepId, "n1", crane::grpc::Failed,
+        ExitCode::EC_RPC_ERR, "AllocStepsRpcError", now);
+    if (requeue) {
+      store.fail_commit = true;
+      scheduler.CleanJobStatusChangeQueueCb_();
+      scheduler.m_rpc_worker_pool_->wait();
+      ASSERT_EQ(scheduler.m_job_status_change_queue_size_.load(), 4U);
+      EXPECT_EQ(store.GetOutboxStats().value().records, 0U);
+      for (auto id : {failed.job_id, live.job_id}) {
+        auto& job = *scheduler.m_running_job_map_.at(id);
+        EXPECT_EQ(job.PrimaryStep(), nullptr);
+        ASSERT_NE(job.DaemonStep(), nullptr);
+        EXPECT_EQ(job.DaemonStep()->Status(), crane::grpc::Configuring);
+      }
+      scheduler.m_status_retry_after_ = {};
+    }
+    scheduler.CleanJobStatusChangeQueueCb_();
+    scheduler.m_rpc_worker_pool_->wait();
+
+    EXPECT_FALSE(scheduler.m_running_job_map_.contains(failed.job_id));
+    EXPECT_EQ(scheduler.m_pending_job_map_.contains(failed.job_id), requeue);
+    crane::grpc::JobInEmbeddedDb pending;
+    ASSERT_EQ(store.FetchJobDataInDb(0, failed.job_db_id, &pending), requeue);
+    if (requeue) {
+      EXPECT_EQ(pending.runtime_attr().requeue_count(), 1);
+      EXPECT_EQ(pending.runtime_attr().status(), crane::grpc::Pending);
+    }
+    ASSERT_NO_FATAL_FAILURE(archive.capture.Refresh());
+    ASSERT_EQ(archive.capture.jobs.size(), 1U);
+    EXPECT_EQ(archive.capture.jobs.at(failed.job_id).status,
+              crane::grpc::Failed);
+    ASSERT_EQ(archive.capture.steps.size(), 1U);
+    EXPECT_EQ(archive.capture.steps.front().step_id, kDaemonStepId);
+    EmbeddedDbClient::StepDbSnapshot active;
+    ASSERT_TRUE(store.RetrieveStepInfo(&active));
+    EXPECT_FALSE(active.steps.contains(failed.job_id));
+    ASSERT_EQ(active.steps.at(live.job_id).size(), 2U);
+    auto* primary = scheduler.m_running_job_map_.at(live.job_id)->PrimaryStep();
+    ASSERT_NE(primary, nullptr);
+    EXPECT_GT(primary->StepDbId(), 0);
+
+    // The disconnected test node reports a synthetic failure for each
+    // AllocSteps request. Only the surviving primary should receive one.
+    absl::MutexLock lock(&scheduler.m_job_status_change_queue_mtx_);
+    std::vector<job_id_t> allocations;
+    for (const auto& report : scheduler.m_job_status_change_incoming_) {
+      if (report.step_id == kPrimaryStepId &&
+          report.new_status == crane::grpc::Failed)
+        allocations.push_back(report.job_id);
+    }
+    EXPECT_EQ(allocations, (std::vector<job_id_t>{live.job_id}));
   }
 
   void ExerciseCleanJobStatusChangePreservesActualExitTime() {
@@ -2861,6 +2948,15 @@ TEST_F(AccountMetaWallTimeTest,
   EXPECT_NE(multi_node.error().description().find(
                 "Cannot exec in container running on multiple nodes"),
             std::string::npos);
+}
+
+TEST_F(ArrayRequeueCancellationTest, DaemonFailureDiscardsUnlaunchedPrimary) {
+  CheckPrimaryAdmissionOnDaemonFailure(false);
+}
+
+TEST_F(ArrayRequeueCancellationTest,
+       RequeueDiscardsUnlaunchedPrimaryAfterCheckpointRetry) {
+  CheckPrimaryAdmissionOnDaemonFailure(true);
 }
 
 TEST_F(ArrayRequeueCancellationTest,

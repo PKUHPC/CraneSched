@@ -6809,14 +6809,15 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     std::move(release_events).Invoke();
 
     EmbeddedDbClient::TerminalBatch batch;
-    batch.new_primaries = context.new_primaries;
-    const std::unordered_set<StepInCtld*> primary(batch.new_primaries.begin(),
-                                                  batch.new_primaries.end());
+    batch.new_primaries.assign(context.new_primaries.begin(),
+                               context.new_primaries.end());
     for (auto* step : context.rn_step_raw_ptrs)
-      if (!context.step_raw_ptrs.contains(step) && !primary.contains(step))
+      if (!context.step_raw_ptrs.contains(step) &&
+          !context.new_primaries.contains(step))
         batch.active_steps.push_back(step->RuntimeAttr());
     for (auto* step : context.step_raw_ptrs) {
-      if (!primary.contains(step)) batch.steps.push_back(SnapshotStep(*step));
+      if (!context.new_primaries.contains(step))
+        batch.steps.push_back(SnapshotStep(*step));
       if (step->StepType() == crane::grpc::DAEMON &&
           step->job->DaemonStep() == step &&
           !context.job_raw_ptrs.contains(step->job) &&
@@ -6923,6 +6924,15 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       CRANE_ERROR("Terminal batch failed; retaining {} status reports",
                   args.size());
       return;
+    }
+    // Only committed, live primaries may publish a launch. Build the RPCs
+    // while the job still owns the step and dispatch them after unlocking.
+    for (const auto* step : batch.new_primaries) {
+      const auto* primary = step->job->PrimaryStep();
+      if (primary != step || primary->Status() != crane::grpc::Configuring)
+        continue;
+      RegisterMpiEndpoints_(*primary);
+      primary->PreparePrimaryLaunch(context);
     }
     std::vector<JobInCtld*> finished(context.job_raw_ptrs.begin(),
                                      context.job_raw_ptrs.end());
@@ -7096,10 +7106,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
                        static_cast<int64_t>(terminal_step_count));
   sc_span.SetAttribute("running_transition_count",
                        static_cast<int64_t>(running_transition_count));
-  // Standalone crun creates its primary step here, bypassing the pending
-  // common-step scheduler. Both paths must register before AllocSteps so
-  // endpoint announcements can only update a live rendezvous.
-  for (const auto* step : context.new_primaries) RegisterMpiEndpoints_(*step);
   // Fire-and-forget RPCs to craned nodes. Errors are handled via
   // StepCompletingAndStatusChangeAsync which feeds back into the status
   // change queue. No need to block the status change processing thread.

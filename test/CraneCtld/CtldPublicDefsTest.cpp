@@ -2100,7 +2100,48 @@ TEST_F(StepLifecycleTest, DaemonNormalConfigureToRunningCreatesPrimaryStep) {
   EXPECT_EQ(daemon_step->Status(), crane::grpc::JobStatus::Running);
   EXPECT_NE(job.PrimaryStep(), nullptr);
   EXPECT_EQ(job.PrimaryStep()->StepType(), crane::grpc::StepType::PRIMARY);
+  ASSERT_TRUE(context.new_primaries.contains(job.PrimaryStep()));
+  job.PrimaryStep()->PreparePrimaryLaunch(context);
   EXPECT_FALSE(context.craned_step_alloc_map.empty());
+}
+
+TEST_F(StepLifecycleTest, DaemonCleanupBeforeLaunchNotifiesInteractiveJobOnce) {
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Interactive;
+  job.MutableJobToCtld()->mutable_interactive_meta()->set_interactive_type(
+      crane::grpc::Calloc);
+  job.SetJobId(64);
+  job.SetStatus(crane::grpc::Configuring);
+  job.SetPrimaryStepStatus(crane::grpc::Invalid);
+  job.time_limit = absl::Hours(1);
+  SetupJobAllocation(job, {"node-a"});
+  job.SetDaemonStep(MakeDaemonStep(&job, {"node-a"}));
+  auto& meta = job.meta.emplace<Ctld::InteractiveMeta>();
+  meta.interactive_type = crane::grpc::Calloc;
+  int cancelled = 0, completed = 0;
+  meta.cb_step_res_allocated = [](const auto&) {
+    FAIL() << "unexpected allocation";
+  };
+  meta.cb_step_cancel = [&](const auto&) { ++cancelled; };
+  meta.cb_step_completed = [&](const auto&) { ++completed; };
+
+  Ctld::StepStatusChangeContext ctx;
+  std::vector<std::function<void()>> notifications;
+  ctx.deferred_effects = &notifications;
+  auto* daemon = job.DaemonStep();
+  daemon->StepStatusChange(crane::grpc::Running, 0, "", "node-a",
+                           TimestampAt(600), &ctx);
+  ASSERT_NE(job.PrimaryStep(), nullptr);
+  daemon->StepStatusChange(crane::grpc::Failed, ExitCode::EC_RPC_ERR, "",
+                           "node-a", TimestampAt(601), &ctx);
+  EXPECT_EQ(job.PrimaryStep(), nullptr);
+  EXPECT_TRUE(ctx.new_primaries.empty());
+  EXPECT_TRUE(ctx.craned_step_alloc_map.empty());
+  EXPECT_EQ(cancelled, 0);
+  EXPECT_EQ(completed, 0);
+  for (auto& notify : notifications) notify();
+  EXPECT_EQ(cancelled, 1);
+  EXPECT_EQ(completed, 1);
 }
 
 TEST_F(StepLifecycleTest, DaemonAcceptsInternalCtldPrologStatus) {

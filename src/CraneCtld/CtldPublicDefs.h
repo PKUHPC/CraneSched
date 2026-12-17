@@ -669,7 +669,7 @@ struct StepStatusChangeContext {
   // Trace context lookup for RPC worker threads (job_id -> traceparent)
   std::unordered_map<job_id_t, std::string> job_traceparents;
 
-  std::vector<StepInCtld*> new_primaries;
+  std::unordered_set<StepInCtld*> new_primaries;
   std::unordered_map<CranedId, std::string> node_launch_fault_drains;
 };
 
@@ -982,6 +982,7 @@ struct CommonStepInCtld : StepInCtld {
   ~CommonStepInCtld() override = default;
 
   void InitPrimaryStepFromJob(JobInCtld& job);
+  void PreparePrimaryLaunch(StepStatusChangeContext& context) const;
   bool IsPrimaryStep() const noexcept;
   void SetFieldsByStepToCtld(const crane::grpc::StepToCtld& step_to_ctld);
   [[nodiscard]] crane::grpc::StepToD GetStepToD(

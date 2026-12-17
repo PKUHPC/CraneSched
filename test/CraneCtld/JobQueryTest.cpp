@@ -2508,8 +2508,9 @@ TEST_F(InteractiveStepCompletionTest,
   StepStatusChangeContext ready;
   job.DaemonStep()->StepStatusChange(Running, 0, "", "node", {}, &ready);
   ASSERT_NE(job.PrimaryStep(), nullptr);
-  ASSERT_EQ(ready.new_primaries, (std::vector<StepInCtld*>{job.PrimaryStep()}));
+  ASSERT_TRUE(ready.new_primaries.contains(job.PrimaryStep()));
   ASSERT_TRUE(g_embedded_db_client->AppendSteps({job.PrimaryStep()}));
+  job.PrimaryStep()->PreparePrimaryLaunch(ready);
   ASSERT_EQ(ready.craned_step_alloc_map.at("node").size(), 1U);
   const auto& primary_rpc = ready.craned_step_alloc_map.at("node").front();
   EXPECT_EQ(primary_rpc.step_type(), PRIMARY);
