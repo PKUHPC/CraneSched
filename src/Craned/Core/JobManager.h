@@ -23,7 +23,9 @@
 
 #include <grp.h>
 
+#include <atomic>
 #include <future>
+#include <limits>
 
 #include "StepInstance.h"
 #include "crane/AtomicHashMap.h"
@@ -39,12 +41,29 @@ using StepCleanupFutureMap = std::unordered_map<
 using JobCleanupFutureMap =
     std::unordered_map<job_id_t, std::future<CraneErrCode>>;
 
+inline constexpr int64_t kCompletionTimerPending =
+    std::numeric_limits<int64_t>::min();
+
 struct CompletingStepState {
   StepInstance* step = nullptr;
-  std::chrono::steady_clock::time_point completion_started_at{
-      std::chrono::steady_clock::now()};
+  // Steady-clock timestamp (ns) when supervisor completion timeout starts.
+  // kCompletionTimerPending means an async ShutdownSupervisor/TerminateStep RPC
+  // is still queued or in flight.
+  std::shared_ptr<std::atomic<int64_t>> completion_started_at_ns{
+      std::make_shared<std::atomic<int64_t>>(
+          std::chrono::steady_clock::now().time_since_epoch().count())};
   int status_wait_count = 0;
   bool sigkill_sent = false;
+
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+  CompletionStartedAt() const noexcept {
+    if (!completion_started_at_ns) return std::nullopt;
+    const int64_t ns =
+        completion_started_at_ns->load(std::memory_order_acquire);
+    if (ns == kCompletionTimerPending) return std::nullopt;
+    return std::chrono::steady_clock::time_point(
+        std::chrono::steady_clock::duration(ns));
+  }
 };
 
 using StepToD = crane::grpc::StepToD;
@@ -80,7 +99,23 @@ struct JobInD {
   std::unique_ptr<absl::Mutex> step_map_mtx;
   absl::flat_hash_map<step_id_t, std::unique_ptr<StepInstance>> step_map;
 
-  bool is_prolog_run{false};
+  struct PrologSync {
+    enum class State : uint8_t {
+      NotStarted,
+      Running,
+      Succeeded,
+      Failed,
+    };
+    struct PendingStep {
+      step_id_t step_id;
+      std::string traceparent;
+      EnvMap job_env;
+    };
+    absl::Mutex mtx;
+    State state{State::NotStarted};
+    std::vector<PendingStep> waiters;
+  };
+  std::shared_ptr<PrologSync> prolog_sync{std::make_shared<PrologSync>()};
   bool suspended{false};
 
   EnvMap GetJobEnvMap();
@@ -172,9 +207,13 @@ class JobManager {
   // Send Completing + Terminal as two separate status changes.
   // Used for error paths where Craned detects failure and needs to
   // drive both AllNodesCompleting and AllNodesFinished on CraneCtld.
+  // Set is_fallback=true for inferred RPC failures that may still be superseded
+  // by an authoritative Supervisor report; deterministic failures leave it
+  // false so CraneCtld preserves the failure immediately.
   void SendCompletingAndTerminal_(job_id_t job_id, step_id_t step_id,
                                   crane::grpc::JobStatus terminal_status,
                                   uint32_t exit_code, std::string reason,
+                                  bool is_fallback = false,
                                   bool node_launch_fault = false,
                                   std::string node_drain_reason = {});
 
@@ -203,8 +242,9 @@ class JobManager {
   };
 
   struct EvQueueAllocateStepElem {
-    std::unique_ptr<StepInstance> step_inst;
-    bool need_run_prolog;
+    job_id_t job_id;
+    step_id_t step_id;
+    std::string traceparent;
     EnvMap job_env;
     std::promise<CraneErrCode> ok_prom;
   };
@@ -227,6 +267,8 @@ class JobManager {
     crane::grpc::TerminateSource terminate_source{
         crane::grpc::TERMINATE_SOURCE_USER_CANCEL};
     bool mark_as_orphaned{false};
+    bool cancel_recorded{false};
+    absl::flat_hash_set<step_id_t> terminated_steps;
     std::promise<void> terminate_prom;
   };
 
@@ -254,7 +296,7 @@ class JobManager {
 
   void AttachHookWatcher_(RunPrologEpilogArgs* args);
 
-  void LaunchStepMt_(std::unique_ptr<StepInstance> step);
+  void LaunchStepMt_(job_id_t job_id, step_id_t step_id, const EnvMap& job_env);
 
   static constexpr uint32_t kConsecutiveNssFailureDrainThreshold = 2;
   static bool IsNodeNssLookupFailure_(std::string_view reason);
@@ -277,7 +319,8 @@ class JobManager {
       uint32_t exit_code, std::optional<std::string> reason,
       std::optional<crane::grpc::JobStatus> final_status,
       const google::protobuf::Timestamp& timestamp, bool mpi_failure = false,
-      bool node_launch_fault = false, std::string node_drain_reason = {});
+      bool is_fallback = false, bool node_launch_fault = false,
+      std::string node_drain_reason = {});
 
   // Contains all the jobs that are running on this Craned node.
   JobMap m_job_map_;
@@ -292,6 +335,12 @@ class JobManager {
   void EvSigintCb_();
 
   void EvCleanGrpcAllocStepsQueueCb_();
+
+  void DispatchStepInitialization_(job_id_t job_id, step_id_t step_id,
+                                   std::string traceparent, EnvMap job_env);
+  void ReportPrologFailure_(job_id_t job_id, step_id_t step_id);
+  void RecordPreStartCompleting_(StepInstance& step,
+                                 StepInstance::PendingTerminalStatus fallback);
 
   void EvCleanGrpcExecuteStepQueueCb_();
 
@@ -313,8 +362,8 @@ class JobManager {
 
   absl::Mutex m_free_job_step_mtx_;
   std::atomic<uint32_t> m_consecutive_nss_failures_{0};
-  // Step ownership remains in m_job_map_ or in the cleanup caller; this map
-  // only tracks cleanup polling state.
+  // Daemon steps remain owned by job->step_map; non-daemon steps transfer
+  // ownership here while polling until EvCheckSupervisorRunning_ adopts them.
   absl::flat_hash_map<StepKey, CompletingStepState> m_completing_step_retry_map_
       ABSL_GUARDED_BY(m_free_job_step_mtx_);
   using StepCleanupPromise = std::shared_ptr<std::promise<CraneErrCode>>;
@@ -361,7 +410,9 @@ class JobManager {
 
   std::shared_ptr<uvw::async_handle> m_free_steps_async_handle_;
   ConcurrentQueue<FreeStepElem> m_free_steps_queue_;
+  ConcurrentQueue<StepKey> m_step_initialization_finished_queue_;
   void EvCleanFreeStepsQueueCb_();
+  void EvCleanStepInitializationFinishedQueueCb_();
 
   // The function which will be called when SIGINT is triggered.
   std::function<void()> m_sigint_cb_;
