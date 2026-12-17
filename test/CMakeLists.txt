@@ -1,6 +1,7 @@
 set(CRANE_SUPERVISOR_TEST_SUPPORT
     ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor/CranedClient.cpp
     ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor/CforedClient.cpp
+    ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor/CrashLogHandler.cpp
     ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor/SupervisorServer.cpp
 )
 set(CRANE_SUPERVISOR_TEST_LIBS
@@ -22,6 +23,7 @@ add_subdirectory(Misc)
 set(CRANE_UNIT_TEST_TARGETS
     job_query_test
     vault_client_test
+    crash_log_handler_test
     execution_groups_test
     task_manager_test
     job_manager_test

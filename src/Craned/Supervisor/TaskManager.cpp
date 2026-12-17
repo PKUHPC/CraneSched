@@ -44,6 +44,7 @@
 #include "CforedClient.h"
 #include "CgroupManager.h"
 #include "CranedClient.h"
+#include "CrashLogHandler.h"
 #include "SupervisorPublicDefs.h"
 #include "SupervisorServer.h"
 #include "crane/CriClient.h"
@@ -1523,8 +1524,8 @@ bool ProcInstance::SetupCrunFwdAtParent_() {
 void ProcInstance::ResetChildProcSigHandler_() {
   // Recover SIGPIPE default handler in from child processes.
   signal(SIGPIPE, SIG_DFL);
-  // Disable SIGABRT backtrace from child processes.
-  signal(SIGABRT, SIG_DFL);
+  // Reset supervisor crash-log / backtrace handlers in child processes.
+  ResetCrashSignalsToDefault();
   // Reset the following signal handlers to default.
   signal(SIGINT, SIG_DFL);
   signal(SIGTERM, SIG_DFL);

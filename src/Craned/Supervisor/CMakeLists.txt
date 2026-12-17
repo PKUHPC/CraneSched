@@ -3,6 +3,8 @@ add_executable(csupervisor
         CranedClient.h
         CforedClient.cpp
         CforedClient.h
+        CrashLogHandler.cpp
+        CrashLogHandler.h
         SupervisorServer.h
         SupervisorServer.cpp
         Supervisor.cpp
