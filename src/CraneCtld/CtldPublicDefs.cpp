@@ -2111,6 +2111,16 @@ void JobInCtld::SetSuspendTime(absl::Time const& val) {
   }
 }
 
+void JobInCtld::SetAccumulatedSuspendedDuration(absl::Duration val) {
+  if (val < absl::ZeroDuration()) val = absl::ZeroDuration();
+  accumulated_suspended_duration = val;
+  int64_t secs = absl::ToInt64Seconds(val);
+  int32_t nanos =
+      static_cast<int32_t>(absl::ToInt64Nanoseconds(val - absl::Seconds(secs)));
+  runtime_attr.mutable_accumulated_suspended_duration()->set_seconds(secs);
+  runtime_attr.mutable_accumulated_suspended_duration()->set_nanos(nanos);
+}
+
 void JobInCtld::SetActualLicenses(
     std::unordered_map<LicenseId, uint32_t>&& actual_licenses) {
   auto* mutable_map = runtime_attr.mutable_actual_licenses();
@@ -2300,6 +2310,9 @@ void JobInCtld::ResetForRequeue() {
   suspend_time = absl::InfinitePast();
   runtime_attr.clear_last_step_end_time();
   last_step_end_time = absl::InfinitePast();
+  runtime_attr.clear_accumulated_suspended_duration();
+  accumulated_suspended_duration = absl::ZeroDuration();
+  legacy_time_constraints_need_resync = false;
 }
 
 bool JobInCtld::ArrayMaterializationComplete() const {
@@ -2612,6 +2625,28 @@ void JobInCtld::SetFieldsByRuntimeAttrOfJob(
   } else {
     last_step_end_time = absl::InfinitePast();
   }
+
+  if (runtime_attr.has_accumulated_suspended_duration()) {
+    const auto& dur = runtime_attr.accumulated_suspended_duration();
+    absl::Duration parsed =
+        absl::Seconds(dur.seconds()) + absl::Nanoseconds(dur.nanos());
+    accumulated_suspended_duration =
+        parsed > absl::ZeroDuration() ? parsed : absl::ZeroDuration();
+  } else {
+    // Recover a lower bound for prior suspension time from legacy records
+    // before any deadline-clipped write overwrites end_time.
+    absl::Duration inferred = absl::ZeroDuration();
+    if (start_time > absl::UnixEpoch() && end_time > absl::UnixEpoch()) {
+      inferred = end_time - (start_time + time_limit);
+      if (inferred < absl::ZeroDuration()) inferred = absl::ZeroDuration();
+    }
+    accumulated_suspended_duration = inferred;
+  }
+  // A recovered running/suspended job may have had an unacknowledged
+  // time-constraint update (or a pre-upgrade clipped node limit) before
+  // restart, so force a full constraint sync on its next edit.
+  legacy_time_constraints_need_resync =
+      (status != crane::grpc::JobStatus::Pending);
 }
 
 void JobInCtld::SetFieldsOfJobInfo(crane::grpc::JobInfo* job_info) const {

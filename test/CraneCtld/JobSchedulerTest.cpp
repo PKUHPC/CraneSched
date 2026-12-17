@@ -2,6 +2,7 @@
 // Changsha Institute for Computing and Digital Economy
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include "JobScheduler.h"
 #include "Node/CranedMetaContainer.h"
 #include "RpcService/CranedKeeper.h"
+#include "crane/Logger.h"
 
 namespace {
 struct ArchivedJobRecord {
@@ -1669,6 +1671,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       loop_->run();
     }
     g_job_scheduler.reset();
+    g_thread_pool.reset();
     g_account_meta_container.reset();
     g_embedded_db_client.reset();
     if (!db_dir_.empty()) std::filesystem::remove_all(db_dir_);
@@ -2057,5 +2060,511 @@ TEST_F(ArrayRequeueCancellationTest,
 TEST_F(ArrayRequeueCancellationTest,
        OnlineFinalizationUsesLatestConfirmedStepExit) {
   ExerciseOnlineFinalizationUsesLatestConfirmedStepExit();
+}
+
+class RunningDeadlineUpdateTest : public ::testing::Test {
+ protected:
+  class FakeCranedService final : public crane::grpc::Craned::Service {
+   public:
+    grpc::Status ChangeJobTimeConstraint(
+        grpc::ServerContext*,
+        const crane::grpc::ChangeJobTimeConstraintRequest* request,
+        crane::grpc::ChangeJobTimeConstraintReply* reply) override {
+      absl::MutexLock lock(&mu_);
+      requests_.push_back(*request);
+      if (fail_next_change_) {
+        fail_next_change_ = false;
+        reply->set_ok(false);
+        return grpc::Status::OK;
+      }
+      reply->set_ok(true);
+      return grpc::Status::OK;
+    }
+
+    grpc::Status ResumeJobs(grpc::ServerContext*,
+                            const crane::grpc::ResumeJobsRequest*,
+                            crane::grpc::ResumeJobsReply* reply) override {
+      reply->set_ok(true);
+      return grpc::Status::OK;
+    }
+
+    void FailNextChange() {
+      absl::MutexLock lock(&mu_);
+      fail_next_change_ = true;
+    }
+
+    std::vector<crane::grpc::ChangeJobTimeConstraintRequest> Requests() const {
+      absl::MutexLock lock(&mu_);
+      return requests_;
+    }
+
+    void ClearRequests() {
+      absl::MutexLock lock(&mu_);
+      requests_.clear();
+    }
+
+   private:
+    mutable absl::Mutex mu_;
+    bool fail_next_change_{false};
+    std::vector<crane::grpc::ChangeJobTimeConstraintRequest> requests_;
+  };
+
+  void SetUp() override {
+    char path[] = "/tmp/crane-running-deadline-XXXXXX";
+    ASSERT_NE(::mkdtemp(path), nullptr);
+    tmp_dir_ = path;
+
+    old_logger_ = spdlog::default_logger();
+    old_debug_level_ = g_config.CraneCtldDebugLevel;
+    old_log_to_console_ = g_config.CtldConf.LogToConsole;
+    g_config.CraneCtldDebugLevel = "info";
+    g_config.CtldConf.LogToConsole = false;
+    InitLogger(spdlog::level::info, (tmp_dir_ / "test.log").string(), false,
+               1024 * 1024, 1);
+
+    g_embedded_db_client = std::make_unique<RocksDbEmbeddedStore>();
+    ASSERT_TRUE(g_embedded_db_client->Init((tmp_dir_ / "jobs").string()));
+    g_meta_container = std::make_unique<CranedMetaContainer>();
+    g_account_meta_container = std::make_unique<AccountMetaContainer>();
+    g_thread_pool = std::make_unique<BS::thread_pool>(2);
+    g_job_scheduler = std::make_unique<JobScheduler>();
+
+    const std::string endpoint = "unix:" + (tmp_dir_ / "craned.sock").string();
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials());
+    builder.RegisterService(&fake_craned_);
+    server_ = builder.BuildAndStart();
+    ASSERT_NE(server_, nullptr);
+
+    g_craned_keeper = std::make_unique<CranedKeeper>(1);
+    auto stub = std::make_shared<CranedStub>(g_craned_keeper.get());
+    stub->m_craned_id_ = "n1";
+    stub->m_channel_ =
+        grpc::CreateChannel(endpoint, grpc::InsecureChannelCredentials());
+    stub->m_stub_ = crane::grpc::Craned::NewStub(stub->m_channel_);
+    stub->m_disconnected_.store(false, std::memory_order_release);
+    stub->m_registered_.store(true, std::memory_order_release);
+    {
+      util::lock_guard lock(g_craned_keeper->m_connect_craned_mtx_);
+      g_craned_keeper->m_connected_craned_id_stub_map_.emplace("n1", stub);
+    }
+  }
+
+  void TearDown() override {
+    if (g_craned_keeper) {
+      g_craned_keeper->Shutdown();
+      g_craned_keeper.reset();
+    }
+    if (server_) {
+      server_->Shutdown();
+      server_.reset();
+    }
+    g_job_scheduler.reset();
+    g_thread_pool.reset();
+    g_account_meta_container.reset();
+    g_meta_container.reset();
+    g_embedded_db_client.reset();
+    g_runtime_status.conn_logger.reset();
+    spdlog::shutdown();
+    spdlog::set_default_logger(std::move(old_logger_));
+    g_config.CraneCtldDebugLevel = old_debug_level_;
+    g_config.CtldConf.LogToConsole = old_log_to_console_;
+    if (!tmp_dir_.empty()) std::filesystem::remove_all(tmp_dir_);
+  }
+
+  JobInCtld* InstallRunningJob(absl::Time start_time, int64_t time_limit_sec,
+                               std::optional<absl::Time> deadline_time) {
+    auto job = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld submission;
+    submission.set_uid(1001);
+    submission.set_type(crane::grpc::Batch);
+    submission.set_account("acct1");
+    submission.set_qos("normal");
+    submission.set_partition_name("batch");
+    submission.mutable_time_limit()->set_seconds(time_limit_sec);
+    if (deadline_time) {
+      submission.mutable_deadline_time()->set_seconds(
+          absl::ToUnixSeconds(*deadline_time));
+    }
+    job->SetFieldsByJobToCtld(submission);
+    job->SetUsername("u1");
+    job->account = "acct1";
+    job->account_chain = {"acct1", "root"};
+    job->qos = "normal";
+    job->partition_id = "batch";
+    job->SetStatus(crane::grpc::Running);
+    job->SetStartTime(start_time);
+    absl::Time end_time = start_time + absl::Seconds(time_limit_sec);
+    if (deadline_time) end_time = std::min(end_time, *deadline_time);
+    job->SetEndTime(end_time);
+    job->SetCranedIds({"n1"});
+    job->executing_craned_ids = {"n1"};
+    EXPECT_TRUE(
+        g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+    auto* raw = job.get();
+    g_job_scheduler->m_running_job_map_.emplace(raw->JobId(), std::move(job));
+    return raw;
+  }
+
+  JobInCtld* ReloadRunningJobFromDb(job_id_t job_id, job_db_id_t job_db_id) {
+    crane::grpc::JobInEmbeddedDb persisted;
+    EXPECT_TRUE(
+        g_embedded_db_client->FetchJobDataInDb(0, job_db_id, &persisted));
+    EXPECT_TRUE(persisted.runtime_attr().has_accumulated_suspended_duration());
+    auto reloaded = std::make_unique<JobInCtld>();
+    reloaded->SetFieldsByJobToCtld(persisted.job_to_ctld());
+    reloaded->SetFieldsByRuntimeAttrOfJob(persisted.runtime_attr());
+    reloaded->account_chain = {"acct1", "root"};
+    auto* raw = reloaded.get();
+    g_job_scheduler->m_running_job_map_[job_id] = std::move(reloaded);
+    return raw;
+  }
+
+  std::filesystem::path tmp_dir_;
+  std::shared_ptr<spdlog::logger> old_logger_;
+  std::string old_debug_level_;
+  bool old_log_to_console_{false};
+  FakeCranedService fake_craned_;
+  std::unique_ptr<grpc::Server> server_;
+};
+
+TEST_F(RunningDeadlineUpdateTest,
+       RunningTimeConstraintUpdatesKeepTimeLimitAndDeadlineIndependent) {
+  const absl::Time start =
+      absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+  JobInCtld* job = InstallRunningJob(start, 30, std::nullopt);
+  const int64_t new_deadline_sec = absl::ToUnixSeconds(start) + 11;
+
+  // Deadline-only update must not send a truncated time_limit to nodes.
+  auto err = g_job_scheduler->ChangeJobTimeConstraint(
+      job->JobId(), std::nullopt, new_deadline_sec);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
+  EXPECT_EQ(job->time_limit, absl::Seconds(30));
+  EXPECT_EQ(job->deadline_time, absl::FromUnixSeconds(new_deadline_sec));
+  EXPECT_EQ(job->EndTime(), absl::FromUnixSeconds(new_deadline_sec));
+
+  // Extending the deadline within the original 30s limit keeps time_limit.
+  const int64_t extended_deadline_sec = absl::ToUnixSeconds(start) + 22;
+  err = g_job_scheduler->ChangeJobTimeConstraint(job->JobId(), std::nullopt,
+                                                 extended_deadline_sec);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
+  EXPECT_EQ(job->EndTime(), absl::FromUnixSeconds(extended_deadline_sec));
+
+  // Time-limit-only update with a tighter deadline must send the full limit.
+  err =
+      g_job_scheduler->ChangeJobTimeConstraint(job->JobId(), 60, std::nullopt);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
+  EXPECT_EQ(job->time_limit, absl::Seconds(60));
+  EXPECT_EQ(job->deadline_time, absl::FromUnixSeconds(extended_deadline_sec));
+  EXPECT_EQ(job->EndTime(), absl::FromUnixSeconds(extended_deadline_sec));
+
+  const auto requests = fake_craned_.Requests();
+  ASSERT_EQ(requests.size(), 3U);
+  EXPECT_FALSE(requests[0].has_time_limit_seconds());
+  ASSERT_TRUE(requests[0].has_deadline_time());
+  EXPECT_EQ(requests[0].deadline_time(), new_deadline_sec);
+
+  EXPECT_FALSE(requests[1].has_time_limit_seconds());
+  ASSERT_TRUE(requests[1].has_deadline_time());
+  EXPECT_EQ(requests[1].deadline_time(), extended_deadline_sec);
+
+  ASSERT_TRUE(requests[2].has_time_limit_seconds());
+  EXPECT_EQ(requests[2].time_limit_seconds(), 60);
+  EXPECT_FALSE(requests[2].has_deadline_time());
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       ExtendingDeadlineAfterResumePreservesSuspendedDurationAndChecksResv) {
+  auto saved_nodes = std::move(g_config.Nodes);
+  auto saved_node_order = std::move(g_config.NodeOrder);
+  auto saved_aliases = std::move(g_config.CranedIdByAlias);
+  auto saved_parts = std::move(g_config.Partitions);
+  auto saved_part_order = std::move(g_config.PartitionOrder);
+  struct RestoreConfig {
+    decltype(saved_nodes)& nodes;
+    decltype(saved_node_order)& order;
+    decltype(saved_aliases)& aliases;
+    decltype(saved_parts)& parts;
+    decltype(saved_part_order)& part_order;
+    ~RestoreConfig() {
+      g_config.Nodes = std::move(nodes);
+      g_config.NodeOrder = std::move(order);
+      g_config.CranedIdByAlias = std::move(aliases);
+      g_config.Partitions = std::move(parts);
+      g_config.PartitionOrder = std::move(part_order);
+    }
+  } restore{saved_nodes, saved_node_order, saved_aliases, saved_parts,
+            saved_part_order};
+
+  auto node = std::make_shared<Config::Node>();
+  node->cpu = 4;
+  node->memory_bytes = 8192;
+  g_config.Nodes = {{"n1", node}};
+  g_config.NodeOrder = {"n1"};
+  g_config.CranedIdByAlias = {{"n1", "n1"}};
+  g_config.Partitions.clear();
+  g_config.Partitions["batch"].nodes.emplace("n1");
+  g_config.PartitionOrder = {"batch"};
+  g_meta_container->InitFromConfig(g_config);
+  g_meta_container->CranedUp("n1", {});
+
+  const absl::Time start =
+      absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+  const absl::Time initial_deadline = start + absl::Seconds(20);
+  JobInCtld* job = InstallRunningJob(start, 30, initial_deadline);
+  ResourceV3 allocation;
+  allocation.AddResourceInNode(
+      "n1", g_meta_container->GetCranedMetaPtr("n1")->res_total);
+  job->SetAllocatedRes(std::move(allocation));
+  job->SetStatus(crane::grpc::Suspended);
+  job->SetSuspendTime(absl::Now() - absl::Seconds(8));
+
+  // Exercise the production resume entry point so
+  // accumulated_suspended_duration is written through the real resume path
+  // rather than seeded directly.
+  const auto resume_results =
+      g_job_scheduler->ResumeSuspendedJobs({job->JobId()});
+  ASSERT_EQ(resume_results.size(), 1U);
+  ASSERT_EQ(resume_results[0].code(), CraneErrCode::SUCCESS)
+      << resume_results[0].DebugString();
+  EXPECT_GE(job->AccumulatedSuspendedDuration(), absl::Seconds(8));
+  EXPECT_LE(job->AccumulatedSuspendedDuration(), absl::Seconds(10));
+  const absl::Duration suspended = job->AccumulatedSuspendedDuration();
+  fake_craned_.ClearRequests();
+
+  // Verify RuntimeAttr round-trip preserves accumulated_suspended_duration and
+  // arms full constraint resync for recovered running jobs.
+  JobInCtld recovered;
+  recovered.SetFieldsByJobToCtld(job->JobToCtld());
+  recovered.SetFieldsByRuntimeAttrOfJob(job->RuntimeAttr());
+  EXPECT_EQ(recovered.AccumulatedSuspendedDuration(), suspended);
+  EXPECT_TRUE(recovered.NeedsLegacyTimeConstraintResync());
+
+  // Place a future reservation on n1 starting at start + 35s (after
+  // un-suspended start + 30s, but before the node's resumed time_limit endpoint
+  // start + 30s + suspended).
+  ResvMeta resv;
+  resv.name = "future-resv";
+  resv.creation_order = 1;
+  resv.start_time = start + absl::Seconds(35);
+  resv.end_time = start + absl::Seconds(60);
+  resv.flex = false;
+  resv.craned_ids.insert("n1");
+  {
+    auto n = g_meta_container->GetCranedMetaPtr("n1");
+    resv.res_total.AddResourceInNode("n1", n->res_total);
+    n->resv_in_node_map.emplace(resv.name,
+                                std::make_pair(resv.start_time, resv.end_time));
+  }
+  resv.res_avail = resv.res_total;
+  g_meta_container->GetResvMetaMapExclusivePtr()->emplace(resv.name,
+                                                          std::move(resv));
+
+  // Extending deadline to start + 50s would let the node run until
+  // start + 30s + suspended, overlapping future-resv at start + 35s; reject.
+  auto err = g_job_scheduler->ChangeJobTimeConstraint(
+      job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 50);
+  EXPECT_NE(err.code(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(job->EndTime(), initial_deadline);
+  EXPECT_TRUE(fake_craned_.Requests().empty());
+
+  // Removing the reservation allows extending deadline to start + 50s, and
+  // controller EndTime aligns with the node's resumed target.
+  g_meta_container->GetResvMetaMapExclusivePtr()->erase("future-resv");
+  g_meta_container->GetCranedMetaPtr("n1")->resv_in_node_map.erase(
+      "future-resv");
+
+  err = g_job_scheduler->ChangeJobTimeConstraint(
+      job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 50);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
+  EXPECT_EQ(job->EndTime(), absl::FromUnixSeconds(absl::ToUnixSeconds(
+                                start + absl::Seconds(30) + suspended)));
+
+  const auto requests = fake_craned_.Requests();
+  ASSERT_EQ(requests.size(), 1U);
+  EXPECT_FALSE(requests[0].has_time_limit_seconds());
+  ASSERT_TRUE(requests[0].has_deadline_time());
+  EXPECT_EQ(requests[0].deadline_time(), absl::ToUnixSeconds(start) + 50);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       LegacyRecoveredJobPersistsInferredSuspensionAndResyncsConstraints) {
+  auto saved_nodes = std::move(g_config.Nodes);
+  auto saved_node_order = std::move(g_config.NodeOrder);
+  auto saved_aliases = std::move(g_config.CranedIdByAlias);
+  auto saved_parts = std::move(g_config.Partitions);
+  auto saved_part_order = std::move(g_config.PartitionOrder);
+  struct RestoreConfig {
+    decltype(saved_nodes)& nodes;
+    decltype(saved_node_order)& order;
+    decltype(saved_aliases)& aliases;
+    decltype(saved_parts)& parts;
+    decltype(saved_part_order)& part_order;
+    ~RestoreConfig() {
+      g_config.Nodes = std::move(nodes);
+      g_config.NodeOrder = std::move(order);
+      g_config.CranedIdByAlias = std::move(aliases);
+      g_config.Partitions = std::move(parts);
+      g_config.PartitionOrder = std::move(part_order);
+    }
+  } restore{saved_nodes, saved_node_order, saved_aliases, saved_parts,
+            saved_part_order};
+
+  auto node = std::make_shared<Config::Node>();
+  node->cpu = 4;
+  node->memory_bytes = 8192;
+  g_config.Nodes = {{"n1", node}};
+  g_config.NodeOrder = {"n1"};
+  g_config.CranedIdByAlias = {{"n1", "n1"}};
+  g_config.Partitions.clear();
+  g_config.Partitions["batch"].nodes.emplace("n1");
+  g_config.PartitionOrder = {"batch"};
+  g_meta_container->InitFromConfig(g_config);
+  g_meta_container->CranedUp("n1", {});
+
+  const absl::Time start =
+      absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+
+  // Build a legacy persisted RuntimeAttr without accumulated_suspended_duration
+  // representing a 30s job with 8s already suspended (end_time = start + 38s).
+  JobInCtld* job = InstallRunningJob(start, 30, std::nullopt);
+  ResourceV3 allocation;
+  allocation.AddResourceInNode(
+      "n1", g_meta_container->GetCranedMetaPtr("n1")->res_total);
+  job->SetAllocatedRes(std::move(allocation));
+  crane::grpc::RuntimeAttrOfJob legacy_attr = job->RuntimeAttr();
+  legacy_attr.mutable_end_time()->set_seconds(absl::ToUnixSeconds(start) + 38);
+  legacy_attr.clear_accumulated_suspended_duration();
+  job->executing_craned_ids.clear();
+  job->SetFieldsByRuntimeAttrOfJob(legacy_attr);
+  job->executing_craned_ids = {"n1"};
+  ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+      0, job->JobDbId(), job->RuntimeAttr()));
+  EXPECT_EQ(job->AccumulatedSuspendedDuration(), absl::Seconds(8));
+  EXPECT_TRUE(job->NeedsLegacyTimeConstraintResync());
+
+  // 1. First post-upgrade edit shortens deadline to start + 20s. Even when
+  //    node RPC fails on the first attempt, inferred suspension (8s) is
+  //    persisted before the clipped end_time write, and legacy resync stays
+  //    armed until a node synchronization succeeds.
+  fake_craned_.FailNextChange();
+  auto err = g_job_scheduler->ChangeJobTimeConstraint(
+      job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 20);
+  EXPECT_NE(err.code(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(job->EndTime(), start + absl::Seconds(20));
+  EXPECT_TRUE(job->NeedsLegacyTimeConstraintResync());
+  {
+    const auto failed_reqs = fake_craned_.Requests();
+    ASSERT_FALSE(failed_reqs.empty());
+    ASSERT_TRUE(failed_reqs.front().has_time_limit_seconds());
+    EXPECT_EQ(failed_reqs.front().time_limit_seconds(), 38);
+    fake_craned_.ClearRequests();
+  }
+
+  crane::grpc::JobInEmbeddedDb persisted;
+  ASSERT_TRUE(
+      g_embedded_db_client->FetchJobDataInDb(0, job->JobDbId(), &persisted));
+  ASSERT_TRUE(persisted.runtime_attr().has_accumulated_suspended_duration());
+  EXPECT_EQ(persisted.runtime_attr().accumulated_suspended_duration().seconds(),
+            8);
+  EXPECT_EQ(persisted.runtime_attr().end_time().seconds(),
+            absl::ToUnixSeconds(start) + 20);
+
+  // 2. Retrying a deadline-only extension to start + 25s succeeds and resends
+  //    both the unclipped time_limit (30 + 8 = 38s) and the new deadline so a
+  //    legacy supervisor does not keep an old clipped node limit.
+  err = g_job_scheduler->ChangeJobTimeConstraint(
+      job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 25);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
+  EXPECT_FALSE(job->NeedsLegacyTimeConstraintResync());
+
+  // 3. A subsequent deadline-only edit to start + 28s omits time_limit_seconds.
+  err = g_job_scheduler->ChangeJobTimeConstraint(
+      job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 28);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
+
+  const auto requests = fake_craned_.Requests();
+  ASSERT_EQ(requests.size(), 2U);
+  // First successful sync after recovery carries both time_limit=38 and
+  // deadline.
+  ASSERT_TRUE(requests[0].has_time_limit_seconds());
+  EXPECT_EQ(requests[0].time_limit_seconds(), 38);
+  ASSERT_TRUE(requests[0].has_deadline_time());
+  EXPECT_EQ(requests[0].deadline_time(), absl::ToUnixSeconds(start) + 25);
+  // Subsequent deadline-only edit omits time_limit_seconds.
+  EXPECT_FALSE(requests[1].has_time_limit_seconds());
+  ASSERT_TRUE(requests[1].has_deadline_time());
+  EXPECT_EQ(requests[1].deadline_time(), absl::ToUnixSeconds(start) + 28);
+
+  // 4. Extending deadline to start + 50s after the earlier clipped write must
+  //    still preserve the 8s suspension and reject overlap with a reservation
+  //    at start + 35s.
+  ResvMeta resv;
+  resv.name = "future-resv-legacy";
+  resv.creation_order = 2;
+  resv.start_time = start + absl::Seconds(35);
+  resv.end_time = start + absl::Seconds(60);
+  resv.flex = false;
+  resv.craned_ids.insert("n1");
+  {
+    auto n = g_meta_container->GetCranedMetaPtr("n1");
+    resv.res_total.AddResourceInNode("n1", n->res_total);
+    n->resv_in_node_map.emplace(resv.name,
+                                std::make_pair(resv.start_time, resv.end_time));
+  }
+  resv.res_avail = resv.res_total;
+  g_meta_container->GetResvMetaMapExclusivePtr()->emplace(resv.name,
+                                                          std::move(resv));
+
+  err = g_job_scheduler->ChangeJobTimeConstraint(
+      job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 50);
+  EXPECT_NE(err.code(), CraneErrCode::SUCCESS);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       ResendsUnacknowledgedTimeLimitOnSubsequentDeadlineEdit) {
+  const absl::Time start = absl::Now() - absl::Seconds(5);
+  JobInCtld* job = InstallRunningJob(start, 30, std::nullopt);
+  const job_id_t job_id = job->JobId();
+  const job_db_id_t job_db_id = job->JobDbId();
+  EXPECT_FALSE(job->NeedsLegacyTimeConstraintResync());
+
+  // 1. Time-limit increase commits on the controller, but the node RPC fails.
+  fake_craned_.FailNextChange();
+  auto err = g_job_scheduler->ChangeJobTimeConstraint(job_id, 60, std::nullopt);
+  EXPECT_NE(err.code(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(job->time_limit, absl::Seconds(60));
+  EXPECT_TRUE(job->NeedsLegacyTimeConstraintResync());
+  fake_craned_.ClearRequests();
+
+  // 2. Simulate a cranectld restart by reloading the job from its persisted
+  //    checkpoint before the next edit. Even though the checkpoint already
+  //    carries accumulated_suspended_duration, recovery must keep the running
+  //    job armed for a full sync so the unacknowledged 60s limit is not lost.
+  job = ReloadRunningJobFromDb(job_id, job_db_id);
+  ASSERT_EQ(job->time_limit, absl::Seconds(60));
+  EXPECT_TRUE(job->NeedsLegacyTimeConstraintResync());
+
+  // 3. A subsequent deadline-only edit resends both the unacknowledged 60s
+  //    time limit and the new deadline, then clears pending resync on success.
+  err = g_job_scheduler->ChangeJobTimeConstraint(
+      job_id, std::nullopt, absl::ToUnixSeconds(start) + 50);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
+  EXPECT_FALSE(job->NeedsLegacyTimeConstraintResync());
+
+  // 4. Once acknowledged, a later deadline-only edit omits time_limit_seconds.
+  err = g_job_scheduler->ChangeJobTimeConstraint(
+      job_id, std::nullopt, absl::ToUnixSeconds(start) + 55);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
+
+  const auto requests = fake_craned_.Requests();
+  ASSERT_EQ(requests.size(), 2U);
+  ASSERT_TRUE(requests[0].has_time_limit_seconds());
+  EXPECT_EQ(requests[0].time_limit_seconds(), 60);
+  ASSERT_TRUE(requests[0].has_deadline_time());
+  EXPECT_EQ(requests[0].deadline_time(), absl::ToUnixSeconds(start) + 50);
+  EXPECT_FALSE(requests[1].has_time_limit_seconds());
+  ASSERT_TRUE(requests[1].has_deadline_time());
+  EXPECT_EQ(requests[1].deadline_time(), absl::ToUnixSeconds(start) + 55);
 }
 }  // namespace Ctld

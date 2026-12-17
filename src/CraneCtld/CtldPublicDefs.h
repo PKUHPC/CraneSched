@@ -1175,6 +1175,15 @@ struct JobInCtld {
   // Persisted to the database via RuntimeAttr.
   absl::Time suspend_time{absl::InfinitePast()};
   absl::Time last_step_end_time{absl::InfinitePast()};
+  // Cumulative duration spent suspended across prior resume cycles, preserved
+  // independently of any deadline-clipped end_time.
+  absl::Duration accumulated_suspended_duration{absl::ZeroDuration()};
+  // True when a running/suspended job may have diverged from node-side time
+  // constraints (e.g., after an unacknowledged time-constraint RPC failure,
+  // controller restart recovery, or recovery from a legacy pre-upgrade
+  // RuntimeAttr where node-side time_limit may have been clipped). Forces the
+  // next edit to resend both authoritative constraints until acknowledged.
+  bool legacy_time_constraints_need_resync{false};
 
   bool array_parent_started{false};
 
@@ -1281,6 +1290,20 @@ struct JobInCtld {
 
   void SetSuspendTime(absl::Time const& val);
   absl::Time const& SuspendTime() const { return suspend_time; }
+
+  void SetAccumulatedSuspendedDuration(absl::Duration val);
+  absl::Duration AccumulatedSuspendedDuration() const {
+    return accumulated_suspended_duration;
+  }
+  bool NeedsLegacyTimeConstraintResync() const {
+    return legacy_time_constraints_need_resync;
+  }
+  void MarkLegacyTimeConstraintResync() {
+    legacy_time_constraints_need_resync = true;
+  }
+  void ClearLegacyTimeConstraintResync() {
+    legacy_time_constraints_need_resync = false;
+  }
 
   void SetActualLicenses(
       std::unordered_map<LicenseId, uint32_t>&& actual_licenses);

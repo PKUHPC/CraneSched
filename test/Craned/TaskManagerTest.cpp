@@ -909,10 +909,40 @@ class SuspendTimerTest : public ::testing::Test {
     ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
     ASSERT_EQ(future.get(), CraneErrCode::SUCCESS);
   }
+  std::pair<std::future_status, CraneErrCode> ApplyWithStaleLoopClock(
+      std::optional<int64_t> limit, std::optional<int64_t> deadline) {
+    // Stall the libuv event-loop thread itself before re-arming the timer so
+    // the cached uv_now() clock is guaranteed stale unless AddTerminationTimer_
+    // calls m_uvw_loop_->update().
+    TaskManager::ChangeStepTimeConstraintQueueElem elem{
+        .time_limit = limit,
+        .deadline_time = deadline,
+    };
+    auto fut = elem.ok_prom.get_future();
+    manager_->m_step_time_constraint_change_queue_.enqueue(std::move(elem));
+
+    auto stall = manager_->m_uvw_loop_->resource<uvw::async_handle>();
+    stall->on<uvw::async_event>(
+        [mgr = manager_.get()](const uvw::async_event&,
+                               uvw::async_handle& handle) {
+          std::this_thread::sleep_for(200ms);
+          mgr->EvCleanChangeStepTimeConstraintQueueCb_();
+          handle.close();
+        });
+    stall->send();
+
+    const auto wait_res = fut.wait_for(3s);
+    const CraneErrCode code = wait_res == std::future_status::ready
+                                  ? fut.get()
+                                  : CraneErrCode::ERR_RPC_FAILURE;
+    return {wait_res, code};
+  }
   bool HasTimer() const {
     return manager_->m_step_.termination_timer != nullptr;
   }
   const StepToSupv& Spec() const { return manager_->m_step_.GetStep(); }
+  StepToSupv& MutableSpec() { return manager_->m_step_.GetMutableStep(); }
+  StepInstance& Step() { return manager_->m_step_; }
   std::unique_ptr<TaskManager> manager_;
   StepToSupv old_spec_;
   decltype(g_config.JobLifecycleHook) old_hooks_;
@@ -939,6 +969,327 @@ TEST_F(SuspendTimerTest, AbortedRequestCannotDisableTimerWhenItArrivesLate) {
   EXPECT_TRUE(HasTimer());
   Change(std::nullopt, std::nullopt, true, "next-attempt");
   EXPECT_FALSE(HasTimer());
+}
+
+TEST_F(SuspendTimerTest,
+       AddingRunningDeadlinePreservesTimeLimitAndFiresOnTime) {
+  struct ObservedTermination {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool fired{false};
+    TaskFinalizeCause cause{TaskFinalizeCause::NORMAL};
+    absl::Time observed_at{absl::InfinitePast()};
+  };
+
+  class RecordingTask final : public ResidualTask {
+   public:
+    RecordingTask(StepInstance* step, ObservedTermination* obs)
+        : ResidualTask(step, 0), obs_(obs) {}
+    CraneErrCode Kill(int signal_num) override {
+      if (signal_num == SIGTERM) {
+        std::lock_guard lock(obs_->mu);
+        if (!obs_->fired) {
+          obs_->fired = true;
+          obs_->cause = GetFinalInfo()->cause;
+          obs_->observed_at = absl::Now();
+          obs_->cv.notify_all();
+        }
+      }
+      return ResidualTask::Kill(signal_num);
+    }
+
+   private:
+    ObservedTermination* obs_;
+  };
+
+  class AcceptTerminationService final : public crane::grpc::Craned::Service {
+   public:
+    struct StatusReport {
+      crane::grpc::JobStatus status{crane::grpc::Invalid};
+      crane::grpc::JobStatus final_status{crane::grpc::Invalid};
+      uint32_t exit_code{0};
+    };
+
+    grpc::Status PrepareStepTermination(
+        grpc::ServerContext*, const crane::grpc::PrepareStepTerminationRequest*,
+        crane::grpc::PrepareStepTerminationReply* reply) override {
+      reply->set_code(CraneErrCode::SUCCESS);
+      return grpc::Status::OK;
+    }
+
+    grpc::Status StepStatusChange(
+        grpc::ServerContext*,
+        const crane::grpc::StepStatusChangeRequest* request,
+        crane::grpc::StepStatusChangeReply* reply) override {
+      {
+        std::lock_guard lock(mu_);
+        reports_.push_back({.status = request->new_status(),
+                            .final_status = request->final_status(),
+                            .exit_code = request->exit_code()});
+      }
+      cv_.notify_all();
+      reply->set_ok(true);
+      return grpc::Status::OK;
+    }
+
+    bool WaitForStatusCount(size_t count, std::chrono::milliseconds timeout,
+                            std::vector<StatusReport>* out) {
+      std::unique_lock lock(mu_);
+      const bool ok =
+          cv_.wait_for(lock, timeout, [&] { return reports_.size() >= count; });
+      *out = reports_;
+      return ok;
+    }
+
+    void ClearReports() {
+      std::lock_guard lock(mu_);
+      reports_.clear();
+    }
+
+   private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<StatusReport> reports_;
+  };
+
+  std::string pattern = "/tmp/crane-timer-cause-XXXXXX";
+  ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+  const std::filesystem::path dir(pattern);
+  const std::string endpoint = "unix:" + (dir / "craned.sock").string();
+  AcceptTerminationService service;
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials());
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+
+  auto old_client = std::move(g_craned_client);
+  g_craned_client = std::make_unique<CranedClient>();
+  g_craned_client->InitChannelAndStub(endpoint);
+
+  struct FixtureCleanup {
+    std::unique_ptr<TaskManager>& manager;
+    std::unique_ptr<CranedClient>& old_client;
+    std::unique_ptr<grpc::Server>& server;
+    const std::filesystem::path& dir;
+    ~FixtureCleanup() {
+      if (manager) {
+        manager->Shutdown();
+        manager.reset();
+      }
+      if (g_craned_client) {
+        g_craned_client->Shutdown();
+      }
+      g_craned_client = std::move(old_client);
+      if (server) {
+        server->Shutdown();
+      }
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } fixture_cleanup{manager_, old_client, server, dir};
+
+  auto run_case = [&](bool expect_deadline) {
+    if (manager_) {
+      manager_->Shutdown();
+      manager_.reset();
+    }
+
+    const int64_t start_sec = absl::ToUnixSeconds(absl::Now()) - 1;
+    g_config.StepSpec.mutable_start_time()->set_seconds(start_sec);
+    g_config.StepSpec.mutable_time_limit()->set_seconds(expect_deadline ? 30
+                                                                        : 2);
+    g_config.StepSpec.clear_deadline_time();
+    manager_ = std::make_unique<TaskManager>();
+    ObservedTermination obs;
+    Step().AddTaskInstance(0, std::make_unique<RecordingTask>(&Step(), &obs));
+    Step().GotNewStatus(StepStatus::Starting);
+    Step().GotNewStatus(StepStatus::Running);
+
+    absl::Time target_end;
+    int64_t spec_limit = 0;
+    int64_t spec_deadline = 0;
+    std::pair<std::future_status, CraneErrCode> change_res;
+    if (expect_deadline) {
+      const int64_t soon_deadline_sec = absl::ToUnixSeconds(absl::Now()) + 1;
+      target_end = absl::FromUnixSeconds(soon_deadline_sec);
+      change_res = ApplyWithStaleLoopClock(std::nullopt, soon_deadline_sec);
+    } else {
+      const int64_t later_deadline_sec = start_sec + 60;
+      change_res = ApplyWithStaleLoopClock(2, later_deadline_sec);
+      target_end = absl::FromUnixSeconds(start_sec + 2);
+    }
+    spec_limit = Spec().time_limit().seconds();
+    spec_deadline = Spec().deadline_time().seconds();
+
+    bool fired = false;
+    TaskFinalizeCause cause = TaskFinalizeCause::NORMAL;
+    absl::Time observed_at = absl::InfinitePast();
+    {
+      std::unique_lock lock(obs.mu);
+      fired = obs.cv.wait_for(lock, 3000ms, [&] { return obs.fired; });
+      cause = obs.cause;
+      observed_at = obs.observed_at;
+    }
+    // Always stop and join the manager while obs and the RPC fixture are alive.
+    manager_->Shutdown();
+    manager_.reset();
+
+    ASSERT_EQ(change_res.first, std::future_status::ready);
+    ASSERT_EQ(change_res.second, CraneErrCode::SUCCESS);
+    EXPECT_EQ(spec_limit, expect_deadline ? 30 : 2);
+    EXPECT_GT(spec_deadline, 0);
+    ASSERT_TRUE(fired);
+    EXPECT_EQ(cause, expect_deadline ? TaskFinalizeCause::DEADLINE
+                                     : TaskFinalizeCause::TIMEOUT);
+    EXPECT_GE(observed_at, target_end);
+  };
+
+  run_case(true);
+  run_case(false);
+
+  // Even if task execution started after controller start_time, a live
+  // deadline extension must enforce the controller's authoritative
+  // start_time + time_limit endpoint so the step cannot overrun a future
+  // reservation approved by cranectld.
+  {
+    const int64_t ctld_start_sec = absl::ToUnixSeconds(absl::Now()) - 1;
+    g_config.StepSpec.mutable_start_time()->set_seconds(ctld_start_sec);
+    g_config.StepSpec.mutable_time_limit()->set_seconds(2);
+    g_config.StepSpec.clear_deadline_time();
+    manager_ = std::make_unique<TaskManager>();
+    ObservedTermination obs;
+    Step().AddTaskInstance(0, std::make_unique<RecordingTask>(&Step(), &obs));
+    Step().GotNewStatus(StepStatus::Starting);
+    Step().GotNewStatus(StepStatus::Running);
+
+    const int64_t far_deadline_sec = ctld_start_sec + 60;
+    auto fut =
+        manager_->ChangeStepTimeConstraintAsync(std::nullopt, far_deadline_sec);
+    const auto wait_res = fut.wait_for(2s);
+    const CraneErrCode code = wait_res == std::future_status::ready
+                                  ? fut.get()
+                                  : CraneErrCode::ERR_RPC_FAILURE;
+
+    bool fired = false;
+    TaskFinalizeCause cause = TaskFinalizeCause::NORMAL;
+    absl::Time observed_at = absl::InfinitePast();
+    {
+      std::unique_lock lock(obs.mu);
+      fired = obs.cv.wait_for(lock, 4000ms, [&] { return obs.fired; });
+      cause = obs.cause;
+      observed_at = obs.observed_at;
+    }
+    manager_->Shutdown();
+    manager_.reset();
+
+    ASSERT_EQ(wait_res, std::future_status::ready);
+    ASSERT_EQ(code, CraneErrCode::SUCCESS);
+    ASSERT_TRUE(fired);
+    EXPECT_EQ(cause, TaskFinalizeCause::TIMEOUT);
+    EXPECT_GE(observed_at, absl::FromUnixSeconds(ctld_start_sec + 2));
+    EXPECT_LT(observed_at, absl::FromUnixSeconds(ctld_start_sec + 4));
+  }
+
+  // An absolute deadline that already expired before ExecuteStep launches
+  // tasks must finish immediately with Deadline/EC_REACHED_DEADLINE without
+  // starting any user process.
+  {
+    service.ClearReports();
+    const auto old_script_dir = std::exchange(g_config.CraneScriptDir, dir);
+    struct RestoreScriptDir {
+      std::filesystem::path old_dir;
+      ~RestoreScriptDir() { g_config.CraneScriptDir = std::move(old_dir); }
+    } restore_script_dir{old_script_dir};
+    const std::filesystem::path marker = dir / "must_not_run.marker";
+    const std::filesystem::path script = dir / "expired_job.sh";
+    {
+      std::ofstream out(script);
+      out << "#!/bin/sh\ntouch " << marker.string() << "\n";
+    }
+    ASSERT_EQ(::chmod(script.c_str(), 0755), 0);
+
+    StepToSupv expired_spec;
+    expired_spec.set_type(crane::grpc::Batch);
+    expired_spec.set_step_type(crane::grpc::PRIMARY);
+    expired_spec.set_uid(::getuid());
+    expired_spec.add_gids(::getgid());
+    expired_spec.set_cwd(dir.string());
+    expired_spec.mutable_batch_meta()->set_script_path(script.string());
+    (*expired_spec.mutable_task_res_map())[0];
+    expired_spec.add_nodelist(g_config.CranedIdOfThisNode);
+    expired_spec.add_task_node_list(0);
+    expired_spec.mutable_start_time()->set_seconds(
+        absl::ToUnixSeconds(absl::Now()) - 10);
+    expired_spec.mutable_time_limit()->set_seconds(60);
+    expired_spec.mutable_deadline_time()->set_seconds(
+        absl::ToUnixSeconds(absl::Now()) - 2);
+    g_config.StepSpec = expired_spec;
+
+    manager_ = std::make_unique<TaskManager>();
+    Step().GotNewStatus(StepStatus::Starting);
+    auto exec_fut = manager_->ExecuteStepAsync();
+    const auto exec_wait = exec_fut.wait_for(3s);
+    const CraneErrCode exec_code = exec_wait == std::future_status::ready
+                                       ? exec_fut.get()
+                                       : CraneErrCode::ERR_RPC_FAILURE;
+
+    std::vector<AcceptTerminationService::StatusReport> reports;
+    const bool got_report = service.WaitForStatusCount(1, 3000ms, &reports);
+    manager_->Shutdown();
+    manager_.reset();
+
+    ASSERT_EQ(exec_wait, std::future_status::ready);
+    ASSERT_EQ(exec_code, CraneErrCode::SUCCESS);
+    ASSERT_TRUE(got_report);
+    EXPECT_FALSE(std::filesystem::exists(marker));
+    EXPECT_EQ(reports.front().status, crane::grpc::JobStatus::Completing);
+    EXPECT_EQ(reports.front().final_status, crane::grpc::JobStatus::Deadline);
+    EXPECT_EQ(reports.front().exit_code, ExitCode::EC_REACHED_DEADLINE);
+  }
+}
+
+TEST(StepTerminationPlanTest,
+     ComparesAbsoluteEndTimesWithSingleNowAndRoundsUp) {
+  const absl::Time now = absl::FromUnixSeconds(1002) + absl::Milliseconds(400);
+  const absl::Time tie_end = absl::FromUnixSeconds(1013);
+
+  // Previously, truncating (time_limit - elapsed) to 10s while computing
+  // deadline - ToUnixSeconds(now) = 11s picked TIMEOUT and fired 600ms early.
+  const auto tie_plan = ComputeStepTerminationPlan(now, tie_end, tie_end);
+  EXPECT_FALSE(tie_plan.expired);
+  EXPECT_TRUE(tie_plan.is_deadline);
+  EXPECT_EQ(tie_plan.target_end_time, tie_end);
+  EXPECT_EQ(tie_plan.remaining, std::chrono::milliseconds(10600));
+
+  // Sub-millisecond remainder rounds up so timer never fires early.
+  const auto sub_ms_plan = ComputeStepTerminationPlan(
+      now + absl::Microseconds(100), absl::FromUnixSeconds(1030), tie_end);
+  EXPECT_FALSE(sub_ms_plan.expired);
+  EXPECT_TRUE(sub_ms_plan.is_deadline);
+  EXPECT_EQ(sub_ms_plan.remaining, std::chrono::milliseconds(10600));
+
+  // Time limit strictly earlier than deadline picks TIMEOUT.
+  const auto timeout_plan = ComputeStepTerminationPlan(
+      now, absl::FromUnixSeconds(1020), absl::FromUnixSeconds(1030));
+  EXPECT_FALSE(timeout_plan.expired);
+  EXPECT_FALSE(timeout_plan.is_deadline);
+  EXPECT_EQ(timeout_plan.remaining, std::chrono::milliseconds(17600));
+
+  // Expired constraints respect the same earliest-end tie-breaker.
+  const auto expired_deadline = ComputeStepTerminationPlan(
+      absl::FromUnixSeconds(1020), absl::FromUnixSeconds(1015),
+      absl::FromUnixSeconds(1015));
+  EXPECT_TRUE(expired_deadline.expired);
+  EXPECT_TRUE(expired_deadline.is_deadline);
+  EXPECT_EQ(expired_deadline.remaining, std::chrono::milliseconds(0));
+
+  const auto expired_timeout = ComputeStepTerminationPlan(
+      absl::FromUnixSeconds(1020), absl::FromUnixSeconds(1014),
+      absl::FromUnixSeconds(1015));
+  EXPECT_TRUE(expired_timeout.expired);
+  EXPECT_FALSE(expired_timeout.is_deadline);
+  EXPECT_EQ(expired_timeout.remaining, std::chrono::milliseconds(0));
 }
 
 TEST(CranedTerminationRegistration,
