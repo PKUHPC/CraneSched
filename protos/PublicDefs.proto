@@ -294,6 +294,7 @@ message JobToCtld {
 message JobInEmbeddedDb {
   RuntimeAttrOfJob runtime_attr = 1;
   JobToCtld job_to_ctld = 2;
+  int64 archived_at_unix_seconds = 3;
 }
 
 message RuntimeAttrOfJob {
@@ -340,14 +341,20 @@ message RuntimeAttrOfJob {
   bool held_by_admin = 31;
   // POSIX wait status aggregated over completed application steps.
   optional uint32 max_step_wait_status = 32;
-  uint64 reservation_creation_order = 35;
   string hold_reason = 33;
   // When present, overrides the submitted reservation, including an empty name.
   optional string reservation = 34;
+  uint64 reservation_creation_order = 35;
   // Latest confirmed step end time across completed steps of this attempt.
   google.protobuf.Timestamp last_step_end_time = 36;
   // Total duration the job spent suspended across prior suspend/resume cycles.
   google.protobuf.Duration accumulated_suspended_duration = 37;
+  int64 array_parent_db_id = 38;
+  bool array_parent_started = 39;
+  optional int64 requested_cpu_raw = 40;
+  optional uint64 requested_memory_bytes = 41;
+  optional string resolved_wckey = 42;
+  bool using_default_wckey = 43;
 }
 
 message StepToCtld {
@@ -409,6 +416,7 @@ message RuntimeAttrOfStep {
   uint32 step_id = 1;
   int64 step_db_id = 2;
   StepType step_type = 3;
+  int64 job_db_id = 4;
 
   // Fields that will change after this step is accepted.
   int32 requeue_count = 11;
@@ -439,6 +447,8 @@ message RuntimeAttrOfStep {
   // Provisional (synthetic) per-node terminal timestamps (unix seconds) for open
   // steps, replaceable if a retried real terminal report arrives before step close.
   map<string, int64> synthetic_node_end_times = 39;
+  optional int64 requested_cpu_raw = 40;
+  optional uint64 requested_memory_bytes = 41;
 }
 
 message StepNextIdInEmbeddedDb {
@@ -448,6 +458,7 @@ message StepNextIdInEmbeddedDb {
 message StepInEmbeddedDb {
   RuntimeAttrOfStep runtime_attr = 1;
   StepToCtld step_to_ctld = 2;
+  int64 archived_at_unix_seconds = 3;
 }
 
 message JobToD {

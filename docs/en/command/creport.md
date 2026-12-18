@@ -7,6 +7,16 @@ cluster.**
 creport [<OPTION>] [<COMMAND>]
 ```
 
+## CPU usage for multi-node jobs
+
+CPU usage is the total number of CPUs allocated across all nodes multiplied by the time the job ran within the
+reporting interval. A job running for 10 seconds on two nodes with 2 CPUs each has a size of 4 CPUs and consumes
+40 CPU-seconds. Each attempt of a requeued job contributes separately.
+
+`creport job` calculates size groups and usage from job records. Usage reports in `creport user` and `creport cluster`
+read hourly, daily and monthly summaries generated asynchronously. The correction applies to all terminal states
+eligible for aggregation, including `Deadline`. Previously aggregated usage is not recalculated automatically.
+
 ## Common Options
 
 The following options apply to most subcommands. To avoid duplication, they are not repeated in each subcommand section.

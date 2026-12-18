@@ -353,6 +353,24 @@ TEST(CtldPublicDefs, HoldSourceSurvivesRecovery) {
   }
 }
 
+TEST(CtldPublicDefs, RestoresTerminalArrayParentsWithoutAllocatedNodes) {
+  crane::grpc::JobToCtld submission;
+  submission.set_type(crane::grpc::Batch);
+  submission.mutable_array_spec()->set_end(1);
+  for (auto status : {crane::grpc::Cancelled, crane::grpc::Deadline}) {
+    crane::grpc::RuntimeAttrOfJob saved;
+    saved.set_status(status);
+    saved.set_array_children_expanded(true);
+    Ctld::JobInCtld parent;
+    parent.SetFieldsByJobToCtld(submission);
+    parent.SetFieldsByRuntimeAttrOfJob(saved);
+    EXPECT_TRUE(parent.IsArrayParent());
+    EXPECT_EQ(parent.Status(), status);
+    EXPECT_TRUE(parent.CranedIds().empty());
+    EXPECT_TRUE(parent.executing_craned_ids.empty());
+  }
+}
+
 TEST(CtldPublicDefs, JobRecoveryRetainsNormalizedGresRequest) {
   crane::grpc::JobToCtld request;
   request.set_type(crane::grpc::Batch);
@@ -1903,13 +1921,10 @@ TEST(CtldStepStateMachineTest, RetainsDaemonCheckpointUntilLastPeerFinishes) {
   struct Case {
     int64_t daemon_end;
     int64_t peer_end;
-    bool daemon_archived;
   };
-  for (const auto& tc : {Case{100, 102, true}, Case{1090, 1080, false}}) {
+  for (const auto& tc : {Case{100, 102}, Case{1090, 1080}}) {
     SCOPED_TRACE(::testing::Message() << "daemon_end=" << tc.daemon_end
-                                      << " peer_end=" << tc.peer_end
-                                      << " first Mongo step insert succeeded="
-                                      << tc.daemon_archived);
+                                      << " peer_end=" << tc.peer_end);
     Ctld::JobInCtld job{};
     job.type = crane::grpc::Batch;
     job.SetJobId(54);
@@ -1941,7 +1956,8 @@ TEST(CtldStepStateMachineTest, RetainsDaemonCheckpointUntilLastPeerFinishes) {
       ASSERT_TRUE(batch.step_raw_ptrs.contains(daemon));
       EXPECT_GE(daemon->EndTime(), daemon->StartTime());
       EXPECT_EQ(job.LastStepEndTime(), daemon->EndTime());
-      EXPECT_TRUE(batch.FinishStepArchive(tc.daemon_archived, true).empty());
+      EXPECT_EQ(job.DaemonStep(), daemon);
+      EXPECT_TRUE(batch.step_ptrs.empty());
     }
     Ctld::StepStatusChangeContext last_batch;
     const auto result = job.GetStep(2)->StepStatusChange(
@@ -1952,15 +1968,9 @@ TEST(CtldStepStateMachineTest, RetainsDaemonCheckpointUntilLastPeerFinishes) {
     EXPECT_EQ(result->second, 7U);
     EXPECT_EQ(job.LastStepEndTime(),
               absl::FromUnixSeconds(std::max(tc.daemon_end, tc.peer_end)));
-    last_batch.job_raw_ptrs.insert(&job);
-    ASSERT_FALSE(last_batch.step_raw_ptrs.contains(daemon));
-    EXPECT_TRUE(last_batch.FinishStepArchive(true, false).empty());
-    auto ids = last_batch.FinishStepArchive(true, true);
-    std::ranges::sort(ids);
-    if (tc.daemon_archived)
-      EXPECT_EQ(ids, (std::vector<Ctld::step_db_id_t>{21, 22}));
-    else
-      EXPECT_EQ(ids, (std::vector<Ctld::step_db_id_t>{22}));
+    EXPECT_FALSE(last_batch.step_raw_ptrs.contains(daemon));
+    EXPECT_EQ(job.DaemonStep(), daemon);
+    EXPECT_EQ(last_batch.step_ptrs.size(), 1U);
   }
 }
 
@@ -2090,7 +2100,48 @@ TEST_F(StepLifecycleTest, DaemonNormalConfigureToRunningCreatesPrimaryStep) {
   EXPECT_EQ(daemon_step->Status(), crane::grpc::JobStatus::Running);
   EXPECT_NE(job.PrimaryStep(), nullptr);
   EXPECT_EQ(job.PrimaryStep()->StepType(), crane::grpc::StepType::PRIMARY);
+  ASSERT_TRUE(context.new_primaries.contains(job.PrimaryStep()));
+  job.PrimaryStep()->PreparePrimaryLaunch(context);
   EXPECT_FALSE(context.craned_step_alloc_map.empty());
+}
+
+TEST_F(StepLifecycleTest, DaemonCleanupBeforeLaunchNotifiesInteractiveJobOnce) {
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Interactive;
+  job.MutableJobToCtld()->mutable_interactive_meta()->set_interactive_type(
+      crane::grpc::Calloc);
+  job.SetJobId(64);
+  job.SetStatus(crane::grpc::Configuring);
+  job.SetPrimaryStepStatus(crane::grpc::Invalid);
+  job.time_limit = absl::Hours(1);
+  SetupJobAllocation(job, {"node-a"});
+  job.SetDaemonStep(MakeDaemonStep(&job, {"node-a"}));
+  auto& meta = job.meta.emplace<Ctld::InteractiveMeta>();
+  meta.interactive_type = crane::grpc::Calloc;
+  int cancelled = 0, completed = 0;
+  meta.cb_step_res_allocated = [](const auto&) {
+    FAIL() << "unexpected allocation";
+  };
+  meta.cb_step_cancel = [&](const auto&) { ++cancelled; };
+  meta.cb_step_completed = [&](const auto&) { ++completed; };
+
+  Ctld::StepStatusChangeContext ctx;
+  std::vector<std::function<void()>> notifications;
+  ctx.deferred_effects = &notifications;
+  auto* daemon = job.DaemonStep();
+  daemon->StepStatusChange(crane::grpc::Running, 0, "", "node-a",
+                           TimestampAt(600), &ctx);
+  ASSERT_NE(job.PrimaryStep(), nullptr);
+  daemon->StepStatusChange(crane::grpc::Failed, ExitCode::EC_RPC_ERR, "",
+                           "node-a", TimestampAt(601), &ctx);
+  EXPECT_EQ(job.PrimaryStep(), nullptr);
+  EXPECT_TRUE(ctx.new_primaries.empty());
+  EXPECT_TRUE(ctx.craned_step_alloc_map.empty());
+  EXPECT_EQ(cancelled, 0);
+  EXPECT_EQ(completed, 0);
+  for (auto& notify : notifications) notify();
+  EXPECT_EQ(cancelled, 1);
+  EXPECT_EQ(completed, 1);
 }
 
 TEST_F(StepLifecycleTest, DaemonAcceptsInternalCtldPrologStatus) {

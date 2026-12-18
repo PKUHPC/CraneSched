@@ -38,17 +38,21 @@ void CancelPendingSteps_(JobInCtld* job, absl::Time cancel_time,
       auto& meta = comm_step->ia_meta.value();
       if (!meta.has_been_cancelled_on_front_end) {
         meta.has_been_cancelled_on_front_end = true;
-        meta.cb_step_cancel({.job_id = comm_step->job_id,
-                             .step_id = comm_step->StepId(),
-                             .final_status = crane::grpc::Cancelled,
-                             .final_exit_code = ExitCode::EC_TERMINATED});
+        context->Notify(meta.cb_step_cancel,
+                        InteractiveMeta::StepCancelArgs{
+                            .job_id = comm_step->job_id,
+                            .step_id = comm_step->StepId(),
+                            .final_status = crane::grpc::Cancelled,
+                            .final_exit_code = ExitCode::EC_TERMINATED});
       }
-      meta.cb_step_completed({.job_id = comm_step->job_id,
-                              .step_id = comm_step->StepId(),
-                              .send_completion_ack = true,
-                              .cfored_name = meta.cfored_name,
-                              .final_status = crane::grpc::Cancelled,
-                              .final_exit_code = ExitCode::EC_TERMINATED});
+      context->Notify(meta.cb_step_completed,
+                      InteractiveMeta::StepCompeteArgs{
+                          .job_id = comm_step->job_id,
+                          .step_id = comm_step->StepId(),
+                          .send_completion_ack = true,
+                          .cfored_name = meta.cfored_name,
+                          .final_status = crane::grpc::Cancelled,
+                          .final_exit_code = ExitCode::EC_TERMINATED});
     }
     pending_step_ids.push_back(step_id);
   }
@@ -240,6 +244,76 @@ void StepInCtld::SetStepId(step_id_t id) {
 void StepInCtld::SetStepDbId(step_db_id_t id) {
   m_step_db_id_ = id;
   this->m_runtime_attr_.set_step_db_id(id);
+}
+
+void StepInCtld::ApplyConfigurationReport(
+    const crane::grpc::RuntimeAttrOfStep& next) {
+  SetConfiguringNodes(
+      {next.configuring_nodes().begin(), next.configuring_nodes().end()});
+  SetRunningNodes({next.running_nodes().begin(), next.running_nodes().end()});
+  m_completing_nodes_ = {next.completing_nodes().begin(),
+                         next.completing_nodes().end()};
+  *m_runtime_attr_.mutable_completing_nodes() = next.completing_nodes();
+  SetPendingFinalStatus(next.pending_final_status());
+  SetPendingFinalExitCode(next.pending_final_exit_code());
+}
+
+void StepInCtld::RestoreStatusChange(
+    const crane::grpc::RuntimeAttrOfStep& saved) {
+  m_configuring_nodes_ = {saved.configuring_nodes().begin(),
+                          saved.configuring_nodes().end()};
+  m_running_nodes_ = {saved.running_nodes().begin(),
+                      saved.running_nodes().end()};
+  m_completing_nodes_ = {saved.completing_nodes().begin(),
+                         saved.completing_nodes().end()};
+  m_status_ = saved.status();
+  m_exit_code_ = saved.exit_code();
+  m_pending_final_status_ = saved.pending_final_status();
+  m_pending_final_exit_code_ = saved.pending_final_exit_code();
+  m_start_time_ = absl::FromUnixSeconds(saved.start_time().seconds());
+  m_end_time_ = absl::FromUnixSeconds(saved.end_time().seconds());
+  m_runtime_attr_ = saved;
+}
+
+std::function<void()> JobInCtld::SaveStatusChange() {
+  std::optional<InteractiveMeta> interactive;
+  if (auto* ia = std::get_if<InteractiveMeta>(&meta)) interactive = *ia;
+  return [this, saved = runtime_attr, available = step_res_avail_,
+          interactive = std::move(interactive), primary = PrimaryStep(),
+          end = end_time, last_step_end = last_step_end_time]() mutable {
+    if (!primary) m_primary_step_.reset();
+    if (interactive) meta = std::move(*interactive);
+    step_res_avail_ = std::move(available);
+    for (auto& [craned_id, affinity] : m_node_affinities_) {
+      auto it = step_res_avail_.EachNodeResMap().find(craned_id);
+      if (it == step_res_avail_.EachNodeResMap().end()) continue;
+      auto cpu_numa_map = affinity->GetCpuNumaMap();
+      affinity = std::make_unique<AffinityManager>(
+          std::move(cpu_numa_map), it->second.GetCpuSet().core_ids);
+    }
+    end_time = end;
+    last_step_end_time = last_step_end;
+    primary_status = saved.primary_step_status();
+    primary_exit_code = saved.primary_step_exit_code();
+    status = saved.status();
+    exit_code = saved.exit_code();
+    runtime_attr = std::move(saved);
+  };
+}
+
+void JobInCtld::ReturnDetachedStep(std::unique_ptr<StepInCtld> step) {
+  if (step->StepType() == crane::grpc::DAEMON) {
+    m_daemon_step_.reset(static_cast<DaemonStepInCtld*>(step.release()));
+  } else {
+    std::unique_ptr<CommonStepInCtld> common(
+        static_cast<CommonStepInCtld*>(step.release()));
+    if (common->IsPrimaryStep())
+      m_primary_step_ = std::move(common);
+    else {
+      const auto id = common->StepId();
+      m_steps_.emplace(id, std::move(common));
+    }
+  }
 }
 
 void StepInCtld::SetRequeueCount(std::int32_t count) {
@@ -483,7 +557,17 @@ void StepInCtld::RecoverFromDb(
     req_task_res_view.SetCpuCount(cpu_t(1));
   }
 
-  SetReqTotalResView(req_node_res_view * node_num + req_task_res_view * ntasks);
+  auto requested = req_node_res_view * node_num + req_task_res_view * ntasks;
+  if (runtime_attr.has_requested_cpu_raw())
+    requested.SetCpuCount(
+        cpu_t::from_raw_value(runtime_attr.requested_cpu_raw()));
+  if (runtime_attr.has_requested_memory_bytes()) {
+    requested.SetMemoryBytes(runtime_attr.requested_memory_bytes());
+    requested.SetMemorySwBytes(runtime_attr.requested_memory_bytes());
+  }
+  if (runtime_attr.has_requested_gres())
+    requested.GetGresMap() = FromGrpcGresMap(runtime_attr.requested_gres());
+  SetReqTotalResView(std::move(requested));
   deadline_time =
       step_to_ctld.has_deadline_time()
           ? absl::FromUnixSeconds(step_to_ctld.deadline_time().seconds())
@@ -493,6 +577,7 @@ void StepInCtld::RecoverFromDb(
   SetStepId(runtime_attr.step_id());
   SetStepType(runtime_attr.step_type());
 
+  SetJobDbId(runtime_attr.job_db_id());
   SetRequeueCount(runtime_attr.requeue_count());
   SetAllocatedRes(static_cast<ResourceV3>(runtime_attr.allocated_res()));
 
@@ -612,6 +697,7 @@ void DaemonStepInCtld::InitFromJob(const JobInCtld& job) {
 
   SetStepType(crane::grpc::StepType::DAEMON);
 
+  SetJobDbId(job.JobDbId());
   SetRequeueCount(job.RequeueCount());
   SetAllocatedRes(job.AllocatedRes());
 
@@ -876,29 +962,8 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
         primary_step->InitPrimaryStepFromJob(*job);
         primary_step->SetStepId(kPrimaryStepId);
 
-        if (primary_step->type == crane::grpc::Interactive) {
-          const auto& meta = primary_step->ia_meta.value();
-          auto arg = StepInteractiveMeta::StepResAllocArgs{
-              .job_id = primary_step->job_id,
-              .step_id = primary_step->StepId(),
-              .res_allocate_expt{
-                  StepInteractiveMeta::StepResAllocArgs::ResAllocInfo{
-                      .allocated_craned_regex = job->allocated_craneds_regex,
-                      .allocated_craned_ids = job->CranedIds(),
-                      .craned_task_map = primary_step->craned_task_map,
-                      .ntasks_total = static_cast<uint32_t>(
-                          primary_step->task_res_map.size())}}};
-          meta.cb_step_res_allocated(arg);
-        }
-
         job->SetPrimaryStep(std::move(primary_step));
-        for (const auto& node_id : job->PrimaryStep()->ExecutionNodes()) {
-          context->craned_step_alloc_map[node_id].emplace_back(
-              job->PrimaryStep()->GetStepToD(node_id));
-        }
-
-        // Defer DB persistence to batch after the main loop
-        context->pending_append_steps_jobs.push_back(job);
+        context->new_primaries.insert(job->PrimaryStep());
       }
     }
 
@@ -1017,12 +1082,15 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
           kDaemonStepId);
     }
     context->rn_step_raw_ptrs.insert(this);
-    // InteractiveMeta callbacks are moved from job->meta to the
-    // PrimaryStep during InitPrimaryStepFromJob. If PrimaryStep was
-    // created, it handles frontend notification in its own
-    // StepStatusChange before being released. Only early Configuring
-    // failures (before PrimaryStep creation) still have valid callbacks
-    // in job->meta.
+    // A DAEMON can become ready and start cleanup in the same batch.
+    // Keep the unlaunched PRIMARY alive for rollback only.
+    if (auto* primary = job->PrimaryStep();
+        primary && primary->Status() == crane::grpc::Configuring &&
+        context->new_primaries.erase(primary)) {
+      context->rn_step_raw_ptrs.erase(primary);
+      if (primary->ia_meta) job->meta = std::move(*primary->ia_meta);
+      context->step_ptrs.emplace(job->ReleasePrimaryStep());
+    }
     if (job->IsInteractive()) {
       auto& meta = std::get<InteractiveMeta>(job->meta);
       if (meta.cb_step_cancel) {
@@ -1033,23 +1101,29 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
                                              : ExitCode::EC_TERMINATED;
         if (!meta.has_been_cancelled_on_front_end) {
           meta.has_been_cancelled_on_front_end = true;
-          meta.cb_step_cancel({.job_id = job_id,
-                               .step_id = kPrimaryStepId,
-                               .final_status = final_status,
-                               .final_exit_code = final_exit_code});
-          meta.cb_step_completed({.job_id = job_id,
-                                  .step_id = kPrimaryStepId,
-                                  .send_completion_ack = false,
-                                  .cfored_name = meta.cfored_name,
-                                  .final_status = final_status,
-                                  .final_exit_code = final_exit_code});
+          context->Notify(meta.cb_step_cancel,
+                          InteractiveMeta::StepCancelArgs{
+                              .job_id = job_id,
+                              .step_id = kPrimaryStepId,
+                              .final_status = final_status,
+                              .final_exit_code = final_exit_code});
+          context->Notify(meta.cb_step_completed,
+                          InteractiveMeta::StepCompeteArgs{
+                              .job_id = job_id,
+                              .step_id = kPrimaryStepId,
+                              .send_completion_ack = false,
+                              .cfored_name = meta.cfored_name,
+                              .final_status = final_status,
+                              .final_exit_code = final_exit_code});
         } else {
-          meta.cb_step_completed({.job_id = job_id,
-                                  .step_id = kPrimaryStepId,
-                                  .send_completion_ack = true,
-                                  .cfored_name = meta.cfored_name,
-                                  .final_status = final_status,
-                                  .final_exit_code = final_exit_code});
+          context->Notify(meta.cb_step_completed,
+                          InteractiveMeta::StepCompeteArgs{
+                              .job_id = job_id,
+                              .step_id = kPrimaryStepId,
+                              .send_completion_ack = true,
+                              .cfored_name = meta.cfored_name,
+                              .final_status = final_status,
+                              .final_exit_code = final_exit_code});
         }
       }
     }
@@ -1172,6 +1246,7 @@ void CommonStepInCtld::InitPrimaryStepFromJob(JobInCtld& job) {
 
   SetStepType(crane::grpc::StepType::PRIMARY);
 
+  SetJobDbId(job.JobDbId());
   SetRequeueCount(job.RequeueCount());
   SetAllocatedRes(job.AllocatedRes());
 
@@ -1346,6 +1421,23 @@ void CommonStepInCtld::InitPrimaryStepFromJob(JobInCtld& job) {
         absl::ToUnixSeconds(deadline_time));
   }
   *MutableStepToCtld() = std::move(step);
+}
+
+void CommonStepInCtld::PreparePrimaryLaunch(
+    StepStatusChangeContext& context) const {
+  if (ia_meta) {
+    auto arg = StepInteractiveMeta::StepResAllocArgs{
+        .job_id = job_id,
+        .step_id = StepId(),
+        .res_allocate_expt{StepInteractiveMeta::StepResAllocArgs::ResAllocInfo{
+            .allocated_craned_regex = job->allocated_craneds_regex,
+            .allocated_craned_ids = job->CranedIds(),
+            .craned_task_map = craned_task_map,
+            .ntasks_total = static_cast<uint32_t>(task_res_map.size())}}};
+    context.Notify(ia_meta->cb_step_res_allocated, std::move(arg));
+  }
+  for (const auto& node_id : ExecutionNodes())
+    context.craned_step_alloc_map[node_id].emplace_back(GetStepToD(node_id));
 }
 
 bool CommonStepInCtld::IsPrimaryStep() const noexcept {
@@ -1804,27 +1896,33 @@ CommonStepInCtld::StepStatusChange(
                                                  : 0U;
       if (!meta.has_been_cancelled_on_front_end) {
         meta.has_been_cancelled_on_front_end = true;
-        meta.cb_step_cancel({.job_id = job_id,
-                             .step_id = step_id,
-                             .final_status = step_final_status,
-                             .final_exit_code = step_final_exit_code});
+        context->Notify(meta.cb_step_cancel,
+                        InteractiveMeta::StepCancelArgs{
+                            .job_id = job_id,
+                            .step_id = step_id,
+                            .final_status = step_final_status,
+                            .final_exit_code = step_final_exit_code});
         // Completion ack will send in grpc server triggered by step complete
         // req
-        meta.cb_step_completed({.job_id = job_id,
-                                .step_id = step_id,
-                                .send_completion_ack = false,
-                                .cfored_name = meta.cfored_name,
-                                .final_status = step_final_status,
-                                .final_exit_code = step_final_exit_code});
+        context->Notify(meta.cb_step_completed,
+                        InteractiveMeta::StepCompeteArgs{
+                            .job_id = job_id,
+                            .step_id = step_id,
+                            .send_completion_ack = false,
+                            .cfored_name = meta.cfored_name,
+                            .final_status = step_final_status,
+                            .final_exit_code = step_final_exit_code});
       } else {
         // Send Completion Ack only after the frontend's intent was persisted.
-        meta.cb_step_completed(
-            {.job_id = job_id,
-             .step_id = step_id,
-             .send_completion_ack = !this->completion_persistence_pending,
-             .cfored_name = meta.cfored_name,
-             .final_status = step_final_status,
-             .final_exit_code = step_final_exit_code});
+        context->Notify(
+            meta.cb_step_completed,
+            InteractiveMeta::StepCompeteArgs{
+                .job_id = job_id,
+                .step_id = step_id,
+                .send_completion_ack = !this->completion_persistence_pending,
+                .cfored_name = meta.cfored_name,
+                .final_status = step_final_status,
+                .final_exit_code = step_final_exit_code});
       }
     }
 
@@ -1899,8 +1997,11 @@ CommonStepInCtld::StepStatusChange(
       CancelPendingSteps_(job, this->EndTime(), context);
     }
 
-    if (this->IsPmi2() || this->IsPmix())
-      g_job_scheduler->GetMpiEndpointsMap().erase({job_id, step_id});
+    if (this->IsPmi2() || this->IsPmix()) {
+      context->AfterCommit([job_id = this->job_id, step_id] {
+        g_job_scheduler->GetMpiEndpointsMap().erase({job_id, step_id});
+      });
+    }
   }
 
   if (job->AllStepsFinished())
@@ -2215,27 +2316,6 @@ crane::grpc::JobStatus JobInCtld::QueryState(absl::Time now) const {
   return Status();
 }
 
-std::vector<step_db_id_t> StepStatusChangeContext::FinishStepArchive(
-    bool steps_archived, bool jobs_checkpointed) const {
-  std::vector<step_db_id_t> ids;
-  if (!steps_archived) return ids;
-  for (auto* step : step_raw_ptrs) {
-    if (step->StepType() == crane::grpc::DAEMON)
-      static_cast<DaemonStepInCtld*>(step)->archive_confirmed = true;
-  }
-  if (!jobs_checkpointed) return ids;
-  // Released steps belong to this batch. A retained daemon belongs to its
-  // job and becomes purgeable only in the batch that finishes that job.
-  for (const auto& step : step_ptrs) ids.push_back(step->StepDbId());
-  const auto add_daemon = [&](const JobInCtld* job) {
-    if (auto* daemon = job->DaemonStep(); daemon && daemon->archive_confirmed)
-      ids.push_back(daemon->StepDbId());
-  };
-  for (const auto* job : job_raw_ptrs) add_daemon(job);
-  for (const auto& job : requeue_jobs) add_daemon(job.get());
-  return ids;
-}
-
 bool JobInCtld::RecoverTerminalStepOutcomes(
     const std::vector<crane::grpc::StepInEmbeddedDb>& steps) {
   const crane::grpc::RuntimeAttrOfStep* daemon = nullptr;
@@ -2308,7 +2388,24 @@ bool JobInCtld::ShouldRequeue() const {
          status != crane::grpc::Cancelled;
 }
 
-void JobInCtld::ResetForRequeue() {
+crane::grpc::RuntimeAttrOfJob JobInCtld::RequeueSuccessor(
+    absl::Time submitted, bool hold_deleted_reservation) const {
+  JobInCtld successor;
+  successor.runtime_attr = runtime_attr;
+  successor.requeue_count = requeue_count;
+  successor.held = held;
+  successor.next_attempt_req_total_res_view_ = next_attempt_req_total_res_view_;
+  successor.ResetForRequeue(submitted);
+  if (hold_deleted_reservation) successor.HoldForDeletedReservation();
+  return successor.RuntimeAttr();
+}
+
+void JobInCtld::ResetForRequeue(absl::Time submitted) {
+  if (next_attempt_req_total_res_view_.has_value()) {
+    auto next_request = std::move(*next_attempt_req_total_res_view_);
+    next_attempt_req_total_res_view_.reset();
+    SetReqTotalResView(std::move(next_request));
+  }
   requeue_count++;
   runtime_attr.set_requeue_count(requeue_count);
 
@@ -2338,7 +2435,7 @@ void JobInCtld::ResetForRequeue() {
   SetExitCode(0);
   SetPrimaryStepStatus(crane::grpc::JobStatus{});
   SetPrimaryStepExitCode(0);
-  SetSubmitTime(absl::Now());
+  SetSubmitTime(submitted);
   SetStartTimeByUnixSecond(0);
   SetEndTimeByUnixSecond(0);
   runtime_attr.mutable_suspend_time()->Clear();
@@ -2348,6 +2445,7 @@ void JobInCtld::ResetForRequeue() {
   runtime_attr.clear_accumulated_suspended_duration();
   accumulated_suspended_duration = absl::ZeroDuration();
   legacy_time_constraints_need_resync = false;
+  if (RequeueCount() >= g_config.CtldConf.MaxRequeueCount) SetHeld(true);
 }
 
 bool JobInCtld::ArrayMaterializationComplete() const {
@@ -2456,7 +2554,7 @@ void JobInCtld::UpdateDependency(job_id_t dep_job_id, absl::Time event_time) {
 void JobInCtld::AddDependent(crane::grpc::DependencyType dep_type,
                              job_id_t dep_job_id) {
   if (dep_type == crane::grpc::DependencyType::AFTER &&
-      status != crane::grpc::JobStatus::Pending) {
+      (status != crane::grpc::JobStatus::Pending || IsArrayParentStarted())) {
     // already satisfied
     g_job_scheduler->AddDependencyEvent(dep_job_id, job_id, start_time);
   } else {
@@ -2510,6 +2608,9 @@ void JobInCtld::SetFieldsByJobToCtld(crane::grpc::JobToCtld const& val) {
 
   partition_id = (val.partition_name().empty()) ? g_config.DefaultPartition
                                                 : val.partition_name();
+  if (job_to_ctld.partition_name().empty() && !partition_id.empty()) {
+    job_to_ctld.set_partition_name(partition_id);
+  }
 
   SetTimeLimit(absl::Seconds(val.time_limit().seconds()));
 
@@ -2600,6 +2701,10 @@ void JobInCtld::SetFieldsByJobToCtld(crane::grpc::JobToCtld const& val) {
 void JobInCtld::SetFieldsByRuntimeAttrOfJob(
     crane::grpc::RuntimeAttrOfJob const& val) {
   runtime_attr = val;
+  if (val.has_resolved_wckey()) {
+    wckey = val.resolved_wckey();
+    using_default_wckey = val.using_default_wckey();
+  }
 
   job_id = runtime_attr.job_id();
   job_db_id = runtime_attr.job_db_id();
@@ -2630,7 +2735,7 @@ void JobInCtld::SetFieldsByRuntimeAttrOfJob(
     if (ShouldLaunchOnAllNodes()) {
       for (auto const& craned_id : craned_ids)
         executing_craned_ids.emplace_back(craned_id);
-    } else {
+    } else if (!craned_ids.empty()) {
       executing_craned_ids.emplace_back(craned_ids.front());
     }
 

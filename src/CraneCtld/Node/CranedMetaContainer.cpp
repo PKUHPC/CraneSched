@@ -955,9 +955,9 @@ bool CranedMetaContainer::UpdateNodeDrainState(const std::string& craned_id,
   return true;
 }
 
-bool CranedMetaContainer::DrainNodeForFault(const std::string& craned_id,
-                                            const std::string& reason) {
-  LockResReduceEvents();
+bool CranedMetaContainer::DrainNodeForFaultLocked(const std::string& craned_id,
+                                                  const std::string& reason) {
+  m_res_reduce_events_mtx_.AssertHeld();
 
   CRANE_DEBUG("Draining node '{}' for launch fault, reason: {}.", craned_id,
               reason);
@@ -965,20 +965,13 @@ bool CranedMetaContainer::DrainNodeForFault(const std::string& craned_id,
   if (!craned_meta_map_.Contains(craned_id)) {
     CRANE_ERROR("Unknown craned_id '{}', cannot drain for launch fault.",
                 craned_id);
-    UnlockResReduceEvents();
     return false;
   }
 
   auto craned_meta = craned_meta_map_[craned_id];
-  if (!craned_meta) {
-    UnlockResReduceEvents();
-    return false;
-  }
+  if (!craned_meta) return false;
 
-  if (craned_meta->drain) {
-    UnlockResReduceEvents();
-    return true;
-  }
+  if (craned_meta->drain) return true;
 
   craned_meta->drain = true;
   craned_meta->state_reason = reason;
@@ -988,10 +981,9 @@ bool CranedMetaContainer::DrainNodeForFault(const std::string& craned_id,
 
   if (craned_meta->alive) {
     craned_meta->outage.reset();
-    AddResReduceEventsAndUnlock({std::make_pair(
-        absl::InfinitePast(), std::vector<CranedId>{craned_id})});
-  } else {
-    UnlockResReduceEvents();
+    if (logging_enabled)
+      m_res_reduce_events_.push_back({std::make_pair(
+          absl::InfinitePast(), std::vector<CranedId>{craned_id})});
   }
 
   return true;

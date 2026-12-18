@@ -1219,6 +1219,10 @@ void DestroyCtldGlobalVariables() {
   g_thread_pool->wait();
   g_job_scheduler.reset();
   g_craned_keeper.reset();
+  // Join accounting and outbox archive threads before closing RocksDB, while
+  // keeping g_db_client alive until static destruction so thread_local pool
+  // entries on the main and pool threads return connections safely.
+  if (g_db_client) g_db_client->StopAccountingWorkers();
 
   // In case that spdlog is destructed before g_embedded_db_client->Close()
   // in which log function is called.
@@ -1376,6 +1380,7 @@ void InitializeCtldGlobalVariables() {
     DestroyCtldGlobalVariables();
     std::exit(1);
   }
+  g_db_client->StartAccountingWorkers();
   g_ctld_server->Start(g_config.ListenConf);
 
   g_runtime_status.srv_ready.store(true, std::memory_order_release);

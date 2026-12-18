@@ -1071,11 +1071,13 @@ grpc::Status CraneCtldServiceImpl::PurgeJobHistory(
     return grpc::Status::OK;
   }
 
-  if (g_embedded_db_client->PurgeAllJobHistory()) {
+  if (g_job_scheduler->PurgeJobHistory()) {
     response->set_ok(true);
   } else {
     response->set_ok(false);
-    response->set_reason("Failed to purge job history from embedded DB");
+    response->set_reason(
+        "Active jobs, in-flight job transitions, background accounting, or a "
+        "storage error prevented history cleanup");
   }
 
   return grpc::Status::OK;

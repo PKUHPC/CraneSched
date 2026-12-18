@@ -18,9 +18,7 @@ add_executable(job_query_test JobQueryTest.cpp JobSchedulerTest.cpp
 target_link_libraries(job_query_test PRIVATE
         GTest::gtest GTest::gtest_main ${job_query_libraries})
 target_link_options(job_query_test PRIVATE
-        "LINKER:--wrap=_ZN4Ctld20AccountMetaContainer17CheckMetaResourceB5cxx11ERKNS_16PdJobInSchedulerE"
-        "LINKER:--wrap=_ZN4Ctld13MongodbClient10InsertJobsERKSt13unordered_setIPNS_9JobInCtldESt4hashIS3_ESt8equal_toIS3_ESaIS3_EE"
-        "LINKER:--wrap=_ZN4Ctld13MongodbClient11InsertStepsERKSt13unordered_setIPNS_10StepInCtldESt4hashIS3_ESt8equal_toIS3_ESaIS3_EE")
+        "LINKER:--wrap=_ZN4Ctld20AccountMetaContainer17CheckMetaResourceB5cxx11ERKNS_16PdJobInSchedulerE")
 target_compile_definitions(job_query_test PRIVATE ${job_query_definitions})
 target_include_directories(job_query_test PRIVATE ${job_query_includes})
 target_precompile_headers(job_query_test PRIVATE

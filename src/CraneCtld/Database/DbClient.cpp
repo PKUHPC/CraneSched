@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <limits>
 #include <mongocxx/exception/exception.hpp>
+#include <mongocxx/exception/logic_error.hpp>
+#include <mongocxx/exception/operation_exception.hpp>
 
 #include "crane/AccountingTime.h"
 
@@ -301,6 +303,7 @@ bsoncxx::document::value MakePendingAggregationFilter_() {
   using bsoncxx::builder::basic::make_document;
 
   return make_document(
+      kvp("has_job_info", true),
       kvp("aggregated", make_document(kvp("$ne", true))),
       kvp("state",
           make_document(kvp(
@@ -309,6 +312,7 @@ bsoncxx::document::value MakePendingAggregationFilter_() {
                   static_cast<int32_t>(crane::grpc::JobStatus::Cancelled),
                   static_cast<int32_t>(crane::grpc::JobStatus::Completed),
                   static_cast<int32_t>(crane::grpc::JobStatus::OutOfMemory),
+                  static_cast<int32_t>(crane::grpc::JobStatus::Deadline),
                   static_cast<int32_t>(crane::grpc::JobStatus::ExceedTimeLimit),
                   static_cast<int32_t>(crane::grpc::JobStatus::Failed))))));
 }
@@ -496,262 +500,6 @@ bool MongodbClient::CheckDefaultRootAccountUserAndInit_() {
   }
 
   return true;
-}
-
-static void AppendDemoteOlderAttemptsBulkOp_(mongocxx::bulk_write& bulk,
-                                             job_id_t job_id,
-                                             int32_t requeue_count) {
-  using bsoncxx::builder::basic::kvp;
-  using bsoncxx::builder::basic::make_document;
-
-  if (requeue_count <= 0) return;
-  auto clear_filter = make_document(
-      kvp("job_id", static_cast<int32_t>(job_id)), kvp("is_latest", true),
-      kvp("requeue_count", make_document(kvp("$lt", requeue_count))));
-  auto clear_update =
-      make_document(kvp("$set", make_document(kvp("is_latest", false))));
-  bulk.append(
-      mongocxx::model::update_many{clear_filter.view(), clear_update.view()});
-}
-
-static void AppendUpsertJobBulkOps_(mongocxx::bulk_write& bulk, job_id_t job_id,
-                                    int32_t requeue_count, bool is_latest,
-                                    bsoncxx::document::view job_doc) {
-  using bsoncxx::builder::basic::kvp;
-  using bsoncxx::builder::basic::sub_document;
-
-  if (is_latest) {
-    // Demote strictly older attempts for this job_id before upserting the
-    // requeued attempt (no-op when requeue_count <= 0).
-    AppendDemoteOlderAttemptsBulkOp_(bulk, job_id, requeue_count);
-  }
-
-  bsoncxx::builder::basic::document filter;
-  filter.append(kvp("job_id", static_cast<int32_t>(job_id)));
-  filter.append(kvp("requeue_count", requeue_count));
-
-  bsoncxx::builder::basic::document update_doc;
-  update_doc.append(kvp("$set", job_doc));
-  if (!job_doc["deadline"]) {
-    update_doc.append(kvp("$unset", [](sub_document unset) {
-      unset.append(kvp("deadline", ""));
-    }));
-  }
-  update_doc.append(kvp("$setOnInsert", [](sub_document set_on_insert) {
-    set_on_insert.append(kvp("steps", bsoncxx::types::b_array{}));
-  }));
-
-  mongocxx::model::update_one upsert_op{filter.view(), update_doc.view()};
-  upsert_op.upsert(true);
-  bulk.append(upsert_op);
-}
-
-template <typename Entry, typename SizeFn>
-static size_t NextRequeueTxnChunkEnd_(const std::vector<Entry>& entries,
-                                      size_t offset, SizeFn&& entry_bytes) {
-  // Bound transactional requeue writes by both count and payload size to stay
-  // well below MongoDB 4.0's 16 MiB single-transaction oplog limit.
-  constexpr size_t kRequeueTxnChunkSize = 50;
-  constexpr size_t kRequeueTxnMaxBytes = 8 * 1024 * 1024;
-  size_t end = offset;
-  size_t chunk_bytes = 0;
-  while (end < entries.size() && (end - offset) < kRequeueTxnChunkSize) {
-    const size_t bytes = entry_bytes(entries[end]);
-    if (end > offset && chunk_bytes + bytes > kRequeueTxnMaxBytes) {
-      break;
-    }
-    chunk_bytes += bytes;
-    ++end;
-  }
-  return end;
-}
-
-bool MongodbClient::HasNewerRequeueRecord_(mongocxx::client_session& session,
-                                           job_id_t job_id,
-                                           int32_t requeue_count) {
-  using bsoncxx::builder::basic::make_document;
-  mongocxx::options::find opts;
-  opts.projection(make_document(kvp("_id", 0), kvp("job_id", 1)));
-  auto filter = make_document(
-      kvp("job_id", static_cast<int32_t>(job_id)),
-      kvp("requeue_count", make_document(kvp("$gt", requeue_count))));
-  return static_cast<bool>(
-      (*GetClient_())[m_db_name_][m_job_collection_name_].find_one(
-          session, filter.view(), opts));
-}
-
-bool MongodbClient::RunRequeueAwareWrite_(
-    int32_t requeue_count,
-    const mongocxx::client_session::with_transaction_cb& callback) {
-  if (requeue_count <= 0) {
-    auto* session = GetSession_();
-    if (!session) return false;
-    callback(session);
-    return true;
-  }
-  return CommitTransaction(callback);
-}
-
-bool MongodbClient::InsertRecoveredJob(
-    const crane::grpc::JobInEmbeddedDb& job_in_embedded_db) {
-  const auto& attr = job_in_embedded_db.runtime_attr();
-  const job_id_t job_id = attr.job_id();
-  const int32_t requeue_count = attr.requeue_count();
-
-  try {
-    if (!GetClient_() || !GetSession_()) return false;
-    mongocxx::options::bulk_write bulk_options;
-    auto exec_upsert = [&](mongocxx::client_session* session) {
-      const bool is_latest =
-          !HasNewerRequeueRecord_(*session, job_id, requeue_count);
-      document job_doc = JobInEmbeddedDbToDocument_(job_in_embedded_db);
-      job_doc.append(kvp("is_latest", is_latest));
-      auto bulk =
-          (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
-              *session, bulk_options);
-      AppendUpsertJobBulkOps_(bulk, job_id, requeue_count, is_latest,
-                              job_doc.view());
-      if (!bulk.execute()) {
-        throw std::runtime_error(
-            "InsertRecoveredJob bulk write returned empty result");
-      }
-    };
-
-    if (RunRequeueAwareWrite_(requeue_count, exec_upsert)) {
-      if (m_job_summary_enabled_) NotifyJobAggregationWorker_(1);
-      return true;
-    }
-  } catch (const std::exception& e) {
-    CRANE_LOGGER_ERROR(m_logger_, e.what());
-  }
-  CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory JobInCtld.");
-  return false;
-}
-
-bool MongodbClient::InsertJob(JobInCtld* job) {
-  if (job->EndTime() < job->StartTime()) {
-    CRANE_ERROR("Job #{} end time {} is invalid, start time {}.", job->JobId(),
-                job->EndTime(), job->StartTime());
-    return false;
-  }
-  if (job->EndTimeInUnixSecond() == kJobMaxTimeStampSec) {
-    CRANE_ERROR("Job #{} end time {} is invalid default value", job->JobId(),
-                job->EndTime());
-    return false;
-  }
-  const int32_t requeue_count = static_cast<int32_t>(job->RequeueCount());
-  document job_doc = JobInCtldToDocument_(job);
-  job_doc.append(kvp("is_latest", true));
-
-  try {
-    if (!GetClient_() || !GetSession_()) return false;
-    mongocxx::options::bulk_write bulk_options;
-    auto exec_upsert = [&](mongocxx::client_session* session) {
-      auto bulk =
-          (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
-              *session, bulk_options);
-      AppendUpsertJobBulkOps_(bulk, job->JobId(), requeue_count, true,
-                              job_doc.view());
-      if (!bulk.execute()) {
-        throw std::runtime_error("InsertJob bulk write returned empty result");
-      }
-    };
-
-    if (RunRequeueAwareWrite_(requeue_count, exec_upsert)) {
-      if (m_job_summary_enabled_) NotifyJobAggregationWorker_(1);
-      return true;
-    }
-  } catch (const std::exception& e) {
-    CRANE_LOGGER_ERROR(m_logger_, e.what());
-  }
-
-  CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory JobInCtld.");
-  return false;
-}
-
-bool MongodbClient::InsertJobs(const std::unordered_set<JobInCtld*>& jobs) {
-  if (jobs.empty()) return false;
-  size_t inserted_count = 0;
-  try {
-    if (!GetClient_() || !GetSession_()) return false;
-    struct RequeueJobEntry {
-      job_id_t job_id;
-      int32_t requeue_count;
-      document job_doc;
-    };
-    std::vector<JobInCtld*> fresh_jobs;
-    std::vector<RequeueJobEntry> requeue_entries;
-    fresh_jobs.reserve(jobs.size());
-    for (JobInCtld* job : jobs) {
-      const int32_t requeue_count = static_cast<int32_t>(job->RequeueCount());
-      if (requeue_count <= 0) {
-        fresh_jobs.push_back(job);
-      } else {
-        document job_doc = JobInCtldToDocument_(job);
-        job_doc.append(kvp("is_latest", true));
-        requeue_entries.push_back(
-            RequeueJobEntry{job->JobId(), requeue_count, std::move(job_doc)});
-      }
-    }
-
-    mongocxx::options::bulk_write bulk_options;
-    if (!fresh_jobs.empty()) {
-      auto bulk =
-          (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
-              *GetSession_(), bulk_options);
-      for (JobInCtld* job : fresh_jobs) {
-        document job_doc = JobInCtldToDocument_(job);
-        job_doc.append(kvp("is_latest", true));
-        AppendUpsertJobBulkOps_(bulk, job->JobId(), 0, true, job_doc.view());
-      }
-      if (!bulk.execute()) {
-        CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory JobInCtld.");
-        return false;
-      }
-      inserted_count += fresh_jobs.size();
-    }
-
-    for (size_t offset = 0; offset < requeue_entries.size();) {
-      const size_t end = NextRequeueTxnChunkEnd_(
-          requeue_entries, offset, [](const RequeueJobEntry& entry) {
-            return entry.job_doc.view().length();
-          });
-      const bool txn_ok =
-          CommitTransaction([&](mongocxx::client_session* session) {
-            auto bulk = (*GetClient_())[m_db_name_][m_job_collection_name_]
-                            .create_bulk_write(*session, bulk_options);
-            for (size_t i = offset; i < end; ++i) {
-              const auto& entry = requeue_entries[i];
-              AppendUpsertJobBulkOps_(bulk, entry.job_id, entry.requeue_count,
-                                      true, entry.job_doc.view());
-            }
-            if (!bulk.execute()) {
-              throw std::runtime_error(
-                  "InsertJobs requeue bulk write returned empty result");
-            }
-          });
-      if (!txn_ok) {
-        if (m_job_summary_enabled_ && inserted_count > 0) {
-          NotifyJobAggregationWorker_(inserted_count);
-        }
-        CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory JobInCtld.");
-        return false;
-      }
-      inserted_count += (end - offset);
-      offset = end;
-    }
-
-    if (m_job_summary_enabled_) NotifyJobAggregationWorker_(inserted_count);
-    return true;
-  } catch (const std::exception& e) {
-    CRANE_LOGGER_ERROR(m_logger_, e.what());
-    if (m_job_summary_enabled_ && inserted_count > 0) {
-      NotifyJobAggregationWorker_(inserted_count);
-    }
-  }
-
-  CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory JobInCtld.");
-  return false;
 }
 
 void MongodbClient::AppendJobIdSelectorClause_(
@@ -1374,383 +1122,468 @@ bool MongodbClient::FetchJobStepRecords(
   return true;
 }
 
-bool MongodbClient::CheckJobDbIdExisted(int64_t job_db_id,
-                                        int32_t requeue_count) {
-  document doc;
-  doc.append(kvp("job_db_id", job_db_id), kvp("requeue_count", requeue_count),
-             kvp("has_job_info", true));
-
+std::optional<MongodbClient::JobStatusMap> MongodbClient::FetchJobStatus(
+    const std::unordered_set<job_id_t>& ids) {
+  JobStatusMap results;
+  if (ids.empty()) return results;
+  using bsoncxx::builder::basic::make_document;
   try {
-    bsoncxx::stdx::optional<bsoncxx::document::value> result =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].find_one(
-            doc.view());
-    if (result) {
-      return true;
+    array job_ids;
+    for (auto id : ids) job_ids.append(static_cast<int32_t>(id));
+    auto filter =
+        make_document(kvp("is_latest", true), kvp("has_job_info", true),
+                      kvp("job_id", make_document(kvp("$in", job_ids))));
+    mongocxx::options::find opts;
+    opts.projection(make_document(kvp("job_id", 1), kvp("job_db_id", 1),
+                                  kvp("requeue_count", 1), kvp("state", 1),
+                                  kvp("exit_code", 1), kvp("time_start", 1),
+                                  kvp("time_end", 1)));
+    auto coll = (*GetClient_())[m_db_name_][m_job_collection_name_];
+    for (auto view : coll.find(filter.view(), opts)) {
+      const auto id = ViewGetArithmeticValue_<job_id_t>(view["job_id"]);
+      HistoricalJobStatus candidate{
+          ViewGetArithmeticValue_<job_db_id_t>(view["job_db_id"]),
+          ViewGetArithmeticValue_<int32_t>(view["requeue_count"]),
+          static_cast<crane::grpc::JobStatus>(
+              ViewGetArithmeticValue_<int32_t>(view["state"])),
+          ViewGetArithmeticValue_<uint32_t>(view["exit_code"]),
+          ViewGetArithmeticValue_<int64_t>(view["time_end"]),
+          ViewGetArithmeticValue_<int64_t>(view["time_start"])};
+      auto [it, inserted] = results.try_emplace(id, candidate);
+      if (!inserted && candidate.Version() > it->second.Version())
+        it->second = candidate;
     }
   } catch (const std::exception& e) {
-    CRANE_LOGGER_ERROR(m_logger_, e.what());
-  }
-
-  return false;
-}
-
-std::unordered_map<
-    job_id_t, std::tuple<crane::grpc::JobStatus, uint32_t, int64_t, int64_t>>
-MongodbClient::FetchJobStatus(const std::unordered_set<job_id_t>& job_ids) {
-  std::unordered_map<
-      job_id_t, std::tuple<crane::grpc::JobStatus, uint32_t, int64_t, int64_t>>
-      result;
-
-  if (job_ids.empty()) {
-    return result;
-  }
-
-  try {
-    document filter;
-    filter.append(kvp("is_latest", true), kvp("has_job_info", true));
-    filter.append(kvp("job_id", [&job_ids](sub_document job_id_doc) {
-      array job_id_array;
-      for (const auto& job_id : job_ids) {
-        job_id_array.append(static_cast<std::int32_t>(job_id));
-      }
-      job_id_doc.append(kvp("$in", job_id_array));
-    }));
-
-    mongocxx::options::find options;
-    document projection;
-    projection.append(kvp("job_id", 1));
-    projection.append(kvp("state", 1));
-    projection.append(kvp("exit_code", 1));
-    projection.append(kvp("time_end", 1));
-    projection.append(kvp("time_start", 1));
-    options.projection(projection.view());
-
-    mongocxx::cursor cursor =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].find(filter.view(),
-                                                                 options);
-
-    for (auto view : cursor) {
-      job_id_t fetched_job_id = view["job_id"].get_int32().value;
-      crane::grpc::JobStatus status =
-          static_cast<crane::grpc::JobStatus>(view["state"].get_int32().value);
-      uint32_t exit_code = view["exit_code"].get_int32().value;
-      int64_t time_end = view["time_end"].get_int64().value;
-      int64_t time_start = view["time_start"].get_int64().value;
-
-      result.emplace(fetched_job_id,
-                     std::make_tuple(status, exit_code, time_end, time_start));
-    }
-  } catch (const std::exception& e) {
-    CRANE_ERROR("Failed to fetch job status by IDs: {}", e.what());
-  }
-
-  return result;
-}
-
-std::optional<MongodbClient::ArrayTaskAggregateInfo>
-MongodbClient::FetchArrayTaskAggregateInfo(job_id_t array_job_id) {
-  ArrayTaskAggregateInfo result;
-
-  try {
-    document filter;
-    filter.append(kvp("is_latest", true), kvp("has_job_info", true),
-                  kvp("array_job_id", static_cast<std::int32_t>(array_job_id)));
-
-    mongocxx::options::find options;
-    document projection;
-    projection.append(kvp("state", 1));
-    projection.append(kvp("exit_code", 1));
-    options.projection(projection.view());
-
-    mongocxx::cursor cursor =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].find(filter.view(),
-                                                                 options);
-
-    for (auto view : cursor) {
-      crane::grpc::JobStatus status =
-          static_cast<crane::grpc::JobStatus>(view["state"].get_int32().value);
-      uint32_t exit_code = view["exit_code"].get_int32().value;
-      result.max_exit_code = std::max(result.max_exit_code, exit_code);
-
-      if (status == crane::grpc::JobStatus::Completed && exit_code == 0) {
-        continue;
-      }
-
-      switch (status) {
-      case crane::grpc::JobStatus::Cancelled:
-        result.any_cancelled = true;
-        break;
-      case crane::grpc::JobStatus::ExceedTimeLimit:
-        result.any_exceed_time_limit = true;
-        break;
-      case crane::grpc::JobStatus::OutOfMemory:
-        result.any_out_of_memory = true;
-        break;
-      default:
-        result.any_failed = true;
-        break;
-      }
-    }
-  } catch (const std::exception& e) {
-    CRANE_ERROR("Failed to fetch array task aggregate for job #{}: {}",
-                array_job_id, e.what());
+    CRANE_ERROR("Failed to read dependency history: {}", e.what());
     return std::nullopt;
   }
-
-  return result;
+  return results;
 }
 
-bool MongodbClient::InsertRecoveredStep(
-    crane::grpc::StepInEmbeddedDb const& step_in_embedded_db) {
-  const auto job_id = step_in_embedded_db.step_to_ctld().job_id();
-  const auto& attr = step_in_embedded_db.runtime_attr();
-  const int32_t requeue_count = attr.requeue_count();
-  if (CheckStepExisted(job_id, requeue_count, attr.step_id())) return true;
-
-  document step_doc = StepInEmbeddedDbToDocument_(step_in_embedded_db);
-  document filter;
-  filter.append(kvp("job_id", static_cast<int32_t>(job_id)),
-                kvp("requeue_count", requeue_count));
-
-  // Build step upsert: $setOnInsert sets is_latest only when creating a new
-  // placeholder document so a delayed or replayed step write never resurrects
-  // an already-demoted document.
-  auto make_step_update = [&](bool is_latest) {
-    document update_doc;
-    update_doc.append(kvp("$push", [&step_doc](sub_document push_doc) {
-      push_doc.append(kvp("steps", step_doc));
-    }));
-    update_doc.append(kvp("$setOnInsert", [&job_id, requeue_count, is_latest](
-                                              sub_document set_on_insert) {
-      set_on_insert.append(kvp("job_id", static_cast<int32_t>(job_id)),
-                           kvp("requeue_count", requeue_count),
-                           kvp("has_job_info", false),
-                           kvp("is_latest", is_latest));
-    }));
-    return update_doc;
-  };
-
-  try {
-    if (!GetClient_() || !GetSession_()) return false;
-    mongocxx::options::bulk_write bulk_options;
-    auto exec_upsert = [&](mongocxx::client_session* session) {
-      const bool is_latest =
-          !HasNewerRequeueRecord_(*session, job_id, requeue_count);
-      document update_doc = make_step_update(is_latest);
-      auto bulk =
-          (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
-              *session, bulk_options);
-      if (is_latest) {
-        AppendDemoteOlderAttemptsBulkOp_(bulk, job_id, requeue_count);
+bool MongodbClient::MergeOutboxJobStatus(
+    EmbeddedDbClient& store, const std::unordered_set<job_id_t>& ids,
+    JobStatusMap* status_map) {
+  std::string cursor;
+  std::vector<EmbeddedDbClient::OutboxEntry> records;
+  for (;;) {
+    if (!store.ReadOutbox(cursor, 256, &records)) return false;
+    if (records.empty()) break;
+    for (const auto& record : records) {
+      if (!EmbeddedDbClient::IsOutboxJobKey(record.key)) continue;
+      crane::grpc::JobInEmbeddedDb stored;
+      if (!stored.ParseFromString(record.value)) {
+        CRANE_ERROR("Unreadable dependency outbox key {}", record.key);
+        return false;
       }
-      mongocxx::model::update_one upsert_op{filter.view(), update_doc.view()};
-      upsert_op.upsert(true);
-      bulk.append(upsert_op);
-      if (!bulk.execute()) {
-        throw std::runtime_error(
-            "InsertRecoveredStep bulk write returned empty result");
+      const auto& attr = stored.runtime_attr();
+      if (!ids.contains(attr.job_id())) continue;
+      HistoricalJobStatus candidate{attr.job_db_id(),
+                                    attr.requeue_count(),
+                                    attr.status(),
+                                    attr.exit_code(),
+                                    attr.end_time().seconds(),
+                                    attr.start_time().seconds()};
+      auto [it, inserted] = status_map->try_emplace(attr.job_id(), candidate);
+      if (!inserted && candidate.Version() == it->second.Version() &&
+          candidate != it->second) {
+        CRANE_ERROR("Conflicting dependency history for {}", record.key);
+        return false;
       }
-    };
-
-    if (RunRequeueAwareWrite_(requeue_count, exec_upsert)) return true;
-  } catch (const std::exception& e) {
-    CRANE_LOGGER_ERROR(m_logger_, e.what());
+      if (!inserted && candidate.Version() > it->second.Version())
+        it->second = candidate;
+    }
+    cursor = records.back().key;
   }
-  CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory StepInCtld.");
-  return false;
+  return true;
 }
 
-bool MongodbClient::InsertSteps(const std::unordered_set<StepInCtld*>& steps) {
+void MongodbClient::WriteArchiveBatch_(
+    std::span<const EmbeddedDbClient::OutboxEntry> entries) {
+  if (entries.empty()) return;
+  using bsoncxx::builder::basic::make_array;
   using bsoncxx::builder::basic::make_document;
-  if (steps.empty()) return false;
+  using AttemptVersion = std::pair<job_db_id_t, int32_t>;
 
-  // Group steps by (job_id, requeue_count) composite key; requeue entries are
-  // processed in ascending (job_id, requeue_count) order so any newer attempt
-  // wins is_latest deterministically.
-  using JobRequeueKey = std::pair<job_id_t, int32_t>;
+  struct ParsedJobEntry {
+    job_id_t job_id;
+    job_db_id_t job_db_id;
+    int32_t requeue_count;
+    document doc;
+  };
+  struct ParsedStepEntry {
+    job_id_t job_id;
+    job_db_id_t job_db_id;
+    int32_t requeue_count;
+    int32_t step_id;
+    document doc;
+  };
+  using ParsedEntry = std::variant<ParsedJobEntry, ParsedStepEntry>;
 
-  absl::flat_hash_map<JobRequeueKey, std::vector<StepInCtld*>> steps_by_job;
-  for (const auto& step : steps) {
-    steps_by_job[{step->job_id, step->RequeueCount()}].push_back(step);
-  }
-  std::vector<JobRequeueKey> fresh_keys;
-  std::vector<JobRequeueKey> requeue_keys;
-  for (const auto& [key, _] : steps_by_job) {
-    if (key.second <= 0) {
-      fresh_keys.push_back(key);
+  std::vector<ParsedEntry> parsed;
+  parsed.reserve(entries.size());
+  absl::flat_hash_map<job_id_t, AttemptVersion> batch_max_version;
+  size_t jobs = 0;
+
+  for (const auto& entry : entries) {
+    if (EmbeddedDbClient::IsOutboxJobKey(entry.key)) {
+      crane::grpc::JobInEmbeddedDb job;
+      if (!job.ParseFromString(entry.value))
+        throw std::invalid_argument("invalid job snapshot");
+      const auto& attr = job.runtime_attr();
+      if (entry.key != EmbeddedDbClient::OutboxJobKey(attr.job_db_id(),
+                                                      attr.requeue_count()))
+        throw std::invalid_argument("job identity mismatch");
+      const AttemptVersion version{attr.job_db_id(), attr.requeue_count()};
+      auto [it, inserted] = batch_max_version.emplace(attr.job_id(), version);
+      if (!inserted && version > it->second) it->second = version;
+      parsed.emplace_back(ParsedJobEntry{attr.job_id(), attr.job_db_id(),
+                                         attr.requeue_count(),
+                                         JobInEmbeddedDbToDocument(job)});
+      ++jobs;
     } else {
-      requeue_keys.push_back(key);
+      crane::grpc::StepInEmbeddedDb step;
+      if (!step.ParseFromString(entry.value))
+        throw std::invalid_argument("invalid step snapshot");
+      const auto& attr = step.runtime_attr();
+      if (entry.key != EmbeddedDbClient::OutboxStepKey(attr.job_db_id(),
+                                                       attr.requeue_count(),
+                                                       attr.step_id()))
+        throw std::invalid_argument("step identity mismatch");
+      const job_id_t job_id = step.step_to_ctld().job_id();
+      const AttemptVersion version{attr.job_db_id(), attr.requeue_count()};
+      auto [it, inserted] = batch_max_version.emplace(job_id, version);
+      if (!inserted && version > it->second) it->second = version;
+      parsed.emplace_back(ParsedStepEntry{job_id, attr.job_db_id(),
+                                          attr.requeue_count(),
+                                          static_cast<int32_t>(attr.step_id()),
+                                          StepInEmbeddedDbToDocument_(step)});
     }
   }
-  std::sort(requeue_keys.begin(), requeue_keys.end());
 
-  auto append_step_upsert = [](mongocxx::bulk_write& bulk, job_id_t job_id,
-                               int32_t requeue_count,
-                               bsoncxx::array::view steps_array,
-                               bool is_latest) {
-    // - $push: append steps to existing document, sorted by step_id
-    // - $setOnInsert: create minimal placeholder document if it doesn't exist
-    //   (setting is_latest only on insert prevents a delayed cancel-thread step
-    //   write from resurrecting an already-demoted prior attempt)
-    document filter;
-    filter.append(kvp("job_id", static_cast<int32_t>(job_id)),
-                  kvp("requeue_count", requeue_count));
-    document update_doc;
-    update_doc.append(kvp("$push", [steps_array](sub_document push_doc) {
-      push_doc.append(kvp("steps", [steps_array](sub_document each_doc) {
-        each_doc.append(kvp("$each", steps_array));
-        each_doc.append(kvp("$sort", [](sub_document sort_doc) {
-          sort_doc.append(kvp("step_id", 1));
-        }));
-      }));
-    }));
-    update_doc.append(kvp("$setOnInsert", [job_id, requeue_count, is_latest](
-                                              sub_document set_on_insert) {
-      set_on_insert.append(kvp("job_id", static_cast<int32_t>(job_id)),
-                           kvp("requeue_count", requeue_count),
-                           kvp("has_job_info", false),
-                           kvp("is_latest", is_latest));
-    }));
-    mongocxx::model::update_one update_op{filter.view(), update_doc.view()};
-    update_op.upsert(true);
-    bulk.append(update_op);
+  mongocxx::write_concern concern;
+  concern.acknowledge_level(mongocxx::write_concern::level::k_majority);
+  concern.journal(true);
+  concern.timeout(5s);
+
+  auto* client = GetClient_();
+  if (!client) throw std::runtime_error("outbox client unavailable");
+  auto collection = (*client)[m_db_name_][m_job_collection_name_];
+  auto build_and_execute = [&](mongocxx::client_session* session,
+                               bool in_transaction) {
+    array batch_job_ids;
+    for (const auto& [job_id, _] : batch_max_version) {
+      batch_job_ids.append(static_cast<int32_t>(job_id));
+    }
+
+    absl::flat_hash_map<job_id_t, AttemptVersion> existing_max_version;
+    mongocxx::options::find probe_opts;
+    probe_opts.projection(make_document(kvp("_id", 0), kvp("job_id", 1),
+                                        kvp("job_db_id", 1),
+                                        kvp("requeue_count", 1)));
+    auto probe_filter =
+        make_document(kvp("job_id", make_document(kvp("$in", batch_job_ids))));
+    auto cursor =
+        session ? collection.find(*session, probe_filter.view(), probe_opts)
+                : collection.find(probe_filter.view(), probe_opts);
+    for (auto view : cursor) {
+      if (!view["job_id"]) continue;
+      const job_id_t jid = static_cast<job_id_t>(
+          ViewGetArithmeticValue_<int32_t>(view["job_id"]));
+      const AttemptVersion ver{
+          ViewValueOr_(view["job_db_id"], int64_t{-1}),
+          ViewValueOr_(view["requeue_count"], int32_t{-1})};
+      auto [it, inserted] = existing_max_version.emplace(jid, ver);
+      if (!inserted && ver > it->second) it->second = ver;
+    }
+
+    // If any entry supersedes an existing MongoDB document for the same job_id,
+    // rerun atomically in a transaction so demotion and upsert happen together.
+    if (!in_transaction) {
+      for (const auto& [jid, batch_ver] : batch_max_version) {
+        if (auto it = existing_max_version.find(jid);
+            it != existing_max_version.end() && batch_ver > it->second) {
+          return false;
+        }
+      }
+    }
+
+    absl::flat_hash_map<job_id_t, AttemptVersion> winning_version =
+        batch_max_version;
+    for (const auto& [jid, existing_ver] : existing_max_version) {
+      auto& win = winning_version[jid];
+      if (existing_ver > win) win = existing_ver;
+    }
+
+    mongocxx::options::bulk_write opts;
+    opts.ordered(true);
+    if (!in_transaction) opts.write_concern(concern);
+    auto bulk = session ? collection.create_bulk_write(*session, opts)
+                        : collection.create_bulk_write(opts);
+
+    if (in_transaction) {
+      for (const auto& [jid, win] : winning_version) {
+        auto it = existing_max_version.find(jid);
+        if (it == existing_max_version.end() || win <= it->second) continue;
+        auto demote_filter = make_document(
+            kvp("job_id", static_cast<int32_t>(jid)), kvp("is_latest", true),
+            kvp("$or",
+                make_array(
+                    make_document(
+                        kvp("job_db_id", make_document(kvp("$lt", win.first)))),
+                    make_document(kvp("job_db_id", win.first),
+                                  kvp("requeue_count",
+                                      make_document(kvp("$lt", win.second)))),
+                    make_document(kvp("job_db_id",
+                                      make_document(kvp("$exists", false)))))));
+        auto demote_update =
+            make_document(kvp("$set", make_document(kvp("is_latest", false))));
+        bulk.append(mongocxx::model::update_many{demote_filter.view(),
+                                                 demote_update.view()});
+      }
+    }
+
+    for (const auto& item : parsed) {
+      if (const auto* job = std::get_if<ParsedJobEntry>(&item)) {
+        const AttemptVersion ver{job->job_db_id, job->requeue_count};
+        const bool is_latest = (ver == winning_version.at(job->job_id));
+        auto key = make_document(kvp("job_db_id", job->job_db_id),
+                                 kvp("requeue_count", job->requeue_count));
+        document set_doc;
+        for (auto&& elem : job->doc.view())
+          set_doc.append(kvp(elem.key(), elem.get_value()));
+        set_doc.append(kvp("is_latest", is_latest));
+        document update;
+        update.append(
+            kvp("$set", set_doc.view()),
+            kvp("$setOnInsert", make_document(kvp("steps", make_array()))));
+        if (!job->doc.view()["deadline"])
+          update.append(kvp("$unset", make_document(kvp("deadline", ""))));
+        mongocxx::model::update_one op{std::move(key), update.extract()};
+        op.upsert(true);
+        bulk.append(op);
+      } else {
+        const auto& step = std::get<ParsedStepEntry>(item);
+        const AttemptVersion ver{step.job_db_id, step.requeue_count};
+        const bool is_latest = (ver == winning_version.at(step.job_id));
+        auto identity = make_document(kvp("job_db_id", step.job_db_id),
+                                      kvp("requeue_count", step.requeue_count));
+        auto placeholder = make_document(
+            kvp("$setOnInsert",
+                make_document(kvp("job_id", static_cast<int32_t>(step.job_id)),
+                              kvp("has_job_info", false),
+                              kvp("is_latest", is_latest),
+                              kvp("steps", make_array()))));
+        mongocxx::model::update_one first{std::move(identity),
+                                          std::move(placeholder)};
+        first.upsert(true);
+        bulk.append(first);
+        auto filter = make_document(
+            kvp("job_db_id", step.job_db_id),
+            kvp("requeue_count", step.requeue_count),
+            kvp("steps.step_id", make_document(kvp("$ne", step.step_id))));
+        auto update = make_document(
+            kvp("$push",
+                make_document(
+                    kvp("steps",
+                        make_document(
+                            kvp("$each", make_array(step.doc.view())),
+                            kvp("$sort", make_document(kvp("step_id", 1))))))));
+        bulk.append(
+            mongocxx::model::update_one{std::move(filter), std::move(update)});
+      }
+    }
+    if (!bulk.execute())
+      throw std::runtime_error("outbox write unacknowledged");
+    return true;
   };
 
-  mongocxx::options::bulk_write bulk_options;
-
-  try {
-    if (!GetClient_() || !GetSession_()) return false;
-    if (!fresh_keys.empty()) {
-      auto bulk =
-          (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
-              *GetSession_(), bulk_options);
-      for (const auto& key : fresh_keys) {
-        array steps_array;
-        for (const auto& step : steps_by_job[key]) {
-          steps_array.append(StepInCtldToDocument_(step));
-        }
-        append_step_upsert(bulk, key.first, key.second, steps_array.view(),
-                           true);
-      }
-      if (!bulk.execute()) {
-        CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory StepInCtld.");
-        return false;
-      }
-    }
-
-    // Pre-serialize requeue step arrays once so transaction retries do not
-    // rebuild BSON and chunks can be bounded by both count and payload size
-    // (staying well below MongoDB 4.0's 16 MiB single-transaction oplog limit).
-    struct RequeueStepEntry {
-      job_id_t job_id;
-      int32_t requeue_count;
-      bsoncxx::array::value steps_array;
-    };
-    std::vector<RequeueStepEntry> requeue_entries;
-    requeue_entries.reserve(requeue_keys.size());
-    for (const auto& key : requeue_keys) {
-      array steps_array;
-      for (const auto& step : steps_by_job[key]) {
-        steps_array.append(StepInCtldToDocument_(step));
-      }
-      requeue_entries.push_back(
-          RequeueStepEntry{key.first, key.second, steps_array.extract()});
-    }
-
-    // Chunk transactional requeue step writes and probe existing max
-    // requeue_count once per chunk via covered index scan.
-    for (size_t offset = 0; offset < requeue_entries.size();) {
-      const size_t end = NextRequeueTxnChunkEnd_(
-          requeue_entries, offset, [](const RequeueStepEntry& entry) {
-            return entry.steps_array.view().length();
-          });
-
-      const bool txn_ok =
-          CommitTransaction([&](mongocxx::client_session* session) {
-            auto collection =
-                (*GetClient_())[m_db_name_][m_job_collection_name_];
-            array chunk_job_ids;
-            for (size_t i = offset; i < end; ++i) {
-              if (i == offset ||
-                  requeue_entries[i].job_id != requeue_entries[i - 1].job_id) {
-                chunk_job_ids.append(
-                    static_cast<int32_t>(requeue_entries[i].job_id));
-              }
-            }
-
-            absl::flat_hash_map<job_id_t, int32_t> latest_requeue_by_job;
-            mongocxx::options::find probe_opts;
-            probe_opts.projection(make_document(kvp("_id", 0), kvp("job_id", 1),
-                                                kvp("requeue_count", 1)));
-            auto probe_filter = make_document(
-                kvp("job_id", make_document(kvp("$in", chunk_job_ids))));
-            for (auto view :
-                 collection.find(*session, probe_filter.view(), probe_opts)) {
-              if (!view["job_id"]) continue;
-              const job_id_t jid = static_cast<job_id_t>(
-                  ViewGetArithmeticValue_<int32_t>(view["job_id"]));
-              const int32_t rc =
-                  ViewValueOr_(view["requeue_count"], int32_t{-1});
-              auto [it, inserted] = latest_requeue_by_job.emplace(jid, rc);
-              if (!inserted && rc > it->second) it->second = rc;
-            }
-
-            auto bulk = collection.create_bulk_write(*session, bulk_options);
-            for (size_t i = offset; i < end; ++i) {
-              const auto& entry = requeue_entries[i];
-              auto it = latest_requeue_by_job.find(entry.job_id);
-              const bool is_latest = (it == latest_requeue_by_job.end() ||
-                                      it->second <= entry.requeue_count);
-              if (is_latest) {
-                AppendDemoteOlderAttemptsBulkOp_(bulk, entry.job_id,
-                                                 entry.requeue_count);
-                latest_requeue_by_job[entry.job_id] = entry.requeue_count;
-              }
-              append_step_upsert(bulk, entry.job_id, entry.requeue_count,
-                                 entry.steps_array.view(), is_latest);
-            }
-            if (!bulk.execute()) {
-              throw std::runtime_error(
-                  "InsertSteps requeue bulk write returned empty result");
-            }
-          });
-      if (!txn_ok) {
-        CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory StepInCtld.");
-        return false;
-      }
-      offset = end;
-    }
-
-    return true;
-  } catch (const std::exception& e) {
-    CRANE_LOGGER_ERROR(m_logger_, e.what());
+  if (!build_and_execute(nullptr, /*in_transaction=*/false)) {
+    mongocxx::options::transaction txn_opts;
+    txn_opts.write_concern(concern);
+    txn_opts.read_concern(m_rc_local_);
+    txn_opts.read_preference(m_rp_primary_);
+    auto* session = GetSession_();
+    if (!session) throw std::runtime_error("outbox session unavailable");
+    session->with_transaction(
+        [&](mongocxx::client_session* session) {
+          build_and_execute(session, /*in_transaction=*/true);
+        },
+        txn_opts);
   }
-
-  CRANE_LOGGER_ERROR(m_logger_, "Failed to insert in-memory StepInCtld.");
-  return false;
+  if (jobs && m_job_summary_enabled_) NotifyJobAggregationWorker_(jobs);
 }
 
-bool MongodbClient::CheckStepExisted(job_id_t job_id, int32_t requeue_count,
-                                     step_id_t step_id) {
-  // Query for a job with the given job_id that contains a step with the given
-  // step_id
-  document filter;
-  filter.append(kvp("job_id", static_cast<int32_t>(job_id)));
-  filter.append(kvp("requeue_count", requeue_count),
-                kvp("steps.step_id", static_cast<int32_t>(step_id)));
+void MongodbClient::StartAccountingWorkers() {
+  if (m_job_summary_enabled_) StartJobAggregationWorker_();
+  archive_worker_ = std::thread(&MongodbClient::ArchiveWorkerLoop_, this);
+}
 
-  try {
-    bsoncxx::stdx::optional<bsoncxx::document::value> result =
-        (*GetClient_())[m_db_name_][m_job_collection_name_].find_one(
-            filter.view());
-    if (result) {
-      return true;
-    }
-  } catch (const std::exception& e) {
-    CRANE_LOGGER_ERROR(m_logger_, e.what());
+void MongodbClient::StopAccountingWorkers() {
+  m_thread_stop_ = true;
+  archive_wakeup_.notify_all();
+  if (archive_worker_.joinable()) archive_worker_.join();
+  StopJobAggregationWorker_();
+}
+
+std::unique_lock<std::timed_mutex> MongodbClient::TryLockAccountingOperations(
+    std::chrono::milliseconds timeout) {
+  return std::unique_lock<std::timed_mutex>(accounting_operation_mutex_,
+                                            timeout);
+}
+
+// Codes apply only to definite, deterministic write errors. A lost majority
+// acknowledgement, selection failure or unknown result is always replayed.
+bool MongodbClient::IsRejectedRecord(const std::exception& e) {
+  if (dynamic_cast<const std::invalid_argument*>(&e) ||
+      dynamic_cast<const bsoncxx::exception*>(&e) ||
+      dynamic_cast<const mongocxx::logic_error*>(&e)) {
+    return true;
   }
+  const auto* op = dynamic_cast<const mongocxx::operation_exception*>(&e);
+  if (!op) return false;
 
-  return false;
+  auto is_deterministic_server_code = [](int64_t code) {
+    switch (code) {
+    case 2:      // BadValue
+    case 121:    // DocumentValidationFailure
+    case 10334:  // BSONObjectTooLarge
+    case 17419:  // DocumentTooLargeForStorage
+      return true;
+    default:
+      return false;
+    }
+  };
+  auto extract_code =
+      [](const bsoncxx::document::view& doc) -> std::optional<int64_t> {
+    auto elem = doc["code"];
+    if (!elem) return std::nullopt;
+    if (elem.type() == bsoncxx::type::k_int32) return elem.get_int32().value;
+    if (elem.type() == bsoncxx::type::k_int64) return elem.get_int64().value;
+    return std::nullopt;
+  };
+
+  bool has_server_error = false;
+  bool all_server_errors_deterministic = true;
+  if (const auto& raw = op->raw_server_error(); raw && !raw->view().empty()) {
+    const auto view = raw->view();
+    if (auto wce = view["writeConcernErrors"];
+        wce && wce.type() == bsoncxx::type::k_array &&
+        !wce.get_array().value.empty()) {
+      return false;
+    }
+    auto inspect_error_array = [&](std::string_view field) {
+      auto arr = view[field];
+      if (!arr || arr.type() != bsoncxx::type::k_array) return;
+      for (const auto& item : arr.get_array().value) {
+        has_server_error = true;
+        if (item.type() != bsoncxx::type::k_document) {
+          all_server_errors_deterministic = false;
+          continue;
+        }
+        auto code = extract_code(item.get_document().value);
+        if (!code || !is_deterministic_server_code(*code))
+          all_server_errors_deterministic = false;
+      }
+    };
+    inspect_error_array("writeErrors");
+    inspect_error_array("errorReplies");
+    if (auto top_code = extract_code(view)) {
+      has_server_error = true;
+      if (!is_deterministic_server_code(*top_code))
+        all_server_errors_deterministic = false;
+    }
+  }
+  if (has_server_error) return all_server_errors_deterministic;
+
+  // No server error payload: classify client-side libmongoc codes only.
+  // Excludes code 2 (MONGOC_ERROR_STREAM_INVALID_STATE).
+  switch (op->code().value()) {
+  case 8:   // MONGOC_ERROR_CLIENT_TOO_BIG
+  case 18:  // MONGOC_ERROR_BSON_INVALID (e.g. oversized BSON > 16 MiB)
+  case 22:  // MONGOC_ERROR_COMMAND_INVALID_ARG
+    return true;
+  default:
+    return false;
+  }
+}
+
+void MongodbClient::ArchiveWorkerLoop_() {
+  using Clock = std::chrono::steady_clock;
+  std::unordered_map<std::string, Clock::time_point> cooldown;
+  std::vector<EmbeddedDbClient::OutboxEntry> entries;
+  std::string cursor;
+  auto backoff = 200ms;
+  uint64_t retries = 0;
+  auto next_report = Clock::now();
+  while (!m_thread_stop_) {
+    if (Clock::now() >= next_report) {
+      if (auto stats = g_embedded_db_client->GetOutboxStats()) {
+        const auto age =
+            stats->oldest_timestamp
+                ? std::max<int64_t>(0, absl::ToUnixSeconds(absl::Now()) -
+                                           stats->oldest_timestamp)
+                : 0;
+        CRANE_INFO(
+            "Accounting outbox records={} bytes={} oldest_age_seconds={} "
+            "retries={}",
+            stats->records, stats->bytes, age, retries);
+      }
+      next_report = Clock::now() + 60s;
+    }
+    bool idle = false;
+    try {
+      std::lock_guard guard(accounting_operation_mutex_);
+      if (!g_embedded_db_client->ReadOutbox(cursor, 128, &entries))
+        throw std::runtime_error("outbox read failed");
+      if (entries.empty()) {
+        cursor.clear();
+        idle = true;
+      } else {
+        cursor = entries.back().key;
+        const auto now = Clock::now();
+        std::erase_if(cooldown,
+                      [now](const auto& it) { return it.second <= now; });
+        std::erase_if(entries, [&](const auto& item) {
+          return cooldown.contains(item.key);
+        });
+        if (entries.empty()) continue;
+        std::vector<std::string> confirmed;
+        try {
+          WriteArchiveBatch_(entries);
+          for (const auto& item : entries) confirmed.push_back(item.key);
+        } catch (const std::exception& batch_error) {
+          if (!IsRejectedRecord(batch_error)) throw;
+          for (const auto& item : entries) {
+            if (m_thread_stop_) break;
+            try {
+              WriteArchiveBatch_(std::span(&item, 1));
+              confirmed.push_back(item.key);
+            } catch (const std::exception& err) {
+              if (!IsRejectedRecord(err)) throw;
+              ++retries;
+              cooldown[item.key] = Clock::now() + 30s;
+              CRANE_ERROR("Rejected outbox record {}, retry in 30 seconds: {}",
+                          item.key, err.what());
+            }
+          }
+        }
+        if (!g_embedded_db_client->ConfirmOutbox(confirmed))
+          throw std::runtime_error("outbox cleanup failed");
+      }
+      backoff = 200ms;
+    } catch (const std::exception& err) {
+      ++retries;
+      CRANE_ERROR("Outbox delivery failed near {}: {}", cursor, err.what());
+      cursor.clear();
+      idle = true;
+      backoff = std::min(backoff * 2, 10000ms);
+    }
+    if (idle) {
+      std::unique_lock lock(archive_wait_mutex_);
+      archive_wakeup_.wait_for(lock, backoff,
+                               [this] { return m_thread_stop_.load(); });
+    }
+  }
 }
 
 void MongodbClient::StartJobAggregationWorker_() {
@@ -1813,7 +1646,15 @@ void MongodbClient::JobAggregationWorkerLoop_() {
       retry_backoff_ms, g_config.JobAggregationMaxRetryBackoffMs);
 
   while (!m_job_aggregation_stop_.load(std::memory_order_acquire)) {
-    auto processed = ProcessJobAggregationBatch_();
+    std::optional<size_t> processed;
+    try {
+      processed = ProcessJobAggregationBatch_();
+    } catch (const std::exception& e) {
+      CRANE_LOGGER_ERROR(m_logger_,
+                         "JobAggregationWorker batch failed unexpectedly: {}",
+                         e.what());
+      processed = std::nullopt;
+    }
     if (!processed.has_value()) {
       std::unique_lock lock(m_job_aggregation_mtx_);
       m_job_aggregation_cv_.wait_for(
@@ -1842,7 +1683,14 @@ void MongodbClient::JobAggregationWorkerLoop_() {
   // Best-effort drain of one batch during shutdown. Unprocessed jobs remain
   // aggregated != true and will be picked up on the next ctld start.
   if (m_job_summary_enabled_) {
-    (void)ProcessJobAggregationBatch_();
+    try {
+      (void)ProcessJobAggregationBatch_();
+    } catch (const std::exception& e) {
+      CRANE_LOGGER_ERROR(
+          m_logger_,
+          "JobAggregationWorker shutdown drain failed unexpectedly: {}",
+          e.what());
+    }
   }
 }
 
@@ -1872,16 +1720,16 @@ MongodbClient::FetchPendingAggregationJobs_(size_t limit,
     for (auto&& doc : cursor) {
       auto time_start = ViewValueOr_(doc["time_start"], int64_t{0});
       auto time_end = ViewValueOr_(doc["time_end"], int64_t{0});
-      auto cpus_alloc =
+      // The archived allocation already sums CPUs across all nodes.
+      const auto total_cpus =
           cpu_t::from_raw_value(ViewValueOr_(doc["cpus_alloc"], int64_t{0}));
-      auto nodes_alloc = ViewValueOr_(doc["nodes_alloc"], int64_t{0});
+      const auto nodes_alloc = ViewValueOr_(doc["nodes_alloc"], int64_t{0});
 
-      PendingJobAggregationInfo info;
-      info.job_id =
-          static_cast<job_id_t>(ViewValueOr_(doc["job_id"], int64_t{0}));
+      PendingJobAggregationInfo info{.document_id =
+                                         doc["_id"].get_owning_value()};
       info.time_end = time_end;
       info.has_usage = time_start > 0 && time_end > time_start &&
-                       cpus_alloc.raw_value() > 0 && nodes_alloc > 0;
+                       total_cpus.raw_value() > 0 && nodes_alloc > 0;
       info.aggregation = JobAggregationInfo{
           .account = ViewValueOr_(doc["account"], std::string{}),
           .username = ViewValueOr_(doc["username"], std::string{}),
@@ -1889,7 +1737,7 @@ MongodbClient::FetchPendingAggregationJobs_(size_t limit,
           .wckey = ViewValueOr_(doc["wckey"], std::string{}),
           .start_time = sys_seconds{seconds{time_start}},
           .end_time = sys_seconds{seconds{time_end}},
-          .total_cpus = cpus_alloc * nodes_alloc};
+          .total_cpus = total_cpus};
       jobs.emplace_back(std::move(info));
 
       if (time_end > 0 && (oldest_end == 0 || time_end < oldest_end)) {
@@ -2056,13 +1904,11 @@ bool MongodbClient::MarkJobsAggregatedBatch_(
   if (jobs.empty()) return true;
 
   try {
-    array job_ids;
-    for (const auto& job : jobs) {
-      job_ids.append(static_cast<int32_t>(job.job_id));
-    }
-
+    array ids;
+    for (const auto& job : jobs) ids.append(job.document_id.view());
     auto filter =
-        make_document(kvp("job_id", make_document(kvp("$in", job_ids))));
+        make_document(kvp("_id", make_document(kvp("$in", ids))),
+                      kvp("aggregated", make_document(kvp("$ne", true))));
     auto update = make_document(kvp(
         "$set",
         make_document(kvp("aggregated", true),
@@ -2073,7 +1919,9 @@ bool MongodbClient::MarkJobsAggregatedBatch_(
     auto result =
         (*GetClient_())[m_db_name_][m_job_collection_name_].update_many(
             *session, filter.view(), update.view());
-    if (!result) return false;
+    if (!result ||
+        result->modified_count() != static_cast<int64_t>(jobs.size()))
+      return false;
     if (elapsed_ms) {
       *elapsed_ms =
           duration_cast<milliseconds>(steady_clock::now() - begin).count();
@@ -2088,6 +1936,7 @@ bool MongodbClient::MarkJobsAggregatedBatch_(
 }
 
 std::optional<size_t> MongodbClient::ProcessJobAggregationBatch_() {
+  std::lock_guard guard(accounting_operation_mutex_);
   using namespace std::chrono;
 
   CRANE_TRACE_SCOPE_NAMED(batch_span, "aggregation/batch");
@@ -2267,17 +2116,14 @@ bool MongodbClient::QueryJobSizeSummary(
   // Stage 1: $match - filter documents
   pipeline.match(filter.view());
 
-  // Stage 2: compute total_cpus
+  // Stage 2: use the job-wide allocation for both size and clipped CPU time.
   pipeline.project(make_document(
-      kvp("account", 1), kvp("wckey", 1),
-      kvp("total_cpus",
-          make_document(
-              kvp("$multiply", make_array("$cpus_alloc", "$nodes_alloc")))),
+      kvp("account", 1), kvp("wckey", 1), kvp("total_cpus", "$cpus_alloc"),
       kvp("cpu_time",
           make_document(kvp(
               "$multiply",
               make_array(
-                  "$nodes_alloc", "$cpus_alloc",
+                  "$cpus_alloc",
                   make_document(kvp(
                       "$subtract",
                       make_array(
@@ -3052,10 +2898,10 @@ bool MongodbClient::CommitTransaction(
 
 void MongodbClient::DocumentAppendItem_(document& doc, const std::string& key,
                                         const User::AccountToAttrsMap& value) {
-  doc.append(kvp(key, [&value, this](sub_document map_value_doc) {
+  doc.append(kvp(key, [&value](sub_document map_value_doc) {
     for (const auto& map_item : value) {
       map_value_doc.append(
-          kvp(map_item.first, [&map_item, this](sub_document item_doc) {
+          kvp(map_item.first, [&map_item](sub_document item_doc) {
             item_doc.append(kvp("blocked", map_item.second.blocked));
             SubDocumentAppendItem_(item_doc, "allowed_partition_qos_map",
                                    map_item.second.allowed_partition_qos_map);
@@ -3322,7 +3168,7 @@ void MongodbClient::SubDocumentAppendItem_(sub_document& doc,
 void MongodbClient::SubDocumentAppendItem_(sub_document& doc,
                                            const std::string& key,
                                            const PartitionToLimitMap& value) {
-  doc.append(kvp(key, [&value, this](sub_document mapValueDocument) {
+  doc.append(kvp(key, [&value](sub_document mapValueDocument) {
     for (const auto& [partition, partition_resource] : value) {
       mapValueDocument.append(kvp(partition, [&](sub_document subDoc) {
         subDoc.append(
@@ -3363,7 +3209,7 @@ void MongodbClient::DocumentAppendItem_(document& doc, const std::string& key,
 
 void MongodbClient::DocumentAppendItem_(document& doc, const std::string& key,
                                         const PartitionToLimitMap& value) {
-  doc.append(kvp(key, [&value, this](sub_document mapValueDocument) {
+  doc.append(kvp(key, [&value](sub_document mapValueDocument) {
     for (const auto& [partition, partition_resource] : value) {
       mapValueDocument.append(kvp(partition, [&](sub_document subDoc) {
         subDoc.append(
@@ -4240,7 +4086,7 @@ PodMetaInJob MongodbClient::BsonToPodMeta(const bsoncxx::document::view& doc) {
   return result;
 }
 
-MongodbClient::document MongodbClient::JobInEmbeddedDbToDocument_(
+MongodbClient::document MongodbClient::JobInEmbeddedDbToDocument(
     const crane::grpc::JobInEmbeddedDb& job_in_db) {
   auto const& job_to_ctld = job_in_db.job_to_ctld();
   auto const& runtime_attr = job_in_db.runtime_attr();
@@ -4248,9 +4094,11 @@ MongodbClient::document MongodbClient::JobInEmbeddedDbToDocument_(
   std::optional<PodMetaInJob> pod_meta{std::nullopt};
   std::optional<ContainerMetaInJob> container_meta{std::nullopt};
   if (job_to_ctld.type() == crane::grpc::JobType::Container) {
-    pod_meta = static_cast<PodMetaInJob>(job_to_ctld.pod_meta());
-    container_meta =
-        static_cast<ContainerMetaInJob>(job_to_ctld.container_meta());
+    if (job_to_ctld.has_pod_meta())
+      pod_meta = static_cast<PodMetaInJob>(job_to_ctld.pod_meta());
+    if (job_to_ctld.has_container_meta())
+      container_meta =
+          static_cast<ContainerMetaInJob>(job_to_ctld.container_meta());
   }
 
   auto resources = static_cast<ResourceV3>(runtime_attr.allocated_res());
@@ -4274,10 +4122,17 @@ MongodbClient::document MongodbClient::JobInEmbeddedDbToDocument_(
                              job_to_ctld.mem_per_cpu() * job_to_ctld.ntasks());
   }
 
-  bool using_default_wckey = false;
-  if (g_config.WckeyValid && job_to_ctld.wckey().empty()) {
-    using_default_wckey = true;
-  }
+  if (runtime_attr.has_requested_cpu_raw())
+    cpus_req = cpu_t::from_raw_value(runtime_attr.requested_cpu_raw());
+  if (runtime_attr.has_requested_memory_bytes())
+    mem_req = runtime_attr.requested_memory_bytes();
+  const auto& wckey = runtime_attr.has_resolved_wckey()
+                          ? runtime_attr.resolved_wckey()
+                          : job_to_ctld.wckey();
+  const bool using_default_wckey =
+      runtime_attr.has_resolved_wckey()
+          ? runtime_attr.using_default_wckey()
+          : (g_config.WckeyValid && job_to_ctld.wckey().empty());
 
   document env_doc;
   for (const auto& entry : job_to_ctld.env()) {
@@ -4425,8 +4280,8 @@ MongodbClient::document MongodbClient::JobInEmbeddedDbToDocument_(
           std::unordered_map<std::string, uint32_t>{
               runtime_attr.actual_licenses().begin(),
               runtime_attr.actual_licenses().end()},
-          bsoncxx::array::value{nodename_list_array.view()},
-          job_to_ctld.wckey(), using_default_wckey, g_config.CraneClusterName,
+          bsoncxx::array::value{nodename_list_array.view()}, wckey,
+          using_default_wckey, g_config.CraneClusterName,
           // 45-49
           job_to_ctld.submit_hostname(), req_node_list, exclude_node_list,
           execution_nodes,
@@ -4492,240 +4347,6 @@ void MongodbClient::BsonToResourceView(const bsoncxx::document::view& view,
   }
 }
 
-MongodbClient::document MongodbClient::JobInCtldToDocument_(JobInCtld* job) {
-  std::string script = job->JobToCtld().sh_script();
-  std::optional<ContainerMetaInJob> container_meta{std::nullopt};
-  std::optional<PodMetaInJob> pod_meta{std::nullopt};
-
-  if (job->type == crane::grpc::Container) {
-    // All container job has pod_meta
-    pod_meta = job->pod_meta;
-
-    // Jobs from ccon has container_meta
-    if (std::holds_alternative<ContainerMetaInJob>(job->meta))
-      container_meta = std::get<ContainerMetaInJob>(job->meta);
-  }
-
-  // TODO: Interactive meta?
-
-  document env_doc;
-  for (const auto& entry : job->env) {
-    env_doc.append(kvp(entry.first, entry.second));
-  }
-
-  std::string env_str = bsoncxx::to_json(env_doc.view());
-
-  int64_t array_job_id = -1;
-  int64_t array_task_id = -1;
-  if (auto identity = job->GetArrayTaskIdentity(); identity.has_value()) {
-    array_job_id = identity->array_job_id;
-    array_task_id = identity->task_id;
-  }
-  auto array_spec_fields = JobToCtldToArraySpecFields_(job->JobToCtld());
-  std::optional<int64_t> deadline =
-      job->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec)
-          ? std::optional<int64_t>(absl::ToUnixSeconds(job->deadline_time))
-          : std::nullopt;
-
-  // 0  job_id        job_db_id      mod_time       deleted       account
-  // 5  cpus_req      mem_req        job_name       env           id_user
-  // 10 id_group      nodelist       nodes_alloc   node_inx    partition_name
-  // 15 priority      time_eligible  time_start    time_end    time_suspended
-  // 20 script        state          timelimit     time_submit work_dir
-  // 25 submit_line   exit_code      username       qos        get_user_env
-  // 30 type          extra_attr     reservation    exclusive  cpus_alloc
-  // 35 mem_alloc     device_map     meta_pod     meta_container has_job_info
-  // 40 licenses_alloc nodename_list wckey  using_default_wckey cluster
-  // 45 submit_hostname req_nodes    exclude_nodes execution_nodes deadline
-  // 50 array_job_id  array_task_id  array_start  array_end      array_stride
-  // 55 array_max_concurrent requeue_count
-
-  // clang-format off
-  std::array<std::string, 57> fields{
-      // 0 - 4
-      "job_id",  "job_db_id", "mod_time",    "deleted",  "account",
-      // 5 - 9
-      "cpus_req", "mem_req",    "job_name",   "env",      "id_user",
-      // 10 - 14
-      "id_group", "nodelist",   "nodes_alloc", "node_inx", "partition_name",
-      // 15 - 19
-      "priority", "time_eligible", "time_start", "time_end", "time_suspended",
-      // 20 - 24
-      "script", "state", "timelimit", "time_submit", "work_dir",
-      // 25 - 29
-      "submit_line", "exit_code",  "username", "qos", "get_user_env",
-      // 30 - 34
-      "type", "extra_attr", "reservation", "exclusive", "cpus_alloc",
-      // 35 - 39
-      "mem_alloc", "device_map", "meta_pod", "meta_container", "has_job_info",
-      // 40 - 44
-      "licenses_alloc", "nodename_list", "wckey", "using_default_wckey","cluster",
-      // 45 - 49
-      "submit_hostname", "req_nodes","exclude_nodes","execution_nodes", "deadline",
-      // 50 - 54
-      "array_job_id", "array_task_id", "array_start", "array_end", "array_stride",
-      // 55 - 56
-      "array_max_concurrent", "requeue_count"
-  };
-  // clang-format on
-
-  std::tuple<int32_t, job_db_id_t, int64_t, bool, std::string,      /*0-4*/
-             int64_t, int64_t, std::string, std::string, int32_t,   /*5-9*/
-             int32_t, std::string, int32_t, int32_t, std::string,   /*10-14*/
-             int64_t, int64_t, int64_t, int64_t, int64_t,           /*15-19*/
-             std::string, int32_t, int64_t, int64_t, std::string,   /*20-24*/
-             std::string, int32_t, std::string, std::string, bool,  /*25-29*/
-             int32_t, std::string, std::string, bool, int64_t,      /*30-34*/
-             int64_t, GresMap, std::optional<PodMetaInJob>,         /*35-37*/
-             std::optional<ContainerMetaInJob>, bool,               /*38-39*/
-             std::unordered_map<std::string, uint32_t>,             /*40*/
-             std::vector<CranedId>, std::string, bool, std::string, /*41-44*/
-             std::string, std::unordered_set<CranedId>,             /*45-46*/
-             std::unordered_set<CranedId>, std::vector<CranedId>,   /*47-48*/
-             std::optional<int64_t>,                                /*49*/
-             int64_t, int64_t, int64_t, int64_t, int64_t,           /*50-54*/
-             int64_t, int32_t>                                      /*55-56*/
-      values{                                                       // 0-4
-             static_cast<int32_t>(job->JobId()), job->JobDbId(),
-             absl::ToUnixSeconds(absl::Now()), false, job->account,
-             // 5-9
-             job->req_total_res_view.GetCpuCount().raw_value(),
-             static_cast<int64_t>(job->req_total_res_view.GetMemoryBytes()),
-             job->name, env_str, static_cast<int32_t>(job->uid),
-             // 10-14
-             static_cast<int32_t>(job->gid), job->allocated_craneds_regex,
-             static_cast<int32_t>(job->nodes_alloc), 0, job->partition_id,
-             // 15-19
-             static_cast<int64_t>(job->CachedPriority()), 0,
-             job->StartTimeInUnixSecond(), job->EndTimeInUnixSecond(), 0,
-             // 20-24
-             script, job->Status(), absl::ToInt64Seconds(job->time_limit),
-             job->SubmitTimeInUnixSecond(), job->cwd,
-             // 25-29
-             job->cmd_line, job->ExitCode(), job->Username(), job->qos,
-             job->get_user_env,
-             // 30-34
-             job->type, job->extra_attr, job->reservation,
-             job->JobToCtld().exclusive(),
-             job->allocated_res_view.GetCpuCount().raw_value(),
-             // 35-39
-             static_cast<int64_t>(job->allocated_res_view.GetMemoryBytes()),
-             job->allocated_res_view.GetGresMap(), pod_meta, container_meta,
-             true /* Mark the document having complete job info */,
-             // 40-44
-             job->licenses_count, job->CranedIds(), job->wckey,
-             job->using_default_wckey, g_config.CraneClusterName,
-             // 45-49
-             job->submit_hostname, job->included_nodes, job->excluded_nodes,
-             job->executing_craned_ids, deadline,
-             // 50-54
-             array_job_id, array_task_id, array_spec_fields.start,
-             array_spec_fields.end, array_spec_fields.stride,
-             // 55-56
-             array_spec_fields.max_concurrent,
-             static_cast<int32_t>(job->RequeueCount())};
-
-  auto doc = DocumentConstructor_(fields, values);
-  // Recovery of a final requeued job can reach this writer before scheduler
-  // attributes are rebuilt. Prefer the persisted normalized request in that
-  // case.
-  const auto& request = job->JobToCtld();
-  const auto& runtime = job->RuntimeAttr();
-  const auto gres = RecoverRequestedGres_(
-      request.gres_per_node(),
-      request.node_num_min() == request.node_num_max() ? request.node_num_min()
-                                                       : 0,
-      runtime.has_requested_gres() ? &runtime.requested_gres() : nullptr);
-  AppendRequestFields_(doc, job->ntasks, gres ? &*gres : nullptr,
-                       FromGrpcGresMap(request.gres_per_node()));
-  return doc;
-}
-
-MongodbClient::document MongodbClient::StepInCtldToDocument_(StepInCtld* step) {
-  std::string script = step->StepToCtld().sh_script();
-
-  std::optional<PodMetaInJob> pod_meta{std::nullopt};
-  std::optional<ContainerMetaInJob> container_meta{std::nullopt};
-  if (step->pod_meta.has_value()) pod_meta = step->pod_meta;
-  if (step->container_meta.has_value()) container_meta = step->container_meta;
-
-  document env_doc;
-  for (const auto& entry : step->env) {
-    env_doc.append(kvp(entry.first, entry.second));
-  }
-
-  std::string env_str = bsoncxx::to_json(env_doc.view());
-
-  // 0  step_id         mod_time      deleted         cpus_req      mem_req
-  // 5  step_name       env           id_user         id_group      nodelist
-  // 10 nodes_alloc     node_inx      time_eligible   time_start    time_end
-  // 15 time_suspended  script        state           timelimit     time_submit
-  // 20 work_dir        submit_line   exit_code       get_user_env  type
-  // 25 extra_attr      res_alloc     step_type       meta_pod  meta_container
-  // 30 req_nodes       exclude_nodes execution_nodes
-
-  // clang-format off
-  std::array<std::string, 33> fields{
-      // 0 - 4
-      "step_id", "mod_time",    "deleted","cpus_req", "mem_req",
-      // 5 - 9
-      "step_name",   "env",      "id_user","id_group", "nodelist",
-      // 10 - 14
-        "nodes_alloc", "node_inx",  "time_eligible","time_start", "time_end",
-      // 15 - 19
-        "time_suspended","script", "state","timelimit", "time_submit",
-      // 20 - 24
-        "work_dir","submit_line", "exit_code","get_user_env","type",
-      // 25 - 29
-         "extra_attr", "res_alloc", "step_type", "meta_pod", "meta_container",
-    //30-32
-      "req_nodes", "exclude_nodes", "execution_nodes"
-  };
-
-  // clang-format on
-  std::tuple<int32_t, int64_t, bool, int64_t, int64_t,         /*0-4*/
-             std::string, std::string, int32_t,                /*5-7*/
-             std::vector<gid_t>, std::string,                  /*8-9*/
-             int32_t, int32_t, int64_t, int64_t, int64_t,      /*10-14*/
-             int64_t, std::string, int32_t, int64_t, int64_t,  /*15-19*/
-             std::string, std::string, int32_t, bool, int32_t, /*20-24*/
-             std::string, ResourceV3, int32_t,                 /*25-27*/
-             std::optional<PodMetaInJob>,                      /*28*/
-             std::optional<ContainerMetaInJob>,                /*29*/
-             std::unordered_set<std::string>,                  /*30*/
-             std::unordered_set<std::string>,                  /*31*/
-             std::unordered_set<std::string>>                  /*32*/
-      values{                                                  // 0-4
-             static_cast<int32_t>(step->StepId()),
-             absl::ToUnixSeconds(absl::Now()), false,
-             step->req_total_res_view.GetCpuCount().raw_value(),
-             static_cast<int64_t>(step->req_total_res_view.GetMemoryBytes()),
-             // 5-9
-             step->name, env_str, static_cast<int32_t>(step->uid), step->gids,
-             util::HostNameListToStr(step->CranedIds()),
-             // 10-14
-             static_cast<int32_t>(step->CranedIds().size()), 0, 0,
-             ToUnixSeconds(step->StartTime()), ToUnixSeconds(step->EndTime()),
-             // 15-19
-             0, script, step->Status(), absl::ToInt64Seconds(step->time_limit),
-             ToUnixSeconds(step->SubmitTime()),
-             // 20-24
-             step->StepToCtld().cwd(), step->StepToCtld().cmd_line(),
-             step->ExitCode(), step->get_user_env, step->type,
-             // 25-29
-             step->StepToCtld().extra_attr(), step->AllocatedRes(),
-             step->StepType(), pod_meta, container_meta,
-             // 30 -32
-             step->included_nodes, step->excluded_nodes,
-             step->ExecutionNodes()};
-
-  auto doc = DocumentConstructor_(fields, values);
-  AppendRequestFields_(doc, step->ntasks,
-                       &step->req_total_res_view.GetGresMap(),
-                       step->req_node_res_view.GetGresMap());
-  return doc;
-}
-
 MongodbClient::document MongodbClient::StepInEmbeddedDbToDocument_(
     crane::grpc::StepInEmbeddedDb const& step) {
   const auto& step_to_ctld = step.step_to_ctld();
@@ -4756,6 +4377,11 @@ MongodbClient::document MongodbClient::StepInEmbeddedDbToDocument_(
     mem_req += static_cast<int64_t>(step_to_ctld.cpus_per_task()) *
                step_to_ctld.mem_per_cpu() * step_to_ctld.ntasks();
   }
+
+  if (runtime_attr.has_requested_cpu_raw())
+    cpus_req = cpu_t::from_raw_value(runtime_attr.requested_cpu_raw());
+  if (runtime_attr.has_requested_memory_bytes())
+    mem_req = runtime_attr.requested_memory_bytes();
 
   document env_doc;
   for (const auto& entry : step_to_ctld.env()) {
@@ -5033,7 +4659,7 @@ bool MongodbClient::InitTableIndexes() {
     // Non-partial indexes for write upserts, recovery, step lookups,
     // jobsize summaries, and async usage aggregation.
     CreateCollectionIndex(raw_table, {"job_id", "requeue_count"}, false);
-    CreateCollectionIndex(raw_table, {"job_db_id", "requeue_count"}, false);
+    CreateCollectionIndex(raw_table, {"job_db_id", "requeue_count"}, true);
     CreateCollectionIndex(
         raw_table, {"time_start", "time_end", "account", "username"}, false);
     CreateCollectionIndex(raw_table, {"time_start", "time_end", "cpus_alloc"},
@@ -5121,14 +4747,6 @@ bool MongodbClient::Init() {
     return false;
   }
 
-  try {
-    if (m_job_summary_enabled_) StartJobAggregationWorker_();
-  } catch (const std::exception& e) {
-    CRANE_ERROR("Aggregation initialization failed: {}. Continuing startup...",
-                e.what());
-    return false;
-  }
-
   return true;
 }
 
@@ -5163,10 +4781,7 @@ MongodbClient::MongodbClient() {
   m_rp_primary_.mode(mongocxx::read_preference::read_mode::k_primary);
 }
 
-MongodbClient::~MongodbClient() {
-  m_thread_stop_ = true;
-  StopJobAggregationWorker_();
-}
+MongodbClient::~MongodbClient() { StopAccountingWorkers(); }
 
 // ======================== Database Schema Migration ========================
 
