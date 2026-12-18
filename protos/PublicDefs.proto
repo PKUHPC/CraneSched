@@ -446,6 +446,9 @@ message RuntimeAttrOfStep {
   }
   map<string, TaskIds> craned_task_map = 40;
   map<uint32, ResourceInNodeV3> task_res_map = 41;
+  // Interactive COMMON step may enter scheduling only after CraneForeD has
+  // received its step ID and Ctld persisted that receipt confirmation.
+  bool frontend_received_step_id = 42;
 }
 
 message StepNextIdInEmbeddedDb {

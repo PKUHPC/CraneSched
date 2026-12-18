@@ -27,10 +27,24 @@
 
 #include "CtldPublicDefs.h"
 #include "Database/EmbeddedDbClient.h"
+#include "Database/RocksDbEmbeddedStore.h"
 #include "Node/CranedMetaContainer.h"
 #include "crane/PrologEpilogExecutor.h"
 
 namespace {
+
+class FaultIfExistsStore : public Ctld::RocksDbEmbeddedStore {
+ public:
+  bool fail_step_if_exists{false};
+
+  Ctld::DbWriteResult UpdateRuntimeAttrOfStepIfExists(
+      Ctld::txn_id_t txn, Ctld::EmbeddedDbClient::db_id_t id,
+      const crane::grpc::RuntimeAttrOfStep& attr) override {
+    if (fail_step_if_exists) return Ctld::DbWriteResult::kError;
+    return Ctld::RocksDbEmbeddedStore::UpdateRuntimeAttrOfStepIfExists(txn, id,
+                                                                       attr);
+  }
+};
 
 // GetStepToD() looks up the endpoints of the allocated nodes.
 class NodeContainerEnvironment : public ::testing::Environment {
@@ -2361,6 +2375,7 @@ TEST_F(StepLifecycleTest,
     step->ntasks_per_node_min = 1;
     step->job = &job;
     auto* ptr = step.get();
+    EXPECT_TRUE(g_embedded_db_client->AppendSteps({ptr}));
     job.AddStep(std::move(step));
     return ptr;
   };
@@ -2767,6 +2782,105 @@ TEST(CtldStepStateMachineTest,
   ASSERT_FALSE(daemon.Report("node-a", 1030, ctx));
   ASSERT_FALSE(daemon.Report("node-a", 1050, ctx, /*synthetic=*/true));
   daemon.ExpectFinish("node-b", 1040, 1040);
+}
+
+TEST_F(StepLifecycleTest, PrimaryCompletionRetainsPendingWhenCancelMarkerFails) {
+  constexpr job_id_t kJobId = 80;
+  const std::vector<CranedId> craned_ids{"node-a"};
+  g_embedded_db_client.reset();
+  auto fault = std::make_unique<FaultIfExistsStore>();
+  ASSERT_TRUE(fault->Init((tmp_dir_ / "embedded.db").string()));
+  auto* fault_store = fault.get();
+  g_embedded_db_client = std::move(fault);
+  fault_store->fail_step_if_exists = true;
+
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Batch;
+  job.SetJobId(kJobId);
+  job.SetStatus(crane::grpc::Configuring);
+  job.SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  job.time_limit = absl::Hours(1);
+  SetupJobAllocation(job, craned_ids);
+  job.SetDaemonStep(MakeDaemonStep(&job, craned_ids));
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({job.DaemonStep()}));
+
+  Ctld::StepStatusChangeContext ctx;
+  ASSERT_FALSE(job.DaemonStep()
+                   ->StepStatusChange(crane::grpc::JobStatus::Running, 0U, "",
+                                      "node-a", TimestampAt(900), &ctx)
+                   .has_value());
+  auto* primary = job.PrimaryStep();
+  ASSERT_NE(primary, nullptr);
+  primary->StepStatusChange(crane::grpc::JobStatus::Starting, 0U, "", "node-a",
+                            TimestampAt(901), &ctx);
+  ASSERT_EQ(primary->Status(), crane::grpc::JobStatus::Running);
+
+  crane::grpc::StepToCtld request;
+  request.set_job_id(kJobId);
+  request.set_type(crane::grpc::Interactive);
+  request.set_node_num(1);
+  request.set_ntasks(1);
+  request.set_ntasks_per_node(1);
+  request.set_cpus_per_task(1);
+  request.set_mem_per_node(256ULL * 1024 * 1024);
+  request.mutable_interactive_meta()->set_cfored_name("login");
+  request.mutable_interactive_meta()->set_interactive_type(
+      crane::grpc::Crun);
+  auto pending = std::make_unique<Ctld::CommonStepInCtld>();
+  pending->SetFieldsByStepToCtld(request);
+  pending->job = &job;
+  pending->ntasks_per_node_min = 1;
+  int cancel_callbacks = 0;
+  int complete_callbacks = 0;
+  pending->ia_meta.emplace();
+  pending->ia_meta->cfored_name = "login";
+  pending->ia_meta->cb_step_cancel = [&](const auto&) { ++cancel_callbacks; };
+  pending->ia_meta->cb_step_completed = [&](const auto&) {
+    ++complete_callbacks;
+  };
+  auto* pending_raw = pending.get();
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({pending_raw}));
+  const auto pending_id = pending_raw->StepId();
+  const auto pending_db_id = pending_raw->StepDbId();
+  job.AddStep(std::move(pending));
+
+  Ctld::StepStatusChangeContext completing_ctx;
+  ASSERT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Completing, 0U,
+                                      "", "node-a", TimestampAt(902),
+                                      &completing_ctx)
+                   .has_value());
+  EXPECT_EQ(primary->Status(), crane::grpc::JobStatus::Completing);
+  EXPECT_EQ(job.GetStep(pending_id), pending_raw);
+  EXPECT_EQ(pending_raw->Status(), crane::grpc::JobStatus::Pending);
+  EXPECT_FALSE(pending_raw->PendingFinalStatus().has_value());
+  EXPECT_EQ(cancel_callbacks, 0);
+  EXPECT_EQ(complete_callbacks, 0);
+  EXPECT_FALSE(completing_ctx.step_raw_ptrs.contains(pending_raw));
+  {
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, pending_db_id,
+                                                        &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::JobStatus::Pending);
+    EXPECT_EQ(stored.runtime_attr().pending_final_status(),
+              crane::grpc::JobStatus::Invalid);
+  }
+
+  fault_store->fail_step_if_exists = false;
+  Ctld::StepStatusChangeContext finish_ctx;
+  primary->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "", "node-a",
+                            TimestampAt(903), &finish_ctx);
+  EXPECT_EQ(job.GetStep(pending_id), nullptr);
+  EXPECT_EQ(pending_raw->Status(), crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(cancel_callbacks, 1);
+  EXPECT_EQ(complete_callbacks, 1);
+  crane::grpc::StepInEmbeddedDb stored;
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, pending_db_id,
+                                                      &stored));
+  EXPECT_EQ(stored.runtime_attr().pending_final_status(),
+            crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(stored.runtime_attr().pending_final_exit_code(),
+            ExitCode::EC_TERMINATED);
 }
 
 TEST(CtldStepStateMachineTest,

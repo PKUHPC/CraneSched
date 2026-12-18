@@ -276,19 +276,10 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
              util::JobStepsToString(orphaned_steps));
   if (!orphaned_steps.empty()) {
     auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-    // Terminate steps on other alive nodes (normal cancel flow)
-    g_job_scheduler->TerminateStepsOnOtherNodes(orphaned_steps,
-                                                request->craned_id());
-    // For the crashed node: enqueue ordinary outer-status events in order.
-    // CTLD status handling only reads JobStatusChangeArg::new_status.
-    for (const auto& [job_id, steps] : orphaned_steps) {
-      for (const auto step_id : steps | std::views::reverse) {
-        g_job_scheduler->StepCompletingAndStatusChangeAsync(
-            job_id, step_id, request->craned_id(),
-            crane::grpc::JobStatus::Failed, ExitCode::EC_CRANED_DOWN,
-            "Craned re-registered but step lost.", now);
-      }
-    }
+    // Apply the crashed node's lost steps synchronously before the node is
+    // marked ready; this includes the normal cancel flow on alive peer nodes.
+    g_job_scheduler->ApplyLostStepsOnRegistration(request->craned_id(),
+                                                  orphaned_steps, now);
   }
 
   stub->SetReady();
@@ -387,6 +378,7 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
   StreamCforedRequest cfored_request;
   auto stream_writer = std::make_shared<CforedStreamWriter>(stream);
   std::string cfored_name;
+  bool step_accept_ack_protocol = false;
   std::weak_ptr<StreamWriterProxy> proxy_weak_ptr;
 
   CRANE_TRACE("CforedStream from {} created.", context->peer());
@@ -403,41 +395,39 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
           return Status::CANCELLED;
         }
 
-        cfored_name = cfored_request.payload_cfored_reg().cfored_name();
+        const auto& reg = cfored_request.payload_cfored_reg();
+        cfored_name = reg.cfored_name();
+        step_accept_ack_protocol = reg.step_accept_ack_protocol();
 
         auto proxy = m_ctld_server_->GetStreamProxy(cfored_name);
         proxy_weak_ptr = proxy;
 
         CRANE_INFO("Cfored {} registered.", cfored_name);
 
-        // Startup restores ownership before RPC admission. Reconcile every
-        // registration, since terminal/purged/rejected records and their
-        // notifications need not survive a controller restart.
-        std::vector<std::pair<job_id_t, step_id_t>> missing_steps;
-        {
-          util::lock_guard guard(m_ctld_server_->m_mtx_);
-          const auto owner =
-              m_ctld_server_->m_cfored_running_jobs_.find(cfored_name);
-          for (const auto& [job_id, steps] :
-               cfored_request.payload_cfored_reg().pending_steps()) {
-            const std::unordered_set<step_id_t>* owned_steps = nullptr;
-            if (owner != m_ctld_server_->m_cfored_running_jobs_.end()) {
-              const auto job = owner->second.find(job_id);
-              if (job != owner->second.end()) owned_steps = &job->second;
-            }
-            for (const auto step_id : steps.steps()) {
-              if (!owned_steps || !owned_steps->contains(step_id))
-                missing_steps.emplace_back(job_id, step_id);
-            }
+        // Startup restores ownership before RPC admission. Only frontends that
+        // negotiate the persisted step-ID receipt protocol may report pending
+        // accepted steps for reconciliation.
+        std::vector<std::pair<job_id_t, step_id_t>> cancels;
+        if (step_accept_ack_protocol) {
+          std::unordered_map<job_id_t, std::unordered_set<step_id_t>> reported;
+          for (const auto& [job_id, steps] : reg.pending_steps()) {
+            auto& job_steps = reported[job_id];
+            job_steps.insert(steps.steps().begin(), steps.steps().end());
           }
+          cancels = g_job_scheduler->ReconcileFrontendPendingSteps(cfored_name,
+                                                                   reported);
         }
 
-        ok = stream_writer->WriteCforedRegistrationAck({});
+        ok = stream_writer->WriteCforedRegistrationAck(
+            {}, step_accept_ack_protocol);
         if (ok) {
-          // Never wait on stream I/O while holding the ownership-map lock.
-          // The ACK lets cfored drain replies while replay sends notifications.
+          // Never block stream I/O while holding the ownership-map lock. The
+          // ACK lets cfored drain replies while notifications follow.
           proxy->SetWriter(stream_writer);
-          for (const auto& [job_id, step_id] : missing_steps) {
+          for (const auto& [job_id, step_id] : cancels) {
+            // Retained cancellation notifications were already replayed by
+            // SetWriter; do not send the same cancellation twice.
+            if (proxy->HasPendingCancel(job_id, step_id)) continue;
             if (!stream_writer->WriteJobCancelRequest(job_id, step_id)) {
               ok = false;
               break;
@@ -466,14 +456,25 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
         switch (cfored_request.type()) {
         case StreamCforedRequest::JOB_REQUEST: {
           auto const& payload = cfored_request.payload_job_req();
+          crane::grpc::JobToCtld canonical_job;
+          const crane::grpc::JobToCtld* job_proto = &payload.job();
+          if ((payload.job().has_interactive_meta() ||
+               payload.job().type() == crane::grpc::Interactive) &&
+              (!payload.job().has_interactive_meta() ||
+               payload.job().interactive_meta().cfored_name() != cfored_name)) {
+            canonical_job = payload.job();
+            canonical_job.mutable_interactive_meta()->set_cfored_name(
+                cfored_name);
+            job_proto = &canonical_job;
+          }
           auto job = std::make_unique<JobInCtld>();
-          job->SetFieldsByJobToCtld(payload.job());
+          job->SetFieldsByJobToCtld(*job_proto);
 
           CRANE_TRACE("[Job #{}] Recv JOB_REQUEST.", job->JobId());
 
           auto meta = m_ctld_server_->MakeInteractiveMeta(cfored_name);
           meta.interactive_type =
-              payload.job().interactive_meta().interactive_type();
+              job_proto->interactive_meta().interactive_type();
           job->meta = std::move(meta);
 
           std::expected<std::pair<job_id_t, step_id_t>, std::string> result;
@@ -535,33 +536,53 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
         } break;
         case StreamCforedRequest::STEP_REQUEST: {
           auto const& payload = cfored_request.payload_step_req();
-          auto step = std::make_unique<CommonStepInCtld>();
           job_id_t job_id = payload.step().job_id();
-          step->SetFieldsByStepToCtld(payload.step());
-
-          auto meta = m_ctld_server_->MakeInteractiveMeta(cfored_name);
-          meta.interactive_type =
-              payload.step().interactive_meta().interactive_type();
-          step->ia_meta = std::move(meta);
-
           std::expected<std::pair<job_id_t, step_id_t>, std::string> result;
+          if (!step_accept_ack_protocol) {
+            // An old frontend cannot persist the acceptance receipt. Reject
+            // before acceptance so its waiting client is released.
+            result = std::unexpected(
+                "CraneForeD does not support the step acceptance "
+                "acknowledgement protocol");
+          } else {
+            crane::grpc::StepToCtld canonical_step;
+            const crane::grpc::StepToCtld* step_proto = &payload.step();
+            if ((payload.step().has_interactive_meta() ||
+                 payload.step().type() == crane::grpc::Interactive) &&
+                (!payload.step().has_interactive_meta() ||
+                 payload.step().interactive_meta().cfored_name() !=
+                     cfored_name)) {
+              canonical_step = payload.step();
+              canonical_step.mutable_interactive_meta()->set_cfored_name(
+                  cfored_name);
+              step_proto = &canonical_step;
+            }
+            auto step = std::make_unique<CommonStepInCtld>();
+            step->SetFieldsByStepToCtld(*step_proto);
+            step->SetFrontendReceivedStepId(false);
 
-          if (auto check = JobScheduler::PreStepSubmitCheck(step.get());
-              !check) {
-            result = std::unexpected(check.error());
-          }
+            auto meta = m_ctld_server_->MakeInteractiveMeta(cfored_name);
+            meta.interactive_type =
+                step_proto->interactive_meta().interactive_type();
+            step->ia_meta = std::move(meta);
 
-          if (result) {
-            auto submit_result =
-                g_job_scheduler->SubmitStepAsync(std::move(step));
-            auto submit_expt = submit_result.get();
-            if (submit_expt.has_value()) {
-              step_id_t step_id = submit_expt.value();
-              result =
-                  std::expected<std::pair<job_id_t, step_id_t>, std::string>{
-                      std::pair(job_id, step_id)};
-            } else {
-              result = std::unexpected(CraneErrStr(submit_expt.error()));
+            if (auto check = JobScheduler::PreStepSubmitCheck(step.get());
+                !check) {
+              result = std::unexpected(check.error());
+            }
+
+            if (result) {
+              auto submit_result =
+                  g_job_scheduler->SubmitStepAsync(std::move(step));
+              auto submit_expt = submit_result.get();
+              if (submit_expt.has_value()) {
+                step_id_t step_id = submit_expt.value();
+                result = std::expected<std::pair<job_id_t, step_id_t>,
+                                       std::string>{
+                    std::pair(job_id, step_id)};
+              } else {
+                result = std::unexpected(CraneErrStr(submit_expt.error()));
+              }
             }
           }
 
@@ -581,6 +602,43 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
             CRANE_ERROR(
                 "Failed to send msg to cfored {}. Connection is broken. "
                 "Waiting for reconnection...",
+                cfored_name);
+            state = StreamState::kWaitReConnect;
+          }
+        } break;
+
+        case StreamCforedRequest::STEP_ACCEPT_ACK: {
+          const auto& payload = cfored_request.payload_step_accept_ack();
+          if (!step_accept_ack_protocol) {
+            if (!stream_writer->WriteStepAcceptAckReply(
+                    payload.job_id(), payload.step_id(), false,
+                    "Step acceptance acknowledgement protocol was not "
+                    "negotiated")) {
+              state = StreamState::kWaitReConnect;
+            }
+            break;
+          }
+          const auto confirm =
+              g_job_scheduler->ConfirmCommonStepFrontendReceipt(
+                  payload.job_id(), payload.step_id(), cfored_name);
+          // Persistence failure is not an acknowledgement. Closing the stream
+          // leaves the step unconfirmed so cfored retries after registration.
+          if (confirm == CraneErrCode::ERR_SYSTEM_ERR) {
+            CRANE_ERROR(
+                "[Step #{}.{}] Failed to persist frontend receipt for cfored "
+                "{}.",
+                payload.job_id(), payload.step_id(), cfored_name);
+            state = StreamState::kWaitReConnect;
+            break;
+          }
+          const bool confirmed = confirm == CraneErrCode::SUCCESS;
+          if (!stream_writer->WriteStepAcceptAckReply(
+                  payload.job_id(), payload.step_id(), confirmed,
+                  confirmed ? std::string{}
+                            : std::string(CraneErrStr(confirm)))) {
+            CRANE_ERROR(
+                "Failed to send STEP_ACCEPT_ACK_REPLY to cfored {}. "
+                "Connection is broken.",
                 cfored_name);
             state = StreamState::kWaitReConnect;
           }
@@ -3721,11 +3779,6 @@ void CtldServer::RestoreInteractiveStep(CommonStepInCtld* step) {
     m_cfored_running_jobs_[stored.cfored_name()][step->job_id].insert(
         step->StepId());
   }
-  if (step->StepType() == crane::grpc::COMMON &&
-      !step->PendingFinalStatus().has_value() &&
-      (step->Status() == crane::grpc::Configuring ||
-       step->Status() == crane::grpc::Running))
-    step->NotifyAllocation();
   // Re-issue durable cleanup intent even if cfored has not registered yet;
   // Configuring steps may have recorded completion before node readiness.
   if (step->Status() == crane::grpc::Completing ||

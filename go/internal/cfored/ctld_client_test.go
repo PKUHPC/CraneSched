@@ -184,15 +184,26 @@ func startCforedTest(t *testing.T) *cforedTest {
 	return &cforedTest{ctld: ctld, front: protos.NewCraneForeDClient(conn), done: done}
 }
 
-func registerTest(t *testing.T, ctld *testCtld) *testCtldStream {
+func registerWithAckTest(t *testing.T, ctld *testCtld, ack *protos.StreamCtldReply) *testCtldStream {
 	t.Helper()
 	c := receiveTest(t, ctld.streams)
-	if r := receiveTest(t, c.requests); r.Type != protos.StreamCforedRequest_CFORED_REGISTRATION {
+	r := receiveTest(t, c.requests)
+	if r.Type != protos.StreamCforedRequest_CFORED_REGISTRATION {
 		t.Fatalf("expected registration, got %v", r.Type)
 	}
-	c.replies <- registrationAckTest()
-	eventuallyTest(t, gVars.ctldConnected.Load)
+	if !r.GetPayloadCforedReg().GetStepAcceptAckProtocol() {
+		t.Fatalf("registration did not negotiate step acceptance acknowledgements: %v", r)
+	}
+	c.replies <- ack
+	if ack.GetPayloadCforedRegAck().GetOk() {
+		eventuallyTest(t, gVars.ctldConnected.Load)
+	}
 	return c
+}
+
+func registerTest(t *testing.T, ctld *testCtld) *testCtldStream {
+	t.Helper()
+	return registerWithAckTest(t, ctld, registrationAckTest())
 }
 
 type registrationFailureHook chan string
@@ -281,9 +292,99 @@ func registrationAckTest() *protos.StreamCtldReply {
 	return &protos.StreamCtldReply{
 		Type: protos.StreamCtldReply_CFORED_REGISTRATION_ACK,
 		Payload: &protos.StreamCtldReply_PayloadCforedRegAck{
-			PayloadCforedRegAck: &protos.StreamCtldReply_CforedRegistrationAck{Ok: true, PendingStepRecovery: true},
+			PayloadCforedRegAck: &protos.StreamCtldReply_CforedRegistrationAck{
+				Ok: true, PendingStepRecovery: true, StepAcceptAckProtocol: true,
+			},
 		},
 	}
+}
+
+func legacyRegistrationAckTest() *protos.StreamCtldReply {
+	return &protos.StreamCtldReply{
+		Type: protos.StreamCtldReply_CFORED_REGISTRATION_ACK,
+		Payload: &protos.StreamCtldReply_PayloadCforedRegAck{
+			PayloadCforedRegAck: &protos.StreamCtldReply_CforedRegistrationAck{
+				Ok: true, PendingStepRecovery: true, StepAcceptAckProtocol: false,
+			},
+		},
+	}
+}
+
+func stepSubmitTest(pid int32, jobID uint32, stepID uint32) *protos.StreamCrunRequest {
+	return &protos.StreamCrunRequest{
+		Type: protos.StreamCrunRequest_STEP_REQUEST,
+		Payload: &protos.StreamCrunRequest_PayloadStepReq{
+			PayloadStepReq: &protos.StreamCrunRequest_StepReq{
+				CrunPid: pid,
+				Step: &protos.StepToCtld{
+					JobId: jobID,
+					Payload: &protos.StepToCtld_InteractiveMeta{
+						InteractiveMeta: &protos.InteractiveJobAdditionalMeta{
+							InteractiveType: protos.InteractiveJobType_Crun,
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func acceptedStepReplyTest(pid int32, jobID uint32, stepID uint32) *protos.StreamCtldReply {
+	return &protos.StreamCtldReply{
+		Type: protos.StreamCtldReply_JOB_ID_REPLY,
+		Payload: &protos.StreamCtldReply_PayloadJobIdReply{
+			PayloadJobIdReply: &protos.StreamCtldReply_JobIdReply{
+				Ok: true, Pid: pid, JobId: jobID, StepId: stepID,
+			},
+		},
+	}
+}
+
+func stepAcceptAckReplyTest(jobID uint32, stepID uint32, ok bool, reason string) *protos.StreamCtldReply {
+	return &protos.StreamCtldReply{
+		Type: protos.StreamCtldReply_STEP_ACCEPT_ACK_REPLY,
+		Payload: &protos.StreamCtldReply_PayloadStepAcceptAckReply{
+			PayloadStepAcceptAckReply: &protos.StreamCtldReply_StepAcceptAckReply{
+				JobId: jobID, StepId: stepID, Ok: ok, FailureReason: reason,
+			},
+		},
+	}
+}
+
+func receiveStepAcceptAckTest(t *testing.T, c *testCtldStream, jobID uint32, stepID uint32) *protos.StreamCforedRequest {
+	t.Helper()
+	r := receiveTest(t, c.requests)
+	if r.Type != protos.StreamCforedRequest_STEP_ACCEPT_ACK {
+		t.Fatalf("expected STEP_ACCEPT_ACK, got %v", r)
+	}
+	p := r.GetPayloadStepAcceptAck()
+	if p == nil || p.JobId != jobID || p.StepId != stepID {
+		t.Fatalf("unexpected STEP_ACCEPT_ACK payload: %v", r)
+	}
+	return r
+}
+
+// flushCtldRepliesTest waits until replies already queued on this stream have
+// been consumed by the event loop before disconnecting or asserting on
+// subsequent requests.
+func flushCtldRepliesTest(t *testing.T, c *testCtldStream, probePid int32) {
+	t.Helper()
+	barrier := make(chan *protos.StreamCtldReply, 1)
+	gVars.ctldReplyChannelMapMtx.Lock()
+	gVars.ctldReplyChannelMapByPid[probePid] = barrier
+	gVars.ctldReplyChannelMapMtx.Unlock()
+	c.replies <- &protos.StreamCtldReply{
+		Type: protos.StreamCtldReply_JOB_ID_REPLY,
+		Payload: &protos.StreamCtldReply_PayloadJobIdReply{
+			PayloadJobIdReply: &protos.StreamCtldReply_JobIdReply{Pid: probePid, FailureReason: "flush barrier"},
+		},
+	}
+	receiveTest(t, barrier)
+	gVars.ctldReplyChannelMapMtx.Lock()
+	if gVars.ctldReplyChannelMapByPid[probePid] == barrier {
+		delete(gVars.ctldReplyChannelMapByPid, probePid)
+	}
+	gVars.ctldReplyChannelMapMtx.Unlock()
 }
 
 func completionAckTest(jobID uint32) *protos.StreamCtldReply {
@@ -668,120 +769,132 @@ func TestCtldDisconnectCancelsPendingAllocations(t *testing.T) {
 	assertNoSessionsTest(t)
 }
 
-func TestCtldReconnectRestoresAcceptedCommonStep(t *testing.T) {
-	for _, outcome := range []string{"allocate", "cancel", "caller_disconnect", "legacy_failure_pty", "legacy_server"} {
+func TestCtldAcceptStepHandshakeOutcomes(t *testing.T) {
+	for _, outcome := range []string{"allocate", "cancel", "caller_disconnect", "allocation_failure_pty"} {
 		t.Run(outcome, func(t *testing.T) {
 			f := startCforedTest(t)
 			c := registerTest(t, f.ctld)
 			const jobID, stepID, pid = 7000, 2, 7001
-			stream, cancel := submitCrunTest(t, f, c, &protos.StreamCrunRequest{
-				Type: protos.StreamCrunRequest_STEP_REQUEST,
-				Payload: &protos.StreamCrunRequest_PayloadStepReq{PayloadStepReq: &protos.StreamCrunRequest_StepReq{
-					CrunPid: pid, Step: &protos.StepToCtld{JobId: jobID,
-						Payload: &protos.StepToCtld_InteractiveMeta{InteractiveMeta: &protos.InteractiveJobAdditionalMeta{
-							Pty: outcome == "legacy_failure_pty",
-						}}},
-				}},
-			})
-			accepted := jobIDReplyTest(pid)
-			accepted.GetPayloadJobIdReply().JobId = jobID
-			accepted.GetPayloadJobIdReply().StepId = stepID
-			c.replies <- accepted
+			request := stepSubmitTest(pid, jobID, stepID)
+			if outcome == "allocation_failure_pty" {
+				request.GetPayloadStepReq().Step.GetInteractiveMeta().Pty = true
+			}
+			stream, cancel := submitCrunTest(t, f, c, request)
+			defer cancel()
+			c.replies <- acceptedStepReplyTest(pid, jobID, stepID)
 			if reply, err := stream.Recv(); err != nil || !reply.GetPayloadStepIdReply().GetOk() {
 				t.Fatalf("accepted step: %v, %v", reply, err)
 			}
+			receiveStepAcceptAckTest(t, c, jobID, stepID)
+			var completion *protos.StreamCforedRequest
 			if outcome == "caller_disconnect" {
 				cancel()
-				// Receiving completion proves ForeD has stopped waiting for
-				// allocation. Lose its ACK so reconnect must retry completion,
-				// not advertise this step as still pending or resubmit it.
-				completion := receiveTest(t, c.requests)
+				// Completion supersedes the unacknowledged receipt: reconnect
+				// retries completion without advertising the step as pending.
+				completion = receiveTest(t, c.requests)
 				if completion.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST || completion.GetPayloadJobCompleteReq().JobId != jobID || completion.GetPayloadJobCompleteReq().StepId != stepID {
 					t.Fatalf("disconnected caller was not released: %v", completion)
 				}
+			} else {
+				c.replies <- stepAcceptAckReplyTest(jobID, stepID, true, "")
+				flushCtldRepliesTest(t, c, -8001)
 			}
-			close(c.disconnect)
 			reconnect := func(wantPending bool) {
 				t.Helper()
+				close(c.disconnect)
 				c = receiveTest(t, f.ctld.streams)
 				registration := receiveTest(t, c.requests)
-				want := &protos.StreamCforedRequest_CforedReg{CforedName: gVars.hostName}
+				want := &protos.StreamCforedRequest_CforedReg{
+					CforedName: gVars.hostName, StepAcceptAckProtocol: true,
+				}
 				if wantPending {
 					want.PendingSteps = map[uint32]*protos.JobStepIds{jobID: {Steps: []uint32{stepID}}}
 				}
 				if registration.Type != protos.StreamCforedRequest_CFORED_REGISTRATION || !proto.Equal(registration.GetPayloadCforedReg(), want) {
 					t.Fatalf("pending registration: got %v, want %v", registration, want)
 				}
-				ack := registrationAckTest()
-				ack.GetPayloadCforedRegAck().PendingStepRecovery = outcome != "legacy_server"
-				c.replies <- ack
+				c.replies <- registrationAckTest()
 				eventuallyTest(t, gVars.ctldConnected.Load)
 			}
 			reconnect(outcome != "caller_disconnect")
-			allocation := &protos.StreamCtldReply{
-				Type: protos.StreamCtldReply_JOB_RES_ALLOC_REPLY,
-				Payload: &protos.StreamCtldReply_PayloadJobResAllocReply{
-					PayloadJobResAllocReply: &protos.StreamCtldReply_JobResAllocatedReply{
-						JobId: jobID, StepId: stepID, Ok: outcome != "legacy_failure_pty",
-					},
-				},
-			}
-			if outcome == "allocate" {
-				// A live pending step remains pending through repeated registration,
-				// without being cancelled or submitted again.
-				close(c.disconnect)
-				reconnect(true)
-				allocation.GetPayloadJobResAllocReply().CranedIds = []string{"node1"}
-				c.replies <- allocation
-				if reply, err := stream.Recv(); err != nil || reply.Type != protos.StreamCrunReply_STEP_RES_ALLOC_REPLY || !reply.GetPayloadStepAllocReply().GetOk() {
-					t.Fatalf("recovered allocation: %v, %v", reply, err)
+			if outcome == "caller_disconnect" {
+				// Only the unacknowledged completion is retried.
+				completion = receiveTest(t, c.requests)
+				if completion.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST || completion.GetPayloadJobCompleteReq().JobId != jobID || completion.GetPayloadJobCompleteReq().StepId != stepID {
+					t.Fatalf("completion retry changed: %v", completion)
 				}
-				// A successful Write is not an ACK. Ctld replays on the next
-				// registration; an established session must not see it twice.
-				close(c.disconnect)
-				reconnect(false)
-				c.replies <- allocation
-			}
-			if outcome == "allocate" || outcome == "cancel" || outcome == "legacy_server" {
-				if outcome != "legacy_server" {
-					// A current Ctld cancels an absent/terminal/rejected record;
-					// a legacy Ctld sends no response and relies on capability cleanup.
+			} else {
+				allocation := &protos.StreamCtldReply{
+					Type: protos.StreamCtldReply_JOB_RES_ALLOC_REPLY,
+					Payload: &protos.StreamCtldReply_PayloadJobResAllocReply{
+						PayloadJobResAllocReply: &protos.StreamCtldReply_JobResAllocatedReply{
+							JobId: jobID, StepId: stepID, Ok: outcome != "allocation_failure_pty",
+						},
+					},
+				}
+				switch outcome {
+				case "allocate":
+					allocation.GetPayloadJobResAllocReply().CranedIds = []string{"node1"}
+					c.replies <- allocation
+					if reply, err := stream.Recv(); err != nil || reply.Type != protos.StreamCrunReply_STEP_RES_ALLOC_REPLY || !reply.GetPayloadStepAllocReply().GetOk() {
+						t.Fatalf("step allocation: %v, %v", reply, err)
+					}
+					// Allocation delivery removes retained pending state; a later
+					// reconnection must not advertise or replay it.
+					reconnect(false)
 					c.replies <- &protos.StreamCtldReply{
 						Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
 						Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
 							PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{JobId: jobID, StepId: stepID},
 						},
 					}
+					if reply, err := stream.Recv(); err != nil || reply.Type != protos.StreamCrunReply_STEP_CANCEL_REQUEST {
+						t.Fatalf("step cancellation after allocation: %v, %v", reply, err)
+					}
+					if err := stream.Send(&protos.StreamCrunRequest{Type: protos.StreamCrunRequest_STEP_COMPLETION_REQUEST}); err != nil {
+						t.Fatal(err)
+					}
+				case "cancel":
+					c.replies <- &protos.StreamCtldReply{
+						Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
+						Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
+							PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{JobId: jobID, StepId: stepID},
+						},
+					}
+					if reply, err := stream.Recv(); err != nil || reply.Type != protos.StreamCrunReply_STEP_CANCEL_REQUEST {
+						t.Fatalf("step cancellation: %v, %v", reply, err)
+					}
+				case "allocation_failure_pty":
+					// No nodes/layout: failure must not index CranedIds[0] for
+					// PTY or strand the client waiting for supervisor I/O.
+					c.replies <- allocation
+					if reply, err := stream.Recv(); err != nil || reply.Type != protos.StreamCrunReply_STEP_RES_ALLOC_REPLY || reply.GetPayloadStepAllocReply().GetOk() {
+						t.Fatalf("allocation failure: %v, %v", reply, err)
+					}
 				}
-				if reply, err := stream.Recv(); err != nil || reply.Type != protos.StreamCrunReply_STEP_CANCEL_REQUEST {
-					t.Fatalf("recovered cancellation: %v, %v", reply, err)
-				}
-				if err := stream.Send(&protos.StreamCrunRequest{Type: protos.StreamCrunRequest_STEP_COMPLETION_REQUEST}); err != nil {
-					t.Fatal(err)
-				}
-			} else if outcome == "legacy_failure_pty" {
-				// No nodes/layout: failure must not index CranedIds[0] for PTY
-				// or strand the client waiting for supervisor I/O.
-				c.replies <- allocation
-				if reply, err := stream.Recv(); err != nil || reply.Type != protos.StreamCrunReply_STEP_RES_ALLOC_REPLY || reply.GetPayloadStepAllocReply().GetOk() {
-					t.Fatalf("legacy allocation failure: %v, %v", reply, err)
+				if outcome == "cancel" {
+					if err := stream.Send(&protos.StreamCrunRequest{Type: protos.StreamCrunRequest_STEP_COMPLETION_REQUEST}); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
-			completion := receiveTest(t, c.requests)
+			if outcome != "caller_disconnect" {
+				completion = receiveTest(t, c.requests)
+			}
 			if completion.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST || completion.GetPayloadJobCompleteReq().JobId != jobID || completion.GetPayloadJobCompleteReq().StepId != stepID {
 				t.Fatalf("accepted step was resubmitted or not released: %v", completion)
 			}
 			ack := completionAckTest(jobID)
 			ack.GetPayloadJobCompletionAck().StepId = stepID
 			c.replies <- ack
-			if outcome == "allocate" || outcome == "cancel" || outcome == "legacy_server" {
+			if outcome != "caller_disconnect" && outcome != "allocation_failure_pty" {
 				if reply, err := stream.Recv(); err != nil || !reply.GetPayloadStepCompletionAckReply().GetOk() {
 					t.Fatalf("completion ACK: %v, %v", reply, err)
 				}
 			}
 			if outcome != "caller_disconnect" {
 				if _, err := stream.Recv(); err != io.EOF {
-					t.Fatalf("completed session did not exit: %v", err)
+					t.Fatalf("completion exit: %v", err)
 				}
 			}
 			eventuallyTest(t, func() bool {
@@ -792,6 +905,174 @@ func TestCtldReconnectRestoresAcceptedCommonStep(t *testing.T) {
 			assertNoSessionsTest(t)
 		})
 	}
+}
+
+func TestCtldStepAcceptAckRetriesAfterReconnect(t *testing.T) {
+	f := startCforedTest(t)
+	c := registerTest(t, f.ctld)
+	const jobID, stepID, pid = 7100, 2, 7101
+	stream, cancel := submitCrunTest(t, f, c, stepSubmitTest(pid, jobID, stepID))
+	defer cancel()
+	c.replies <- acceptedStepReplyTest(pid, jobID, stepID)
+	if reply, err := stream.Recv(); err != nil || !reply.GetPayloadStepIdReply().GetOk() {
+		t.Fatalf("accepted step: %v, %v", reply, err)
+	}
+	receiveStepAcceptAckTest(t, c, jobID, stepID)
+	// Lose the receipt acknowledgement twice. Every reconnect must advertise
+	// the accepted step and resend the acknowledgement after registration.
+	for attempt := range 2 {
+		close(c.disconnect)
+		c = receiveTest(t, f.ctld.streams)
+		registration := receiveTest(t, c.requests)
+		want := &protos.StreamCforedRequest_CforedReg{
+			CforedName: gVars.hostName, StepAcceptAckProtocol: true,
+			PendingSteps: map[uint32]*protos.JobStepIds{jobID: {Steps: []uint32{stepID}}},
+		}
+		if registration.Type != protos.StreamCforedRequest_CFORED_REGISTRATION || !proto.Equal(registration.GetPayloadCforedReg(), want) {
+			t.Fatalf("attempt %d registration: got %v, want %v", attempt, registration, want)
+		}
+		c.replies <- registrationAckTest()
+		eventuallyTest(t, gVars.ctldConnected.Load)
+		receiveStepAcceptAckTest(t, c, jobID, stepID)
+	}
+	c.replies <- stepAcceptAckReplyTest(jobID, stepID, true, "")
+	flushCtldRepliesTest(t, c, -8002)
+	// The receipt only confirms acceptance; the allocation stays pending until
+	// it is delivered or cancelled.
+	c.replies <- &protos.StreamCtldReply{
+		Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
+		Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
+			PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{JobId: jobID, StepId: stepID},
+		},
+	}
+	if reply, err := stream.Recv(); err != nil || reply.Type != protos.StreamCrunReply_STEP_CANCEL_REQUEST {
+		t.Fatalf("waiting cancellation: %v, %v", reply, err)
+	}
+	if err := stream.Send(&protos.StreamCrunRequest{Type: protos.StreamCrunRequest_STEP_COMPLETION_REQUEST}); err != nil {
+		t.Fatal(err)
+	}
+	if r := receiveTest(t, c.requests); r.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST {
+		t.Fatalf("expected completion after cancellation, got %v", r)
+	}
+	ack := completionAckTest(jobID)
+	ack.GetPayloadJobCompletionAck().StepId = stepID
+	c.replies <- ack
+	if reply, err := stream.Recv(); err != nil || !reply.GetPayloadStepCompletionAckReply().GetOk() {
+		t.Fatalf("completion ACK: %v, %v", reply, err)
+	}
+	if _, err := stream.Recv(); err != io.EOF {
+		t.Fatalf("completed session did not exit: %v", err)
+	}
+	eventuallyTest(t, func() bool {
+		gVars.ctldReplyChannelMapMtx.Lock()
+		defer gVars.ctldReplyChannelMapMtx.Unlock()
+		return len(gVars.ctldReplyChannelMapByStep) == 0
+	})
+	assertNoSessionsTest(t)
+}
+
+func TestCtldStepAcceptAckFailureCancelsWaiting(t *testing.T) {
+	f := startCforedTest(t)
+	c := registerTest(t, f.ctld)
+	const jobID, stepID, pid = 7200, 2, 7201
+	stream, cancel := submitCrunTest(t, f, c, stepSubmitTest(pid, jobID, stepID))
+	defer cancel()
+	c.replies <- acceptedStepReplyTest(pid, jobID, stepID)
+	if reply, err := stream.Recv(); err != nil || !reply.GetPayloadStepIdReply().GetOk() {
+		t.Fatalf("accepted step: %v, %v", reply, err)
+	}
+	receiveStepAcceptAckTest(t, c, jobID, stepID)
+	c.replies <- stepAcceptAckReplyTest(jobID, stepID, false, "receipt not persisted")
+	if reply, err := stream.Recv(); err != nil || reply.Type != protos.StreamCrunReply_STEP_CANCEL_REQUEST {
+		t.Fatalf("failed receipt did not cancel waiting frontend: %v, %v", reply, err)
+	}
+	if err := stream.Send(&protos.StreamCrunRequest{Type: protos.StreamCrunRequest_STEP_COMPLETION_REQUEST}); err != nil {
+		t.Fatal(err)
+	}
+	if r := receiveTest(t, c.requests); r.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST || r.GetPayloadJobCompleteReq().JobId != jobID || r.GetPayloadJobCompleteReq().StepId != stepID {
+		t.Fatalf("expected completion after failed receipt, got %v", r)
+	}
+	ack := completionAckTest(jobID)
+	ack.GetPayloadJobCompletionAck().StepId = stepID
+	c.replies <- ack
+	if reply, err := stream.Recv(); err != nil || !reply.GetPayloadStepCompletionAckReply().GetOk() {
+		t.Fatalf("completion ACK: %v, %v", reply, err)
+	}
+	if _, err := stream.Recv(); err != io.EOF {
+		t.Fatalf("completed session did not exit: %v", err)
+	}
+	eventuallyTest(t, func() bool {
+		gVars.ctldReplyChannelMapMtx.Lock()
+		defer gVars.ctldReplyChannelMapMtx.Unlock()
+		return len(gVars.ctldReplyChannelMapByStep) == 0
+	})
+	assertNoSessionsTest(t)
+}
+
+func TestCtldLegacyServerCancelsPendingAndRejectsNewStep(t *testing.T) {
+	f := startCforedTest(t)
+	c := registerTest(t, f.ctld)
+	const jobID, stepID, pid = 7300, 2, 7301
+	stream, cancel := submitCrunTest(t, f, c, stepSubmitTest(pid, jobID, stepID))
+	defer cancel()
+	c.replies <- acceptedStepReplyTest(pid, jobID, stepID)
+	if reply, err := stream.Recv(); err != nil || !reply.GetPayloadStepIdReply().GetOk() {
+		t.Fatalf("accepted step: %v, %v", reply, err)
+	}
+	receiveStepAcceptAckTest(t, c, jobID, stepID)
+	close(c.disconnect)
+	c = receiveTest(t, f.ctld.streams)
+	registration := receiveTest(t, c.requests)
+	want := &protos.StreamCforedRequest_CforedReg{
+		CforedName: gVars.hostName, StepAcceptAckProtocol: true,
+		PendingSteps: map[uint32]*protos.JobStepIds{jobID: {Steps: []uint32{stepID}}},
+	}
+	if registration.Type != protos.StreamCforedRequest_CFORED_REGISTRATION || !proto.Equal(registration.GetPayloadCforedReg(), want) {
+		t.Fatalf("legacy reconnect registration: got %v, want %v", registration, want)
+	}
+	c.replies <- legacyRegistrationAckTest()
+	eventuallyTest(t, gVars.ctldConnected.Load)
+	// Without the receipt protocol the server cannot reconcile retained steps.
+	// ForeD cancels the waiting frontend instead of leaving it stuck.
+	if reply, err := stream.Recv(); err != nil || reply.Type != protos.StreamCrunReply_STEP_CANCEL_REQUEST {
+		t.Fatalf("legacy capability did not cancel retained step: %v, %v", reply, err)
+	}
+	if err := stream.Send(&protos.StreamCrunRequest{Type: protos.StreamCrunRequest_STEP_COMPLETION_REQUEST}); err != nil {
+		t.Fatal(err)
+	}
+	if r := receiveTest(t, c.requests); r.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST || r.GetPayloadJobCompleteReq().JobId != jobID || r.GetPayloadJobCompleteReq().StepId != stepID {
+		t.Fatalf("legacy capability retried receipt or completion wrongly: %v", r)
+	}
+	ack := completionAckTest(jobID)
+	ack.GetPayloadJobCompletionAck().StepId = stepID
+	c.replies <- ack
+	if reply, err := stream.Recv(); err != nil || !reply.GetPayloadStepCompletionAckReply().GetOk() {
+		t.Fatalf("completion ACK: %v, %v", reply, err)
+	}
+	if _, err := stream.Recv(); err != io.EOF {
+		t.Fatalf("legacy completed session did not exit: %v", err)
+	}
+	// A new STEP_REQUEST must fail locally before reaching CraneCtld.
+	newCtx, newCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer newCancel()
+	newStream, err := f.front.CrunStream(newCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := newStream.Send(stepSubmitTest(7302, 7301, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := newStream.Recv(); err != nil || reply.Type != protos.StreamCrunReply_STEP_ID_REPLY || reply.GetPayloadStepIdReply().GetOk() || reply.GetPayloadStepIdReply().GetFailureReason() == "" {
+		t.Fatalf("legacy server accepted new step: %v, %v", reply, err)
+	}
+	if _, err := newStream.Recv(); err != io.EOF {
+		t.Fatalf("rejected step did not exit: %v", err)
+	}
+	// The next Ctld request must be a fresh job request, not the rejected step.
+	startCrunTest(t, f, c, 7303)
+	gVars.globalCtxCancel()
+	receiveTest(t, f.done)
+	assertNoSessionsTest(t)
 }
 
 func TestCtldReconnectSendsQueuedSubmissionOnce(t *testing.T) {

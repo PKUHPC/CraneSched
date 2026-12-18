@@ -1430,6 +1430,30 @@ class JobScheduler {
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
       const CranedId& excluded_node);
 
+  // Persists frontend receipt confirmation for an interactive COMMON step.
+  // Acquires m_step_runtime_mtx_ then m_running_job_map_mtx_ internally.
+  CraneErrCode ConfirmCommonStepFrontendReceipt(
+      job_id_t job_id, step_id_t step_id, const std::string& cfored_name);
+
+  // Reconciles CraneForeD's reported pending step IDs against running jobs.
+  // Returns the (job_id, step_id) pairs whose frontend session must be
+  // cancelled; unconfirmed Pending steps absent from the report are durably
+  // cancelled and erased. Acquires m_step_runtime_mtx_ then
+  // m_running_job_map_mtx_ internally.
+  std::vector<std::pair<job_id_t, step_id_t>> ReconcileFrontendPendingSteps(
+      const std::string& cfored_name,
+      const std::unordered_map<job_id_t, std::unordered_set<step_id_t>>&
+          reported_pending);
+
+  // Synchronously applies lost-job/lost-step terminal statuses through the
+  // real step status state machine and persists/cleans them up before
+  // returning. Includes TerminateStepsOnOtherNodes on remaining nodes so the
+  // caller only needs to invoke this before marking the craned ready.
+  void ApplyLostStepsOnRegistration(
+      const CranedId& craned_id,
+      const std::unordered_map<job_id_t, std::set<step_id_t>>& orphaned,
+      const google::protobuf::Timestamp& timestamp);
+
   crane::grpc::CancelJobReply CancelPendingOrRunningJob(
       const crane::grpc::CancelJobRequest& request);
 
@@ -1490,13 +1514,23 @@ class JobScheduler {
         auto& meta = step->ia_meta.value();
         bool cancelled_on_front_end =
             meta.has_been_cancelled_on_front_end.load();
-        meta.has_been_cancelled_on_front_end = true;
         if (step->Status() == crane::grpc::JobStatus::Pending) {
-          m_cancel_job_queue_.enqueue(
-              CancelPendingStepQueueElem{.step = job->EraseStep(step_id)});
-          m_cancel_job_async_handle_->send();
+          auto persist_result = step->PersistPendingCancellation();
+          if (persist_result != CraneErrCode::SUCCESS) {
+            CRANE_ERROR(
+                "[Step #{}.{}] Failed to persist pending cancellation.",
+                job_id, step_id);
+            return persist_result;
+          }
+          meta.has_been_cancelled_on_front_end = true;
+          if (auto erased = job->EraseStep(step_id); erased) {
+            m_cancel_job_queue_.enqueue(
+                CancelPendingStepQueueElem{.step = std::move(erased)});
+            if (m_cancel_job_async_handle_) m_cancel_job_async_handle_->send();
+          }
           return CraneErrCode::SUCCESS;
         }
+        meta.has_been_cancelled_on_front_end = true;
         terminate_source =
             cancelled_on_front_end
                 ? crane::grpc::TERMINATE_SOURCE_USER_CANCEL
@@ -1517,8 +1551,9 @@ class JobScheduler {
             step->Status() == crane::grpc::Completing ||
             step->completion_persistence_pending) {
           step->completion_persistence_pending = true;
-          if (!g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
-                  0, step->StepDbId(), step->RuntimeAttr())) {
+          if (g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+                  0, step->StepDbId(), step->RuntimeAttr()) !=
+              DbWriteResult::kStored) {
             CRANE_ERROR("[Step #{}.{}] Failed to persist completion intent.",
                         job_id, step_id);
             return CraneErrCode::ERR_SYSTEM_ERR;
@@ -1543,6 +1578,7 @@ class JobScheduler {
       std::unordered_map<job_id_t, std::unordered_set<step_id_t>> job_steps,
       crane::grpc::TerminateSource terminate_source =
           crane::grpc::TERMINATE_SOURCE_USER_CANCEL) {
+    std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
 
     std::vector<CommonStepInCtld*> steps;
@@ -1567,11 +1603,13 @@ class JobScheduler {
       }
     }
 
+    CraneErrCode result = CraneErrCode::SUCCESS;
     for (auto* step : steps) {
       auto err = TerminateRunningStepNoLock_(step, terminate_source);
-      if (err != CraneErrCode::SUCCESS) return err;
+      if (err != CraneErrCode::SUCCESS && result == CraneErrCode::SUCCESS)
+        result = err;
     }
-    return CraneErrCode::SUCCESS;
+    return result;
   }
 
   static CraneExpected<void> HandleUnsetOptionalInJobToCtld(JobInCtld* job);
@@ -1617,6 +1655,7 @@ class JobScheduler {
 
  private:
   JobInCtld* FindLiveJobNoLock_(job_id_t id);
+  Mutex m_process_step_status_mtx_;
   void RestoreStepServices_(JobInCtld& job, CtldServer& controller);
   void RegisterMpiEndpoints_(const StepInCtld& step);
   using QueryJobSteps =
@@ -1935,6 +1974,9 @@ class JobScheduler {
 
   void QueueMpiCancellation_(const CommonStepInCtld& step);
   void EnqueueStepStatus_(JobStatusChangeArg arg);
+  void ProcessStepStatusChanges_(std::vector<JobStatusChangeArg> args,
+                                 size_t queue_size_approx,
+                                 size_t max_drain_per_tick);
 
   absl::Mutex m_job_status_change_queue_mtx_;
   std::deque<JobStatusChangeArg> m_job_status_change_incoming_

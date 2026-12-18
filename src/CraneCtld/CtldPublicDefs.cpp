@@ -26,11 +26,23 @@
 namespace Ctld {
 namespace {
 
-void CancelPendingSteps_(JobInCtld* job, absl::Time cancel_time,
-                         StepStatusChangeContext* context) {
+CraneErrCode CancelPendingSteps_(JobInCtld* job, absl::Time cancel_time,
+                                 StepStatusChangeContext* context) {
+  // Callers run under the scheduler's step-runtime persistence lock in
+  // production. The durable marker must be stored before the Pending step can
+  // leave memory so a restart never resumes it.
+  CraneErrCode result = CraneErrCode::SUCCESS;
   std::vector<step_id_t> pending_step_ids;
   for (const auto& [step_id, comm_step] : job->Steps()) {
     if (comm_step->Status() != crane::grpc::JobStatus::Pending) continue;
+    auto persist_result = comm_step->PersistPendingCancellation();
+    if (persist_result != CraneErrCode::SUCCESS) {
+      CRANE_ERROR(
+          "[Step #{}.{}] Failed to persist pending cancellation; retaining it.",
+          comm_step->job_id, comm_step->StepId());
+      if (result == CraneErrCode::SUCCESS) result = persist_result;
+      continue;
+    }
     comm_step->SetStatus(crane::grpc::Cancelled);
     comm_step->SetStartTime(cancel_time);
     comm_step->SetEndTime(cancel_time);
@@ -54,9 +66,11 @@ void CancelPendingSteps_(JobInCtld* job, absl::Time cancel_time,
   }
   for (step_id_t step_id : pending_step_ids) {
     auto pd_step = job->EraseStep(step_id);
+    if (!pd_step) continue;
     context->step_raw_ptrs.insert(pd_step.get());
     context->step_ptrs.insert(std::move(pd_step));
   }
+  return result;
 }
 
 void SetStepToDNodelist(const std::vector<CranedId>& craned_ids,
@@ -417,6 +431,10 @@ void StepInCtld::SetExitCode(uint32_t exit_code) {
 void StepInCtld::SetHeld(bool held) {
   this->m_held_ = held;
   this->m_runtime_attr_.set_held(held);
+}
+
+void StepInCtld::SetFrontendReceivedStepId(bool received) {
+  this->m_runtime_attr_.set_frontend_received_step_id(received);
 }
 
 void StepInCtld::RecoverFromDb(
@@ -1060,8 +1078,21 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
   case DaemonStepAction::ReleaseAndReturnFinalStatus: {
     FinalizeEndTime_(timestamp, context);
-    context->step_raw_ptrs.insert(this);
+    // Try durable Pending cancellation before finalizing the daemon. If the
+    // database cannot store a marker, leave the daemon Completing so the
+    // periodic retry can re-drive this release instead of recording a
+    // terminal daemon beside an unmarked Pending step.
+    CancelPendingSteps_(job, EndTime(), context);
+    if (std::ranges::any_of(job->Steps() | std::views::values,
+                            [](const auto& step) {
+                              return step &&
+                                     step->Status() ==
+                                         crane::grpc::JobStatus::Pending;
+                            })) {
+      return std::nullopt;
+    }
 
+    context->step_raw_ptrs.insert(this);
     if (std::optional pending_final_status = this->PendingFinalStatus();
         pending_final_status) {
       this->SetStatus(pending_final_status.value());
@@ -1073,7 +1104,6 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
     CRANE_INFO("[Step #{}.{}] finished with status {}.", job_id, this->StepId(),
                this->Status());
-    CancelPendingSteps_(job, EndTime(), context);
     // Keep the terminal daemon on the allocation while another step still
     // owns cleanup work. Its checkpoint must survive a controller restart.
     if (IsFinishedStepStatus(job->PrimaryStepStatus()) &&
@@ -1191,6 +1221,7 @@ void CommonStepInCtld::InitPrimaryStepFromJob(JobInCtld& job) {
   SetPendingFinalExitCode(0U);
   SetStatus(crane::grpc::JobStatus::Configuring);
   SetHeld(false);
+  SetFrontendReceivedStepId(true);
 
   /*Fields in CommonStepInCtld*/
   cmd_line = job.cmd_line;
@@ -1429,6 +1460,7 @@ void CommonStepInCtld::SetFieldsByStepToCtld(
   SetPendingFinalExitCode(0U);
   SetStatus(crane::grpc::JobStatus::Pending);
   SetHeld(false);
+  SetFrontendReceivedStepId(true);
   SetStartTime(absl::Now());
 
   task_prolog = step_to_ctld.task_prolog();
@@ -1952,6 +1984,23 @@ void CommonStepInCtld::NotifyAllocation() const {
           .allocated_craned_ids = CranedIds(),
           .craned_task_map = craned_task_map,
           .ntasks_total = ntasks}});
+}
+
+CraneErrCode CommonStepInCtld::PersistPendingCancellation() {
+  CRANE_ASSERT_MSG(Status() == crane::grpc::JobStatus::Pending,
+                   "Only a Pending step has a pending cancellation marker");
+  auto desired = RuntimeAttr();
+  desired.set_pending_final_status(crane::grpc::JobStatus::Cancelled);
+  desired.set_pending_final_exit_code(ExitCode::EC_TERMINATED);
+  const auto result = g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+      0, StepDbId(), desired);
+  if (result == DbWriteResult::kStored) {
+    SetPendingFinalStatus(crane::grpc::JobStatus::Cancelled);
+    SetPendingFinalExitCode(ExitCode::EC_TERMINATED);
+    return CraneErrCode::SUCCESS;
+  }
+  return result == DbWriteResult::kNotFound ? CraneErrCode::ERR_NON_EXISTENT
+                                           : CraneErrCode::ERR_SYSTEM_ERR;
 }
 
 void CommonStepInCtld::SetFieldsOfStepInfo(
@@ -2922,6 +2971,13 @@ uint32_t JobInCtld::SchedulePendingSteps(
     // prologs and pod setup) and enters Running, and stop dispatching once
     // allocation teardown or any DAEMON node completion begins.
     if (!can_schedule) {
+      break;
+    }
+
+    // CraneForeD must have received this step ID and Ctld must have persisted
+    // that receipt before the step can enter scheduling. Keep FIFO order.
+    if (step->RequiresFrontendReceipt() &&
+        !step->FrontendReceivedStepId()) {
       break;
     }
 

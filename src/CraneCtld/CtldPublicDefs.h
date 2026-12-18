@@ -869,6 +869,14 @@ struct StepInCtld {
   void SetHeld(bool held);
   bool Held() const { return m_held_; }
 
+  // Persisted delivery handshake for CraneForeD-owned COMMON steps. Direct
+  // and non-interactive steps start confirmed; recovered legacy records are
+  // unconfirmed unless the persisted field is true.
+  void SetFrontendReceivedStepId(bool received);
+  bool FrontendReceivedStepId() const {
+    return m_runtime_attr_.frontend_received_step_id();
+  }
+
   void SetReqTotalResView(ResourceView value) {
     req_total_res_view = std::move(value);
     *m_runtime_attr_.mutable_requested_gres() =
@@ -970,6 +978,15 @@ struct CommonStepInCtld : StepInCtld {
   std::unordered_map<CranedId, std::set<task_id_t>> craned_task_map;
 
   void NotifyAllocation() const;
+
+  // Whether scheduling must wait for the persisted frontend delivery receipt.
+  bool RequiresFrontendReceipt() const {
+    return type == crane::grpc::Interactive;
+  }
+  // Persists the terminal marker for a Pending step before it is removed from
+  // memory. Caller must hold the scheduler's step-runtime persistence lock.
+  // On failure the in-memory step is left untouched.
+  CraneErrCode PersistPendingCancellation();
 
   ~CommonStepInCtld() override = default;
 

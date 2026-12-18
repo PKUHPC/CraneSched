@@ -11,6 +11,7 @@
 #include <list>
 #include <set>
 #include <string>
+#include <thread>
 
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
@@ -1107,6 +1108,23 @@ class CforedStreamTest : public ::testing::Test {
     g_embedded_db_client = std::make_unique<FaultStore>();
     ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
     g_runtime_status.srv_ready.store(true);
+    // Drive SubmitStepAsync synchronously from the test fixture. The
+    // production submit-step loop is not started in this unit test.
+    step_submit_loop_ = uvw::loop::create();
+    g_job_scheduler->m_submit_step_async_handle_ =
+        step_submit_loop_->resource<uvw::async_handle>();
+    g_job_scheduler->m_submit_step_async_handle_->on<uvw::async_event>(
+        [this](const uvw::async_event&, uvw::async_handle&) {
+          g_job_scheduler->CleanStepSubmitQueueCb_();
+        });
+    step_submit_stop_ = step_submit_loop_->resource<uvw::async_handle>();
+    step_submit_stop_->on<uvw::async_event>(
+        [](const uvw::async_event&, uvw::async_handle& handle) {
+          handle.parent().walk([](auto&& h) { h.close(); });
+          handle.parent().stop();
+        });
+    step_submit_thread_ =
+        std::thread([loop = step_submit_loop_] { loop->run(); });
     service_ = std::make_unique<Ctld::CtldForInternalServiceImpl>(&controller_);
     grpc::ServerBuilder builder;
     int port = 0;
@@ -1125,6 +1143,10 @@ class CforedStreamTest : public ::testing::Test {
       server_->Wait();
     }
     g_runtime_status.srv_ready.store(false);
+    if (step_submit_stop_) step_submit_stop_->send();
+    if (step_submit_thread_.joinable()) step_submit_thread_.join();
+    step_submit_stop_.reset();
+    step_submit_loop_.reset();
     g_job_scheduler.reset();
     g_embedded_db_client.reset();
     std::filesystem::remove_all(db_dir_);
@@ -1138,8 +1160,112 @@ class CforedStreamTest : public ::testing::Test {
     g_job_scheduler->m_pending_job_map_.emplace(job->JobId(), std::move(job));
   }
 
+  void InstallStepHostJob(job_id_t job_id) {
+    auto job = std::make_unique<JobInCtld>();
+    job->SetJobId(job_id);
+    job->uid = ::getuid();
+    job->type = crane::grpc::Interactive;
+    job->node_num = 1;
+    job->ntasks = 1;
+    job->SetStatus(crane::grpc::Running);
+    job->SetStartTime(absl::Now());
+    ResourceInNodeV3 node;
+    node.GetCpuSet().cpu_count = cpu_t{4};
+    node.SetMemoryBytes(4096);
+    node.SetMemorySwBytes(4096);
+    ResourceV3 allocation;
+    allocation.AddResourceInNode("node", node);
+    job->SetReqTotalResView(allocation.View());
+    job->SetStepResAvail(allocation);
+    job->SetAllocatedRes(ResourceV3(allocation));
+    job->SetCranedIds({"node"});
+    InstallJob(std::move(job));
+  }
+
+  crane::grpc::StepToCtld MakeStepProto(job_id_t job_id,
+                                        const std::string& cfored_name) {
+    crane::grpc::StepToCtld step;
+    step.set_job_id(job_id);
+    step.set_type(crane::grpc::Interactive);
+    step.set_uid(::getuid());
+    step.add_gids(::getgid());
+    step.set_name("common");
+    step.set_node_num(1);
+    step.set_ntasks_per_node(1);
+    step.set_ntasks(1);
+    step.mutable_time_limit()->set_seconds(3600);
+    step.set_mem_per_cpu(1024);
+    step.set_cpus_per_task(1);
+    step.mutable_interactive_meta()->set_cfored_name(cfored_name);
+    step.mutable_interactive_meta()->set_interactive_type(
+        crane::grpc::Crun);
+    return step;
+  }
+
+  CommonStepInCtld* FindRunningStep(job_id_t job_id, step_id_t step_id) {
+    auto& scheduler = *g_job_scheduler;
+    absl::MutexLock guard(&scheduler.m_running_job_map_mtx_);
+    auto it = scheduler.m_running_job_map_.find(job_id);
+    if (it == scheduler.m_running_job_map_.end()) return nullptr;
+    return it->second->GetStep(step_id);
+  }
+
+  using CforedTestStream =
+      grpc::ClientReaderWriter<crane::grpc::StreamCforedRequest,
+                               crane::grpc::StreamCtldReply>;
+
+  std::unique_ptr<CforedTestStream> OpenCforedStream(
+      grpc::ClientContext* context, const std::string& owner) {
+    context->set_deadline(std::chrono::system_clock::now() +
+                          std::chrono::seconds(5));
+    auto stream = stub_->CforedStream(context);
+    crane::grpc::StreamCforedRequest registration;
+    registration.set_type(
+        crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+    auto* reg = registration.mutable_payload_cfored_reg();
+    reg->set_cfored_name(owner);
+    reg->set_step_accept_ack_protocol(true);
+    EXPECT_TRUE(stream->Write(registration));
+    crane::grpc::StreamCtldReply reply;
+    EXPECT_TRUE(stream->Read(&reply));
+    EXPECT_EQ(reply.type(),
+              crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+    EXPECT_TRUE(reply.payload_cfored_reg_ack().ok());
+    EXPECT_TRUE(reply.payload_cfored_reg_ack().pending_step_recovery());
+    EXPECT_TRUE(
+        reply.payload_cfored_reg_ack().step_accept_ack_protocol());
+    return stream;
+  }
+
+  void BarrierAndClose(grpc::ClientContext* context,
+                       CforedTestStream* stream) {
+    crane::grpc::StreamCforedRequest barrier;
+    barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
+    barrier.mutable_payload_step_meta_req()->set_job_id(999);
+    EXPECT_TRUE(stream->Write(barrier));
+    crane::grpc::StreamCtldReply reply;
+    EXPECT_TRUE(stream->Read(&reply));
+    EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
+    context->TryCancel();
+    stream->Finish();
+  }
+
   void RestoreSteps(JobInCtld& job) {
     g_job_scheduler->RestoreStepServices_(job, controller_);
+  }
+
+  std::unique_ptr<CommonStepInCtld> DequeueSinglePendingStepCancel() {
+    JobScheduler::CancelJobQueueElem queued{
+        JobScheduler::CancelRunningJobQueueElem{}};
+    if (!g_job_scheduler->m_cancel_job_queue_.try_dequeue(queued))
+      return nullptr;
+    auto* pending_cancel =
+        std::get_if<JobScheduler::CancelPendingStepQueueElem>(&queued);
+    EXPECT_NE(pending_cancel, nullptr);
+    JobScheduler::CancelJobQueueElem extra{
+        JobScheduler::CancelRunningJobQueueElem{}};
+    EXPECT_FALSE(g_job_scheduler->m_cancel_job_queue_.try_dequeue(extra));
+    return pending_cancel ? std::move(pending_cancel->step) : nullptr;
   }
 
   void InvalidateWriter() {
@@ -1158,10 +1284,10 @@ class CforedStreamTest : public ::testing::Test {
       if (auto hook = std::exchange(before_store, {})) hook();
       return RocksDbEmbeddedStore::UpdateRuntimeAttrOfStep(txn, id, attr);
     }
-    bool UpdateRuntimeAttrOfStepIfExists(
+    DbWriteResult UpdateRuntimeAttrOfStepIfExists(
         txn_id_t txn, db_id_t id,
         const crane::grpc::RuntimeAttrOfStep& attr) override {
-      if (fail_write) return false;
+      if (fail_write) return DbWriteResult::kError;
       return RocksDbEmbeddedStore::UpdateRuntimeAttrOfStepIfExists(txn, id,
                                                                    attr);
     }
@@ -1199,8 +1325,9 @@ class CforedStreamTest : public ::testing::Test {
         crane::grpc::Crun);
     EXPECT_TRUE(g_embedded_db_client->AppendSteps({step.get()}));
     step->SetStepId(2);
-    EXPECT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
-        0, step->StepDbId(), step->RuntimeAttr()));
+    EXPECT_EQ(g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+                  0, step->StepDbId(), step->RuntimeAttr()),
+              DbWriteResult::kStored);
     controller_.RestoreInteractiveStep(step.get());
     job->AddStep(std::move(step));
     InstallJob(std::move(job));
@@ -1322,6 +1449,9 @@ class CforedStreamTest : public ::testing::Test {
 
   Ctld::CtldServer controller_;
   std::filesystem::path db_dir_;
+  std::shared_ptr<uvw::loop> step_submit_loop_;
+  std::shared_ptr<uvw::async_handle> step_submit_stop_;
+  std::thread step_submit_thread_;
   std::unique_ptr<Ctld::CtldForInternalServiceImpl> service_;
   std::unique_ptr<grpc::Server> server_;
   std::unique_ptr<crane::grpc::CraneCtldForInternal::Stub> stub_;
@@ -1552,8 +1682,9 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
         job->SetStatus(crane::grpc::Running);
         job->SetStartTime(absl::Now());
         job->SetEndTime(job->StartTime() + job->time_limit);
-        EXPECT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-            0, job->JobDbId(), job->RuntimeAttr()));
+        EXPECT_EQ(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+                      0, job->JobDbId(), job->RuntimeAttr()),
+                  DbWriteResult::kStored);
 
         auto daemon = std::make_unique<DaemonStepInCtld>();
         daemon->job = job.get();
@@ -1795,6 +1926,7 @@ TEST_F(CforedStreamTest, CompletionRetryRequiresDurableCleanup) {
   crane::grpc::StreamCforedRequest registration, completion, barrier;
   registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
   registration.mutable_payload_cfored_reg()->set_cfored_name("login");
+  registration.mutable_payload_cfored_reg()->set_step_accept_ack_protocol(true);
   completion.set_type(crane::grpc::StreamCforedRequest::JOB_COMPLETION_REQUEST);
   completion.mutable_payload_job_complete_req()->set_job_id(42);
   completion.mutable_payload_job_complete_req()->set_step_id(2);
@@ -1810,11 +1942,9 @@ TEST_F(CforedStreamTest, CompletionRetryRequiresDurableCleanup) {
     ASSERT_TRUE(stream->Read(&reply));
     ASSERT_EQ(reply.type(),
               crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
-    if (attempt == 0) {
-      ASSERT_TRUE(stream->Read(&reply));
-      ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_RES_ALLOC_REPLY);
-      EXPECT_FALSE(reply.payload_job_res_alloc_reply().ok());
-    }
+    EXPECT_TRUE(reply.payload_cfored_reg_ack().ok());
+    EXPECT_TRUE(
+        reply.payload_cfored_reg_ack().step_accept_ack_protocol());
     if (attempt == 2) fault->fail_write = false;
     ASSERT_TRUE(stream->Write(completion));
     if (attempt < 2) {
@@ -1885,6 +2015,7 @@ TEST_F(CforedStreamTest, ReconcilesPendingStepsOnEveryRegistration) {
   registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
   auto* payload = registration.mutable_payload_cfored_reg();
   payload->set_cfored_name("login");
+  payload->set_step_accept_ack_protocol(true);
   auto& pending = *payload->mutable_pending_steps();
   for (const auto step_id : {2U, 3U, 4U}) pending[42].add_steps(step_id);
   pending[99].add_steps(2);
@@ -1906,6 +2037,7 @@ TEST_F(CforedStreamTest, ReconcilesPendingStepsOnEveryRegistration) {
               crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
     EXPECT_TRUE(reply.payload_cfored_reg_ack().ok());
     EXPECT_TRUE(reply.payload_cfored_reg_ack().pending_step_recovery());
+    EXPECT_TRUE(reply.payload_cfored_reg_ack().step_accept_ack_protocol());
     ASSERT_TRUE(stream->Write(barrier));
     std::set<std::pair<job_id_t, step_id_t>> cancelled;
     while (true) {
@@ -1944,6 +2076,7 @@ TEST_F(CforedStreamTest, PendingReconciliationCannotCompleteForeignWork) {
   registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
   auto* payload = registration.mutable_payload_cfored_reg();
   payload->set_cfored_name("other-login");
+  payload->set_step_accept_ack_protocol(true);
   (*payload->mutable_pending_steps())[42].add_steps(2);
   (*payload->mutable_pending_steps())[43].add_steps(kPrimaryStepId);
   ASSERT_TRUE(stream->Write(registration));
@@ -2032,7 +2165,10 @@ TEST_F(CforedStreamTest, RecoveredPendingOwnerIsCancelledOnGracefulExit) {
   auto stream = stub_->CforedStream(&connection);
   crane::grpc::StreamCforedRequest request_to_ctld;
   request_to_ctld.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
-  request_to_ctld.mutable_payload_cfored_reg()->set_cfored_name("login");
+  auto* reg = request_to_ctld.mutable_payload_cfored_reg();
+  reg->set_cfored_name("login");
+  reg->set_step_accept_ack_protocol(true);
+  (*reg->mutable_pending_steps())[42].add_steps(step_id);
   ASSERT_TRUE(stream->Write(request_to_ctld));
   crane::grpc::StreamCtldReply reply;
   ASSERT_TRUE(stream->Read(&reply));
@@ -2050,17 +2186,14 @@ TEST_F(CforedStreamTest, RecoveredPendingOwnerIsCancelledOnGracefulExit) {
             cpu_t{2});
 }
 
-TEST_F(CforedStreamTest, ReplaysRecoveredAllocationUntilCancelled) {
-  for (const bool restore_before_registration : {false, true}) {
-    SCOPED_TRACE(restore_before_registration);
-    JobInCtld job;
-    job.SetJobId(42);
+TEST_F(CforedStreamTest, RestoredAllocationIsNotReplayedOrDisclosed) {
+  auto make_record = [](job_id_t job_id, const std::string& owner) {
     crane::grpc::StepInEmbeddedDb record;
     auto* request = record.mutable_step_to_ctld();
-    request->set_job_id(42);
+    request->set_job_id(job_id);
     request->set_ntasks(3);
     request->set_type(crane::grpc::Interactive);
-    request->mutable_interactive_meta()->set_cfored_name("login");
+    request->mutable_interactive_meta()->set_cfored_name(owner);
     request->mutable_interactive_meta()->set_interactive_type(crane::grpc::Crun);
     auto* runtime = record.mutable_runtime_attr();
     runtime->set_step_id(2);
@@ -2073,63 +2206,397 @@ TEST_F(CforedStreamTest, ReplaysRecoveredAllocationUntilCancelled) {
     (*layout)["a"].add_task_ids(0);
     (*layout)["a"].add_task_ids(2);
     (*layout)["b"].add_task_ids(1);
-    CommonStepInCtld step;
-    step.RecoverFromDb(job, record);
-    if (restore_before_registration) controller_.RestoreInteractiveStep(&step);
+    return record;
+  };
+  // Restore before registration: no layout is sent on registration.
+  JobInCtld job;
+  job.SetJobId(42);
+  auto record = make_record(42, "login");
+  CommonStepInCtld step;
+  step.RecoverFromDb(job, record);
+  controller_.RestoreInteractiveStep(&step);
+  grpc::ClientContext first_context;
+  auto first_stream = OpenCforedStream(&first_context, "login");
+  BarrierAndClose(&first_context, first_stream.get());
+  ASSERT_TRUE(step.ia_meta.has_value());
 
-    for (int attempt = 0; attempt < 3; ++attempt) {
-      grpc::ClientContext connection;
-      connection.set_deadline(std::chrono::system_clock::now() +
-                              std::chrono::seconds(5));
-      auto stream = stub_->CforedStream(&connection);
-      crane::grpc::StreamCforedRequest registration;
-      registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
-      registration.mutable_payload_cfored_reg()->set_cfored_name("login");
-      ASSERT_TRUE(stream->Write(registration));
-      crane::grpc::StreamCtldReply reply;
-      ASSERT_TRUE(stream->Read(&reply));
-      ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
-      if (attempt == 0 && !restore_before_registration)
-        controller_.RestoreInteractiveStep(&step);
-      ASSERT_TRUE(stream->Read(&reply));
-      if (attempt < 2) {
-        ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_RES_ALLOC_REPLY);
-        const auto& allocated = reply.payload_job_res_alloc_reply();
-        EXPECT_TRUE(allocated.ok());
-        EXPECT_EQ(allocated.ntasks_total(), 3);
-        EXPECT_EQ((std::vector<uint32_t>{allocated.craned_task_map().at("a").task_ids().begin(),
-                                         allocated.craned_task_map().at("a").task_ids().end()}),
-                  (std::vector<uint32_t>{0, 2}));
-        EXPECT_EQ(allocated.craned_task_map().at("b").task_ids(0), 1);
-      } else {
-        ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_CANCEL_REQUEST);
-        crane::grpc::StreamCforedRequest completion;
-        completion.set_type(crane::grpc::StreamCforedRequest::JOB_COMPLETION_REQUEST);
-        completion.mutable_payload_job_complete_req()->set_job_id(42);
-        completion.mutable_payload_job_complete_req()->set_step_id(2);
-        ASSERT_TRUE(stream->Write(completion));
-        ASSERT_TRUE(stream->Read(&reply));
-        EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
-        crane::grpc::StreamCforedRequest barrier;
-        barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
-        barrier.mutable_payload_step_meta_req()->set_job_id(999);
-        ASSERT_TRUE(stream->Write(barrier));
-        ASSERT_TRUE(stream->Read(&reply));
-        EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
-      }
-      connection.TryCancel();
-      stream->Finish();
-      if (attempt == 1)
-        step.ia_meta->cb_step_cancel(
-            {42, 2, crane::grpc::Cancelled, ExitCode::EC_TERMINATED});
-    }
+  // Reconnecting with the same owner replaces the writer. The previously
+  // unacknowledged layout must not be disclosed to the new stream.
+  grpc::ClientContext second_context;
+  auto second_stream = OpenCforedStream(&second_context, "login");
+  BarrierAndClose(&second_context, second_stream.get());
+
+  // A live writer installing a restored step must not emit its layout either.
+  grpc::ClientContext third_context;
+  auto third_stream = OpenCforedStream(&third_context, "other");
+  JobInCtld other_job;
+  other_job.SetJobId(43);
+  auto other_record = make_record(43, "other");
+  CommonStepInCtld other_step;
+  other_step.RecoverFromDb(other_job, other_record);
+  controller_.RestoreInteractiveStep(&other_step);
+  BarrierAndClose(&third_context, third_stream.get());
+}
+
+TEST_F(CforedStreamTest, ReportedAllocatedStepIsCancelledWithoutAllocation) {
+  auto* step = InstallConfiguringStep();
+  grpc::ClientContext connection;
+  connection.set_deadline(std::chrono::system_clock::now() +
+                          std::chrono::seconds(5));
+  auto stream = stub_->CforedStream(&connection);
+  crane::grpc::StreamCforedRequest registration;
+  registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+  auto* reg = registration.mutable_payload_cfored_reg();
+  reg->set_cfored_name("login");
+  reg->set_step_accept_ack_protocol(true);
+  (*reg->mutable_pending_steps())[42].add_steps(2);
+  ASSERT_TRUE(stream->Write(registration));
+  crane::grpc::StreamCtldReply reply;
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  EXPECT_TRUE(reply.payload_cfored_reg_ack().pending_step_recovery());
+  EXPECT_TRUE(reply.payload_cfored_reg_ack().step_accept_ack_protocol());
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_CANCEL_REQUEST);
+  EXPECT_EQ(reply.payload_job_cancel_request().job_id(), 42);
+  EXPECT_EQ(reply.payload_job_cancel_request().step_id(), 2);
+  // No success allocation precedes the cancellation. The frontend intent is
+  // recorded immediately so its completion is released as a cancellation;
+  // durable terminal state still waits for that completion unless already
+  // persisted as a completion intent.
+  EXPECT_EQ(step->Status(), crane::grpc::Configuring);
+  ASSERT_TRUE(step->ia_meta.has_value());
+  EXPECT_TRUE(step->ia_meta->has_been_cancelled_on_front_end.load());
+  crane::grpc::StreamCforedRequest completion;
+  completion.set_type(crane::grpc::StreamCforedRequest::JOB_COMPLETION_REQUEST);
+  completion.mutable_payload_job_complete_req()->set_job_id(42);
+  completion.mutable_payload_job_complete_req()->set_step_id(2);
+  ASSERT_TRUE(stream->Write(completion));
+  crane::grpc::StreamCforedRequest barrier;
+  barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
+  barrier.mutable_payload_step_meta_req()->set_job_id(999);
+  ASSERT_TRUE(stream->Write(barrier));
+  ASSERT_TRUE(stream->Read(&reply));
+  EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
+  EXPECT_TRUE(step->PendingFinalStatus().has_value());
+  EXPECT_TRUE(step->ia_meta->has_been_cancelled_on_front_end.load());
+  crane::grpc::StepInEmbeddedDb persisted;
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(
+      0, step->StepDbId(), &persisted));
+  EXPECT_TRUE(persisted.runtime_attr().pending_final_status() !=
+              crane::grpc::Invalid);
+  connection.TryCancel();
+  stream->Finish();
+}
+
+TEST_F(CforedStreamTest,
+       ControllerRestartRetainsReportedPendingAndPersistsReceipt) {
+  auto job = std::make_unique<JobInCtld>();
+  job->SetJobId(42);
+  job->type = crane::grpc::Batch;
+  step_db_id_t db_ids[5]{};
+  auto add_pending = [&](uint32_t step_id, bool confirmed) {
+    crane::grpc::StepInEmbeddedDb record;
+    auto* request = record.mutable_step_to_ctld();
+    request->set_job_id(42);
+    request->set_type(crane::grpc::Interactive);
+    request->mutable_interactive_meta()->set_cfored_name("login");
+    request->mutable_interactive_meta()->set_interactive_type(
+        crane::grpc::Crun);
+    auto* runtime = record.mutable_runtime_attr();
+    runtime->set_step_id(step_id);
+    runtime->set_step_type(crane::grpc::COMMON);
+    runtime->set_status(crane::grpc::Pending);
+    runtime->set_pending_final_status(crane::grpc::Invalid);
+    runtime->set_frontend_received_step_id(confirmed);
+    auto step = std::make_unique<CommonStepInCtld>();
+    step->RecoverFromDb(*job, record);
+    ASSERT_TRUE(g_embedded_db_client->AppendSteps({step.get()}));
+    EXPECT_EQ(step->StepId(), step_id);
+    db_ids[step_id] = step->StepDbId();
+    job->AddStep(std::move(step));
+  };
+  add_pending(2, true);
+  add_pending(3, false);
+  add_pending(4, false);
+  RestoreSteps(*job);
+  InstallJob(std::move(job));
+
+  grpc::ClientContext connection;
+  connection.set_deadline(std::chrono::system_clock::now() +
+                          std::chrono::seconds(5));
+  auto stream = stub_->CforedStream(&connection);
+  crane::grpc::StreamCforedRequest registration;
+  registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+  auto* reg = registration.mutable_payload_cfored_reg();
+  reg->set_cfored_name("login");
+  reg->set_step_accept_ack_protocol(true);
+  (*reg->mutable_pending_steps())[42].add_steps(2);
+  (*reg->mutable_pending_steps())[42].add_steps(3);
+  ASSERT_TRUE(stream->Write(registration));
+  crane::grpc::StreamCtldReply reply;
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  EXPECT_TRUE(reply.payload_cfored_reg_ack().ok());
+  EXPECT_TRUE(reply.payload_cfored_reg_ack().pending_step_recovery());
+  EXPECT_TRUE(reply.payload_cfored_reg_ack().step_accept_ack_protocol());
+  crane::grpc::StreamCforedRequest barrier;
+  barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
+  barrier.mutable_payload_step_meta_req()->set_job_id(999);
+  ASSERT_TRUE(stream->Write(barrier));
+  ASSERT_TRUE(stream->Read(&reply));
+  EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
+
+  auto* running = FindRunningJob(42);
+  ASSERT_NE(running, nullptr);
+  ASSERT_NE(running->GetStep(2), nullptr);
+  ASSERT_NE(running->GetStep(3), nullptr);
+  EXPECT_EQ(running->GetStep(4), nullptr);
+  auto pending_cancel = DequeueSinglePendingStepCancel();
+  ASSERT_NE(pending_cancel, nullptr);
+  EXPECT_EQ(pending_cancel->job_id, 42);
+  EXPECT_EQ(pending_cancel->StepId(), 4);
+
+  crane::grpc::StreamCforedRequest accept;
+  accept.set_type(crane::grpc::StreamCforedRequest::STEP_ACCEPT_ACK);
+  accept.mutable_payload_step_accept_ack()->set_job_id(42);
+  accept.mutable_payload_step_accept_ack()->set_step_id(3);
+  ASSERT_TRUE(stream->Write(accept));
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::STEP_ACCEPT_ACK_REPLY);
+  EXPECT_TRUE(reply.payload_step_accept_ack_reply().ok());
+  EXPECT_EQ(reply.payload_step_accept_ack_reply().job_id(), 42);
+  EXPECT_EQ(reply.payload_step_accept_ack_reply().step_id(), 3);
+  auto* step3 = FindRunningStep(42, 3);
+  ASSERT_NE(step3, nullptr);
+  EXPECT_TRUE(step3->RuntimeAttr().frontend_received_step_id());
+  connection.TryCancel();
+  stream->Finish();
+
+  // Reopen the store to verify both receipts survived a controller restart.
+  g_embedded_db_client.reset();
+  g_embedded_db_client = MakeEmbeddedDbClient();
+  ASSERT_TRUE(
+      g_embedded_db_client->Init((db_dir_ / "jobs").string()));
+  for (const auto step_id : {2U, 3U}) {
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(
+        0, db_ids[step_id], &stored));
+    EXPECT_TRUE(stored.runtime_attr().frontend_received_step_id());
   }
+  crane::grpc::StepInEmbeddedDb stored4;
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_ids[4], &stored4));
+  EXPECT_FALSE(stored4.runtime_attr().frontend_received_step_id());
+  EXPECT_EQ(stored4.runtime_attr().pending_final_status(),
+            crane::grpc::Cancelled);
+}
+
+TEST_F(CforedStreamTest, StepAcceptAckPersistsReceiptAndRetriesOnDbFailure) {
+  InstallStepHostJob(42);
+  grpc::ClientContext connection;
+  connection.set_deadline(std::chrono::system_clock::now() +
+                          std::chrono::seconds(5));
+  auto stream = stub_->CforedStream(&connection);
+  crane::grpc::StreamCforedRequest registration;
+  registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+  auto* reg = registration.mutable_payload_cfored_reg();
+  reg->set_cfored_name("login");
+  reg->set_step_accept_ack_protocol(true);
+  ASSERT_TRUE(stream->Write(registration));
+  crane::grpc::StreamCtldReply reply;
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+
+  crane::grpc::StreamCforedRequest step_request;
+  step_request.set_type(crane::grpc::StreamCforedRequest::STEP_REQUEST);
+  step_request.mutable_payload_step_req()->set_cfored_name("forged");
+  step_request.mutable_payload_step_req()->set_pid(123);
+  *step_request.mutable_payload_step_req()->mutable_step() =
+      MakeStepProto(42, "login");
+  ASSERT_TRUE(stream->Write(step_request));
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_ID_REPLY);
+  ASSERT_TRUE(reply.payload_job_id_reply().ok())
+      << reply.payload_job_id_reply().failure_reason();
+  const auto step_id = reply.payload_job_id_reply().step_id();
+  auto* step = FindRunningStep(42, step_id);
+  ASSERT_NE(step, nullptr);
+  const auto step_db_id = step->StepDbId();
+
+  auto* fault = InjectFault();
+  fault->fail_write = true;
+  crane::grpc::StreamCforedRequest accept;
+  accept.set_type(crane::grpc::StreamCforedRequest::STEP_ACCEPT_ACK);
+  accept.mutable_payload_step_accept_ack()->set_job_id(42);
+  accept.mutable_payload_step_accept_ack()->set_step_id(step_id);
+  ASSERT_TRUE(stream->Write(accept));
+  // A failed persistence is not acknowledged; the stream closes so cfored
+  // retries the still-unconfirmed step after registration.
+  EXPECT_FALSE(stream->Read(&reply));
+  EXPECT_TRUE(stream->Finish().ok());
+  EXPECT_FALSE(step->RuntimeAttr().frontend_received_step_id());
+  crane::grpc::StepInEmbeddedDb stored;
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, step_db_id, &stored));
+  EXPECT_FALSE(stored.runtime_attr().frontend_received_step_id());
+
+  fault->fail_write = false;
+  (*registration.mutable_payload_cfored_reg()->mutable_pending_steps())[42]
+      .add_steps(step_id);
+  grpc::ClientContext resumed_context;
+  resumed_context.set_deadline(std::chrono::system_clock::now() +
+                               std::chrono::seconds(5));
+  auto resumed = stub_->CforedStream(&resumed_context);
+  ASSERT_TRUE(resumed->Write(registration));
+  ASSERT_TRUE(resumed->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  ASSERT_TRUE(resumed->Write(accept));
+  ASSERT_TRUE(resumed->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::STEP_ACCEPT_ACK_REPLY);
+  EXPECT_TRUE(reply.payload_step_accept_ack_reply().ok());
+  EXPECT_EQ(reply.payload_step_accept_ack_reply().job_id(), 42);
+  EXPECT_EQ(reply.payload_step_accept_ack_reply().step_id(), step_id);
+  EXPECT_TRUE(step->RuntimeAttr().frontend_received_step_id());
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, step_db_id, &stored));
+  EXPECT_TRUE(stored.runtime_attr().frontend_received_step_id());
+  // Repeated confirmation is idempotent.
+  ASSERT_TRUE(resumed->Write(accept));
+  ASSERT_TRUE(resumed->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::STEP_ACCEPT_ACK_REPLY);
+  EXPECT_TRUE(reply.payload_step_accept_ack_reply().ok());
+
+  // A different frontend cannot confirm another owner's step or a missing one.
+  grpc::ClientContext other_context;
+  other_context.set_deadline(std::chrono::system_clock::now() +
+                             std::chrono::seconds(5));
+  auto other = stub_->CforedStream(&other_context);
+  crane::grpc::StreamCforedRequest other_registration;
+  other_registration.set_type(
+      crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+  other_registration.mutable_payload_cfored_reg()->set_cfored_name("other");
+  other_registration.mutable_payload_cfored_reg()
+      ->set_step_accept_ack_protocol(true);
+  ASSERT_TRUE(other->Write(other_registration));
+  ASSERT_TRUE(other->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  ASSERT_TRUE(other->Write(accept));
+  ASSERT_TRUE(other->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::STEP_ACCEPT_ACK_REPLY);
+  EXPECT_FALSE(reply.payload_step_accept_ack_reply().ok());
+  EXPECT_FALSE(reply.payload_step_accept_ack_reply().failure_reason().empty());
+  auto missing = accept;
+  missing.mutable_payload_step_accept_ack()->set_job_id(999);
+  ASSERT_TRUE(other->Write(missing));
+  ASSERT_TRUE(other->Read(&reply));
+  ASSERT_EQ(reply.type(),
+            crane::grpc::StreamCtldReply::STEP_ACCEPT_ACK_REPLY);
+  EXPECT_FALSE(reply.payload_step_accept_ack_reply().ok());
+  EXPECT_FALSE(reply.payload_step_accept_ack_reply().failure_reason().empty());
+  other_context.TryCancel();
+  other->Finish();
+  resumed_context.TryCancel();
+  resumed->Finish();
+}
+
+TEST_F(CforedStreamTest, CanonicalizesStepOwnerToRegisteredCfored) {
+  InstallStepHostJob(42);
+  grpc::ClientContext connection;
+  connection.set_deadline(std::chrono::system_clock::now() +
+                          std::chrono::seconds(5));
+  auto stream = stub_->CforedStream(&connection);
+  crane::grpc::StreamCforedRequest registration;
+  registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+  auto* reg = registration.mutable_payload_cfored_reg();
+  reg->set_cfored_name("login");
+  reg->set_step_accept_ack_protocol(true);
+  ASSERT_TRUE(stream->Write(registration));
+  crane::grpc::StreamCtldReply reply;
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+
+  crane::grpc::StreamCforedRequest step_request;
+  step_request.set_type(crane::grpc::StreamCforedRequest::STEP_REQUEST);
+  step_request.mutable_payload_step_req()->set_cfored_name("forged");
+  step_request.mutable_payload_step_req()->set_pid(123);
+  *step_request.mutable_payload_step_req()->mutable_step() =
+      MakeStepProto(42, "victim");
+  ASSERT_TRUE(stream->Write(step_request));
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_ID_REPLY);
+  ASSERT_TRUE(reply.payload_job_id_reply().ok())
+      << reply.payload_job_id_reply().failure_reason();
+  EXPECT_EQ(reply.payload_job_id_reply().job_id(), 42);
+  const auto step_id = reply.payload_job_id_reply().step_id();
+  auto* step = FindRunningStep(42, step_id);
+  ASSERT_NE(step, nullptr);
+  ASSERT_TRUE(step->ia_meta.has_value());
+  EXPECT_EQ(step->ia_meta->cfored_name, "login");
+  EXPECT_EQ(step->StepToCtld().interactive_meta().cfored_name(), "login");
+  EXPECT_FALSE(step->RuntimeAttr().frontend_received_step_id());
+  crane::grpc::StepInEmbeddedDb stored;
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(
+      0, step->StepDbId(), &stored));
+  EXPECT_EQ(stored.step_to_ctld().interactive_meta().cfored_name(), "login");
+  EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Pending);
+  EXPECT_FALSE(stored.runtime_attr().frontend_received_step_id());
+  connection.TryCancel();
+  stream->Finish();
+}
+
+TEST_F(CforedStreamTest,
+       LegacyClientIsNotReconciledAndStepRequestsAreRejected) {
+  InstallStepHostJob(42);
+  grpc::ClientContext connection;
+  connection.set_deadline(std::chrono::system_clock::now() +
+                          std::chrono::seconds(5));
+  auto stream = stub_->CforedStream(&connection);
+  crane::grpc::StreamCforedRequest registration;
+  registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
+  auto* reg = registration.mutable_payload_cfored_reg();
+  reg->set_cfored_name("login");
+  // Old frontend does not declare the receipt protocol. Even a reported
+  // missing step must not be reconciled under the new contract.
+  (*reg->mutable_pending_steps())[99].add_steps(2);
+  ASSERT_TRUE(stream->Write(registration));
+  crane::grpc::StreamCtldReply reply;
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  EXPECT_TRUE(reply.payload_cfored_reg_ack().ok());
+  EXPECT_FALSE(reply.payload_cfored_reg_ack().pending_step_recovery());
+  EXPECT_FALSE(reply.payload_cfored_reg_ack().step_accept_ack_protocol());
+  crane::grpc::StreamCforedRequest barrier;
+  barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
+  barrier.mutable_payload_step_meta_req()->set_job_id(999);
+  ASSERT_TRUE(stream->Write(barrier));
+  ASSERT_TRUE(stream->Read(&reply));
+  EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
+
+  crane::grpc::StreamCforedRequest step_request;
+  step_request.set_type(crane::grpc::StreamCforedRequest::STEP_REQUEST);
+  step_request.mutable_payload_step_req()->set_pid(123);
+  *step_request.mutable_payload_step_req()->mutable_step() =
+      MakeStepProto(42, "login");
+  ASSERT_TRUE(stream->Write(step_request));
+  ASSERT_TRUE(stream->Read(&reply));
+  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_ID_REPLY);
+  EXPECT_FALSE(reply.payload_job_id_reply().ok());
+  EXPECT_FALSE(reply.payload_job_id_reply().failure_reason().empty());
+  auto* running = FindRunningJob(42);
+  ASSERT_NE(running, nullptr);
+  EXPECT_TRUE(running->Steps().empty());
+  connection.TryCancel();
+  stream->Finish();
 }
 
 TEST_F(CforedStreamTest, ReplaysFailedCompletionAckOnce) {
   crane::grpc::StreamCforedRequest registration;
   registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
-  registration.mutable_payload_cfored_reg()->set_cfored_name("login");
+  auto* reg = registration.mutable_payload_cfored_reg();
+  reg->set_cfored_name("login");
+  reg->set_step_accept_ack_protocol(true);
   crane::grpc::StreamCforedRequest barrier;
   barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
   barrier.mutable_payload_step_meta_req()->set_job_id(999);
@@ -2202,15 +2669,18 @@ TEST_F(CforedStreamTest, CompletionAckCarriesRuntimeFailureAfterStepRemoval) {
   auto* current = step.get();
   ASSERT_TRUE(g_embedded_db_client->AppendSteps({current}));
   current->SetStepId(2);
-  ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
-      0, current->StepDbId(), current->RuntimeAttr()));
+  ASSERT_EQ(g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+                0, current->StepDbId(), current->RuntimeAttr()),
+            DbWriteResult::kStored);
   job->AddStep(std::move(step));
   InstallJob(std::move(job));
   controller_.RestoreInteractiveStep(current);
 
   crane::grpc::StreamCforedRequest registration;
   registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
-  registration.mutable_payload_cfored_reg()->set_cfored_name("login");
+  auto* reg = registration.mutable_payload_cfored_reg();
+  reg->set_cfored_name("login");
+  reg->set_step_accept_ack_protocol(true);
   grpc::ClientContext connection;
   connection.set_deadline(std::chrono::system_clock::now() +
                           std::chrono::seconds(5));
@@ -2220,10 +2690,6 @@ TEST_F(CforedStreamTest, CompletionAckCarriesRuntimeFailureAfterStepRemoval) {
   ASSERT_TRUE(stream->Read(&reply));
   ASSERT_EQ(reply.type(),
             crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
-
-  ASSERT_TRUE(stream->Read(&reply));
-  ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_RES_ALLOC_REPLY);
-  EXPECT_FALSE(reply.payload_job_res_alloc_reply().ok());
 
   // Completing with final_status=Failed (e.g. step prepare failure) must record
   // the failure and preserve it even if the step finishes and is removed before
@@ -2313,8 +2779,9 @@ TEST_P(InteractiveStepRecoveryTest, NotifiesFrontendAcrossReconnect) {
   step->RecoverFromDb(*job, persisted);
   ASSERT_TRUE(g_embedded_db_client->AppendSteps({step}));
   step->SetStepId(2);
-  ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
-      0, step->StepDbId(), step->RuntimeAttr()));
+  ASSERT_EQ(g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+                0, step->StepDbId(), step->RuntimeAttr()),
+            DbWriteResult::kStored);
   job->AddStep(std::move(owned_step));
   InstallJob(std::move(job));
   controller_.RestoreInteractiveStep(step);
@@ -2337,20 +2804,20 @@ TEST_P(InteractiveStepRecoveryTest, NotifiesFrontendAcrossReconnect) {
   auto stream = stub_->CforedStream(&connection);
   crane::grpc::StreamCforedRequest registration;
   registration.set_type(crane::grpc::StreamCforedRequest::CFORED_REGISTRATION);
-  registration.mutable_payload_cfored_reg()->set_cfored_name("login");
+  auto* reg = registration.mutable_payload_cfored_reg();
+  reg->set_cfored_name("login");
+  reg->set_step_accept_ack_protocol(true);
   ASSERT_TRUE(stream->Write(registration));
   crane::grpc::StreamCtldReply reply;
   ASSERT_TRUE(stream->Read(&reply));
   ASSERT_EQ(reply.type(),
             crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
+  EXPECT_TRUE(
+      reply.payload_cfored_reg_ack().step_accept_ack_protocol());
   if (GetParam() != 0) {
     ASSERT_TRUE(stream->Read(&reply));
     EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_CANCEL_REQUEST);
-  }
-  if (GetParam() == 0) {
-    ASSERT_TRUE(stream->Read(&reply));
-    ASSERT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_RES_ALLOC_REPLY);
-    EXPECT_FALSE(reply.payload_job_res_alloc_reply().ok());
+  } else {
     complete();
     ASSERT_TRUE(stream->Read(&reply));
     EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::JOB_CANCEL_REQUEST);
@@ -2377,9 +2844,20 @@ TEST_P(InteractiveStepRecoveryTest, NotifiesFrontendAcrossReconnect) {
   completion.mutable_payload_job_complete_req()->set_job_id(42);
   completion.mutable_payload_job_complete_req()->set_step_id(2);
   ASSERT_TRUE(stream->Write(completion));
-  ASSERT_TRUE(stream->Read(&reply));
-  EXPECT_EQ(reply.type(),
-            crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
+  if (GetParam() != 3) {
+    ASSERT_TRUE(stream->Read(&reply));
+    EXPECT_EQ(reply.type(),
+              crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
+  } else {
+    // Configuring cleanup persists the intent and leaves its completion ACK
+    // to the real status transition; verify the request was processed.
+    crane::grpc::StreamCforedRequest sync_barrier;
+    sync_barrier.set_type(crane::grpc::StreamCforedRequest::STEP_META_REQUEST);
+    sync_barrier.mutable_payload_step_meta_req()->set_job_id(999);
+    ASSERT_TRUE(stream->Write(sync_barrier));
+    ASSERT_TRUE(stream->Read(&reply));
+    EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
+  }
   reconnect.TryCancel();
   stream->Finish();
 
@@ -2695,13 +3173,12 @@ TEST_F(InteractiveStepCompletionTest,
   // A Pending Interactive step whose frontend disconnect enters kCleanData
   // cleanup (and a Pending Container step cancelled during DAEMON Configuring)
   // must be erased, queued via CancelPendingStepQueueElem, and never scheduled.
-  const step_id_t disconnected_step_id = receipt.step_id() + 1;
-  const step_id_t cancelled_container_step_id = receipt.step_id() + 2;
+  step_id_t disconnected_step_id{};
+  step_id_t cancelled_container_step_id{};
   {
     auto disconnected = std::make_unique<CommonStepInCtld>();
     disconnected->SetFieldsByStepToCtld(job.DaemonStep()->StepToCtld());
     disconnected->type = crane::grpc::Interactive;
-    disconnected->SetStepId(disconnected_step_id);
     disconnected->SetStepType(COMMON);
     disconnected->SetStatus(Pending);
     disconnected->ntasks_per_node_min = 1;
@@ -2709,6 +3186,8 @@ TEST_F(InteractiveStepCompletionTest,
     disconnected->ia_meta.emplace();
     disconnected->ia_meta->cb_step_cancel = [](auto const&) {};
     disconnected->ia_meta->cb_step_completed = [](auto const&) {};
+    ASSERT_TRUE(g_embedded_db_client->AppendSteps({disconnected.get()}));
+    disconnected_step_id = disconnected->StepId();
     job.AddStep(std::move(disconnected));
     ASSERT_NE(job.GetStep(disconnected_step_id), nullptr);
     EXPECT_EQ(g_job_scheduler->TerminateRunningStep(
@@ -2731,11 +3210,12 @@ TEST_F(InteractiveStepCompletionTest,
     auto cancelled_container = std::make_unique<CommonStepInCtld>();
     cancelled_container->SetFieldsByStepToCtld(job.DaemonStep()->StepToCtld());
     cancelled_container->type = crane::grpc::Container;
-    cancelled_container->SetStepId(cancelled_container_step_id);
     cancelled_container->SetStepType(COMMON);
     cancelled_container->SetStatus(Pending);
     cancelled_container->ntasks_per_node_min = 1;
     cancelled_container->job = &job;
+    ASSERT_TRUE(g_embedded_db_client->AppendSteps({cancelled_container.get()}));
+    cancelled_container_step_id = cancelled_container->StepId();
     job.AddStep(std::move(cancelled_container));
     EXPECT_EQ(g_job_scheduler->TerminateRunningStep(
                   {{job.JobId(), {cancelled_container_step_id}}},

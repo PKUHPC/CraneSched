@@ -281,6 +281,23 @@ CforedCrunStateMachineLoop:
 				log.Infof("[Cfored<->Crun]Cfored not connected to CraneCtld")
 				break CforedCrunStateMachineLoop
 			} else {
+				if crunRequest.Type == protos.StreamCrunRequest_STEP_REQUEST &&
+					!ctldStepAcceptAckProtocolSupported.Load() {
+					reply = &protos.StreamCrunReply{
+						Type: protos.StreamCrunReply_STEP_ID_REPLY,
+						Payload: &protos.StreamCrunReply_PayloadStepIdReply{
+							PayloadStepIdReply: &protos.StreamCrunReply_StepIdReply{
+								Ok:            false,
+								FailureReason: "CraneCtld does not support the step acceptance acknowledgement protocol",
+							},
+						},
+					}
+					if err := toCrunStream.Send(reply); err != nil {
+						log.Error(err)
+					}
+					log.Warnf("[Cfored<->Crun] Rejecting STEP_REQUEST because CraneCtld does not support step acceptance acknowledgements")
+					break CforedCrunStateMachineLoop
+				}
 				if crunRequest.Type == protos.StreamCrunRequest_JOB_REQUEST {
 					crunPid = crunRequest.GetPayloadJobReq().CrunPid
 				} else {

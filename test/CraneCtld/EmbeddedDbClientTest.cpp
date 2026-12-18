@@ -379,4 +379,193 @@ TEST_F(EmbeddedDbClientTest,
   EXPECT_EQ(saved.job_to_ctld().name(), "survivor");
 }
 
+TEST_F(EmbeddedDbClientTest,
+       IfExistsDistinguishesAbsentPresentAndQueuedWrites) {
+  auto client = Ctld::MakeEmbeddedDbClient();
+  ASSERT_NE(client, nullptr);
+  ASSERT_TRUE(client->Init(db_path_));
+
+  auto job = MakeJob("job", crane::grpc::Pending);
+  auto absent_step = MakeStep(job.get(), "absent-step");
+  crane::grpc::RuntimeAttrOfJob absent_job_attr;
+  absent_job_attr.set_job_id(90);
+  absent_job_attr.set_job_db_id(90);
+  absent_job_attr.set_status(crane::grpc::Pending);
+  crane::grpc::JobToCtld absent_job_to_ctld;
+  absent_job_to_ctld.set_name("absent-fixed");
+  absent_job_to_ctld.set_type(crane::grpc::Batch);
+
+  EXPECT_EQ(client->UpdateRuntimeAttrOfJobIfExists(0, 55, absent_job_attr),
+            Ctld::DbWriteResult::kNotFound);
+  EXPECT_EQ(client->UpdateJobToCtldIfExists(0, 55, absent_job_to_ctld),
+            Ctld::DbWriteResult::kNotFound);
+  crane::grpc::JobInEmbeddedDb absent_job_in_db;
+  EXPECT_FALSE(client->FetchJobDataInDb(0, 55, &absent_job_in_db));
+
+  // Each half is checked independently so an accidental write through the
+  // missing counterpart is observable.
+  ASSERT_TRUE(client->UpdateRuntimeAttrOfJob(0, 55, absent_job_attr));
+  EXPECT_EQ(client->UpdateJobToCtldIfExists(0, 55, absent_job_to_ctld),
+            Ctld::DbWriteResult::kNotFound);
+  EXPECT_FALSE(client->FetchJobDataInDb(0, 55, &absent_job_in_db));
+  ASSERT_TRUE(client->UpdateJobToCtld(0, 56, absent_job_to_ctld));
+  EXPECT_EQ(client->UpdateRuntimeAttrOfJobIfExists(0, 56, absent_job_attr),
+            Ctld::DbWriteResult::kNotFound);
+  EXPECT_FALSE(client->FetchJobDataInDb(0, 56, &absent_job_in_db));
+
+  EXPECT_EQ(client->UpdateRuntimeAttrOfStepIfExists(
+                0, 57, absent_step->RuntimeAttr()),
+            Ctld::DbWriteResult::kNotFound);
+  EXPECT_EQ(client->UpdateStepToCtldIfExists(0, 57,
+                                             absent_step->StepToCtld()),
+            Ctld::DbWriteResult::kNotFound);
+  crane::grpc::StepInEmbeddedDb absent_step_in_db;
+  EXPECT_FALSE(client->FetchStepDataInDb(0, 57, &absent_step_in_db));
+  ASSERT_TRUE(
+      client->UpdateRuntimeAttrOfStep(0, 57, absent_step->RuntimeAttr()));
+  EXPECT_EQ(client->UpdateStepToCtldIfExists(0, 57,
+                                             absent_step->StepToCtld()),
+            Ctld::DbWriteResult::kNotFound);
+  EXPECT_FALSE(client->FetchStepDataInDb(0, 57, &absent_step_in_db));
+  ASSERT_TRUE(
+      client->UpdateStepToCtld(0, 58, absent_step->StepToCtld()));
+  EXPECT_EQ(client->UpdateRuntimeAttrOfStepIfExists(
+                0, 58, absent_step->RuntimeAttr()),
+            Ctld::DbWriteResult::kNotFound);
+  EXPECT_FALSE(client->FetchStepDataInDb(0, 58, &absent_step_in_db));
+
+  ASSERT_TRUE(client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+  auto step = MakeStep(job.get(), "step");
+  ASSERT_TRUE(client->AppendSteps({step.get()}));
+
+  job->SetStatus(crane::grpc::Completed);
+  EXPECT_EQ(client->UpdateRuntimeAttrOfJobIfExists(0, job->JobDbId(),
+                                                   job->RuntimeAttr()),
+            Ctld::DbWriteResult::kStored);
+  crane::grpc::JobToCtld updated_job_to_ctld = job->JobToCtld();
+  updated_job_to_ctld.set_name("job-updated");
+  EXPECT_EQ(client->UpdateJobToCtldIfExists(0, job->JobDbId(),
+                                            updated_job_to_ctld),
+            Ctld::DbWriteResult::kStored);
+  crane::grpc::JobInEmbeddedDb saved_job;
+  ASSERT_TRUE(client->FetchJobDataInDb(0, job->JobDbId(), &saved_job));
+  EXPECT_EQ(saved_job.job_to_ctld().name(), "job-updated");
+  EXPECT_EQ(saved_job.runtime_attr().status(), crane::grpc::Completed);
+
+  step->SetStatus(crane::grpc::Running);
+  EXPECT_EQ(client->UpdateRuntimeAttrOfStepIfExists(
+                0, step->StepDbId(), step->RuntimeAttr()),
+            Ctld::DbWriteResult::kStored);
+  crane::grpc::StepToCtld updated_step_to_ctld = step->StepToCtld();
+  updated_step_to_ctld.set_name("step-updated");
+  EXPECT_EQ(client->UpdateStepToCtldIfExists(0, step->StepDbId(),
+                                             updated_step_to_ctld),
+            Ctld::DbWriteResult::kStored);
+  crane::grpc::StepInEmbeddedDb saved_step;
+  ASSERT_TRUE(client->FetchStepDataInDb(0, step->StepDbId(), &saved_step));
+  EXPECT_EQ(saved_step.step_to_ctld().name(), "step-updated");
+  EXPECT_EQ(saved_step.runtime_attr().status(), crane::grpc::Running);
+
+  Ctld::txn_id_t txn_id = 0;
+  ASSERT_TRUE(client->BeginVariableDbTransaction(&txn_id));
+  job->SetStatus(crane::grpc::Running);
+  EXPECT_EQ(client->UpdateRuntimeAttrOfJobIfExists(txn_id, job->JobDbId(),
+                                                   job->RuntimeAttr()),
+            Ctld::DbWriteResult::kStored);
+  ASSERT_TRUE(client->CommitVariableDbTransaction(txn_id));
+  ASSERT_TRUE(client->FetchJobDataInDb(0, job->JobDbId(), &saved_job));
+  EXPECT_EQ(saved_job.runtime_attr().status(), crane::grpc::Running);
+
+  ASSERT_TRUE(client->BeginStepFixedDbTransaction(&txn_id));
+  updated_step_to_ctld.set_name("step-txn-updated");
+  EXPECT_EQ(client->UpdateStepToCtldIfExists(txn_id, step->StepDbId(),
+                                             updated_step_to_ctld),
+            Ctld::DbWriteResult::kStored);
+  ASSERT_TRUE(client->CommitStepFixedDbTransaction(txn_id));
+  ASSERT_TRUE(client->FetchStepDataInDb(0, step->StepDbId(), &saved_step));
+  EXPECT_EQ(saved_step.step_to_ctld().name(), "step-txn-updated");
+
+  // A transaction sees its own queued writes even before they reach RocksDB.
+  crane::grpc::RuntimeAttrOfJob queued_attr = absent_job_attr;
+  queued_attr.set_job_id(91);
+  queued_attr.set_job_db_id(60);
+  queued_attr.set_status(crane::grpc::Running);
+  ASSERT_TRUE(client->BeginVariableDbTransaction(&txn_id));
+  ASSERT_TRUE(client->UpdateRuntimeAttrOfJob(txn_id, 60, queued_attr));
+  queued_attr.set_status(crane::grpc::Completed);
+  EXPECT_EQ(client->UpdateRuntimeAttrOfJobIfExists(txn_id, 60, queued_attr),
+            Ctld::DbWriteResult::kStored);
+  ASSERT_TRUE(client->CommitVariableDbTransaction(txn_id));
+
+  crane::grpc::JobToCtld queued_job_to_ctld = absent_job_to_ctld;
+  queued_job_to_ctld.set_name("queued-first");
+  ASSERT_TRUE(client->BeginFixedDbTransaction(&txn_id));
+  ASSERT_TRUE(client->UpdateJobToCtld(txn_id, 60, queued_job_to_ctld));
+  queued_job_to_ctld.set_name("queued-second");
+  EXPECT_EQ(client->UpdateJobToCtldIfExists(txn_id, 60, queued_job_to_ctld),
+            Ctld::DbWriteResult::kStored);
+  ASSERT_TRUE(client->CommitFixedDbTransaction(txn_id));
+
+  ASSERT_TRUE(client->FetchJobDataInDb(0, 60, &saved_job));
+  EXPECT_EQ(saved_job.job_to_ctld().name(), "queued-second");
+  EXPECT_EQ(saved_job.runtime_attr().status(), crane::grpc::Completed);
+
+  ASSERT_TRUE(client->BeginVariableDbTransaction(&txn_id));
+  EXPECT_EQ(client->UpdateRuntimeAttrOfJobIfExists(txn_id, 61, absent_job_attr),
+            Ctld::DbWriteResult::kNotFound);
+  ASSERT_TRUE(client->CommitVariableDbTransaction(txn_id));
+  EXPECT_FALSE(client->FetchJobDataInDb(0, 61, &absent_job_in_db));
+  ASSERT_TRUE(client->BeginFixedDbTransaction(&txn_id));
+  EXPECT_EQ(client->UpdateJobToCtldIfExists(txn_id, 61, absent_job_to_ctld),
+            Ctld::DbWriteResult::kNotFound);
+  ASSERT_TRUE(client->CommitFixedDbTransaction(txn_id));
+  EXPECT_FALSE(client->FetchJobDataInDb(0, 61, &absent_job_in_db));
+}
+
+TEST_F(EmbeddedDbClientTest, IfExistsReturnsErrorForInvalidTransaction) {
+  auto client = Ctld::MakeEmbeddedDbClient();
+  ASSERT_NE(client, nullptr);
+  ASSERT_TRUE(client->Init(db_path_));
+
+  auto job = MakeJob("job", crane::grpc::Pending);
+  ASSERT_TRUE(client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+  auto step = MakeStep(job.get(), "step");
+  ASSERT_TRUE(client->AppendSteps({step.get()}));
+
+  Ctld::txn_id_t expired_txn = 0;
+  ASSERT_TRUE(client->BeginVariableDbTransaction(&expired_txn));
+  ASSERT_TRUE(client->CommitVariableDbTransaction(expired_txn));
+
+  crane::grpc::RuntimeAttrOfJob changed_job_attr = job->RuntimeAttr();
+  changed_job_attr.set_status(crane::grpc::Completed);
+  crane::grpc::JobToCtld changed_job_to_ctld = job->JobToCtld();
+  changed_job_to_ctld.set_name("must-not-stick-job");
+  crane::grpc::RuntimeAttrOfStep changed_step_attr = step->RuntimeAttr();
+  changed_step_attr.set_status(crane::grpc::Completed);
+  crane::grpc::StepToCtld changed_step_to_ctld = step->StepToCtld();
+  changed_step_to_ctld.set_name("must-not-stick-step");
+
+  EXPECT_EQ(client->UpdateRuntimeAttrOfJobIfExists(
+                expired_txn, job->JobDbId(), changed_job_attr),
+            Ctld::DbWriteResult::kError);
+  EXPECT_EQ(client->UpdateJobToCtldIfExists(expired_txn, job->JobDbId(),
+                                            changed_job_to_ctld),
+            Ctld::DbWriteResult::kError);
+  EXPECT_EQ(client->UpdateRuntimeAttrOfStepIfExists(
+                expired_txn, step->StepDbId(), changed_step_attr),
+            Ctld::DbWriteResult::kError);
+  EXPECT_EQ(client->UpdateStepToCtldIfExists(expired_txn, step->StepDbId(),
+                                             changed_step_to_ctld),
+            Ctld::DbWriteResult::kError);
+
+  crane::grpc::JobInEmbeddedDb saved_job;
+  ASSERT_TRUE(client->FetchJobDataInDb(0, job->JobDbId(), &saved_job));
+  EXPECT_EQ(saved_job.job_to_ctld().name(), "job");
+  EXPECT_EQ(saved_job.runtime_attr().status(), crane::grpc::Pending);
+  crane::grpc::StepInEmbeddedDb saved_step;
+  ASSERT_TRUE(client->FetchStepDataInDb(0, step->StepDbId(), &saved_step));
+  EXPECT_EQ(saved_step.step_to_ctld().name(), "step");
+  EXPECT_EQ(saved_step.runtime_attr().status(), crane::grpc::Pending);
+}
+
 }  // namespace

@@ -478,14 +478,14 @@ bool RocksDbEmbeddedStore::UpdateJobToCtld(
                      job_to_ctld);
 }
 
-bool RocksDbEmbeddedStore::UpdateRuntimeAttrOfJobIfExists(
+DbWriteResult RocksDbEmbeddedStore::UpdateRuntimeAttrOfJobIfExists(
     rocks_txn_id_t txn_id, db_id_t db_id,
     crane::grpc::RuntimeAttrOfJob const& attr) {
   return StoreProtoIfExists_(txn_id, RocksStoreKind::JobVar, JobVarKey(db_id),
                              attr);
 }
 
-bool RocksDbEmbeddedStore::UpdateJobToCtldIfExists(
+DbWriteResult RocksDbEmbeddedStore::UpdateJobToCtldIfExists(
     rocks_txn_id_t txn_id, db_id_t db_id,
     crane::grpc::JobToCtld const& job_to_ctld) {
   return StoreProtoIfExists_(txn_id, RocksStoreKind::JobFixed,
@@ -640,14 +640,14 @@ bool RocksDbEmbeddedStore::UpdateStepToCtld(
                      step_to_ctld);
 }
 
-bool RocksDbEmbeddedStore::UpdateRuntimeAttrOfStepIfExists(
+DbWriteResult RocksDbEmbeddedStore::UpdateRuntimeAttrOfStepIfExists(
     rocks_txn_id_t txn_id, db_id_t db_id,
     crane::grpc::RuntimeAttrOfStep const& attr) {
   return StoreProtoIfExists_(txn_id, RocksStoreKind::StepVar, StepVarKey(db_id),
                              attr);
 }
 
-bool RocksDbEmbeddedStore::UpdateStepToCtldIfExists(
+DbWriteResult RocksDbEmbeddedStore::UpdateStepToCtldIfExists(
     rocks_txn_id_t txn_id, db_id_t db_id,
     crane::grpc::StepToCtld const& step_to_ctld) {
   return StoreProtoIfExists_(txn_id, RocksStoreKind::StepFixed,
@@ -796,10 +796,14 @@ bool RocksDbEmbeddedStore::GetScalar_(Cf cf, std::string const& key,
   return true;
 }
 
-bool RocksDbEmbeddedStore::KeyExists_(Cf cf, std::string const& key) const {
+RocksDbEmbeddedStore::KeyState RocksDbEmbeddedStore::LookupKey_(
+    Cf cf, std::string const& key) const {
   std::string data;
   auto status = db_->Get(ReadOptions_(), Handle_(cf), key, &data);
-  return status.ok();
+  if (status.ok()) return KeyState::kPresent;
+  if (status.IsNotFound()) return KeyState::kAbsent;
+  CRANE_ERROR("RocksDB failed to check key {}: {}", key, ToString_(status));
+  return KeyState::kError;
 }
 
 bool RocksDbEmbeddedStore::StoreProto_(
@@ -817,15 +821,55 @@ bool RocksDbEmbeddedStore::StoreProto_(
     CRANE_ERROR("RocksDB store references unknown txn id {}", txn_id);
     return false;
   }
+  it->second.pending_key_ops[static_cast<size_t>(CfFromStoreKind_(kind))][key] =
+      PendingKeyOp::kPut;
   it->second.batch.Put(Handle_(kind), key, SerializeProto_(value));
   return true;
 }
 
-bool RocksDbEmbeddedStore::StoreProtoIfExists_(
+DbWriteResult RocksDbEmbeddedStore::StoreProtoIfExists_(
     rocks_txn_id_t txn_id, RocksStoreKind kind, std::string const& key,
     google::protobuf::MessageLite const& value) {
-  if (!KeyExists_(CfFromStoreKind_(kind), key)) return true;
-  return StoreProto_(txn_id, kind, key, value);
+  const Cf cf = CfFromStoreKind_(kind);
+  if (txn_id == 0) {
+    switch (LookupKey_(cf, key)) {
+      case KeyState::kAbsent:
+        return DbWriteResult::kNotFound;
+      case KeyState::kError:
+        return DbWriteResult::kError;
+      case KeyState::kPresent:
+        break;
+    }
+    return StoreProto_(txn_id, kind, key, value) ? DbWriteResult::kStored
+                                                 : DbWriteResult::kError;
+  }
+
+  absl::MutexLock lock(&txn_mu_);
+  auto it = pending_batches_.find(txn_id);
+  if (it == pending_batches_.end()) {
+    CRANE_ERROR("RocksDB store references unknown txn id {}", txn_id);
+    return DbWriteResult::kError;
+  }
+  auto const& pending_ops =
+      it->second.pending_key_ops[static_cast<size_t>(cf)];
+  if (auto op_it = pending_ops.find(key); op_it != pending_ops.end()) {
+    if (op_it->second == PendingKeyOp::kDelete)
+      return DbWriteResult::kNotFound;
+    it->second.batch.Put(Handle_(kind), key, SerializeProto_(value));
+    return DbWriteResult::kStored;
+  }
+  switch (LookupKey_(cf, key)) {
+    case KeyState::kAbsent:
+      return DbWriteResult::kNotFound;
+    case KeyState::kError:
+      return DbWriteResult::kError;
+    case KeyState::kPresent:
+      break;
+  }
+  it->second.pending_key_ops[static_cast<size_t>(cf)][key] =
+      PendingKeyOp::kPut;
+  it->second.batch.Put(Handle_(kind), key, SerializeProto_(value));
+  return DbWriteResult::kStored;
 }
 
 bool RocksDbEmbeddedStore::DeleteKey_(rocks_txn_id_t txn_id,
@@ -843,6 +887,8 @@ bool RocksDbEmbeddedStore::DeleteKey_(rocks_txn_id_t txn_id,
     CRANE_ERROR("RocksDB delete references unknown txn id {}", txn_id);
     return false;
   }
+  it->second.pending_key_ops[static_cast<size_t>(CfFromStoreKind_(kind))][key] =
+      PendingKeyOp::kDelete;
   it->second.batch.Delete(Handle_(kind), key);
   return true;
 }
@@ -961,10 +1007,6 @@ rocksdb::CompressionType RocksDbEmbeddedStore::ParseCompression_(
     return rocksdb::kNoCompression;
   CRANE_WARN("Unknown RocksDB compression '{}', fallback to lz4", compression);
   return rocksdb::kLZ4Compression;
-}
-
-bool RocksDbEmbeddedStore::IsNotFound_(rocksdb::Status const& status) {
-  return status.IsNotFound() || status.IsInvalidArgument();
 }
 
 std::string RocksDbEmbeddedStore::ToString_(rocksdb::Status const& status) {

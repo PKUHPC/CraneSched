@@ -92,10 +92,10 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
       crane::grpc::RuntimeAttrOfJob const& attr) override;
   bool UpdateJobToCtld(rocks_txn_id_t txn_id, db_id_t db_id,
                        crane::grpc::JobToCtld const& job_to_ctld) override;
-  bool UpdateRuntimeAttrOfJobIfExists(
+  DbWriteResult UpdateRuntimeAttrOfJobIfExists(
       rocks_txn_id_t txn_id, db_id_t db_id,
       crane::grpc::RuntimeAttrOfJob const& attr) override;
-  bool UpdateJobToCtldIfExists(
+  DbWriteResult UpdateJobToCtldIfExists(
       rocks_txn_id_t txn_id, db_id_t db_id,
       crane::grpc::JobToCtld const& job_to_ctld) override;
   bool FetchJobDataInDb(rocks_txn_id_t txn_id, db_id_t db_id,
@@ -115,10 +115,10 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
       crane::grpc::RuntimeAttrOfStep const& attr) override;
   bool UpdateStepToCtld(rocks_txn_id_t txn_id, db_id_t db_id,
                         crane::grpc::StepToCtld const& step_to_ctld) override;
-  bool UpdateRuntimeAttrOfStepIfExists(
+  DbWriteResult UpdateRuntimeAttrOfStepIfExists(
       rocks_txn_id_t txn_id, db_id_t db_id,
       crane::grpc::RuntimeAttrOfStep const& attr) override;
-  bool UpdateStepToCtldIfExists(
+  DbWriteResult UpdateStepToCtldIfExists(
       rocks_txn_id_t txn_id, db_id_t db_id,
       crane::grpc::StepToCtld const& step_to_ctld) override;
   bool FetchStepDataInDb(rocks_txn_id_t txn_id, db_id_t db_id,
@@ -151,9 +151,23 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
     Count,
   };
 
+  enum class KeyState : uint8_t {
+    kPresent,
+    kAbsent,
+    kError,
+  };
+
+  enum class PendingKeyOp : uint8_t {
+    kPut,
+    kDelete,
+  };
+
   struct PendingBatch {
     RocksStoreKind kind{RocksStoreKind::JobVar};
     rocksdb::WriteBatch batch;
+    std::array<std::unordered_map<std::string, PendingKeyOp>,
+               static_cast<size_t>(Cf::Count)>
+        pending_key_ops{};
   };
 
   rocksdb::ColumnFamilyHandle* Handle_(Cf cf) const;
@@ -180,14 +194,14 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
   bool GetScalar_(Cf cf, std::string const& key, T* value) const {
     return GetScalar_(cf, key, value, sizeof(T));
   }
-  bool KeyExists_(Cf cf, std::string const& key) const;
+  KeyState LookupKey_(Cf cf, std::string const& key) const;
 
   bool StoreProto_(rocks_txn_id_t txn_id, RocksStoreKind kind,
                    std::string const& key,
                    google::protobuf::MessageLite const& value);
-  bool StoreProtoIfExists_(rocks_txn_id_t txn_id, RocksStoreKind kind,
-                           std::string const& key,
-                           google::protobuf::MessageLite const& value);
+  DbWriteResult StoreProtoIfExists_(
+      rocks_txn_id_t txn_id, RocksStoreKind kind, std::string const& key,
+      google::protobuf::MessageLite const& value);
   bool DeleteKey_(rocks_txn_id_t txn_id, RocksStoreKind kind,
                   std::string const& key);
 
@@ -198,7 +212,6 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
   bool DeleteNextStepIdKeys_(rocksdb::WriteBatch* batch);
 
   static rocksdb::CompressionType ParseCompression_(std::string compression);
-  static bool IsNotFound_(rocksdb::Status const& status);
   static std::string ToString_(rocksdb::Status const& status);
   static bool ParseProto_(std::string const& data,
                           google::protobuf::MessageLite* value,

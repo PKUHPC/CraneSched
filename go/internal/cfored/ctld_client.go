@@ -23,6 +23,7 @@ import (
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -71,6 +72,34 @@ func deliverCtldReply(channel chan<- *protos.StreamCtldReply, reply *protos.Stre
 	select {
 	case channel <- reply:
 	case <-gVars.globalCtx.Done():
+	}
+}
+
+// ctldStepAcceptAckProtocolSupported is true only when the connected Ctld
+// acknowledged the persisted step-ID receipt handshake. Without it a new step
+// submission could be accepted by Ctld without a receipt, leaving the frontend
+// waiting for an allocation that may already have been discarded on restart.
+var ctldStepAcceptAckProtocolSupported atomic.Bool
+
+func stepAcceptAckRequest(step StepIdentifier) *protos.StreamCforedRequest {
+	return &protos.StreamCforedRequest{
+		Type: protos.StreamCforedRequest_STEP_ACCEPT_ACK,
+		Payload: &protos.StreamCforedRequest_PayloadStepAcceptAck{
+			PayloadStepAcceptAck: &protos.StreamCforedRequest_StepAcceptAck{
+				JobId: step.JobId, StepId: step.StepId,
+			},
+		},
+	}
+}
+
+func jobCancelReply(step StepIdentifier) *protos.StreamCtldReply {
+	return &protos.StreamCtldReply{
+		Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
+		Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
+			PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{
+				JobId: step.JobId, StepId: step.StepId,
+			},
+		},
 	}
 }
 
@@ -137,6 +166,7 @@ func dispatchCtldReply(reply *protos.StreamCtldReply) *protos.StreamCforedReques
 func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 	defer wg.Done()
 	defer gVars.ctldConnected.Store(false)
+	defer ctldStepAcceptAckProtocolSupported.Store(false)
 
 	var stream protos.CraneCtldForInternal_CforedStreamClient
 	var cancelStream context.CancelFunc
@@ -177,15 +207,12 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 	pendingJobIDs := make(map[int32]pendingSubmission)
 	pendingMetadata := make(map[int32]chan *protos.StreamCtldReply)
 	pendingAllocations := make(map[StepIdentifier]pendingSubmission)
+	pendingAcceptAcks := make(map[StepIdentifier]pendingSubmission)
 	cancelPendingAllocation := func(step StepIdentifier, submission pendingSubmission) {
 		pendingCancellations[step] = struct{}{}
-		deliverCtldReply(submission.channel, &protos.StreamCtldReply{
-			Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
-			Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
-				PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{JobId: step.JobId, StepId: step.StepId},
-			},
-		})
+		deliverCtldReply(submission.channel, jobCancelReply(step))
 		delete(pendingAllocations, step)
+		delete(pendingAcceptAcks, step)
 	}
 	// Only the event loop owns the outbox and pending maps. A request becomes
 	// an attempted submission when handed to the stream's sole writer; unsent
@@ -196,6 +223,7 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 			p := request.GetPayloadJobCompleteReq()
 			step := StepIdentifier{JobId: p.JobId, StepId: p.StepId}
 			delete(pendingAllocations, step)
+			delete(pendingAcceptAcks, step)
 			if pendingCompletions[step] != nil {
 				return
 			}
@@ -203,6 +231,38 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 		}
 		outbox = append(outbox, request)
 	}
+	// A rejected receipt must not leave the frontend waiting. Cancel the
+	// accepted step through the normal frontend cleanup path if its allocation
+	// has not been delivered, or cancel the established session if it has.
+	cancelAcceptedStep := func(step StepIdentifier, submission pendingSubmission) {
+		if current, ok := pendingAllocations[step]; ok {
+			cancelPendingAllocation(step, current)
+			return
+		}
+		if _, delivered := pendingCancellations[step]; delivered {
+			return
+		}
+		pendingCancellations[step] = struct{}{}
+		gVars.ctldReplyChannelMapMtx.Lock()
+		active := submission.channel != nil && gVars.ctldReplyChannelMapByStep[step] == submission.channel
+		gVars.ctldReplyChannelMapMtx.Unlock()
+		if active {
+			deliverCtldReply(submission.channel, jobCancelReply(step))
+			return
+		}
+		// The frontend session has gone; confirm through the removed-session
+		// completion path so Ctld can release the unconfirmed acceptance.
+		enqueueRequest(&protos.StreamCforedRequest{
+			Type: protos.StreamCforedRequest_JOB_COMPLETION_REQUEST,
+			Payload: &protos.StreamCforedRequest_PayloadJobCompleteReq{
+				PayloadJobCompleteReq: &protos.StreamCforedRequest_JobCompleteReq{
+					CforedName: gVars.hostName, JobId: step.JobId, StepId: step.StepId,
+					InteractiveType: protos.InteractiveJobType_Crun,
+				},
+			},
+		})
+	}
+
 	popRequest := func() {
 		outbox[0] = nil
 		outbox = outbox[1:]
@@ -216,6 +276,7 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 		switch state {
 		case StartReg:
 			gVars.ctldConnected.Store(false)
+			ctldStepAcceptAckProtocolSupported.Store(false)
 			if gVars.globalCtx.Err() != nil {
 				state = WaitAllFrontEnd
 				continue
@@ -273,7 +334,10 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 				outbox = append(outbox, request)
 			}
 			for _, request := range queued {
-				if request.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST {
+				// Pending receipt acknowledgements are rebuilt from their map
+				// after Ctld accepts the handshake.
+				if request.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST &&
+					request.Type != protos.StreamCforedRequest_STEP_ACCEPT_ACK {
 					outbox = append(outbox, request)
 				}
 			}
@@ -288,11 +352,10 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 			var err error
 			stream, err = client.ctldClientStub.CforedStream(ctx)
 			if err == nil {
-				registration := &protos.StreamCforedRequest_CforedReg{CforedName: gVars.hostName}
-				for step, submission := range pendingAllocations {
-					if !submission.step {
-						continue
-					}
+				registration := &protos.StreamCforedRequest_CforedReg{
+					CforedName: gVars.hostName, StepAcceptAckProtocol: true,
+				}
+				for step := range pendingAllocations {
 					if registration.PendingSteps == nil {
 						registration.PendingSteps = make(map[uint32]*protos.JobStepIds)
 					}
@@ -371,6 +434,9 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 				case protos.StreamCforedRequest_JOB_COMPLETION_REQUEST:
 					p := next.GetPayloadJobCompleteReq()
 					valid = pendingCompletions[StepIdentifier{JobId: p.JobId, StepId: p.StepId}] == next
+				case protos.StreamCforedRequest_STEP_ACCEPT_ACK:
+					p := next.GetPayloadStepAcceptAck()
+					_, valid = pendingAcceptAcks[StepIdentifier{JobId: p.JobId, StepId: p.StepId}]
 				}
 				if !valid {
 					popRequest()
@@ -404,12 +470,24 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 					continue
 				}
 				if reply.Type == protos.StreamCtldReply_CFORED_REGISTRATION_ACK {
-					if !reply.GetPayloadCforedRegAck().Ok {
-						log.Errorf("[Cfored<->Ctld] Registration rejected: %s", reply.GetPayloadCforedRegAck().FailureReason)
+					ack := reply.GetPayloadCforedRegAck()
+					if !ack.Ok {
+						log.Errorf("[Cfored<->Ctld] Registration rejected: %s", ack.FailureReason)
 						gVars.globalCtxCancel()
 						state = WaitAllFrontEnd
 					} else {
-						if !reply.GetPayloadCforedRegAck().PendingStepRecovery {
+						supported := ack.PendingStepRecovery && ack.StepAcceptAckProtocol
+						ctldStepAcceptAckProtocolSupported.Store(supported)
+						// Drop receipt requests if this server did not accept the
+						// handshake; they may only be replayed after acceptance.
+						kept := outbox[:0]
+						for _, request := range outbox {
+							if request.Type != protos.StreamCforedRequest_STEP_ACCEPT_ACK {
+								kept = append(kept, request)
+							}
+						}
+						outbox = kept
+						if !supported {
 							// An older Ctld cannot reconcile retained accepted steps.
 							// Explicitly cancel rather than wait forever or resubmit.
 							for step, submission := range pendingAllocations {
@@ -417,11 +495,37 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 									cancelPendingAllocation(step, submission)
 								}
 							}
+							clear(pendingAcceptAcks)
+						} else if len(pendingAcceptAcks) > 0 {
+							// Re-send receipt acknowledgements after registration,
+							// including replies lost across a reconnect.
+							acks := make([]*protos.StreamCforedRequest, 0, len(pendingAcceptAcks))
+							for step := range pendingAcceptAcks {
+								acks = append(acks, stepAcceptAckRequest(step))
+							}
+							outbox = append(acks, outbox...)
 						}
 						log.Infof("[Cfored<->Ctld] Cfored %s successfully registered.", gVars.hostName)
 						gVars.ctldConnected.Store(true)
 						state = WaitChannelReq
 					}
+					continue
+				}
+				if reply.Type == protos.StreamCtldReply_STEP_ACCEPT_ACK_REPLY {
+					p := reply.GetPayloadStepAcceptAckReply()
+					step := StepIdentifier{JobId: p.JobId, StepId: p.StepId}
+					submission, pending := pendingAcceptAcks[step]
+					if !pending {
+						log.Warnf("[Cfored<->Ctld][Step #%d.%d] Unexpected STEP_ACCEPT_ACK_REPLY", p.JobId, p.StepId)
+						continue
+					}
+					delete(pendingAcceptAcks, step)
+					if p.Ok {
+						// Allocation remains pending until delivered or cancelled.
+						continue
+					}
+					log.Warnf("[Cfored<->Ctld][Step #%d.%d] Step acceptance receipt rejected: %s", p.JobId, p.StepId, p.FailureReason)
+					cancelAcceptedStep(step, submission)
 					continue
 				}
 				if reply.Type == protos.StreamCtldReply_JOB_COMPLETION_ACK_REPLY {
@@ -454,7 +558,12 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 					waiting = submission.channel
 					delete(pendingJobIDs, p.Pid)
 					if p.Ok && waiting != nil {
-						pendingAllocations[StepIdentifier{JobId: p.JobId, StepId: p.StepId}] = submission
+						step := StepIdentifier{JobId: p.JobId, StepId: p.StepId}
+						pendingAllocations[step] = submission
+						if submission.step {
+							pendingAcceptAcks[step] = submission
+							outbox = append(outbox, stepAcceptAckRequest(step))
+						}
 					}
 				case protos.StreamCtldReply_STEP_META_REPLY:
 					p := reply.GetPayloadStepMetaReply()

@@ -477,8 +477,9 @@ CraneExpected<void> ArrayManager::BindRecoveredRunningChildrenForParent(
   }
 
   if (materialization_complete) {
-    if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-            0, meta->Parent().JobDbId(), meta->Parent().RuntimeAttr())) {
+    if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+            0, meta->Parent().JobDbId(),
+            meta->Parent().RuntimeAttr()) == DbWriteResult::kError) {
       CRANE_ERROR("Failed to persist recovered array parent #{} runtime attr.",
                   array_job_id);
     }
@@ -514,8 +515,9 @@ CraneExpected<void> ArrayManager::TrackRecoveredTerminalChild(
   }
 
   if (meta->TrackMaterialized(task_id, child_job_id)) {
-    if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-            0, meta->Parent().JobDbId(), meta->Parent().RuntimeAttr())) {
+    if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+            0, meta->Parent().JobDbId(),
+            meta->Parent().RuntimeAttr()) == DbWriteResult::kError) {
       CRANE_ERROR("Failed to persist recovered array parent #{} runtime attr.",
                   array_job_id);
     }
@@ -636,8 +638,9 @@ ArrayManager::FinishedParentResult ArrayManager::ApplyParentTerminalResult(
                                          unfinished_child_job_ids.end());
 
   meta->ApplyTerminalResult(end_time);
-  if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-          0, meta->Parent().JobDbId(), meta->Parent().RuntimeAttr())) {
+  if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+          0, meta->Parent().JobDbId(), meta->Parent().RuntimeAttr()) ==
+      DbWriteResult::kError) {
     CRANE_ERROR("Failed to persist finished array parent #{} runtime attr.",
                 parent_job_id);
   }

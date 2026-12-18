@@ -125,6 +125,33 @@ void CanonicalizeGresRequest_(crane::grpc::GresMap* wire) {
   }
 }
 
+std::string FrontendOwnerName_(const CommonStepInCtld* step) {
+  if (step == nullptr) return {};
+  if (step->StepToCtld().has_interactive_meta() &&
+      !step->StepToCtld().interactive_meta().cfored_name().empty()) {
+    return step->StepToCtld().interactive_meta().cfored_name();
+  }
+  if (step->ia_meta.has_value()) return step->ia_meta->cfored_name;
+  return {};
+}
+
+bool StepOwnedByCfored_(const CommonStepInCtld* step,
+                        const std::string& cfored_name) {
+  if (step == nullptr || step->type != crane::grpc::Interactive ||
+      cfored_name.empty()) {
+    return false;
+  }
+  if (step->StepToCtld().has_interactive_meta()) {
+    const auto& canonical = step->StepToCtld().interactive_meta().cfored_name();
+    if (!canonical.empty() && canonical != cfored_name) return false;
+  }
+  if (step->ia_meta.has_value() && !step->ia_meta->cfored_name.empty() &&
+      step->ia_meta->cfored_name != cfored_name) {
+    return false;
+  }
+  return FrontendOwnerName_(step) == cfored_name;
+}
+
 bool ViolatesContainerStepTaskLimit_(const StepInCtld& step) {
   return step.StepToCtld().ntasks_per_node() > 1 ||
          step.ntasks_per_node_min > 1 || step.ntasks_per_node_max > 1 ||
@@ -191,8 +218,8 @@ bool PersistJobRuntimeStateNoLock_(JobInCtld* job, task_id_t job_id,
   job->SetEndTime(end_time);
   job->SetSuspendTime(suspend_time);
 
-  if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-          0, job->JobDbId(), job->RuntimeAttr())) {
+  if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+          0, job->JobDbId(), job->RuntimeAttr()) != DbWriteResult::kStored) {
     job->SetStatus(prev_status);
     job->SetEndTime(prev_end_time);
     job->SetSuspendTime(prev_suspend_time);
@@ -1430,8 +1457,8 @@ void JobScheduler::RequeueRecoveredJobIntoPendingQueueLock_(
     }
     if (reservation_deleted) {
       job->HoldForDeletedReservation();
-      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-              0, job->JobDbId(), job->RuntimeAttr())) {
+      if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+              0, job->JobDbId(), job->RuntimeAttr()) != DbWriteResult::kStored) {
         CRANE_ERROR(
             "Failed to persist reservation deletion hold for recovered job #{}",
             job->JobId());
@@ -2592,6 +2619,7 @@ void JobScheduler::StepScheduleThread_() {
   util::SetCurrentThreadName("StepSchedThread");
   while (!m_thread_stop_) {
     {
+      std::lock_guard persistence_guard(m_step_runtime_mtx_);
       absl::MutexLock running_lk(&m_running_job_map_mtx_);
       JobAffinityInitQueueElem affinity_init;
       while (m_job_affinity_init_queue_.try_dequeue(affinity_init)) {
@@ -2641,28 +2669,28 @@ void JobScheduler::StepScheduleThread_() {
 
         auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
 
-        std::unordered_set<CommonStepInCtld*> db_update_failed_steps;
+        std::vector<CommonStepInCtld*> checkpointed_steps;
         std::vector<std::tuple<job_id_t, step_id_t, CranedId>>
             db_update_failed_step_nodes;
         for (const auto& step : scheduled_steps) {
-          if (!g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
-                  0, step->StepDbId(), step->RuntimeAttr())) {
+          if (g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+                  0, step->StepDbId(), step->RuntimeAttr()) !=
+              DbWriteResult::kStored) {
             CRANE_ERROR(
                 "[Step #{}.{}] Failed to update step in embedded database.",
                 step->job_id, step->StepId());
-            db_update_failed_steps.emplace(step);
             for (const auto& craned_id : step->ExecutionNodes()) {
               db_update_failed_step_nodes.emplace_back(
                   step->job_id, step->StepId(), craned_id);
             }
+          } else {
+            checkpointed_steps.push_back(step);
           }
         }
 
         absl::flat_hash_map<CranedId, std::vector<crane::grpc::StepToD>>
             craned_alloc_steps;
-        for (auto* step : scheduled_steps) {
-          if (db_update_failed_steps.contains(step)) continue;
-          step->NotifyAllocation();
+        for (auto* step : checkpointed_steps) {
           // Register before supervisors start. Endpoint announcements only
           // modify existing entries, so a late RPC cannot resurrect a step
           // after its terminal cleanup erases the rendezvous state.
@@ -2703,6 +2731,18 @@ void JobScheduler::StepScheduleThread_() {
 
         Mutex thread_pool_mtx;
         std::latch alloc_step_latch(craned_alloc_steps.size());
+        absl::flat_hash_map<std::pair<job_id_t, step_id_t>,
+                            CommonStepInCtld*>
+            step_by_key;
+        for (auto* step : checkpointed_steps)
+          step_by_key.emplace(
+              std::pair{step->job_id, step->StepId()}, step);
+        std::unordered_set<CommonStepInCtld*> failed_alloc_steps;
+        auto mark_failed = [&](job_id_t job_id, step_id_t step_id) {
+          if (auto it = step_by_key.find({job_id, step_id});
+              it != step_by_key.end())
+            failed_alloc_steps.insert(it->second);
+        };
         for (const auto& craned_id : craned_alloc_steps | std::views::keys) {
           m_rpc_worker_pool_->detach_task([&, craned_id] {
             auto stub = g_craned_keeper->GetCranedStub(craned_id);
@@ -2710,10 +2750,12 @@ void JobScheduler::StepScheduleThread_() {
 
             if (stub == nullptr || stub->Invalid()) {
               thread_pool_mtx.Lock();
-              for (const auto& step : steps)
+              for (const auto& step : steps) {
+                mark_failed(step.job_id(), step.step_id());
                 StepCompletingAndStatusChangeAsync(
                     step.job_id(), step.step_id(), craned_id,
                     crane::grpc::JobStatus::Failed, 0, "CranedDown", now);
+              }
 
               thread_pool_mtx.Unlock();
 
@@ -2735,10 +2777,12 @@ void JobScheduler::StepScheduleThread_() {
                           util::StepToDRangeIdString(steps), craned_id,
                           CraneErrStr(err.error()));
 
-              for (const auto& step : steps)
+              for (const auto& step : steps) {
+                mark_failed(step.job_id(), step.step_id());
                 StepCompletingAndStatusChangeAsync(
                     step.job_id(), step.step_id(), craned_id,
                     crane::grpc::JobStatus::Failed, 0, "AllocRpcError", now);
+              }
             } else {
               std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
                   failed_steps;
@@ -2746,6 +2790,10 @@ void JobScheduler::StepScheduleThread_() {
                    err->failed_job_step_ids_map()) {
                 failed_steps[job_id].insert(step_ids.steps().begin(),
                                             step_ids.steps().end());
+              }
+              for (const auto& [job_id, step_ids] : failed_steps) {
+                for (const step_id_t step_id : step_ids)
+                  mark_failed(job_id, step_id);
               }
               ReportAllocStepsRejected_(craned_id, *err, 0, "AllocRejected",
                                         now);
@@ -2759,6 +2807,14 @@ void JobScheduler::StepScheduleThread_() {
           });
         }
         alloc_step_latch.wait();
+
+        // Notify only after the Configuring checkpoint is persisted and every
+        // required node accepted the allocation. Failed steps are cleaned up
+        // through the status-change queue without a success notification.
+        for (auto* step : checkpointed_steps) {
+          if (failed_alloc_steps.contains(step)) continue;
+          step->NotifyAllocation();
+        }
       }
     }
     std::this_thread::sleep_for(100ms);
@@ -3057,8 +3113,9 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
     }
 
     for (const auto& [target, job_to_ctld] : pending_updates) {
-      if (!g_embedded_db_client->UpdateJobToCtldIfExists(
-              fixed_txn_id, target->JobDbId(), job_to_ctld)) {
+      if (g_embedded_db_client->UpdateJobToCtldIfExists(
+              fixed_txn_id, target->JobDbId(), job_to_ctld) !=
+          DbWriteResult::kStored) {
         CRANE_ERROR(
             "Failed to persist time constraint change for job #{} in "
             "fixed-db transaction.",
@@ -3089,8 +3146,8 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
             secs);
         runtime_attr.mutable_accumulated_suspended_duration()->set_nanos(nanos);
       }
-      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-              0, target->JobDbId(), runtime_attr)) {
+      if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+              0, target->JobDbId(), runtime_attr) != DbWriteResult::kStored) {
         CRANE_ERROR("Failed to persist runtime end_time for job #{}.",
                     target->JobId());
         return FormatRichErr(CraneErrCode::ERR_UPDATE_DATABASE, "");
@@ -3211,8 +3268,8 @@ std::vector<CraneErrCode> JobScheduler::SuspendRunningJobs(
         job->SetSuspendTime(absl::InfinitePast());
       }
 
-      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-              0, job->JobDbId(), job->RuntimeAttr())) {
+      if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+              0, job->JobDbId(), job->RuntimeAttr()) != DbWriteResult::kStored) {
         job->SetStatus(prev_status);
         job->SetSuspendTime(prev_suspend_time);
         CRANE_ERROR("Failed to persist status {} for job #{} during {}",
@@ -3472,8 +3529,8 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
       job->SetSuspendTime(prev_suspend_time);
       job->SetAccumulatedSuspendedDuration(prev_accumulated_suspended);
 
-      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-              0, job->JobDbId(), job->RuntimeAttr())) {
+      if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+              0, job->JobDbId(), job->RuntimeAttr()) != DbWriteResult::kStored) {
         CRANE_WARN(
             "Failed to persist rollback of resume preparation for job #{}",
             job_id);
@@ -3599,8 +3656,8 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
       }
 
       // Persist the updated end_time and reset suspend_time together.
-      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-              0, job->JobDbId(), job->RuntimeAttr())) {
+      if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+              0, job->JobDbId(), job->RuntimeAttr()) != DbWriteResult::kStored) {
         job->SetEndTime(prev_end_time);
         job->SetSuspendTime(prev_suspend_time);
         job->SetAccumulatedSuspendedDuration(prev_accumulated_suspended);
@@ -3744,8 +3801,9 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
       if (job->Status() != crane::grpc::Running) {
         auto prev_status = job->Status();
         job->SetStatus(crane::grpc::Running);
-        if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-                0, job->JobDbId(), job->RuntimeAttr())) {
+        if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+                0, job->JobDbId(), job->RuntimeAttr()) !=
+            DbWriteResult::kStored) {
           job->SetStatus(prev_status);
           CRANE_ERROR("Failed to persist resumed status for job #{}", job_id);
 
@@ -4006,8 +4064,9 @@ CraneErrCode JobScheduler::ChangeJobExtraAttrs(
   }
 
   for (const auto& [target, job_to_ctld] : pending_updates) {
-    if (!g_embedded_db_client->UpdateJobToCtldIfExists(
-            fixed_txn_id, target->JobDbId(), job_to_ctld)) {
+    if (g_embedded_db_client->UpdateJobToCtldIfExists(
+            fixed_txn_id, target->JobDbId(), job_to_ctld) !=
+        DbWriteResult::kStored) {
       CRANE_ERROR(
           "Failed to persist extra attrs change for job #{} in fixed-db "
           "transaction.",
@@ -4361,8 +4420,8 @@ CraneErrCode JobScheduler::SetHoldForJobInRamAndDb_(job_id_t job_id, bool hold,
   const bool was_held_by_admin = job->RuntimeAttr().held_by_admin();
   const auto previous_reason = job->RuntimeAttr().hold_reason();
   job->SetHeld(hold, by_admin);
-  if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-          0, job->JobDbId(), job->RuntimeAttr())) {
+  if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+          0, job->JobDbId(), job->RuntimeAttr()) != DbWriteResult::kStored) {
     job->SetHeld(was_held, was_held_by_admin, previous_reason);
     CRANE_ERROR("Failed to update runtime attr of job #{} to DB", job_id);
     return CraneErrCode::ERR_UPDATE_DATABASE;
@@ -4374,15 +4433,23 @@ CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
     CommonStepInCtld* step, crane::grpc::TerminateSource terminate_source) {
   auto* common_step = static_cast<CommonStepInCtld*>(step);
   if (step->Status() == crane::grpc::JobStatus::Pending) {
+    auto persist_result = common_step->PersistPendingCancellation();
+    if (persist_result != CraneErrCode::SUCCESS) {
+      CRANE_ERROR(
+          "[Step #{}.{}] Failed to persist pending cancellation.",
+          step->job_id, step->StepId());
+      return persist_result;
+    }
     if (step->type == crane::grpc::Interactive &&
-        common_step->ia_meta.has_value()) {
+        common_step->ia_meta.has_value() &&
+        terminate_source ==
+            crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT) {
+      // cfored has already cleaned up this session in kCleanData. For a
+      // controller-originated cancel, leave the frontend-intent flag clear so
+      // the cancellation worker sends the user-facing cancel notification.
       common_step->ia_meta->has_been_cancelled_on_front_end = true;
-      if (terminate_source ==
-          crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT) {
-        // cfored has already cleaned up this session in kCleanData.
-        common_step->ia_meta->cb_step_cancel = nullptr;
-        common_step->ia_meta->cb_step_completed = nullptr;
-      }
+      common_step->ia_meta->cb_step_cancel = nullptr;
+      common_step->ia_meta->cb_step_completed = nullptr;
     }
     if (step->job != nullptr) {
       if (auto erased = step->job->EraseStep(step->StepId())) {
@@ -4676,7 +4743,8 @@ crane::grpc::CancelJobReply JobScheduler::CancelPendingOrRunningJob(
     auto* cancelled_entry = add_cancelled(job_id);
     for (CommonStepInCtld* step : cancel_steps) {
       const step_id_t step_id = step->StepId();
-      if (step->type == crane::grpc::Interactive) {
+      if (step->type == crane::grpc::Interactive &&
+          step->Status() != crane::grpc::JobStatus::Pending) {
         auto& meta = step->ia_meta.value();
         if (!meta.has_been_cancelled_on_front_end) {
           meta.has_been_cancelled_on_front_end = true;
@@ -4684,8 +4752,13 @@ crane::grpc::CancelJobReply JobScheduler::CancelPendingOrRunningJob(
           meta.cb_step_cancel({step->job_id, step_id});
         }
       } else {
-        TerminateRunningStepNoLock_(step,
-                                    crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+        auto term_err = TerminateRunningStepNoLock_(
+            step, crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+        if (term_err != CraneErrCode::SUCCESS) {
+          add_not_cancelled_step(job_id, step_id,
+                                 "Failed to persist pending cancellation");
+          continue;
+        }
       }
       cancelled_entry->add_steps(step_id);
     }
@@ -4719,6 +4792,7 @@ crane::grpc::CancelJobReply JobScheduler::CancelPendingOrRunningJob(
   };
 
   {
+    std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -4793,6 +4867,7 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
   crane::grpc::RequeueJobReply reply;
   uid_t operator_uid = request.operator_uid();
 
+  std::lock_guard persistence_guard(m_step_runtime_mtx_);
   LockGuard pending_guard(&m_pending_job_map_mtx_);
   LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -4863,7 +4938,13 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
 
     auto primary_step = job->PrimaryStep();
     if (primary_step) {
-      TerminateRunningStepNoLock_(primary_step);
+      if (TerminateRunningStepNoLock_(primary_step) !=
+          CraneErrCode::SUCCESS) {
+        CRANE_ERROR(
+            "[Job #{}] Failed to persist cancellation while requeueing primary "
+            "step.",
+            job_id);
+      }
     } else {
       CRANE_DEBUG(
           "[Job #{}] No primary step when requeueing, may be completing.",
@@ -5444,8 +5525,8 @@ CraneExpectedRich<void> JobScheduler::DeleteResvMeta_(
       runtime_attr.set_held_by_admin(job->Held() &&
                                      job->RuntimeAttr().held_by_admin());
       runtime_attr.set_hold_reason("ReservationDeleted");
-      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-              txn_id, job->JobDbId(), runtime_attr))
+      if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+              txn_id, job->JobDbId(), runtime_attr) != DbWriteResult::kStored)
         ok = false;
     }
     if (!g_embedded_db_client->CommitVariableDbTransaction(txn_id)) ok = false;
@@ -5727,6 +5808,7 @@ void JobScheduler::CleanCancelJobQueueCb_() {
 
   std::vector<ArrayManager::FinalizedArrayParent> final_array_parents;
   if (!array_parents_to_cancel.empty()) {
+    std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -5991,8 +6073,9 @@ void JobScheduler::CleanSubmitJobQueueCb_() {
         }
         if (reservation_deleted) {
           job->HoldForDeletedReservation();
-          if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-                  0, job->JobDbId(), job->RuntimeAttr())) {
+          if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+                  0, job->JobDbId(), job->RuntimeAttr()) !=
+              DbWriteResult::kStored) {
             g_account_meta_container->FreeMetaSubmitResource(
                 *job, QosSubmitReserveCount_(*job));
             job_id_promise.set_value(
@@ -6491,8 +6574,10 @@ void JobScheduler::RetryCompletingSteps_() {
   std::unordered_map<CranedId,
                      std::unordered_map<job_id_t, std::set<step_id_t>>>
       steps_by_craned;
+  bool queued_cancel_cleanup = false;
 
   {
+    std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
     for (auto job_it = m_completing_step_ids_.begin();
          job_it != m_completing_step_ids_.end();) {
@@ -6503,6 +6588,42 @@ void JobScheduler::RetryCompletingSteps_() {
       }
 
       JobInCtld* job = running_job_it->second.get();
+      // Retry durable cancellation for Pending steps retained by an earlier
+      // marker write failure during allocation teardown.
+      for (const auto& [step_id, step_ptr] : job->Steps()) {
+        auto* pending = static_cast<CommonStepInCtld*>(step_ptr.get());
+        if (pending->Status() != crane::grpc::JobStatus::Pending) continue;
+        if (pending->PersistPendingCancellation() != CraneErrCode::SUCCESS)
+          continue;
+        if (auto erased = job->EraseStep(step_id); erased) {
+          m_cancel_job_queue_.enqueue(
+              CancelPendingStepQueueElem{.step = std::move(erased)});
+          queued_cancel_cleanup = true;
+        }
+      }
+
+      auto* daemon = job->DaemonStep();
+      const bool any_pending =
+          std::ranges::any_of(job->Steps() | std::views::values,
+                              [](const auto& step) {
+                                return step &&
+                                       step->Status() ==
+                                           crane::grpc::JobStatus::Pending;
+                              });
+      if (daemon != nullptr &&
+          daemon->Status() == crane::grpc::JobStatus::Completing &&
+          daemon->AllNodesFinished() && !any_pending) {
+        const auto running_nodes = daemon->RunningNodes();
+        const auto& nodes =
+            !running_nodes.empty() ? running_nodes : daemon->ExecutionNodes();
+        if (!nodes.empty()) {
+          const auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
+          StepStatusChangeAsync(job->JobId(), kDaemonStepId, *nodes.begin(),
+                                crane::grpc::JobStatus::Completed, 0,
+                                "RetryDaemonRelease", now);
+        }
+      }
+
       auto& step_ids = job_it->second;
       for (auto step_it = step_ids.begin(); step_it != step_ids.end();) {
         StepInCtld* step = nullptr;
@@ -6529,6 +6650,8 @@ void JobScheduler::RetryCompletingSteps_() {
     }
   }
 
+  if (queued_cancel_cleanup && m_cancel_job_async_handle_)
+    m_cancel_job_async_handle_->send();
   if (steps_by_craned.empty()) return;
 
   CRANE_DEBUG("Retrying FreeSteps for Completing steps on {} Craned nodes.",
@@ -6590,6 +6713,22 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       m_clean_job_status_change_handle_->send();
     return;
   }
+
+  ProcessStepStatusChanges_(std::move(args), queue_size, max_drain_per_tick);
+
+  if (m_job_status_change_queue_size_.load(std::memory_order_relaxed) > 0)
+    m_clean_job_status_change_handle_->send();
+}
+
+void JobScheduler::ProcessStepStatusChanges_(
+    std::vector<JobStatusChangeArg> args, size_t queue_size,
+    size_t max_drain_per_tick) {
+  if (args.empty()) return;
+  // Synchronous registration recovery and the background status thread share
+  // the same processor. Serialize the whole batch, including the post-lock
+  // database/archive phase that dereferences raw job and step pointers.
+  absl::MutexLock status_apply_guard(&m_process_step_status_mtx_);
+  const size_t actual_size = args.size();
   auto begin_time = std::chrono::steady_clock::now();
   auto state_machine_begin = begin_time;
 
@@ -7434,10 +7573,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   }
   CRANE_TRACE("Cleaning {} StepStatusChanges cost {} ms.", actual_size,
               total_elapsed_ms);
-
-  const bool has_more =
-      m_job_status_change_queue_size_.load(std::memory_order_relaxed) > 0;
-  if (has_more) m_clean_job_status_change_handle_->send();
 }
 
 crane::grpc::QueryClusterInfoReply JobScheduler::QueryClusterInfo(
@@ -8019,6 +8154,166 @@ void JobScheduler::TerminateStepsOnOtherNodes(
           }
         });
   }
+}
+
+CraneErrCode JobScheduler::ConfirmCommonStepFrontendReceipt(
+    job_id_t job_id, step_id_t step_id, const std::string& cfored_name) {
+  std::lock_guard persistence_guard(m_step_runtime_mtx_);
+  LockGuard running_guard(&m_running_job_map_mtx_);
+
+  auto job_it = m_running_job_map_.find(job_id);
+  if (job_it == m_running_job_map_.end())
+    return CraneErrCode::ERR_NON_EXISTENT;
+
+  auto* step = job_it->second->GetStep(step_id);
+  if (step == nullptr) return CraneErrCode::ERR_NON_EXISTENT;
+  if (!StepOwnedByCfored_(step, cfored_name))
+    return CraneErrCode::ERR_INVALID_PARAM;
+
+  // Persist before mutating memory so a concurrent or stale snapshot can never
+  // lose the receipt and a restart observes the same confirmed state.
+  auto desired = step->RuntimeAttr();
+  desired.set_frontend_received_step_id(true);
+  const auto result = g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+      0, step->StepDbId(), desired);
+  if (result != DbWriteResult::kStored) {
+    CRANE_ERROR(
+        "[Step #{}.{}] Failed to persist frontend receipt confirmation.",
+        job_id, step_id);
+    return result == DbWriteResult::kNotFound ? CraneErrCode::ERR_NON_EXISTENT
+                                             : CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  step->SetFrontendReceivedStepId(true);
+  return CraneErrCode::SUCCESS;
+}
+
+std::vector<std::pair<job_id_t, step_id_t>>
+JobScheduler::ReconcileFrontendPendingSteps(
+    const std::string& cfored_name,
+    const std::unordered_map<job_id_t, std::unordered_set<step_id_t>>&
+        reported_pending) {
+  std::vector<std::pair<job_id_t, step_id_t>> cancel_steps;
+  bool queued_cleanup = false;
+  {
+    std::lock_guard persistence_guard(m_step_runtime_mtx_);
+    LockGuard running_guard(&m_running_job_map_mtx_);
+
+    for (const auto& [job_id, step_ids] : reported_pending) {
+      auto job_it = m_running_job_map_.find(job_id);
+      for (step_id_t step_id : step_ids) {
+        bool should_cancel = true;
+        if (job_it != m_running_job_map_.end()) {
+          auto* step = job_it->second->GetStep(step_id);
+          if (step != nullptr && StepOwnedByCfored_(step, cfored_name)) {
+            const auto status = step->Status();
+            // A reported Pending step is still waiting on the live frontend
+            // session; keep it pending. Active allocated steps are already
+            // past allocation but the frontend still awaits its reply, so the
+            // client must complete cancellation. Missing/terminal/foreign
+            // sessions are also cancelled so the frontend stops waiting.
+            if (status == crane::grpc::JobStatus::Pending) {
+              should_cancel = false;
+            } else if (status == crane::grpc::JobStatus::Configuring ||
+                       status == crane::grpc::JobStatus::Running ||
+                       status == crane::grpc::JobStatus::Completing ||
+                       IsFinishedStepStatus(status)) {
+              // This reconciliation cancel is sent directly rather than
+              // through cb_step_cancel; remember that owner intent so the
+              // frontend's completion releases it as a cancellation.
+              if (step->type == crane::grpc::Interactive && step->ia_meta)
+                step->ia_meta->has_been_cancelled_on_front_end = true;
+              should_cancel = true;
+            } else {
+              should_cancel = true;
+            }
+          }
+        }
+        if (should_cancel) cancel_steps.emplace_back(job_id, step_id);
+      }
+    }
+
+    std::vector<std::pair<job_id_t, step_id_t>> unreported_pending;
+    for (const auto& [job_id, job_ptr] : m_running_job_map_) {
+      auto reported_job_it = reported_pending.find(job_id);
+      for (const auto& [step_id, step_ptr] : job_ptr->Steps()) {
+        const auto* step = step_ptr.get();
+        if (step->Status() != crane::grpc::JobStatus::Pending) continue;
+        if (!StepOwnedByCfored_(step, cfored_name)) continue;
+        if (reported_job_it != reported_pending.end() &&
+            reported_job_it->second.contains(step_id)) {
+          continue;
+        }
+        unreported_pending.emplace_back(job_id, step_id);
+      }
+    }
+
+    // Pending steps not reported by the newly connected frontend have no live
+    // waiting session. Authoritatively cancel them durably before erasing.
+    for (const auto& [job_id, step_id] : unreported_pending) {
+      auto job_it = m_running_job_map_.find(job_id);
+      if (job_it == m_running_job_map_.end()) continue;
+      auto* step = job_it->second->GetStep(step_id);
+      if (step == nullptr || step->Status() != crane::grpc::JobStatus::Pending)
+        continue;
+      auto persist_result = step->PersistPendingCancellation();
+      if (persist_result != CraneErrCode::SUCCESS) {
+        CRANE_ERROR(
+            "[Step #{}.{}] Failed to persist unreported pending cancellation; "
+            "retaining it.",
+            job_id, step_id);
+        continue;
+      }
+      if (auto erased = job_it->second->EraseStep(step_id); erased) {
+        m_cancel_job_queue_.enqueue(
+            CancelPendingStepQueueElem{.step = std::move(erased)});
+        queued_cleanup = true;
+      }
+    }
+  }
+  if (queued_cleanup && m_cancel_job_async_handle_)
+    m_cancel_job_async_handle_->send();
+  std::ranges::sort(cancel_steps);
+  return cancel_steps;
+}
+
+void JobScheduler::ApplyLostStepsOnRegistration(
+    const CranedId& craned_id,
+    const std::unordered_map<job_id_t, std::set<step_id_t>>& orphaned,
+    const google::protobuf::Timestamp& timestamp) {
+  if (orphaned.empty()) return;
+
+  // Preserve the existing cancel flow on alive peer nodes before marking the
+  // lost node's step state. The status application below happens synchronously
+  // so no pending step can be scheduled after the caller marks the node ready.
+  TerminateStepsOnOtherNodes(orphaned, craned_id);
+
+  std::vector<JobStatusChangeArg> args;
+  const std::string reason = "Craned re-registered but step lost.";
+  for (const auto& [job_id, step_ids] : orphaned) {
+    for (const step_id_t step_id : step_ids | std::views::reverse) {
+      args.push_back(
+          JobStatusChangeArg{.job_id = job_id,
+                             .step_id = step_id,
+                             .exit_code = ExitCode::EC_CRANED_DOWN,
+                             .new_status = crane::grpc::JobStatus::Completing,
+                             .craned_index = craned_id,
+                             .reason = reason,
+                             .timestamp = timestamp,
+                             .final_status = crane::grpc::JobStatus::Failed,
+                             .clamp_to_expected_end = true});
+      args.push_back(
+          JobStatusChangeArg{.job_id = job_id,
+                             .step_id = step_id,
+                             .exit_code = ExitCode::EC_CRANED_DOWN,
+                             .new_status = crane::grpc::JobStatus::Failed,
+                             .craned_index = craned_id,
+                             .reason = reason,
+                             .timestamp = timestamp,
+                             .clamp_to_expected_end = true});
+    }
+  }
+  const size_t arg_count = args.size();
+  ProcessStepStatusChanges_(std::move(args), arg_count, arg_count);
 }
 
 void SchedulerAlgo::NodeState::UpdateResource(absl::Time start_time,
@@ -9215,8 +9510,9 @@ JobScheduler::ResetAndRequeueJobs_(
         }
         if (reservation_deleted) {
           job->HoldForDeletedReservation();
-          if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-                  0, job->JobDbId(), job->RuntimeAttr())) {
+          if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+                  0, job->JobDbId(), job->RuntimeAttr()) !=
+              DbWriteResult::kStored) {
             CRANE_ERROR(
                 "Failed to persist reservation deletion hold for requeued job "
                 "#{}",
@@ -9966,7 +10262,8 @@ bool JobScheduler::RecoverJobSteps(
            record.step_to_ctld().type() != crane::grpc::Container) ||
           (record.step_to_ctld().type() == crane::grpc::Interactive &&
            (!record.step_to_ctld().has_interactive_meta() ||
-            record.step_to_ctld().interactive_meta().cfored_name().empty())) ||
+            record.step_to_ctld().interactive_meta().cfored_name().empty() ||
+            !attr.frontend_received_step_id())) ||
           !attr.allocated_res().each_node_res_map().empty() ||
           !attr.craned_ids().empty() || !attr.execution_nodes().empty() ||
           !attr.configuring_nodes().empty() || !attr.running_nodes().empty() ||

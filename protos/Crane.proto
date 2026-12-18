@@ -994,6 +994,7 @@ message StreamCforedRequest {
     JOB_COMPLETION_REQUEST = 2;
     CFORED_GRACEFUL_EXIT = 3;
     STEP_META_REQUEST = 5;
+    STEP_ACCEPT_ACK = 6;
   }
   CforedRequestType type = 1;
 
@@ -1001,6 +1002,13 @@ message StreamCforedRequest {
     string cfored_name = 1;
     // Accepted STEP_REQUESTs still waiting for their allocation reply.
     map<uint32, JobStepIds> pending_steps = 2;
+    // CraneForeD supports the persisted step-ID receipt handshake.
+    bool step_accept_ack_protocol = 3;
+  }
+
+  message StepAcceptAck {
+    uint32 job_id = 1;
+    uint32 step_id = 2;
   }
 
   message JobReq {
@@ -1041,6 +1049,7 @@ message StreamCforedRequest {
     JobCompleteReq payload_job_complete_req = 4;
     GracefulExitReq payload_graceful_exit_req = 5;
     StepMetaReq payload_step_meta_req = 7;
+    StepAcceptAck payload_step_accept_ack = 8;
   }
 }
 
@@ -1065,6 +1074,7 @@ message StreamCtldReply {
     CFORED_REGISTRATION_ACK = 4;
     CFORED_GRACEFUL_EXIT_ACK = 5;
     STEP_META_REPLY = 6;
+    STEP_ACCEPT_ACK_REPLY = 7;
   }
 
   message JobIdReply {
@@ -1105,6 +1115,14 @@ message StreamCtldReply {
     bool ok = 1;
     string failure_reason = 2;
     bool pending_step_recovery = 3;
+    bool step_accept_ack_protocol = 4;
+  }
+
+  message StepAcceptAckReply {
+    uint32 job_id = 1;
+    uint32 step_id = 2;
+    bool ok = 3;
+    string failure_reason = 4;
   }
 
   message CforedGracefulExitAck {
@@ -1128,6 +1146,7 @@ message StreamCtldReply {
     JobIdReply payload_job_id_reply = 6;
     CforedGracefulExitAck payload_graceful_exit_ack = 7;
     StepMetaReply payload_step_meta_reply = 8;
+    StepAcceptAckReply payload_step_accept_ack_reply = 9;
   }
 }
 

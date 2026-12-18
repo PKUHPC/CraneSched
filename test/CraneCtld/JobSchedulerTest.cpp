@@ -6,10 +6,17 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1470,7 +1477,8 @@ class PendingStepRecoveryTest : public JobSchedulerTest {
     return step;
   }
 
-  std::unique_ptr<Ctld::JobInCtld> Restart() {
+  std::unique_ptr<Ctld::JobInCtld> Restart(
+      std::vector<Ctld::step_db_id_t>* rejected_out = nullptr) {
     store_.reset();
     OpenStore();
     Ctld::EmbeddedDbClient::StepDbSnapshot snapshot;
@@ -1484,7 +1492,11 @@ class PendingStepRecoveryTest : public JobSchedulerTest {
     std::ranges::reverse(records);
     std::vector<Ctld::step_db_id_t> rejected;
     Ctld::JobScheduler::RecoverJobSteps(*recovered, records, rejected);
-    EXPECT_TRUE(rejected.empty());
+    if (rejected_out != nullptr) {
+      *rejected_out = rejected;
+    } else {
+      EXPECT_TRUE(rejected.empty());
+    }
     return recovered;
   }
 
@@ -1587,6 +1599,85 @@ TEST_F(PendingStepRecoveryTest, CancellingRecoveredHeadDoesNotReturnResources) {
   EXPECT_EQ(scheduled.front()->StepId(), tail_id);
   EXPECT_EQ(recovered->StepResAvail().At("node0").GetCpuSet().cpu_count,
             cpu_t{3});
+}
+
+TEST_F(PendingStepRecoveryTest, UnconfirmedLegacyPendingRejectedAcrossRestart) {
+  auto step = AcceptedStep(false);
+  const auto step_id = step->StepId();
+  const auto db_id = step->StepDbId();
+  // An old record has no persisted receipt field; the default false value is
+  // indistinguishable from an explicit unconfirmed CraneForeD step.
+  step->SetFrontendReceivedStepId(false);
+  ASSERT_TRUE(store_->UpdateRuntimeAttrOfStep(0, db_id, step->RuntimeAttr()));
+  job_.AddStep(std::move(step));
+
+  std::vector<Ctld::step_db_id_t> rejected;
+  auto recovered = Restart(&rejected);
+  EXPECT_EQ(rejected, (std::vector<Ctld::step_db_id_t>{db_id}));
+  EXPECT_EQ(recovered->GetStep(step_id), nullptr);
+}
+
+TEST_F(PendingStepRecoveryTest, ConfirmedPendingStepsRestoreInFifoOrder) {
+  auto first = AcceptedStep(false);
+  const auto first_id = first->StepId();
+  auto second = AcceptedStep(false);
+  const auto second_id = second->StepId();
+  ASSERT_LT(first_id, second_id);
+  job_.AddStep(std::move(first));
+  job_.AddStep(std::move(second));
+
+  auto recovered = Restart();
+  ASSERT_NE(recovered->GetStep(first_id), nullptr);
+  ASSERT_NE(recovered->GetStep(second_id), nullptr);
+  EXPECT_TRUE(recovered->GetStep(first_id)->FrontendReceivedStepId());
+  EXPECT_TRUE(recovered->GetStep(second_id)->FrontendReceivedStepId());
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  ASSERT_EQ(recovered->SchedulePendingSteps(&scheduled), 2);
+  ASSERT_EQ(scheduled.size(), 2);
+  EXPECT_EQ(scheduled[0]->StepId(), first_id);
+  EXPECT_EQ(scheduled[1]->StepId(), second_id);
+}
+
+TEST_F(PendingStepRecoveryTest,
+       CancelMarkedPendingSurvivesMemoryEraseAndRestart) {
+  auto step = AcceptedStep(false);
+  const auto step_id = step->StepId();
+  const auto db_id = step->StepDbId();
+  step->SetPendingFinalStatus(crane::grpc::JobStatus::Cancelled);
+  step->SetPendingFinalExitCode(ExitCode::EC_TERMINATED);
+  ASSERT_TRUE(store_->UpdateRuntimeAttrOfStep(0, db_id, step->RuntimeAttr()));
+  job_.AddStep(std::move(step));
+
+  // Simulate dropping the in-memory step through the pending cancel queue
+  // without any further persistence write.
+  auto erased = job_.EraseStep(step_id);
+  ASSERT_NE(erased, nullptr);
+  erased.reset();
+  EXPECT_EQ(job_.GetStep(step_id), nullptr);
+
+  std::vector<Ctld::step_db_id_t> rejected;
+  auto recovered = Restart(&rejected);
+  EXPECT_EQ(rejected, (std::vector<Ctld::step_db_id_t>{db_id}));
+  EXPECT_EQ(recovered->GetStep(step_id), nullptr);
+}
+
+TEST_F(PendingStepRecoveryTest,
+       UnconfirmedInteractiveStepWaitsForReceiptBeforeScheduling) {
+  auto step = AcceptedStep(false);
+  const auto step_id = step->StepId();
+  auto* raw = step.get();
+  raw->SetFrontendReceivedStepId(false);
+  job_.AddStep(std::move(step));
+
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  EXPECT_EQ(job_.SchedulePendingSteps(&scheduled), 0);
+  EXPECT_TRUE(scheduled.empty());
+  EXPECT_EQ(raw->Status(), crane::grpc::JobStatus::Pending);
+
+  raw->SetFrontendReceivedStepId(true);
+  ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 1);
+  ASSERT_EQ(scheduled.size(), 1);
+  EXPECT_EQ(scheduled.front()->StepId(), step_id);
 }
 
 TEST_F(JobSchedulerTest, PendingRecoveryRejectsStaleOrPartiallyAllocatedRecords) {
@@ -2952,8 +3043,9 @@ class AccountMetaWallTimeTest : public ::testing::Test {
       job->SetStatus(status);
       job->SetStartTime(absl::Now());
       job->SetEndTime(job->StartTime() + job->time_limit);
-      ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-          0, job->JobDbId(), job->RuntimeAttr()));
+      ASSERT_EQ(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+                    0, job->JobDbId(), job->RuntimeAttr()),
+                Ctld::DbWriteResult::kStored);
     }
   }
 
@@ -3207,6 +3299,36 @@ TEST_F(ArrayRequeueCancellationTest,
 
 class RunningDeadlineUpdateTest : public ::testing::Test {
  protected:
+  class FaultStore : public RocksDbEmbeddedStore {
+   public:
+    std::optional<DbWriteResult> next_step_if_exists_result;
+    std::optional<DbWriteResult> next_job_if_exists_result;
+    std::atomic<uint32_t> step_if_exists_calls_{0};
+
+    DbWriteResult UpdateRuntimeAttrOfStepIfExists(
+        txn_id_t txn, db_id_t id,
+        const crane::grpc::RuntimeAttrOfStep& attr) override {
+      step_if_exists_calls_.fetch_add(1, std::memory_order_relaxed);
+      if (auto injected = std::exchange(next_step_if_exists_result,
+                                        std::nullopt)) {
+        return *injected;
+      }
+      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfStepIfExists(txn, id,
+                                                                   attr);
+    }
+
+    DbWriteResult UpdateRuntimeAttrOfJobIfExists(
+        txn_id_t txn, db_id_t id,
+        const crane::grpc::RuntimeAttrOfJob& attr) override {
+      if (auto injected = std::exchange(next_job_if_exists_result,
+                                        std::nullopt)) {
+        return *injected;
+      }
+      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfJobIfExists(txn, id,
+                                                                  attr);
+    }
+  };
+
   class FakeCranedService final : public crane::grpc::Craned::Service {
    public:
     grpc::Status ChangeJobTimeConstraint(
@@ -3231,6 +3353,86 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
       return grpc::Status::OK;
     }
 
+    grpc::Status AllocSteps(
+        grpc::ServerContext*,
+        const crane::grpc::AllocStepsRequest* request,
+        crane::grpc::AllocStepsReply* reply) override {
+      std::unique_lock lk(alloc_mu_);
+      const size_t call_index = ++alloc_calls_;
+      alloc_requests_.push_back(*request);
+      alloc_cv_.notify_all();
+      if (hold_alloc_) {
+        alloc_cv_.wait(lk, [&] { return release_alloc_; });
+      }
+      const bool reject = reject_alloc_call_.has_value() &&
+                          *reject_alloc_call_ == call_index;
+      lk.unlock();
+      if (reject) {
+        for (const auto& step : request->steps()) {
+          (*reply->mutable_failed_job_step_ids_map())[step.job_id()]
+              .add_steps(step.step_id());
+        }
+      }
+      alloc_replied_.fetch_add(1, std::memory_order_release);
+      return grpc::Status::OK;
+    }
+
+    grpc::Status TerminateSteps(
+        grpc::ServerContext*,
+        const crane::grpc::TerminateStepsRequest*,
+        crane::grpc::TerminateStepsReply*) override {
+      terminate_calls_.fetch_add(1, std::memory_order_relaxed);
+      return grpc::Status::OK;
+    }
+
+    grpc::Status FreeSteps(grpc::ServerContext*,
+                           const crane::grpc::FreeStepsRequest*,
+                           crane::grpc::FreeStepsReply*) override {
+      return grpc::Status::OK;
+    }
+
+    grpc::Status FreeJobs(grpc::ServerContext*,
+                          const crane::grpc::FreeJobsRequest*,
+                          crane::grpc::FreeJobsReply*) override {
+      return grpc::Status::OK;
+    }
+
+    void HoldAlloc() {
+      std::lock_guard lk(alloc_mu_);
+      hold_alloc_ = true;
+      release_alloc_ = false;
+    }
+
+    void ReleaseAlloc() {
+      std::lock_guard lk(alloc_mu_);
+      release_alloc_ = true;
+      alloc_cv_.notify_all();
+    }
+
+    void RejectAllocCall(size_t one_based_call_index) {
+      std::lock_guard lk(alloc_mu_);
+      reject_alloc_call_ = one_based_call_index;
+    }
+
+    bool WaitForAllocRequests(size_t count) {
+      std::unique_lock lk(alloc_mu_);
+      return alloc_cv_.wait_for(lk, std::chrono::seconds(5),
+                                [&] { return alloc_calls_ >= count; });
+    }
+
+    size_t AllocReplied() const {
+      return alloc_replied_.load(std::memory_order_acquire);
+    }
+
+    size_t AllocCalls() const {
+      std::lock_guard lock(alloc_mu_);
+      return alloc_calls_;
+    }
+
+    size_t TerminateCalls() const {
+      return terminate_calls_.load(std::memory_order_relaxed);
+    }
+
     void FailNextChange() {
       absl::MutexLock lock(&mu_);
       fail_next_change_ = true;
@@ -3250,6 +3452,16 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
     mutable absl::Mutex mu_;
     bool fail_next_change_{false};
     std::vector<crane::grpc::ChangeJobTimeConstraintRequest> requests_;
+
+    mutable std::mutex alloc_mu_;
+    std::condition_variable alloc_cv_;
+    bool hold_alloc_{false};
+    bool release_alloc_{false};
+    std::optional<size_t> reject_alloc_call_;
+    size_t alloc_calls_{0};
+    std::vector<crane::grpc::AllocStepsRequest> alloc_requests_;
+    std::atomic<size_t> alloc_replied_{0};
+    std::atomic<size_t> terminate_calls_{0};
   };
 
   void SetUp() override {
@@ -3265,32 +3477,48 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
     InitLogger(spdlog::level::info, (tmp_dir_ / "test.log").string(), false,
                1024 * 1024, 1);
 
-    g_embedded_db_client = std::make_unique<RocksDbEmbeddedStore>();
+    auto store = std::make_unique<FaultStore>();
+    fault_store_ = store.get();
+    g_embedded_db_client = std::move(store);
     ASSERT_TRUE(g_embedded_db_client->Init((tmp_dir_ / "jobs").string()));
     g_meta_container = std::make_unique<CranedMetaContainer>();
     g_account_meta_container = std::make_unique<AccountMetaContainer>();
     g_thread_pool = std::make_unique<BS::thread_pool>(2);
     g_job_scheduler = std::make_unique<JobScheduler>();
+    g_db_client = TakeSharedTestMongodbClient();
 
-    const std::string endpoint = "unix:" + (tmp_dir_ / "craned.sock").string();
+    endpoint_ = "unix:" + (tmp_dir_ / "craned.sock").string();
     grpc::ServerBuilder builder;
-    builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials());
+    builder.AddListeningPort(endpoint_, grpc::InsecureServerCredentials());
     builder.RegisterService(&fake_craned_);
     server_ = builder.BuildAndStart();
     ASSERT_NE(server_, nullptr);
 
     g_craned_keeper = std::make_unique<CranedKeeper>(1);
+    InstallCranedStub("n1");
+  }
+
+  void InstallCranedStub(const std::string& id) {
     auto stub = std::make_shared<CranedStub>(g_craned_keeper.get());
-    stub->m_craned_id_ = "n1";
+    stub->m_craned_id_ = id;
     stub->m_channel_ =
-        grpc::CreateChannel(endpoint, grpc::InsecureChannelCredentials());
+        grpc::CreateChannel(endpoint_, grpc::InsecureChannelCredentials());
     stub->m_stub_ = crane::grpc::Craned::NewStub(stub->m_channel_);
     stub->m_disconnected_.store(false, std::memory_order_release);
     stub->m_registered_.store(true, std::memory_order_release);
-    {
-      util::lock_guard lock(g_craned_keeper->m_connect_craned_mtx_);
-      g_craned_keeper->m_connected_craned_id_stub_map_.emplace("n1", stub);
-    }
+    util::lock_guard lock(g_craned_keeper->m_connect_craned_mtx_);
+    g_craned_keeper->m_connected_craned_id_stub_map_.emplace(id, stub);
+  }
+
+  void MarkCranedReady(const std::string& id) {
+    auto stub = g_craned_keeper->GetCranedStub(id);
+    ASSERT_NE(stub, nullptr);
+    RegToken token;
+    token.set_seconds(100);
+    stub->SetSession(token, "session-" + id);
+    stub->SetReady();
+    ASSERT_TRUE(stub->ConfirmRpcReady("session-" + id));
+    ASSERT_TRUE(stub->ReadyForSteps());
   }
 
   void TearDown() override {
@@ -3304,6 +3532,7 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
     }
     g_job_scheduler.reset();
     g_thread_pool.reset();
+    if (g_db_client) ReturnSharedTestMongodbClient(std::move(g_db_client));
     g_account_meta_container.reset();
     g_meta_container.reset();
     g_embedded_db_client.reset();
@@ -3349,6 +3578,94 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
     return raw;
   }
 
+  void SetPendingStepCountForTest(job_id_t job_id, uint32_t count) {
+    absl::MutexLock lk(&g_job_scheduler->m_step_num_mutex_);
+    g_job_scheduler->m_job_pending_step_num_map_[job_id] = count;
+  }
+
+  void StartStepSchedulerForTest(std::thread& thread) {
+    g_job_scheduler->m_thread_stop_.store(false, std::memory_order_release);
+    thread = std::thread([this] { g_job_scheduler->StepScheduleThread_(); });
+  }
+
+  void StopStepSchedulerForTest(std::thread& thread) {
+    {
+      absl::MutexLock lk(&g_job_scheduler->m_step_num_mutex_);
+    }
+    g_job_scheduler->m_thread_stop_.store(true, std::memory_order_release);
+    thread.join();
+  }
+
+  size_t PendingCancelQueueSizeForTest() {
+    return g_job_scheduler->m_cancel_job_queue_.size_approx();
+  }
+
+  void InstallNodeAllocation(JobInCtld* job,
+                             const std::vector<CranedId>& nodes) {
+    ResourceV3 allocation;
+    for (const auto& node : nodes) {
+      ResourceInNodeV3 resource;
+      resource.GetCpuSet().cpu_count = cpu_t{4};
+      resource.GetCpuSet().core_ids = {0, 1, 2, 3};
+      resource.SetMemoryBytes(1024ULL * 1024 * 1024);
+      resource.SetMemorySwBytes(1024ULL * 1024 * 1024);
+      allocation.AddResourceInNode(node, resource);
+    }
+    job->node_num = nodes.size();
+    job->executing_craned_ids = nodes;
+    job->SetCranedIds(std::vector<CranedId>(nodes));
+    job->SetStepResAvail(allocation);
+    job->SetAllocatedRes(std::move(allocation));
+    job->SetPrimaryStepStatus(crane::grpc::JobStatus::Invalid);
+  }
+
+  DaemonStepInCtld* InstallDaemonStep(JobInCtld* job,
+                                      const std::vector<CranedId>& nodes) {
+    const std::unordered_set<CranedId> node_set(nodes.begin(), nodes.end());
+    auto daemon = std::make_unique<DaemonStepInCtld>();
+    daemon->job = job;
+    daemon->job_id = job->JobId();
+    daemon->SetStepType(crane::grpc::DAEMON);
+    daemon->SetExecutionNodes(node_set);
+    daemon->SetConfiguringNodes({});
+    daemon->SetRunningNodes(node_set);
+    daemon->SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
+    daemon->SetPendingFinalExitCode(0U);
+    daemon->SetStatus(crane::grpc::JobStatus::Running);
+    EXPECT_TRUE(g_embedded_db_client->AppendSteps({daemon.get()}));
+    auto* raw = daemon.get();
+    job->SetDaemonStep(std::move(daemon));
+    return raw;
+  }
+
+  CommonStepInCtld* InstallPendingInteractiveStep(
+      JobInCtld* job, uint32_t nodes, const std::string& cfored_name,
+      bool frontend_received = true) {
+    crane::grpc::StepToCtld request;
+    request.set_job_id(job->JobId());
+    request.set_type(crane::grpc::Interactive);
+    request.set_node_num(nodes);
+    request.set_ntasks(nodes);
+    request.set_ntasks_per_node(1);
+    request.set_cpus_per_task(1);
+    request.set_mem_per_node(256ULL * 1024 * 1024);
+    request.mutable_time_limit()->set_seconds(60);
+    request.mutable_interactive_meta()->set_interactive_type(
+        crane::grpc::Crun);
+    request.mutable_interactive_meta()->set_cfored_name(cfored_name);
+    auto step = std::make_unique<CommonStepInCtld>();
+    step->SetFieldsByStepToCtld(request);
+    step->SetStepType(crane::grpc::COMMON);
+    step->SetFrontendReceivedStepId(frontend_received);
+    step->ia_meta.emplace();
+    step->ia_meta->cfored_name = cfored_name;
+    step->ia_meta->interactive_type = crane::grpc::Crun;
+    auto* raw = step.get();
+    EXPECT_TRUE(g_embedded_db_client->AppendSteps({raw}));
+    job->AddStep(std::move(step));
+    return raw;
+  }
+
   JobInCtld* ReloadRunningJobFromDb(job_id_t job_id, job_db_id_t job_db_id) {
     crane::grpc::JobInEmbeddedDb persisted;
     EXPECT_TRUE(
@@ -3367,6 +3684,8 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
   std::shared_ptr<spdlog::logger> old_logger_;
   std::string old_debug_level_;
   bool old_log_to_console_{false};
+  std::string endpoint_;
+  FaultStore* fault_store_{nullptr};
   FakeCranedService fake_craned_;
   std::unique_ptr<grpc::Server> server_;
 };
@@ -3619,8 +3938,9 @@ TEST_F(RunningDeadlineUpdateTest,
   job->executing_craned_ids.clear();
   job->SetFieldsByRuntimeAttrOfJob(legacy_attr);
   job->executing_craned_ids = {"n1"};
-  ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-      0, job->JobDbId(), job->RuntimeAttr()));
+  ASSERT_EQ(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+                0, job->JobDbId(), job->RuntimeAttr()),
+            Ctld::DbWriteResult::kStored);
   EXPECT_EQ(job->AccumulatedSuspendedDuration(), absl::Seconds(8));
   EXPECT_TRUE(job->NeedsLegacyTimeConstraintResync());
 
@@ -3700,6 +4020,453 @@ TEST_F(RunningDeadlineUpdateTest,
   err = g_job_scheduler->ChangeJobTimeConstraint(
       job->JobId(), std::nullopt, absl::ToUnixSeconds(start) + 50);
   EXPECT_NE(err.code(), CraneErrCode::SUCCESS);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       ConfirmFrontendReceiptPersistsBeforeMemoryAndRejectsErrors) {
+  JobInCtld* job = InstallRunningJob(absl::Now(), 3600, std::nullopt);
+  auto* step =
+      InstallPendingInteractiveStep(job, 1, "login", /*frontend_received=*/false);
+  const auto step_id = step->StepId();
+  ASSERT_FALSE(step->FrontendReceivedStepId());
+  {
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(
+        0, step->StepDbId(), &stored));
+    EXPECT_FALSE(stored.runtime_attr().frontend_received_step_id());
+  }
+
+  EXPECT_EQ(g_job_scheduler->ConfirmCommonStepFrontendReceipt(
+                job->JobId(), step_id, "other"),
+            CraneErrCode::ERR_INVALID_PARAM);
+  EXPECT_EQ(g_job_scheduler->ConfirmCommonStepFrontendReceipt(
+                999999, step_id, "login"),
+            CraneErrCode::ERR_NON_EXISTENT);
+  EXPECT_EQ(g_job_scheduler->ConfirmCommonStepFrontendReceipt(
+                job->JobId(), 999999, "login"),
+            CraneErrCode::ERR_NON_EXISTENT);
+  EXPECT_FALSE(step->FrontendReceivedStepId());
+
+  ASSERT_EQ(g_job_scheduler->ConfirmCommonStepFrontendReceipt(
+                job->JobId(), step_id, "login"),
+            CraneErrCode::SUCCESS);
+  EXPECT_TRUE(step->FrontendReceivedStepId());
+  // Repeated confirmation is idempotent and keeps the persisted flag true.
+  ASSERT_EQ(g_job_scheduler->ConfirmCommonStepFrontendReceipt(
+                job->JobId(), step_id, "login"),
+            CraneErrCode::SUCCESS);
+  {
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(
+        0, step->StepDbId(), &stored));
+    EXPECT_TRUE(stored.runtime_attr().frontend_received_step_id());
+  }
+
+  auto* fault_step =
+      InstallPendingInteractiveStep(job, 1, "login", /*frontend_received=*/false);
+  const auto fault_step_id = fault_step->StepId();
+  const auto fault_db_id = fault_step->StepDbId();
+  fault_store_->next_step_if_exists_result = DbWriteResult::kError;
+  EXPECT_EQ(g_job_scheduler->ConfirmCommonStepFrontendReceipt(
+                job->JobId(), fault_step_id, "login"),
+            CraneErrCode::ERR_SYSTEM_ERR);
+  EXPECT_FALSE(fault_step->FrontendReceivedStepId());
+  {
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(
+        g_embedded_db_client->FetchStepDataInDb(0, fault_db_id, &stored));
+    EXPECT_FALSE(stored.runtime_attr().frontend_received_step_id());
+  }
+  fault_store_->next_step_if_exists_result = DbWriteResult::kNotFound;
+  EXPECT_EQ(g_job_scheduler->ConfirmCommonStepFrontendReceipt(
+                job->JobId(), fault_step_id, "login"),
+            CraneErrCode::ERR_NON_EXISTENT);
+  EXPECT_FALSE(fault_step->FrontendReceivedStepId());
+  ASSERT_EQ(g_job_scheduler->ConfirmCommonStepFrontendReceipt(
+                job->JobId(), fault_step_id, "login"),
+            CraneErrCode::SUCCESS);
+  EXPECT_TRUE(fault_step->FrontendReceivedStepId());
+
+  // A later status checkpoint is not overwritten by a repeated confirmation.
+  step->SetStatus(crane::grpc::JobStatus::Configuring);
+  ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStep(
+      0, step->StepDbId(), step->RuntimeAttr()));
+  ASSERT_EQ(g_job_scheduler->ConfirmCommonStepFrontendReceipt(
+                job->JobId(), step_id, "login"),
+            CraneErrCode::SUCCESS);
+  crane::grpc::StepInEmbeddedDb stored;
+  ASSERT_TRUE(
+      g_embedded_db_client->FetchStepDataInDb(0, step->StepDbId(), &stored));
+  EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::JobStatus::Configuring);
+  EXPECT_TRUE(stored.runtime_attr().frontend_received_step_id());
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       PendingCancellationMarkerPersistsBeforeEraseAndAcrossRestart) {
+  JobInCtld* job = InstallRunningJob(absl::Now(), 3600, std::nullopt);
+  auto* step = InstallPendingInteractiveStep(job, 1, "login",
+                                             /*frontend_received=*/true);
+  const auto step_id = step->StepId();
+  const auto db_id = step->StepDbId();
+
+  int cancel_callbacks = 0;
+  int complete_callbacks = 0;
+  step->ia_meta->cb_step_cancel = [&](const auto&) { ++cancel_callbacks; };
+  step->ia_meta->cb_step_completed = [&](const auto&) {
+    ++complete_callbacks;
+  };
+
+  fault_store_->next_step_if_exists_result = DbWriteResult::kError;
+  EXPECT_EQ(g_job_scheduler->TerminatePendingOrRunningIaStep(
+                job->JobId(), step_id, "login"),
+            CraneErrCode::ERR_SYSTEM_ERR);
+  EXPECT_EQ(job->GetStep(step_id), step);
+  EXPECT_EQ(step->Status(), crane::grpc::JobStatus::Pending);
+  EXPECT_FALSE(step->PendingFinalStatus().has_value());
+  EXPECT_FALSE(step->ia_meta->has_been_cancelled_on_front_end.load());
+  EXPECT_EQ(cancel_callbacks, 0);
+  EXPECT_EQ(complete_callbacks, 0);
+  EXPECT_EQ(PendingCancelQueueSizeForTest(), 0U);
+  {
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::JobStatus::Pending);
+    EXPECT_EQ(stored.runtime_attr().pending_final_status(),
+              crane::grpc::JobStatus::Invalid);
+  }
+
+  ASSERT_EQ(g_job_scheduler->TerminatePendingOrRunningIaStep(
+                job->JobId(), step_id, "login"),
+            CraneErrCode::SUCCESS);
+  EXPECT_EQ(job->GetStep(step_id), nullptr);
+  EXPECT_TRUE(step->ia_meta->has_been_cancelled_on_front_end.load());
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(step->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
+  EXPECT_EQ(cancel_callbacks, 0);
+  EXPECT_EQ(complete_callbacks, 0);
+  {
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::JobStatus::Pending);
+    EXPECT_EQ(stored.runtime_attr().pending_final_status(),
+              crane::grpc::JobStatus::Cancelled);
+    EXPECT_EQ(stored.runtime_attr().pending_final_exit_code(),
+              ExitCode::EC_TERMINATED);
+    EXPECT_TRUE(stored.runtime_attr().frontend_received_step_id());
+  }
+
+  // Reopen the embedded store as after a controller restart. The durable
+  // marker must still reject the Pending record even after memory was erased.
+  const auto db_path = (tmp_dir_ / "jobs").string();
+  g_embedded_db_client.reset();
+  auto reopened = std::make_unique<RocksDbEmbeddedStore>();
+  ASSERT_TRUE(reopened->Init(db_path));
+  g_embedded_db_client = std::move(reopened);
+  crane::grpc::StepInEmbeddedDb restored;
+  ASSERT_TRUE(
+      g_embedded_db_client->FetchStepDataInDb(0, db_id, &restored));
+  EXPECT_EQ(restored.runtime_attr().status(), crane::grpc::JobStatus::Pending);
+  EXPECT_EQ(restored.runtime_attr().pending_final_status(),
+            crane::grpc::JobStatus::Cancelled);
+  EXPECT_EQ(restored.runtime_attr().pending_final_exit_code(),
+            ExitCode::EC_TERMINATED);
+
+  JobInCtld recovered_job;
+  recovered_job.SetFieldsByJobToCtld(job->JobToCtld());
+  recovered_job.SetFieldsByRuntimeAttrOfJob(job->RuntimeAttr());
+  recovered_job.SetStatus(crane::grpc::JobStatus::Running);
+  std::vector<crane::grpc::StepInEmbeddedDb> records{restored};
+  std::vector<step_db_id_t> rejected;
+  JobScheduler::RecoverJobSteps(recovered_job, records, rejected);
+  EXPECT_EQ(rejected, (std::vector<step_db_id_t>{db_id}));
+  EXPECT_TRUE(records.empty());
+  EXPECT_EQ(recovered_job.GetStep(step_id), nullptr);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       ReconcileFrontendPendingKeepsReportedCancelsWaitingAndCleansMissing) {
+  JobInCtld* job = InstallRunningJob(absl::Now(), 3600, std::nullopt);
+  auto* owned_pending = InstallPendingInteractiveStep(job, 1, "login");
+  auto* owned_pending_unconfirmed =
+      InstallPendingInteractiveStep(job, 1, "login", false);
+  auto* config = InstallPendingInteractiveStep(job, 1, "login");
+  auto* running = InstallPendingInteractiveStep(job, 1, "login");
+  auto* completing = InstallPendingInteractiveStep(job, 1, "login");
+  auto* terminal = InstallPendingInteractiveStep(job, 1, "login");
+  auto* wrong_owner = InstallPendingInteractiveStep(job, 1, "other");
+  auto* unreported = InstallPendingInteractiveStep(job, 1, "login");
+  auto* unreported_wrong_owner =
+      InstallPendingInteractiveStep(job, 1, "other");
+  const auto unreported_db_id = unreported->StepDbId();
+  const auto unreported_wrong_db_id = unreported_wrong_owner->StepDbId();
+
+  for (auto [step, status] :
+       {std::pair{config, crane::grpc::Configuring},
+        std::pair{running, crane::grpc::Running},
+        std::pair{completing, crane::grpc::Completing},
+        std::pair{terminal, crane::grpc::Completed}}) {
+    step->SetStatus(status);
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfStep(
+        0, step->StepDbId(), step->RuntimeAttr()));
+  }
+
+  const job_id_t job_id = job->JobId();
+  std::unordered_map<job_id_t, std::unordered_set<step_id_t>> reported;
+  reported[job_id] = {
+      owned_pending->StepId(), owned_pending_unconfirmed->StepId(),
+      config->StepId(),         running->StepId(),
+      completing->StepId(),     terminal->StepId(),
+      wrong_owner->StepId(),    999};
+  reported[999] = {2};
+
+  const auto cancelled =
+      g_job_scheduler->ReconcileFrontendPendingSteps("login", reported);
+  const std::set<std::pair<job_id_t, step_id_t>> cancelled_set(cancelled.begin(),
+                                                               cancelled.end());
+  EXPECT_EQ(cancelled_set,
+            (std::set<std::pair<job_id_t, step_id_t>>{
+                {job_id, config->StepId()},
+                {job_id, running->StepId()},
+                {job_id, completing->StepId()},
+                {job_id, terminal->StepId()},
+                {job_id, wrong_owner->StepId()},
+                {job_id, 999},
+                {999, 2}}));
+
+  EXPECT_EQ(job->GetStep(owned_pending->StepId()), owned_pending);
+  EXPECT_EQ(owned_pending->Status(), crane::grpc::JobStatus::Pending);
+  EXPECT_EQ(job->GetStep(owned_pending_unconfirmed->StepId()),
+            owned_pending_unconfirmed);
+  EXPECT_EQ(config->Status(), crane::grpc::Configuring);
+  EXPECT_EQ(running->Status(), crane::grpc::Running);
+  EXPECT_EQ(completing->Status(), crane::grpc::Completing);
+  EXPECT_EQ(terminal->Status(), crane::grpc::Completed);
+  EXPECT_EQ(job->GetStep(wrong_owner->StepId()), wrong_owner);
+
+  EXPECT_EQ(job->GetStep(unreported->StepId()), nullptr);
+  EXPECT_EQ(job->GetStep(unreported_wrong_owner->StepId()),
+            unreported_wrong_owner);
+  {
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(
+        g_embedded_db_client->FetchStepDataInDb(0, unreported_db_id, &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::JobStatus::Pending);
+    EXPECT_EQ(stored.runtime_attr().pending_final_status(),
+              crane::grpc::JobStatus::Cancelled);
+    EXPECT_EQ(stored.runtime_attr().pending_final_exit_code(),
+              ExitCode::EC_TERMINATED);
+  }
+  {
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(
+        0, unreported_wrong_db_id, &stored));
+    EXPECT_EQ(stored.runtime_attr().pending_final_status(),
+              crane::grpc::JobStatus::Invalid);
+  }
+  EXPECT_GT(PendingCancelQueueSizeForTest(), 0U);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       ReconcileRetainsUnreportedPendingWhenMarkerWriteFails) {
+  JobInCtld* job = InstallRunningJob(absl::Now(), 3600, std::nullopt);
+  auto* step = InstallPendingInteractiveStep(job, 1, "login");
+  const auto step_id = step->StepId();
+  const auto db_id = step->StepDbId();
+
+  fault_store_->next_step_if_exists_result = DbWriteResult::kError;
+  std::unordered_map<job_id_t, std::unordered_set<step_id_t>> reported;
+  const auto cancelled =
+      g_job_scheduler->ReconcileFrontendPendingSteps("login", reported);
+  EXPECT_TRUE(cancelled.empty());
+  EXPECT_EQ(job->GetStep(step_id), step);
+  EXPECT_EQ(step->Status(), crane::grpc::JobStatus::Pending);
+  EXPECT_FALSE(step->PendingFinalStatus().has_value());
+  EXPECT_EQ(PendingCancelQueueSizeForTest(), 0U);
+  {
+    crane::grpc::StepInEmbeddedDb stored;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
+    EXPECT_EQ(stored.runtime_attr().pending_final_status(),
+              crane::grpc::JobStatus::Invalid);
+  }
+
+  const auto cancelled_after_retry =
+      g_job_scheduler->ReconcileFrontendPendingSteps("login", reported);
+  EXPECT_TRUE(cancelled_after_retry.empty());
+  EXPECT_EQ(job->GetStep(step_id), nullptr);
+  crane::grpc::StepInEmbeddedDb stored;
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
+  EXPECT_EQ(stored.runtime_attr().pending_final_status(),
+            crane::grpc::JobStatus::Cancelled);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       LostStepsOnRegistrationApplyBeforeReturnAndBlockScheduling) {
+  InstallCranedStub("n2");
+  JobInCtld* job = InstallRunningJob(absl::Now(), 3600, std::nullopt);
+  InstallNodeAllocation(job, {"n1", "n2"});
+  auto* daemon = InstallDaemonStep(job, {"n1", "n2"});
+  auto* pending = InstallPendingInteractiveStep(job, 1, "login");
+  const auto pending_id = pending->StepId();
+  ASSERT_TRUE(job->IsAcceptingNewSteps());
+
+  google::protobuf::Timestamp ts;
+  ts.set_seconds(absl::ToUnixSeconds(absl::Now()));
+  ts.set_nanos(0);
+  std::unordered_map<job_id_t, std::set<step_id_t>> orphaned;
+  orphaned[job->JobId()].insert(kDaemonStepId);
+  g_job_scheduler->ApplyLostStepsOnRegistration("n1", orphaned, ts);
+
+  EXPECT_FALSE(job->IsAcceptingNewSteps());
+  EXPECT_EQ(job->GetStep(pending_id), pending);
+  EXPECT_EQ(pending->Status(), crane::grpc::JobStatus::Pending);
+  std::vector<CommonStepInCtld*> scheduled;
+  EXPECT_EQ(job->SchedulePendingSteps(&scheduled), 0U);
+  EXPECT_TRUE(scheduled.empty());
+
+  crane::grpc::StepInEmbeddedDb stored_daemon;
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(
+      0, daemon->StepDbId(), &stored_daemon));
+  EXPECT_EQ(stored_daemon.runtime_attr().status(),
+            crane::grpc::JobStatus::Running);
+  EXPECT_EQ(stored_daemon.runtime_attr().pending_final_status(),
+            crane::grpc::JobStatus::Failed);
+  EXPECT_EQ(stored_daemon.runtime_attr().pending_final_exit_code(),
+            ExitCode::EC_CRANED_DOWN);
+  ASSERT_EQ(stored_daemon.runtime_attr().completing_nodes_size(), 1);
+  EXPECT_EQ(stored_daemon.runtime_attr().completing_nodes(0), "n1");
+  ASSERT_EQ(stored_daemon.runtime_attr().running_nodes_size(), 1);
+  EXPECT_EQ(stored_daemon.runtime_attr().running_nodes(0), "n2");
+  {
+    crane::grpc::StepInEmbeddedDb stored_pending;
+    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(
+        0, pending->StepDbId(), &stored_pending));
+    EXPECT_EQ(stored_pending.runtime_attr().status(),
+              crane::grpc::JobStatus::Pending);
+    EXPECT_EQ(stored_pending.runtime_attr().pending_final_status(),
+              crane::grpc::JobStatus::Invalid);
+  }
+  g_thread_pool->wait();
+  EXPECT_GE(fake_craned_.TerminateCalls(), 1U);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       AllocStepsRejectionSuppressesAllocationNotification) {
+  JobInCtld* job = InstallRunningJob(absl::Now(), 3600, std::nullopt);
+  InstallNodeAllocation(job, {"n1"});
+  InstallDaemonStep(job, {"n1"});
+  MarkCranedReady("n1");
+  auto* step = InstallPendingInteractiveStep(job, 1, "login");
+  const auto db_id = step->StepDbId();
+
+  std::promise<void> notified;
+  auto future = notified.get_future();
+  std::atomic<int> notified_count{0};
+  step->ia_meta->cb_step_res_allocated = [&](const auto&) {
+    notified_count.fetch_add(1, std::memory_order_relaxed);
+    notified.set_value();
+  };
+  fake_craned_.RejectAllocCall(1);
+  SetPendingStepCountForTest(job->JobId(), 1);
+  std::thread scheduler_thread;
+  StartStepSchedulerForTest(scheduler_thread);
+  if (!fake_craned_.WaitForAllocRequests(1)) {
+    StopStepSchedulerForTest(scheduler_thread);
+    FAIL() << "AllocSteps request was not dispatched";
+  }
+  StopStepSchedulerForTest(scheduler_thread);
+
+  EXPECT_EQ(notified_count.load(), 0);
+  EXPECT_EQ(future.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+  EXPECT_EQ(step->Status(), crane::grpc::JobStatus::Configuring);
+  crane::grpc::StepInEmbeddedDb stored;
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
+  EXPECT_EQ(stored.runtime_attr().status(),
+            crane::grpc::JobStatus::Configuring);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       AllocStepsNotifiesOnlyAfterAllRequiredNodesRespond) {
+  InstallCranedStub("n2");
+  JobInCtld* job = InstallRunningJob(absl::Now(), 3600, std::nullopt);
+  InstallNodeAllocation(job, {"n1", "n2"});
+  InstallDaemonStep(job, {"n1", "n2"});
+  MarkCranedReady("n1");
+  MarkCranedReady("n2");
+  auto* step = InstallPendingInteractiveStep(job, 2, "login");
+
+  std::promise<size_t> notified_after_replies;
+  auto future = notified_after_replies.get_future();
+  std::atomic<int> notified_count{0};
+  step->ia_meta->cb_step_res_allocated = [&](const auto&) {
+    notified_count.fetch_add(1, std::memory_order_relaxed);
+    notified_after_replies.set_value(fake_craned_.AllocReplied());
+  };
+  fake_craned_.HoldAlloc();
+  SetPendingStepCountForTest(job->JobId(), 1);
+  std::thread scheduler_thread;
+  StartStepSchedulerForTest(scheduler_thread);
+  if (!fake_craned_.WaitForAllocRequests(2)) {
+    fake_craned_.ReleaseAlloc();
+    StopStepSchedulerForTest(scheduler_thread);
+    FAIL() << "AllocSteps requests were not dispatched to both nodes";
+  }
+  EXPECT_EQ(notified_count.load(), 0);
+  EXPECT_EQ(future.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+  fake_craned_.ReleaseAlloc();
+  if (future.wait_for(std::chrono::seconds(5)) !=
+      std::future_status::ready) {
+    StopStepSchedulerForTest(scheduler_thread);
+    FAIL() << "Allocation notification did not arrive";
+  }
+  EXPECT_GE(future.get(), 2U);
+  StopStepSchedulerForTest(scheduler_thread);
+  EXPECT_EQ(notified_count.load(), 1);
+  EXPECT_EQ(step->Status(), crane::grpc::JobStatus::Configuring);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       StepCheckpointFailureDoesNotNotifyOrDispatchAllocation) {
+  JobInCtld* job = InstallRunningJob(absl::Now(), 3600, std::nullopt);
+  InstallNodeAllocation(job, {"n1"});
+  InstallDaemonStep(job, {"n1"});
+  MarkCranedReady("n1");
+  auto* step = InstallPendingInteractiveStep(job, 1, "login");
+  const auto db_id = step->StepDbId();
+
+  std::promise<void> notified;
+  auto future = notified.get_future();
+  std::atomic<int> notified_count{0};
+  step->ia_meta->cb_step_res_allocated = [&](const auto&) {
+    notified_count.fetch_add(1, std::memory_order_relaxed);
+    notified.set_value();
+  };
+  fault_store_->next_step_if_exists_result = DbWriteResult::kError;
+  SetPendingStepCountForTest(job->JobId(), 1);
+  std::thread scheduler_thread;
+  StartStepSchedulerForTest(scheduler_thread);
+  bool observed_checkpoint = false;
+  for (int i = 0; i < 5000; ++i) {
+    if (fault_store_->step_if_exists_calls_.load() > 0) {
+      observed_checkpoint = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  if (!observed_checkpoint) {
+    StopStepSchedulerForTest(scheduler_thread);
+    FAIL() << "Step Configuring checkpoint was not attempted";
+  }
+  StopStepSchedulerForTest(scheduler_thread);
+
+  EXPECT_EQ(fake_craned_.AllocCalls(), 0U);
+  EXPECT_EQ(notified_count.load(), 0);
+  EXPECT_EQ(future.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+  crane::grpc::StepInEmbeddedDb stored;
+  ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
+  EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::JobStatus::Pending);
 }
 
 TEST_F(RunningDeadlineUpdateTest,

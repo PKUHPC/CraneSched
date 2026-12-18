@@ -28,6 +28,14 @@ namespace Ctld {
 
 using txn_id_t = uint32_t;
 
+// Result of an existence-gated write. kNotFound means the target key was
+// absent, so no write was performed; kError means a read or write failed.
+enum class DbWriteResult : uint8_t {
+  kStored,
+  kNotFound,
+  kError,
+};
+
 class EmbeddedDbClient {
  public:
   using db_id_t = job_db_id_t;
@@ -125,11 +133,11 @@ class EmbeddedDbClient {
       txn_id_t txn_id, db_id_t db_id,
       crane::grpc::JobToCtld const& job_to_ctld_ref) = 0;
 
-  virtual bool UpdateRuntimeAttrOfJobIfExists(
+  virtual DbWriteResult UpdateRuntimeAttrOfJobIfExists(
       txn_id_t txn_id, db_id_t db_id,
       crane::grpc::RuntimeAttrOfJob const& runtime_attr) = 0;
 
-  virtual bool UpdateJobToCtldIfExists(
+  virtual DbWriteResult UpdateJobToCtldIfExists(
       txn_id_t txn_id, db_id_t db_id,
       crane::grpc::JobToCtld const& job_to_ctld_ref) = 0;
 
@@ -148,11 +156,11 @@ class EmbeddedDbClient {
       txn_id_t txn_id, db_id_t db_id,
       crane::grpc::StepToCtld const& step_to_ctld) = 0;
 
-  virtual bool UpdateRuntimeAttrOfStepIfExists(
+  virtual DbWriteResult UpdateRuntimeAttrOfStepIfExists(
       txn_id_t txn_id, db_id_t db_id,
       crane::grpc::RuntimeAttrOfStep const& runtime_attr) = 0;
 
-  virtual bool UpdateStepToCtldIfExists(
+  virtual DbWriteResult UpdateStepToCtldIfExists(
       txn_id_t txn_id, db_id_t db_id,
       crane::grpc::StepToCtld const& step_to_ctld) = 0;
 
