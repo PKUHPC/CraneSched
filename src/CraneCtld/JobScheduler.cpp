@@ -52,14 +52,14 @@ using namespace std::chrono_literals;
 namespace {
 
 // Validate before ResourceView multiplication, whose arithmetic is unchecked.
-// Admission policies must not invalidate requests accepted by older
-// controllers.
+// Admission policies must not invalidate recovered requests or new steps'
+// inherited parent requests accepted by older controllers.
 CraneExpectedRich<void> ValidateGresRequest_(GresMap& gres,
                                             uint32_t node_count,
-                                            bool is_recovery) {
+                                            bool allow_legacy_request) {
   constexpr auto max_count = std::numeric_limits<uint64_t>::max();
   for (const auto& [name, count] : gres) {
-    if (!is_recovery && name == "shard" &&
+    if (!allow_legacy_request && name == "shard" &&
         (count.total != 0 ||
          std::ranges::any_of(count.specified, [](const auto& entry) {
            return entry.second != 0;
@@ -77,7 +77,7 @@ CraneExpectedRich<void> ValidateGresRequest_(GresMap& gres,
       }
       typed_total += value;
     }
-    if (!is_recovery && typed_total > count.total) {
+    if (!allow_legacy_request && typed_total > count.total) {
       return std::unexpected(FormatRichErr(
           CraneErrCode::ERR_INVALID_RESOURCE,
           "GRES '{}' total is smaller than its specified type counts", name));
@@ -110,10 +110,6 @@ CraneExpectedRich<void> ValidateGresRequest_(GresMap& gres,
 void CanonicalizeGresRequest_(crane::grpc::GresMap* wire) {
   auto* names = wire->mutable_name_gres_map();
   for (auto name = names->begin(); name != names->end();) {
-    if (name->second.total() == 0) {
-      name = names->erase(name);
-      continue;
-    }
     auto* types = name->second.mutable_specified();
     for (auto type = types->begin(); type != types->end();) {
       if (type->second == 0)
@@ -121,7 +117,11 @@ void CanonicalizeGresRequest_(crane::grpc::GresMap* wire) {
       else
         ++type;
     }
-    ++name;
+    // Inherited legacy requests can have total=0 with positive typed counts.
+    if (name->second.total() == 0 && types->empty())
+      name = names->erase(name);
+    else
+      ++name;
   }
 }
 
@@ -10011,16 +10011,19 @@ CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
                                                         bool is_recovery) {
   // Only fresh submissions inherit omitted GRES. Recovery must preserve the
   // persisted request, including absence in legacy records.
-  // A nonempty override replaces the whole parent GRES request, not just names.
-  if (!is_recovery && !step->StepToCtld().has_gres_per_node() &&
-      step->job->JobToCtld().has_gres_per_node()) {
+  // An explicit override, including empty, replaces the whole parent request.
+  const bool inherits_parent_gres =
+      !is_recovery && !step->StepToCtld().has_gres_per_node() &&
+      step->job->JobToCtld().has_gres_per_node();
+  if (inherits_parent_gres) {
     *step->MutableStepToCtld()->mutable_gres_per_node() =
         step->job->JobToCtld().gres_per_node();
     step->req_node_res_view.GetGresMap() =
         FromGrpcGresMap(step->StepToCtld().gres_per_node());
   }
   auto gres_result = ValidateGresRequest_(step->req_node_res_view.GetGresMap(),
-                                          step->node_num, is_recovery);
+                                          step->node_num,
+                                          is_recovery || inherits_parent_gres);
   if (!gres_result) {
     CRANE_ERROR("Invalid GRES request for step #{}.{}: {}", step->job_id,
                 step->StepId(), gres_result.error().description());

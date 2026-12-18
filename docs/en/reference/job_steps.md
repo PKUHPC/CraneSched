@@ -70,6 +70,10 @@ For newly submitted COMMON steps not using external-launcher mode:
 
 When recovering existing steps, the controller preserves the stored requests and actual allocations instead of reapplying submission-time default inheritance.
 
+A recovered parent job can still accept new COMMON steps that omit GRES: inheritance uses the parent's previously accepted request and remains bounded by its actual allocation. Explicit resource requests are still checked against current admission rules; inheritance does not request additional cluster resources.
+
+Pending COMMON steps within the same job are processed in FIFO order. If the head step is waiting for a GPU, a CPU-only step behind it also waits even when CPUs are available. Steps that do not need GRES should explicitly specify `--gres=none` and have no GPU alias request. This avoids inheriting GPUs for that step, but does not let it bypass an already blocked head step.
+
 ### Native Usage
 
 Specify resources with `--gres` in `cbatch`, `calloc`, `crun`, or `ccon`. The native script directive for `cbatch` is `#CBATCH`:
@@ -105,6 +109,7 @@ Within an existing allocation, `crun --external-launcher` creates a COMMON step 
 
 - One launcher task runs on every node allocated to the parent job; the launcher then creates the actual MPI ranks.
 - Each launcher can access the parent's full allocation on its node. It does not deduct resources from the pool available to ordinary steps or request additional cluster resources. Ordinary steps can overlap with it, so avoid CPU, memory, or GPU contention.
+- When GRES is omitted, a recovered historical parent allocation can also launch an external-launcher step; it is not rejected solely because the parent request does not satisfy new submission policies. Explicit resource inputs are still validated, and execution still uses the parent's full allocation.
 - This mode uses the parent's full node allocation; ordinary step task-count options should not be used to set the MPI rank count. The parent's lifetime and deadline still apply.
 - With `EnableSlurmCompatibleEnv` enabled, the step exports `SLURM_EXTERNAL_LAUNCHER=1`. The frontend can also detect the mode from this variable; see [crun](../command/crun.md) for accepted values.
 

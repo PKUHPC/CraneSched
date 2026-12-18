@@ -559,7 +559,8 @@ TEST_F(JobSchedulerTest, GresStepPresenceControlsWholeRequestInheritance) {
   auto& node = allocation.At("node0");
   node.GetGres()["gpu"]["a100"].insert("/dev/gpu0");
   node.GetGres()["fpga"]["generic"].insert("/dev/fpga0");
-  // Even a dedicated allocation named shard must not enable shared execution.
+  // A historical dedicated shard allocation permits inheritance, not a new
+  // explicit shard request.
   node.GetGres()["shard"]["generic"].insert("/dev/shard0");
   job_.SetStepResAvail(allocation);
   job_.SetAllocatedRes(std::move(allocation));
@@ -611,10 +612,198 @@ TEST_F(JobSchedulerTest, GresStepPresenceControlsWholeRequestInheritance) {
 
   *job_.MutableJobToCtld()->mutable_gres_per_node() =
       shard_request.gres_per_node();
+  job_.req_node_res_view.GetGresMap() =
+      FromGrpcGresMap(shard_request.gres_per_node());
+  job_.SetReqTotalResView(job_.req_node_res_view +
+                          job_.req_task_res_view * job_.ntasks);
   auto inherited_shard = MakeStep(Request());
-  result = Admit(inherited_shard.get());
+  ASSERT_TRUE(Admit(inherited_shard.get()).has_value());
+  EXPECT_EQ(inherited_shard->req_node_res_view.GetGresMap(),
+            (GresMap{{"shard", GresCount{1}}}));
+
+  // Equality to the parent is not proof that the client omitted GRES.
+  auto explicit_shard = MakeStep(shard_request);
+  result = Admit(explicit_shard.get());
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error(), CraneErrCode::ERR_INVALID_RESOURCE);
+}
+
+TEST_F(JobSchedulerTest, GresInheritedLegacyRequestsScheduleAndRecover) {
+  for (const std::string_view kind :
+       {"shard", "total_mismatch", "zero_total"}) {
+    SCOPED_TRACE(kind);
+    SetJobAllocation(1);
+    const std::string name = kind == "shard" ? "shard" : "gpu";
+    auto* parent = job_.MutableJobToCtld()->mutable_gres_per_node();
+    auto& count = (*parent->mutable_name_gres_map())[name];
+    count.set_total(kind == "zero_total" ? 0 : 1);
+    (*count.mutable_specified())["a100"] = 1;
+    if (kind == "total_mismatch") (*count.mutable_specified())["h100"] = 1;
+    const auto expected = FromGrpcGresMap(*parent);
+    // A recovered parent retains historical zeros, but a newly persisted step
+    // must remove only zeros, not a positive typed request with total=0.
+    (*count.mutable_specified())["unconfigured"] = 0;
+    (*parent->mutable_name_gres_map())["unconfigured"].set_total(0);
+    const auto historical = FromGrpcGresMap(*parent);
+    job_.req_node_res_view.GetGresMap() = expected;
+    job_.SetReqTotalResView(job_.req_node_res_view +
+                            job_.req_task_res_view * job_.ntasks);
+    auto allocation = job_.AllocatedRes();
+    allocation.At("node0").GetGres()[name]["a100"].insert("/dev/device0");
+    if (kind == "total_mismatch")
+      allocation.At("node0").GetGres()[name]["h100"].insert("/dev/device1");
+    job_.SetStepResAvail(allocation);
+    job_.SetAllocatedRes(std::move(allocation));
+    job_.SetStatus(crane::grpc::Running);
+
+    auto explicit_request = CpuStepRequest();
+    *explicit_request.mutable_gres_per_node() = *parent;
+    for (const bool external : {false, true}) {
+      explicit_request.set_external_launcher(external);
+      auto explicit_step = MakeStep(explicit_request);
+      auto result = Admit(explicit_step.get());
+      ASSERT_FALSE(result.has_value());
+      EXPECT_EQ(result.error(), CraneErrCode::ERR_INVALID_RESOURCE);
+    }
+
+    auto inherited = MakeStep(CpuStepRequest(), 2);
+    ASSERT_TRUE(Admit(inherited.get()).has_value());
+    EXPECT_EQ(inherited->req_node_res_view.GetGresMap(), expected);
+    job_.AddStep(std::move(inherited));
+    auto launcher_request = Request();
+    launcher_request.set_external_launcher(true);
+    auto launcher = MakeStep(launcher_request, 3);
+    ASSERT_TRUE(Admit(launcher.get()).has_value());
+    EXPECT_EQ(launcher->req_node_res_view.GetGresMap(), expected);
+    job_.AddStep(std::move(launcher));
+
+    std::vector<Ctld::CommonStepInCtld*> scheduled;
+    ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 2);
+    ASSERT_EQ(scheduled.size(), 2);
+    const auto& parent_node = job_.AllocatedRes().At("node0");
+    EXPECT_EQ(scheduled[0]->AllocatedRes().At("node0").GetGres(),
+              parent_node.GetGres());
+    const auto& launcher_node = scheduled[1]->task_res_map.at(0);
+    EXPECT_EQ(launcher_node.GetGres(), parent_node.GetGres());
+    EXPECT_EQ(launcher_node.GetCpuSet().core_ids,
+              parent_node.GetCpuSet().core_ids);
+    EXPECT_EQ(launcher_node.GetMemoryBytes(), kJobMemPerNode);
+    // Only the non-launcher step consumes resources, despite overlapping GRES.
+    const auto& remaining = job_.StepResAvail().At("node0");
+    EXPECT_EQ(remaining.GetCpuSet().cpu_count, cpu_t{2});
+    EXPECT_EQ(remaining.GetMemoryBytes(), 2 * kMemPerCpu);
+    ResourceInNodeV3 feasible;
+    EXPECT_FALSE(job_.req_node_res_view.GetFeasibleResourceInNode(
+        remaining, &feasible));
+    EXPECT_EQ(FromGrpcGresMap(job_.JobToCtld().gres_per_node()), historical);
+
+    std::vector<crane::grpc::StepInEmbeddedDb> records;
+    for (const auto* step : scheduled) {
+      records.push_back(SaveStep(*step));
+      EXPECT_EQ(FromGrpcGresMap(records.back().step_to_ctld().gres_per_node()),
+                expected);
+      // Rollback deserialization must retain positive types and be feasible
+      // without invoking recovery's zero pruning.
+      auto reloaded = MakeStep(records.back().step_to_ctld());
+      ASSERT_TRUE(reloaded->req_node_res_view.GetFeasibleResourceInNode(
+          parent_node, &feasible));
+      EXPECT_EQ(feasible.GetGres(), parent_node.GetGres());
+    }
+    Ctld::JobInCtld recovered;
+    recovered.SetFieldsByJobToCtld(job_.JobToCtld());
+    recovered.SetFieldsByRuntimeAttrOfJob(job_.RuntimeAttr());
+    recovered.SetReqTotalResView(job_.req_total_res_view);
+    std::vector<Ctld::step_db_id_t> rejected;
+    Ctld::JobScheduler::RecoverJobSteps(recovered, records, rejected);
+    ASSERT_TRUE(rejected.empty());
+    for (const auto id : {2, 3}) {
+      const auto* restored = recovered.GetStep(id);
+      ASSERT_NE(restored, nullptr);
+      EXPECT_EQ(restored->req_node_res_view.GetGresMap(), expected);
+      EXPECT_EQ(restored->AllocatedRes().At("node0").GetGres(),
+                parent_node.GetGres());
+    }
+    const auto& restored_remaining = recovered.StepResAvail().At("node0");
+    EXPECT_TRUE(restored_remaining <= remaining);
+    EXPECT_TRUE(remaining <= restored_remaining);
+    recovered.EraseStep(3);
+    EXPECT_TRUE(restored_remaining <= remaining);
+    EXPECT_TRUE(remaining <= restored_remaining);
+    recovered.EraseStep(2);
+    EXPECT_TRUE(restored_remaining <= parent_node);
+    EXPECT_TRUE(parent_node <= restored_remaining);
+    // Keep iterations independent, including pending IDs and resource charges.
+    job_.EraseStep(3);
+    job_.EraseStep(2);
+  }
+}
+
+TEST_F(JobSchedulerTest, GresInheritanceRetainsFreshValidationAndBounds) {
+  auto& count = (*job_.MutableJobToCtld()
+                     ->mutable_gres_per_node()
+                     ->mutable_name_gres_map())["gpu"];
+  // Legacy mismatch: two specified devices, but total=0 and only one allocated.
+  (*count.mutable_specified())["a100"] = 2;
+  job_.req_node_res_view.GetGresMap() =
+      FromGrpcGresMap(job_.JobToCtld().gres_per_node());
+  job_.SetReqTotalResView(job_.req_node_res_view +
+                          job_.req_task_res_view * job_.ntasks);
+  auto allocation = job_.AllocatedRes();
+  allocation.At("node0").GetGres()["gpu"]["a100"].insert("/dev/gpu0");
+  job_.SetAllocatedRes(std::move(allocation));
+
+  auto inherited = MakeStep(Request());
+  ASSERT_TRUE(Ctld::JobScheduler::AcquireStepAttributes(inherited.get())
+                  .has_value());
+  auto result = Ctld::JobScheduler::CheckStepValidity(inherited.get());
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error(), CraneErrCode::ERR_NO_ENOUGH_NODE);
+
+  auto empty_request = Request();
+  empty_request.mutable_gres_per_node();
+  auto empty = MakeStep(empty_request);
+  ASSERT_TRUE(Admit(empty.get()).has_value());
+  EXPECT_TRUE(empty->req_node_res_view.GetGresMap().empty());
+  EXPECT_TRUE(SaveStep(*empty)
+                  .step_to_ctld()
+                  .gres_per_node()
+                  .name_gres_map()
+                  .empty());
+
+  // Recovery ignores historical exclusions; a new inheriting step must not.
+  auto invalid_request = Request();
+  invalid_request.set_excludes("missing-legacy-node");
+  auto invalid = MakeStep(invalid_request);
+  result = Ctld::JobScheduler::AcquireStepAttributes(invalid.get());
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error(), CraneErrCode::ERR_INVALID_EX_NODE_LIST);
+}
+
+TEST_F(JobSchedulerTest, GresInheritedRequestsStillRejectOverflow) {
+  constexpr auto max_count = std::numeric_limits<uint64_t>::max();
+  SetJobAllocation(2);
+  for (const bool typed_sum_overflow : {false, true}) {
+    for (const bool external : {false, true}) {
+      SCOPED_TRACE(typed_sum_overflow);
+      SCOPED_TRACE(external);
+      auto* parent = job_.MutableJobToCtld()->mutable_gres_per_node();
+      parent->clear_name_gres_map();
+      auto& count = (*parent->mutable_name_gres_map())["gpu"];
+      if (typed_sum_overflow) {
+        (*count.mutable_specified())["a100"] = max_count;
+        (*count.mutable_specified())["h100"] = 1;
+      } else {
+        (*count.mutable_specified())["a100"] = max_count / 2 + 1;
+      }
+      auto request = Request(2, 2);
+      request.set_external_launcher(external);
+      auto step = MakeStep(request);
+      auto result = Ctld::JobScheduler::AcquireStepAttributes(step.get());
+      ASSERT_FALSE(result.has_value());
+      EXPECT_EQ(result.error(), CraneErrCode::ERR_INVALID_RESOURCE);
+      EXPECT_TRUE(step->req_total_res_view.GetGresMap().empty());
+    }
+  }
 }
 
 TEST_F(JobSchedulerTest, GresRecoveryPreservesPersistedRequestsAndAllocations) {
@@ -930,6 +1119,14 @@ TEST_F(JobSchedulerTest, GresRecoveryStillRejectsOverflow) {
       ASSERT_FALSE(result.has_value());
       EXPECT_EQ(result.error().code(), CraneErrCode::ERR_INVALID_RESOURCE);
     }
+    *job_.MutableJobToCtld()->mutable_gres_per_node() = request.gres_per_node();
+    auto inherited = MakeStep(Request(2, 2));
+    auto inherited_result = Admit(inherited.get());
+    ASSERT_FALSE(inherited_result.has_value());
+    EXPECT_EQ(inherited_result.error(), CraneErrCode::ERR_INVALID_RESOURCE);
+    EXPECT_TRUE(inherited->req_total_res_view.GetGresMap().empty());
+    job_.MutableJobToCtld()->clear_gres_per_node();
+
     auto step_request = Request(2, 2);
     *step_request.mutable_gres_per_node() = request.gres_per_node();
     auto step = MakeStep(step_request);
