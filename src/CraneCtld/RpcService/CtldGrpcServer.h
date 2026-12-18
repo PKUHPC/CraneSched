@@ -159,6 +159,7 @@ class CforedStreamWriter {
     auto* cfored_reg_ack = reply.mutable_payload_cfored_reg_ack();
     if (res.has_value()) {
       cfored_reg_ack->set_ok(true);
+      cfored_reg_ack->set_pending_step_recovery(true);
     } else {
       cfored_reg_ack->set_ok(false);
       cfored_reg_ack->set_failure_reason(res.error());
@@ -264,6 +265,8 @@ class StreamWriterProxy {
   void SetWriter(std::shared_ptr<CforedStreamWriter> writer) {
     absl::MutexLock lock(&mtx_);
     writer_ = std::move(writer);
+    for (const auto& [key, allocation] : allocations_)
+      writer_->WriteJobResAllocReply(allocation);
     for (const auto& [job_id, step_id] : cancellations_)
       writer_->WriteJobCancelRequest(job_id, step_id);
     for (auto it = completions_.begin(); it != completions_.end();) {
@@ -289,6 +292,15 @@ class StreamWriterProxy {
     if (writer_) func(*writer_);
   }
 
+  // Allocation delivery has no ACK. Retain one result per active step until
+  // cancellation/completion, and let cfored deduplicate reconnect replay.
+  void Allocate(const StepInteractiveMeta::StepResAllocArgs& allocation) {
+    absl::MutexLock lock(&mtx_);
+    allocations_.insert_or_assign(
+        StepKey{allocation.job_id, allocation.step_id}, allocation);
+    if (writer_) writer_->WriteJobResAllocReply(allocation);
+  }
+
   // Keep cancellation until the frontend's completion request confirms it
   // was received. A successful gRPC Write alone does not establish delivery.
   void RequestCancel(job_id_t job_id, step_id_t step_id,
@@ -296,19 +308,22 @@ class StreamWriterProxy {
     absl::MutexLock lock(&mtx_);
     if (result.status.has_value())
       completion_results_[{job_id, step_id}] = result;
+    allocations_.erase({job_id, step_id});
     cancellations_.emplace(job_id, step_id);
     if (writer_) writer_->WriteJobCancelRequest(job_id, step_id);
   }
 
   void RecordCompletionResult(job_id_t job_id, step_id_t step_id,
                               StepCompletionResult result) {
-    if (!result.status.has_value()) return;
     absl::MutexLock lock(&mtx_);
-    completion_results_[{job_id, step_id}] = result;
+    allocations_.erase({job_id, step_id});
+    if (result.status.has_value())
+      completion_results_[{job_id, step_id}] = result;
   }
 
   void AcknowledgeCancel(job_id_t job_id, step_id_t step_id) {
     absl::MutexLock lock(&mtx_);
+    allocations_.erase({job_id, step_id});
     cancellations_.erase({job_id, step_id});
   }
 
@@ -316,6 +331,7 @@ class StreamWriterProxy {
                 StepCompletionResult result = {}) {
     absl::MutexLock lock(&mtx_);
     const StepKey key{job_id, step_id};
+    allocations_.erase(key);
     if (!result.status) {
       if (auto it = completion_results_.find(key);
           it != completion_results_.end())
@@ -356,6 +372,8 @@ class StreamWriterProxy {
   std::map<StepKey, StepCompletionResult> recent_acks_ ABSL_GUARDED_BY(mtx_);
   std::deque<StepKey> ack_order_ ABSL_GUARDED_BY(mtx_);
   std::set<StepKey> cancellations_ ABSL_GUARDED_BY(mtx_);
+  std::map<StepKey, StepInteractiveMeta::StepResAllocArgs> allocations_
+      ABSL_GUARDED_BY(mtx_);
   std::map<StepKey, StepCompletionResult> completions_ ABSL_GUARDED_BY(mtx_);
   std::map<StepKey, StepCompletionResult> completion_results_
       ABSL_GUARDED_BY(mtx_);

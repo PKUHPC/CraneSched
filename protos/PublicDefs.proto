@@ -439,6 +439,13 @@ message RuntimeAttrOfStep {
   // Provisional (synthetic) per-node terminal timestamps (unix seconds) for open
   // steps, replaceable if a retried real terminal report arrives before step close.
   map<string, int64> synthetic_node_end_times = 39;
+
+  // Exact COMMON task placement for allocation notification replay.
+  message TaskIds {
+    repeated uint32 task_ids = 1;
+  }
+  map<string, TaskIds> craned_task_map = 40;
+  map<uint32, ResourceInNodeV3> task_res_map = 41;
 }
 
 message StepNextIdInEmbeddedDb {

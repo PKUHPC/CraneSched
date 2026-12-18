@@ -1007,6 +1007,14 @@ bool JobScheduler::Init() {
 
   for (auto& [job_id, job] : recovered_running_jobs) {
     RestoreStepServices_(*job, *g_ctld_server);
+    const auto pending_count = std::ranges::count_if(
+        job->Steps(), [](const auto& entry) {
+          return entry.second->Status() == crane::grpc::Pending;
+        });
+    if (pending_count != 0) {
+      absl::MutexLock step_lk(&m_step_num_mutex_);
+      m_job_pending_step_num_map_[job_id] = pending_count;
+    }
     PutRecoveredJobIntoRunningQueueLock_(std::move(job));
   }
 
@@ -2606,6 +2614,15 @@ void JobScheduler::StepScheduleThread_() {
           auto rn_iter = m_running_job_map_.find(job_id);
           if (rn_iter != m_running_job_map_.end()) {
             auto& job = rn_iter->second;
+            // A recovered Running DAEMON predates node registration. The first
+            // authenticated heartbeat confirms that each parent node received
+            // its registration ACK and enabled the RPC service.
+            const bool nodes_ready = std::ranges::all_of(
+                job->CranedIds(), [](const CranedId& node) {
+                  const auto stub = g_craned_keeper->GetCranedStub(node);
+                  return stub != nullptr && stub->ReadyForSteps();
+                });
+            if (!nodes_ready) continue;
             auto popped_cnt = job->SchedulePendingSteps(&scheduled_steps);
             if ((m_job_pending_step_num_map_[job_id] -= popped_cnt) == 0) {
               jobs_to_remove.push_back(job_id);
@@ -2645,6 +2662,7 @@ void JobScheduler::StepScheduleThread_() {
             craned_alloc_steps;
         for (auto* step : scheduled_steps) {
           if (db_update_failed_steps.contains(step)) continue;
+          step->NotifyAllocation();
           // Register before supervisors start. Endpoint announcements only
           // modify existing entries, so a late RPC cannot resurrect a step
           // after its terminal cleanup erases the rendezvous state.
@@ -9926,6 +9944,7 @@ bool JobScheduler::RecoverJobSteps(
     JobInCtld& job, std::vector<crane::grpc::StepInEmbeddedDb>& records,
     std::vector<step_db_id_t>& rejected) {
   job.SetStepResAvail(job.AllocatedRes());
+  std::vector<std::unique_ptr<CommonStepInCtld>> pending_steps;
   // Keep the terminal evidence for replay/archival. Only peers actually
   // admitted back into the allocation can postpone its completion.
   std::erase_if(records, [&](const auto& record) {
@@ -9936,8 +9955,24 @@ bool JobScheduler::RecoverJobSteps(
     if (type != crane::grpc::INVALID && terminal &&
         (!current || type != crane::grpc::DAEMON))
       return false;
+    const bool pending = attr.status() == crane::grpc::Pending;
+    // Accepted COMMON steps have no allocation or node lifecycle state yet.
+    // Never turn a partially allocated/corrupt record back into a fresh request.
     if (!current || type == crane::grpc::INVALID ||
-        attr.status() == crane::grpc::Pending) {
+        (pending &&
+         (type != crane::grpc::COMMON || attr.step_id() <= kPrimaryStepId ||
+          record.step_to_ctld().job_id() != job.JobId() ||
+          (record.step_to_ctld().type() != crane::grpc::Interactive &&
+           record.step_to_ctld().type() != crane::grpc::Container) ||
+          (record.step_to_ctld().type() == crane::grpc::Interactive &&
+           (!record.step_to_ctld().has_interactive_meta() ||
+            record.step_to_ctld().interactive_meta().cfored_name().empty())) ||
+          !attr.allocated_res().each_node_res_map().empty() ||
+          !attr.craned_ids().empty() || !attr.execution_nodes().empty() ||
+          !attr.configuring_nodes().empty() || !attr.running_nodes().empty() ||
+          !attr.completing_nodes().empty() ||
+          !attr.craned_task_map().empty() || !attr.task_res_map().empty() ||
+          attr.pending_final_status() != crane::grpc::Invalid))) {
       rejected.push_back(attr.step_db_id());
       return true;
     }
@@ -9963,6 +9998,10 @@ bool JobScheduler::RecoverJobSteps(
     } else {
       auto peer = std::unique_ptr<CommonStepInCtld>(
           static_cast<CommonStepInCtld*>(step.release()));
+      if (pending) {
+        pending_steps.emplace_back(std::move(peer));
+        return false;
+      }
       const bool orchestration_primary =
           type == crane::grpc::PRIMARY &&
           (job.IsBatch() || job.IsCalloc() ||
@@ -10000,6 +10039,22 @@ bool JobScheduler::RecoverJobSteps(
     return false;
   });
   const bool changed = job.RecoverTerminalStepOutcomes(records);
+  if (!job.IsAcceptingNewSteps() || IsFinishedStepStatus(job.Status())) {
+    // Pending work must not keep a finished allocation alive or restart its
+    // teardown. Preserve the previous orphan-purge behavior in that case.
+    std::erase_if(records, [&](const auto& record) {
+      if (record.runtime_attr().status() != crane::grpc::Pending) return false;
+      rejected.push_back(record.runtime_attr().step_db_id());
+      return true;
+    });
+  } else {
+    // Step IDs are assigned monotonically by AppendSteps in acceptance order;
+    // the embedded database snapshot's iteration order is not FIFO.
+    std::ranges::sort(pending_steps, {}, [](const auto& step) {
+      return step->StepId();
+    });
+    for (auto& step : pending_steps) job.AddStep(std::move(step));
+  }
   if (auto* daemon = job.DaemonStep();
       daemon && !IsFinishedStepStatus(daemon->Status()) &&
       IsFinishedStepStatus(job.PrimaryStepStatus()))
@@ -10337,8 +10392,35 @@ CraneExpected<void> JobScheduler::CheckStepValidity(StepInCtld* step) {
     return std::unexpected{CraneErrCode::ERR_PERMISSION_DENIED};
   }
 
-  if (!(step->req_total_res_view <= job->req_total_res_view))
+  const auto& requested = step->req_total_res_view;
+  const auto& parent = job->req_total_res_view;
+  if (requested.GetCpuCount() > parent.GetCpuCount() ||
+      requested.GetMemoryBytes() > parent.GetMemoryBytes() ||
+      requested.GetMemorySwBytes() > parent.GetMemorySwBytes())
     return std::unexpected{CraneErrCode::ERR_STEP_RES_BEYOND};
+
+  for (const auto& [name, count] : requested.GetGresMap()) {
+    const auto it = parent.GetGresMap().find(name);
+    if (it == parent.GetGresMap().end())
+      return std::unexpected{CraneErrCode::ERR_STEP_RES_BEYOND};
+    const auto& limit = it->second;
+    // Legacy parents may have allocated all typed devices even when their
+    // recorded total is smaller. Compare their effective capacity without
+    // rewriting the historical request or weakening actual allocation checks.
+    uint64_t typed_total = 0;
+    for (const auto& [type, value] : limit.specified) {
+      if (value > std::numeric_limits<uint64_t>::max() - typed_total)
+        return std::unexpected{CraneErrCode::ERR_INVALID_RESOURCE};
+      typed_total += value;
+    }
+    if (count.total > std::max(limit.total, typed_total))
+      return std::unexpected{CraneErrCode::ERR_STEP_RES_BEYOND};
+    for (const auto& [type, value] : count.specified) {
+      const auto type_it = limit.specified.find(type);
+      if (type_it == limit.specified.end() || value > type_it->second)
+        return std::unexpected{CraneErrCode::ERR_STEP_RES_BEYOND};
+    }
+  }
 
   return {};
 }

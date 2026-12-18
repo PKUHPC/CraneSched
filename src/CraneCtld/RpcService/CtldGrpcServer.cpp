@@ -315,8 +315,8 @@ grpc::Status CtldForInternalServiceImpl::CranedPing(
   }
 
   auto stub = g_craned_keeper->GetCranedStub(request->craned_id());
-  if (stub == nullptr) {
-    CRANE_WARN("Ping from Craned {}, which is not connected.",
+  if (stub == nullptr || !stub->ConfirmRpcReady(request->session_id())) {
+    CRANE_WARN("Ping from Craned {} with a disconnected or unregistered session.",
                request->craned_id());
     response->set_ok(false);
     return grpc::Status::OK;
@@ -410,11 +410,41 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
 
         CRANE_INFO("Cfored {} registered.", cfored_name);
 
+        // Startup restores ownership before RPC admission. Reconcile every
+        // registration, since terminal/purged/rejected records and their
+        // notifications need not survive a controller restart.
+        std::vector<std::pair<job_id_t, step_id_t>> missing_steps;
+        {
+          util::lock_guard guard(m_ctld_server_->m_mtx_);
+          const auto owner =
+              m_ctld_server_->m_cfored_running_jobs_.find(cfored_name);
+          for (const auto& [job_id, steps] :
+               cfored_request.payload_cfored_reg().pending_steps()) {
+            const std::unordered_set<step_id_t>* owned_steps = nullptr;
+            if (owner != m_ctld_server_->m_cfored_running_jobs_.end()) {
+              const auto job = owner->second.find(job_id);
+              if (job != owner->second.end()) owned_steps = &job->second;
+            }
+            for (const auto step_id : steps.steps()) {
+              if (!owned_steps || !owned_steps->contains(step_id))
+                missing_steps.emplace_back(job_id, step_id);
+            }
+          }
+        }
+
         ok = stream_writer->WriteCforedRegistrationAck({});
         if (ok) {
-          // Registration must precede replay: cfored can now drain queued
-          // completion requests while we send recovered cancellations.
+          // Never wait on stream I/O while holding the ownership-map lock.
+          // The ACK lets cfored drain replies while replay sends notifications.
           proxy->SetWriter(stream_writer);
+          for (const auto& [job_id, step_id] : missing_steps) {
+            if (!stream_writer->WriteJobCancelRequest(job_id, step_id)) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (ok) {
           state = StreamState::kWaitMsg;
         } else {
           CRANE_ERROR(
@@ -607,7 +637,7 @@ grpc::Status CtldForInternalServiceImpl::CforedStream(
           // req to cfored and a completion req from frontend) to kick cfored
           // statemachine. If found, will send ack when process status change.
           auto termination = g_job_scheduler->TerminatePendingOrRunningIaStep(
-              payload.job_id(), payload.step_id());
+              payload.job_id(), payload.step_id(), cfored_name);
           // Do not acknowledge an intent that could not be persisted. Closing
           // this stream lets cfored retry its unacknowledged completion.
           if (termination == CraneErrCode::ERR_SYSTEM_ERR) {
@@ -3613,9 +3643,7 @@ InteractiveMeta CtldServer::MakeInteractiveMeta(
   meta.cb_step_res_allocated =
       [proxy_weak_ptr](const StepInteractiveMeta::StepResAllocArgs& arg) {
         if (auto proxy = proxy_weak_ptr.lock(); proxy) {
-          proxy->WithWriter([&](CforedStreamWriter& writer) {
-            writer.WriteJobResAllocReply(arg);
-          });
+          proxy->Allocate(arg);
         }
       };
   meta.cb_step_cancel = [proxy_weak_ptr](
@@ -3693,9 +3721,15 @@ void CtldServer::RestoreInteractiveStep(CommonStepInCtld* step) {
     m_cfored_running_jobs_[stored.cfored_name()][step->job_id].insert(
         step->StepId());
   }
-  // Completing steps have already passed the transition that notifies crun.
-  // Re-issue the idempotent cancellation even if cfored has not registered yet.
-  if (step->Status() == crane::grpc::Completing) {
+  if (step->StepType() == crane::grpc::COMMON &&
+      !step->PendingFinalStatus().has_value() &&
+      (step->Status() == crane::grpc::Configuring ||
+       step->Status() == crane::grpc::Running))
+    step->NotifyAllocation();
+  // Re-issue durable cleanup intent even if cfored has not registered yet;
+  // Configuring steps may have recorded completion before node readiness.
+  if (step->Status() == crane::grpc::Completing ||
+      step->PendingFinalStatus().has_value()) {
     step->ia_meta->has_been_cancelled_on_front_end = true;
     const auto final_status =
         step->PendingFinalStatus().value_or(crane::grpc::JobStatus::Completed);

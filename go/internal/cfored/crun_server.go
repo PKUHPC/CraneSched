@@ -466,6 +466,17 @@ CforedCrunStateMachineLoop:
 						},
 					}
 
+					if !ctldPayload.Ok {
+						// A legacy recovered allocation may lack its task layout.
+						// Report failure without indexing absent nodes or waiting
+						// for I/O, then release the accepted step through Ctld.
+						if err := toCrunStream.Send(reply); err != nil {
+							log.Debugf("[Cfored->Crun] Failed to report allocation failure: %v", err)
+						}
+						state = CancelJobOfDeadCrun
+						continue
+					}
+
 					// TODO: Difference
 					if crunPty {
 						// For crun with pty, only execute on first node

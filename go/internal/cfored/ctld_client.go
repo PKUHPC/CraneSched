@@ -170,9 +170,23 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 	pendingCancellations := make(map[StepIdentifier]struct{})
 	// Track only requests actually sent on this stream. Requests still in the
 	// input queue can be sent once after reconnect; submissions must not be retried.
-	pendingJobIDs := make(map[int32]chan *protos.StreamCtldReply)
+	type pendingSubmission struct {
+		channel chan *protos.StreamCtldReply
+		step    bool
+	}
+	pendingJobIDs := make(map[int32]pendingSubmission)
 	pendingMetadata := make(map[int32]chan *protos.StreamCtldReply)
-	pendingAllocations := make(map[StepIdentifier]chan *protos.StreamCtldReply)
+	pendingAllocations := make(map[StepIdentifier]pendingSubmission)
+	cancelPendingAllocation := func(step StepIdentifier, submission pendingSubmission) {
+		pendingCancellations[step] = struct{}{}
+		deliverCtldReply(submission.channel, &protos.StreamCtldReply{
+			Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
+			Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
+				PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{JobId: step.JobId, StepId: step.StepId},
+			},
+		})
+		delete(pendingAllocations, step)
+	}
 	// Only the event loop owns the outbox and pending maps. A request becomes
 	// an attempted submission when handed to the stream's sole writer; unsent
 	// requests remain queued across reconnects. Coalesce completion retries.
@@ -212,8 +226,8 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 				client.ctldConn.Close()
 				// Ctld registration does not replay these replies. Fail only the
 				// incomplete handshakes, keeping established I/O sessions alive.
-				for pid, channel := range pendingJobIDs {
-					deliverCtldReply(channel, &protos.StreamCtldReply{
+				for pid, submission := range pendingJobIDs {
+					deliverCtldReply(submission.channel, &protos.StreamCtldReply{
 						Type: protos.StreamCtldReply_JOB_ID_REPLY,
 						Payload: &protos.StreamCtldReply_PayloadJobIdReply{
 							PayloadJobIdReply: &protos.StreamCtldReply_JobIdReply{
@@ -234,16 +248,16 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 					})
 				}
 				clear(pendingMetadata)
-				for step, channel := range pendingAllocations {
-					// Let the handler follow its normal cancellation/completion path.
-					deliverCtldReply(channel, &protos.StreamCtldReply{
-						Type: protos.StreamCtldReply_JOB_CANCEL_REQUEST,
-						Payload: &protos.StreamCtldReply_PayloadJobCancelRequest{
-							PayloadJobCancelRequest: &protos.StreamCtldReply_JobCancelRequest{JobId: step.JobId, StepId: step.StepId},
-						},
-					})
+				for step, submission := range pendingAllocations {
+					// Accepted COMMON steps are persisted and resumed by Ctld.
+					// Keep their original route even before the handler moves it
+					// from the PID map. Unacknowledged submissions still fail above.
+					if submission.step {
+						continue
+					}
+					// Job submission recovery retains its existing cancellation policy.
+					cancelPendingAllocation(step, submission)
 				}
-				clear(pendingAllocations)
 				select {
 				case <-gVars.globalCtx.Done():
 					state = WaitAllFrontEnd
@@ -274,10 +288,25 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 			var err error
 			stream, err = client.ctldClientStub.CforedStream(ctx)
 			if err == nil {
+				registration := &protos.StreamCforedRequest_CforedReg{CforedName: gVars.hostName}
+				for step, submission := range pendingAllocations {
+					if !submission.step {
+						continue
+					}
+					if registration.PendingSteps == nil {
+						registration.PendingSteps = make(map[uint32]*protos.JobStepIds)
+					}
+					ids := registration.PendingSteps[step.JobId]
+					if ids == nil {
+						ids = &protos.JobStepIds{}
+						registration.PendingSteps[step.JobId] = ids
+					}
+					ids.Steps = append(ids.Steps, step.StepId)
+				}
 				err = stream.Send(&protos.StreamCforedRequest{
 					Type: protos.StreamCforedRequest_CFORED_REGISTRATION,
 					Payload: &protos.StreamCforedRequest_PayloadCforedReg{
-						PayloadCforedReg: &protos.StreamCforedRequest_CforedReg{CforedName: gVars.hostName},
+						PayloadCforedReg: registration,
 					},
 				})
 			}
@@ -359,7 +388,9 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 				// never accesses these maps, even if Send finishes immediately.
 				switch next.Type {
 				case protos.StreamCforedRequest_JOB_REQUEST, protos.StreamCforedRequest_STEP_REQUEST:
-					pendingJobIDs[pid] = route
+					pendingJobIDs[pid] = pendingSubmission{
+						channel: route, step: next.Type == protos.StreamCforedRequest_STEP_REQUEST,
+					}
 				case protos.StreamCforedRequest_STEP_META_REQUEST:
 					pendingMetadata[pid] = route
 				}
@@ -378,6 +409,15 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 						gVars.globalCtxCancel()
 						state = WaitAllFrontEnd
 					} else {
+						if !reply.GetPayloadCforedRegAck().PendingStepRecovery {
+							// An older Ctld cannot reconcile retained accepted steps.
+							// Explicitly cancel rather than wait forever or resubmit.
+							for step, submission := range pendingAllocations {
+								if submission.step {
+									cancelPendingAllocation(step, submission)
+								}
+							}
+						}
 						log.Infof("[Cfored<->Ctld] Cfored %s successfully registered.", gVars.hostName)
 						gVars.ctldConnected.Store(true)
 						state = WaitChannelReq
@@ -410,10 +450,11 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 				switch reply.Type {
 				case protos.StreamCtldReply_JOB_ID_REPLY:
 					p := reply.GetPayloadJobIdReply()
-					waiting = pendingJobIDs[p.Pid]
+					submission := pendingJobIDs[p.Pid]
+					waiting = submission.channel
 					delete(pendingJobIDs, p.Pid)
 					if p.Ok && waiting != nil {
-						pendingAllocations[StepIdentifier{JobId: p.JobId, StepId: p.StepId}] = waiting
+						pendingAllocations[StepIdentifier{JobId: p.JobId, StepId: p.StepId}] = submission
 					}
 				case protos.StreamCtldReply_STEP_META_REPLY:
 					p := reply.GetPayloadStepMetaReply()
@@ -432,15 +473,20 @@ func (client *GrpcCtldClient) StartCtldClientStream(wg *sync.WaitGroup) {
 						p := reply.GetPayloadJobCompletionAck()
 						step = StepIdentifier{JobId: p.JobId, StepId: p.StepId}
 					}
-					waiting = pendingAllocations[step]
+					waiting = pendingAllocations[step].channel
 					delete(pendingAllocations, step)
+					// Ctld replays allocations on reconnect because a successful
+					// stream write is not a delivery acknowledgement. Established
+					// or cancelled sessions must not receive a second allocation.
+					if reply.Type == protos.StreamCtldReply_JOB_RES_ALLOC_REPLY && waiting == nil {
+						continue
+					}
 				}
 				if waiting != nil {
 					deliverCtldReply(waiting, reply)
 					continue
 				}
-				// Ctld replaces its stream writer before sending registration ACK;
-				// an existing session's callback may therefore arrive first.
+				// Established sessions keep their routes across registrations.
 				if request := dispatchCtldReply(reply); request != nil {
 					enqueueRequest(request)
 				}

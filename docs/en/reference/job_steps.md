@@ -70,9 +70,17 @@ For newly submitted COMMON steps not using external-launcher mode:
 
 When recovering existing steps, the controller preserves the stored requests and actual allocations instead of reapplying submission-time default inheritance.
 
-A recovered parent job can still accept new COMMON steps that omit GRES: inheritance uses the parent's previously accepted request and remains bounded by its actual allocation. Explicit resource requests are still checked against current admission rules; inheritance does not request additional cluster resources.
+A recovered parent job can still accept new COMMON steps that omit GRES: inheritance uses the parent's previously accepted request and remains bounded by its actual allocation. Explicit resource requests are still checked against current admission rules. Comparisons with historical parent requests use their effective counts, so a valid request is not rejected solely because the historical total is smaller than its recorded typed counts. Per-type, CPU/memory, and actual allocation limits still apply. Historical requests are not rewritten, and no additional cluster resources are requested.
 
 Pending COMMON steps within the same job are processed in FIFO order. If the head step is waiting for a GPU, a CPU-only step behind it also waits even when CPUs are available. Steps that do not need GRES should explicitly specify `--gres=none` and have no GPU alias request. This avoids inheriting GPUs for that step, but does not let it bypass an already blocked head step.
+
+### Controller Restart While Steps Are Waiting
+
+Pending COMMON steps that the controller has accepted and persisted are restored to the scheduling queue in their original acceptance order after a controller restart, provided the parent still accepts steps and the records are valid. Waiting steps do not reserve resources and wait for the nodes in the parent allocation to reconnect. Once resources are available, FIFO scheduling resumes without resubmission. Persisted task prolog/epilog settings are retained and executed through the normal launch path.
+
+An interactive waiting session requires the original CraneForeD and client to remain running and to have received the step submission acknowledgment. A controller disconnect alone does not cancel these waiting sessions. Allocation notifications are sent after runtime state is successfully persisted and can be replayed on reconnection; sessions that already received their allocation ignore duplicates. Reconnection reconciles the steps still awaiting allocation: steps that have ended or cannot be recovered receive an explicit termination notification rather than waiting indefinitely. A waiting session fails explicitly when connecting to an older controller that does not support waiting-step recovery. Requests without a submission acknowledgment may still be reported as having an uncertain outcome. Client exit still follows cancellation and cleanup; this does not restore clients that have exited.
+
+Previously allocated step records from older versions may lack task layout information. If a client is still waiting for its allocation notification, that handshake fails explicitly rather than receiving an incomplete allocation result. Established running sessions are not canceled for this reason. Failed recovery or a parent that no longer accepts steps does not resubmit the request as a new job.
 
 ### Native Usage
 

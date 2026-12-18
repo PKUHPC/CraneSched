@@ -48,6 +48,7 @@ class CranedStub {
 
   void SetSession(const RegToken &token, const std::string &session_id) {
     absl::MutexLock l(&m_lock_);
+    m_rpc_ready_.store(false, std::memory_order_release);
     m_token_ = token;
     m_session_id_ = session_id;
   }
@@ -75,8 +76,23 @@ class CranedStub {
   void SetReady() {
     CRANE_LOGGER_TRACE(g_runtime_status.conn_logger, "Craned {} stub ready.",
                        m_craned_id_);
+    m_rpc_ready_.store(false, std::memory_order_release);
     m_registered_.store(true, std::memory_order_release);
     UpdateLastActiveTime();
+  }
+
+  // Craned starts heartbeats only after receiving its registration ACK and
+  // enabling its RPC service. Registration on Ctld alone is not dispatch-ready.
+  bool ConfirmRpcReady(const std::string &session_id) {
+    absl::MutexLock l(&m_lock_);
+    if (session_id.empty() || session_id != m_session_id_ || Invalid())
+      return false;
+    m_rpc_ready_.store(true, std::memory_order_release);
+    return true;
+  }
+
+  bool ReadyForSteps() const {
+    return m_rpc_ready_.load(std::memory_order_acquire) && !Invalid();
   }
 
   CraneExpected<crane::grpc::AllocJobsReply> AllocJobs(
@@ -143,6 +159,7 @@ class CranedStub {
   // Set if underlying gRPC is down.
   std::atomic_bool m_disconnected_;
   std::atomic_bool m_registered_{false};
+  std::atomic_bool m_rpc_ready_{false};
   bool m_retired_{false};  // Guarded by the keeper lifecycle mutex.
 
   static constexpr uint32_t s_maximum_retry_times_ = 2;

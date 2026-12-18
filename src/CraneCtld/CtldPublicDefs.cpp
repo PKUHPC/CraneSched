@@ -434,6 +434,8 @@ void StepInCtld::RecoverFromDb(
   name = step_to_ctld.name();
   cwd = step_to_ctld.cwd();
   extra_attr = step_to_ctld.extra_attr();
+  task_prolog = step_to_ctld.task_prolog();
+  task_epilog = step_to_ctld.task_epilog();
 
   ntasks_per_node_max = step_to_ctld.ntasks_per_node();
 
@@ -1924,6 +1926,32 @@ void CommonStepInCtld::RecoverFromDb(
 
   allocated_craneds_regex =
       util::HostNameListToStr(step_in_db.runtime_attr().craned_ids());
+  craned_task_map.clear();
+  for (const auto& [node, tasks] : step_in_db.runtime_attr().craned_task_map())
+    craned_task_map[node] = {tasks.task_ids().begin(), tasks.task_ids().end()};
+  task_res_map.clear();
+  for (const auto& [task, resource] : step_in_db.runtime_attr().task_res_map())
+    task_res_map.emplace(task, static_cast<ResourceInNodeV3>(resource));
+}
+
+void CommonStepInCtld::NotifyAllocation() const {
+  if (!ia_meta.has_value()) return;
+  if (craned_task_map.empty()) {
+    ia_meta->cb_step_res_allocated({
+        .job_id = job_id,
+        .step_id = StepId(),
+        .res_allocate_expt = std::unexpected(
+            "Task placement was not checkpointed before the controller restart")});
+    return;
+  }
+  ia_meta->cb_step_res_allocated({
+      .job_id = job_id,
+      .step_id = StepId(),
+      .res_allocate_expt = StepInteractiveMeta::StepResAllocArgs::ResAllocInfo{
+          .allocated_craned_regex = allocated_craneds_regex,
+          .allocated_craned_ids = CranedIds(),
+          .craned_task_map = craned_task_map,
+          .ntasks_total = ntasks}});
 }
 
 void CommonStepInCtld::SetFieldsOfStepInfo(
@@ -2911,6 +2939,7 @@ uint32_t JobInCtld::SchedulePendingSteps(
         ++task_id;
       }
       step->SetAllocatedRes(step_alloc_res);
+      step->SetTaskLayout(step->craned_task_map, step->task_res_map);
       step->SetCranedIds(CranedIds());
       step->allocated_craneds_regex =
           util::HostNameListToStr(step->CranedIds());
@@ -2920,18 +2949,6 @@ uint32_t JobInCtld::SchedulePendingSteps(
       step->SetStartTime(now);
       step->SetStatus(crane::grpc::JobStatus::Configuring);
       step->deadline_time = deadline_time;
-      if (step->ia_meta.has_value()) {
-        const auto& meta = step->ia_meta.value();
-        meta.cb_step_res_allocated(StepInteractiveMeta::StepResAllocArgs{
-            .job_id = step->job_id,
-            .step_id = step->StepId(),
-            .res_allocate_expt{
-                StepInteractiveMeta::StepResAllocArgs::ResAllocInfo{
-                    .allocated_craned_regex = step->allocated_craneds_regex,
-                    .allocated_craned_ids = step->CranedIds(),
-                    .craned_task_map = step->craned_task_map,
-                    .ntasks_total = step->ntasks}}});
-      }
       pending_step_ids_.pop();
       ++popped_count;
       scheduled_steps->push_back(step);
@@ -3026,6 +3043,7 @@ uint32_t JobInCtld::SchedulePendingSteps(
                                             std::views::keys |
                                             std::ranges::to<std::vector>();
     step->SetAllocatedRes(step_alloc_res);
+    step->SetTaskLayout(step->craned_task_map, step->task_res_map);
     step->SetCranedIds(step_craned_ids);
     step->allocated_craneds_regex = util::HostNameListToStr(step->CranedIds());
     step->SetConfiguringNodes({step_craned_ids.begin(), step_craned_ids.end()});
@@ -3033,18 +3051,6 @@ uint32_t JobInCtld::SchedulePendingSteps(
     step->SetStartTime(now);
     step->SetStatus(crane::grpc::JobStatus::Configuring);
 
-    if (step->ia_meta.has_value()) {
-      const auto& meta = step->ia_meta.value();
-      meta.cb_step_res_allocated(StepInteractiveMeta::StepResAllocArgs{
-          .job_id = step->job_id,
-          .step_id = step->StepId(),
-          .res_allocate_expt{
-              StepInteractiveMeta::StepResAllocArgs::ResAllocInfo{
-                  .allocated_craned_regex = step->allocated_craneds_regex,
-                  .allocated_craned_ids = step->CranedIds(),
-                  .craned_task_map = step->craned_task_map,
-                  .ntasks_total = step->ntasks}}});
-    }
     step->deadline_time = deadline_time;
     pending_step_ids_.pop();
     ++popped_count;

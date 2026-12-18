@@ -1450,8 +1450,8 @@ class JobScheduler {
   crane::grpc::ExecInContainerStepReply ExecInContainerStep(
       const crane::grpc::ExecInContainerStepRequest& request);
 
-  CraneErrCode TerminatePendingOrRunningIaStep(job_id_t job_id,
-                                               step_id_t step_id) {
+  CraneErrCode TerminatePendingOrRunningIaStep(
+      job_id_t job_id, step_id_t step_id, const std::string& cfored_name) {
     std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
@@ -1463,6 +1463,8 @@ class JobScheduler {
         return CraneErrCode::ERR_INVALID_PARAM;
       }
       auto& meta = std::get<InteractiveMeta>(job->meta);
+      if (meta.cfored_name != cfored_name)
+        return CraneErrCode::ERR_INVALID_PARAM;
       meta.has_been_cancelled_on_front_end = true;
 
       m_cancel_job_queue_.enqueue(
@@ -1482,6 +1484,9 @@ class JobScheduler {
     auto terminate_source = crane::grpc::TERMINATE_SOURCE_USER_CANCEL;
     if (step) {
       if (step->type == crane::grpc::Interactive) {
+        if (!step->ia_meta.has_value() ||
+            step->ia_meta->cfored_name != cfored_name)
+          return CraneErrCode::ERR_INVALID_PARAM;
         auto& meta = step->ia_meta.value();
         bool cancelled_on_front_end =
             meta.has_been_cancelled_on_front_end.load();

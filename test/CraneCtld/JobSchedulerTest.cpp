@@ -628,6 +628,95 @@ TEST_F(JobSchedulerTest, GresStepPresenceControlsWholeRequestInheritance) {
   EXPECT_EQ(result.error(), CraneErrCode::ERR_INVALID_RESOURCE);
 }
 
+TEST_F(JobSchedulerTest, GresExplicitRequestsUseEffectiveLegacyParentTotal) {
+  for (const uint64_t stored_total : {0, 1, 2}) {
+    for (const uint32_t nodes : {1, 2}) {
+      SCOPED_TRACE(stored_total);
+      SCOPED_TRACE(nodes);
+      SetJobAllocation(nodes);
+      auto* wire = job_.MutableJobToCtld()->mutable_gres_per_node();
+      auto& parent_count = (*wire->mutable_name_gres_map())["gpu"];
+      parent_count.set_total(stored_total);
+      (*parent_count.mutable_specified())["a100"] = 1;
+      (*parent_count.mutable_specified())["h100"] = 1;
+      job_.req_node_res_view.GetGresMap() = FromGrpcGresMap(*wire);
+      job_.SetReqTotalResView(job_.req_node_res_view * nodes +
+                             job_.req_task_res_view * job_.ntasks);
+      auto allocation = job_.AllocatedRes();
+      for (auto& [node, resource] : allocation.EachNodeResMap()) {
+        resource.GetGres()["gpu"]["a100"].insert("/dev/gpu0");
+        resource.GetGres()["gpu"]["h100"].insert("/dev/gpu1");
+      }
+      job_.SetStepResAvail(allocation);
+      job_.SetAllocatedRes(std::move(allocation));
+      const auto original_request = job_.JobToCtld().SerializeAsString();
+      const auto original_view = job_.req_total_res_view;
+      const auto original_allocation = job_.AllocatedRes();
+
+      auto request = Request(nodes, nodes);
+      auto& count = (*request.mutable_gres_per_node()->mutable_name_gres_map())["gpu"];
+      count.set_total(1);
+      (*count.mutable_specified())["a100"] = 1;
+      auto step = MakeStep(request);
+      ASSERT_TRUE(Admit(step.get()).has_value());
+      job_.AddStep(std::move(step));
+      std::vector<Ctld::CommonStepInCtld*> scheduled;
+      ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 1);
+      ASSERT_EQ(scheduled.size(), 1);
+      for (const auto& [node, resource] : scheduled.front()->AllocatedRes().EachNodeResMap()) {
+        EXPECT_TRUE(resource.GetGres().At("gpu").At("a100").contains("/dev/gpu0"));
+        EXPECT_EQ(resource.ToResourceView().GetGresMap().at("gpu").total, 1);
+      }
+      auto released = job_.EraseStep(scheduled.front()->StepId());
+      ASSERT_NE(released, nullptr);
+      ASSERT_EQ(job_.StepResAvail().EachNodeResMap().size(),
+                original_allocation.EachNodeResMap().size());
+      for (const auto& [node, resource] : original_allocation.EachNodeResMap()) {
+        const auto& available = job_.StepResAvail().At(node);
+        EXPECT_EQ(available.GetGres(), resource.GetGres());
+        EXPECT_EQ(available.GetCpuSet().core_ids, resource.GetCpuSet().core_ids);
+        EXPECT_EQ(available.GetCpuSet().cpu_count, resource.GetCpuSet().cpu_count);
+        EXPECT_EQ(available.GetMemoryBytes(), resource.GetMemoryBytes());
+        EXPECT_EQ(available.GetMemorySwBytes(), resource.GetMemorySwBytes());
+      }
+      EXPECT_EQ(job_.JobToCtld().SerializeAsString(), original_request);
+      EXPECT_EQ(job_.req_total_res_view.GetGresMap(), original_view.GetGresMap());
+      EXPECT_EQ(job_.req_total_res_view.GetCpuCount(), original_view.GetCpuCount());
+      EXPECT_EQ(job_.req_total_res_view.GetMemoryBytes(), original_view.GetMemoryBytes());
+      EXPECT_EQ(job_.req_total_res_view.GetMemorySwBytes(), original_view.GetMemorySwBytes());
+
+      count.set_total(2);
+      (*count.mutable_specified())["h100"] = 1;
+      auto both = MakeStep(request);
+      EXPECT_TRUE(Admit(both.get()).has_value());
+
+      // Neither extra physical capacity nor a larger effective total may
+      // override the parent's requested type limits.
+      auto extra = job_.AllocatedRes();
+      for (auto& [node, resource] : extra.EachNodeResMap())
+        resource.GetGres()["gpu"]["a100"].insert("/dev/gpu2");
+      job_.SetAllocatedRes(std::move(extra));
+      count.mutable_specified()->erase("h100");
+      (*count.mutable_specified())["a100"] = 2;
+      auto beyond_type = MakeStep(request);
+      auto result = Admit(beyond_type.get());
+      ASSERT_FALSE(result.has_value());
+      EXPECT_EQ(result.error(), CraneErrCode::ERR_STEP_RES_BEYOND);
+
+      count.set_total(3);
+      (*count.mutable_specified())["h100"] = 1;
+      auto beyond_total = MakeStep(request);
+      EXPECT_FALSE(Admit(beyond_total.get()).has_value());
+
+      count.set_total(1);
+      count.clear_specified();
+      (*count.mutable_specified())["unallocated"] = 1;
+      auto unknown = MakeStep(request);
+      EXPECT_FALSE(Admit(unknown.get()).has_value());
+    }
+  }
+}
+
 TEST_F(JobSchedulerTest, GresInheritedLegacyRequestsScheduleAndRecover) {
   for (const std::string_view kind :
        {"shard", "total_mismatch", "zero_total"}) {
@@ -1331,6 +1420,254 @@ TEST_F(JobSchedulerTest, ExclusivePrimaryPersistsOnlyItsConsumedResources) {
     EXPECT_EQ(recovered.StepResAvail().At("node0").GetCpuSet().core_ids,
               (std::set<uint32_t>{1, 3}));
   }
+}
+
+class PendingStepRecoveryTest : public JobSchedulerTest {
+ protected:
+  void SetUp() override {
+    JobSchedulerTest::SetUp();
+    char path[] = "/tmp/crane-pending-recovery-XXXXXX";
+    ASSERT_NE(::mkdtemp(path), nullptr);
+    db_path_ = path;
+    OpenStore();
+    job_.SetStatus(crane::grpc::Running);
+    job_.SetPrimaryStepStatus(crane::grpc::Running);
+    auto* gres = job_.MutableJobToCtld()->mutable_gres_per_node();
+    (*gres->mutable_name_gres_map())["gpu"].set_total(1);
+    job_.req_node_res_view.GetGresMap() = FromGrpcGresMap(*gres);
+    job_.SetReqTotalResView(job_.req_node_res_view +
+                            job_.req_task_res_view * job_.ntasks);
+    auto allocation = job_.AllocatedRes();
+    allocation.At("node0").GetGres()["gpu"]["a100"].insert("/dev/gpu0");
+    job_.SetAllocatedRes(std::move(allocation));
+    job_.SetStepResAvail(job_.AllocatedRes());
+    ASSERT_TRUE(store_->AppendSteps({job_.DaemonStep()}));
+  }
+
+  void TearDown() override {
+    store_.reset();
+    if (!db_path_.empty()) std::filesystem::remove_all(db_path_);
+    JobSchedulerTest::TearDown();
+  }
+
+  void OpenStore() {
+    store_ = std::make_unique<Ctld::RocksDbEmbeddedStore>();
+    ASSERT_TRUE(store_->Init((db_path_ / "steps").string()));
+  }
+
+  std::unique_ptr<Ctld::CommonStepInCtld> AcceptedStep(bool gpu) {
+    auto request = Request();
+    request.clear_mem_per_node();
+    request.set_mem_per_cpu(kMemPerCpu);
+    request.mutable_interactive_meta()->set_cfored_name("login");
+    request.set_task_prolog("/opt/crane/task-prolog");
+    request.set_task_epilog("/opt/crane/task-epilog");
+    auto* gres = request.mutable_gres_per_node();
+    if (gpu) (*gres->mutable_name_gres_map())["gpu"].set_total(1);
+    auto step = MakeStep(request);
+    EXPECT_TRUE(Admit(step.get()).has_value());
+    EXPECT_TRUE(store_->AppendSteps({step.get()}));
+    return step;
+  }
+
+  std::unique_ptr<Ctld::JobInCtld> Restart() {
+    store_.reset();
+    OpenStore();
+    Ctld::EmbeddedDbClient::StepDbSnapshot snapshot;
+    EXPECT_TRUE(store_->RetrieveStepInfo(&snapshot));
+    auto recovered = std::make_unique<Ctld::JobInCtld>();
+    recovered->SetFieldsByJobToCtld(job_.JobToCtld());
+    recovered->SetFieldsByRuntimeAttrOfJob(job_.RuntimeAttr());
+    recovered->SetReqTotalResView(job_.req_total_res_view);
+    auto& records = snapshot.steps.at(job_.JobId());
+    // RocksDB iteration must not define acceptance order.
+    std::ranges::reverse(records);
+    std::vector<Ctld::step_db_id_t> rejected;
+    Ctld::JobScheduler::RecoverJobSteps(*recovered, records, rejected);
+    EXPECT_TRUE(rejected.empty());
+    return recovered;
+  }
+
+  std::filesystem::path db_path_;
+  std::unique_ptr<Ctld::RocksDbEmbeddedStore> store_;
+};
+
+TEST_F(PendingStepRecoveryTest, GpuBlockedHeadKeepsCpuTailAcrossRestarts) {
+  auto running = AcceptedStep(true);
+  const auto running_id = running->StepId();
+  job_.AddStep(std::move(running));
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 1);
+  auto* active = scheduled.front();
+  active->SetStatus(crane::grpc::Running);
+  ASSERT_TRUE(store_->UpdateRuntimeAttrOfStep(0, active->StepDbId(),
+                                             active->RuntimeAttr()));
+  auto head = AcceptedStep(true);
+  auto tail = AcceptedStep(false);
+  const auto head_id = head->StepId();
+  const auto tail_id = tail->StepId();
+  ASSERT_LT(head_id, tail_id);
+  job_.AddStep(std::move(head));
+  job_.AddStep(std::move(tail));
+
+  std::unique_ptr<Ctld::JobInCtld> recovered;
+  for (int restart = 0; restart < 3; ++restart) {
+    recovered = Restart();
+    ASSERT_NE(recovered->GetStep(head_id), nullptr);
+    ASSERT_NE(recovered->GetStep(tail_id), nullptr);
+    EXPECT_EQ(recovered->GetStep(head_id)->Status(), crane::grpc::Pending);
+    EXPECT_TRUE(recovered->GetStep(head_id)->AllocatedRes().EachNodeResMap().empty());
+    EXPECT_EQ(recovered->StepResAvail().At("node0").GetCpuSet().cpu_count,
+              cpu_t{3});
+    EXPECT_EQ(recovered->StepResAvail().At("node0").GetMemoryBytes(),
+              3 * kMemPerCpu);
+    scheduled.clear();
+    EXPECT_EQ(recovered->SchedulePendingSteps(&scheduled), 0);
+    EXPECT_TRUE(scheduled.empty());
+    EXPECT_EQ(recovered->GetStep(head_id)->task_prolog, "/opt/crane/task-prolog");
+    EXPECT_EQ(recovered->GetStep(head_id)->task_epilog, "/opt/crane/task-epilog");
+  }
+
+  auto released = recovered->EraseStep(running_id);
+  ASSERT_NE(released, nullptr);
+  ASSERT_TRUE(store_->PurgeEndedSteps({released->StepDbId()}));
+  scheduled.clear();
+  ASSERT_EQ(recovered->SchedulePendingSteps(&scheduled), 2);
+  ASSERT_EQ(scheduled.size(), 2);
+  EXPECT_EQ(scheduled[0]->StepId(), head_id);
+  EXPECT_EQ(scheduled[1]->StepId(), tail_id);
+  EXPECT_EQ(scheduled[0]->AllocatedRes().At("node0").GetGres().At("gpu").At("a100"),
+            (std::set<std::string>{"/dev/gpu0"}));
+  EXPECT_TRUE(scheduled[1]->AllocatedRes().At("node0").GetGres().IsZero());
+  for (const auto* step : scheduled)
+    ASSERT_TRUE(store_->UpdateRuntimeAttrOfStep(0, step->StepDbId(),
+                                               step->RuntimeAttr()));
+  const auto head_layout = scheduled[0]->craned_task_map;
+  const auto tail_layout = scheduled[1]->craned_task_map;
+  for (int restart = 0; restart < 2; ++restart) {
+    recovered = Restart();
+    ASSERT_NE(recovered->GetStep(head_id), nullptr);
+    ASSERT_NE(recovered->GetStep(tail_id), nullptr);
+    EXPECT_EQ(recovered->GetStep(head_id)->craned_task_map, head_layout);
+    EXPECT_EQ(recovered->GetStep(tail_id)->craned_task_map, tail_layout);
+    for (const auto step_id : {head_id, tail_id}) {
+      const auto* step = recovered->GetStep(step_id);
+      const auto launch = step->GetStepToD("node0");
+      EXPECT_EQ(launch.task_prolog(), "/opt/crane/task-prolog");
+      EXPECT_EQ(launch.task_epilog(), "/opt/crane/task-epilog");
+      ASSERT_EQ(launch.task_res_map().size(), 1);
+      const ResourceInNodeV3 task_resource(launch.task_res_map().at(0));
+      EXPECT_EQ(task_resource.GetCpuSet().cpu_count, cpu_t{1});
+      EXPECT_EQ(task_resource.GetMemoryBytes(), kMemPerCpu);
+      EXPECT_EQ(task_resource.GetCpuSet().core_ids,
+                step->task_res_map.at(0).GetCpuSet().core_ids);
+    }
+    EXPECT_EQ(recovered->StepResAvail().At("node0").GetCpuSet().cpu_count,
+              cpu_t{2});
+    scheduled.clear();
+    EXPECT_EQ(recovered->SchedulePendingSteps(&scheduled), 0);
+    EXPECT_TRUE(scheduled.empty());
+  }
+}
+
+TEST_F(PendingStepRecoveryTest, CancellingRecoveredHeadDoesNotReturnResources) {
+  auto head = AcceptedStep(true);
+  auto tail = AcceptedStep(false);
+  const auto head_id = head->StepId();
+  const auto tail_id = tail->StepId();
+  auto recovered = Restart();
+  auto cancelled = recovered->EraseStep(head_id);
+  ASSERT_NE(cancelled, nullptr);
+  ASSERT_TRUE(store_->PurgeEndedSteps({cancelled->StepDbId()}));
+  EXPECT_EQ(recovered->StepResAvail().At("node0").GetCpuSet().cpu_count,
+            cpu_t{4});
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  EXPECT_EQ(recovered->SchedulePendingSteps(&scheduled), 2);
+  ASSERT_EQ(scheduled.size(), 1);
+  EXPECT_EQ(scheduled.front()->StepId(), tail_id);
+  EXPECT_EQ(recovered->StepResAvail().At("node0").GetCpuSet().cpu_count,
+            cpu_t{3});
+}
+
+TEST_F(JobSchedulerTest, PendingRecoveryRejectsStaleOrPartiallyAllocatedRecords) {
+  auto request = CpuStepRequest();
+  request.mutable_interactive_meta()->set_cfored_name("login");
+  const auto step = MakeStep(request);
+  ASSERT_TRUE(Admit(step.get()).has_value());
+  for (const std::string_view corruption :
+       {"attempt", "daemon", "primary", "allocation", "node", "layout", "task_res", "uid",
+        "job", "owner", "type"}) {
+    SCOPED_TRACE(corruption);
+    auto record = SaveStep(*step);
+    auto* attr = record.mutable_runtime_attr();
+    attr->set_step_db_id(99);
+    if (corruption == "attempt") attr->set_requeue_count(1);
+    if (corruption == "daemon") attr->set_step_type(crane::grpc::DAEMON);
+    if (corruption == "primary") attr->set_step_type(crane::grpc::PRIMARY);
+    if (corruption == "allocation")
+      (*attr->mutable_allocated_res()->mutable_each_node_res_map())["node0"];
+    if (corruption == "node") attr->add_execution_nodes("node0");
+    if (corruption == "layout")
+      (*attr->mutable_craned_task_map())["node0"].add_task_ids(0);
+    if (corruption == "task_res")
+      (*attr->mutable_task_res_map())[0].set_cpu_count(1);
+    if (corruption == "uid") record.mutable_step_to_ctld()->set_uid(job_.uid + 1);
+    if (corruption == "job") record.mutable_step_to_ctld()->set_job_id(99);
+    if (corruption == "owner") record.mutable_step_to_ctld()->clear_interactive_meta();
+    if (corruption == "type") record.mutable_step_to_ctld()->set_type(crane::grpc::Batch);
+    std::vector<crane::grpc::StepInEmbeddedDb> records{record};
+    std::vector<Ctld::step_db_id_t> rejected;
+    Ctld::JobScheduler::RecoverJobSteps(job_, records, rejected);
+    EXPECT_EQ(rejected, (std::vector<Ctld::step_db_id_t>{99}));
+    EXPECT_TRUE(records.empty());
+    EXPECT_EQ(job_.GetStep(step->StepId()), nullptr);
+    EXPECT_EQ(job_.StepResAvail().At("node0").GetCpuSet().cpu_count, cpu_t{4});
+  }
+}
+
+TEST_F(JobSchedulerTest, RecoveryPreservesUnevenCommonTaskLayout) {
+  SetJobAllocation(2);
+  auto request = Request(3, 2);
+  request.clear_mem_per_node();
+  request.set_mem_per_cpu(kMemPerCpu);
+  request.set_task_prolog("/opt/crane/prolog");
+  request.set_task_epilog("/opt/crane/epilog");
+  auto step = MakeStep(request);
+  ASSERT_TRUE(Admit(step.get()).has_value());
+  job_.AddStep(std::move(step));
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 1);
+  ASSERT_EQ(scheduled.size(), 1);
+  const auto& original = scheduled.front()->craned_task_map;
+  ASSERT_EQ(original.size(), 2);
+  EXPECT_EQ(original.at("node0").size() + original.at("node1").size(), 3);
+  EXPECT_NE(original.at("node0").size(), original.at("node1").size());
+  crane::grpc::StepInEmbeddedDb saved;
+  ASSERT_TRUE(saved.ParseFromString(SaveStep(*scheduled.front()).SerializeAsString()));
+  Ctld::CommonStepInCtld restored;
+  restored.RecoverFromDb(job_, saved);
+  EXPECT_EQ(restored.craned_task_map, original);
+  for (const auto& [node, tasks] : original) {
+    const auto launch = restored.GetStepToD(node);
+    EXPECT_EQ(launch.task_prolog(), "/opt/crane/prolog");
+    EXPECT_EQ(launch.task_epilog(), "/opt/crane/epilog");
+    ASSERT_EQ(launch.task_res_map().size(), tasks.size());
+    for (const auto id : tasks) {
+      const auto& expected = scheduled.front()->task_res_map.at(id);
+      const ResourceInNodeV3 resource(launch.task_res_map().at(id));
+      EXPECT_EQ(resource.GetCpuSet().core_ids, expected.GetCpuSet().core_ids);
+      EXPECT_EQ(resource.GetCpuSet().cpu_count, expected.GetCpuSet().cpu_count);
+      EXPECT_EQ(resource.GetMemoryBytes(), expected.GetMemoryBytes());
+      EXPECT_EQ(resource.GetMemorySwBytes(), expected.GetMemorySwBytes());
+      EXPECT_EQ(resource.GetGres(), expected.GetGres());
+    }
+  }
+  // An old active record must not fabricate placement from resource totals.
+  saved.mutable_runtime_attr()->clear_craned_task_map();
+  saved.mutable_runtime_attr()->clear_task_res_map();
+  restored.RecoverFromDb(job_, saved);
+  EXPECT_TRUE(restored.craned_task_map.empty());
+  EXPECT_TRUE(restored.task_res_map.empty());
 }
 
 TEST_F(JobSchedulerTest, RecoveryRetainsResourcesUntilTheStepIsReleased) {
@@ -3033,6 +3370,44 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
   FakeCranedService fake_craned_;
   std::unique_ptr<grpc::Server> server_;
 };
+
+TEST_F(RunningDeadlineUpdateTest,
+       StepDispatchWaitsForCurrentSessionHeartbeat) {
+  const auto stub = g_craned_keeper->GetCranedStub("n1");
+  ASSERT_NE(stub, nullptr);
+  RegToken token;
+  token.set_seconds(100);
+  stub->SetSession(token, "first-session");
+  stub->SetReady();
+  EXPECT_FALSE(stub->Invalid());
+  EXPECT_FALSE(stub->ReadyForSteps());
+  EXPECT_FALSE(stub->ConfirmRpcReady(""));
+  EXPECT_FALSE(stub->ConfirmRpcReady("stale-session"));
+  EXPECT_FALSE(stub->ReadyForSteps());
+  ASSERT_TRUE(stub->ConfirmRpcReady("first-session"));
+  EXPECT_TRUE(stub->ReadyForSteps());
+
+  // A new registration or session cannot reuse the old heartbeat proof.
+  stub->SetReady();
+  EXPECT_FALSE(stub->ReadyForSteps());
+  ASSERT_TRUE(stub->ConfirmRpcReady("first-session"));
+  token.set_seconds(101);
+  stub->SetSession(token, "second-session");
+  EXPECT_FALSE(stub->ReadyForSteps());
+  EXPECT_FALSE(stub->ConfirmRpcReady("first-session"));
+  stub->SetReady();
+  EXPECT_FALSE(stub->ReadyForSteps());
+  ASSERT_TRUE(stub->ConfirmRpcReady("second-session"));
+  EXPECT_TRUE(stub->ReadyForSteps());
+
+  // Registration/heartbeat cannot override an unavailable transport.
+  CranedStub disconnected(g_craned_keeper.get());
+  disconnected.SetSession(token, "second-session");
+  disconnected.SetReady();
+  EXPECT_TRUE(disconnected.Invalid());
+  EXPECT_FALSE(disconnected.ConfirmRpcReady("second-session"));
+  EXPECT_FALSE(disconnected.ReadyForSteps());
+}
 
 TEST_F(RunningDeadlineUpdateTest,
        RunningTimeConstraintUpdatesKeepTimeLimitAndDeadlineIndependent) {

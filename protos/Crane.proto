@@ -999,6 +999,8 @@ message StreamCforedRequest {
 
   message CforedReg {
     string cfored_name = 1;
+    // Accepted STEP_REQUESTs still waiting for their allocation reply.
+    map<uint32, JobStepIds> pending_steps = 2;
   }
 
   message JobReq {
@@ -1102,6 +1104,7 @@ message StreamCtldReply {
   message CforedRegistrationAck {
     bool ok = 1;
     string failure_reason = 2;
+    bool pending_step_recovery = 3;
   }
 
   message CforedGracefulExitAck {
