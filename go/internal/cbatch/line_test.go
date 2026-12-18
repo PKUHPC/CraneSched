@@ -33,6 +33,8 @@ func TestCLineProcessorNativeValues(t *testing.T) {
 		{"boolean values", `#CBATCH --exclusive=false -H=false --get-user-env false --pod-userns=true`, []CbatchArg{{"--exclusive", "false"}, {"-H", "false"}, {"--get-user-env", "false"}, {"--pod-userns", "true"}}},
 		{"explicit empty arguments", `#CBATCH --output= -J "" --signal=`, []CbatchArg{{"--output", ""}, {"-J", ""}, {"--signal", ""}}},
 		{"boolean empty value", `#CBATCH --exclusive= --hold`, []CbatchArg{{"--exclusive", ""}, {"--hold", "true"}}},
+		{"attached short options", `#CBATCH -N2 -J"two words" -o-output --hold`, []CbatchArg{{"-N", "2"}, {"-J", "two words"}, {"-o", "-output"}, {"--hold", "true"}}},
+		{"resource value before option", `#CBATCH --gres gpu --hold`, []CbatchArg{{"--gres", "gpu"}, {"--hold", "true"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var args []CbatchArg
@@ -55,6 +57,8 @@ func TestCLineProcessorNativeErrors(t *testing.T) {
 		{"missing short argument", "#CBATCH -J", "-J requires an argument"},
 		{"comment instead of argument", "#CBATCH --output # comment", "--output requires an argument"},
 		{"missing after boolean", "#CBATCH --hold --output", "--output requires an argument"},
+		{"missing gres before option", "#CBATCH --gres --hold", "--gres requires an argument"},
+		{"missing gpus before option", "#CBATCH --gpus-per-node --hold", "--gpus-per-node requires an argument"},
 		{"unclosed quote", `#CBATCH -J "unfinished`, "unmatched"},
 		{"unclosed JSON", `#CBATCH --extra-attr {"key": "value"`, "invalid JSON"},
 		{"invalid JSON", `#CBATCH --extra-attr {"key": }`, "invalid JSON"},
@@ -82,6 +86,8 @@ func TestCLineProcessorCompatibleErrors(t *testing.T) {
 		{"#SBATCH -N", "-N requires an argument"},
 		{"#SBATCH --hold -o", "-o requires an argument"},
 		{"#SBATCH --output # comment", "--output requires an argument"},
+		{"#SBATCH --gres --hold", "--gres requires an argument"},
+		{"#SBATCH --gpus-per-node --hold", "--gpus-per-node requires an argument"},
 		{"#SBATCH --no-such-option=value", "unrecognized directive"},
 		{"#SBATCH -?value", "unrecognized directive"},
 		{"#SBATCH stray", "invalid directive"},
@@ -104,7 +110,9 @@ func TestCLineProcessorCompatibleLexing(t *testing.T) {
 		line string
 		want []CbatchArg
 	}{
-		{`#SBATCH --output job#1.out --hold`, []CbatchArg{{"--output", "job"}}},
+		{`#SBATCH --output job#1.out --hold`, []CbatchArg{{"--output", "job#1.out"}, {"--hold", "true"}}},
+		{`#SBATCH --output job.out # comment --hold`, []CbatchArg{{"--output", "job.out"}}},
+		{`#SBATCH --gres gpu --hold`, []CbatchArg{{"--gres", "gpu"}, {"--hold", "true"}}},
 		{`#SBATCH --output 'job#1.out' -J "two words"`, []CbatchArg{{"--output", "job#1.out"}, {"-J", "two words"}}},
 		{`#SBATCH --output C:\work\result.out`, []CbatchArg{{"--output", "C:workresult.out"}}},
 		{`#SBATCH --extra-attr '{"key":"value"}'`, []CbatchArg{{"--extra-attr", `{"key":"value"}`}}},

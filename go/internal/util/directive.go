@@ -42,10 +42,6 @@ func DirectiveWords(line string) ([]string, error) {
 			if strings.ContainsRune(" \t\r\v\f", rune(ch)) {
 				break
 			}
-			if ch == '#' {
-				i = len(line)
-				break
-			}
 			token.WriteByte(ch)
 		}
 		if quote != 0 {

@@ -64,7 +64,8 @@ func (c *cLineProcessor) Process(line string, sh *[]string, args *[]CbatchArg) e
 		if !assigned {
 			value = flag.NoOptDefVal
 			if flag.NoOptDefVal == "" {
-				if i+1 == len(words) {
+				if i+1 == len(words) ||
+					(requiresResourceValue(flag) && isRecognizedOption(words[i+1])) {
 					return fmt.Errorf("%s requires an argument", name)
 				}
 				i++
@@ -104,18 +105,56 @@ func directiveFlag(name string) (*pflag.Flag, error) {
 
 const directiveSpace = " \t\r\v\f"
 
+func hasDirectiveMarker(line, marker string) bool {
+	if !strings.HasPrefix(line, marker) {
+		return false
+	}
+	rest := line[len(marker):]
+	return rest == "" || rest[0] == '-' ||
+		strings.ContainsRune(directiveSpace, rune(rest[0]))
+}
+
+func requiresResourceValue(flag *pflag.Flag) bool {
+	return flag.Name == "gres" || flag.Name == "gpus-per-node"
+}
+
+func isRecognizedOption(token string) bool {
+	if token == "" || token[0] != '-' {
+		return false
+	}
+	if eq := strings.IndexByte(token, '='); eq >= 0 {
+		token = token[:eq]
+	}
+	if len(token) > 2 && strings.HasPrefix(token, "-") &&
+		!strings.HasPrefix(token, "--") {
+		token = token[:2]
+	}
+	_, err := directiveFlag(token)
+	return err == nil
+}
+
+func splitNativeOption(line string) (string, string) {
+	line = strings.TrimLeft(line, directiveSpace)
+	if len(line) > 2 && line[0] == '-' && line[1] != '-' {
+		if _, err := directiveFlag(line[:2]); err == nil {
+			return line[:2], line[2:]
+		}
+	}
+	end := strings.IndexAny(line, directiveSpace+"=")
+	if end < 0 {
+		end = len(line)
+	}
+	return line[:end], line[end:]
+}
+
 func processNativeDirective(line string, args *[]CbatchArg) error {
 	for {
 		line = strings.TrimLeft(line, directiveSpace)
 		if line == "" || line[0] == '#' {
 			return nil
 		}
-		end := strings.IndexAny(line, directiveSpace+"=")
-		if end < 0 {
-			end = len(line)
-		}
-		name := line[:end]
-		line = line[end:]
+		name, rest := splitNativeOption(line)
+		line = rest
 		flag, err := directiveFlag(name)
 		if err != nil {
 			return err
@@ -129,7 +168,8 @@ func processNativeDirective(line string, args *[]CbatchArg) error {
 			line = strings.TrimLeft(line, directiveSpace)
 		}
 		missing := line == "" || line[0] == '#'
-		if !assigned && flag.NoOptDefVal == "" && missing {
+		if !assigned && flag.NoOptDefVal == "" &&
+			(missing || (requiresResourceValue(flag) && isRecognizedOption(line))) {
 			return fmt.Errorf("%s requires an argument", name)
 		}
 		// Required arguments consume the next word even when it starts with '-'.

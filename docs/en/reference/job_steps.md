@@ -58,7 +58,7 @@ CraneSched distinguishes between three types of steps:
 | `none` | Explicitly request no GRES |
 | `gpu:0` | Explicitly request zero; zero does not restore default inheritance |
 
-Counts support case-insensitive `K/M/G/T/P` suffixes: `K` and `KiB` multiply by 1024, while `KB` multiplies by 1000; the other suffixes follow the same convention. These suffixes represent **resource counts**, not device memory. Negative counts, fractions, empty fields, and integer overflow are rejected. Typed and untyped requests for the same resource cannot be mixed.
+Counts support case-insensitive `K/M/G/T/P` suffixes: `K` and `KiB` multiply by 1024, while `KB` multiplies by 1000; the other suffixes follow the same convention. These suffixes represent **resource counts**, not device memory. Negative counts, fractions, empty fields, and integer overflow are rejected. Nonzero typed and untyped requests for the same resource cannot be mixed; zero-count entries do not participate in this check.
 
 Within one list, the last nonzero count for each resource/type takes effect; zero entries do not clear an earlier nonzero entry. For example, `gpu:4,gpu:2` requests 2, while `gpu:4,gpu:0` still requests 4. The total is checked for overflow after the final count for each type has been determined; every individual input count must still be valid. Repeated types in `--gpus-per-node` also contribute only their final counts to the total.
 

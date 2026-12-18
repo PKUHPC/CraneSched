@@ -695,7 +695,8 @@ func ParseCbatchScript(path string, args *[]CbatchArg, sh *[]string) error {
 		// Arguments
 		var processor LineProcessor
 		line := strings.TrimSpace(scanner.Text())
-		if directives && (strings.HasPrefix(scanner.Text(), "#CBATCH") || strings.HasPrefix(line, "#SBATCH")) {
+		if directives && (hasDirectiveMarker(scanner.Text(), "#CBATCH") ||
+			hasDirectiveMarker(line, "#SBATCH")) {
 			processor = &cLineProcessor{}
 		} else {
 			processor = &defaultProcessor{}

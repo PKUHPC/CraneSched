@@ -715,15 +715,24 @@ TEST_F(JobSchedulerTest, GresExplicitRequestsUseEffectiveLegacyParentTotal) {
       EXPECT_EQ(result.error(), CraneErrCode::ERR_STEP_RES_BEYOND);
 
       count.set_total(3);
+      (*count.mutable_specified())["a100"] = 1;
       (*count.mutable_specified())["h100"] = 1;
       auto beyond_total = MakeStep(request);
-      EXPECT_FALSE(Admit(beyond_total.get()).has_value());
+      auto beyond_total_result = Admit(beyond_total.get());
+      ASSERT_FALSE(beyond_total_result.has_value());
+      EXPECT_EQ(beyond_total_result.error(), CraneErrCode::ERR_STEP_RES_BEYOND);
 
       count.set_total(1);
       count.clear_specified();
       (*count.mutable_specified())["unallocated"] = 1;
+      auto extra_with_unknown = job_.AllocatedRes();
+      for (auto& [node, resource] : extra_with_unknown.EachNodeResMap())
+        resource.GetGres()["gpu"]["unallocated"].insert("/dev/gpu3");
+      job_.SetAllocatedRes(std::move(extra_with_unknown));
       auto unknown = MakeStep(request);
-      EXPECT_FALSE(Admit(unknown.get()).has_value());
+      auto unknown_result = Admit(unknown.get());
+      ASSERT_FALSE(unknown_result.has_value());
+      EXPECT_EQ(unknown_result.error(), CraneErrCode::ERR_STEP_RES_BEYOND);
     }
   }
 }
