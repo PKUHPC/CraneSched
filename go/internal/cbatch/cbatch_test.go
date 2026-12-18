@@ -221,6 +221,50 @@ func TestBuildCbatchJobNativeDirectiveValues(t *testing.T) {
 	}
 }
 
+func TestBuildCbatchJobCompatibleDirectiveValues(t *testing.T) {
+	oldWrap := FlagWrappedScript
+	FlagWrappedScript = ""
+	t.Cleanup(func() { FlagWrappedScript = oldWrap })
+	for _, tc := range []struct {
+		name, directive, wantError string
+	}{
+		{"attached", `-N2 -Jname -o-output`, ""},
+		{"detached", `-N 2 -J name --output "-output"`, ""},
+		{"equals", `-N=2 --job-name=name --output=-output`, ""},
+		{"negative attached nodes", `-N-2`, "-N value '-2' in script"},
+		{"negative detached nodes", `-N -2`, "-N value '-2' in script"},
+		{"missing argument", `--output`, "--output requires an argument"},
+		{"unknown option", `--no-such-option=value`, "unrecognized directive"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := filepath.Join(t.TempDir(), "job.sh")
+			body := "#!/bin/sh\n#SBATCH " + tc.directive + " --hold --get-user-env=false\ntrue\n"
+			if tc.wantError != "" {
+				body = "#!/bin/sh\n#SBATCH " + tc.directive + "\ntrue\n"
+			}
+			if err := os.WriteFile(script, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			job, err := BuildCbatchJob(&cobra.Command{}, []string{script}, &util.Config{})
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.NodeNumMin != 2 || job.NodeNumMax != 2 || job.Name != "name" || job.GetIoMeta().OutputFilePattern != "-output" {
+				t.Fatalf("directive values changed: nodes=%d-%d name=%q io=%v", job.NodeNumMin, job.NodeNumMax, job.Name, job.GetIoMeta())
+			}
+			if !job.Hold || job.GetUserEnv {
+				t.Errorf("boolean directives: hold=%v get-user-env=%v", job.Hold, job.GetUserEnv)
+			}
+		})
+	}
+}
+
 func TestBuildCbatchJobSignalOptions(t *testing.T) {
 	oldSignal := FlagSignal
 	t.Cleanup(func() { FlagSignal = oldSignal })

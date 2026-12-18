@@ -51,20 +51,22 @@ using namespace std::chrono_literals;
 
 namespace {
 
-// GRES totals include the specified types; any excess is an untyped request.
 // Validate before ResourceView multiplication, whose arithmetic is unchecked.
-CraneExpectedRich<void> ValidateGresRequest_(GresMap* gres,
-                                            uint32_t node_count) {
+// Admission policies must not invalidate requests accepted by older
+// controllers.
+CraneExpectedRich<void> ValidateGresRequest_(GresMap& gres,
+                                            uint32_t node_count,
+                                            bool is_recovery) {
   constexpr auto max_count = std::numeric_limits<uint64_t>::max();
-  for (const auto& [name, count] : *gres) {
-    if (name == "shard" &&
+  for (const auto& [name, count] : gres) {
+    if (!is_recovery && name == "shard" &&
         (count.total != 0 ||
          std::ranges::any_of(count.specified, [](const auto& entry) {
            return entry.second != 0;
          }))) {
-      return std::unexpected(FormatRichErr(
-          CraneErrCode::ERR_INVALID_RESOURCE,
-          "GRES 'shard' execution is not supported"));
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_RESOURCE,
+                        "GRES 'shard' execution is not supported"));
     }
     uint64_t typed_total = 0;
     for (const auto& [type, value] : count.specified) {
@@ -75,25 +77,52 @@ CraneExpectedRich<void> ValidateGresRequest_(GresMap* gres,
       }
       typed_total += value;
     }
-    if (typed_total > count.total) {
+    if (!is_recovery && typed_total > count.total) {
       return std::unexpected(FormatRichErr(
           CraneErrCode::ERR_INVALID_RESOURCE,
           "GRES '{}' total is smaller than its specified type counts", name));
     }
-    if (node_count != 0 && count.total > max_count / node_count) {
+    // Legacy requests can have more specified devices than total. Preserve
+    // both counts, but still protect their aggregation across nodes.
+    if (node_count != 0 &&
+        std::max(count.total, typed_total) > max_count / node_count) {
       return std::unexpected(FormatRichErr(
           CraneErrCode::ERR_INVALID_RESOURCE,
           "GRES '{}' per-node count multiplied by {} nodes overflows uint64",
           name, node_count));
     }
   }
-  // Zero requests need no configured device, including a zero shard request.
-  for (auto& [name, count] : *gres)
+  // Older controllers persisted zeros even though scheduling ignored them.
+  // Drop only zero requirements; legacy total=0 with positive types must retain
+  // its specified devices rather than acquire a new meaning during recovery.
+  for (auto& [name, count] : gres)
     std::erase_if(count.specified,
                   [](const auto& entry) { return entry.second == 0; });
-  std::erase_if(*gres,
-                [](const auto& entry) { return entry.second.total == 0; });
+  std::erase_if(gres, [](const auto& entry) {
+    return entry.second.total == 0 && entry.second.specified.empty();
+  });
   return {};
+}
+
+// Only canonicalize newly admitted wire requests. Keep historical records
+// unchanged, but prevent rollback from restoring fresh zero requirements for
+// nonexistent devices that the scheduling view has already removed.
+void CanonicalizeGresRequest_(crane::grpc::GresMap* wire) {
+  auto* names = wire->mutable_name_gres_map();
+  for (auto name = names->begin(); name != names->end();) {
+    if (name->second.total() == 0) {
+      name = names->erase(name);
+      continue;
+    }
+    auto* types = name->second.mutable_specified();
+    for (auto type = types->begin(); type != types->end();) {
+      if (type->second == 0)
+        type = types->erase(type);
+      else
+        ++type;
+    }
+    ++name;
+  }
 }
 
 bool ViolatesContainerStepTaskLimit_(const StepInCtld& step) {
@@ -9153,9 +9182,11 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
   job->MutableJobToCtld()->set_node_num_min(job->node_num_min);
   job->MutableJobToCtld()->set_node_num_max(job->node_num_max);
 
-  auto gres_result = ValidateGresRequest_(
-      &job->req_node_res_view.GetGresMap(), job->node_num_max);
+  auto gres_result = ValidateGresRequest_(job->req_node_res_view.GetGresMap(),
+                                          job->node_num_max, is_recovery);
   if (!gres_result) return gres_result;
+  if (!is_recovery && job->JobToCtld().has_gres_per_node())
+    CanonicalizeGresRequest_(job->MutableJobToCtld()->mutable_gres_per_node());
 
   auto part_it = g_config.Partitions.find(job->partition_id);
   if (part_it == g_config.Partitions.end()) {
@@ -9939,13 +9970,15 @@ CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
     step->req_node_res_view.GetGresMap() =
         FromGrpcGresMap(step->StepToCtld().gres_per_node());
   }
-  auto gres_result = ValidateGresRequest_(
-      &step->req_node_res_view.GetGresMap(), step->node_num);
+  auto gres_result = ValidateGresRequest_(step->req_node_res_view.GetGresMap(),
+                                          step->node_num, is_recovery);
   if (!gres_result) {
     CRANE_ERROR("Invalid GRES request for step #{}.{}: {}", step->job_id,
                 step->StepId(), gres_result.error().description());
     return std::unexpected(gres_result.error().code());
   }
+  if (!is_recovery && step->StepToCtld().has_gres_per_node())
+    CanonicalizeGresRequest_(step->MutableStepToCtld()->mutable_gres_per_node());
 
   // The parent Pod configuration first becomes available during submission
   // here. Apply the inherited identity before scheduling or node

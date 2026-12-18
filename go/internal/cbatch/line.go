@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	"github.com/spf13/pflag"
 )
 
 type LineProcessor interface {
@@ -49,16 +50,56 @@ func (c *cLineProcessor) Process(line string, sh *[]string, args *[]CbatchArg) e
 	}
 	for i := 0; i < len(words); i++ {
 		name, value, assigned := strings.Cut(words[i], "=")
-		if !strings.HasPrefix(name, "-") {
-			return fmt.Errorf("invalid directive %q", words[i])
+		// A short option's remaining bytes are its attached argument, not
+		// part of its name. Strip an optional '=' just as for long options.
+		if strings.HasPrefix(words[i], "-") && !strings.HasPrefix(words[i], "--") && len(words[i]) > 2 {
+			name = words[i][:2]
+			value = strings.TrimPrefix(words[i][2:], "=")
+			assigned = true
 		}
-		if !assigned && i+1 < len(words) && !strings.HasPrefix(words[i+1], "-") {
-			i++
-			value = words[i]
+		flag, err := directiveFlag(name)
+		if err != nil {
+			return err
+		}
+		if !assigned {
+			value = flag.NoOptDefVal
+			if flag.NoOptDefVal == "" {
+				if i+1 == len(words) {
+					return fmt.Errorf("%s requires an argument", name)
+				}
+				i++
+				value = words[i]
+			} else if i+1 < len(words) && !strings.HasPrefix(words[i+1], "-") {
+				// Retain the existing detached boolean value syntax.
+				i++
+				value = words[i]
+			}
 		}
 		*args = append(*args, CbatchArg{name: name, val: value})
 	}
 	return nil
+}
+
+// Both directive dialects use the CLI's option names and argument arity.
+func directiveFlag(name string) (*pflag.Flag, error) {
+	var flag *pflag.Flag
+	if strings.HasPrefix(name, "--") {
+		flag = RootCmd.Flags().Lookup(name[2:])
+		if flag == nil {
+			flag = RootCmd.PersistentFlags().Lookup(name[2:])
+		}
+	} else if len(name) == 2 && name[0] == '-' {
+		flag = RootCmd.Flags().ShorthandLookup(name[1:])
+		if flag == nil {
+			flag = RootCmd.PersistentFlags().ShorthandLookup(name[1:])
+		}
+	} else {
+		return nil, fmt.Errorf("invalid directive %q", name)
+	}
+	if flag == nil {
+		return nil, fmt.Errorf("unrecognized directive %q", name)
+	}
+	return flag, nil
 }
 
 const directiveSpace = " \t\r\v\f"
@@ -75,21 +116,9 @@ func processNativeDirective(line string, args *[]CbatchArg) error {
 		}
 		name := line[:end]
 		line = line[end:]
-		flag := RootCmd.Flags().Lookup(strings.TrimPrefix(name, "--"))
-		if strings.HasPrefix(name, "--") {
-			if flag == nil {
-				flag = RootCmd.PersistentFlags().Lookup(name[2:])
-			}
-		} else if len(name) == 2 && name[0] == '-' {
-			flag = RootCmd.Flags().ShorthandLookup(name[1:])
-			if flag == nil {
-				flag = RootCmd.PersistentFlags().ShorthandLookup(name[1:])
-			}
-		} else {
-			return fmt.Errorf("invalid directive %q", name)
-		}
-		if flag == nil {
-			return fmt.Errorf("unrecognized directive %q", name)
+		flag, err := directiveFlag(name)
+		if err != nil {
+			return err
 		}
 
 		value := flag.NoOptDefVal

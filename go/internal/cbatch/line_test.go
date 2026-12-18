@@ -74,6 +74,31 @@ func TestCLineProcessorNativeErrors(t *testing.T) {
 	}
 }
 
+func TestCLineProcessorCompatibleErrors(t *testing.T) {
+	for _, tc := range []struct {
+		line, want string
+	}{
+		{"#SBATCH --output", "--output requires an argument"},
+		{"#SBATCH -N", "-N requires an argument"},
+		{"#SBATCH --hold -o", "-o requires an argument"},
+		{"#SBATCH --output # comment", "--output requires an argument"},
+		{"#SBATCH --no-such-option=value", "unrecognized directive"},
+		{"#SBATCH -?value", "unrecognized directive"},
+		{"#SBATCH stray", "invalid directive"},
+		{"#SBATCH -N2 stray", "invalid directive"},
+		{`#SBATCH -J "unfinished`, "Unmatched"},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			var args []CbatchArg
+			var shell []string
+			err := (&cLineProcessor{}).Process(tc.line, &shell, &args)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestCLineProcessorCompatibleLexing(t *testing.T) {
 	for _, tc := range []struct {
 		line string
@@ -83,6 +108,20 @@ func TestCLineProcessorCompatibleLexing(t *testing.T) {
 		{`#SBATCH --output 'job#1.out' -J "two words"`, []CbatchArg{{"--output", "job#1.out"}, {"-J", "two words"}}},
 		{`#SBATCH --output C:\work\result.out`, []CbatchArg{{"--output", "C:workresult.out"}}},
 		{`#SBATCH --extra-attr '{"key":"value"}'`, []CbatchArg{{"--extra-attr", `{"key":"value"}`}}},
+		{`#SBATCH`, nil},
+		{`#SBATCH # comment`, nil},
+		{`#SBATCH -N2 -Jname -o-output`, []CbatchArg{{"-N", "2"}, {"-J", "name"}, {"-o", "-output"}}},
+		{`#SBATCH -N 2 -J name -o output`, []CbatchArg{{"-N", "2"}, {"-J", "name"}, {"-o", "output"}}},
+		{`#SBATCH -N=2 -J="two words" --output=-result.log`, []CbatchArg{{"-N", "2"}, {"-J", "two words"}, {"--output", "-result.log"}}},
+		{`#SBATCH --output "-result.log" -J -foo`, []CbatchArg{{"--output", "-result.log"}, {"-J", "-foo"}}},
+		{`#SBATCH --output --hold`, []CbatchArg{{"--output", "--hold"}}},
+		{`#SBATCH -N-2 -c -1 --nodes=-3`, []CbatchArg{{"-N", "-2"}, {"-c", "-1"}, {"--nodes", "-3"}}},
+		{`#SBATCH --output= -J "" -o=`, []CbatchArg{{"--output", ""}, {"-J", ""}, {"-o", ""}}},
+		{`#SBATCH --exclusive -H --get-user-env --pod-userns`, []CbatchArg{{"--exclusive", "true"}, {"-H", "true"}, {"--get-user-env", "true"}, {"--pod-userns", "true"}}},
+		{`#SBATCH --exclusive=false -H=false --get-user-env false --pod-userns=true`, []CbatchArg{{"--exclusive", "false"}, {"-H", "false"}, {"--get-user-env", "false"}, {"--pod-userns", "true"}}},
+		{`#SBATCH -Hfalse --hold false`, []CbatchArg{{"-H", "false"}, {"--hold", "false"}}},
+		{`#SBATCH --exclusive= --hold`, []CbatchArg{{"--exclusive", ""}, {"--hold", "true"}}},
+		{`#SBATCH --extra-attr {"key":"value"}`, []CbatchArg{{"--extra-attr", `{key:value}`}}},
 	} {
 		t.Run(tc.line, func(t *testing.T) {
 			var args []CbatchArg

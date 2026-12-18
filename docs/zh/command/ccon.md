@@ -93,7 +93,7 @@ ccon [Crane 选项] run [Run 选项] IMAGE [COMMAND] [ARG...]
 
 **--gres=&lt;list&gt;**
 
-:   每个节点所需的通用资源，例如 `gpu:a100:1` 或 `gpu:1`；省略数量时为 1。COMMON 步骤未指定时继承父作业请求，显式 `none` 或全零请求不继承；空字符串不是 `none`。详见 [GRES 请求与继承](../reference/job_steps.md#gres-请求与继承)。
+:   每个节点所需的通用资源，例如 `gpu:a100:1` 或 `gpu:1`；省略数量时为 1。COMMON 步骤未指定时继承父作业请求，显式 `none` 或全零请求不继承；空字符串不是 `none`。详见 [GRES 请求与继承](../reference/job_steps.md#gres)。
 
 **-p, --partition=&lt;partition&gt;**
 

@@ -64,8 +64,8 @@ CraneSched区分三种类型的作业步:
 
 新提交的 COMMON 步骤（非 external-launcher 模式）的继承规则：
 
-- 未指定 GRES：继承父作业的 GRES 请求。
-- 显式 `none` 或全零请求：不继承 GRES。
+- 所有 GRES 请求来源均未指定：继承父作业的 GRES 请求。对于 `crun`，这要求未设置 `--gres`、`--gpus-per-node`、`SLURM_GRES` 和 `SLURM_GPUS_PER_NODE`。
+- 各来源选值与资源合并后的请求显式为空（例如 `none` 或全零 GRES，且没有 GPU alias 请求）：不继承 GRES。
 - 显式非空请求：只使用指定的资源，不补齐父作业的其他 GRES；请求仍须满足父分配约束。
 
 控制器恢复已有步骤时保留已存储的请求和实际分配，不重新应用提交时的默认继承规则。
@@ -85,7 +85,7 @@ CraneSched区分三种类型的作业步:
 
 原生指令中，需要参数的选项允许值以 `-` 开头，例如 `--output -result.log`；值内部的 `#` 保留为字面字符，例如 `--output=job#1.out`。独立的 `#` 注释起始符后不再解析选项。`--extra-attr` 支持裸 JSON 对象或外层引号包裹的 JSON，例如 `--extra-attr {"key":"value"}`。
 
-`--gpus-per-node` 可以与非 GPU GRES 合并，但不能重复指定 GPU。
+`cbatch`、`calloc` 和 `crun` 的 `--gpus-per-node` 可以与 FPGA 等其他可用的非 GPU GRES 合并，但不能与 `--gres` 重复指定 GPU，也不能与正数量的 `shard` 请求组合。`ccon` 不支持 `--gpus-per-node`，请使用 `--gres`。
 
 ### 兼容入口
 

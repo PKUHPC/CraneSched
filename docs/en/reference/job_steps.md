@@ -64,8 +64,8 @@ Within one list, the last nonzero count for each resource/type takes effect; zer
 
 For newly submitted COMMON steps not using external-launcher mode:
 
-- Omitted GRES: inherit the parent job's GRES request.
-- Explicit `none` or an all-zero request: do not inherit GRES.
+- All GRES request sources omitted: inherit the parent job's GRES request. For `crun`, this requires `--gres`, `--gpus-per-node`, `SLURM_GRES`, and `SLURM_GPUS_PER_NODE` to be unset.
+- An explicitly empty request after source selection and resource merging (for example, `none` or all-zero GRES with no GPU alias request): do not inherit GRES.
 - Explicit nonempty request: use only the specified resources, without adding other GRES from the parent job. The request must still fit within the parent allocation.
 
 When recovering existing steps, the controller preserves the stored requests and actual allocations instead of reapplying submission-time default inheritance.
@@ -85,7 +85,7 @@ Specify resources with `--gres` in `cbatch`, `calloc`, `crun`, or `ccon`. The na
 
 In native directives, options requiring an argument accept values starting with `-`, such as `--output -result.log`. A `#` inside a value is preserved literally, as in `--output=job#1.out`; options after a separate `#` comment introducer are not parsed. `--extra-attr` accepts a bare JSON object or JSON wrapped in outer quotes, for example `--extra-attr {"key":"value"}`.
 
-`--gpus-per-node` can be combined with non-GPU GRES, but GPU requests cannot be specified twice.
+In `cbatch`, `calloc`, and `crun`, `--gpus-per-node` can be combined with other available non-GPU GRES such as FPGAs, but not with a GPU request in `--gres` or a positive `shard` request. `ccon` does not support `--gpus-per-node`; use `--gres` instead.
 
 ### Compatibility Entry Points
 
