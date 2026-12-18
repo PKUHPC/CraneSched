@@ -19,8 +19,11 @@
 package cbatch
 
 import (
-	"errors"
+	"encoding/json"
+	"fmt"
 	"strings"
+
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 )
 
 type LineProcessor interface {
@@ -32,20 +35,133 @@ type cLineProcessor struct {
 }
 
 func (c *cLineProcessor) Process(line string, sh *[]string, args *[]CbatchArg) error {
-	split := strings.Fields(line)
-	if len(split) == 3 {
-		*args = append(*args, CbatchArg{name: split[1], val: split[2]})
-	} else if len(split) == 2 {
-		parts := strings.SplitN(split[1], "=", 2)
-		if len(parts) > 1 {
-			*args = append(*args, CbatchArg{name: parts[0], val: parts[1]})
-		} else {
-			*args = append(*args, CbatchArg{name: parts[0]})
+	line = strings.TrimSpace(line)
+	if tail, ok := strings.CutPrefix(line, "#CBATCH"); ok {
+		return processNativeDirective(tail, args)
+	}
+	tail, ok := strings.CutPrefix(line, "#SBATCH")
+	if !ok {
+		return fmt.Errorf("invalid batch directive %q", line)
+	}
+	words, err := util.DirectiveWords(tail)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < len(words); i++ {
+		name, value, assigned := strings.Cut(words[i], "=")
+		if !strings.HasPrefix(name, "-") {
+			return fmt.Errorf("invalid directive %q", words[i])
 		}
-	} else {
-		return errors.New("fields out of bound")
+		if !assigned && i+1 < len(words) && !strings.HasPrefix(words[i+1], "-") {
+			i++
+			value = words[i]
+		}
+		*args = append(*args, CbatchArg{name: name, val: value})
 	}
 	return nil
+}
+
+const directiveSpace = " \t\r\v\f"
+
+func processNativeDirective(line string, args *[]CbatchArg) error {
+	for {
+		line = strings.TrimLeft(line, directiveSpace)
+		if line == "" || line[0] == '#' {
+			return nil
+		}
+		end := strings.IndexAny(line, directiveSpace+"=")
+		if end < 0 {
+			end = len(line)
+		}
+		name := line[:end]
+		line = line[end:]
+		flag := RootCmd.Flags().Lookup(strings.TrimPrefix(name, "--"))
+		if strings.HasPrefix(name, "--") {
+			if flag == nil {
+				flag = RootCmd.PersistentFlags().Lookup(name[2:])
+			}
+		} else if len(name) == 2 && name[0] == '-' {
+			flag = RootCmd.Flags().ShorthandLookup(name[1:])
+			if flag == nil {
+				flag = RootCmd.PersistentFlags().ShorthandLookup(name[1:])
+			}
+		} else {
+			return fmt.Errorf("invalid directive %q", name)
+		}
+		if flag == nil {
+			return fmt.Errorf("unrecognized directive %q", name)
+		}
+
+		value := flag.NoOptDefVal
+		assigned := strings.HasPrefix(line, "=")
+		if assigned {
+			line = line[1:]
+		} else {
+			line = strings.TrimLeft(line, directiveSpace)
+		}
+		missing := line == "" || line[0] == '#'
+		if !assigned && flag.NoOptDefVal == "" && missing {
+			return fmt.Errorf("%s requires an argument", name)
+		}
+		// Required arguments consume the next word even when it starts with '-'.
+		// Keep accepting detached boolean values as well as --flag=false.
+		if assigned || flag.NoOptDefVal == "" || (!missing && line[0] != '-') {
+			var err error
+			value, line, err = nativeDirectiveValue(line, flag.Name == "extra-attr")
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+		*args = append(*args, CbatchArg{name: name, val: value})
+	}
+}
+
+func nativeDirectiveValue(line string, rawJSON bool) (string, string, error) {
+	// Bare JSON is data, not shell quoting: retain its quotes and escapes.
+	if rawJSON && len(line) > 0 && (line[0] == '{' || line[0] == '[') {
+		decoder := json.NewDecoder(strings.NewReader(line))
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return "", "", fmt.Errorf("invalid JSON: %w", err)
+		}
+		end := int(decoder.InputOffset())
+		if end < len(line) && !strings.ContainsRune(directiveSpace, rune(line[end])) {
+			return "", "", fmt.Errorf("expected whitespace after JSON")
+		}
+		return line[:end], line[end:], nil
+	}
+
+	var value strings.Builder
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if quote == 0 && strings.ContainsRune(directiveSpace, rune(ch)) {
+			return value.String(), line[i:], nil
+		}
+		if ch == '\\' && quote != '\'' && i+1 < len(line) {
+			next := line[i+1]
+			if next == '\\' || next == '"' || (quote == 0 && (next == '\'' || next == '#' || strings.ContainsRune(directiveSpace, rune(next)))) {
+				value.WriteByte(next)
+				i++
+				continue
+			}
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			} else {
+				value.WriteByte(ch)
+			}
+		} else if ch == '\'' || ch == '"' {
+			quote = ch
+		} else {
+			value.WriteByte(ch)
+		}
+	}
+	if quote != 0 {
+		return "", "", fmt.Errorf("unmatched %c quote", quote)
+	}
+	return value.String(), "", nil
 }
 
 // for sh commands

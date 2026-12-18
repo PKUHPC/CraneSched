@@ -91,7 +91,7 @@ nodes个任务，或ntasks个任务，以较小者为准。默认值：1。
 **--gres=&lt;list&gt;**
 
 :   **适用于：** `作业`, `作业步`  
-指定每个任务所需的通用资源。格式："gpu:type:number"（如"gpu:a100:1"）或"gpu:number"（如"gpu:1"）。
+指定每个节点所需的通用资源，例如 `gpu:a100:1` 或 `gpu:1`；省略数量时为 1。COMMON 步骤（非 external-launcher 模式）未指定时继承父作业请求，显式 `none` 或全零请求不继承。详见 [GRES 请求与继承](../reference/job_steps.md#gres-请求与继承)。
 
 **-w, --nodelist=&lt;host1,host2,...&gt;**
 

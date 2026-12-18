@@ -223,7 +223,7 @@ func runExecute(cmd *cobra.Command, args []string) error {
 }
 
 // applyResourceOptions applies resource options to the job
-func applyResourceOptions(f *Flags, job *protos.JobToCtld) error {
+func applyResourceOptions(cmd *cobra.Command, f *Flags, job *protos.JobToCtld) error {
 	// Check mutally exclusive flags
 	if f.Run.Cpus > 0 && f.Crane.CpusPerTask > 0 {
 		return fmt.Errorf("--cpus and --cpus-per-task are mutually exclusive")
@@ -276,7 +276,7 @@ func applyResourceOptions(f *Flags, job *protos.JobToCtld) error {
 		return fmt.Errorf("--gpus is not supported. Please use --gres instead with format like 'gpu:1' or 'gpu:a100:2'")
 	}
 
-	if gresSpec != "" {
+	if gresSpec != "" || flagChanged(cmd, "gres") {
 		gresMap, err := util.ParseGres(gresSpec)
 		if err != nil {
 			return fmt.Errorf("invalid gres specification '%s': %v", gresSpec, err)
@@ -331,7 +331,7 @@ func applyStepResourceOptions(cmd *cobra.Command, f *Flags, step *protos.StepToC
 		if gresSpec == "" {
 			gresSpec = f.Run.Gpus
 		}
-		if gresSpec != "" {
+		if gresSpec != "" || flagChanged(cmd, "gres") {
 			if f.Run.Gpus != "" && f.Crane.Gres == "" {
 				return fmt.Errorf("--gpus is not supported. Please use --gres instead with format like 'gpu:1' or 'gpu:a100:2'")
 			}
@@ -683,7 +683,7 @@ func buildContainerJob(cmd *cobra.Command, f *Flags, image string, command []str
 		Env:           make(map[string]string),
 	}
 
-	if err := applyResourceOptions(f, job); err != nil {
+	if err := applyResourceOptions(cmd, f, job); err != nil {
 		return nil, fmt.Errorf("failed to apply resource options: %v", err)
 	}
 

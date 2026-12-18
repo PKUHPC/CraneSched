@@ -1649,6 +1649,44 @@ func parseCpuBinding(value string) (*protos.CpuBinding, error) {
 	return binding, nil
 }
 
+func gresRequestFromCommand(cmd *cobra.Command) (*protos.GresMap, error) {
+	// These options change resource placement or quotas and must not silently
+	// become forwarded environment variables when crun cannot support them.
+	for _, name := range []string{"SLURM_GPUS", "SLURM_GPUS_PER_TASK", "SLURM_GPUS_PER_SOCKET", "SLURM_GRES_FLAGS", "SLURM_MEM_PER_GPU", "SLURM_CPUS_PER_GPU"} {
+		if value, ok := os.LookupEnv(name); ok && value != "" {
+			return nil, fmt.Errorf("unsupported resource option environment %s", name)
+		}
+	}
+
+	gresValue, hasGres := os.LookupEnv("SLURM_GRES")
+	if cmd.Flags().Changed("gres") {
+		gresValue, _ = cmd.Flags().GetString("gres")
+		hasGres = true
+	}
+	gpuValue, hasGPU := os.LookupEnv("SLURM_GPUS_PER_NODE")
+	if cmd.Flags().Changed("gpus-per-node") {
+		gpuValue, _ = cmd.Flags().GetString("gpus-per-node")
+		hasGPU = true
+	}
+
+	var gres *protos.GresMap
+	if hasGres {
+		var err error
+		gres, err = util.ParseGres(gresValue)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --gres: %w", err)
+		}
+	}
+	if hasGPU {
+		gpu, err := util.ParseGpusPerNodeStr(gpuValue)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --gpus-per-node: %w", err)
+		}
+		return util.MergeGPURequest(gres, gpu)
+	}
+	return gres, nil
+}
+
 func MainCrun(cmd *cobra.Command, args []string) error {
 	util.InitDiagLogger(FlagDebugLevel)
 
@@ -1856,20 +1894,14 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 			step.MemPerCpu = &memInBytePerCpu
 		}
 	}
-	setGresGpusFlag := false
-	if FlagGres != "" {
-		gresMap, err := util.ParseGres(FlagGres)
-		if err != nil {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --gres value '%s'.", FlagGres))
-		}
-		if jobMode {
-			job.GresPerNode = gresMap
-			if _, exist := gresMap.NameGresMap[util.GresGpuName]; exist {
-				setGresGpusFlag = true
-			}
-		} else {
-			step.GresPerNode = gresMap
-		}
+	gresRequest, gresErr := gresRequestFromCommand(cmd)
+	if gresErr != nil {
+		return util.NewCraneErr(util.ErrorCmdArg, gresErr.Error())
+	}
+	if jobMode {
+		job.GresPerNode = gresRequest
+	} else {
+		step.GresPerNode = gresRequest
 	}
 	if FlagPartition != "" {
 		if jobMode {
@@ -1999,31 +2031,6 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		job.LicensesCount = licCount
 		job.IsLicensesOr = isLicenseOr
 	}
-	if FlagGpusPerNode != "" {
-		if setGresGpusFlag {
-			return &util.CraneError{
-				Code:    util.ErrorCmdArg,
-				Message: "Cannot specify both --gres gpus and --gpus-per-node flags simultaneously",
-			}
-		}
-		gpuDeviceMap, err := util.ParseGpusPerNodeStr(FlagGpusPerNode)
-		if err != nil {
-			return &util.CraneError{
-				Code:    util.ErrorCmdArg,
-				Message: fmt.Sprintf("Invalid argument: invalid --gpus-per-node: %s", err),
-			}
-
-		}
-		if jobMode {
-			job.GresPerNode = gpuDeviceMap
-		} else {
-			if len(gpuDeviceMap.NameGresMap) != 0 {
-				step.GresPerNode = gpuDeviceMap
-			}
-		}
-
-	}
-
 	if FlagDeadlineTime != "" {
 		deadlineTime, err := util.ParseTime(FlagDeadlineTime)
 		if err != nil {

@@ -24,7 +24,7 @@ Sending `SIGTERM` or `SIGHUP` to calloc stops the local shell and releases the a
 - **-c, --cpus-per-task float**: Number of CPU cores per task (default: 1)
 - **--ntasks-per-node uint32**: Number of tasks per node (default: 1)
 - **--mem string**: Maximum memory per node. Supports GB (G, g), MB (M, m), KB (K, k), and Bytes (B), default unit is MB
-- **--gres string**: Generic resources required per task, format: `gpu:a100:1` or `gpu:1`
+- **--gres string**: Generic resources required per node, such as `gpu:a100:1` or `gpu:1`. The count defaults to 1 when omitted; `none` explicitly requests no resources. See [GRES Requests and Inheritance](../reference/job_steps.md#gres-requests-and-inheritance).
 - **--L, --licenses**: The licenses that the job requires to use, format: `lic1:2,lic2:4` or `lic1:2|lic2:4`
 
 
@@ -93,7 +93,7 @@ Flags:
       --extra-attr string        Extra attributes of the job (in JSON format)
       --get-user-env             Load login environment variables of the user
       --gpus-per-node string     Gpus required per node, format: [type:]<number>[,[type:]<number>...]. eg: "4" or "a100:1,volta:1"
-      --gres string              Gres required per task,format: "gpu:a100:1" or "gpu:1"
+      --gres string              Gres required per node,format: "gpu:a100:1" or "gpu:1"
   -h, --help                     help for calloc
   -H, --hold                     Hold the job until it is released
   -J, --job-name string          Name of job

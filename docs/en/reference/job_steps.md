@@ -45,6 +45,60 @@ CraneSched distinguishes between three types of steps:
 
 ---
 
+## GRES Requests and Inheritance
+
+`--gres` specifies generic resources **per node**, with the same syntax for jobs and COMMON steps. For example, `-N 2 --gres=gpu:1` requests one GPU on each of two nodes, for a total of two. It does not request one GPU for the entire job, nor does it multiply the request by the number of tasks on each node.
+
+| Example | Meaning |
+|---------|---------|
+| `gpu`, `gpu:1` | One GPU per node, with no type constraint |
+| `gpu:a100`, `gpu:a100:1` | One a100 GPU per node |
+| `gpu:2080ti` | One 2080ti GPU per node; type names may start with digits |
+| `gpu:a100:2,fpga:1` | Two a100 GPUs and one FPGA per node |
+| `none` | Explicitly request no GRES |
+| `gpu:0` | Explicitly request zero; zero does not restore default inheritance |
+
+Counts support case-insensitive `K/M/G/T/P` suffixes: `K` and `KiB` multiply by 1024, while `KB` multiplies by 1000; the other suffixes follow the same convention. These suffixes represent **resource counts**, not device memory. Negative counts, fractions, empty fields, and integer overflow are rejected. Typed and untyped requests for the same resource cannot be mixed.
+
+Within one list, the last nonzero count for each resource/type takes effect; zero entries do not clear an earlier nonzero entry. For example, `gpu:4,gpu:2` requests 2, while `gpu:4,gpu:0` still requests 4. The total is checked for overflow after the final count for each type has been determined; every individual input count must still be valid. Repeated types in `--gpus-per-node` also contribute only their final counts to the total.
+
+For newly submitted COMMON steps not using external-launcher mode:
+
+- Omitted GRES: inherit the parent job's GRES request.
+- Explicit `none` or an all-zero request: do not inherit GRES.
+- Explicit nonempty request: use only the specified resources, without adding other GRES from the parent job. The request must still fit within the parent allocation.
+
+When recovering existing steps, the controller preserves the stored requests and actual allocations instead of reapplying submission-time default inheritance.
+
+### Native Usage
+
+Specify resources with `--gres` in `cbatch`, `calloc`, `crun`, or `ccon`. The native script directive for `cbatch` is `#CBATCH`:
+
+```bash
+#!/bin/bash
+#CBATCH --gres=gpu:a100:2
+#CBATCH --nodes=1
+./my_program
+```
+
+`#CBATCH` directives start at the beginning of a line and support quoting and multiple options on one line. All directives must appear at the beginning of the script: after the first nonempty, non-comment command, subsequent directives are no longer parsed and are retained only as comments. Blank lines, comments, and the shebang do not end the directive section. Within that section, the last occurrence of the same GRES option takes effect, and command-line arguments override the corresponding GRES script options.
+
+In native directives, options requiring an argument accept values starting with `-`, such as `--output -result.log`. A `#` inside a value is preserved literally, as in `--output=job#1.out`; options after a separate `#` comment introducer are not parsed. `--extra-attr` accepts a bare JSON object or JSON wrapped in outer quotes, for example `--extra-attr {"key":"value"}`.
+
+`--gpus-per-node` can be combined with non-GPU GRES, but GPU requests cannot be specified twice.
+
+### Compatibility Entry Points
+
+The following compatibility environment variables can supply GRES option defaults:
+
+| Command | Compatibility Environment Variables |
+|---------|-------------------------------------|
+| `cbatch` | `SBATCH_GRES`, `SBATCH_GPUS_PER_NODE` |
+| `calloc` | `SALLOC_GRES`, `SALLOC_GPUS_PER_NODE` |
+| `crun` | `SLURM_GRES`, `SLURM_GPUS_PER_NODE` |
+
+For each option, `cbatch` selects the final value in order of precedence: command line, compatibility environment variable, then script. For `calloc` and `crun`, command-line values take precedence over their respective compatibility environment variables. Parsing occurs after selection; overridden resource values are not validated. `ccon` uses explicit arguments and does not automatically read these compatibility variables. Each command reads only its corresponding resource environment-variable prefix shown above. Unsupported GPU resource environment options cause an explicit error rather than being silently ignored.
+
 ## External Launcher Steps
 
 Within an existing allocation, `crun --external-launcher` creates a COMMON step for an MPI launcher such as Hydra. This is an execution mode, not a fourth step type.

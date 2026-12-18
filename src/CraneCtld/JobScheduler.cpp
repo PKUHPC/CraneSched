@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <numeric>
 
@@ -49,6 +50,51 @@ namespace Ctld {
 using namespace std::chrono_literals;
 
 namespace {
+
+// GRES totals include the specified types; any excess is an untyped request.
+// Validate before ResourceView multiplication, whose arithmetic is unchecked.
+CraneExpectedRich<void> ValidateGresRequest_(GresMap* gres,
+                                            uint32_t node_count) {
+  constexpr auto max_count = std::numeric_limits<uint64_t>::max();
+  for (const auto& [name, count] : *gres) {
+    if (name == "shard" &&
+        (count.total != 0 ||
+         std::ranges::any_of(count.specified, [](const auto& entry) {
+           return entry.second != 0;
+         }))) {
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_INVALID_RESOURCE,
+          "GRES 'shard' execution is not supported"));
+    }
+    uint64_t typed_total = 0;
+    for (const auto& [type, value] : count.specified) {
+      if (value > max_count - typed_total) {
+        return std::unexpected(FormatRichErr(
+            CraneErrCode::ERR_INVALID_RESOURCE,
+            "GRES '{}' specified type counts overflow uint64", name));
+      }
+      typed_total += value;
+    }
+    if (typed_total > count.total) {
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_INVALID_RESOURCE,
+          "GRES '{}' total is smaller than its specified type counts", name));
+    }
+    if (node_count != 0 && count.total > max_count / node_count) {
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_INVALID_RESOURCE,
+          "GRES '{}' per-node count multiplied by {} nodes overflows uint64",
+          name, node_count));
+    }
+  }
+  // Zero requests need no configured device, including a zero shard request.
+  for (auto& [name, count] : *gres)
+    std::erase_if(count.specified,
+                  [](const auto& entry) { return entry.second == 0; });
+  std::erase_if(*gres,
+                [](const auto& entry) { return entry.second.total == 0; });
+  return {};
+}
 
 bool ViolatesContainerStepTaskLimit_(const StepInCtld& step) {
   return step.StepToCtld().ntasks_per_node() > 1 ||
@@ -9107,6 +9153,10 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
   job->MutableJobToCtld()->set_node_num_min(job->node_num_min);
   job->MutableJobToCtld()->set_node_num_max(job->node_num_max);
 
+  auto gres_result = ValidateGresRequest_(
+      &job->req_node_res_view.GetGresMap(), job->node_num_max);
+  if (!gres_result) return gres_result;
+
   auto part_it = g_config.Partitions.find(job->partition_id);
   if (part_it == g_config.Partitions.end()) {
     CRANE_ERROR("Failed to call AcquireJobAttributes: no such partition {}",
@@ -9879,6 +9929,24 @@ bool JobScheduler::RecoverJobSteps(
 
 CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
                                                         bool is_recovery) {
+  // Only fresh submissions inherit omitted GRES. Recovery must preserve the
+  // persisted request, including absence in legacy records.
+  // A nonempty override replaces the whole parent GRES request, not just names.
+  if (!is_recovery && !step->StepToCtld().has_gres_per_node() &&
+      step->job->JobToCtld().has_gres_per_node()) {
+    *step->MutableStepToCtld()->mutable_gres_per_node() =
+        step->job->JobToCtld().gres_per_node();
+    step->req_node_res_view.GetGresMap() =
+        FromGrpcGresMap(step->StepToCtld().gres_per_node());
+  }
+  auto gres_result = ValidateGresRequest_(
+      &step->req_node_res_view.GetGresMap(), step->node_num);
+  if (!gres_result) {
+    CRANE_ERROR("Invalid GRES request for step #{}.{}: {}", step->job_id,
+                step->StepId(), gres_result.error().description());
+    return std::unexpected(gres_result.error().code());
+  }
+
   // The parent Pod configuration first becomes available during submission
   // here. Apply the inherited identity before scheduling or node
   // reconciliation.

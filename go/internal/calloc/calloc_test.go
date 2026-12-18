@@ -17,6 +17,7 @@ import (
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 type allocationServer struct {
@@ -163,6 +164,91 @@ func TestAllocationShellCleanup(t *testing.T) {
 				if err != nil || string(data) != "42" {
 					t.Fatalf("shell did not execute with allocation environment: %q, %v", data, err)
 				}
+			}
+		})
+	}
+}
+
+func TestCallocGresSources(t *testing.T) {
+	// Fresh commands keep repeated-option state and values out of RootCmd and
+	// the package globals. Restore the process environment after every case.
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, suffix := range []string{"GRES", "GPUS_PER_NODE", "GPUS", "GPUS_PER_TASK", "GPUS_PER_SOCKET", "GRES_FLAGS", "MEM_PER_GPU", "CPUS_PER_GPU"} {
+			name := "SALLOC_" + suffix
+			t.Setenv(name, "")
+			if err := os.Unsetenv(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	fpgaGPU := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"fpga": {Total: 2},
+		"gpu":  {Total: 3, Specified: map[string]uint64{"2080ti": 3}},
+	}}
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+		want *protos.GresMap
+		err  string
+	}{
+		{name: "omitted"},
+		{name: "environment", env: map[string]string{"SALLOC_GRES": "fpga:2", "SALLOC_GPUS_PER_NODE": "2080ti:3"}, want: fpgaGPU},
+		{name: "last-cli-gres", args: []string{"--gres=shard:9", "--gres", "none"}, env: map[string]string{"SALLOC_GRES": "invalid::"}, want: &protos.GresMap{}},
+		{name: "last-cli-gpu", args: []string{"--gpus-per-node=invalid", "--gpus-per-node=2080ti:3"}, env: map[string]string{"SALLOC_GRES": "fpga:2", "SALLOC_GPUS_PER_NODE": "invalid"}, want: fpgaGPU},
+		{name: "cli-gres-env-gpu", args: []string{"--gres=fpga:2"}, env: map[string]string{"SALLOC_GRES": "gpu:1", "SALLOC_GPUS_PER_NODE": "2080ti:3"}, want: fpgaGPU},
+		{name: "cli-none", args: []string{"--gres=none"}, want: &protos.GresMap{}},
+		{name: "env-none", env: map[string]string{"SALLOC_GRES": "none"}, want: &protos.GresMap{}},
+		{name: "cli-zero", args: []string{"--gres=gpu:0"}, want: &protos.GresMap{}},
+		{name: "env-zero", env: map[string]string{"SALLOC_GRES": "gpu:0"}, want: &protos.GresMap{}},
+		{name: "empty-cli-gres", args: []string{"--gres="}, env: map[string]string{"SALLOC_GRES": "fpga:2"}, err: "invalid --gres:"},
+		{name: "empty-cli-gpu", args: []string{"--gpus-per-node="}, env: map[string]string{"SALLOC_GPUS_PER_NODE": "2080ti:3"}, err: "invalid --gpus-per-node:"},
+		{name: "empty-env-gres", env: map[string]string{"SALLOC_GRES": ""}, err: "invalid --gres:"},
+		{name: "empty-env-gpu", env: map[string]string{"SALLOC_GPUS_PER_NODE": ""}, err: "invalid --gpus-per-node:"},
+		{name: "cli-over-empty-env", args: []string{"--gres=fpga:2", "--gpus-per-node=2080ti:3"}, env: map[string]string{"SALLOC_GRES": "", "SALLOC_GPUS_PER_NODE": ""}, want: fpgaGPU},
+		{name: "duplicate-gpu", args: []string{"--gres=gpu:1"}, env: map[string]string{"SALLOC_GPUS_PER_NODE": "2080ti:3"}, err: "GPU requested both through --gres and a GPU option"},
+		{name: "shard-conflict", args: []string{"--gpus-per-node=2080ti:3"}, env: map[string]string{"SALLOC_GRES": "shard:1"}, err: "gpu and shard cannot be requested together"},
+		{name: "unrelated-prefixes", env: map[string]string{"SBATCH_GRES": "invalid::", "SBATCH_GPUS_PER_NODE": "invalid", "SBATCH_GPUS": "1", "SLURM_GRES": "invalid::", "SLURM_GPUS_PER_NODE": "invalid", "SLURM_GPUS": "1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+			cmd := &cobra.Command{}
+			cmd.Flags().String("gres", "", "")
+			cmd.Flags().String("gpus-per-node", "", "")
+			if err := cmd.ParseFlags(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			got, err := buildGresPerNode(cmd)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("resources=%v error=%v, want error containing %q", got, err, tc.err)
+				}
+				return
+			}
+			if err != nil || !proto.Equal(got, tc.want) {
+				t.Fatalf("resources=%v error=%v, want %v", got, err, tc.want)
+			}
+		})
+	}
+	for _, name := range []string{"SALLOC_GPUS", "SALLOC_GPUS_PER_TASK", "SALLOC_GPUS_PER_SOCKET", "SALLOC_GRES_FLAGS", "SALLOC_MEM_PER_GPU", "SALLOC_CPUS_PER_GPU"} {
+		t.Run(name, func(t *testing.T) {
+			clearEnv(t)
+			cmd := &cobra.Command{}
+			cmd.Flags().String("gres", "", "")
+			if err := cmd.ParseFlags([]string{"--gres=none"}); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(name, "1")
+			if got, err := buildGresPerNode(cmd); err == nil || err.Error() != "unsupported resource option environment "+name {
+				t.Fatalf("resources=%v error=%v, want unsupported environment error", got, err)
+			}
+			t.Setenv(name, "")
+			if got, err := buildGresPerNode(cmd); err != nil || got == nil || len(got.NameGresMap) != 0 {
+				t.Fatalf("empty unsupported environment: resources=%v error=%v", got, err)
 			}
 		})
 	}
