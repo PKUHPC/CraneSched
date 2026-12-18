@@ -2133,7 +2133,13 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
                       crane::grpc::ExceedTimeLimit, 325U, 1090);
   }
 
-  void ExerciseDeletedReservationRequeue() {
+  enum class ReservationChange {
+    AlreadyDeleted,
+    DeleteAfterCommit,
+    ReplaceAfterCommit
+  };
+
+  void ExerciseDeletedReservationRequeue(ReservationChange change) {
     auto& scheduler = *g_job_scheduler;
     auto old_meta = std::move(g_meta_container);
     g_meta_container = std::make_unique<CranedMetaContainer>();
@@ -2162,10 +2168,51 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     const auto db_id = job->JobDbId();
     const auto initial_identity = job->RuntimeAttr();
     g_account_meta_container->MallocMetaSubmitResource(*job, 1);
+    bool deleted = false;
+    if (change != ReservationChange::AlreadyDeleted) {
+      ResvMeta resv;
+      resv.name = request.reservation();
+      resv.creation_order = job->ReservationCreationOrder();
+      resv.rn_job_res_map.emplace(id, ResourceV3{});
+      g_meta_container->GetResvMetaMapExclusivePtr()->emplace(
+          request.reservation(), std::move(resv));
+
+      // Pending step cancellation runs after the successor is committed
+      // and before the scheduler publishes it in the pending map.
+      auto step = std::make_unique<CommonStepInCtld>();
+      step->job_id = id;
+      step->MutableStepToCtld()->set_job_id(id);
+      step->SetJobDbId(db_id);
+      step->type = crane::grpc::Interactive;
+      step->SetStepType(crane::grpc::COMMON);
+      step->SetStatus(crane::grpc::Pending);
+      step->ia_meta.emplace();
+      step->ia_meta->cb_step_completed = [](const auto&) {};
+      step->ia_meta->cb_step_cancel = [&](const auto&) {
+        crane::grpc::JobInEmbeddedDb successor;
+        ASSERT_TRUE(
+            g_embedded_db_client->FetchJobDataInDb(0, db_id, &successor));
+        ASSERT_EQ(successor.runtime_attr().requeue_count(), 1);
+        ASSERT_FALSE(successor.runtime_attr().held());
+        ASSERT_TRUE(
+            scheduler.DeleteResvMeta_(request.reservation()).has_value());
+        deleted = true;
+        if (change == ReservationChange::ReplaceAfterCommit) {
+          ResvMeta replacement;
+          replacement.name = request.reservation();
+          replacement.creation_order = 8;
+          g_meta_container->GetResvMetaMapExclusivePtr()->emplace(
+              request.reservation(), std::move(replacement));
+        }
+      };
+      ASSERT_TRUE(g_embedded_db_client->AppendSteps({step.get()}));
+      job->AddStep(std::move(step));
+    }
     ASSERT_NO_FATAL_FAILURE(RegisterConfiguringChild(std::move(job)));
 
     ASSERT_NO_FATAL_FAILURE(
         ReportChildTermination(id, crane::grpc::Failed, ExitCode::EC_EXEC_ERR));
+    ASSERT_EQ(deleted, change != ReservationChange::AlreadyDeleted);
 
     crane::grpc::RuntimeAttrOfJob archived_attr;
     ASSERT_NO_FATAL_FAILURE(ReadArchivedJob(initial_identity, &archived_attr));
@@ -2536,7 +2583,15 @@ TEST_F(ArrayRequeueCancellationTest,
   ExerciseFailedRequeue(true);
 }
 TEST_F(ArrayRequeueCancellationTest, RequeueHoldsDeletedReservationAtomically) {
-  ExerciseDeletedReservationRequeue();
+  ExerciseDeletedReservationRequeue(ReservationChange::AlreadyDeleted);
+}
+TEST_F(ArrayRequeueCancellationTest,
+       RequeueRechecksReservationDeletedAfterCommit) {
+  ExerciseDeletedReservationRequeue(ReservationChange::DeleteAfterCommit);
+}
+TEST_F(ArrayRequeueCancellationTest,
+       RequeueRejectsSameNameReservationAfterCommit) {
+  ExerciseDeletedReservationRequeue(ReservationChange::ReplaceAfterCommit);
 }
 TEST_F(ArrayRequeueCancellationTest,
        RestoreArrayChildrenRebuildsProgressAndRejectsOrphanRows) {

@@ -6632,6 +6632,11 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   std::vector<ArrayManager::FinalizedArrayParent> final_array_parents;
   final_array_parents.reserve(actual_size);
 
+  const auto reservation_deleted = [](const JobInCtld& job) {
+    if (job.reservation.empty()) return false;
+    auto resv = g_meta_container->GetResvMetaPtr(job.reservation);
+    return !resv || resv->creation_order != job.ReservationCreationOrder();
+  };
   std::vector<std::unique_ptr<JobInCtld>> requeued_owners;
   std::unique_lock persistence_guard(m_step_runtime_mtx_);
   {
@@ -6836,16 +6841,10 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     std::unordered_set<JobInCtld*> deleted_reservations;
     for (auto* job : requeuing) {
       archive(job);
-      bool reservation_deleted = false;
-      if (!job->reservation.empty()) {
-        auto resv = g_meta_container->GetResvMetaPtr(job->reservation);
-        reservation_deleted =
-            !resv || resv->creation_order != job->ReservationCreationOrder();
-      }
-      if (reservation_deleted) deleted_reservations.insert(job);
-      batch.successors.emplace(
-          job->JobDbId(),
-          job->RequeueSuccessor(submitted, reservation_deleted));
+      const bool deleted = reservation_deleted(*job);
+      if (deleted) deleted_reservations.insert(job);
+      batch.successors.emplace(job->JobDbId(),
+                               job->RequeueSuccessor(submitted, deleted));
     }
 
     // A partial configuration report cannot finish the step or alter its job.
@@ -7237,6 +7236,17 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     for (auto& owner : requeued_owners) {
       const auto id = owner->JobId();
+      // Reservation deletion can miss a committed successor during RPC fanout.
+      if (reservation_deleted(*owner)) {
+        owner->HoldForDeletedReservation();
+        if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+                0, owner->JobDbId(), owner->RuntimeAttr())) {
+          CRANE_ERROR(
+              "Failed to persist reservation deletion hold for requeued job "
+              "#{}",
+              id);
+        }
+      }
       m_pending_job_map_.emplace(id, std::move(owner));
     }
   }
