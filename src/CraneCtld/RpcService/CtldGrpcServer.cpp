@@ -162,7 +162,9 @@ grpc::Status CtldForInternalServiceImpl::StepStatusChange(
   g_job_scheduler->StepStatusChangeAsync(
       request->job_id(), request->step_id(), request->craned_id(),
       request->new_status(), request->exit_code(), request->reason(),
-      request->timestamp(), final_status, request->mpi_failure());
+      request->timestamp(), final_status, request->mpi_failure(),
+      /*clamp_to_expected_end=*/false, request->node_launch_fault(),
+      request->node_drain_reason());
   response->set_ok(true);
   return grpc::Status::OK;
 }
@@ -3393,6 +3395,34 @@ grpc::Status CraneCtldServiceImpl::SignUserCertificate(
   return grpc::Status::OK;
 }
 
+grpc::Status CraneCtldServiceImpl::ConfirmUserCertificate(
+    grpc::ServerContext* context,
+    const crane::grpc::ConfirmUserCertificateRequest* request,
+    crane::grpc::ConfirmUserCertificateResponse* response) {
+  if (!g_runtime_status.srv_ready.load(std::memory_order_acquire))
+    return grpc::Status{grpc::StatusCode::UNAVAILABLE,
+                        "CraneCtld Server is not ready"};
+  if (!g_config.ListenConf.TlsConfig.Enabled) {
+    response->set_ok(true);
+    return grpc::Status::OK;
+  }
+
+  auto serial = VerifyCertAndUID_(context, request->uid());
+  if (!serial) {
+    return grpc::Status{grpc::StatusCode::UNAUTHENTICATED, serial.error()};
+  }
+
+  auto result =
+      g_account_manager->ConfirmUserCertificate(request->uid(), serial.value());
+  if (!result) {
+    response->set_ok(false);
+    response->set_reason(result.error());
+  } else {
+    response->set_ok(true);
+  }
+  return grpc::Status::OK;
+}
+
 grpc::Status CraneCtldServiceImpl::AttachContainerStep(
     grpc::ServerContext* context,
     const crane::grpc::AttachContainerStepRequest* request,
@@ -3485,33 +3515,51 @@ grpc::Status CraneCtldServiceImpl::ExecInContainerStep(
   return grpc::Status::OK;
 }
 
-std::optional<std::string> CraneCtldServiceImpl::CheckCertAndUIDAllowed_(
+std::expected<std::string, std::string> CraneCtldServiceImpl::VerifyCertAndUID_(
     const grpc::ServerContext* context, uint32_t uid) {
-  if (!g_config.ListenConf.TlsConfig.Enabled) return std::nullopt;
-
   auto cert = context->auth_context()->FindPropertyValues("x509_pem_cert");
-  if (cert.empty()) return "Certificate is empty";
+  if (cert.empty()) return std::unexpected("Certificate is empty");
 
   std::string certificate = std::string(cert[0].data(), cert[0].size());
 
   auto result = util::ParseCertificate(certificate);
-  if (!result) return result.error();
+  if (!result) return std::unexpected(result.error());
 
   if (!g_vault_client->IsCertAllowed(result.value().second))
-    return "Certificate has expired";
+    return std::unexpected("Certificate has expired");
 
   std::vector<std::string> cn_parts = absl::StrSplit(result.value().first, '.');
-  if (cn_parts.empty() || cn_parts[0].empty()) return "Certificate is invalid";
+  if (cn_parts.empty() || cn_parts[0].empty())
+    return std::unexpected("Certificate is invalid");
 
   try {
     auto parsed_uid = static_cast<uint32_t>(std::stoul(cn_parts[0]));
-    if (parsed_uid != uid) return "Uid mismatch";
+    if (parsed_uid != uid) return std::unexpected("Uid mismatch");
   } catch (const std::invalid_argument&) {
-    return "Certificate contains an invalid UID";
+    return std::unexpected("Certificate contains an invalid UID");
   } catch (const std::out_of_range&) {
-    return "Certificate UID is out of range";
+    return std::unexpected("Certificate UID is out of range");
   } catch (const std::exception&) {
-    return "Parse uid unknown error";
+    return std::unexpected("Parse uid unknown error");
+  }
+
+  if (g_account_manager && g_account_manager->IsCertificatePendingRevocation(
+                               uid, result.value().second)) {
+    return std::unexpected("Certificate has been revoked");
+  }
+
+  return result.value().second;
+}
+
+std::optional<std::string> CraneCtldServiceImpl::CheckCertAndUIDAllowed_(
+    const grpc::ServerContext* context, uint32_t uid) {
+  if (!g_config.ListenConf.TlsConfig.Enabled) return std::nullopt;
+
+  auto serial = VerifyCertAndUID_(context, uid);
+  if (!serial) return serial.error();
+
+  if (g_account_manager) {
+    g_account_manager->ConfirmUserCertificateIfPending(uid, serial.value());
   }
 
   return std::nullopt;

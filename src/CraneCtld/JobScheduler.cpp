@@ -2379,14 +2379,8 @@ void JobScheduler::ScheduleThread_() {
                                           step_ids.steps().end());
             }
             thread_pool_mtx.Unlock();
-            for (const auto& [job_id, step_ids] :
-                 err->failed_job_step_ids_map()) {
-              for (const auto step_id : step_ids.steps()) {
-                StepCompletingAndStatusChangeAsync(
-                    job_id, step_id, craned_id, crane::grpc::JobStatus::Failed,
-                    ExitCode::EC_RPC_ERR, "AllocStepsRejected", now);
-              }
-            }
+            ReportAllocStepsRejected_(craned_id, *err, ExitCode::EC_RPC_ERR,
+                                      "AllocStepsRejected", now);
             CRANE_ERROR("AllocSteps for steps [{}] to {} failed by Craned.",
                         util::JobStepsToString(failed_steps), craned_id);
           }
@@ -2734,12 +2728,9 @@ void JobScheduler::StepScheduleThread_() {
                    err->failed_job_step_ids_map()) {
                 failed_steps[job_id].insert(step_ids.steps().begin(),
                                             step_ids.steps().end());
-                for (const auto step_id : step_ids.steps()) {
-                  StepCompletingAndStatusChangeAsync(
-                      job_id, step_id, craned_id,
-                      crane::grpc::JobStatus::Failed, 0, "AllocRejected", now);
-                }
               }
+              ReportAllocStepsRejected_(craned_id, *err, 0, "AllocRejected",
+                                        now);
               CRANE_ERROR("AllocSteps for steps [{}] to {} failed by Craned.",
                           util::JobStepsToString(failed_steps), craned_id);
             }
@@ -6214,7 +6205,8 @@ void JobScheduler::StepStatusChangeAsync(
     crane::grpc::JobStatus new_status, uint32_t exit_code, std::string reason,
     google::protobuf::Timestamp timestamp,
     std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure,
-    bool clamp_to_expected_end) {
+    bool clamp_to_expected_end, bool node_launch_fault,
+    std::string node_drain_reason) {
   EnqueueStepStatus_({.job_id = job_id,
                       .step_id = step_id,
                       .exit_code = exit_code,
@@ -6224,7 +6216,9 @@ void JobScheduler::StepStatusChangeAsync(
                       .timestamp = std::move(timestamp),
                       .final_status = final_status,
                       .mpi_failure = mpi_failure,
-                      .clamp_to_expected_end = clamp_to_expected_end});
+                      .clamp_to_expected_end = clamp_to_expected_end,
+                      .node_launch_fault = node_launch_fault,
+                      .node_drain_reason = std::move(node_drain_reason)});
 }
 
 void JobScheduler::QueueMpiCancellation_(const CommonStepInCtld& step) {
@@ -6245,14 +6239,17 @@ void JobScheduler::EnqueueStepStatus_(JobStatusChangeArg arg) {
     m_job_status_change_incoming_.push_back(std::move(arg));
     m_job_status_change_queue_size_.fetch_add(1, std::memory_order_relaxed);
   }
-  m_job_status_change_async_handle_->send();
+  if (m_job_status_change_async_handle_)
+    m_job_status_change_async_handle_->send();
 }
 
 void JobScheduler::StepCompletingAndStatusChangeAsync(
     job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
     crane::grpc::JobStatus terminal_status, uint32_t exit_code,
-    std::string reason, google::protobuf::Timestamp timestamp) {
+    std::string reason, google::protobuf::Timestamp timestamp,
+    bool node_launch_fault, std::string node_drain_reason) {
   std::string terminal_reason = reason;
+  std::string terminal_drain_reason = node_drain_reason;
   {
     absl::MutexLock lock(&m_job_status_change_queue_mtx_);
     m_job_status_change_incoming_.push_back(
@@ -6264,7 +6261,9 @@ void JobScheduler::StepCompletingAndStatusChangeAsync(
          .reason = std::move(reason),
          .timestamp = timestamp,
          .final_status = terminal_status,
-         .clamp_to_expected_end = true});
+         .clamp_to_expected_end = true,
+         .node_launch_fault = node_launch_fault,
+         .node_drain_reason = std::move(node_drain_reason)});
     m_job_status_change_incoming_.push_back(
         {.job_id = job_id,
          .step_id = step_id,
@@ -6273,10 +6272,48 @@ void JobScheduler::StepCompletingAndStatusChangeAsync(
          .craned_index = craned_index,
          .reason = std::move(terminal_reason),
          .timestamp = std::move(timestamp),
-         .clamp_to_expected_end = true});
+         .clamp_to_expected_end = true,
+         .node_launch_fault = node_launch_fault,
+         .node_drain_reason = std::move(terminal_drain_reason)});
     m_job_status_change_queue_size_.fetch_add(2, std::memory_order_relaxed);
   }
-  m_job_status_change_async_handle_->send();
+  if (m_job_status_change_async_handle_)
+    m_job_status_change_async_handle_->send();
+}
+
+void JobScheduler::ReportAllocStepsRejected_(
+    const CranedId& craned_id, const crane::grpc::AllocStepsReply& reply,
+    uint32_t default_exit_code, const char* default_reason,
+    const google::protobuf::Timestamp& timestamp) {
+  absl::flat_hash_map<std::pair<job_id_t, step_id_t>,
+                      const crane::grpc::AllocStepFailure*>
+      failure_details;
+  failure_details.reserve(reply.step_failures_size());
+  for (const auto& failure : reply.step_failures()) {
+    failure_details.try_emplace({failure.job_id(), failure.step_id()},
+                                &failure);
+  }
+
+  for (const auto& [job_id, step_ids] : reply.failed_job_step_ids_map()) {
+    for (const auto step_id : step_ids.steps()) {
+      uint32_t exit_code = default_exit_code;
+      std::string reason = default_reason;
+      bool node_launch_fault = false;
+      std::string node_drain_reason;
+      if (auto it = failure_details.find({job_id, step_id});
+          it != failure_details.end()) {
+        const auto* failure = it->second;
+        if (failure->exit_code() != 0) exit_code = failure->exit_code();
+        if (!failure->reason().empty()) reason = failure->reason();
+        node_launch_fault = failure->node_launch_fault();
+        node_drain_reason = failure->node_drain_reason();
+      }
+      StepCompletingAndStatusChangeAsync(
+          job_id, step_id, craned_id, crane::grpc::JobStatus::Failed, exit_code,
+          std::move(reason), timestamp, node_launch_fault,
+          std::move(node_drain_reason));
+    }
+  }
 }
 
 bool JobScheduler::SynthesizeStepStatusIfCranedDown_(
@@ -6502,7 +6539,8 @@ JobScheduler::JobStatusChangeArg::ApplyTo(
   }
   return step.StepStatusChange(new_status, exit_code, reason, craned_index,
                                timestamp, &context, final_status, mpi_failure,
-                               clamp_to_expected_end);
+                               clamp_to_expected_end, node_launch_fault,
+                               node_drain_reason);
 }
 
 void JobScheduler::CleanJobStatusChangeQueueCb_() {
@@ -6642,7 +6680,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         auto* step = job->DaemonStep();
         job_finished_status = step->StepStatusChange(
             new_status, exit_code, reason, craned_index, timestamp, &context,
-            arg.clamp_to_expected_end);
+            arg.clamp_to_expected_end, arg.node_launch_fault,
+            arg.node_drain_reason);
       } else {
         CommonStepInCtld* step = job->GetStep(step_id);
         if (step == nullptr) {
@@ -6811,6 +6850,19 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     SpliceFinalArrayParentsFromPendingMapNoLock_(final_array_parents);
   }  // Release m_pending_job_map_mtx_, m_running_job_map_mtx_ and
      // m_job_indexes_mtx_
+
+  // Guarantee node isolation on confirmed node-level launch faults before any
+  // requeued job can be re-inserted or scheduled. DrainNodeForFault also marks
+  // disconnected nodes so the drain persists across CranedUp reconnects, and is
+  // a no-op if craned's own UpdateNodeDrainState RPC already drained the node.
+  for (const auto& [craned_id, drain_reason] :
+       context.node_launch_fault_drains) {
+    if (g_meta_container &&
+        !g_meta_container->DrainNodeForFault(craned_id, drain_reason)) {
+      CRANE_WARN("Failed to ensure node '{}' is drained after launch fault: {}",
+                 craned_id, drain_reason);
+    }
+  }
   auto state_machine_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - state_machine_begin)
@@ -6890,54 +6942,51 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   // StepCompletingAndStatusChangeAsync which feeds back into the status
   // change queue. No need to block the status change processing thread.
   for (auto& [craned_id, steps] : context.craned_step_alloc_map) {
-    m_rpc_worker_pool_->detach_task([this, craned_id,
-                                     steps = std::move(steps)] {
-      auto stub = g_craned_keeper->GetCranedStub(craned_id);
-      if (stub && !stub->Invalid()) {
-        auto err = stub->AllocSteps(steps);
-        if (!err.has_value()) {
-          CRANE_ERROR(
-              "Failed to AllocSteps for [{}] steps on Node {}: Rpc failure",
-              util::StepToDRangeIdString(steps), craned_id);
-          auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-          for (const auto& step : steps) {
-            StepCompletingAndStatusChangeAsync(
-                step.job_id(), step.step_id(), craned_id,
-                crane::grpc::JobStatus::Failed, ExitCode::EC_RPC_ERR,
-                "AllocStepsRpcError", now);
-          }
-        } else if (!err->failed_job_step_ids_map().empty()) {
-          std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
-              failed_steps;
-          auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-          for (const auto& [job_id, step_ids] :
-               err->failed_job_step_ids_map()) {
-            failed_steps[job_id].insert(step_ids.steps().begin(),
-                                        step_ids.steps().end());
-            for (const auto step_id : step_ids.steps()) {
+    m_rpc_worker_pool_->detach_task(
+        [this, craned_id, steps = std::move(steps)] {
+          auto stub = g_craned_keeper->GetCranedStub(craned_id);
+          if (stub && !stub->Invalid()) {
+            auto err = stub->AllocSteps(steps);
+            if (!err.has_value()) {
+              CRANE_ERROR(
+                  "Failed to AllocSteps for [{}] steps on Node {}: Rpc failure",
+                  util::StepToDRangeIdString(steps), craned_id);
+              auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
+              for (const auto& step : steps) {
+                StepCompletingAndStatusChangeAsync(
+                    step.job_id(), step.step_id(), craned_id,
+                    crane::grpc::JobStatus::Failed, ExitCode::EC_RPC_ERR,
+                    "AllocStepsRpcError", now);
+              }
+            } else if (!err->failed_job_step_ids_map().empty()) {
+              std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
+                  failed_steps;
+              auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
+              for (const auto& [job_id, step_ids] :
+                   err->failed_job_step_ids_map()) {
+                failed_steps[job_id].insert(step_ids.steps().begin(),
+                                            step_ids.steps().end());
+              }
+              ReportAllocStepsRejected_(craned_id, *err, ExitCode::EC_RPC_ERR,
+                                        "AllocRejected", now);
+              CRANE_ERROR(
+                  "Failed to AllocSteps for [{}] steps on Node {}: rejected "
+                  "by Craned",
+                  util::JobStepsToString(failed_steps), craned_id);
+            }
+          } else {
+            CRANE_ERROR(
+                "Failed to AllocSteps for [{}] steps on Node {}: Craned down",
+                util::StepToDRangeIdString(steps), craned_id);
+            auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
+            for (const auto& step : steps) {
               StepCompletingAndStatusChangeAsync(
-                  job_id, step_id, craned_id, crane::grpc::JobStatus::Failed,
-                  ExitCode::EC_RPC_ERR, "AllocRejected", now);
+                  step.job_id(), step.step_id(), craned_id,
+                  crane::grpc::JobStatus::Failed, ExitCode::EC_CRANED_DOWN,
+                  "CranedDown", now);
             }
           }
-          CRANE_ERROR(
-              "Failed to AllocSteps for [{}] steps on Node {}: rejected "
-              "by Craned",
-              util::JobStepsToString(failed_steps), craned_id);
-        }
-      } else {
-        CRANE_ERROR(
-            "Failed to AllocSteps for [{}] steps on Node {}: Craned down",
-            util::StepToDRangeIdString(steps), craned_id);
-        auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-        for (const auto& step : steps) {
-          StepCompletingAndStatusChangeAsync(
-              step.job_id(), step.step_id(), craned_id,
-              crane::grpc::JobStatus::Failed, ExitCode::EC_CRANED_DOWN,
-              "CranedDown", now);
-        }
-      }
-    });
+        });
   }
 
   for (auto& [craned_id, steps] : context.craned_step_free_map) {

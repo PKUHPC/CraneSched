@@ -1137,12 +1137,13 @@ void CtldClient::StepStatusChangeAsync(job_id_t job_id, step_id_t step_id,
   StepStatusChangeAsync(std::move(elem));
 }
 
-void CtldClient::UpdateNodeDrainState(bool is_drain,
+bool CtldClient::UpdateNodeDrainState(bool is_drain,
                                       const std::string& reason) {
-  UpdateNodeDrainState_(g_ctld_client_sm->GetSession(), is_drain, reason);
+  return UpdateNodeDrainState_(g_ctld_client_sm->GetSession(), is_drain,
+                               reason);
 }
 
-void CtldClient::UpdateNodeDrainState_(
+bool CtldClient::UpdateNodeDrainState_(
     const CtldClientStateMachine::Session& session, bool is_drain,
     const std::string& reason) {
   grpc::ClientContext context;
@@ -1156,7 +1157,14 @@ void CtldClient::UpdateNodeDrainState_(
   request.set_reason(reason);
 
   auto status = m_stub_->UpdateNodeDrainState(&context, request, &reply);
-  if (!status.ok() || !reply.ok()) CRANE_DEBUG("UpdateNodeDrainState failed");
+  if (!status.ok() || !reply.ok()) {
+    CRANE_ERROR(
+        "UpdateNodeDrainState(drain={}, reason='{}') failed: rpc_ok={}, "
+        "rpc_error='{}', reply_ok={}",
+        is_drain, reason, status.ok(), status.error_message(), reply.ok());
+    return false;
+  }
+  return true;
 }
 
 std::map<job_id_t, std::map<step_id_t, StepStatus>>
@@ -1436,6 +1444,11 @@ bool CtldClient::SendStatusChanges_(
     if (status_change.final_status.has_value())
       request.set_final_status(status_change.final_status.value());
     request.set_mpi_failure(status_change.mpi_failure);
+    if (status_change.node_launch_fault) {
+      request.set_node_launch_fault(true);
+      if (!status_change.node_drain_reason.empty())
+        request.set_node_drain_reason(status_change.node_drain_reason);
+    }
 
     const auto rpc_start = std::chrono::steady_clock::now();
     status = m_stub_->StepStatusChange(&context, request, &reply);

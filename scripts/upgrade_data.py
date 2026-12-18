@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-"""Perform the data operations required for an upgrade from CraneSched v1.1.3."""
+"""Perform the data operations required for upgrading CraneSched to v2.0."""
 
 import argparse
 import json
@@ -688,16 +688,50 @@ def _verify_job_id(backup_dir, job_id):
     return actual_job_id
 
 
+def _extract_cbatch_job_id_from_value(value):
+    if not isinstance(value, dict):
+        return None
+    if value.get("ok") is False:
+        reason = str(value.get("reason") or "unknown error").strip()
+        raise BackupError(f"cbatch rejected upgrade canary: {reason}")
+    if "job_id" not in value:
+        return None
+    job_id = _parse_non_negative_id(value["job_id"], "job_id")
+    if job_id is None:
+        raise BackupError("cbatch returned null job_id")
+    if job_id == 0:
+        raise BackupError("cbatch returned invalid job ID 0")
+    return job_id
+
+
 def _parse_cbatch_job_id(output):
-    for line in reversed(output.splitlines()):
+    try:
+        parsed = json.loads(output)
+    except json.JSONDecodeError:
+        parsed = None
+    else:
+        job_id = _extract_cbatch_job_id_from_value(parsed)
+        if job_id is not None:
+            return job_id
+
+    decoder = json.JSONDecoder()
+    candidates = []
+    pos = 0
+    while True:
+        start = output.find("{", pos)
+        if start == -1:
+            break
         try:
-            value = json.loads(line)
+            value, end = decoder.raw_decode(output, start)
         except json.JSONDecodeError:
+            pos = start + 1
             continue
-        if isinstance(value, dict) and "job_id" in value:
-            job_id = _parse_non_negative_id(value["job_id"], "job_id")
-            if job_id == 0:
-                raise BackupError("cbatch returned invalid job ID 0")
+        candidates.append(value)
+        pos = end
+
+    for value in reversed(candidates):
+        job_id = _extract_cbatch_job_id_from_value(value)
+        if job_id is not None:
             return job_id
     raise BackupError("cbatch did not return a job_id in its JSON response")
 
@@ -738,7 +772,14 @@ def _run_canary(
         [cbatch, "--hold", "--json", "-J", "upgrade-canary", "--wrap", "true"],
         "submit upgrade canary",
     )
-    job_id = _parse_cbatch_job_id(reply)
+    try:
+        job_id = _parse_cbatch_job_id(reply)
+    except BackupError as error:
+        raise BackupError(
+            f"{error}; cbatch exited successfully so a held 'upgrade-canary' "
+            "job may remain in the queue — inspect 'cqueue -t all' and cancel "
+            "it manually with 'ccancel <job-id>'"
+        ) from error
     _status(f"Submitted held upgrade canary with job ID {job_id}")
     try:
         _verify_job_id(backup_dir, job_id)
@@ -870,7 +911,7 @@ def _build_parser():
     parser = argparse.ArgumentParser(
         description=(
             "Run the backup, runtime cleanup, ID restoration, canary validation, "
-            "and data rollback operations for a CraneSched v1.1.3 upgrade."
+            "and data rollback operations for upgrading CraneSched to v2.0."
         )
     )
     mode = parser.add_mutually_exclusive_group(required=True)

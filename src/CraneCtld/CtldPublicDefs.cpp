@@ -768,7 +768,8 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
                                    const CranedId& craned_id,
                                    const google::protobuf::Timestamp& timestamp,
                                    StepStatusChangeContext* context,
-                                   bool is_synthetic) {
+                                   bool is_synthetic, bool node_launch_fault,
+                                   const std::string& node_drain_reason) {
   if (IsFinishedStepStatus(Status())) return std::nullopt;
   const bool is_ctld_prolog_event = craned_id == kCtldPrologInternalNodeIndex;
   if (!is_ctld_prolog_event && !m_execute_nodes_.contains(craned_id)) {
@@ -969,6 +970,19 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
                            StepStatusToString(new_status)));
     std::unreachable();
   }
+  }
+
+  if (!is_ctld_prolog_event && node_launch_fault &&
+      (new_status == crane::grpc::JobStatus::Completing ||
+       new_status == crane::grpc::JobStatus::Failed)) {
+    std::string drain_reason =
+        !node_drain_reason.empty()
+            ? node_drain_reason
+            : (reason.empty()
+                   ? "Step 0 launch failed"
+                   : fmt::format("Step 0 launch failed: {}", reason));
+    context->node_launch_fault_drains.try_emplace(craned_id,
+                                                  std::move(drain_reason));
   }
 
   if (action == DaemonStepAction::ReleaseAndReturnFinalStatus &&
@@ -1558,7 +1572,9 @@ CommonStepInCtld::StepStatusChange(
     const google::protobuf::Timestamp& timestamp,
     StepStatusChangeContext* context,
     std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure,
-    bool is_synthetic) {
+    bool is_synthetic, bool node_launch_fault,
+    const std::string& node_drain_reason) {
+  if (IsFinishedStepStatus(Status())) return std::nullopt;
   if (!m_execute_nodes_.contains(craned_id)) {
     CRANE_WARN("[Step #{}.{}] Ignoring status {} from non-execution node {}.",
                job_id, this->StepId(), util::StepStatusToString(new_status),
@@ -1756,6 +1772,17 @@ CommonStepInCtld::StepStatusChange(
         false, fmt::format("Invalid step status, current: {}, new status: {}",
                            StepStatusToString(Status()),
                            StepStatusToString(new_status)));
+  }
+
+  if (node_launch_fault && (new_status == crane::grpc::JobStatus::Completing ||
+                            new_status == crane::grpc::JobStatus::Failed)) {
+    std::string drain_reason =
+        !node_drain_reason.empty()
+            ? node_drain_reason
+            : (reason.empty() ? "Step launch failed"
+                              : fmt::format("Step launch failed: {}", reason));
+    context->node_launch_fault_drains.try_emplace(craned_id,
+                                                  std::move(drain_reason));
   }
 
   // AllNodesCompleting: trigger FreeSteps for step-level cleanup.
@@ -2267,6 +2294,14 @@ bool JobInCtld::ShouldRequeue() const {
   // requeue or the job explicitly requested it.
   if (exit_code == ExitCode::EC_CRANED_DOWN ||
       exit_code == ExitCode::EC_RPC_ERR)
+    return true;
+
+  // Step 0 (DAEMON) node-level launch failures occur before the primary user
+  // workload step finishes (or is even created); requeue onto a healthy node.
+  if (!IsFinishedStepStatus(PrimaryStepStatus()) &&
+      status == crane::grpc::Failed &&
+      (exit_code == ExitCode::EC_SPAWN_FAILED ||
+       exit_code == ExitCode::EC_CGROUP_ERR))
     return true;
 
   return requeue_if_failed && status != crane::grpc::Completed &&

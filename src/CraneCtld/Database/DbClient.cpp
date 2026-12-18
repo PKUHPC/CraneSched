@@ -584,7 +584,9 @@ bool MongodbClient::RunRequeueAwareWrite_(
     int32_t requeue_count,
     const mongocxx::client_session::with_transaction_cb& callback) {
   if (requeue_count <= 0) {
-    callback(GetSession_());
+    auto* session = GetSession_();
+    if (!session) return false;
+    callback(session);
     return true;
   }
   return CommitTransaction(callback);
@@ -597,6 +599,7 @@ bool MongodbClient::InsertRecoveredJob(
   const int32_t requeue_count = attr.requeue_count();
 
   try {
+    if (!GetClient_() || !GetSession_()) return false;
     mongocxx::options::bulk_write bulk_options;
     auto exec_upsert = [&](mongocxx::client_session* session) {
       const bool is_latest =
@@ -641,6 +644,7 @@ bool MongodbClient::InsertJob(JobInCtld* job) {
   job_doc.append(kvp("is_latest", true));
 
   try {
+    if (!GetClient_() || !GetSession_()) return false;
     mongocxx::options::bulk_write bulk_options;
     auto exec_upsert = [&](mongocxx::client_session* session) {
       auto bulk =
@@ -669,6 +673,7 @@ bool MongodbClient::InsertJobs(const std::unordered_set<JobInCtld*>& jobs) {
   if (jobs.empty()) return false;
   size_t inserted_count = 0;
   try {
+    if (!GetClient_() || !GetSession_()) return false;
     struct RequeueJobEntry {
       job_id_t job_id;
       int32_t requeue_count;
@@ -1526,6 +1531,7 @@ bool MongodbClient::InsertRecoveredStep(
   };
 
   try {
+    if (!GetClient_() || !GetSession_()) return false;
     mongocxx::options::bulk_write bulk_options;
     auto exec_upsert = [&](mongocxx::client_session* session) {
       const bool is_latest =
@@ -1613,6 +1619,7 @@ bool MongodbClient::InsertSteps(const std::unordered_set<StepInCtld*>& steps) {
   mongocxx::options::bulk_write bulk_options;
 
   try {
+    if (!GetClient_() || !GetSession_()) return false;
     if (!fresh_keys.empty()) {
       auto bulk =
           (*GetClient_())[m_db_name_][m_job_collection_name_].create_bulk_write(
@@ -3493,6 +3500,16 @@ void MongodbClient::ViewToUser_(const bsoncxx::document::view& user_view,
     }
 
     user->cert_number = ViewValueOr_(user_view["cert_number"], std::string{""});
+    user->cert_confirmed =
+        ViewValueOr_(user_view["cert_confirmed"], !user->cert_number.empty());
+    if (auto pending_revokes = user_view["pending_revoke_certs"];
+        pending_revokes && pending_revokes.type() == bsoncxx::type::k_array) {
+      for (auto&& serial : pending_revokes.get_array().value) {
+        if (serial.type() == bsoncxx::type::k_string) {
+          user->pending_revoke_certs.emplace_back(serial.get_string().value);
+        }
+      }
+    }
 
     user->default_wckey =
         ViewValueOr_(user_view["default_wckey"], std::string{""});
@@ -3503,18 +3520,20 @@ void MongodbClient::ViewToUser_(const bsoncxx::document::view& user_view,
 
 bsoncxx::builder::basic::document MongodbClient::UserToDocument_(
     const Ctld::User& user) {
-  std::array<std::string, 9> fields{"deleted",
-                                    "uid",
-                                    "default_account",
-                                    "name",
-                                    "admin_level",
-                                    "account_to_attrs_map",
-                                    "coordinator_accounts",
-                                    "cert_number",
-                                    "default_wckey"};
+  std::array<std::string, 11> fields{"deleted",
+                                     "uid",
+                                     "default_account",
+                                     "name",
+                                     "admin_level",
+                                     "account_to_attrs_map",
+                                     "coordinator_accounts",
+                                     "cert_number",
+                                     "cert_confirmed",
+                                     "pending_revoke_certs",
+                                     "default_wckey"};
   std::tuple<bool, int64_t, std::string, std::string, int32_t,
-             User::AccountToAttrsMap, std::list<std::string>, std::string,
-             std::string>
+             User::AccountToAttrsMap, std::list<std::string>, std::string, bool,
+             std::list<std::string>, std::string>
       values{user.deleted,
              user.uid,
              user.default_account,
@@ -3523,6 +3542,8 @@ bsoncxx::builder::basic::document MongodbClient::UserToDocument_(
              user.account_to_attrs_map,
              user.coordinator_accounts,
              user.cert_number,
+             user.cert_confirmed,
+             user.pending_revoke_certs,
              user.default_wckey};
   return DocumentConstructor_(fields, values);
 }

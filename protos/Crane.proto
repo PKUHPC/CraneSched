@@ -47,6 +47,8 @@ message StepStatusChangeRequest {
   bytes session_id = 9;
   // A runtime failure can accompany a nonzero process exit code.
   bool mpi_failure = 10;
+  bool node_launch_fault = 11;
+  string node_drain_reason = 12;
 }
 
 message StepStatusChangeReply {
@@ -242,8 +244,18 @@ message AllocStepsRequest {
   repeated StepToD steps = 1;
 }
 
+message AllocStepFailure {
+  uint32 job_id = 1;
+  uint32 step_id = 2;
+  uint32 exit_code = 3;
+  string reason = 4;
+  bool node_launch_fault = 5;
+  string node_drain_reason = 6;
+}
+
 message AllocStepsReply {
   map<uint32, JobStepIds> failed_job_step_ids_map = 1;
+  repeated AllocStepFailure step_failures = 2;
 }
 
 message FreeStepsRequest {
@@ -1487,6 +1499,15 @@ message SignUserCertificateResponse {
   ErrCode reason = 3;
 }
 
+message ConfirmUserCertificateRequest {
+  uint32 uid = 1;
+}
+
+message ConfirmUserCertificateResponse {
+  bool ok = 1;
+  ErrCode reason = 2;
+}
+
 message ResetUserCredentialRequest {
   uint32 uid = 1;
   repeated string user_list = 2;
@@ -1865,6 +1886,10 @@ service CraneCtld {
   // Possible ErrCodes in reply.reason: ERR_INVALID_PARAM, ERR_PERMISSION_USER, ERR_SIGN_CERTIFICATE,
   // ERR_DUPLICATE_CERTIFICATE, ERR_INVALID_USER, ERR_UPDATE_DATABASE
   rpc SignUserCertificate(SignUserCertificateRequest) returns (SignUserCertificateResponse);
+
+  // Possible ErrCodes in reply.reason: ERR_INVALID_UID, ERR_INVALID_OP_USER, ERR_INVALID_PARAM,
+  // ERR_UPDATE_DATABASE
+  rpc ConfirmUserCertificate(ConfirmUserCertificateRequest) returns (ConfirmUserCertificateResponse);
 
   /* RPCS called from ccon */
 

@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"io/fs"
@@ -204,12 +205,15 @@ func GetStubToCtldByConfig(config *Config) protos.CraneCtldClient {
 			config.TlsConfig.UserTlsCertPath = filepath.Join(home, DefaultUserConfigPrefix)
 		}
 
-		refreshCertificateFunc := func() error {
-			return DoSignAndSaveUserCertificate(config)
+		refreshCertificateFunc := func(ctx context.Context) error {
+			if err := DoSignAndSaveUserCertificateContext(ctx, config); err != nil && !IsConfirmUncertainError(err) {
+				return err
+			}
+			return nil
 		}
 
-		updateConnFunc := func() (*grpc.ClientConn, error) {
-			tlsConfig, err := UpdateTLSConfig(config)
+		updateConnFunc := func(ctx context.Context) (*grpc.ClientConn, error) {
+			tlsConfig, err := UpdateTLSConfigContext(ctx, config)
 			if err != nil {
 				return nil, err
 			}
@@ -338,7 +342,11 @@ func UpdateTLSConfig(config *Config) (*tls.Config, error) {
 }
 
 func UpdateTLSConfigContext(ctx context.Context, config *Config) (*tls.Config, error) {
-	if err := SignAndSaveUserCertificateContext(ctx, config); err != nil {
+	cert, err := ensureAndLoadUserCertificateContext(ctx, config)
+	if err != nil && !IsConfirmUncertainError(err) {
+		if IsLocalCredentialError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		caCert, err := os.ReadFile(config.TlsConfig.CaFilePath)
 		if err != nil {
 			return nil, err
@@ -355,16 +363,8 @@ func UpdateTLSConfigContext(ctx context.Context, config *Config) (*tls.Config, e
 		return tlsConfig, nil
 	}
 
-	userKeyPath := fmt.Sprintf("%s/user.key", config.TlsConfig.UserTlsCertPath)
-	userCertPath := fmt.Sprintf("%s/user.pem", config.TlsConfig.UserTlsCertPath)
-
-	if !FileExists(userKeyPath) || !FileExists(userCertPath) || !FileExists(config.TlsConfig.ExternalCertFilePath) {
+	if !FileExists(config.TlsConfig.ExternalCertFilePath) {
 		return nil, fmt.Errorf("certificate files not found")
-	}
-
-	cert, err := tls.LoadX509KeyPair(userCertPath, userKeyPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load client certificate: %v", err)
 	}
 
 	CaCertContent, err := os.ReadFile(config.TlsConfig.ExternalCertFilePath)
@@ -405,7 +405,7 @@ func GrpcErrorPrintf(err error, format string, a ...any) {
 	}
 }
 
-func RefreshCertInterceptor(refreshCertificateFunc func() error, updateConnFunc func() (*grpc.ClientConn, error)) grpc.UnaryClientInterceptor {
+func RefreshCertInterceptor(refreshCertificateFunc func(context.Context) error, updateConnFunc func(context.Context) (*grpc.ClientConn, error)) grpc.UnaryClientInterceptor {
 	return func(
 		ctx context.Context,
 		method string,
@@ -422,12 +422,15 @@ func RefreshCertInterceptor(refreshCertificateFunc func() error, updateConnFunc 
 		rpcErr, _ := grpcstatus.FromError(err)
 		if (rpcErr.Code() == grpccodes.Unavailable && strings.Contains(rpcErr.Message(), "certificate")) ||
 			rpcErr.Code() == grpccodes.Unauthenticated {
-			if refreshErr := refreshCertificateFunc(); refreshErr != nil {
+			if refreshErr := refreshCertificateFunc(ctx); refreshErr != nil {
 				log.Errorf("%s", refreshErr.Error())
 				return refreshErr
 			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 
-			newConn, err := updateConnFunc()
+			newConn, err := updateConnFunc(ctx)
 			if err != nil {
 				return err
 			}

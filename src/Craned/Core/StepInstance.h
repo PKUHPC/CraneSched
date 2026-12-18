@@ -27,6 +27,23 @@
 namespace Craned {
 
 struct StepInstance {
+  enum class PrepareFailureKind {
+    kNone,
+    kInvalidContainerIdentity,
+    kGroupResolutionFailed,
+    kCgroupError,
+  };
+
+  enum class SpawnFailureKind {
+    kNone,
+    kMissingNodeEndpoint,
+    kInvalidCniGres,
+    kPipeFailed,
+    kForkFailed,
+    kInitSendFailed,
+    kSupervisorNotReady,
+  };
+
   job_id_t job_id;
   step_id_t step_id;
 
@@ -40,6 +57,8 @@ struct StepInstance {
   std::vector<gid_t> resolved_gids;
   gid_t primary_gid{0};
   std::string prepare_error_reason;
+  PrepareFailureKind prepare_failure_kind{PrepareFailureKind::kNone};
+  SpawnFailureKind spawn_failure_kind{SpawnFailureKind::kNone};
   std::string
       traceparent;  // W3C traceparent from JobToD for distributed tracing
 
@@ -53,6 +72,8 @@ struct StepInstance {
     uint32_t exit_code;
     std::string reason;
     google::protobuf::Timestamp timestamp;
+    bool node_launch_fault{false};
+    std::string node_drain_reason;
   };
   std::optional<PendingTerminalStatus> pending_terminal_status;
 
@@ -112,6 +133,12 @@ struct StepInstance {
   const std::string& PrepareErrorReason() const noexcept {
     return prepare_error_reason;
   }
+
+  PrepareFailureKind PrepareFailure() const noexcept {
+    return prepare_failure_kind;
+  }
+
+  SpawnFailureKind SpawnFailure() const noexcept { return spawn_failure_kind; }
 
   CraneErrCode SpawnSupervisor(const EnvMap& job_env_map);
 

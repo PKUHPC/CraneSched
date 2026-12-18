@@ -69,6 +69,8 @@ struct StepStatusChangeQueueElem {
   int64_t enqueue_ts_ms{};
   int64_t queue_len_at_enqueue{};
   CranedId craned_id;
+  bool node_launch_fault{false};
+  std::string node_drain_reason;
 };
 
 struct JobInfoOfUid {
