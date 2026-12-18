@@ -1720,15 +1720,16 @@ MongodbClient::FetchPendingAggregationJobs_(size_t limit,
     for (auto&& doc : cursor) {
       auto time_start = ViewValueOr_(doc["time_start"], int64_t{0});
       auto time_end = ViewValueOr_(doc["time_end"], int64_t{0});
-      auto cpus_alloc =
+      // The archived allocation already sums CPUs across all nodes.
+      const auto total_cpus =
           cpu_t::from_raw_value(ViewValueOr_(doc["cpus_alloc"], int64_t{0}));
-      auto nodes_alloc = ViewValueOr_(doc["nodes_alloc"], int64_t{0});
+      const auto nodes_alloc = ViewValueOr_(doc["nodes_alloc"], int64_t{0});
 
       PendingJobAggregationInfo info{.document_id =
                                          doc["_id"].get_owning_value()};
       info.time_end = time_end;
       info.has_usage = time_start > 0 && time_end > time_start &&
-                       cpus_alloc.raw_value() > 0 && nodes_alloc > 0;
+                       total_cpus.raw_value() > 0 && nodes_alloc > 0;
       info.aggregation = JobAggregationInfo{
           .account = ViewValueOr_(doc["account"], std::string{}),
           .username = ViewValueOr_(doc["username"], std::string{}),
@@ -1736,7 +1737,7 @@ MongodbClient::FetchPendingAggregationJobs_(size_t limit,
           .wckey = ViewValueOr_(doc["wckey"], std::string{}),
           .start_time = sys_seconds{seconds{time_start}},
           .end_time = sys_seconds{seconds{time_end}},
-          .total_cpus = cpus_alloc * nodes_alloc};
+          .total_cpus = total_cpus};
       jobs.emplace_back(std::move(info));
 
       if (time_end > 0 && (oldest_end == 0 || time_end < oldest_end)) {
@@ -2115,17 +2116,14 @@ bool MongodbClient::QueryJobSizeSummary(
   // Stage 1: $match - filter documents
   pipeline.match(filter.view());
 
-  // Stage 2: compute total_cpus
+  // Stage 2: use the job-wide allocation for both size and clipped CPU time.
   pipeline.project(make_document(
-      kvp("account", 1), kvp("wckey", 1),
-      kvp("total_cpus",
-          make_document(
-              kvp("$multiply", make_array("$cpus_alloc", "$nodes_alloc")))),
+      kvp("account", 1), kvp("wckey", 1), kvp("total_cpus", "$cpus_alloc"),
       kvp("cpu_time",
           make_document(kvp(
               "$multiply",
               make_array(
-                  "$nodes_alloc", "$cpus_alloc",
+                  "$cpus_alloc",
                   make_document(kvp(
                       "$subtract",
                       make_array(

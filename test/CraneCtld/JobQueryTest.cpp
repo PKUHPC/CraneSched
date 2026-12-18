@@ -2628,6 +2628,25 @@ TEST(OutboxArchivalTest,
   }
 }
 
+TEST(OutboxArchivalTest, JobDocumentStoresTotalCPUsAcrossNodes) {
+  JobInCtld job;
+  job.SetCranedIds({"n1", "n2"});
+  ResourceV3 allocation;
+  ResourceInNodeV3 node;
+  node.GetCpuSet().cpu_count = cpu_t{1};
+  allocation.AddResourceInNode("n1", node);
+  node.GetCpuSet().cpu_count = cpu_t{3};
+  allocation.AddResourceInNode("n2", node);
+  job.SetAllocatedRes(std::move(allocation));
+  job.SetStatus(crane::grpc::Deadline);
+
+  crane::grpc::JobInEmbeddedDb record;
+  *record.mutable_runtime_attr() = job.RuntimeAttr();
+  auto doc = MongodbClient::JobInEmbeddedDbToDocument(record);
+  EXPECT_EQ(doc.view()["nodes_alloc"].get_int32().value, 2);
+  EXPECT_EQ(doc.view()["cpus_alloc"].get_int64().value, cpu_t{4}.raw_value());
+}
+
 TEST(OutboxArchivalTest,
      JobDocumentPreservesResolvedDefaultsPodMetaAndLuaEdits) {
   auto old_default_part = std::exchange(g_config.DefaultPartition, "cpu-def");
