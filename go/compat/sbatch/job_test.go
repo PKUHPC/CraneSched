@@ -14,6 +14,39 @@ import (
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 )
 
+func TestSharedGresRequestsUsePublicSemantics(t *testing.T) {
+	for _, tc := range []struct {
+		options        options
+		count          uint64
+		empty, invalid bool
+	}{
+		{options{"gres": "shard"}, 1, false, false},
+		{options{"gres": "shard:a100:1KiB"}, 1024, false, false},
+		{options{"gres": "shard:4,shard:2"}, 2, false, false},
+		{options{"gres": "none"}, 0, true, false},
+		{options{"gres": "shard:0"}, 0, true, false},
+		{options{"gres": "shard:4", "gpus-per-node": "1"}, 0, false, true},
+		{options{"gres": "shard:4", "gpus": "1"}, 0, false, true},
+		{options{"gres": "shard:4,gpu:1"}, 0, false, true},
+		{options{"gres": "shard:a100:4,shard:2"}, 0, false, true},
+	} {
+		job := &pb.JobToCtld{NodeNumMin: 1, NodeNumMax: 1}
+		err := setGres(job, tc.options)
+		if tc.invalid {
+			if err == nil {
+				t.Fatalf("accepted %v", tc.options)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.GresPerNode == nil || job.GresPerNode.GetNameGresMap()["shard"].GetTotal() != tc.count || (tc.empty && len(job.GresPerNode.NameGresMap) != 0) {
+			t.Fatalf("%v => %v", tc.options, job.GresPerNode)
+		}
+	}
+}
+
 func TestMixedResourceRequest(t *testing.T) {
 	o := options{"gpus": "a100:2", "gres": "fpga:1", "nodes": "1"}
 	job, err := buildJob(script{name: "gpu", body: "#!/bin/sh\n:\n"}, o, map[string]string{}, t.TempDir(), []string{"sbatch"})

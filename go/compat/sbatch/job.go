@@ -135,7 +135,7 @@ func validateOptionSyntax(name, v string, now time.Time, testOnly bool) error {
 			return err
 		}
 	case "gres":
-		if _, err = parseGresCompat(v); err != nil {
+		if _, err = util.ParseGres(v); err != nil {
 			return fmt.Errorf("Invalid generic resource (gres) specification")
 		}
 	case "gpus", "gpus-per-node":
@@ -498,33 +498,10 @@ func licenses(v string) ([]*pb.JobToCtld_License, bool, error) {
 	return util.ParseLicensesString(strings.Join(parts, sep))
 }
 
-func parseGresCompat(spec string) (*pb.GresMap, error) {
-	if strings.TrimSpace(spec) == "" {
-		return nil, fmt.Errorf("empty gres specification")
-	}
-	parts := strings.Split(spec, ",")
-	for i, item := range parts {
-		fields := strings.Split(item, ":")
-		switch len(fields) {
-		case 1:
-			if fields[0] != "" {
-				parts[i] = fields[0] + ":1"
-			}
-		case 2:
-			if fields[0] != "" && fields[1] != "" {
-				if _, err := strconv.ParseUint(fields[1], 10, 64); err != nil {
-					parts[i] = fields[0] + ":" + fields[1] + ":1"
-				}
-			}
-		}
-	}
-	return util.ParseGres(strings.Join(parts, ","))
-}
-
 func setGres(j *pb.JobToCtld, o options) error {
 	if o.has("gres") {
 		var err error
-		j.GresPerNode, err = parseGresCompat(o.get("gres"))
+		j.GresPerNode, err = util.ParseGres(o.get("gres"))
 		if err != nil {
 			return fmt.Errorf("Invalid generic resource (gres) specification")
 		}
@@ -546,15 +523,8 @@ func setGres(j *pb.JobToCtld, o options) error {
 	if err != nil {
 		return fmt.Errorf("Invalid --%s specification: %w", gpuFlag, err)
 	}
-	if j.GresPerNode == nil {
-		j.GresPerNode = gpu
-		return nil
-	}
-	if _, duplicate := j.GresPerNode.NameGresMap[util.GresGpuName]; duplicate {
-		return fmt.Errorf("GPU requested twice")
-	}
-	maps.Copy(j.GresPerNode.NameGresMap, gpu.NameGresMap)
-	return nil
+	j.GresPerNode, err = util.MergeGPURequest(j.GresPerNode, gpu)
+	return err
 }
 
 func batchArray(value string) (*pb.ArraySpec, error) {

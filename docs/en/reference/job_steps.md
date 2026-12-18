@@ -45,12 +45,71 @@ CraneSched distinguishes between three types of steps:
 
 ---
 
+## GRES Requests and Inheritance
+
+`--gres` specifies generic resources **per node**, with the same syntax for jobs and COMMON steps. For example, `-N 2 --gres=gpu:1` requests one GPU on each of two nodes, for a total of two. It does not request one GPU for the entire job, nor does it multiply the request by the number of tasks on each node.
+
+| Example | Meaning |
+|---------|---------|
+| `gpu`, `gpu:1` | One GPU per node, with no type constraint |
+| `gpu:a100`, `gpu:a100:1` | One a100 GPU per node |
+| `gpu:2080ti` | One 2080ti GPU per node; type names may start with digits |
+| `gpu:a100:2,fpga:1` | Two a100 GPUs and one FPGA per node |
+| `none` | Explicitly request no GRES |
+| `gpu:0` | Explicitly request zero; zero does not restore default inheritance |
+
+Counts support case-insensitive `K/M/G/T/P` suffixes: `K` and `KiB` multiply by 1024, while `KB` multiplies by 1000; the other suffixes follow the same convention. These suffixes represent **resource counts**, not device memory. Negative counts, fractions, empty fields, and integer overflow are rejected. Typed and untyped requests for the same resource cannot be mixed.
+
+Within one list, the last nonzero count for each resource/type takes effect; zero entries do not clear an earlier nonzero entry. For example, `gpu:4,gpu:2` requests 2, while `gpu:4,gpu:0` still requests 4. The total is checked for overflow after the final count for each type has been determined; every individual input count must still be valid. Repeated types in `--gpus-per-node` also contribute only their final counts to the total.
+
+For newly submitted COMMON steps not using external-launcher mode:
+
+- All GRES request sources omitted: inherit the parent job's GRES request. For `crun`, this requires `--gres`, `--gpus-per-node`, `SLURM_GRES`, and `SLURM_GPUS_PER_NODE` to be unset.
+- An explicitly empty request after source selection and resource merging (for example, `none` or all-zero GRES with no GPU alias request): do not inherit GRES.
+- Explicit nonempty request: use only the specified resources, without adding other GRES from the parent job. The request must still fit within the parent allocation.
+
+When recovering existing steps, the controller preserves the stored requests and actual allocations instead of reapplying submission-time default inheritance.
+
+A recovered parent job can still accept new COMMON steps that omit GRES: inheritance uses the parent's previously accepted request and remains bounded by its actual allocation. Explicit resource requests are still checked against current admission rules. Comparisons with historical parent requests use their effective counts, so a valid request is not rejected solely because the historical total is smaller than its recorded typed counts. Historical requests are not rewritten, and no additional cluster resources are requested.
+
+Pending COMMON steps within the same job are processed in FIFO order. If the head step is waiting for a GPU, a CPU-only step behind it also waits even when CPUs are available. Steps that do not need GRES should explicitly specify `--gres=none` and have no GPU alias request. This avoids inheriting GPUs for that step, but does not let it bypass an already blocked head step.
+
+### Native Usage
+
+Specify resources with `--gres` in `cbatch`, `calloc`, `crun`, or `ccon`. The native script directive for `cbatch` is `#CBATCH`:
+
+```bash
+#!/bin/bash
+#CBATCH --gres=gpu:a100:2
+#CBATCH --nodes=1
+./my_program
+```
+
+`#CBATCH` directives start at the beginning of a line and support quoting and multiple options on one line. All directives must appear at the beginning of the script: after the first nonempty, non-comment command, subsequent directives are no longer parsed and are retained only as comments. Blank lines, comments, and the shebang do not end the directive section. Within that section, the last occurrence of the same GRES option takes effect, and command-line arguments override the corresponding GRES script options.
+
+In native directives, options requiring an argument accept values starting with `-`, such as `--output -result.log`. A `#` inside a value is preserved literally, as in `--output=job#1.out`; options after a separate `#` comment introducer are not parsed. `--extra-attr` accepts a bare JSON object or JSON wrapped in outer quotes, for example `--extra-attr {"key":"value"}`.
+
+In `cbatch`, `calloc`, and `crun`, `--gpus-per-node` can be combined with other available non-GPU GRES such as FPGAs, but not with a GPU request in `--gres` or a positive `shard` request. `ccon` does not support `--gpus-per-node`; use `--gres` instead.
+
+### Compatibility Entry Points
+
+The following compatibility environment variables can supply GRES option defaults:
+
+| Command | Compatibility Environment Variables |
+|---------|-------------------------------------|
+| `cbatch` | `SBATCH_GRES`, `SBATCH_GPUS_PER_NODE` |
+| `calloc` | `SALLOC_GRES`, `SALLOC_GPUS_PER_NODE` |
+| `crun` | `SLURM_GRES`, `SLURM_GPUS_PER_NODE` |
+
+For each option, `cbatch` selects the final value in order of precedence: command line, compatibility environment variable, then script. For `calloc` and `crun`, command-line values take precedence over their respective compatibility environment variables. Parsing occurs after selection; overridden resource values are not validated. `ccon` uses explicit arguments and does not automatically read these compatibility variables. Each command reads only its corresponding resource environment-variable prefix shown above. Unsupported GPU resource environment options cause an explicit error rather than being silently ignored.
+
 ## External Launcher Steps
 
 Within an existing allocation, `crun --external-launcher` creates a COMMON step for an MPI launcher such as Hydra. This is an execution mode, not a fourth step type.
 
 - One launcher task runs on every node allocated to the parent job; the launcher then creates the actual MPI ranks.
 - Each launcher can access the parent's full allocation on its node. It does not deduct resources from the pool available to ordinary steps or request additional cluster resources. Ordinary steps can overlap with it, so avoid CPU, memory, or GPU contention.
+- When GRES is omitted, a recovered historical parent allocation can also launch an external-launcher step; it is not rejected solely because the parent request does not satisfy new submission policies. Explicit resource inputs are still validated, and execution still uses the parent's full allocation.
 - This mode uses the parent's full node allocation; ordinary step task-count options should not be used to set the MPI rank count. The parent's lifetime and deadline still apply.
 - With `EnableSlurmCompatibleEnv` enabled, the step exports `SLURM_EXTERNAL_LAUNCHER=1`. The frontend can also detect the mode from this variable; see [crun](../command/crun.md) for accepted values.
 

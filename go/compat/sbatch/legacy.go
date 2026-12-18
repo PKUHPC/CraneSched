@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/PKUHPC/CraneSched/go/compat/utils"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 )
 
 type directiveFlag struct {
@@ -84,7 +85,7 @@ func foreignDirectives(body, existingExport string) ([]string, error) {
 				continue
 			}
 			found = true
-			args, err := directiveWords(tail)
+			args, err := util.DirectiveWords(tail)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", marker, err)
 			}
