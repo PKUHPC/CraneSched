@@ -87,9 +87,9 @@ CraneSched区分三种类型的作业步:
 
 `#CBATCH` 指令从行首开始，支持引号和一行多个选项。所有指令必须放在脚本开头：遇到第一个非空、非注释命令后，后续指令不再解析，仅作为注释保留。空行、注释和 shebang 不结束指令区。在指令区内，同一 GRES 选项重复出现时最后一个值生效，命令行参数覆盖脚本中的对应 GRES 选项。
 
-原生 `cbatch` 只解析 `#CBATCH`；脚本中的 `#SBATCH` 仅作为普通注释，不参与参数解析。独立的 `sbatch` 兼容命令保留其自身的规则，不要与 `cbatch` 混用。
+原生 `cbatch` 只解析 `#CBATCH`；脚本中的 `#SBATCH` 仅作为普通注释，不参与参数解析。独立的 `sbatch` 兼容命令保留其自身的规则，不要与 `cbatch` 混用。兼容 `sbatch` 的词法保持既有行为：引号外的 `#` 会结束当前 token 并开始注释，例如 `#SBATCH --output=job.out#note` 的输出模式为 `job.out`。
 
-原生指令中，需要参数的选项允许值以 `-` 开头，例如 `--output -result.log`。值内部的 `#` 保留为字面字符，例如 `--output=job#1.out`；需要参数时，后一个以 `#` 开头且不是独立注释标记的 token 也作为值，因此既有写法 `--output #job.out` 仍然有效。只有独立的 `#`（后接空白或位于行尾）才开始注释，其后不再解析选项。`--extra-attr` 支持裸 JSON 对象或外层引号包裹的 JSON，例如 `--extra-attr {"key":"value"}`。
+原生指令中，需要参数的选项允许值以 `-` 开头，例如 `--output -result.log`。值内部的 `#` 保留为字面字符，例如 `--output=job#1.out`；需要参数时，后一个以 `#` 开头且不是独立注释标记的 token 也作为值，因此既有写法 `--output #job.out` 仍然有效。完成取值后，在选项边界遇到 `#` 开头的 token 会开始注释并忽略其余选项，例如 `--output result.out #note --hold` 会忽略 `--hold`；独立 `#`（后接空白或位于行尾）不能作为所需参数值。`--extra-attr` 支持裸 JSON 对象或外层引号包裹的 JSON，例如 `--extra-attr {"key":"value"}`。
 
 `cbatch`、`calloc` 和 `crun` 的 `--gpus-per-node` 可以与 FPGA 等其他可用的非 GPU GRES 合并，但不能与 `--gres` 重复指定 GPU，也不能与正数量的 `shard` 请求组合。`ccon` 不支持 `--gpus-per-node`，请使用 `--gres`。
 

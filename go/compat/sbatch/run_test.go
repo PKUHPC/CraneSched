@@ -100,6 +100,33 @@ func (r *recorder) QueryJobsInfo(ctx context.Context, req *pb.QueryJobsInfoReque
 	return &pb.QueryJobsInfoReply{Ok: true, JobInfoList: []*pb.JobInfo{{JobId: 97, Status: pb.JobStatus_Failed, ExitCode: 7}}}, nil
 }
 
+func TestDirectiveHashCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, directive string
+		wantOutput      string
+		wantHold        bool
+	}{
+		{"unquoted-hash-ends-value", "#SBATCH --output=job.out#note --hold", "job.out", false},
+		{"quoted-hash-preserved", "#SBATCH --output='job#2.out' --hold", "job#2.out", true},
+		{"separate-comment", "#SBATCH --output job.out # comment --hold", "job.out", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &recorder{jobs: make(chan *pb.JobToCtld, 1)}
+			cfg := serveController(t, r)
+			var out, diag bytes.Buffer
+			code := execute(t.Context(), cfg, []string{"sbatch"}, nil,
+				strings.NewReader("#!/bin/sh\n"+tc.directive+"\ntrue\n"), &out, &diag)
+			if code != 0 || len(r.jobs) != 1 {
+				t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+			}
+			j := <-r.jobs
+			if j.GetIoMeta().GetOutputFilePattern() != tc.wantOutput || j.GetHold() != tc.wantHold {
+				t.Fatalf("output=%q hold=%v, want %q %v", j.GetIoMeta().GetOutputFilePattern(), j.GetHold(), tc.wantOutput, tc.wantHold)
+			}
+		})
+	}
+}
+
 func serveController(t *testing.T, r *recorder) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
