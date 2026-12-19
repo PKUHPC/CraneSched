@@ -53,7 +53,7 @@ JOBID PARTITION NAME     USER     ACCOUNT   STATUS TYPE TIME    TIMELIMIT NODES 
 - **-c, --cpus-per-task float**: 每个任务所需的 CPU 核心数（默认值：1）
 - **--ntasks-per-node uint32**: 每个节点要调用的任务数量（默认值：1）
 - **--mem string**: 最大实际内存量，支持 GB（G，g）、MB（M，m）、KB（K，k）和字节（B），默认单位是 MB
-- **--gres string**: 每个节点所需的通用资源，例如 `gpu:a100:1` 或 `gpu:1`；省略数量时为 1，`none` 显式不请求资源。详见 [GRES 请求与继承](../reference/job_steps.md#gres)。
+- **--gres string**: 每个节点所需的通用资源，例如 `gpu:a100:1` 或 `gpu:1`；省略数量时为 1，`none` 仅清除 `--gres` 这一来源的请求，不会清除单独的 `--gpus-per-node` 请求。详见 [GRES 请求与继承](../reference/job_steps.md#gres)。
 - **--L, --licenses**: 作业要使用的许可证，格式：`lic1:2,lic2:4`或`lic1:2|lic2:4`
 
 ### 作业信息

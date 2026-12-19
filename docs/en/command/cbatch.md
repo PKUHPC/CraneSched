@@ -54,7 +54,7 @@ JOBID PARTITION NAME     USER     ACCOUNT   STATUS TYPE TIME    TIMELIMIT NODES 
 - **-c, --cpus-per-task float**: Number of CPU cores required per task (default: 1)
 - **--ntasks-per-node uint32**: Number of tasks to invoke on each node (default: 1)
 - **--mem string**: Maximum amount of real memory. Supports GB (G, g), MB (M, m), KB (K, k) and Bytes (B), default unit is MB
-- **--gres string**: Generic resources required per node, such as `gpu:a100:1` or `gpu:1`. The count defaults to 1 when omitted; `none` explicitly requests no resources. See [GRES Requests and Inheritance](../reference/job_steps.md#gres-requests-and-inheritance).
+- **--gres string**: Generic resources required per node, such as `gpu:a100:1` or `gpu:1`. The count defaults to 1 when omitted; `none` clears only the `--gres` request and does not clear a separate `--gpus-per-node` request. See [GRES Requests and Inheritance](../reference/job_steps.md#gres-requests-and-inheritance).
 - **--L, --licenses**: The licenses that the job requires to use, format: `lic1:2,lic2:4` or `lic1:2|lic2:4`
 
 ### Job Information

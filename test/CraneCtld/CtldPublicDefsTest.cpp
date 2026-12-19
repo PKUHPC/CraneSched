@@ -387,6 +387,39 @@ TEST(CtldPublicDefs, JobRecoveryRetainsNormalizedGresRequest) {
   EXPECT_TRUE(recovered.req_total_res_view.GetGresMap().empty());
 }
 
+TEST(CtldPublicDefs, JobTotalRecomputeCanKeepHistoricalRequestedGres) {
+  crane::grpc::JobToCtld request;
+  request.set_type(crane::grpc::Batch);
+  request.set_node_num_min(2);
+  request.set_node_num_max(2);
+  request.set_ntasks(2);
+  auto& gpu =
+      (*request.mutable_gres_per_node()->mutable_name_gres_map())["gpu"];
+  gpu.set_total(1);
+  (*gpu.mutable_specified())["a100"] = 1;
+  (*gpu.mutable_specified())["unconfigured"] = 0;
+
+  Ctld::JobInCtld job;
+  job.SetFieldsByJobToCtld(request);
+  job.SetStatus(crane::grpc::Pending);
+  job.SetReqTotalResView(job.req_node_res_view * 2 +
+                         job.req_task_res_view * job.ntasks);
+  const auto historical_requested = job.RuntimeAttr().requested_gres();
+  const auto& historical_gpu = historical_requested.name_gres_map().at("gpu");
+  EXPECT_EQ(historical_gpu.specified().at("unconfigured"), 0);
+
+  auto& view = job.req_node_res_view.GetGresMap();
+  view["gpu"].specified.erase("unconfigured");
+  job.SetReqTotalResView(
+      job.req_node_res_view * 2 + job.req_task_res_view * job.ntasks, false);
+  EXPECT_EQ(FromGrpcGresMap(job.RuntimeAttr().requested_gres()),
+            FromGrpcGresMap(historical_requested));
+  const auto& total = job.req_total_res_view.GetGresMap().at("gpu");
+  EXPECT_EQ(total.total, 2);
+  EXPECT_EQ(total.specified,
+            (std::unordered_map<std::string, uint64_t>{{"a100", 2}}));
+}
+
 TEST(CtldPublicDefs, StepRecoveryRetainsRequestAndKnownEmptyGres) {
   Ctld::JobInCtld job;
   job.type = crane::grpc::Batch;

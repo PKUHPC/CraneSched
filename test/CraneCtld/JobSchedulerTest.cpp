@@ -961,6 +961,10 @@ TEST_F(JobSchedulerTest, GresRecoveryPreservesPersistedRequestsAndAllocations) {
     Ctld::JobInCtld pending;
     pending.SetFieldsByJobToCtld(pending_record.job_to_ctld());
     pending.SetFieldsByRuntimeAttrOfJob(pending_record.runtime_attr());
+    pending.SetReqTotalResView(pending.req_node_res_view +
+                               pending.req_task_res_view * pending.ntasks);
+    const auto historical_pending_requested =
+        FromGrpcGresMap(pending.RuntimeAttr().requested_gres());
     pending.partition_id = "missing-gres-test-partition";
     auto pending_result =
         Ctld::JobScheduler::AcquireJobAttributes(&pending, true);
@@ -971,8 +975,9 @@ TEST_F(JobSchedulerTest, GresRecoveryPreservesPersistedRequestsAndAllocations) {
     EXPECT_EQ(FromGrpcGresMap(pending.JobToCtld().gres_per_node()),
               persisted_gres);
     pending.partition_id = kPartition;
-    pending.SetReqTotalResView(pending.req_node_res_view +
-                               pending.req_task_res_view * pending.ntasks);
+    pending.SetReqTotalResView(
+        pending.req_node_res_view + pending.req_task_res_view * pending.ntasks,
+        false);
     const auto& parent_node = job_.AllocatedRes().At("node0");
     g_meta_container->GetCranedMetaPtr("node0")->res_total = parent_node;
     g_meta_container->GetPartitionMetasPtr(kPartition)
@@ -980,6 +985,8 @@ TEST_F(JobSchedulerTest, GresRecoveryPreservesPersistedRequestsAndAllocations) {
         parent_node.ToResourceView();
     EXPECT_TRUE(
         Ctld::JobScheduler::CheckJobValidity(&pending, true).has_value());
+    EXPECT_EQ(FromGrpcGresMap(pending.RuntimeAttr().requested_gres()),
+              historical_pending_requested);
     crane::grpc::JobInfo job_info;
     pending.SetFieldsOfJobInfo(&job_info);
     EXPECT_EQ(job_info.has_gres_per_node(), kind != "absent");
@@ -1001,6 +1008,10 @@ TEST_F(JobSchedulerTest, GresRecoveryPreservesPersistedRequestsAndAllocations) {
     ResourceV3 allocation;
     allocation.AddResourceInNode("node0", used);
     step->SetAllocatedRes(allocation);
+    step->SetReqTotalResView(step->req_node_res_view * step->node_num +
+                             step->req_task_res_view * step->ntasks);
+    const auto historical_step_requested =
+        FromGrpcGresMap(step->RuntimeAttr().requested_gres());
 
     for (const auto status : {crane::grpc::Configuring, crane::grpc::Running,
                               crane::grpc::Completing}) {
@@ -1022,6 +1033,8 @@ TEST_F(JobSchedulerTest, GresRecoveryPreservesPersistedRequestsAndAllocations) {
                 persisted_gres);
       EXPECT_EQ(restored->req_node_res_view.GetGresMap(), expected_gres);
       EXPECT_EQ(restored->req_total_res_view.GetGresMap(), expected_gres);
+      EXPECT_EQ(FromGrpcGresMap(restored->RuntimeAttr().requested_gres()),
+                historical_step_requested);
       const auto& restored_node = restored->AllocatedRes().At("node0");
       EXPECT_TRUE(restored_node <= used);
       EXPECT_TRUE(used <= restored_node);

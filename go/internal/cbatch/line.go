@@ -35,7 +35,7 @@ type cLineProcessor struct {
 }
 
 func (c *cLineProcessor) Process(line string, sh *[]string, args *[]CbatchArg) error {
-	line = strings.TrimSpace(line)
+	line = strings.TrimLeft(line, directiveSpace)
 	tail, ok := strings.CutPrefix(line, "#CBATCH")
 	if !ok {
 		return fmt.Errorf("invalid batch directive %q", line)

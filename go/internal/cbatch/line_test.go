@@ -25,6 +25,8 @@ func TestCLineProcessorNativeValues(t *testing.T) {
 		{"quoted backslashes", `#CBATCH -J "C:\work\\name\"quoted\""`, []CbatchArg{{"-J", `C:\work\name"quoted"`}}},
 		{"single quoted backslash quote", `#CBATCH -J 'a\'b`, []CbatchArg{{"-J", `a\b`}}},
 		{"trailing literal backslash", `#CBATCH --output result\`, []CbatchArg{{"--output", `result\`}}},
+		{"trailing escaped space", "#CBATCH --output result\\ ", []CbatchArg{{"--output", "result "}}},
+		{"trailing escaped tab", "#CBATCH --output result\\\t", []CbatchArg{{"--output", "result\t"}}},
 		{"multiple quoted options", `#CBATCH -J 'two words' --output="result file.out" --comment=pre"two words"post`, []CbatchArg{{"-J", "two words"}, {"--output", "result file.out"}, {"--comment", "pretwo wordspost"}}},
 		{"bare JSON", `#CBATCH --extra-attr {"key":"value"}`, []CbatchArg{{"--extra-attr", `{"key":"value"}`}}},
 		{"bare JSON spacing and escapes", `#CBATCH --extra-attr { "key": "a \"quote\" and #hash", "path": "C:\\work", "nested": [1, {"x": 2}] } --output result.out`, []CbatchArg{{"--extra-attr", `{ "key": "a \"quote\" and #hash", "path": "C:\\work", "nested": [1, {"x": 2}] }`}, {"--output", "result.out"}}},

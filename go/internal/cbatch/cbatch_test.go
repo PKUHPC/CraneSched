@@ -188,6 +188,30 @@ func TestBuildCbatchJobNativeDirectiveValues(t *testing.T) {
 	}
 }
 
+func TestBuildCbatchJobPreservesEscapedTrailingWhitespace(t *testing.T) {
+	for _, tc := range []struct {
+		name, directive, want string
+	}{
+		{"space", "#CBATCH --output result\\ ", "result "},
+		{"tab", "#CBATCH --output result\\\t", "result\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := filepath.Join(t.TempDir(), "job.sh")
+			body := "#!/bin/sh\n" + tc.directive + "\ntrue\n"
+			if err := os.WriteFile(script, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			job, err := BuildCbatchJob(&cobra.Command{}, []string{script}, &util.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := job.GetIoMeta().OutputFilePattern; got != tc.want {
+				t.Fatalf("output pattern = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBuildCbatchJobNativeDirectiveOptionValues(t *testing.T) {
 	oldWrap := FlagWrappedScript
 	FlagWrappedScript = ""
