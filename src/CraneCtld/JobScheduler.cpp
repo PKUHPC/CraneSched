@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <numeric>
 
@@ -49,6 +50,79 @@ namespace Ctld {
 using namespace std::chrono_literals;
 
 namespace {
+
+// Validate before ResourceView multiplication, whose arithmetic is unchecked.
+// Admission policies must not invalidate recovered requests or new steps'
+// inherited parent requests accepted by older controllers.
+CraneExpectedRich<void> ValidateGresRequest_(GresMap& gres, uint32_t node_count,
+                                             bool allow_legacy_request) {
+  constexpr auto max_count = std::numeric_limits<uint64_t>::max();
+  for (const auto& [name, count] : gres) {
+    if (!allow_legacy_request && name == "shard" &&
+        (count.total != 0 ||
+         std::ranges::any_of(count.specified, [](const auto& entry) {
+           return entry.second != 0;
+         }))) {
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_RESOURCE,
+                        "GRES 'shard' execution is not supported"));
+    }
+    uint64_t typed_total = 0;
+    for (const auto& [type, value] : count.specified) {
+      if (value > max_count - typed_total) {
+        return std::unexpected(FormatRichErr(
+            CraneErrCode::ERR_INVALID_RESOURCE,
+            "GRES '{}' specified type counts overflow uint64", name));
+      }
+      typed_total += value;
+    }
+    if (!allow_legacy_request && typed_total > count.total) {
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_INVALID_RESOURCE,
+          "GRES '{}' total is smaller than its specified type counts", name));
+    }
+    // Legacy requests can have more specified devices than total. Preserve
+    // both counts, but still protect their aggregation across nodes.
+    if (node_count != 0 &&
+        std::max(count.total, typed_total) > max_count / node_count) {
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_INVALID_RESOURCE,
+          "GRES '{}' per-node count multiplied by {} nodes overflows uint64",
+          name, node_count));
+    }
+  }
+  // Older controllers persisted zeros even though scheduling ignored them.
+  // Drop only zero requirements; legacy total=0 with positive types must retain
+  // its specified devices rather than acquire a new meaning during recovery.
+  for (auto& [name, count] : gres)
+    std::erase_if(count.specified,
+                  [](const auto& entry) { return entry.second == 0; });
+  std::erase_if(gres, [](const auto& entry) {
+    return entry.second.total == 0 && entry.second.specified.empty();
+  });
+  return {};
+}
+
+// Only canonicalize newly admitted wire requests. Keep historical records
+// unchanged, but prevent rollback from restoring fresh zero requirements for
+// nonexistent devices that the scheduling view has already removed.
+void CanonicalizeGresRequest_(crane::grpc::GresMap* wire) {
+  auto* names = wire->mutable_name_gres_map();
+  for (auto name = names->begin(); name != names->end();) {
+    auto* types = name->second.mutable_specified();
+    for (auto type = types->begin(); type != types->end();) {
+      if (type->second == 0)
+        type = types->erase(type);
+      else
+        ++type;
+    }
+    // Inherited legacy requests can have total=0 with positive typed counts.
+    if (name->second.total() == 0 && types->empty())
+      name = names->erase(name);
+    else
+      ++name;
+  }
+}
 
 bool ViolatesContainerStepTaskLimit_(const StepInCtld& step) {
   return step.StepToCtld().ntasks_per_node() > 1 ||
@@ -9156,6 +9230,12 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
   job->MutableJobToCtld()->set_node_num_min(job->node_num_min);
   job->MutableJobToCtld()->set_node_num_max(job->node_num_max);
 
+  auto gres_result = ValidateGresRequest_(job->req_node_res_view.GetGresMap(),
+                                          job->node_num_max, is_recovery);
+  if (!gres_result) return gres_result;
+  if (!is_recovery && job->JobToCtld().has_gres_per_node())
+    CanonicalizeGresRequest_(job->MutableJobToCtld()->mutable_gres_per_node());
+
   auto part_it = g_config.Partitions.find(job->partition_id);
   if (part_it == g_config.Partitions.end()) {
     CRANE_ERROR("Failed to call AcquireJobAttributes: no such partition {}",
@@ -9326,7 +9406,8 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
         job->ntasks_per_node_min, job->ntasks_per_node_max);
 
     job->SetReqTotalResView(job->req_node_res_view * job->node_num +
-                            job->req_task_res_view * job->ntasks);
+                                job->req_task_res_view * job->ntasks,
+                            !is_recovery);
     CRANE_TRACE("Job #{} total res:{}", job->JobId(),
                 util::ReadableResourceView(job->req_total_res_view));
   }
@@ -9798,7 +9879,8 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
       job->node_num = selected_node_num;
       if (job->node_num == 0) {
         job->SetReqTotalResView(job->req_node_res_view * job->node_num_min +
-                                job->req_task_res_view * job->ntasks);
+                                    job->req_task_res_view * job->ntasks,
+                                !recovering);
       } else {
         job->node_num_min = job->node_num;
         job->node_num_max = job->node_num;
@@ -9811,7 +9893,8 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
              job->ntasks - (job->node_num - 1) * job->ntasks_per_node_min});
 
         job->SetReqTotalResView(job->req_node_res_view * job->node_num +
-                                job->req_task_res_view * job->ntasks);
+                                    job->req_task_res_view * job->ntasks,
+                                !recovering);
         CRANE_TRACE("Job #{} total res:{}", job->JobId(),
                     util::ReadableResourceView(job->req_total_res_view));
       }
@@ -9928,6 +10011,30 @@ bool JobScheduler::RecoverJobSteps(
 
 CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
                                                         bool is_recovery) {
+  // Only fresh submissions inherit omitted GRES. Recovery must preserve the
+  // persisted request, including absence in legacy records.
+  // An explicit override, including empty, replaces the whole parent request.
+  const bool inherits_parent_gres = !is_recovery &&
+                                    !step->StepToCtld().has_gres_per_node() &&
+                                    step->job->JobToCtld().has_gres_per_node();
+  if (inherits_parent_gres) {
+    *step->MutableStepToCtld()->mutable_gres_per_node() =
+        step->job->JobToCtld().gres_per_node();
+    step->req_node_res_view.GetGresMap() =
+        FromGrpcGresMap(step->StepToCtld().gres_per_node());
+  }
+  auto gres_result =
+      ValidateGresRequest_(step->req_node_res_view.GetGresMap(), step->node_num,
+                           is_recovery || inherits_parent_gres);
+  if (!gres_result) {
+    CRANE_ERROR("Invalid GRES request for step #{}.{}: {}", step->job_id,
+                step->StepId(), gres_result.error().description());
+    return std::unexpected(gres_result.error().code());
+  }
+  if (!is_recovery && step->StepToCtld().has_gres_per_node())
+    CanonicalizeGresRequest_(
+        step->MutableStepToCtld()->mutable_gres_per_node());
+
   // The parent Pod configuration first becomes available during submission
   // here. Apply the inherited identity before scheduling or node
   // reconciliation.
@@ -10126,7 +10233,8 @@ CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
   }
 
   step->SetReqTotalResView(step->req_node_res_view * step->node_num +
-                           step->req_task_res_view * step->ntasks);
+                               step->req_task_res_view * step->ntasks,
+                           !is_recovery);
 
   return {};
 }
@@ -10233,8 +10341,35 @@ CraneExpected<void> JobScheduler::CheckStepValidity(StepInCtld* step) {
     return std::unexpected{CraneErrCode::ERR_PERMISSION_DENIED};
   }
 
-  if (!(step->req_total_res_view <= job->req_total_res_view))
+  const auto& requested = step->req_total_res_view;
+  const auto& parent = job->req_total_res_view;
+  if (requested.GetCpuCount() > parent.GetCpuCount() ||
+      requested.GetMemoryBytes() > parent.GetMemoryBytes() ||
+      requested.GetMemorySwBytes() > parent.GetMemorySwBytes())
     return std::unexpected{CraneErrCode::ERR_STEP_RES_BEYOND};
+
+  for (const auto& [name, count] : requested.GetGresMap()) {
+    const auto it = parent.GetGresMap().find(name);
+    if (it == parent.GetGresMap().end())
+      return std::unexpected{CraneErrCode::ERR_STEP_RES_BEYOND};
+    const auto& limit = it->second;
+    // Legacy parents may have allocated all typed devices even when their
+    // recorded total is smaller. Compare their effective capacity without
+    // rewriting the historical request or weakening actual allocation checks.
+    uint64_t typed_total = 0;
+    for (const auto& [type, value] : limit.specified) {
+      if (value > std::numeric_limits<uint64_t>::max() - typed_total)
+        return std::unexpected{CraneErrCode::ERR_INVALID_RESOURCE};
+      typed_total += value;
+    }
+    if (count.total > std::max(limit.total, typed_total))
+      return std::unexpected{CraneErrCode::ERR_STEP_RES_BEYOND};
+    for (const auto& [type, value] : count.specified) {
+      const auto type_it = limit.specified.find(type);
+      if (type_it == limit.specified.end() || value > type_it->second)
+        return std::unexpected{CraneErrCode::ERR_STEP_RES_BEYOND};
+    }
+  }
 
   return {};
 }

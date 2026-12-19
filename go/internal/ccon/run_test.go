@@ -10,6 +10,44 @@ import (
 	"github.com/spf13/cobra"
 )
 
+func TestContainerStepGresPresence(t *testing.T) {
+	for _, tc := range []struct {
+		args             []string
+		count            uint64
+		present, invalid bool
+	}{
+		{nil, 0, false, false},
+		{[]string{"--gres=none"}, 0, true, false},
+		{[]string{"--gres=shard:0"}, 0, true, false},
+		{[]string{"--gres=shard:a100"}, 1, true, false},
+		{[]string{"--gres=shard:1K"}, 1024, true, false},
+		{[]string{"--gres=shard:4", "--gres=shard:2"}, 2, true, false},
+		{[]string{"--gres="}, 0, true, true},
+		{[]string{"--gres=gpu:1,shard:1"}, 0, true, true},
+	} {
+		flags := &Flags{}
+		cmd := &cobra.Command{}
+		cmd.Flags().StringVar(&flags.Crane.Gres, "gres", "", "")
+		if err := cmd.ParseFlags(tc.args); err != nil {
+			t.Fatal(err)
+		}
+		step := &protos.StepToCtld{}
+		err := applyStepResourceOptions(cmd, flags, step)
+		if tc.invalid {
+			if err == nil {
+				t.Fatalf("accepted %v", tc.args)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (step.GresPerNode != nil) != tc.present || step.GetGresPerNode().GetNameGresMap()["shard"].GetTotal() != tc.count {
+			t.Fatalf("%v produced %v", tc.args, step.GresPerNode)
+		}
+	}
+}
+
 func TestBuildPodMetaAppliesContainerIdentityPolicy(t *testing.T) {
 	tests := []struct {
 		name    string

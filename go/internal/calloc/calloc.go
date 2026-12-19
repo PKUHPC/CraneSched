@@ -357,6 +357,30 @@ CallocStateMachineLoop:
 	}
 }
 
+func buildGresPerNode(cmd *cobra.Command) (*protos.GresMap, error) {
+	hasGres := cmd.Flags().Changed("gres")
+	gresValue, _ := cmd.Flags().GetString("gres")
+	hasGPU := cmd.Flags().Changed("gpus-per-node")
+	gpuValue, _ := cmd.Flags().GetString("gpus-per-node")
+
+	var gres *protos.GresMap
+	if hasGres {
+		var err error
+		gres, err = util.ParseGres(gresValue)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --gres: %w", err)
+		}
+	}
+	if hasGPU {
+		gpu, err := util.ParseGpusPerNodeStr(gpuValue)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --gpus-per-node: %w", err)
+		}
+		return util.MergeGPURequest(gres, gpu)
+	}
+	return gres, nil
+}
+
 func MainCalloc(cmd *cobra.Command, args []string) error {
 	util.InitDiagLogger(FlagDebugLevel)
 
@@ -441,16 +465,9 @@ func MainCalloc(cmd *cobra.Command, args []string) error {
 		job.CpusPerTask = &cpuPerTask
 	}
 
-	setGresGpusFlag := false
-	if FlagGres != "" {
-		gresMap, err := util.ParseGres(FlagGres)
-		if err != nil {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --gres value '%s'", FlagGres))
-		}
-		job.GresPerNode = gresMap
-		if _, exist := gresMap.NameGresMap[util.GresGpuName]; exist {
-			setGresGpusFlag = true
-		}
+	job.GresPerNode, err = buildGresPerNode(cmd)
+	if err != nil {
+		return util.NewCraneErr(util.ErrorCmdArg, err.Error())
 	}
 	if FlagMem != "" {
 		memInByte, err := util.ParseMemStringAsByte(FlagMem)
@@ -532,17 +549,6 @@ func MainCalloc(cmd *cobra.Command, args []string) error {
 	}
 	if cmd.Flags().Changed("wckey") {
 		job.Wckey = &FlagWckey
-	}
-	if FlagGpusPerNode != "" {
-		if setGresGpusFlag {
-			return util.NewCraneErr(util.ErrorCmdArg, "Cannot specify both --gres gpus and --gpus-per-node flags simultaneously")
-		}
-		gpuDeviceMap, err := util.ParseGpusPerNodeStr(FlagGpusPerNode)
-		if err != nil {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --gpus-per-node value '%s'", FlagGpusPerNode))
-
-		}
-		job.GresPerNode = gpuDeviceMap
 	}
 	if FlagDependency != "" {
 		err := util.SetJobDependencies(job, FlagDependency)

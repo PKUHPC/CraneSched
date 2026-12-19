@@ -387,6 +387,39 @@ TEST(CtldPublicDefs, JobRecoveryRetainsNormalizedGresRequest) {
   EXPECT_TRUE(recovered.req_total_res_view.GetGresMap().empty());
 }
 
+TEST(CtldPublicDefs, JobTotalRecomputeCanKeepHistoricalRequestedGres) {
+  crane::grpc::JobToCtld request;
+  request.set_type(crane::grpc::Batch);
+  request.set_node_num_min(2);
+  request.set_node_num_max(2);
+  request.set_ntasks(2);
+  auto& gpu =
+      (*request.mutable_gres_per_node()->mutable_name_gres_map())["gpu"];
+  gpu.set_total(1);
+  (*gpu.mutable_specified())["a100"] = 1;
+  (*gpu.mutable_specified())["unconfigured"] = 0;
+
+  Ctld::JobInCtld job;
+  job.SetFieldsByJobToCtld(request);
+  job.SetStatus(crane::grpc::Pending);
+  job.SetReqTotalResView(job.req_node_res_view * 2 +
+                         job.req_task_res_view * job.ntasks);
+  const auto historical_requested = job.RuntimeAttr().requested_gres();
+  const auto& historical_gpu = historical_requested.name_gres_map().at("gpu");
+  EXPECT_EQ(historical_gpu.specified().at("unconfigured"), 0);
+
+  auto& view = job.req_node_res_view.GetGresMap();
+  view["gpu"].specified.erase("unconfigured");
+  job.SetReqTotalResView(
+      job.req_node_res_view * 2 + job.req_task_res_view * job.ntasks, false);
+  EXPECT_EQ(FromGrpcGresMap(job.RuntimeAttr().requested_gres()),
+            FromGrpcGresMap(historical_requested));
+  const auto& total = job.req_total_res_view.GetGresMap().at("gpu");
+  EXPECT_EQ(total.total, 2);
+  EXPECT_EQ(total.specified,
+            (std::unordered_map<std::string, uint64_t>{{"a100", 2}}));
+}
+
 TEST(CtldPublicDefs, StepRecoveryRetainsRequestAndKnownEmptyGres) {
   Ctld::JobInCtld job;
   job.type = crane::grpc::Batch;
@@ -569,6 +602,90 @@ void SetupJobAllocation(Ctld::JobInCtld& job,
 }
 
 }  // namespace
+
+TEST(CtldPublicDefs, GpuBlockedHeadHoldsCpuOnlyStepInFifo) {
+  constexpr uint64_t kMemoryPerStep = 256ULL * 1024 * 1024;
+  const std::vector<CranedId> nodes{"node-a"};
+  Ctld::JobInCtld job;
+  job.SetJobId(80);
+  job.SetStatus(crane::grpc::Running);
+  job.SetPrimaryStepStatus(crane::grpc::Invalid);
+  SetupJobAllocation(job, nodes);
+  auto allocation = job.AllocatedRes();
+  auto& node = allocation.At("node-a");
+  node.GetCpuSet().cpu_count = cpu_t{4};
+  node.GetGres()["gpu"]["a100"].insert("/dev/gpu0");
+  job.SetStepResAvail(allocation);
+  job.SetAllocatedRes(std::move(allocation));
+  job.SetDaemonStep(MakeDaemonStep(&job, nodes));
+  job.DaemonStep()->SetStatus(crane::grpc::Running);
+  ASSERT_TRUE(job.IsAcceptingNewSteps());
+
+  step_id_t next_step_id = Ctld::kPrimaryStepId + 1;
+  auto queue_step = [&](bool needs_gpu) {
+    crane::grpc::StepToCtld request;
+    request.set_job_id(job.JobId());
+    request.set_type(crane::grpc::Interactive);
+    request.set_node_num(1);
+    request.set_ntasks(1);
+    request.set_ntasks_per_node(1);
+    request.set_cpus_per_task(1);
+    request.set_mem_per_node(kMemoryPerStep);
+    auto* gres = request.mutable_gres_per_node();
+    if (needs_gpu) (*gres->mutable_name_gres_map())["gpu"].set_total(1);
+    auto step = std::make_unique<Ctld::CommonStepInCtld>();
+    step->SetFieldsByStepToCtld(request);
+    step->SetStepId(next_step_id++);
+    step->ntasks_per_node_min = 1;
+    auto* ptr = step.get();
+    job.AddStep(std::move(step));
+    return ptr;
+  };
+
+  auto* a = queue_step(true);
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  ASSERT_EQ(job.SchedulePendingSteps(&scheduled), 1U);
+  ASSERT_EQ(scheduled, (std::vector<Ctld::CommonStepInCtld*>{a}));
+  EXPECT_EQ(a->AllocatedRes().At("node-a").GetGres(),
+            job.AllocatedRes().At("node-a").GetGres());
+
+  // B already has its effective GPU request, as after inheritance. This test
+  // exercises FIFO scheduling, not admission-time request inheritance.
+  auto* b = queue_step(true);
+  auto* c = queue_step(false);  // Explicitly empty GRES: CPU-only.
+  const auto available = job.StepResAvail().At("node-a");
+  EXPECT_EQ(available.GetCpuSet().cpu_count, cpu_t{3});
+  ResourceInNodeV3 feasible;
+  auto cpu_only_request = c->req_node_res_view + c->req_task_res_view;
+  ASSERT_TRUE(cpu_only_request.GetFeasibleResourceInNode(available, &feasible));
+
+  scheduled.clear();
+  EXPECT_EQ(job.SchedulePendingSteps(&scheduled), 0U);
+  EXPECT_TRUE(scheduled.empty());
+  EXPECT_EQ(b->Status(), crane::grpc::Pending);
+  EXPECT_EQ(c->Status(), crane::grpc::Pending);
+  const auto& still_available = job.StepResAvail().At("node-a");
+  EXPECT_EQ(still_available.GetCpuSet().cpu_count,
+            available.GetCpuSet().cpu_count);
+  EXPECT_EQ(still_available.GetGres(), available.GetGres());
+  EXPECT_EQ(still_available.GetMemoryBytes(), available.GetMemoryBytes());
+  EXPECT_EQ(still_available.GetMemorySwBytes(), available.GetMemorySwBytes());
+
+  ASSERT_NE(job.EraseStep(a->StepId()), nullptr);
+  EXPECT_EQ(job.SchedulePendingSteps(&scheduled), 2U);
+  EXPECT_EQ(scheduled, (std::vector<Ctld::CommonStepInCtld*>{b, c}));
+  EXPECT_EQ(b->Status(), crane::grpc::Configuring);
+  EXPECT_EQ(c->Status(), crane::grpc::Configuring);
+  EXPECT_EQ(b->AllocatedRes().At("node-a").GetGres(),
+            job.AllocatedRes().At("node-a").GetGres());
+  EXPECT_TRUE(c->AllocatedRes().At("node-a").GetGres().IsZero());
+  EXPECT_EQ(job.StepResAvail().At("node-a").GetCpuSet().cpu_count, cpu_t{2});
+  EXPECT_EQ(
+      job.StepResAvail().At("node-a").GetMemoryBytes(),
+      job.AllocatedRes().At("node-a").GetMemoryBytes() - 2 * kMemoryPerStep);
+  EXPECT_EQ(job.Status(), crane::grpc::Running);
+  EXPECT_EQ(job.DaemonStep()->Status(), crane::grpc::Running);
+}
 
 class MpiFailureStateMachineTest
     : public ::testing::TestWithParam<crane::grpc::JobStatus> {};

@@ -123,6 +123,11 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 	}
 	now := time.Now().In(utils.CommandTimezone(env))
 	validate := func(name, value string) error {
+		// GRES options are validated after all sources and repeated options
+		// have selected their effective value, in setGres.
+		if name == "gres" || name == "gpus" || name == "gpus-per-node" {
+			return nil
+		}
 		return validateOptionSyntax(name, value, now, early.has("test-only"))
 	}
 	chosen := options{}

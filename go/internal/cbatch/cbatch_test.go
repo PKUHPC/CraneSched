@@ -6,9 +6,255 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"github.com/spf13/cobra"
+	"google.golang.org/protobuf/proto"
 )
+
+func TestBatchGresSourcesAndScanning(t *testing.T) {
+	oldWrap := FlagWrappedScript
+	FlagWrappedScript = ""
+	t.Cleanup(func() { FlagWrappedScript = oldWrap })
+	for _, tc := range []struct {
+		name, script string
+		flags        []string
+		want         uint64
+		wantErr      bool
+	}{
+		{"script-repeat", "#CBATCH --gres=shard:8 --gres 'shard:2'\ntrue\n#CBATCH --gres=shard:99", nil, 2, false},
+		{"native-after-command", "#CBATCH --gres=shard:1\necho ready\n#CBATCH --gres=shard:4", nil, 1, false},
+		{"native-only-after-command", "cd /work\n#CBATCH --gres=shard:3", nil, 0, false},
+		{"native-invalid-after-command", "true\n#CBATCH --gres=shard:-1", nil, 0, false},
+		{"native-unclosed-quote-after-command", "#CBATCH --gres=shard:2\ntrue\n#CBATCH --gres='unterminated", nil, 2, false},
+		{"native-comments-and-blanks", "# comment\n\n#CBATCH --gres=shard:3\n# another comment\n\n#CBATCH --gres=shard:4\ntrue", nil, 4, false},
+		{"sbatch-line-is-comment", "#SBATCH --gres=shard:7\ntrue", nil, 0, false},
+		{"sbatch-invalid-line-is-comment", "#SBATCH --gres='unterminated\ntrue", nil, 0, false},
+		{"native-column-zero", "#CBATCH --gres=shard:2\ntrue\n  #CBATCH --gres=shard:9", nil, 2, false},
+		{"adjacent-marker", "#CBATCH--gres=shard:3\ntrue", nil, 3, false},
+		{"adjacent-marker-multiple", "#CBATCH--gres=shard:8 --gres=shard:2\ntrue", nil, 2, false},
+		{"adjacent-marker-invalid", "#CBATCH--gres=shard:-1\ntrue", nil, 0, true},
+		{"ordinary-cbatch-comment", "#CBATCHING notes --gres=shard:-1\ntrue", nil, 0, false},
+		{"ordinary-comment-does-not-stop-scan", "#CBATCHING note\n#CBATCH --gres=shard:2\ntrue", nil, 2, false},
+		{"zero", "#CBATCH --gres=shard:0\ntrue", nil, 0, false},
+		{"empty", "#CBATCH --gres=\ntrue", nil, 0, true},
+		{"cli-overrides-script", "#CBATCH --gres=gpu:1,shard:1\ntrue", []string{"--gres=shard:4"}, 4, false},
+		{"explicit-none", "#CBATCH --gres=shard:8\ntrue", []string{"--gres=none"}, 0, false},
+		{"alias-conflict", "#CBATCH --gres=shard:8\ntrue", []string{"--gpus-per-node=1"}, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := &cobra.Command{}
+			cmd.Flags().String("gres", "", "")
+			cmd.Flags().String("gpus-per-node", "", "")
+			if err := cmd.ParseFlags(tc.flags); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "job.sh")
+			if err := os.WriteFile(path, []byte("#!/bin/sh\n"+tc.script+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			job, err := BuildCbatchJob(cmd, []string{path}, &util.Config{})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("accepted invalid resource request")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.GresPerNode.GetNameGresMap()["shard"].GetTotal() != tc.want {
+				t.Fatalf("request=%v", job.GresPerNode)
+			}
+		})
+	}
+}
+
+func TestBuildCbatchJobGresSourcePolicy(t *testing.T) {
+	oldWrap := FlagWrappedScript
+	FlagWrappedScript = ""
+	t.Cleanup(func() { FlagWrappedScript = oldWrap })
+	empty := &protos.GresMap{}
+	fpga := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"fpga": {Total: 2},
+	}}
+	combined := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"fpga": {Total: 2},
+		"gpu":  {Total: 3, Specified: map[string]uint64{"2080ti": 3}},
+	}}
+	gpu := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"gpu": {Total: 3, Specified: map[string]uint64{"2080ti": 3}},
+	}}
+	for _, tc := range []struct {
+		name, script string
+		flags        []string
+		want         *protos.GresMap
+		wantErr      string
+	}{
+		{name: "omitted"},
+		{name: "script", script: "#CBATCH --gres=fpga:2", want: fpga},
+		{name: "explicit-none", flags: []string{"--gres=none"}, want: empty},
+		{name: "explicit-zero", flags: []string{"--gres=gpu:0"}, want: empty},
+		{name: "invalid-script", script: "#CBATCH --gres=invalid:: --gpus-per-node=invalid", wantErr: "invalid --gres"},
+		{name: "cli-overrides-invalid-script", script: "#CBATCH --gres=invalid:: --gpus-per-node=invalid", flags: []string{"--gres=fpga:2", "--gpus-per-node=2080ti:3"}, want: combined},
+		{name: "last-gpu-cli", script: "#CBATCH --gres=fpga:2", flags: []string{"--gpus-per-node=invalid", "--gpus-per-node=2080ti:3"}, want: combined},
+		{name: "independent-sources", script: "#CBATCH --gres=fpga:2", flags: []string{"--gpus-per-node=2080ti:3"}, want: combined},
+		{name: "none-does-not-clear-alias", script: "#CBATCH --gpus-per-node=2080ti:3", flags: []string{"--gres=none"}, want: gpu},
+		{name: "empty-cli", script: "#CBATCH --gres=fpga:2", flags: []string{"--gres="}, wantErr: "invalid --gres"},
+		{name: "empty-gpu-cli", flags: []string{"--gpus-per-node="}, wantErr: "invalid --gpus-per-node"},
+		{name: "duplicate-gpu", script: "#CBATCH --gpus-per-node=1", flags: []string{"--gres=gpu:1"}, wantErr: "GPU requested both"},
+		{name: "shard-conflict", script: "#CBATCH --gpus-per-node=1", flags: []string{"--gres=shard:1"}, wantErr: "gpu and shard"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := &cobra.Command{}
+			cmd.Flags().String("gres", "", "")
+			cmd.Flags().String("gpus-per-node", "", "")
+			if err := cmd.ParseFlags(tc.flags); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "job.sh")
+			if err := os.WriteFile(path, []byte("#!/bin/sh\n"+tc.script+"\ntrue\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			job, err := BuildCbatchJob(cmd, []string{path}, &util.Config{})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (job.GresPerNode == nil) != (tc.want == nil) || !proto.Equal(job.GresPerNode, tc.want) {
+				t.Fatalf("request=%v, want %v", job.GresPerNode, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseCbatchScriptRetainsLinesAfterCommand(t *testing.T) {
+	body := "#!/bin/sh\n# comment\n\ntrue\n#CBATCH --gres='unterminated\necho done\n"
+	path := filepath.Join(t.TempDir(), "job.sh")
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var args []CbatchArg
+	var shell []string
+	if err := ParseCbatchScript(path, &args, &shell); err != nil {
+		t.Fatal(err)
+	}
+	if len(args) != 0 || strings.Join(shell, "\n")+"\n" != body {
+		t.Fatalf("late directive was parsed or script changed: args=%v shell=%q", args, shell)
+	}
+}
+
+func TestParseCbatchScriptIgnoresSBATCHDirectives(t *testing.T) {
+	body := "#!/bin/sh\n#SBATCH --gres='unterminated\n#SBATCH --gres=shard:9\ntrue\n"
+	path := filepath.Join(t.TempDir(), "job.sh")
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var args []CbatchArg
+	var shell []string
+	if err := ParseCbatchScript(path, &args, &shell); err != nil {
+		t.Fatal(err)
+	}
+	if len(args) != 0 || strings.Join(shell, "\n")+"\n" != body {
+		t.Fatalf("SBATCH comment was parsed or script changed: args=%v shell=%q", args, shell)
+	}
+}
+
+func TestBuildCbatchJobNativeDirectiveValues(t *testing.T) {
+	const extra = `{ "key": "value with spaces and \"quotes\"", "path": "C:\\work", "hash": "#1" }`
+	script := filepath.Join(t.TempDir(), "job.sh")
+	body := "#!/bin/sh\n#CBATCH --output -result.log -J \"-foo\" --error job#1.out\n" +
+		"#CBATCH --extra-attr " + extra + " --hold --get-user-env=false\ntrue\n"
+	if err := os.WriteFile(script, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	job, err := BuildCbatchJob(&cobra.Command{}, []string{script}, &util.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Name != "-foo" || job.GetIoMeta().OutputFilePattern != "-result.log" || job.GetIoMeta().ErrorFilePattern != "job#1.out" {
+		t.Fatalf("directive values changed: name=%q io=%v", job.Name, job.GetIoMeta())
+	}
+	if job.ExtraAttr != extra {
+		t.Errorf("extra attributes = %q, want %q", job.ExtraAttr, extra)
+	}
+	if !job.Hold || job.GetUserEnv {
+		t.Errorf("boolean directives: hold=%v get-user-env=%v", job.Hold, job.GetUserEnv)
+	}
+}
+
+func TestBuildCbatchJobPreservesEscapedTrailingWhitespace(t *testing.T) {
+	for _, tc := range []struct {
+		name, directive, want string
+	}{
+		{"space", "#CBATCH --output result\\ ", "result "},
+		{"tab", "#CBATCH --output result\\\t", "result\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := filepath.Join(t.TempDir(), "job.sh")
+			body := "#!/bin/sh\n" + tc.directive + "\ntrue\n"
+			if err := os.WriteFile(script, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			job, err := BuildCbatchJob(&cobra.Command{}, []string{script}, &util.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := job.GetIoMeta().OutputFilePattern; got != tc.want {
+				t.Fatalf("output pattern = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildCbatchJobNativeDirectiveOptionValues(t *testing.T) {
+	oldWrap := FlagWrappedScript
+	FlagWrappedScript = ""
+	t.Cleanup(func() { FlagWrappedScript = oldWrap })
+	for _, tc := range []struct {
+		name, directive, wantError string
+	}{
+		{"attached", `-N2 -Jname -o-output`, ""},
+		{"detached", `-N 2 -J name --output "-output"`, ""},
+		{"equals", `-N=2 --job-name=name --output=-output`, ""},
+		{"negative attached nodes", `-N-2`, "-N value '-2' in script"},
+		{"negative detached nodes", `-N -2`, "-N value '-2' in script"},
+		{"missing argument", `--output`, "--output requires an argument"},
+		{"unknown option", `--no-such-option=value`, "unrecognized directive"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := filepath.Join(t.TempDir(), "job.sh")
+			body := "#!/bin/sh\n#CBATCH " + tc.directive + " --hold --get-user-env=false\ntrue\n"
+			if tc.wantError != "" {
+				body = "#!/bin/sh\n#CBATCH " + tc.directive + "\ntrue\n"
+			}
+			if err := os.WriteFile(script, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			job, err := BuildCbatchJob(&cobra.Command{}, []string{script}, &util.Config{})
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.NodeNumMin != 2 || job.NodeNumMax != 2 || job.Name != "name" || job.GetIoMeta().OutputFilePattern != "-output" {
+				t.Fatalf("directive values changed: nodes=%d-%d name=%q io=%v", job.NodeNumMin, job.NodeNumMax, job.Name, job.GetIoMeta())
+			}
+			if !job.Hold || job.GetUserEnv {
+				t.Errorf("boolean directives: hold=%v get-user-env=%v", job.Hold, job.GetUserEnv)
+			}
+		})
+	}
+}
 
 func TestBuildCbatchJobSignalOptions(t *testing.T) {
 	oldSignal := FlagSignal
@@ -24,7 +270,7 @@ func TestBuildCbatchJobSignalOptions(t *testing.T) {
 		{name: "omitted"},
 		{name: "empty flag", flags: []string{"--signal="}, wantError: "--signal: empty signal"},
 		{name: "empty CBATCH option", directive: "#CBATCH --signal=", wantError: "--signal in script: empty signal"},
-		{name: "missing CBATCH value", directive: "#CBATCH --signal", wantError: "--signal in script: empty signal"},
+		{name: "missing CBATCH value", directive: "#CBATCH --signal", wantError: "--signal requires an argument"},
 		{name: "invalid CBATCH short option", directive: "#CBATCH -s 999@3", wantError: "-s in script: invalid signal number"},
 		{name: "invalid CBATCH time", directive: "#CBATCH --signal=R:USR1@65536", wantError: "--signal in script: invalid signal time"},
 		{name: "invalid script with valid flag", directive: "#CBATCH --signal=", flags: []string{"--signal=USR1"}, wantError: "--signal in script: empty signal"},

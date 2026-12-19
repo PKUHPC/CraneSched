@@ -40,10 +40,11 @@ type CbatchArg struct {
 	val  string
 }
 
-var (
-	setGresGpusFlag    = false
-	setGpusPerNodeFlag = false
-)
+// Script values remain unparsed until environment and CLI overrides are applied.
+type scriptGresOptions struct {
+	gres, gpusPerNode       string
+	gresSet, gpusPerNodeSet bool
+}
 
 // BuildCbatchJob reads flags and script file to build a job
 func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*protos.JobToCtld, error) {
@@ -107,9 +108,10 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 	structExtraFromScript := util.JobExtraAttrs{}
 	structExtraFromCli := util.JobExtraAttrs{}
 	podOpts := podOptions{userns: config.Container.UserNsEnabledByDefault}
+	var scriptGres scriptGresOptions
 
 	// Set args from the script
-	if err := applyScriptArgs(cmd, cbatchArgs, job, &structExtraFromScript, &podOpts); err != nil {
+	if err := applyScriptArgs(&scriptGres, cbatchArgs, job, &structExtraFromScript, &podOpts); err != nil {
 		return nil, err
 	}
 
@@ -162,29 +164,37 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 		}
 		job.ArraySpec = arraySpec
 	}
+	gresSpec, gpuSpec := scriptGres.gres, scriptGres.gpusPerNode
+	gresSet, gpuSet := scriptGres.gresSet, scriptGres.gpusPerNodeSet
 	if cmd.Flags().Changed("gres") {
-		gresMap, err := util.ParseGres(FlagGres)
+		gresSpec, err = cmd.Flags().GetString("gres")
 		if err != nil {
 			return nil, err
 		}
-		if _, exist := gresMap.NameGresMap[util.GresGpuName]; exist {
-			if setGpusPerNodeFlag {
-				return nil, fmt.Errorf("invalid argument: cannot specify both --gres gpus and --gpus-per-node flags simultaneously")
-			}
-			setGresGpusFlag = true
-		}
-		job.GresPerNode = gresMap
+		gresSet = true
 	}
 	if cmd.Flags().Changed("gpus-per-node") {
-		if setGresGpusFlag {
-			return nil, fmt.Errorf("invalid argument: cannot specify both --gres gpus and --gpus-per-node flags simultaneously")
-		}
-		setGpusPerNodeFlag = true
-		gpuDeviceMap, err := util.ParseGpusPerNodeStr(FlagGpusPerNode)
+		gpuSpec, err = cmd.Flags().GetString("gpus-per-node")
 		if err != nil {
-			return nil, fmt.Errorf("invalid argument: --gpus-per-node value '%s'", FlagGpusPerNode)
+			return nil, err
 		}
-		job.GresPerNode = gpuDeviceMap
+		gpuSet = true
+	}
+	if gresSet {
+		job.GresPerNode, err = util.ParseGres(gresSpec)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --gres: %w", err)
+		}
+	}
+	if gpuSet {
+		gpu, err := util.ParseGpusPerNodeStr(gpuSpec)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --gpus-per-node: %w", err)
+		}
+		job.GresPerNode, err = util.MergeGPURequest(job.GresPerNode, gpu)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if cmd.Flags().Changed("wckey") {
 		job.Wckey = &FlagWckey
@@ -359,7 +369,7 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 	return job, nil
 }
 
-func applyScriptArgs(cmd *cobra.Command, cbatchArgs []CbatchArg, job *protos.JobToCtld, extraFromScript *util.JobExtraAttrs, podOpts *podOptions) error {
+func applyScriptArgs(gresOpts *scriptGresOptions, cbatchArgs []CbatchArg, job *protos.JobToCtld, extraFromScript *util.JobExtraAttrs, podOpts *podOptions) error {
 	for _, arg := range cbatchArgs {
 		switch arg.name {
 		case "--parsable":
@@ -381,27 +391,9 @@ func applyScriptArgs(cmd *cobra.Command, cbatchArgs []CbatchArg, job *protos.Job
 			}
 			job.CpusPerTask = &num
 		case "--gres":
-			gresMap, err := util.ParseGres(arg.val)
-			if err != nil {
-				return fmt.Errorf("invalid argument: %s value '%s' in script", arg.name, arg.val)
-			}
-			if _, exist := gresMap.NameGresMap[util.GresGpuName]; exist {
-				if setGpusPerNodeFlag {
-					return fmt.Errorf("invalid argument: cannot specify both --gres gpus and --gpus-per-node flags simultaneously")
-				}
-				setGresGpusFlag = true
-			}
-			job.GresPerNode = gresMap
+			gresOpts.gres, gresOpts.gresSet = arg.val, true
 		case "--gpus-per-node":
-			if setGresGpusFlag {
-				return fmt.Errorf("invalid argument: cannot specify both --gres gpus and --gpus-per-node flags simultaneously")
-			}
-			setGpusPerNodeFlag = true
-			gpuDeviceMap, err := util.ParseGpusPerNodeStr(arg.val)
-			if err != nil {
-				return fmt.Errorf("invalid argument: %s value '%s' in script", arg.name, arg.val)
-			}
-			job.GresPerNode = gpuDeviceMap
+			gresOpts.gpusPerNode, gresOpts.gpusPerNodeSet = arg.val, true
 		case "--ntasks-per-node":
 			num, err := strconv.ParseUint(arg.val, 10, 32)
 			if err != nil {
@@ -684,16 +676,21 @@ func ParseCbatchScript(path string, args *[]CbatchArg, sh *[]string) error {
 	scanner := bufio.NewScanner(file)
 	// optionally, resize scanner's capacity for lines over 64K, see next example
 	num := 0
+	directives := true
 
 	for scanner.Scan() {
 		num++
 
 		// Arguments
 		var processor LineProcessor
-		if strings.HasPrefix(scanner.Text(), "#CBATCH") {
+		line := strings.TrimSpace(scanner.Text())
+		if directives && hasDirectiveMarker(scanner.Text(), "#CBATCH") {
 			processor = &cLineProcessor{}
 		} else {
 			processor = &defaultProcessor{}
+			if line != "" && !strings.HasPrefix(line, "#") {
+				directives = false
+			}
 		}
 		err := processor.Process(scanner.Text(), sh, args)
 		if err != nil {

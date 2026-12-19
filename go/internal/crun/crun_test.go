@@ -23,7 +23,65 @@ import (
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"github.com/spf13/cobra"
+	"google.golang.org/protobuf/proto"
 )
+
+func TestCrunGresRequestSources(t *testing.T) {
+	empty := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{}}
+	fpga := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"fpga": {Total: 2},
+	}}
+	gpu := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"gpu": {Total: 3, Specified: map[string]uint64{"2080ti": 3}},
+	}}
+	fpgaGPU := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"fpga": {Total: 2},
+		"gpu":  {Total: 3, Specified: map[string]uint64{"2080ti": 3}},
+	}}
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		want    *protos.GresMap
+		wantErr string
+	}{
+		{name: "omitted"},
+		{name: "gres", args: []string{"--gres=fpga:2"}, want: fpga},
+		{name: "gpu", args: []string{"--gpus-per-node=2080ti:3"}, want: gpu},
+		{name: "combined", args: []string{"--gres=fpga:2", "--gpus-per-node=2080ti:3"}, want: fpgaGPU},
+		{
+			name: "last-cli-options-override-invalid",
+			args: []string{"--gres=gpu:1,shard:1", "--gres=fpga:2", "--gpus-per-node=invalid", "--gpus-per-node=2080ti:3"},
+			want: fpgaGPU,
+		},
+		{name: "last-cli-gres-none", args: []string{"--gres=shard:9", "--gres", "none"}, want: empty},
+		{name: "cli-zero", args: []string{"--gres=gpu:0"}, want: empty},
+		{name: "none-does-not-clear-other-option", args: []string{"--gres=none", "--gpus-per-node=2080ti:3"}, want: gpu},
+		{name: "zero-does-not-conflict-with-alias", args: []string{"--gres=gpu:0", "--gpus-per-node=2080ti:3"}, want: gpu},
+		{name: "empty-cli-gres", args: []string{"--gres="}, wantErr: "invalid --gres:"},
+		{name: "empty-cli-gpu", args: []string{"--gpus-per-node="}, wantErr: "invalid --gpus-per-node:"},
+		{name: "duplicate-gpu", args: []string{"--gres=gpu:1", "--gpus-per-node=2080ti:3"}, wantErr: "GPU requested both through --gres and a GPU option"},
+		{name: "shard-conflict", args: []string{"--gres=shard:1", "--gpus-per-node=2080ti:3"}, wantErr: "gpu and shard cannot be requested together"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := &cobra.Command{}
+			cmd.Flags().String("gres", "", "")
+			cmd.Flags().String("gpus-per-node", "", "")
+			if err := cmd.ParseFlags(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			got, err := gresRequestFromCommand(cmd)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("resources=%v error=%v, want error containing %q", got, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || (got == nil) != (tc.want == nil) || !proto.Equal(got, tc.want) {
+				t.Fatalf("resources=%v error=%v, want %v", got, err, tc.want)
+			}
+		})
+	}
+}
 
 func TestMainCrunRejectsInvalidSignal(t *testing.T) {
 	oldSignal := FlagSignal
