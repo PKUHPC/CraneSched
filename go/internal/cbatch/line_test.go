@@ -18,6 +18,8 @@ func TestCLineProcessorNativeValues(t *testing.T) {
 		{"inline dash values", `#CBATCH --output=-result.log -J="-foo"`, []CbatchArg{{"--output", "-result.log"}, {"-J", "-foo"}}},
 		{"literal hash", `#CBATCH --output job#1.out --error 'job#2.err' # ignored --hold`, []CbatchArg{{"--output", "job#1.out"}, {"--error", "job#2.err"}}},
 		{"leading quoted hash", `#CBATCH -J '#job'`, []CbatchArg{{"-J", "#job"}}},
+		{"required hash-leading values", `#CBATCH --output #job.out -o#short.out --hold`, []CbatchArg{{"--output", "#job.out"}, {"-o", "#short.out"}, {"--hold", "true"}}},
+		{"boolean before comment", `#CBATCH --hold # ignored --output x`, []CbatchArg{{"--hold", "true"}}},
 		{"literal backslashes", `#CBATCH --output C:\work\result.out --error 'C:\work\error.log'`, []CbatchArg{{"--output", `C:\work\result.out`}, {"--error", `C:\work\error.log`}}},
 		{"escaped delimiters", `#CBATCH -J job\ name\#1\"quoted\"\\end`, []CbatchArg{{"-J", `job name#1"quoted"\end`}}},
 		{"quoted backslashes", `#CBATCH -J "C:\work\\name\"quoted\""`, []CbatchArg{{"-J", `C:\work\name"quoted"`}}},

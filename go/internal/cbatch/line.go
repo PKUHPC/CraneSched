@@ -137,14 +137,16 @@ func processNativeDirective(line string, args *[]CbatchArg) error {
 		} else {
 			line = strings.TrimLeft(line, directiveSpace)
 		}
-		missing := line == "" || (!attached && line[0] == '#')
+		comment := len(line) > 0 && line[0] == '#' &&
+			(len(line) == 1 || strings.ContainsRune(directiveSpace, rune(line[1])))
+		missing := line == "" || (!attached && comment)
 		if !assigned && flag.NoOptDefVal == "" &&
 			(missing || (requiresResourceValue(flag) && isRecognizedOption(firstDirectiveToken(line)))) {
 			return fmt.Errorf("%s requires an argument", name)
 		}
 		// Required arguments consume the next word even when it starts with '-'.
 		// Keep accepting detached boolean values as well as --flag=false.
-		if assigned || flag.NoOptDefVal == "" || (!missing && line[0] != '-') {
+		if assigned || flag.NoOptDefVal == "" || (!missing && line[0] != '-' && line[0] != '#') {
 			var err error
 			value, line, err = nativeDirectiveValue(line, flag.Name == "extra-attr")
 			if err != nil {

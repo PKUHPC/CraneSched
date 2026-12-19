@@ -58,7 +58,7 @@ CraneSched distinguishes between three types of steps:
 | `none` | Explicitly request no GRES |
 | `gpu:0` | Explicitly request zero; zero does not restore default inheritance |
 
-Counts support case-insensitive `K/M/G/T/P` suffixes: `K` and `KiB` multiply by 1024, while `KB` multiplies by 1000; the other suffixes follow the same convention. These suffixes represent **resource counts**, not device memory. Negative counts, fractions, empty fields, and integer overflow are rejected. Nonzero typed and untyped requests for the same resource cannot be mixed. A zero-count typed entry still belongs to the typed form, while a zero-count untyped entry does not participate as a nonzero untyped request.
+Counts support case-insensitive `K/M/G/T/P` suffixes: `K` and `KiB` multiply by 1024, while `KB` multiplies by 1000; the other suffixes follow the same convention. These suffixes represent **resource counts**, not device memory. When a type name matches a count suffix, the two-part spelling is interpreted as a count: for example, `gpu:1k` requests 1024 untyped GPUs per node. If the type is actually named `1k`, use the three-part spelling `gpu:1k:1`. Negative counts, fractions, empty fields, and integer overflow are rejected. Nonzero typed and untyped requests for the same resource cannot be mixed. A zero-count typed entry still belongs to the typed form, while a zero-count untyped entry does not participate as a nonzero untyped request.
 
 Within one list, the last nonzero count for each resource/type takes effect; zero entries do not clear an earlier nonzero entry. For example, `gpu:4,gpu:2` requests 2, while `gpu:4,gpu:0` still requests 4. The total is checked for overflow after the final count for each type has been determined; every individual input count must still be valid. Repeated types in `--gpus-per-node` also contribute only their final counts to the total.
 
@@ -89,7 +89,7 @@ Specify resources with `--gres` in `cbatch`, `calloc`, `crun`, or `ccon`. The na
 
 Native `cbatch` parses only `#CBATCH`; `#SBATCH` in a script is treated as an ordinary comment and is not parsed as options. The separate `sbatch` compatibility command keeps its own rules; do not mix them with `cbatch`.
 
-In native directives, options requiring an argument accept values starting with `-`, such as `--output -result.log`. A `#` inside a value is preserved literally, as in `--output=job#1.out`; options after a separate `#` comment introducer are not parsed. `--extra-attr` accepts a bare JSON object or JSON wrapped in outer quotes, for example `--extra-attr {"key":"value"}`.
+In native directives, options requiring an argument accept values starting with `-`, such as `--output -result.log`. A `#` inside a value is preserved literally, as in `--output=job#1.out`. When an option requires a value, the next token is consumed as that value if it starts with `#` but is not a standalone comment marker; the existing spelling `--output #job.out` therefore remains valid. Only a standalone `#` (followed by whitespace or at end of line) starts a comment, and options after it are not parsed. `--extra-attr` accepts a bare JSON object or JSON wrapped in outer quotes, for example `--extra-attr {"key":"value"}`.
 
 In `cbatch`, `calloc`, and `crun`, `--gpus-per-node` can be combined with other available non-GPU GRES such as FPGAs, but not with a GPU request in `--gres` or a positive `shard` request. `ccon` does not support `--gpus-per-node`; use `--gres` instead.
 
