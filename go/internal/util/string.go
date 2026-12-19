@@ -1430,6 +1430,8 @@ func RemoveBracketsWithoutDashOrComma(input string) string {
 // request for no GRES; callers must not replace it with inherited resources.
 func ParseGres(gres string) (*protos.GresMap, error) {
 	result := &protos.GresMap{NameGresMap: make(map[string]*protos.GresCount)}
+	seenTyped := make(map[string]bool)
+	nonzeroUntyped := make(map[string]bool)
 	if strings.EqualFold(gres, "none") {
 		return result, nil
 	}
@@ -1458,6 +1460,16 @@ func ParseGres(gres string) (*protos.GresMap, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid gres count in %q: %w", item, err)
 		}
+		typed := kind != ""
+		if (typed && nonzeroUntyped[name]) ||
+			(!typed && count != 0 && seenTyped[name]) {
+			return nil, fmt.Errorf("cannot mix typed and untyped gres %q", name)
+		}
+		if typed {
+			seenTyped[name] = true
+		} else if count != 0 {
+			nonzeroUntyped[name] = true
+		}
 		if count == 0 {
 			continue
 		}
@@ -1465,8 +1477,6 @@ func ParseGres(gres string) (*protos.GresMap, error) {
 		if entry == nil {
 			entry = &protos.GresCount{Specified: make(map[string]uint64)}
 			result.NameGresMap[name] = entry
-		} else if (len(entry.Specified) != 0) != (kind != "") {
-			return nil, fmt.Errorf("cannot mix typed and untyped gres %q", name)
 		}
 		if kind == "" {
 			entry.Total = count

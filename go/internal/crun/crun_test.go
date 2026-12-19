@@ -26,23 +26,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func clearCrunGresEnvironment(t *testing.T) {
-	t.Helper()
-	for _, prefix := range []string{"SLURM_", "SALLOC_", "SBATCH_"} {
-		for _, suffix := range []string{"GRES", "GPUS_PER_NODE", "GPUS", "GPUS_PER_TASK", "GPUS_PER_SOCKET", "GRES_FLAGS", "MEM_PER_GPU", "CPUS_PER_GPU"} {
-			name := prefix + suffix
-			// Setenv registers restoration of the original value, including absence.
-			t.Setenv(name, "")
-			if err := os.Unsetenv(name); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-}
-
 func TestCrunGresRequestSources(t *testing.T) {
-	clearCrunGresEnvironment(t)
 	empty := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{}}
+	fpga := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"fpga": {Total: 2},
+	}}
 	gpu := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
 		"gpu": {Total: 3, Specified: map[string]uint64{"2080ti": 3}},
 	}}
@@ -52,120 +40,29 @@ func TestCrunGresRequestSources(t *testing.T) {
 	}}
 	for _, tc := range []struct {
 		name    string
-		env     map[string]string
 		args    []string
 		want    *protos.GresMap
 		wantErr string
 	}{
 		{name: "omitted"},
+		{name: "gres", args: []string{"--gres=fpga:2"}, want: fpga},
+		{name: "gpu", args: []string{"--gpus-per-node=2080ti:3"}, want: gpu},
+		{name: "combined", args: []string{"--gres=fpga:2", "--gpus-per-node=2080ti:3"}, want: fpgaGPU},
 		{
-			name: "environment-options-merge",
-			env:  map[string]string{"SLURM_GRES": "fpga:2", "SLURM_GPUS_PER_NODE": "2080ti:3"},
-			want: fpgaGPU,
-		},
-		{
-			name: "last-cli-options-override-invalid-environment",
-			env:  map[string]string{"SLURM_GRES": "invalid::", "SLURM_GPUS_PER_NODE": "invalid"},
+			name: "last-cli-options-override-invalid",
 			args: []string{"--gres=gpu:1,shard:1", "--gres=fpga:2", "--gpus-per-node=invalid", "--gpus-per-node=2080ti:3"},
 			want: fpgaGPU,
 		},
-		{
-			name: "cli-gres-keeps-environment-gpu",
-			env:  map[string]string{"SLURM_GRES": "invalid::", "SLURM_GPUS_PER_NODE": "2080ti:3"},
-			args: []string{"--gres=fpga:2"},
-			want: fpgaGPU,
-		},
-		{
-			name: "cli-gpu-keeps-environment-gres",
-			env:  map[string]string{"SLURM_GRES": "fpga:2", "SLURM_GPUS_PER_NODE": "invalid"},
-			args: []string{"--gpus-per-node=invalid", "--gpus-per-node=2080ti:3"},
-			want: fpgaGPU,
-		},
-		{
-			name: "last-cli-none-overrides-invalid-environment",
-			env:  map[string]string{"SLURM_GRES": "invalid::"},
-			args: []string{"--gres=shard:9", "--gres", "none"},
-			want: empty,
-		},
-		{
-			name: "cli-zero-overrides-invalid-environment",
-			env:  map[string]string{"SLURM_GRES": "invalid::"},
-			args: []string{"--gres=gpu:0"},
-			want: empty,
-		},
-		{
-			name: "environment-none",
-			env:  map[string]string{"SLURM_GRES": "none"},
-			want: empty,
-		},
-		{
-			name: "environment-zero",
-			env:  map[string]string{"SLURM_GRES": "gpu:0"},
-			want: empty,
-		},
-		{
-			name: "none-does-not-clear-other-option",
-			env:  map[string]string{"SLURM_GRES": "gpu:1", "SLURM_GPUS_PER_NODE": "2080ti:3"},
-			args: []string{"--gres=none"},
-			want: gpu,
-		},
-		{
-			name: "zero-does-not-conflict-with-alias",
-			env:  map[string]string{"SLURM_GRES": "gpu:0"},
-			args: []string{"--gpus-per-node=2080ti:3"},
-			want: gpu,
-		},
-		{
-			name:    "empty-cli-gres-does-not-fall-back",
-			env:     map[string]string{"SLURM_GRES": "fpga:2"},
-			args:    []string{"--gres="},
-			wantErr: "invalid --gres:",
-		},
-		{
-			name:    "empty-cli-gpu-does-not-fall-back",
-			env:     map[string]string{"SLURM_GPUS_PER_NODE": "2080ti:3"},
-			args:    []string{"--gpus-per-node="},
-			wantErr: "invalid --gpus-per-node:",
-		},
-		{
-			name:    "empty-environment-gres-is-present",
-			env:     map[string]string{"SLURM_GRES": ""},
-			wantErr: "invalid --gres:",
-		},
-		{
-			name:    "empty-environment-gpu-is-present",
-			env:     map[string]string{"SLURM_GPUS_PER_NODE": ""},
-			wantErr: "invalid --gpus-per-node:",
-		},
-		{
-			name:    "cli-gres-duplicates-environment-gpu",
-			env:     map[string]string{"SLURM_GPUS_PER_NODE": "2080ti:3"},
-			args:    []string{"--gres=gpu:1"},
-			wantErr: "GPU requested both through --gres and a GPU option",
-		},
-		{
-			name:    "cli-gpu-duplicates-environment-gres",
-			env:     map[string]string{"SLURM_GRES": "gpu:1"},
-			args:    []string{"--gpus-per-node=2080ti:3"},
-			wantErr: "GPU requested both through --gres and a GPU option",
-		},
-		{
-			name:    "cli-shard-conflicts-with-environment-gpu",
-			env:     map[string]string{"SLURM_GPUS_PER_NODE": "2080ti:3"},
-			args:    []string{"--gres=shard:1"},
-			wantErr: "gpu and shard cannot be requested together",
-		},
-		{
-			name:    "cli-gpu-conflicts-with-environment-shard",
-			env:     map[string]string{"SLURM_GRES": "shard:1"},
-			args:    []string{"--gpus-per-node=2080ti:3"},
-			wantErr: "gpu and shard cannot be requested together",
-		},
+		{name: "last-cli-gres-none", args: []string{"--gres=shard:9", "--gres", "none"}, want: empty},
+		{name: "cli-zero", args: []string{"--gres=gpu:0"}, want: empty},
+		{name: "none-does-not-clear-other-option", args: []string{"--gres=none", "--gpus-per-node=2080ti:3"}, want: gpu},
+		{name: "zero-does-not-conflict-with-alias", args: []string{"--gres=gpu:0", "--gpus-per-node=2080ti:3"}, want: gpu},
+		{name: "empty-cli-gres", args: []string{"--gres="}, wantErr: "invalid --gres:"},
+		{name: "empty-cli-gpu", args: []string{"--gpus-per-node="}, wantErr: "invalid --gpus-per-node:"},
+		{name: "duplicate-gpu", args: []string{"--gres=gpu:1", "--gpus-per-node=2080ti:3"}, wantErr: "GPU requested both through --gres and a GPU option"},
+		{name: "shard-conflict", args: []string{"--gres=shard:1", "--gpus-per-node=2080ti:3"}, wantErr: "gpu and shard cannot be requested together"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for name, value := range tc.env {
-				t.Setenv(name, value)
-			}
 			cmd := &cobra.Command{}
 			cmd.Flags().String("gres", "", "")
 			cmd.Flags().String("gpus-per-node", "", "")
@@ -181,45 +78,6 @@ func TestCrunGresRequestSources(t *testing.T) {
 			}
 			if err != nil || (got == nil) != (tc.want == nil) || !proto.Equal(got, tc.want) {
 				t.Fatalf("resources=%v error=%v, want %v", got, err, tc.want)
-			}
-		})
-	}
-}
-
-func TestCrunGresRequestEnvironmentScope(t *testing.T) {
-	clearCrunGresEnvironment(t)
-	for _, prefix := range []string{"SALLOC_", "SBATCH_"} {
-		for _, suffix := range []string{"GRES", "GPUS_PER_NODE", "GPUS", "GPUS_PER_TASK", "GPUS_PER_SOCKET", "GRES_FLAGS", "MEM_PER_GPU", "CPUS_PER_GPU"} {
-			t.Setenv(prefix+suffix, "invalid::")
-		}
-	}
-	cmd := &cobra.Command{}
-	cmd.Flags().String("gres", "", "")
-	cmd.Flags().String("gpus-per-node", "", "")
-	if got, err := gresRequestFromCommand(cmd); err != nil || got != nil {
-		t.Fatalf("unrelated command environment affected omitted request: resources=%v error=%v", got, err)
-	}
-
-	for _, name := range []string{"SLURM_GPUS", "SLURM_GPUS_PER_TASK", "SLURM_GPUS_PER_SOCKET", "SLURM_GRES_FLAGS", "SLURM_MEM_PER_GPU", "SLURM_CPUS_PER_GPU"} {
-		t.Run(name, func(t *testing.T) {
-			t.Setenv(name, "")
-			if got, err := gresRequestFromCommand(cmd); err != nil || got != nil {
-				t.Fatalf("empty unsupported environment affected omitted request: resources=%v error=%v", got, err)
-			}
-			cli := &cobra.Command{}
-			cli.Flags().String("gres", "", "")
-			cli.Flags().String("gpus-per-node", "", "")
-			if err := cli.ParseFlags([]string{"--gres=none"}); err != nil {
-				t.Fatal(err)
-			}
-			for _, value := range []string{"1", " "} {
-				t.Setenv(name, value)
-				for _, command := range []*cobra.Command{cmd, cli} {
-					got, err := gresRequestFromCommand(command)
-					if err == nil || err.Error() != "unsupported resource option environment "+name {
-						t.Fatalf("resources=%v error=%v, want unsupported environment %s", got, err, name)
-					}
-				}
 			}
 		})
 	}

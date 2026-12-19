@@ -358,22 +358,10 @@ CallocStateMachineLoop:
 }
 
 func buildGresPerNode(cmd *cobra.Command) (*protos.GresMap, error) {
-	for _, name := range []string{"SALLOC_GPUS", "SALLOC_GPUS_PER_TASK", "SALLOC_GPUS_PER_SOCKET", "SALLOC_GRES_FLAGS", "SALLOC_MEM_PER_GPU", "SALLOC_CPUS_PER_GPU"} {
-		if os.Getenv(name) != "" {
-			return nil, fmt.Errorf("unsupported resource option environment %s", name)
-		}
-	}
-
-	gresValue, hasGres := os.LookupEnv("SALLOC_GRES")
-	if cmd.Flags().Changed("gres") {
-		gresValue, _ = cmd.Flags().GetString("gres")
-		hasGres = true
-	}
-	gpuValue, hasGPU := os.LookupEnv("SALLOC_GPUS_PER_NODE")
-	if cmd.Flags().Changed("gpus-per-node") {
-		gpuValue, _ = cmd.Flags().GetString("gpus-per-node")
-		hasGPU = true
-	}
+	hasGres := cmd.Flags().Changed("gres")
+	gresValue, _ := cmd.Flags().GetString("gres")
+	hasGPU := cmd.Flags().Changed("gpus-per-node")
+	gpuValue, _ := cmd.Flags().GetString("gpus-per-node")
 
 	var gres *protos.GresMap
 	if hasGres {

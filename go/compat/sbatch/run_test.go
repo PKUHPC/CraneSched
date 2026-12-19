@@ -27,21 +27,20 @@ import (
 func TestGresSourceOverrides(t *testing.T) {
 	for _, tc := range []struct {
 		name, directive string
-		env, args       []string
+		args            []string
 		count           uint64
 	}{
-		{"adjacent-marker", "#SBATCH--gres=gpu:2080ti", nil, nil, 1},
-		{"environment", "#SBATCH --gres=invalid::", []string{"SBATCH_GRES=gpu:2080ti:2"}, nil, 2},
-		{"cli", "#SBATCH --gres=invalid::", []string{"SBATCH_GRES=invalid::"}, []string{"--gres=gpu:2080ti:3"}, 3},
-		{"duplicate-cli", "#SBATCH --gres=invalid::", nil, []string{"--gres=invalid::", "--gres=gpu:2080ti:4"}, 4},
-		{"none", "#SBATCH --gres=gpu:1", nil, []string{"--gres=none"}, 0},
-		{"zero", "#SBATCH --gres=gpu:1", nil, []string{"--gres=gpu:0"}, 0},
+		{"adjacent-marker", "#SBATCH--gres=gpu:2080ti", nil, 1},
+		{"cli-overrides-invalid-directive", "#SBATCH --gres=invalid::", []string{"--gres=gpu:2080ti:3"}, 3},
+		{"duplicate-cli", "#SBATCH --gres=invalid::", []string{"--gres=invalid::", "--gres=gpu:2080ti:4"}, 4},
+		{"none", "#SBATCH --gres=gpu:1", []string{"--gres=none"}, 0},
+		{"zero", "#SBATCH --gres=gpu:1", []string{"--gres=gpu:0"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &recorder{jobs: make(chan *pb.JobToCtld, 1)}
 			cfg := serveController(t, r)
 			var out, diag bytes.Buffer
-			code := execute(t.Context(), cfg, append([]string{"sbatch"}, tc.args...), tc.env,
+			code := execute(t.Context(), cfg, append([]string{"sbatch"}, tc.args...), nil,
 				strings.NewReader("#!/bin/sh\n"+tc.directive+"\ntrue\n"), &out, &diag)
 			if code != 0 || len(r.jobs) != 1 {
 				t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))

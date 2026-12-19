@@ -166,12 +166,6 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 	}
 	gresSpec, gpuSpec := scriptGres.gres, scriptGres.gpusPerNode
 	gresSet, gpuSet := scriptGres.gresSet, scriptGres.gpusPerNodeSet
-	if value, ok := os.LookupEnv("SBATCH_GRES"); ok {
-		gresSpec, gresSet = value, true
-	}
-	if value, ok := os.LookupEnv("SBATCH_GPUS_PER_NODE"); ok {
-		gpuSpec, gpuSet = value, true
-	}
 	if cmd.Flags().Changed("gres") {
 		gresSpec, err = cmd.Flags().GetString("gres")
 		if err != nil {
@@ -185,11 +179,6 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 			return nil, err
 		}
 		gpuSet = true
-	}
-	for _, name := range []string{"SBATCH_GPUS", "SBATCH_GPUS_PER_TASK", "SBATCH_GPUS_PER_SOCKET", "SBATCH_GRES_FLAGS", "SBATCH_MEM_PER_GPU", "SBATCH_CPUS_PER_GPU"} {
-		if os.Getenv(name) != "" {
-			return nil, fmt.Errorf("unsupported resource option environment %s", name)
-		}
 	}
 	if gresSet {
 		job.GresPerNode, err = util.ParseGres(gresSpec)
@@ -695,8 +684,7 @@ func ParseCbatchScript(path string, args *[]CbatchArg, sh *[]string) error {
 		// Arguments
 		var processor LineProcessor
 		line := strings.TrimSpace(scanner.Text())
-		if directives && (hasDirectiveMarker(scanner.Text(), "#CBATCH") ||
-			hasDirectiveMarker(line, "#SBATCH")) {
+		if directives && hasDirectiveMarker(scanner.Text(), "#CBATCH") {
 			processor = &cLineProcessor{}
 		} else {
 			processor = &defaultProcessor{}

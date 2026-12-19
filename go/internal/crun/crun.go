@@ -1650,24 +1650,10 @@ func parseCpuBinding(value string) (*protos.CpuBinding, error) {
 }
 
 func gresRequestFromCommand(cmd *cobra.Command) (*protos.GresMap, error) {
-	// These options change resource placement or quotas and must not silently
-	// become forwarded environment variables when crun cannot support them.
-	for _, name := range []string{"SLURM_GPUS", "SLURM_GPUS_PER_TASK", "SLURM_GPUS_PER_SOCKET", "SLURM_GRES_FLAGS", "SLURM_MEM_PER_GPU", "SLURM_CPUS_PER_GPU"} {
-		if value, ok := os.LookupEnv(name); ok && value != "" {
-			return nil, fmt.Errorf("unsupported resource option environment %s", name)
-		}
-	}
-
-	gresValue, hasGres := os.LookupEnv("SLURM_GRES")
-	if cmd.Flags().Changed("gres") {
-		gresValue, _ = cmd.Flags().GetString("gres")
-		hasGres = true
-	}
-	gpuValue, hasGPU := os.LookupEnv("SLURM_GPUS_PER_NODE")
-	if cmd.Flags().Changed("gpus-per-node") {
-		gpuValue, _ = cmd.Flags().GetString("gpus-per-node")
-		hasGPU = true
-	}
+	hasGres := cmd.Flags().Changed("gres")
+	gresValue, _ := cmd.Flags().GetString("gres")
+	hasGPU := cmd.Flags().Changed("gpus-per-node")
+	gpuValue, _ := cmd.Flags().GetString("gpus-per-node")
 
 	var gres *protos.GresMap
 	if hasGres {

@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"github.com/spf13/pflag"
 )
 
@@ -37,48 +36,11 @@ type cLineProcessor struct {
 
 func (c *cLineProcessor) Process(line string, sh *[]string, args *[]CbatchArg) error {
 	line = strings.TrimSpace(line)
-	if tail, ok := strings.CutPrefix(line, "#CBATCH"); ok {
-		return processNativeDirective(tail, args)
-	}
-	tail, ok := strings.CutPrefix(line, "#SBATCH")
+	tail, ok := strings.CutPrefix(line, "#CBATCH")
 	if !ok {
 		return fmt.Errorf("invalid batch directive %q", line)
 	}
-	words, err := util.DirectiveWords(tail)
-	if err != nil {
-		return err
-	}
-	for i := 0; i < len(words); i++ {
-		name, value, assigned := strings.Cut(words[i], "=")
-		// A short option's remaining bytes are its attached argument, not
-		// part of its name. Strip an optional '=' just as for long options.
-		if strings.HasPrefix(words[i], "-") && !strings.HasPrefix(words[i], "--") && len(words[i]) > 2 {
-			name = words[i][:2]
-			value = strings.TrimPrefix(words[i][2:], "=")
-			assigned = true
-		}
-		flag, err := directiveFlag(name)
-		if err != nil {
-			return err
-		}
-		if !assigned {
-			value = flag.NoOptDefVal
-			if flag.NoOptDefVal == "" {
-				if i+1 == len(words) ||
-					(requiresResourceValue(flag) && isRecognizedOption(words[i+1])) {
-					return fmt.Errorf("%s requires an argument", name)
-				}
-				i++
-				value = words[i]
-			} else if i+1 < len(words) && !strings.HasPrefix(words[i+1], "-") {
-				// Retain the existing detached boolean value syntax.
-				i++
-				value = words[i]
-			}
-		}
-		*args = append(*args, CbatchArg{name: name, val: value})
-	}
-	return nil
+	return processNativeDirective(tail, args)
 }
 
 // Both directive dialects use the CLI's option names and argument arity.
@@ -133,18 +95,26 @@ func isRecognizedOption(token string) bool {
 	return err == nil
 }
 
-func splitNativeOption(line string) (string, string) {
+func splitNativeOption(line string) (string, string, bool) {
 	line = strings.TrimLeft(line, directiveSpace)
-	if len(line) > 2 && line[0] == '-' && line[1] != '-' {
+	if len(line) > 2 && line[0] == '-' && line[1] != '-' &&
+		!strings.ContainsRune(directiveSpace, rune(line[2])) {
 		if _, err := directiveFlag(line[:2]); err == nil {
-			return line[:2], line[2:]
+			return line[:2], line[2:], true
 		}
 	}
 	end := strings.IndexAny(line, directiveSpace+"=")
 	if end < 0 {
 		end = len(line)
 	}
-	return line[:end], line[end:]
+	return line[:end], line[end:], false
+}
+
+func firstDirectiveToken(line string) string {
+	if end := strings.IndexAny(line, directiveSpace); end >= 0 {
+		return line[:end]
+	}
+	return line
 }
 
 func processNativeDirective(line string, args *[]CbatchArg) error {
@@ -153,7 +123,7 @@ func processNativeDirective(line string, args *[]CbatchArg) error {
 		if line == "" || line[0] == '#' {
 			return nil
 		}
-		name, rest := splitNativeOption(line)
+		name, rest, attached := splitNativeOption(line)
 		line = rest
 		flag, err := directiveFlag(name)
 		if err != nil {
@@ -167,9 +137,9 @@ func processNativeDirective(line string, args *[]CbatchArg) error {
 		} else {
 			line = strings.TrimLeft(line, directiveSpace)
 		}
-		missing := line == "" || line[0] == '#'
+		missing := line == "" || (!attached && line[0] == '#')
 		if !assigned && flag.NoOptDefVal == "" &&
-			(missing || (requiresResourceValue(flag) && isRecognizedOption(line))) {
+			(missing || (requiresResourceValue(flag) && isRecognizedOption(firstDirectiveToken(line)))) {
 			return fmt.Errorf("%s requires an argument", name)
 		}
 		// Required arguments consume the next word even when it starts with '-'.
