@@ -33,6 +33,7 @@
 #include <sstream>
 
 #include "CgroupV2Fs.h"
+#include "CpuCfsLimit.h"
 
 #ifdef CRANE_ENABLE_BPF
 #  include <bpf/bpf.h>
@@ -1791,18 +1792,14 @@ bool CgroupV1::SetCpusetMems(const std::string& mems) {
  * https://access.redhat.com/documentation/en-us/red_hat_enterprise_linux/6/html/resource_management_guide/sec-cpu
  */
 bool CgroupV1::SetCpuCoreLimit(double core_num) {
-  constexpr uint32_t base = 1 << 16;
-
-  bool ret;
-  ret = m_cgroup_info_.SetControllerValue(
-      CgConstant::Controller::CPU_CONTROLLER,
-      CgConstant::ControllerFile::CPU_CFS_QUOTA_US,
-      uint64_t(std::round(base * core_num)));
-  ret &= m_cgroup_info_.SetControllerValue(
-      CgConstant::Controller::CPU_CONTROLLER,
-      CgConstant::ControllerFile::CPU_CFS_PERIOD_US, base);
-
-  return ret;
+  const auto limit = ComputeCpuCfsLimit(core_num);
+  if (!limit) return false;
+  return m_cgroup_info_.SetControllerValue(
+             CgConstant::Controller::CPU_CONTROLLER,
+             CgConstant::ControllerFile::CPU_CFS_PERIOD_US, limit->period_us) &&
+         m_cgroup_info_.SetControllerValue(
+             CgConstant::Controller::CPU_CONTROLLER,
+             CgConstant::ControllerFile::CPU_CFS_QUOTA_US, limit->quota_us);
 }
 
 bool CgroupV1::SetBlockioWeight(uint64_t weight) {
@@ -1974,10 +1971,10 @@ bool CgroupV2::WriteControllerFile_(CgConstant::ControllerFile controller_file,
 }
 
 bool CgroupV2::SetCpuCoreLimit(double core_num) {
-  constexpr uint32_t period = 1 << 16;
-  auto quota = static_cast<uint64_t>(period * core_num);
+  const auto limit = ComputeCpuCfsLimit(core_num);
+  if (!limit) return false;
   std::string cpu_max_value =
-      std::to_string(quota) + " " + std::to_string(period);
+      std::format("{} {}", limit->quota_us, limit->period_us);
   if (m_v2_fs_backend_)
     return WriteControllerFile_(CgConstant::ControllerFile::CPU_MAX_V2,
                                 cpu_max_value);

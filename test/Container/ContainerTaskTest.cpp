@@ -1389,6 +1389,21 @@ TEST_F(
   }
 }
 
+TEST(ContainerResourceConfigTest, PreservesSmallFractionalCpuLimits) {
+  crane::grpc::ResourceInNodeV3 request;
+  request.set_memory_bytes(Common::CgConstant::kCgMinMem);
+  cri::api::LinuxContainerResources out;
+  constexpr std::array periods{262144, 131072, 131072, 65536};
+  for (int units = 1; units <= 4; ++units) {
+    SCOPED_TRACE(units);
+    request.set_cpu_count(units / 256.0);
+    ASSERT_TRUE(SetContainerResources_(request, &out).has_value());
+    EXPECT_GE(out.cpu_quota(), 1000);
+    EXPECT_EQ(out.cpu_quota() * 256, out.cpu_period() * units);
+    EXPECT_EQ(out.cpu_period(), periods[units - 1]);
+  }
+}
+
 TEST(ContainerResourceConfigTest,
      HandlesContainerResourceEdgeAndErrorPathsAndClearsStaleFields) {
   crane::grpc::ResourceInNodeV3 zero_cpu;

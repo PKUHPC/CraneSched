@@ -5,14 +5,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <csignal>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
+#include <memory>
 #include <set>
 
 #include "CgroupV2Fs.h"
+#include "CpuCfsLimit.h"
 
 namespace {
 
@@ -161,6 +165,43 @@ TEST(CgroupV2FsBackendTest, InodeChangeInvalidatesControllerCache) {
           .has_value());
   EXPECT_EQ("+cpu +memory +io +cpuset",
             ReadText(fs.Root() / "crane/cgroup.subtree_control"));
+}
+
+TEST(CpuCfsLimitTest, PreservesCoreFractionsAndRejectsInvalidLimits) {
+  using Craned::Common::ComputeCpuCfsLimit;
+  for (int units = 1; units <= 256; ++units) {
+    SCOPED_TRACE(units);
+    const auto limit = ComputeCpuCfsLimit(units / 256.0);
+    ASSERT_TRUE(limit.has_value());
+    EXPECT_GE(limit->quota_us, 1000);
+    EXPECT_EQ(limit->quota_us * 256, limit->period_us * units);
+    if (units >= 4) {
+      EXPECT_EQ(limit->period_us, 65536);
+    }
+  }
+
+  for (double cores :
+       {0.0, -1.0, 1e-9, 1e18, std::numeric_limits<double>::infinity(),
+        std::numeric_limits<double>::quiet_NaN()}) {
+    EXPECT_FALSE(ComputeCpuCfsLimit(cores).has_value());
+  }
+}
+
+TEST(CgroupV2FsBackendTest, WritesSmallFractionalCpuLimitsToCpuMax) {
+  FakeCgroupFs fs;
+  fs.PrepareNode(fs.Root() / "crane/job_1");
+  auto backend = std::make_shared<CgroupV2FsBackend>(
+      CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
+  Craned::Common::CgroupV2 group("crane/job_1", nullptr, 0, backend);
+  const auto path = fs.Root() / "crane/job_1/cpu.max";
+  constexpr std::array expected{"1024 262144", "1024 131072", "1536 131072",
+                                "1024 65536"};
+  for (int units = 1; units <= 4; ++units) {
+    SCOPED_TRACE(units);
+    WriteText(path, "");
+    ASSERT_TRUE(group.SetCpuCoreLimit(units / 256.0));
+    EXPECT_EQ(expected[units - 1], ReadText(path));
+  }
 }
 
 TEST(CgroupV2FsBackendTest, DirectResourceWriteAndMigrationUseCgroupFiles) {

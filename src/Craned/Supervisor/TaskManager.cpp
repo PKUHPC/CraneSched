@@ -43,6 +43,7 @@
 
 #include "CforedClient.h"
 #include "CgroupManager.h"
+#include "CpuCfsLimit.h"
 #include "CranedClient.h"
 #include "SupervisorPublicDefs.h"
 #include "SupervisorServer.h"
@@ -194,15 +195,12 @@ std::expected<void, std::string> SetContainerResources_(
     return std::unexpected("container CPU limit is invalid");
   }
   if (cpu_count > 0.0) {
-    constexpr int64_t kCpuCfsPeriodUs = 1LL << 16;
-    const double scaled =
-        std::round(static_cast<double>(kCpuCfsPeriodUs) * cpu_count);
-    if (!std::isfinite(scaled) || scaled <= 0.0 ||
-        scaled > static_cast<double>(std::numeric_limits<int64_t>::max() / 2)) {
+    const auto limit = Common::ComputeCpuCfsLimit(cpu_count);
+    if (!limit) {
       return std::unexpected("container CPU limit is out of CFS quota range");
     }
-    resources->set_cpu_period(kCpuCfsPeriodUs);
-    resources->set_cpu_quota(static_cast<int64_t>(scaled));
+    resources->set_cpu_period(limit->period_us);
+    resources->set_cpu_quota(limit->quota_us);
   }
 
   if (!step_res.cpu_ids().empty()) {

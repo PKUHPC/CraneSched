@@ -7,6 +7,7 @@ add_library(craned_common STATIC
     CgroupManager.cpp
     CgroupV2Fs.h
     CgroupV2Fs.cpp
+    CpuCfsLimit.h
     OomMonitor.h
     OomMonitor.cpp
 )
