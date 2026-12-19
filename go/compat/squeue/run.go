@@ -32,7 +32,7 @@ func execute(ctx context.Context, config string, argv, environ []string, out, di
 	if err := run(ctx, config, argv, env, out, diag); err != nil {
 		fmt.Fprintln(diag, err)
 		if _, ok := err.(*operandError); ok {
-			io.WriteString(out, usage)
+			fmt.Fprint(out, usage)
 		}
 		return 1
 	}

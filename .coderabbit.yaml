@@ -6,5 +6,8 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
+  tools:
+    golangci-lint:
+      enabled: false
 chat:
   auto_reply: true

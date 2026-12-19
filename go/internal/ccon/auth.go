@@ -153,7 +153,7 @@ func readPassword(fromStdin bool) (string, error) {
 	}
 
 	fmt.Print("Password: ")
-	bytePassword, err := term.ReadPassword(int(syscall.Stdin))
+	bytePassword, err := term.ReadPassword(syscall.Stdin)
 	if err != nil {
 		return "", err
 	}
@@ -276,8 +276,7 @@ func loginExecute(cmd *cobra.Command, args []string) error {
 
 	if username == "" {
 		fmt.Print("Username: ")
-		fmt.Scanln(&username)
-		if username == "" {
+		if _, err := fmt.Scanln(&username); err != nil || username == "" {
 			return util.NewCraneErr(util.ErrorCmdArg, "username is required")
 		}
 	}

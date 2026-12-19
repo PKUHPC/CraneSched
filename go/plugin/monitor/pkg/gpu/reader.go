@@ -71,7 +71,9 @@ func (r *Reader) init() error {
 
 	count, err := r.manager.GetDeviceCount()
 	if err != nil {
-		r.Close()
+		if closeErr := r.Close(); closeErr != nil {
+			log.WithError(closeErr).Debug("Failed to close GPU reader after init error")
+		}
 		return fmt.Errorf("failed to get GPU count: %v", err)
 	}
 
