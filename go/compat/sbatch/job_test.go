@@ -29,6 +29,8 @@ func TestSharedGresRequestsUsePublicSemantics(t *testing.T) {
 		{options{"gres": "shard:4", "gpus": "1"}, 0, false, true},
 		{options{"gres": "shard:4,gpu:1"}, 0, false, true},
 		{options{"gres": "shard:a100:4,shard:2"}, 0, false, true},
+		{options{"gres": ""}, 0, false, true},
+		{options{"gpus-per-node": ""}, 0, false, true},
 	} {
 		job := &pb.JobToCtld{NodeNumMin: 1, NodeNumMax: 1}
 		err := setGres(job, tc.options)
