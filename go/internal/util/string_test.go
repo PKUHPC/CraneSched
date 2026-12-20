@@ -101,3 +101,48 @@ func TestParseSignalParamStringRejectsInvalidInput(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckEntityName(t *testing.T) {
+	for _, valid := range []string{"teama", "team_a_1", "0team", strings.Repeat("a", MaxEntityNameLength)} {
+		if err := CheckEntityName(valid); err != nil {
+			t.Errorf("CheckEntityName(%q) unexpected error: %v", valid, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"", "name empty"},
+		{"=", "name empty"},
+		{"ALL", `name cannot be "ALL"`},
+		{strings.Repeat("a", MaxEntityNameLength+1), "name is too long"},
+		{"teama-a", "unsupported character '-'"},
+		{"zzdash1-zzz", "name can only contain letters, numbers or underscores"},
+		{"_leading", "unsupported leading character '_'"},
+		{"-leading", "unsupported leading character '-'"},
+	} {
+		err := CheckEntityName(tc.name)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("CheckEntityName(%q) = %v, want error containing %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestParseTresRejectsNegativeAndNonFiniteValues(t *testing.T) {
+	for _, tc := range []struct {
+		tres string
+		want string
+	}{
+		{"cpu:-1", `invalid cpu value: "-1"`},
+		{"cpu:NaN", `invalid cpu value: "NaN"`},
+		{"cpu:-Inf", `invalid cpu value: "-Inf"`},
+		{"cpu:Inf", `invalid cpu value: "Inf"`},
+		{"mem:-1", `invalid mem value: "-1"`},
+		{"gres/gpu:-1", `Error parsing count for gpu`},
+	} {
+		if _, err := ParseTres(tc.tres); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("ParseTres(%q) = %v, want error containing %q", tc.tres, err, tc.want)
+		}
+	}
+}

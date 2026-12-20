@@ -139,7 +139,11 @@ func parsePreemptMode(value string) (protos.PreemptMode, error) {
 }
 
 func ParseCmdArgs(args []string) {
-	commandArgs := preParseGlobalFlags(args[1:])
+	commandArgs, err := preParseGlobalFlags(args[1:])
+	if err != nil {
+		log.Errorf("cacctmgr: error: %v", err)
+		os.Exit(util.ErrorCmdArg)
+	}
 
 	if len(commandArgs) == 0 {
 		showHelp()

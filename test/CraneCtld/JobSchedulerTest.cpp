@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "Account/AccountDefs.h"
 #include "Accounting/AccountMetaContainer.h"
 #include "Array.h"
 #include "Database/DbClient.h"
@@ -29,6 +30,7 @@
 #include "RpcService/CranedKeeper.h"
 #include "crane/Logger.h"
 #include "crane/PluginClient.h"
+#include "crane/String.h"
 
 namespace Ctld {
 
@@ -2722,5 +2724,32 @@ TEST_F(RunningDeadlineUpdateTest,
   EXPECT_FALSE(requests[1].has_time_limit_seconds());
   ASSERT_TRUE(requests[1].has_deadline_time());
   EXPECT_EQ(requests[1].deadline_time(), absl::ToUnixSeconds(start) + 55);
+}
+
+TEST(AccountEntityNameValidationTest, AcceptsAlnumUnderscoreAndRejectsDash) {
+  EXPECT_TRUE(IsValidEntityName("teama"));
+  EXPECT_TRUE(IsValidEntityName("team_a_1"));
+  EXPECT_TRUE(IsValidEntityName("0team"));
+  EXPECT_TRUE(IsValidEntityName(std::string(kMaxEntityNameLength, 'a')));
+
+  EXPECT_FALSE(IsValidEntityName(""));
+  EXPECT_FALSE(IsValidEntityName("ALL"));
+  EXPECT_FALSE(IsValidEntityName("teama-a"));
+  EXPECT_FALSE(IsValidEntityName("zzdash1-zzz"));
+  EXPECT_FALSE(IsValidEntityName("_leading"));
+  EXPECT_FALSE(IsValidEntityName("-leading"));
+  EXPECT_FALSE(IsValidEntityName("name with space"));
+  EXPECT_FALSE(IsValidEntityName(std::string(kMaxEntityNameLength + 1, 'a')));
+}
+
+TEST(ResourceViewParseTest, RejectsNegativeAndNonFiniteCpuValues) {
+  ResourceView view;
+  EXPECT_FALSE(util::ConvertStringToResourceView("cpu:-1", &view));
+  EXPECT_FALSE(util::ConvertStringToResourceView("cpu:-0.5", &view));
+  EXPECT_FALSE(util::ConvertStringToResourceView("cpu:nan", &view));
+  EXPECT_FALSE(util::ConvertStringToResourceView("cpu:inf", &view));
+  EXPECT_FALSE(util::ConvertStringToResourceView("cpu:-inf", &view));
+  EXPECT_TRUE(util::ConvertStringToResourceView("cpu:2", &view));
+  EXPECT_DOUBLE_EQ(view.CpuCountDouble(), 2.0);
 }
 }  // namespace Ctld

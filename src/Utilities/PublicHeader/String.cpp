@@ -23,6 +23,7 @@
 #include <glob.h>
 #include <pthread.h>
 
+#include <cmath>
 #include <cstddef>
 #include <limits>
 
@@ -792,6 +793,9 @@ bool ConvertStringToResourceView(const std::string &s, ResourceView *res) {
           try {
             cpu_count = std::stod(kv[1]);
           } catch (const std::exception &e) {
+            return false;
+          }
+          if (!std::isfinite(cpu_count) || cpu_count < 0.0) {
             return false;
           }
           tmp.SetCpuCount(cpu_t(cpu_count));

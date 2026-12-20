@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -92,5 +93,57 @@ func TestDeleteStillRequiresName(t *testing.T) {
 		if err := executeDeleteCommand(command); err == nil {
 			t.Fatalf("delete %s without a name succeeded", entity)
 		}
+	}
+}
+
+func TestDashedNamesRejectedBeforeRpcAndNeverTruncated(t *testing.T) {
+	oldStub, oldUid, oldForce := stub, userUid, FlagForce
+	t.Cleanup(func() { stub, userUid, FlagForce = oldStub, oldUid, oldForce })
+	userUid, FlagForce = 1234, false
+
+	for _, input := range []string{
+		"add account teama-a",
+		"add account Name=zzdash7-a",
+		"add qos zzdashq-high",
+		"add user zz-nouser Account=rocky",
+		"add wckey wk-1 user=rocky",
+		"add resource res-1 server=srv1",
+	} {
+		t.Run(input, func(t *testing.T) {
+			command, err := ParseCAcctMgrCommand(input)
+			if err != nil {
+				t.Fatalf("ParseCAcctMgrCommand(%q) returned error: %v", input, err)
+			}
+			recorder := &accountingRequestRecorder{}
+			stub = recorder
+			err = actionToExecute[command.GetAction()](command)
+			if err == nil || !strings.Contains(err.Error(), "unsupported character '-'") {
+				t.Fatalf("execute(%q) = %v, want unsupported character '-' error", input, err)
+			}
+			if recorder.request != nil {
+				t.Fatalf("execute(%q) unexpectedly sent RPC %v", input, recorder.request)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		input string
+		want  proto.Message
+	}{
+		{"delete account zzdash1-zzz", &protos.DeleteAccountRequest{Uid: 1234, AccountList: []string{"zzdash1-zzz"}}},
+		{"show account zzdash1-a", &protos.QueryAccountInfoRequest{Uid: 1234, AccountList: []string{"zzdash1-a"}}},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			command, err := ParseCAcctMgrCommand(tc.input)
+			if err != nil {
+				t.Fatalf("ParseCAcctMgrCommand(%q) returned error: %v", tc.input, err)
+			}
+			recorder := &accountingRequestRecorder{}
+			stub = recorder
+			_ = actionToExecute[command.GetAction()](command)
+			if !proto.Equal(recorder.request, tc.want) {
+				t.Fatalf("request = %v, want %v", recorder.request, tc.want)
+			}
+		})
 	}
 }

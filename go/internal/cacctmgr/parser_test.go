@@ -4,7 +4,10 @@
 
 package cacctmgr
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseNameAsKeyValueParam(t *testing.T) {
 	tests := []struct {
@@ -68,5 +71,96 @@ func TestGetFilterValueAcceptsKeyValueAndWhere(t *testing.T) {
 		if got := command.GetFilterValue("account"); got != tt.wantAccount {
 			t.Errorf("%q account filter = %q, want %q", tt.input, got, tt.wantAccount)
 		}
+	}
+}
+
+func TestParsePreservesHyphenatedTokensAndOperators(t *testing.T) {
+	for _, tc := range []struct {
+		input   string
+		wantID  string
+		wantKey string
+		wantVal string
+	}{
+		{"add account teama-a", "teama-a", "", ""},
+		{"add account Name=zzdash7-a", "", "Name", "zzdash7-a"},
+		{"add user zz-nouser Account=rocky", "zz-nouser", "Account", "rocky"},
+		{"add qos zzdashq-high", "zzdashq-high", "", ""},
+		{"delete account zzdash1-zzz", "zzdash1-zzz", "", ""},
+		{"show account zzdash1-a", "zzdash1-a", "", ""},
+		{"add account 123-a", "123-a", "", ""},
+		{`add account "zzdash6-a"`, "zzdash6-a", "", ""},
+		{"add qos q1 MaxJobsPerAccount -1", "q1", "MaxJobsPerAccount", "-1"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			command, err := ParseCAcctMgrCommand(tc.input)
+			if err != nil {
+				t.Fatalf("ParseCAcctMgrCommand(%q) returned error: %v", tc.input, err)
+			}
+			if got := command.GetID(); got != tc.wantID {
+				t.Fatalf("ID = %q, want %q", got, tc.wantID)
+			}
+			if tc.wantKey != "" {
+				if got := command.GetKVMaps()[tc.wantKey]; got != tc.wantVal {
+					t.Fatalf("%s = %q, want %q", tc.wantKey, got, tc.wantVal)
+				}
+			}
+		})
+	}
+
+	modCmd, err := ParseCAcctMgrCommand("modify account where name=acct1 set AllowedPartitions-=CPU MaxTimeLimitPerJob=1-00:00:00")
+	if err != nil {
+		t.Fatalf("modify command failed to parse: %v", err)
+	}
+	setMap, _, delMap := modCmd.GetSetParams()
+	if delMap["AllowedPartitions"] != "CPU" {
+		t.Fatalf("AllowedPartitions-= got %q, want CPU", delMap["AllowedPartitions"])
+	}
+	if setMap["MaxTimeLimitPerJob"] != "1-00:00:00" {
+		t.Fatalf("MaxTimeLimitPerJob got %q, want 1-00:00:00", setMap["MaxTimeLimitPerJob"])
+	}
+
+	eventCmd, err := ParseCAcctMgrCommand("show event where StartTime=2026-12-01T00:00:00")
+	if err != nil {
+		t.Fatalf("show event failed to parse: %v", err)
+	}
+	if got := eventCmd.GetWhereParams()["StartTime"]; got != "2026-12-01T00:00:00" {
+		t.Fatalf("StartTime = %q, want 2026-12-01T00:00:00", got)
+	}
+}
+
+func TestParseRejectsUnknownFlagsAndTrailingDash(t *testing.T) {
+	for _, input := range []string{
+		"delete account zzdash1 -invalidOption",
+		"add account teama-",
+		"show account --invalidOption 123",
+	} {
+		if _, err := ParseCAcctMgrCommand(input); err == nil {
+			t.Errorf("ParseCAcctMgrCommand(%q) succeeded, want error", input)
+		}
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"show", "account", "-invalidOption", "123"}, "unknown flag: -invalidOption"},
+		{[]string{"delete", "account", "acct1", "--invalidOption"}, "unknown flag: --invalidOption"},
+		{[]string{"add", "account", "-leading"}, "unknown flag: -leading"},
+		{[]string{"add", "qos", "q1", "MaxJobsPerAccount", "-inf"}, "unknown flag: -inf"},
+		{[]string{"add", "qos", "q1", "MaxJobsPerAccount", "-nan"}, "unknown flag: -nan"},
+		{[]string{"add", "qos", "q1", "MaxJobsPerAccount", "-0x1p2"}, "unknown flag: -0x1p2"},
+		{[]string{"show", "account", "-C"}, "flag -C requires a value"},
+	} {
+		if _, err := preParseGlobalFlags(tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("preParseGlobalFlags(%v) = %v, want error containing %q", tc.args, err, tc.want)
+		}
+	}
+
+	remaining, err := preParseGlobalFlags([]string{"add", "qos", "q1", "MaxJobsPerAccount", "-1"})
+	if err != nil {
+		t.Fatalf("preParseGlobalFlags negative number returned error: %v", err)
+	}
+	if len(remaining) != 5 || remaining[4] != "-1" {
+		t.Fatalf("remaining = %v, want negative number preserved", remaining)
 	}
 }

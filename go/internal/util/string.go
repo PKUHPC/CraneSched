@@ -1022,7 +1022,7 @@ func CheckStepArgs(step *protos.StepToCtld) error {
 }
 
 func CheckEntityName(name string) error {
-	if name == "=" {
+	if name == "" || name == "=" {
 		return fmt.Errorf("name empty")
 	}
 
@@ -1034,10 +1034,14 @@ func CheckEntityName(name string) error {
 		return fmt.Errorf("name is too long (up to %v)", MaxEntityNameLength)
 	}
 
-	var validStringPattern = `^[a-zA-Z0-9][a-zA-Z0-9_]*$`
-	re := regexp.MustCompile(validStringPattern)
-	if !re.MatchString(name) {
-		return fmt.Errorf("name can only contain letters, numbers or underscores")
+	for i, r := range name {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if i == 0 && !isAlnum {
+			return fmt.Errorf("name %q contains unsupported leading character %q; name must start with a letter or number and can only contain letters, numbers or underscores", name, r)
+		}
+		if !isAlnum && r != '_' {
+			return fmt.Errorf("name %q contains unsupported character %q; name can only contain letters, numbers or underscores", name, r)
+		}
 	}
 
 	return nil
@@ -1597,7 +1601,7 @@ func ParseTres(tres string) (*protos.ResourceView, error) {
 						result.CpuCount = UnlimitedCpuValue
 					} else {
 						count, err := strconv.ParseFloat(value, 64)
-						if err != nil {
+						if err != nil || math.IsNaN(count) || math.IsInf(count, 0) || count < 0 {
 							return nil, fmt.Errorf("invalid cpu value: %q", value)
 						}
 						if count > UnlimitedCpuThreshold {

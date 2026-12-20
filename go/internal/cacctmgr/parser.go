@@ -34,60 +34,53 @@ type CAcctMgrCommand struct {
 }
 
 type AddCommand struct {
-	Action      string           `parser:"@'add'"`
-	Entity      *EntityType      `parser:"@@"`
-	ID          string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
-	KVParams    []*KeyValueParam `parser:"@@*"`
-	GlobalFlags []*Flag          `parser:"@@*"`
+	Action   string           `parser:"@'add'"`
+	Entity   *EntityType      `parser:"@@"`
+	ID       string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
+	KVParams []*KeyValueParam `parser:"@@*"`
 }
 
 type DeleteCommand struct {
-	Action      string           `parser:"@'delete'"`
-	Entity      *EntityType      `parser:"@@"`
-	ID          string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
-	KVParams    []*KeyValueParam `parser:"@@*"`
-	GlobalFlags []*Flag          `parser:"@@*"`
+	Action   string           `parser:"@'delete'"`
+	Entity   *EntityType      `parser:"@@"`
+	ID       string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
+	KVParams []*KeyValueParam `parser:"@@*"`
 }
 
 type BlockCommand struct {
-	Action      string           `parser:"@'block'"`
-	Entity      *EntityType      `parser:"@@"`
-	ID          string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
-	KVParams    []*KeyValueParam `parser:"@@*"`
-	GlobalFlags []*Flag          `parser:"@@*"`
+	Action   string           `parser:"@'block'"`
+	Entity   *EntityType      `parser:"@@"`
+	ID       string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
+	KVParams []*KeyValueParam `parser:"@@*"`
 }
 
 type UnblockCommand struct {
-	Action      string           `parser:"@'unblock'"`
-	Entity      *EntityType      `parser:"@@"`
-	ID          string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
-	KVParams    []*KeyValueParam `parser:"@@*"`
-	GlobalFlags []*Flag          `parser:"@@*"`
+	Action   string           `parser:"@'unblock'"`
+	Entity   *EntityType      `parser:"@@"`
+	ID       string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
+	KVParams []*KeyValueParam `parser:"@@*"`
 }
 
 type ModifyCommand struct {
-	Action      string           `parser:"@('modify' | 'update')"`
-	Entity      *EntityType      `parser:"@@"`
-	KVParams    []*KeyValueParam `parser:"@@*"`
-	Where       *WhereClause     `parser:"@@?"`
-	Set         *SetClause       `parser:"@@?"`
-	GlobalFlags []*Flag          `parser:"@@*"`
+	Action   string           `parser:"@('modify' | 'update')"`
+	Entity   *EntityType      `parser:"@@"`
+	KVParams []*KeyValueParam `parser:"@@*"`
+	Where    *WhereClause     `parser:"@@?"`
+	Set      *SetClause       `parser:"@@?"`
 }
 
 type ShowCommand struct {
-	Action      string           `parser:"@'show'"`
-	Entity      *EntityType      `parser:"@@?"`
-	ID          string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
-	Where       *WhereClause     `parser:"@@?"`
-	KVParams    []*KeyValueParam `parser:"@@*"`
-	GlobalFlags []*Flag          `parser:"@@*"`
+	Action   string           `parser:"@'show'"`
+	Entity   *EntityType      `parser:"@@?"`
+	ID       string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
+	Where    *WhereClause     `parser:"@@?"`
+	KVParams []*KeyValueParam `parser:"@@*"`
 }
 
 type ResetCommand struct {
-	Action      string           `parser:"@'reset'"`
-	ID          string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
-	KVParams    []*KeyValueParam `parser:"@@*"`
-	GlobalFlags []*Flag          `parser:"@@*"`
+	Action   string           `parser:"@'reset'"`
+	ID       string           `parser:"( (?! Ident AssignOp) ( @String | @Ident | @Number ) )?"`
+	KVParams []*KeyValueParam `parser:"@@*"`
 }
 
 type EntityType struct {
@@ -98,11 +91,6 @@ type EntityType struct {
 	Event    bool `parser:"| @'event'"`
 	Wckey    bool `parser:"| @'wckey'"`
 	Resource bool `parser:"| @'resource'"`
-}
-
-type Flag struct {
-	Name  string `parser:"'-' '-'? @Ident"`
-	Value string `parser:"( '=' (@String | @Time | @Ident | @Number) | (@String | @Time | @Ident | @Number) )?"`
 }
 
 type KeyValueParam struct {
@@ -139,8 +127,10 @@ var CAcctMgrLexer = lexer.MustSimple([]lexer.SimpleRule{
 	{Name: "String", Pattern: `("[^"]*"|'[^']*'|""|'')`},
 	{Name: "Time", Pattern: `(?:~)?[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:~)?`},
 	{Name: "Duration", Pattern: `\d+(?:-\d+(?::\d+){0,2}|(?::\d+){1,2})`},
+	// Keep internal hyphens attached to identifiers (without consuming "-=") so
+	// names like "teama-a" are not split and truncated into "teama" + "-a".
+	{Name: "Ident", Pattern: `[a-zA-Z0-9](?:[a-zA-Z0-9_\@\.,:\[\]T/]|-+[a-zA-Z0-9_\@\.,:\[\]T/])*`},
 	{Name: "Number", Pattern: `[-+]?\d+(\.\d+)?`},
-	{Name: "Ident", Pattern: `[a-zA-Z0-9][a-zA-Z0-9_\@\.,:\[\]T/]*`},
 	{Name: "Punct", Pattern: `[-,:]`},
 })
 
@@ -271,17 +261,17 @@ func (c *CAcctMgrCommand) GetFilterValue(key string) string {
 func (c *CAcctMgrCommand) GetID() string {
 	switch cmd := c.Command.(type) {
 	case AddCommand:
-		return cmd.ID
+		return unquoteIfQuoted(cmd.ID)
 	case DeleteCommand:
-		return cmd.ID
+		return unquoteIfQuoted(cmd.ID)
 	case BlockCommand:
-		return cmd.ID
+		return unquoteIfQuoted(cmd.ID)
 	case UnblockCommand:
-		return cmd.ID
+		return unquoteIfQuoted(cmd.ID)
 	case ShowCommand:
-		return cmd.ID
+		return unquoteIfQuoted(cmd.ID)
 	case ResetCommand:
-		return cmd.ID
+		return unquoteIfQuoted(cmd.ID)
 	default:
 		return ""
 	}
@@ -370,26 +360,16 @@ func (c *CAcctMgrCommand) GetSetParams() (map[string]string, map[string]string, 
 	return setMap, addMap, deleteMap
 }
 
-func preParseGlobalFlags(args []string) []string {
+func preParseGlobalFlags(args []string) ([]string, error) {
 	remainingArgs := []string{}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		var flagName, flagValue string
-		var hasValueInSameArg bool
-
-		if strings.HasPrefix(arg, "-") {
-			if strings.Contains(arg, "=") {
-				parts := strings.SplitN(arg, "=", 2)
-				flagName = parts[0]
-				flagValue = parts[1]
-				hasValueInSameArg = true
-			} else {
-				flagName = arg
-			}
-		} else {
+		if !strings.HasPrefix(arg, "-") {
 			remainingArgs = append(remainingArgs, arg)
 			continue
 		}
+
+		flagName, flagValue, hasValueInSameArg := strings.Cut(arg, "=")
 
 		switch flagName {
 		case "-h", "--help":
@@ -406,6 +386,8 @@ func preParseGlobalFlags(args []string) []string {
 			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				FlagConfigFilePath = args[i+1]
 				i++
+			} else {
+				return nil, fmt.Errorf("flag %s requires a value", flagName)
 			}
 		case "-p", "--plugin-config":
 			if hasValueInSameArg {
@@ -413,16 +395,52 @@ func preParseGlobalFlags(args []string) []string {
 			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				FlagPluginConfigFilePath = args[i+1]
 				i++
+			} else {
+				return nil, fmt.Errorf("flag %s requires a value", flagName)
 			}
 		case "--force", "-f":
 			FlagForce = true
 		case "--partition-limit", "-P":
 			FlagShowPartitionLimit = true
 		default:
-			remainingArgs = append(remainingArgs, arg)
+			// Allow decimal negative numbers (e.g. "MaxJobsPerAccount -1") to
+			// reach command-specific validation instead of failing as a flag.
+			if isDecimalNegativeNumber(arg) {
+				remainingArgs = append(remainingArgs, arg)
+				continue
+			}
+			return nil, fmt.Errorf("unknown flag: %s", flagName)
 		}
 	}
-	return remainingArgs
+	return remainingArgs, nil
+}
+
+func isDecimalNegativeNumber(s string) bool {
+	if len(s) < 2 || s[0] != '-' {
+		return false
+	}
+	dotSeen := false
+	digitsBeforeDot := 0
+	digitsAfterDot := 0
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if c == '.' {
+			if dotSeen || digitsBeforeDot == 0 {
+				return false
+			}
+			dotSeen = true
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+		if dotSeen {
+			digitsAfterDot++
+		} else {
+			digitsBeforeDot++
+		}
+	}
+	return digitsBeforeDot > 0 && (!dotSeen || digitsAfterDot > 0)
 }
 
 func unquoteIfQuoted(s string) string {
