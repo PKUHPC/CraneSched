@@ -1383,7 +1383,8 @@ class JobScheduler {
       google::protobuf::Timestamp timestamp,
       std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
       bool mpi_failure = false, bool clamp_to_expected_end = false,
-      bool node_launch_fault = false, std::string node_drain_reason = {});
+      bool node_launch_fault = false, std::string node_drain_reason = {},
+      std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
 
   void StepCompletingAndStatusChangeAsync(
       job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
@@ -1938,6 +1939,7 @@ class JobScheduler {
     bool clamp_to_expected_end{false};
     bool node_launch_fault{false};
     std::string node_drain_reason;
+    std::optional<int64_t> monotonic_elapsed_ms{std::nullopt};
     std::optional<std::pair<crane::grpc::JobStatus, uint32_t>> ApplyTo(
         CommonStepInCtld& step, StepStatusChangeContext& context) const;
   };

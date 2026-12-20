@@ -194,7 +194,9 @@ CraneErrCode SupervisorStub::TerminateStep(
 CraneErrCode SupervisorStub::ChangeStepTimeConstraint(
     std::optional<int64_t> time_limit_seconds,
     std::optional<int64_t> deadline_time, bool suspend_timer,
-    const std::string& suspend_token) {
+    const std::string& suspend_token,
+    std::optional<int64_t> time_limit_remaining_ms,
+    std::optional<int64_t> deadline_remaining_ms) {
   ClientContext context;
   context.set_wait_for_ready(true);
   context.set_deadline(std::chrono::system_clock::now() +
@@ -210,6 +212,14 @@ CraneErrCode SupervisorStub::ChangeStepTimeConstraint(
 
   if (deadline_time) {
     request.set_deadline_time(deadline_time.value());
+  }
+
+  if (time_limit_remaining_ms) {
+    request.set_time_limit_remaining_ms(time_limit_remaining_ms.value());
+  }
+
+  if (deadline_remaining_ms) {
+    request.set_deadline_remaining_ms(deadline_remaining_ms.value());
   }
 
   auto ok = m_stub_->ChangeStepTimeConstraint(&context, request, &reply);

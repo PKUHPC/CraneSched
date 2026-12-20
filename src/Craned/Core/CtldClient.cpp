@@ -1238,6 +1238,8 @@ bool CtldClient::CranedRegister_(
   ready_request.set_craned_id(session.craned_id);
   *ready_request.mutable_token() = session.token;
   ready_request.set_session_id(session.session_id);
+  *ready_request.mutable_node_time() =
+      google::protobuf::util::TimeUtil::GetCurrentTime();
 
   auto* grpc_meta = ready_request.mutable_remote_meta();
   if (auto sample = ReadNodeTelemetry()) {
@@ -1449,6 +1451,9 @@ bool CtldClient::SendStatusChanges_(
       if (!status_change.node_drain_reason.empty())
         request.set_node_drain_reason(status_change.node_drain_reason);
     }
+    if (status_change.monotonic_elapsed_ms.has_value()) {
+      request.set_monotonic_elapsed_ms(*status_change.monotonic_elapsed_ms);
+    }
 
     const auto rpc_start = std::chrono::steady_clock::now();
     status = m_stub_->StepStatusChange(&context, request, &reply);
@@ -1613,6 +1618,7 @@ bool CtldClient::Ping_() {
   auto session = g_ctld_client_sm->GetSession();
   req.set_craned_id(session.craned_id);
   req.set_session_id(session.session_id);
+  *req.mutable_node_time() = google::protobuf::util::TimeUtil::GetCurrentTime();
   if (auto sample = ReadNodeTelemetry()) {
     req.set_cpu_load(sample->cpu_load);
     req.set_free_memory_mb(sample->free_memory_mb);

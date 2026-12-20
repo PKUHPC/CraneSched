@@ -177,6 +177,8 @@ message ChangeStepTimeConstraintRequest {
   optional int64 deadline_time = 2;
   bool suspend_timer = 3;
   string suspend_token = 4;
+  optional int64 time_limit_remaining_ms = 5;
+  optional int64 deadline_remaining_ms = 6;
 }
 
 message ChangeStepTimeConstraintReply {

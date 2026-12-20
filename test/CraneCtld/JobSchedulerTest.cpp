@@ -2429,6 +2429,12 @@ TEST_F(RunningDeadlineUpdateTest,
   EXPECT_GE(job->AccumulatedSuspendedDuration(), absl::Seconds(8));
   EXPECT_LE(job->AccumulatedSuspendedDuration(), absl::Seconds(10));
   const absl::Duration suspended = job->AccumulatedSuspendedDuration();
+  const auto resume_reqs = fake_craned_.Requests();
+  ASSERT_EQ(resume_reqs.size(), 1U);
+  EXPECT_TRUE(resume_reqs[0].has_time_limit_remaining_ms());
+  EXPECT_GT(resume_reqs[0].time_limit_remaining_ms(), 0);
+  EXPECT_TRUE(resume_reqs[0].has_deadline_remaining_ms());
+  EXPECT_GT(resume_reqs[0].deadline_remaining_ms(), 0);
   fake_craned_.ClearRequests();
 
   // Verify RuntimeAttr round-trip preserves accumulated_suspended_duration and
@@ -2665,5 +2671,16 @@ TEST_F(RunningDeadlineUpdateTest,
   EXPECT_FALSE(requests[1].has_time_limit_seconds());
   ASSERT_TRUE(requests[1].has_deadline_time());
   EXPECT_EQ(requests[1].deadline_time(), absl::ToUnixSeconds(start) + 55);
+  // Both updates carry controller-relative remaining durations so compute nodes
+  // with skewed wall clocks never subtract controller timestamps from local
+  // wall clocks.
+  ASSERT_TRUE(requests[0].has_time_limit_remaining_ms());
+  ASSERT_TRUE(requests[0].has_deadline_remaining_ms());
+  EXPECT_GT(requests[0].time_limit_remaining_ms(),
+            requests[0].deadline_remaining_ms());
+  ASSERT_TRUE(requests[1].has_time_limit_remaining_ms());
+  ASSERT_TRUE(requests[1].has_deadline_remaining_ms());
+  EXPECT_GT(requests[1].time_limit_remaining_ms(),
+            requests[1].deadline_remaining_ms());
 }
 }  // namespace Ctld

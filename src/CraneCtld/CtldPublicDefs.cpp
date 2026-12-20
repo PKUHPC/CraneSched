@@ -287,9 +287,10 @@ void StepInCtld::NodeConfiguredWithCleanupIntent(const CranedId& node) {
 
 bool StepInCtld::NodeConfiguredWithTerminal(
     const CranedId& node, const google::protobuf::Timestamp& timestamp,
-    bool is_synthetic) {
+    bool is_synthetic, std::optional<int64_t> monotonic_elapsed_ms) {
   this->NodeConfiguredWithCleanupIntent(node);
-  return this->StepOnNodeFinish(node, timestamp, is_synthetic);
+  return this->StepOnNodeFinish(node, timestamp, is_synthetic,
+                                monotonic_elapsed_ms);
 }
 
 void StepInCtld::SetRunningNodes(const std::unordered_set<CranedId>& nodes) {
@@ -309,7 +310,8 @@ bool StepInCtld::StepOnNodeFinish(const CranedId& node) {
 
 bool StepInCtld::StepOnNodeFinish(const CranedId& node,
                                   const google::protobuf::Timestamp& timestamp,
-                                  bool is_synthetic) {
+                                  bool is_synthetic,
+                                  std::optional<int64_t> monotonic_elapsed_ms) {
   const bool first_report = StepOnNodeFinish(node);
   if (!first_report) {
     // Only a real exit may replace a provisional report for a finished node.
@@ -318,9 +320,16 @@ bool StepInCtld::StepOnNodeFinish(const CranedId& node,
       return false;
   }
 
-  const int64_t seconds = ToUnixSeconds(
-      util::accounting::Normalize(absl::FromUnixSeconds(timestamp.seconds()) +
-                                  absl::Nanoseconds(timestamp.nanos())));
+  absl::Time resolved_end;
+  if (!is_synthetic && monotonic_elapsed_ms.has_value() &&
+      *monotonic_elapsed_ms >= 0 && m_start_time_ > absl::UnixEpoch()) {
+    resolved_end = m_start_time_ + absl::Milliseconds(*monotonic_elapsed_ms);
+  } else {
+    resolved_end = absl::FromUnixSeconds(timestamp.seconds()) +
+                   absl::Nanoseconds(timestamp.nanos());
+  }
+  const int64_t seconds =
+      ToUnixSeconds(util::accounting::Normalize(resolved_end));
   if (is_synthetic) {
     (*m_runtime_attr_.mutable_synthetic_node_end_times())[node] = seconds;
   } else if (!m_runtime_attr_.has_confirmed_node_end_time() ||
@@ -762,14 +771,13 @@ crane::grpc::StepToD DaemonStepInCtld::GetStepToD(
 }
 
 std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
-DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
-                                   uint32_t exit_code,
-                                   const std::string& reason,
-                                   const CranedId& craned_id,
-                                   const google::protobuf::Timestamp& timestamp,
-                                   StepStatusChangeContext* context,
-                                   bool is_synthetic, bool node_launch_fault,
-                                   const std::string& node_drain_reason) {
+DaemonStepInCtld::StepStatusChange(
+    crane::grpc::JobStatus new_status, uint32_t exit_code,
+    const std::string& reason, const CranedId& craned_id,
+    const google::protobuf::Timestamp& timestamp,
+    StepStatusChangeContext* context, bool is_synthetic, bool node_launch_fault,
+    const std::string& node_drain_reason,
+    std::optional<int64_t> monotonic_elapsed_ms) {
   if (IsFinishedStepStatus(Status())) return std::nullopt;
   const bool is_ctld_prolog_event = craned_id == kCtldPrologInternalNodeIndex;
   if (!is_ctld_prolog_event && !m_execute_nodes_.contains(craned_id)) {
@@ -829,7 +837,8 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       [[fallthrough]];
     case crane::grpc::JobStatus::Completed:
       if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
-        this->NodeConfiguredWithTerminal(craned_id, timestamp, is_synthetic);
+        this->NodeConfiguredWithTerminal(craned_id, timestamp, is_synthetic,
+                                         monotonic_elapsed_ms);
         context->rn_step_raw_ptrs.insert(this);
       }
       break;
@@ -933,7 +942,8 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
     if (this->Status() == crane::grpc::JobStatus::Running) {
       this->StepOnNodeCompleting(craned_id);
-      this->StepOnNodeFinish(craned_id, timestamp, is_synthetic);
+      this->StepOnNodeFinish(craned_id, timestamp, is_synthetic,
+                             monotonic_elapsed_ms);
       context->rn_step_raw_ptrs.insert(this);
       if (this->AllNodesCompleting()) {
         action = DaemonStepAction::StartCleanup;
@@ -947,8 +957,8 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       }
     } else {
       // Terminal report while Completing: cleanup done on this node.
-      const bool changed =
-          this->StepOnNodeFinish(craned_id, timestamp, is_synthetic);
+      const bool changed = this->StepOnNodeFinish(
+          craned_id, timestamp, is_synthetic, monotonic_elapsed_ms);
       allow_release_on_terminal = true;
       if (this->AllNodesFinished()) {
         action = DaemonStepAction::ReleaseAndReturnFinalStatus;
@@ -1512,6 +1522,8 @@ crane::grpc::StepToD CommonStepInCtld::GetStepToD(
   if (this->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
     step_to_d.mutable_deadline_time()->set_seconds(
         ToUnixSeconds(this->deadline_time));
+    step_to_d.set_deadline_remaining_ms(
+        absl::ToInt64Milliseconds(this->deadline_time - absl::Now()));
   }
 
   switch (this->type) {
@@ -1573,7 +1585,8 @@ CommonStepInCtld::StepStatusChange(
     StepStatusChangeContext* context,
     std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure,
     bool is_synthetic, bool node_launch_fault,
-    const std::string& node_drain_reason) {
+    const std::string& node_drain_reason,
+    std::optional<int64_t> monotonic_elapsed_ms) {
   if (IsFinishedStepStatus(Status())) return std::nullopt;
   if (!m_execute_nodes_.contains(craned_id)) {
     CRANE_WARN("[Step #{}.{}] Ignoring status {} from non-execution node {}.",
@@ -1642,7 +1655,8 @@ CommonStepInCtld::StepStatusChange(
       if (new_status != crane::grpc::JobStatus::Completed) {
         this->SetPendingFinalResultIfUnset(new_status, exit_code);
       }
-      this->NodeConfiguredWithTerminal(craned_id, timestamp, is_synthetic);
+      this->NodeConfiguredWithTerminal(craned_id, timestamp, is_synthetic,
+                                       monotonic_elapsed_ms);
       context->rn_step_raw_ptrs.insert(this);
     } else {
       CRANE_ERROR("Invalid step status transition, current: {}, new: {}",
@@ -1744,7 +1758,8 @@ CommonStepInCtld::StepStatusChange(
         // Terminal before CTLD observes Completing means the final result is
         // known, but step-level cleanup has not been requested yet.
         this->StepOnNodeCompleting(craned_id);
-        this->StepOnNodeFinish(craned_id, timestamp, is_synthetic);
+        this->StepOnNodeFinish(craned_id, timestamp, is_synthetic,
+                               monotonic_elapsed_ms);
         context->rn_step_raw_ptrs.insert(this);
         step_all_completing = this->AllNodesCompleting();
         if (step_all_completing) step_finished = this->AllNodesFinished();
@@ -1757,8 +1772,8 @@ CommonStepInCtld::StepStatusChange(
         }
       } else {
         // Terminal report while Completing: cleanup done on this node.
-        const bool changed =
-            this->StepOnNodeFinish(craned_id, timestamp, is_synthetic);
+        const bool changed = this->StepOnNodeFinish(
+            craned_id, timestamp, is_synthetic, monotonic_elapsed_ms);
         step_finished = this->AllNodesFinished();
         allow_release_on_terminal = true;
         if (!step_finished) {

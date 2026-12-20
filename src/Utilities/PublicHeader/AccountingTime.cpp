@@ -20,6 +20,8 @@
 
 #include <google/protobuf/util/time_util.h>
 
+#include <limits>
+
 namespace util::accounting {
 namespace {
 
@@ -49,6 +51,63 @@ std::optional<int64_t> ElapsedSeconds(absl::Time start, absl::Time end) {
   end = Normalize(end);
   if (!IsSet(start) || !IsSet(end) || end < start) return std::nullopt;
   return absl::ToInt64Seconds(end - start);
+}
+
+NodeClockSkewTracker::NodeClockSkewTracker(int64_t warn_threshold_sec,
+                                           std::chrono::seconds warn_interval)
+    : warn_threshold_sec_(warn_threshold_sec), warn_interval_(warn_interval) {}
+
+ClockSkewObservation NodeClockSkewTracker::Observe(
+    const std::string& node_id, int64_t node_unix_sec, int64_t ctld_unix_sec,
+    bool always_warn_if_skewed,
+    std::chrono::steady_clock::time_point steady_now) {
+  const __int128 diff = static_cast<__int128>(node_unix_sec) -
+                        static_cast<__int128>(ctld_unix_sec);
+  const int64_t skew_sec = diff > std::numeric_limits<int64_t>::max()
+                               ? std::numeric_limits<int64_t>::max()
+                               : (diff < std::numeric_limits<int64_t>::min()
+                                      ? std::numeric_limits<int64_t>::min()
+                                      : static_cast<int64_t>(diff));
+  const bool is_skewed =
+      skew_sec >= warn_threshold_sec_ || skew_sec <= -warn_threshold_sec_;
+  // Apply 1s hysteresis below the warn threshold (when threshold >= 2s) so
+  // whole-second truncation jitter around the boundary does not flap warn and
+  // resolved logs on every heartbeat.
+  const int64_t resolve_threshold_sec =
+      warn_threshold_sec_ >= 2 ? warn_threshold_sec_ - 2 : 0;
+  const bool is_resolved =
+      skew_sec <= resolve_threshold_sec && skew_sec >= -resolve_threshold_sec;
+
+  std::lock_guard lock(mu_);
+  if (is_skewed) {
+    auto& state = states_[node_id];
+    const bool interval_elapsed =
+        !state.has_warned || (steady_now - state.last_warn) >= warn_interval_;
+    const bool should_warn = always_warn_if_skewed || interval_elapsed;
+    state.skewed = true;
+    if (should_warn) {
+      state.has_warned = true;
+      state.last_warn = steady_now;
+      return {.event = ClockSkewEvent::kWarn, .skew_sec = skew_sec};
+    }
+    return {.event = ClockSkewEvent::kNone, .skew_sec = skew_sec};
+  }
+
+  auto it = states_.find(node_id);
+  if (it == states_.end()) {
+    return {.event = ClockSkewEvent::kNone, .skew_sec = skew_sec};
+  }
+
+  auto& state = it->second;
+  if (state.skewed && is_resolved) {
+    state.skewed = false;
+    return {.event = ClockSkewEvent::kResolved, .skew_sec = skew_sec};
+  }
+  if (!state.skewed &&
+      (!state.has_warned || (steady_now - state.last_warn) >= warn_interval_)) {
+    states_.erase(it);
+  }
+  return {.event = ClockSkewEvent::kNone, .skew_sec = skew_sec};
 }
 
 }  // namespace util::accounting

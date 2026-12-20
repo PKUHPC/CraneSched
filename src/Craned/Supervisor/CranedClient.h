@@ -35,7 +35,8 @@ class CranedClient {
       crane::grpc::JobStatus new_status, uint32_t exit_code,
       std::optional<std::string> reason,
       std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
-      bool mpi_failure = false);
+      bool mpi_failure = false,
+      std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
 
  private:
   void AsyncSendThread_();
@@ -45,6 +46,7 @@ class CranedClient {
     std::optional<std::string> reason;
     std::optional<crane::grpc::JobStatus> final_status;
     bool mpi_failure{false};
+    std::optional<int64_t> monotonic_elapsed_ms{std::nullopt};
     google::protobuf::Timestamp timestamp{};
     std::chrono::steady_clock::time_point enqueue_steady_time{};
     int64_t enqueue_ts_ms{};

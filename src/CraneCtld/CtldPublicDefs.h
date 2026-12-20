@@ -824,9 +824,10 @@ struct StepInCtld {
   void SetConfiguringNodes(const std::unordered_set<CranedId>& nodes);
   void NodeConfigured(const CranedId& node);
   void NodeConfiguredWithCleanupIntent(const CranedId& node);
-  bool NodeConfiguredWithTerminal(const CranedId& node,
-                                  const google::protobuf::Timestamp& timestamp,
-                                  bool is_synthetic);
+  bool NodeConfiguredWithTerminal(
+      const CranedId& node, const google::protobuf::Timestamp& timestamp,
+      bool is_synthetic,
+      std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
   bool AllNodesConfigured() const { return m_configuring_nodes_.empty(); }
 
   void SetRunningNodes(const std::unordered_set<CranedId>& nodes);
@@ -834,9 +835,10 @@ struct StepInCtld {
     return m_running_nodes_;
   }
   bool StepOnNodeFinish(const CranedId& node);
-  bool StepOnNodeFinish(const CranedId& node,
-                        const google::protobuf::Timestamp& timestamp,
-                        bool is_synthetic);
+  bool StepOnNodeFinish(
+      const CranedId& node, const google::protobuf::Timestamp& timestamp,
+      bool is_synthetic,
+      std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
   bool AllNodesFinished() const { return m_running_nodes_.empty(); }
 
   void StepOnNodeCompleting(const CranedId& node);
@@ -925,7 +927,8 @@ struct DaemonStepInCtld : StepInCtld {
                    const google::protobuf::Timestamp& timestamp,
                    StepStatusChangeContext* context, bool is_synthetic = false,
                    bool node_launch_fault = false,
-                   const std::string& node_drain_reason = {});
+                   const std::string& node_drain_reason = {},
+                   std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
   void RequestCleanupFromPrimaryFinish(StepStatusChangeContext* context);
 
   void RecoverFromDb(const JobInCtld& job,
@@ -973,8 +976,8 @@ struct CommonStepInCtld : StepInCtld {
       StepStatusChangeContext* context,
       std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
       bool mpi_failure = false, bool is_synthetic = false,
-      bool node_launch_fault = false,
-      const std::string& node_drain_reason = {});
+      bool node_launch_fault = false, const std::string& node_drain_reason = {},
+      std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
   void RecoverFromDb(const JobInCtld& job,
                      const crane::grpc::StepInEmbeddedDb& step_in_db) override;
   void SetFieldsOfStepInfo(

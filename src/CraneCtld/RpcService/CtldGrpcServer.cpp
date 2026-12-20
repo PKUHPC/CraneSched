@@ -144,6 +144,28 @@ static grpc::Status AuthenticateCranedSession(
   return grpc::Status::OK;
 }
 
+void CtldForInternalServiceImpl::CheckNodeClockSkew_(
+    const std::string& craned_id, const google::protobuf::Timestamp& node_time,
+    const char* source, bool always_warn_if_skewed) {
+  const int64_t ctld_now_sec = absl::ToUnixSeconds(absl::Now());
+  const int64_t node_sec = node_time.seconds();
+  const auto obs = m_clock_skew_tracker_.Observe(
+      craned_id, node_sec, ctld_now_sec, always_warn_if_skewed);
+  if (obs.event == util::accounting::ClockSkewEvent::kWarn) {
+    CRANE_WARN(
+        "Clock skew detected on node {} during {}: skew={:+}s "
+        "(node_time={}, ctld_time={}, threshold={}s); check NTP/chrony "
+        "synchronization.",
+        craned_id, source, obs.skew_sec, node_sec, ctld_now_sec,
+        m_clock_skew_tracker_.WarnThresholdSec());
+  } else if (obs.event == util::accounting::ClockSkewEvent::kResolved) {
+    CRANE_INFO(
+        "Clock skew on node {} resolved during {}: skew={:+}s (threshold={}s).",
+        craned_id, source, obs.skew_sec,
+        m_clock_skew_tracker_.WarnThresholdSec());
+  }
+}
+
 grpc::Status CtldForInternalServiceImpl::StepStatusChange(
     grpc::ServerContext* context,
     const crane::grpc::StepStatusChangeRequest* request,
@@ -159,12 +181,20 @@ grpc::Status CtldForInternalServiceImpl::StepStatusChange(
 
   std::optional<crane::grpc::JobStatus> final_status;
   if (request->has_final_status()) final_status = request->final_status();
+  std::optional<int64_t> monotonic_elapsed_ms;
+  if (request->has_monotonic_elapsed_ms() &&
+      request->monotonic_elapsed_ms() >= 0) {
+    monotonic_elapsed_ms = request->monotonic_elapsed_ms();
+  }
+  // Always stamp fallback wall-clock timestamps in CraneCtld's clock domain so
+  // compute-node clock skew never corrupts job/step elapsed accounting.
+  const auto ctld_now = google::protobuf::util::TimeUtil::GetCurrentTime();
   g_job_scheduler->StepStatusChangeAsync(
       request->job_id(), request->step_id(), request->craned_id(),
-      request->new_status(), request->exit_code(), request->reason(),
-      request->timestamp(), final_status, request->mpi_failure(),
+      request->new_status(), request->exit_code(), request->reason(), ctld_now,
+      final_status, request->mpi_failure(),
       /*clamp_to_expected_end=*/false, request->node_launch_fault(),
-      request->node_drain_reason());
+      request->node_drain_reason(), monotonic_elapsed_ms);
   response->set_ok(true);
   return grpc::Status::OK;
 }
@@ -292,6 +322,10 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
   }
 
   stub->SetReady();
+  if (request->has_node_time()) {
+    CheckNodeClockSkew_(request->craned_id(), request->node_time(), "register",
+                        /*always_warn_if_skewed=*/true);
+  }
   auto cpu_numa_map =
       g_meta_container->CranedUp(request->craned_id(), request->remote_meta());
   g_job_scheduler->InitMissingJobAffinitiesAsync(request->craned_id(),
@@ -322,6 +356,10 @@ grpc::Status CtldForInternalServiceImpl::CranedPing(
     return grpc::Status::OK;
   }
   stub->UpdateLastActiveTime();
+  if (request->has_node_time()) {
+    CheckNodeClockSkew_(request->craned_id(), request->node_time(), "ping",
+                        /*always_warn_if_skewed=*/false);
+  }
   g_meta_container->UpdateNodeTelemetry(*request);
   response->set_ok(true);
 

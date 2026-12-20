@@ -538,6 +538,8 @@ message StepToD {
   map<string, NodeEndpoint> node_endpoints = 42;
   // Requeue count of the owning job at dispatch time.
   int32 requeue_count = 43;
+  // Relative milliseconds from controller clock at dispatch to deadline_time.
+  optional int64 deadline_remaining_ms = 44;
 }
 
 message NodeEndpoint {

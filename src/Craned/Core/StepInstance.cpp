@@ -45,6 +45,7 @@ StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d,
       supv_pid(supv_pid),
       step_to_d(step_to_d),
       requested_gids(step_to_d.gids().begin(), step_to_d.gids().end()),
+      created_steady_time(std::nullopt),
       status(status),
       supervisor_stub(supervisor_stub) {}
 

@@ -279,6 +279,12 @@ class StepInstance {
 
   // OOM monitoring methods
   void InitOomMonitor();
+  int64_t MonotonicElapsedMs() const {
+    return std::max<int64_t>(
+        0, std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - m_steady_start_time_)
+               .count());
+  }
   void RecordTaskResult(StepStatus new_status, uint32_t exit_code,
                         std::optional<std::string> reason,
                         const TaskFinalInfo& final_info);
@@ -298,6 +304,8 @@ class StepInstance {
   bool m_has_explicit_termination_{false};
   std::string m_task_oom_reason_;
   std::atomic<StepStatus> m_status_{StepStatus::Configuring};
+  std::chrono::steady_clock::time_point m_steady_start_time_{
+      std::chrono::steady_clock::now()};
   crane::grpc::StepToD m_step_to_supv_;
   std::unique_ptr<cri::CriClient> m_cri_client_;
   std::unique_ptr<CforedClient> m_cfored_client_;
@@ -744,7 +752,9 @@ class TaskManager {
 
   std::future<CraneErrCode> ChangeStepTimeConstraintAsync(
       std::optional<int64_t> time_limit, std::optional<int64_t> deadline_time,
-      bool suspend_timer = false, std::string suspend_token = {});
+      bool suspend_timer = false, std::string suspend_token = {},
+      std::optional<int64_t> time_limit_remaining_ms = std::nullopt,
+      std::optional<int64_t> deadline_remaining_ms = std::nullopt);
 
   void TerminateStepAsync(TaskFinalizeCause cause);
 
@@ -791,6 +801,10 @@ class TaskManager {
     std::optional<int64_t> deadline_time{std::nullopt};
     bool suspend_timer{false};
     std::string suspend_token;
+    std::optional<int64_t> time_limit_remaining_ms{std::nullopt};
+    std::optional<int64_t> deadline_remaining_ms{std::nullopt};
+    std::chrono::steady_clock::time_point received_at{
+        std::chrono::steady_clock::now()};
   };
   void EvShutdownSupervisorCb_();
 
@@ -896,7 +910,12 @@ class TaskManager {
   // to true.
   std::atomic_bool m_allow_daemon_shutdown_{false};
 
+  using SteadyMsTimePoint = std::chrono::time_point<std::chrono::steady_clock,
+                                                    std::chrono::milliseconds>;
+
   StepInstance m_step_;
+  std::optional<SteadyMsTimePoint> m_time_limit_steady_end_;
+  std::optional<SteadyMsTimePoint> m_deadline_steady_end_;
   std::unordered_set<std::string> m_aborted_suspend_tokens_;
   std::unordered_map<TaskExecId, task_id_t> m_exec_id_task_id_map_;
 };

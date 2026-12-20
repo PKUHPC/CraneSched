@@ -101,7 +101,9 @@ class CranedStub {
 
   CraneErrCode ChangeJobTimeConstraint(
       uint32_t job_id, std::optional<int64_t> time_limit_seconds,
-      std::optional<int64_t> deadline_time);
+      std::optional<int64_t> deadline_time,
+      std::optional<int64_t> time_limit_remaining_ms = std::nullopt,
+      std::optional<int64_t> deadline_remaining_ms = std::nullopt);
 
   CraneErrCode SuspendJobs(const std::vector<task_id_t> &job_ids);
 

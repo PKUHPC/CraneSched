@@ -346,7 +346,9 @@ CraneErrCode CranedStub::FreeSteps(
 
 CraneErrCode CranedStub::ChangeJobTimeConstraint(
     uint32_t job_id, std::optional<int64_t> time_limit_seconds,
-    std::optional<int64_t> deadline_time) {
+    std::optional<int64_t> deadline_time,
+    std::optional<int64_t> time_limit_remaining_ms,
+    std::optional<int64_t> deadline_remaining_ms) {
   using crane::grpc::ChangeJobTimeConstraintReply;
   using crane::grpc::ChangeJobTimeConstraintRequest;
 
@@ -365,6 +367,14 @@ CraneErrCode CranedStub::ChangeJobTimeConstraint(
 
   if (deadline_time) {
     request.set_deadline_time(deadline_time.value());
+  }
+
+  if (time_limit_remaining_ms) {
+    request.set_time_limit_remaining_ms(time_limit_remaining_ms.value());
+  }
+
+  if (deadline_remaining_ms) {
+    request.set_deadline_remaining_ms(deadline_remaining_ms.value());
   }
 
   status = m_stub_->ChangeJobTimeConstraint(&context, request, &reply);
