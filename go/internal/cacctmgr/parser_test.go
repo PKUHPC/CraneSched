@@ -163,4 +163,12 @@ func TestParseRejectsUnknownFlagsAndTrailingDash(t *testing.T) {
 	if len(remaining) != 5 || remaining[4] != "-1" {
 		t.Fatalf("remaining = %v, want negative number preserved", remaining)
 	}
+
+	spacedDelete, err := preParseGlobalFlags([]string{"modify", "account", "acct1", "set", "AllowedQos", "-=q1"})
+	if err != nil {
+		t.Fatalf("preParseGlobalFlags spaced -= returned error: %v", err)
+	}
+	if len(spacedDelete) != 6 || spacedDelete[5] != "-=q1" {
+		t.Fatalf("spacedDelete = %v, want -=q1 preserved", spacedDelete)
+	}
 }

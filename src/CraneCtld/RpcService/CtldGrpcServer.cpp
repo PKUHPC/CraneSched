@@ -2191,7 +2191,8 @@ grpc::Status CraneCtldServiceImpl::AddQos(
   qos.max_submit_jobs = qos_info->max_submit_jobs();
   for (const auto& tres : {qos_info->max_tres(), qos_info->max_tres_per_user(),
                            qos_info->max_tres_per_account()}) {
-    if (!std::isfinite(tres.cpu_count()) || tres.cpu_count() < 0) {
+    if (!std::isfinite(tres.cpu_count()) || tres.cpu_count() < 0 ||
+        std::signbit(tres.cpu_count())) {
       response->set_ok(false);
       response->set_code(CraneErrCode::ERR_INVALID_PARAM);
       return grpc::Status::OK;

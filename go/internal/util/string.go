@@ -1601,7 +1601,7 @@ func ParseTres(tres string) (*protos.ResourceView, error) {
 						result.CpuCount = UnlimitedCpuValue
 					} else {
 						count, err := strconv.ParseFloat(value, 64)
-						if err != nil || math.IsNaN(count) || math.IsInf(count, 0) || count < 0 {
+						if err != nil || math.IsNaN(count) || math.IsInf(count, 0) || count < 0 || math.Signbit(count) {
 							return nil, fmt.Errorf("invalid cpu value: %q", value)
 						}
 						if count > UnlimitedCpuThreshold {

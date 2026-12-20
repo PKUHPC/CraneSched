@@ -403,9 +403,10 @@ func preParseGlobalFlags(args []string) ([]string, error) {
 		case "--partition-limit", "-P":
 			FlagShowPartitionLimit = true
 		default:
-			// Allow decimal negative numbers (e.g. "MaxJobsPerAccount -1") to
-			// reach command-specific validation instead of failing as a flag.
-			if isDecimalNegativeNumber(arg) {
+			// Allow decimal negative numbers (e.g. "MaxJobsPerAccount -1") and
+			// spaced delete operators (e.g. "set AllowedQos -=q1") to reach
+			// command-specific validation instead of failing as a flag.
+			if isDecimalNegativeNumber(arg) || strings.HasPrefix(arg, "-=") {
 				remainingArgs = append(remainingArgs, arg)
 				continue
 			}
