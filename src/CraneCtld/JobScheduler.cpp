@@ -6278,7 +6278,8 @@ void JobScheduler::ReportAllocStepsRejected_(
 bool JobScheduler::SynthesizeStepStatusIfCranedDown_(
     const CranedId& craned_id,
     const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
-    crane::grpc::JobStatus new_status, uint32_t exit_code, const char* reason) {
+    crane::grpc::JobStatus new_status, uint32_t exit_code, const char* reason,
+    std::optional<crane::grpc::JobStatus> final_status) {
   if (g_meta_container->CheckCranedOnline(craned_id)) return false;
 
   CRANE_ASSERT(new_status == crane::grpc::JobStatus::Completing ||
@@ -6293,7 +6294,7 @@ bool JobScheduler::SynthesizeStepStatusIfCranedDown_(
   for (const auto& [job_id, step_ids] : steps) {
     for (step_id_t step_id : step_ids) {
       StepStatusChangeAsync(job_id, step_id, craned_id, new_status, exit_code,
-                            reason, now, std::nullopt, false,
+                            reason, now, final_status, false,
                             /*clamp_to_expected_end=*/true);
     }
   }
@@ -6345,10 +6346,16 @@ void JobScheduler::DispatchTerminateSteps_(
 
   m_rpc_worker_pool_->detach_task([this, craned_id = std::move(craned_id),
                                    steps = std::move(steps), terminate_source] {
-    auto synthesize_completing_if_down = [this, &craned_id, &steps] {
+    auto synthesize_completing_if_down = [this, &craned_id, &steps,
+                                          terminate_source] {
+      const bool is_mpi_failure =
+          terminate_source == crane::grpc::TERMINATE_SOURCE_MPI_FAILURE;
       return SynthesizeStepStatusIfCranedDown_(
-          craned_id, steps, crane::grpc::JobStatus::Completing, 0,
-          "CranedDownDuringTerminateSteps");
+          craned_id, steps, crane::grpc::JobStatus::Completing,
+          is_mpi_failure ? ExitCode::EC_MPI_ERR : ExitCode::EC_TERMINATED,
+          "CranedDownDuringTerminateSteps",
+          is_mpi_failure ? crane::grpc::JobStatus::Failed
+                         : crane::grpc::JobStatus::Cancelled);
     };
     if (synthesize_completing_if_down()) return;
 
@@ -6431,10 +6438,17 @@ void JobScheduler::HandleExecuteStepsFailure_(
 bool JobScheduler::StepNeedsPeriodicRetry(const StepInCtld* step) {
   if (step == nullptr) return false;
   if (step->Status() == crane::grpc::JobStatus::Completing) return true;
-  if (!step->HasSupervisorUnexpectedExit()) return false;
-  return step->Status() == crane::grpc::JobStatus::Running ||
-         (step->StepId() == kDaemonStepId &&
-          IsFinishedStepStatus(step->Status()));
+  if (step->StepId() == kDaemonStepId) {
+    if (IsFinishedStepStatus(step->Status())) {
+      return step->job != nullptr && step->job->HasActiveNonDaemonSteps();
+    }
+    if (step->Status() == crane::grpc::JobStatus::Running) {
+      return static_cast<const DaemonStepInCtld*>(step)->HasPendingCleanup();
+    }
+    return false;
+  }
+  return step->HasSupervisorUnexpectedExit() &&
+         step->Status() == crane::grpc::JobStatus::Running;
 }
 
 bool JobScheduler::CollectStepRetryActions(JobInCtld* job, step_id_t step_id,
@@ -6445,19 +6459,26 @@ bool JobScheduler::CollectStepRetryActions(JobInCtld* job, step_id_t step_id,
                          : static_cast<StepInCtld*>(job->GetStep(step_id));
   if (!StepNeedsPeriodicRetry(step)) return false;
 
-  if (step->Status() == crane::grpc::JobStatus::Completing) {
+  if (step->Status() == crane::grpc::JobStatus::Completing &&
+      !(step_id == kDaemonStepId && job->HasActiveNonDaemonSteps())) {
     for (const CranedId& craned_id : step->RunningNodes()) {
       actions->free_steps_by_craned[craned_id][job->JobId()].insert(step_id);
     }
     return true;
   }
 
-  // Step has an unexpected supervisor exit while peer steps/nodes may still be
-  // Running: replay cascade termination until they reach Completing.
+  // Step cleanup is deferred behind active non-daemon steps (or a peer node
+  // failed unexpectedly): replay cascade termination until they reach
+  // Completing.
   if (step_id == kDaemonStepId) {
-    if (IsFinishedStepStatus(step->Status()) &&
-        !job->HasActiveNonDaemonSteps()) {
+    if (!job->HasActiveNonDaemonSteps()) {
       return false;
+    }
+    auto* daemon = static_cast<DaemonStepInCtld*>(step);
+    if (job->PrimaryStep() != nullptr && !job->CancelRequested() &&
+        (daemon->Status() == crane::grpc::JobStatus::Failed ||
+         daemon->PendingFinalStatus() == crane::grpc::JobStatus::Failed)) {
+      daemon->MarkCascadedFailureToPrimary();
     }
     auto collect_peer = [&](CommonStepInCtld* peer) {
       if (peer == nullptr || IsFinishedStepStatus(peer->Status()) ||
@@ -6535,10 +6556,8 @@ void JobScheduler::RetryCompletingSteps_() {
   }
 
   if (!actions.terminate_steps_by_craned.empty()) {
-    CRANE_DEBUG(
-        "Retrying cascade TerminateSteps for unexpected supervisor exits on {} "
-        "Craned nodes.",
-        actions.terminate_steps_by_craned.size());
+    CRANE_DEBUG("Retrying cascade TerminateSteps for {} Craned nodes.",
+                actions.terminate_steps_by_craned.size());
     for (auto& [craned_id, steps] : actions.terminate_steps_by_craned)
       DispatchTerminateSteps_(std::move(craned_id), std::move(steps));
   }
@@ -6706,7 +6725,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         job_finished_status = step->StepStatusChange(
             new_status, exit_code, reason, craned_index, timestamp, &context,
             arg.clamp_to_expected_end, arg.node_launch_fault,
-            arg.node_drain_reason, arg.supervisor_unexpected_exit);
+            arg.node_drain_reason, arg.supervisor_unexpected_exit,
+            arg.final_status);
       } else {
         CommonStepInCtld* step = job->GetStep(step_id);
         if (step == nullptr) {
@@ -10033,11 +10053,12 @@ bool JobScheduler::RecoverJobSteps(
   bool changed = job.RecoverTerminalStepOutcomes(records);
   if (auto* daemon = job.DaemonStep();
       daemon && !IsFinishedStepStatus(daemon->Status()) &&
-      ((IsFinishedStepStatus(job.PrimaryStepStatus()) &&
-        (!daemon->HasSupervisorUnexpectedExit() || job.Steps().empty())) ||
+      !job.HasActiveNonDaemonSteps() &&
+      ((daemon->Status() == crane::grpc::JobStatus::Completing &&
+        daemon->AllNodesFinished()) ||
+       IsFinishedStepStatus(job.PrimaryStepStatus()) ||
        (daemon->Status() == crane::grpc::JobStatus::Running &&
-        daemon->HasSupervisorUnexpectedExit() &&
-        !job.HasActiveNonDaemonSteps()))) {
+        daemon->HasPendingCleanup()))) {
     if (daemon->AllNodesFinished()) {
       if (daemon->PendingFinalStatus().has_value()) {
         daemon->SetStatus(daemon->PendingFinalStatus().value());
