@@ -295,6 +295,7 @@ class StepInstance {
   std::optional<std::chrono::steady_clock::time_point> m_kill_deadline_;
   std::unordered_set<task_id_t> m_termination_killed_tasks_;
   bool m_has_natural_task_exit_{false};
+  bool m_has_non_mpi_err_failure_code_{false};
   bool m_has_explicit_termination_{false};
   std::string m_task_oom_reason_;
   std::atomic<StepStatus> m_status_{StepStatus::Configuring};
@@ -328,6 +329,12 @@ struct TaskFinalInfo {
   // Native OOM evidence reported by the CRI runtime (reason == "OOMKilled").
   std::optional<std::string> oom_reason;
 };
+
+// Selects the step-accounting exit code for a task finalized under MPI_FAILURE.
+// Preserves a natural (non-signaled) nonzero process exit code so accounting
+// matches crun; falls back to EC_MPI_ERR for zero exits, cleanup signals, and
+// pre-launch failures.
+uint32_t MpiFailureExitCode(const TaskFinalInfo& final_info);
 
 class ITaskInstance {
  public:

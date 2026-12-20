@@ -57,7 +57,11 @@ Polling buffers and encoded process mappings are reused across requests.
 Initialization deadlines start on first client contact. A PMI runtime failure
 uses a dedicated termination source and becomes Failed, including failures
 during Starting. Running tasks use KillWait escalation. A prior user
-cancellation remains Cancelled.
+cancellation remains Cancelled. When a rank exits naturally with a nonzero exit
+code before Finalize, accounting retains that natural nonzero exit code (matching
+`crun`) while still propagating `mpi_failure` to terminate peer nodes; zero exits
+without Finalize, cleanup signals from MPI teardown, and pre-launch MPI failures
+record `EC_MPI_ERR` (331).
 
 Modex requests are indexed by sequence. Response, transport failure, timeout and
 shutdown all remove a pending request before completing it; callbacks run outside

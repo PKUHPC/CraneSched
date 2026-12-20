@@ -1001,15 +1001,38 @@ void StepInstance::InitOomMonitor() {
   }
 }
 
+uint32_t MpiFailureExitCode(const TaskFinalInfo& final_info) {
+  if (final_info.raw_exit.has_value() &&
+      !final_info.raw_exit->is_terminated_by_signal &&
+      final_info.raw_exit->value != 0) {
+    return static_cast<uint32_t>(final_info.raw_exit->value);
+  }
+  return ExitCode::EC_MPI_ERR;
+}
+
 void StepInstance::RecordTaskResult(StepStatus new_status, uint32_t exit_code,
                                     std::optional<std::string> reason,
                                     const TaskFinalInfo& final_info) {
   // Preserve task-result aggregation independently of OOM detection.
+  // EC_MPI_ERR is a synthetic fallback code: any concrete nonzero exit code
+  // (such as a natural application exit or spawn/timeout code) takes precedence
+  // regardless of task completion order.
   auto& result = final_termination_status;
-  if (result.max_exit_code < exit_code) {
-    result.max_exit_code = exit_code;
-    result.final_status_on_termination = new_status;
-    result.final_reason_on_termination = reason.value_or("");
+  if (exit_code == ExitCode::EC_MPI_ERR) {
+    if (!m_has_non_mpi_err_failure_code_ && result.max_exit_code < exit_code) {
+      result.max_exit_code = exit_code;
+      result.final_status_on_termination = new_status;
+      result.final_reason_on_termination = reason.value_or("");
+    }
+  } else if (exit_code != 0) {
+    if ((!m_has_non_mpi_err_failure_code_ &&
+         result.max_exit_code == ExitCode::EC_MPI_ERR) ||
+        result.max_exit_code < exit_code) {
+      result.max_exit_code = exit_code;
+      result.final_status_on_termination = new_status;
+      result.final_reason_on_termination = reason.value_or("");
+    }
+    m_has_non_mpi_err_failure_code_ = true;
   }
   if (new_status != StepStatus::Completed)
     result.final_status_on_termination = new_status;
@@ -4430,7 +4453,8 @@ void TaskManager::EvCleanFinalizingTaskQueueCb_() {
       continue;
     case TaskFinalizeCause::MPI_FAILURE:
       ResolveFinishedTask_(task_id, crane::grpc::JobStatus::Failed,
-                           ExitCode::EC_MPI_ERR, "MPI runtime failure");
+                           MpiFailureExitCode(*fi),
+                           fi->reason.value_or("MPI runtime failure"));
       continue;
     case TaskFinalizeCause::CANCELLED_BY_USER: {
       uint32_t exit_code = fi->raw_exit.has_value()

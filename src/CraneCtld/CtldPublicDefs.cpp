@@ -1600,20 +1600,33 @@ CommonStepInCtld::StepStatusChange(
       exit_code < ExitCode::kCraneExitCodeBase && (IsPmi2() || IsPmix()))
     SetPendingFinalExitCode(exit_code);
 
-  // A task-level MPI failure is a step failure. Record it once and let the
-  // scheduler dispatch the same failure cause to every execution node after
-  // the state-machine lock is released.
-  if ((exit_code == ExitCode::EC_MPI_ERR ||
-       (mpi_failure && final_status == crane::grpc::Failed)) &&
+  // A task-level MPI failure is a step failure. Preserve any earlier failure or
+  // termination cause, and independently dispatch step-wide MPI termination
+  // once to remaining active peers unless a step-wide termination (cancel,
+  // timeout, deadline) is already underway.
+  const bool is_mpi_failure_report =
+      (exit_code == ExitCode::EC_MPI_ERR ||
+       (mpi_failure && (new_status == crane::grpc::JobStatus::Failed ||
+                        final_status == crane::grpc::JobStatus::Failed))) &&
       (new_status == crane::grpc::JobStatus::Completing ||
-       new_status == crane::grpc::JobStatus::Failed) &&
-      this->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,
-                                         exit_code)) {
-    CRANE_WARN("[Step #{}.{}] MPI failure from {}; terminating the whole step.",
-               job_id, step_id, craned_id);
-    for (const auto& node : this->ExecutionNodes()) {
-      if (node != craned_id && !m_completing_nodes_.contains(node))
-        context->craned_mpi_failure_steps[node][job->JobId()].insert(step_id);
+       new_status == crane::grpc::JobStatus::Failed);
+  if (is_mpi_failure_report) {
+    this->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,
+                                       exit_code);
+    const auto pending = this->PendingFinalStatus();
+    const bool step_wide_termination_in_progress =
+        pending == crane::grpc::Cancelled ||
+        pending == crane::grpc::ExceedTimeLimit ||
+        pending == crane::grpc::Deadline;
+    if (!m_mpi_failure_dispatched_ && !step_wide_termination_in_progress) {
+      m_mpi_failure_dispatched_ = true;
+      CRANE_WARN(
+          "[Step #{}.{}] MPI failure from {}; terminating remaining peers.",
+          job_id, step_id, craned_id);
+      for (const auto& node : this->ExecutionNodes()) {
+        if (node != craned_id && !m_completing_nodes_.contains(node))
+          context->craned_mpi_failure_steps[node][job->JobId()].insert(step_id);
+      }
     }
   }
 
@@ -1687,6 +1700,7 @@ CommonStepInCtld::StepStatusChange(
         this->SetStatus(crane::grpc::JobStatus::Running);
         this->SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
         this->SetPendingFinalExitCode(0U);
+        m_mpi_failure_dispatched_ = false;
         this->SetRunningNodes(this->ExecutionNodes());
 
         // Primary: Update job status when primary step is Running.

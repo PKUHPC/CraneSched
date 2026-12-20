@@ -628,7 +628,8 @@ INSTANTIATE_TEST_SUITE_P(Reports, MpiFailureStateMachineTest,
 
 TEST(CtldStepStateMachineTest, MpiFailurePreservesPriorTerminationReason) {
   for (const auto status :
-       {crane::grpc::Cancelled, crane::grpc::ExceedTimeLimit}) {
+       {crane::grpc::Cancelled, crane::grpc::ExceedTimeLimit,
+        crane::grpc::Deadline}) {
     Ctld::JobInCtld job;
     job.SetJobId(71);
     auto step = MakePrimaryStep(&job, {"node-a", "node-b"});
@@ -641,6 +642,103 @@ TEST(CtldStepStateMachineTest, MpiFailurePreservesPriorTerminationReason) {
     EXPECT_EQ(step->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
     EXPECT_TRUE(context.craned_mpi_failure_steps.empty());
   }
+}
+
+TEST(CtldStepStateMachineTest,
+     PriorNonzeroExitDoesNotSuppressMpiAbortBroadcastToRemainingPeers) {
+  for (const auto abort_code : {uint32_t{ExitCode::EC_MPI_ERR}, uint32_t{42}}) {
+    SCOPED_TRACE(abort_code);
+    Ctld::JobInCtld job;
+    job.SetJobId(73);
+    auto step = MakePrimaryStep(&job, {"node-a", "node-b", "node-c"});
+    step->SetStatus(crane::grpc::Running);
+    step->SetConfiguringNodes({});
+    Ctld::StepStatusChangeContext context;
+
+    // Rank A finalizes normally and exits with code 7, winning pending result.
+    step->StepStatusChange(crane::grpc::Completing, 7, "rank A exited 7",
+                           "node-a", TimestampAt(100), &context,
+                           crane::grpc::Failed, /*mpi_failure=*/false);
+    ASSERT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
+    ASSERT_EQ(step->PendingFinalExitCode(), 7U);
+    EXPECT_TRUE(context.craned_mpi_failure_steps.empty());
+
+    // Rank B then calls PMIx_Abort; controller must preserve (Failed, 7) AND
+    // still dispatch MPI termination to still-running rank C.
+    step->StepStatusChange(crane::grpc::Completing, abort_code, "PMIx abort",
+                           "node-b", TimestampAt(101), &context,
+                           crane::grpc::Failed, /*mpi_failure=*/true);
+    EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
+    EXPECT_EQ(step->PendingFinalExitCode(), 7U);
+    ASSERT_EQ(context.craned_mpi_failure_steps.size(), 1U);
+    EXPECT_EQ(context.craned_mpi_failure_steps.at("node-c").at(job.JobId()),
+              (std::set<step_id_t>{1}));
+
+    // Duplicate abort report from B and later cleanup from C must not re-send.
+    context.craned_mpi_failure_steps.clear();
+    step->StepStatusChange(crane::grpc::Failed, abort_code, "duplicate abort",
+                           "node-b", TimestampAt(102), &context, std::nullopt,
+                           /*mpi_failure=*/true);
+    EXPECT_TRUE(context.craned_mpi_failure_steps.empty());
+    step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_MPI_ERR,
+                           "peer cleanup", "node-c", TimestampAt(103), &context,
+                           crane::grpc::Failed, /*mpi_failure=*/true);
+    EXPECT_TRUE(context.craned_mpi_failure_steps.empty());
+
+    // Final step result still retains the earlier (Failed, 7).
+    for (const auto& node : {"node-a", "node-b", "node-c"}) {
+      step->StepStatusChange(crane::grpc::Failed, ExitCode::EC_MPI_ERR, "",
+                             node, TimestampAt(104), &context);
+    }
+    EXPECT_EQ(step->Status(), crane::grpc::Failed);
+    EXPECT_EQ(step->ExitCode(), 7U);
+  }
+}
+
+TEST(CtldStepStateMachineTest,
+     EarlyMpiDisconnectWithNaturalNonzeroCodePropagatesPeerTermination) {
+  Ctld::JobInCtld job;
+  job.SetJobId(74);
+  auto step = MakePrimaryStep(&job, {"node-a", "node-b"});
+  step->SetStatus(crane::grpc::Running);
+  step->SetConfiguringNodes({});
+  Ctld::StepStatusChangeContext context;
+
+  // Node A exited 7 before PMI2_Finalize: retains exit code 7 while flagging
+  // mpi_failure=true so Node B still receives MPI termination.
+  step->StepStatusChange(crane::grpc::Completing, 7, "MPI runtime failure",
+                         "node-a", TimestampAt(100), &context,
+                         crane::grpc::Failed, /*mpi_failure=*/true);
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
+  EXPECT_EQ(step->PendingFinalExitCode(), 7U);
+  ASSERT_EQ(context.craned_mpi_failure_steps.size(), 1U);
+  EXPECT_EQ(context.craned_mpi_failure_steps.at("node-b").at(job.JobId()),
+            (std::set<step_id_t>{1}));
+}
+
+TEST(CtldStepStateMachineTest,
+     PriorOomPreservesStatusWhileStillDispatchingMpiAbortToPeers) {
+  Ctld::JobInCtld job;
+  job.SetJobId(75);
+  auto step = MakePrimaryStep(&job, {"node-a", "node-b", "node-c"});
+  step->SetStatus(crane::grpc::Running);
+  step->SetConfiguringNodes({});
+  Ctld::StepStatusChangeContext context;
+
+  step->StepStatusChange(crane::grpc::Completing, 137, "oom_kill", "node-a",
+                         TimestampAt(100), &context, crane::grpc::OutOfMemory,
+                         /*mpi_failure=*/false);
+  ASSERT_EQ(step->PendingFinalStatus(), crane::grpc::OutOfMemory);
+  EXPECT_TRUE(context.craned_mpi_failure_steps.empty());
+
+  step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_MPI_ERR,
+                         "MPI abort", "node-b", TimestampAt(101), &context,
+                         crane::grpc::Failed, /*mpi_failure=*/true);
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::OutOfMemory);
+  EXPECT_EQ(step->PendingFinalExitCode(), 137U);
+  ASSERT_EQ(context.craned_mpi_failure_steps.size(), 1U);
+  EXPECT_EQ(context.craned_mpi_failure_steps.at("node-c").at(job.JobId()),
+            (std::set<step_id_t>{1}));
 }
 
 TEST(CtldStepStateMachineTest, IgnoresUnrelatedOrNonExecutionMpiFailure) {
