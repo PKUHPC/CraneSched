@@ -99,6 +99,9 @@ scp /etc/systemd/system/cranectld.service cranectl:/etc/systemd/system/
 pdcp -w crane[01-04] /usr/bin/craned /usr/bin/
 pdcp -w crane[01-04] /usr/libexec/csupervisor /usr/libexec/
 pdcp -w crane[01-04] /etc/systemd/system/craned.service /etc/systemd/system/
+# 启用 CRANE_ENABLE_PMIX=ON 构建时需同步部署 PMIx 插件（Debian/Ubuntu 使用 /usr/lib/<multiarch>/crane/mpi）
+pdsh -w crane[01-04] "mkdir -p /usr/lib64/crane/mpi"
+pdcp -w crane[01-04] /usr/lib64/crane/mpi/libcrane_mpi_pmix.so /usr/lib64/crane/mpi/
 ```
 
 ## 验证部署
