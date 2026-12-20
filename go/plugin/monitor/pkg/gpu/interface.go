@@ -4,6 +4,8 @@
 
 package gpu
 
+import "time"
+
 type GPUDevice interface {
 	GetPowerUsage() (uint, error)
 	GetTemperature() (uint, error)
@@ -31,8 +33,9 @@ type deviceSample struct {
 
 // snapshotManager is implemented by backends that collect all devices in one
 // immutable snapshot, avoiding per-metric torn reads across cache TTLs.
+// startedAt is recorded before the query begins; sampledAt is recorded when it completes.
 type snapshotManager interface {
-	snapshot() (map[int]deviceSample, error)
+	snapshot() (samples map[int]deviceSample, startedAt, sampledAt time.Time, err error)
 }
 
 // cancellableManager lets shutdown abort an in-flight backend query before

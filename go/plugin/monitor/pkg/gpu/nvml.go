@@ -20,7 +20,9 @@ type NVMLDevice struct {
 	handle C.nvmlDevice_t
 }
 
-type NVMLManager struct{}
+type NVMLManager struct {
+	initialized bool
+}
 
 func (d *NVMLDevice) GetPowerUsage() (uint, error) {
 	var power C.uint
@@ -66,10 +68,15 @@ func (m *NVMLManager) Init() error {
 	if result := C.nvmlInit(); result != C.NVML_SUCCESS {
 		return fmt.Errorf("NVML init failed: %v", result)
 	}
+	m.initialized = true
 	return nil
 }
 
 func (m *NVMLManager) Close() error {
+	if !m.initialized {
+		return nil
+	}
+	m.initialized = false
 	if result := C.nvmlShutdown(); result != C.NVML_SUCCESS {
 		return fmt.Errorf("NVML shutdown failed: %v", result)
 	}

@@ -258,7 +258,7 @@ func TestSnapshotCachesFailureAndRetriesAfterTTL(t *testing.T) {
 	m := newFakeManager(fake)
 
 	for i := 0; i < 8; i++ {
-		if _, err := m.snapshot(); !errors.Is(err, wantErr) {
+		if _, _, _, err := m.snapshot(); !errors.Is(err, wantErr) {
 			t.Fatalf("snapshot err = %v, want %v", err, wantErr)
 		}
 	}
@@ -270,9 +270,12 @@ func TestSnapshotCachesFailureAndRetriesAfterTTL(t *testing.T) {
 	fake.err = nil
 	fake.samples = map[int]deviceSample{0: {uuid: "GPU-0", temp: 42}}
 
-	samples, err := m.snapshot()
+	samples, startedAt, sampledAt, err := m.snapshot()
 	if err != nil {
 		t.Fatalf("snapshot did not recover after the TTL expired: %v", err)
+	}
+	if !startedAt.Equal(fake.now) || !sampledAt.Equal(fake.now) {
+		t.Errorf("timestamps = (started=%v, sampled=%v), want %v", startedAt, sampledAt, fake.now)
 	}
 	if fake.calls != 2 {
 		t.Errorf("ixsmi invoked %d times, want a single retry", fake.calls)
@@ -287,7 +290,7 @@ func TestSnapshotServesSuccessFromCache(t *testing.T) {
 	m := newFakeManager(fake)
 
 	for i := 0; i < 5; i++ {
-		if _, err := m.snapshot(); err != nil {
+		if _, _, _, err := m.snapshot(); err != nil {
 			t.Fatalf("snapshot returned error: %v", err)
 		}
 	}
@@ -392,13 +395,13 @@ func TestCloseClearsCache(t *testing.T) {
 	fake := &fakeIxsmi{samples: map[int]deviceSample{0: {uuid: "GPU-0"}}}
 	m := newFakeManager(fake)
 
-	if _, err := m.snapshot(); err != nil {
+	if _, _, _, err := m.snapshot(); err != nil {
 		t.Fatalf("snapshot returned error: %v", err)
 	}
 	if err := m.Close(); err != nil {
 		t.Fatalf("Close returned error: %v", err)
 	}
-	if !m.sampledAt.IsZero() || m.samples != nil || m.err != nil {
+	if !m.startedAt.IsZero() || !m.sampledAt.IsZero() || m.samples != nil || m.err != nil {
 		t.Error("Close must drop the cached snapshot")
 	}
 }

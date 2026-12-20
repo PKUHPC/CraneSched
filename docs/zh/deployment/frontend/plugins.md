@@ -137,13 +137,12 @@ monitor 插件收集作业级别的资源使用指标，需要安装在计算节
 docker run -d -p 8086:8086 --name influxdb2 influxdb:2
 ```
 
-在 `http://<主机 IP>:8086` 访问 Web UI 并完成设置向导。记录以下信息：
+在 `http://<主机 IP>:8086` 访问 Web UI 并完成设置向导，记录以下信息用于配置 `Database.Influxdb`（若 Token 具备权限，插件启动时会自动创建不存在的 Bucket）：
 
-- **Username**：`your_username`
-- **Bucket**：`your_bucket_name`
 - **Org**：`your_organization`
 - **Token**：`your_token`
-- **Measurement**：`ResourceUsage`
+- **Buckets**：`NodeBucket`、`JobBucket`、`ClusterBucket`
+- **Measurements**：`EventMeasurement`（默认 `NodeEvents`）、`ResourceMeasurement`（默认 `ResourceUsage`）
 
 ### 配置
 
@@ -153,19 +152,23 @@ docker run -d -p 8086:8086 --name influxdb2 influxdb:2
 Monitor:
   SamplePeriod: 5s
   LogPath: "/var/log/crane/monitor.log"
-  # 可选值：nvidia、iluvatar（不区分大小写）
+  # 可选值：nvidia（留空时默认）、iluvatar（不区分大小写）
   GPUType: "nvidia"
   Enabled:
     Job: true
     Ipmi: true
-    Gpu: true
+    Gpu: false
     Rapl: true
     System: true
     Event: true
-# Cgroup（v1 路径）与 Database.Type="influxdb" / Database.Influxdb 配置请参照 etc/plugins/monitor.yaml。
+# Database.Type="influxdb" 与 Database.Influxdb 配置请参照 etc/plugins/monitor.yaml。
 ```
 
-**注意**：天数智芯节点设置 `GPUType: "iluvatar"` 时，插件优先在 `PATH` 中查找 `ixsmi`，找不到时依次回退检查 `/usr/bin/ixsmi`、`/usr/local/bin/ixsmi` 和 `/usr/local/corex/bin/ixsmi`。当前监控插件仅支持 cgroup v1 路径（cgroup v2 尚未实现）。
+**注意**：
+
+- NVIDIA 节点（`Enabled.Gpu: true` 且 `GPUType: "nvidia"` 或留空）要求 `monitor.so` 在启用 NVML 的条件下构建（`make -C go plugin-monitor CHECK_GPU=1`，即 `-tags with_nvml`）。在未带 `with_nvml` 的构建（如 `CHECK_GPU=0`）上启用 NVIDIA GPU 监控，或在 `Enabled.Gpu: true` 时配置不支持的 `GPUType`，插件将在启动初始化阶段直接报错失败。
+- 天数智芯节点（`Enabled.Gpu: true` 且 `GPUType: "iluvatar"`）不需要 NVML；`monitor.so` 优先在 `PATH` 中查找 `ixsmi`，找不到时依次回退检查 `/usr/bin/ixsmi`、`/usr/local/bin/ixsmi` 和 `/usr/local/corex/bin/ixsmi`。
+- 采集作业 cgroup 指标（`Enabled.Job: true`）当前需要 cgroup v1 层级（cgroup v2 尚未实现）。
 
 2. **在插件配置中注册插件**（`/etc/crane/plugin.yaml`）：
 

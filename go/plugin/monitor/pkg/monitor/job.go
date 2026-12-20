@@ -69,10 +69,6 @@ func (m *JobMonitor) Start(jobID uint32, cgroupName string, resourceRequest Reso
 	m.jobs[jobID] = job
 	job.start(&m.jobsWG)
 	m.mutex.Unlock()
-
-	if previous != nil {
-		<-previous.resourceDone
-	}
 }
 
 func (m *JobMonitor) newJob(jobID uint32, cgroupName string, resourceRequest ResourceRequest) (*Job, error) {
@@ -89,12 +85,13 @@ func (m *JobMonitor) newJob(jobID uint32, cgroupName string, resourceRequest Res
 		return nil, fmt.Errorf("failed to create cgroup reader: %w", err)
 	}
 
+	startTime := time.Now()
 	var gpuReader *gpu.Reader
 	if m.config.Enabled.GPU && len(resourceRequest.ReqGPUs) > 0 && m.gpuBackend != nil {
-		gpuReader = gpu.NewReaderFromBackend(m.gpuBackend)
+		gpuReader = gpu.NewReaderFromBackendSince(m.gpuBackend, startTime)
 	}
 
-	job := newJobWithReaders(jobID, cgroupName, m.samplePeriod, m.config, resourceRequest, cgroupReader, gpuReader)
+	job := newJobWithReadersAt(jobID, cgroupName, m.samplePeriod, m.config, resourceRequest, cgroupReader, gpuReader, startTime)
 	job.saveJobEnergy = m.saveJobEnergy
 	job.onSelfStop = m.removeJob
 	return job, nil
@@ -116,10 +113,6 @@ func (m *JobMonitor) Stop(jobID uint32) {
 		job.cancelAndUnsubscribe()
 	}
 	m.mutex.Unlock()
-
-	if exists {
-		<-job.resourceDone
-	}
 }
 
 func (m *JobMonitor) cancelAll() {
@@ -153,9 +146,10 @@ type Job struct {
 
 	resourceRequest ResourceRequest
 
-	data        *types.JobData
-	mu          sync.Mutex
-	sampleCount int
+	data           *types.JobData
+	mu             sync.Mutex
+	sampleCount    int
+	gpuSampleCount int
 
 	cgroupReader  cgroup.CgroupReader
 	gpuReader     *gpu.Reader
@@ -186,20 +180,7 @@ func getNodeID() string {
 	return hostname
 }
 
-func NewJob(jobID uint32, cgroupName string, cfg *config.MonitorConfig, resourceRequest ResourceRequest) (*Job, error) {
-	cgroupReader, err := cgroup.NewCgroupReader(cgroup.V1, cgroupName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create cgroup reader: %w", err)
-	}
-	var gpuReader *gpu.Reader
-	if cfg.Enabled.GPU && len(resourceRequest.ReqGPUs) > 0 {
-		gpuReader = gpu.NewGPUReader(cfg.GPUType)
-	}
-	samplePeriod, _ := time.ParseDuration(cfg.SamplePeriod)
-	return newJobWithReaders(jobID, cgroupName, samplePeriod, cfg, resourceRequest, cgroupReader, gpuReader), nil
-}
-
-func newJobWithReaders(
+func newJobWithReadersAt(
 	jobID uint32,
 	cgroupName string,
 	samplePeriod time.Duration,
@@ -207,9 +188,9 @@ func newJobWithReaders(
 	resourceRequest ResourceRequest,
 	cgroupReader cgroup.CgroupReader,
 	gpuReader *gpu.Reader,
+	startTime time.Time,
 ) *Job {
 	ctx, cancel := context.WithCancel(context.Background())
-	startTime := time.Now()
 
 	return &Job{
 		jobID:           jobID,
@@ -301,9 +282,15 @@ func (t *Job) monitorResourceUsage() {
 	samplePeriod := t.samplePeriod
 	if samplePeriod <= 0 {
 		var err error
-		samplePeriod, err = time.ParseDuration(t.config.SamplePeriod)
-		if err != nil {
-			log.Errorf("failed to parse sample period: %v", err)
+		if t.config != nil {
+			samplePeriod, err = time.ParseDuration(t.config.SamplePeriod)
+		}
+		if err != nil || samplePeriod <= 0 {
+			log.Errorf("Job %d monitor stopping, invalid sample period: %v", t.jobID, err)
+			t.cancelAndUnsubscribe()
+			if t.onSelfStop != nil {
+				t.onSelfStop(t)
+			}
 			return
 		}
 	}
@@ -335,9 +322,6 @@ func (t *Job) monitorResourceUsage() {
 			if t.ctx.Err() != nil {
 				return
 			}
-			if metrics == nil {
-				metrics = &types.GPUMetrics{}
-			}
 			t.updateJobStats(&jobStats, metrics)
 		case <-t.ctx.Done():
 			return
@@ -367,10 +351,12 @@ func (t *Job) updateJobStats(stats *types.CgroupStats, metrics *types.GPUMetrics
 	t.data.CgroupStats.IOStats.WriteMBPS += stats.IOStats.WriteMBPS
 	t.data.CgroupStats.IOStats.ReadOpsPerSec += stats.IOStats.ReadOpsPerSec
 	t.data.CgroupStats.IOStats.WriteOpsPerSec += stats.IOStats.WriteOpsPerSec
-	t.data.CgroupStats.GPUStats.Utilization += metrics.Util
-	t.data.CgroupStats.GPUStats.MemoryUtil += metrics.MemUtil
-
-	t.data.GPUEnergy += metrics.Energy
+	if metrics != nil {
+		t.data.CgroupStats.GPUStats.Utilization += metrics.Util
+		t.data.CgroupStats.GPUStats.MemoryUtil += metrics.MemUtil
+		t.data.GPUEnergy += metrics.Energy
+		t.gpuSampleCount++
+	}
 
 	t.sampleCount++
 }
@@ -450,8 +436,11 @@ func (t *Job) calculateAverages(sampleCount float64) {
 	t.data.CgroupStats.IOStats.WriteMBPS /= sampleCount
 	t.data.CgroupStats.IOStats.ReadOpsPerSec /= sampleCount
 	t.data.CgroupStats.IOStats.WriteOpsPerSec /= sampleCount
-	t.data.CgroupStats.GPUStats.Utilization /= sampleCount
-	t.data.CgroupStats.GPUStats.MemoryUtil /= sampleCount
+	if t.gpuSampleCount > 0 {
+		gpuSamples := float64(t.gpuSampleCount)
+		t.data.CgroupStats.GPUStats.Utilization /= gpuSamples
+		t.data.CgroupStats.GPUStats.MemoryUtil /= gpuSamples
+	}
 }
 
 func (t *Job) calculateEnergy() {

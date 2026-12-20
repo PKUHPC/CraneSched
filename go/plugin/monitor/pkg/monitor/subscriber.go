@@ -36,10 +36,6 @@ func (r *SubscriberManager) AddSubscriber(jobID uint32, subscriber *NodeDataSubs
 	r.subscribers.Store(jobID, subscriber)
 }
 
-func (r *SubscriberManager) DeleteSubscriber(jobID uint32) {
-	r.subscribers.Delete(jobID)
-}
-
 func (r *SubscriberManager) DeleteSubscriberIfMatch(jobID uint32, subscriber *NodeDataSubscriber) {
 	r.subscribers.CompareAndDelete(jobID, subscriber)
 }

@@ -5,6 +5,7 @@
 package monitor
 
 import (
+	"fmt"
 	"sync"
 	"time"
 
@@ -23,13 +24,18 @@ type Monitor struct {
 	NodeMonitor *NodeMonitor
 	JobMonitor  *JobMonitor
 	gpuBackend  *gpu.Backend
+	enabled     config.Enabled
 }
 
-func NewMonitor(config config.MonitorConfig) *Monitor {
+func NewMonitor(config config.MonitorConfig) (*Monitor, error) {
 	duration, err := time.ParseDuration(config.SamplePeriod)
-	if err != nil {
-		log.Errorf("invalid sample period: %v", err)
-		return nil
+	if err != nil || duration <= 0 {
+		return nil, fmt.Errorf("invalid sample period %q: %v", config.SamplePeriod, err)
+	}
+	if config.Enabled.GPU {
+		if _, err := gpu.ValidateGPUType(config.GPUType); err != nil {
+			return nil, err
+		}
 	}
 
 	var raplReader *rapl.RAPLReader
@@ -66,7 +72,6 @@ func NewMonitor(config config.MonitorConfig) *Monitor {
 	return &Monitor{
 		NodeMonitor: &NodeMonitor{
 			samplePeriod:  duration,
-			config:        &config,
 			raplReader:    raplReader,
 			ipmiReader:    ipmiReader,
 			gpuReader:     gpuReader,
@@ -76,18 +81,24 @@ func NewMonitor(config config.MonitorConfig) *Monitor {
 		},
 		JobMonitor: jobMonitor,
 		gpuBackend: gpuBackend,
-	}
+		enabled:    config.Enabled,
+	}, nil
+}
+
+// Enabled returns the effective enabled flags after hardware availability checks.
+func (sm *Monitor) Enabled() config.Enabled {
+	return sm.enabled
 }
 
 func (sm *Monitor) Close() {
-	if sm.gpuBackend != nil {
-		sm.gpuBackend.Cancel()
-	}
 	if sm.NodeMonitor != nil {
 		sm.NodeMonitor.requestStop()
 	}
 	if sm.JobMonitor != nil {
 		sm.JobMonitor.cancelAll()
+	}
+	if sm.gpuBackend != nil {
+		sm.gpuBackend.Cancel()
 	}
 	if sm.NodeMonitor != nil {
 		sm.NodeMonitor.Close()

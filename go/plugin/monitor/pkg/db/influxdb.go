@@ -31,7 +31,7 @@ type InfluxDB struct {
 	clusterBucket       string
 	eventMeasurement    string
 	resourceMeasurement string
-	enabled             *config.Enabled
+	enabled             config.Enabled
 }
 
 func NewInfluxDB(config *config.Config) (*InfluxDB, error) {
@@ -66,7 +66,7 @@ func NewInfluxDB(config *config.Config) (*InfluxDB, error) {
 		clusterBucket:       config.DB.InfluxDB.ClusterBucket,
 		eventMeasurement:    config.DB.InfluxDB.EventMeasurement,
 		resourceMeasurement: config.DB.InfluxDB.ResourceMeasurement,
-		enabled:             &config.Monitor.Enabled,
+		enabled:             config.Monitor.Enabled,
 	}
 
 	if err := db.createBucketIfNotExists(db.nodeBucket); err != nil {
@@ -156,8 +156,8 @@ func (db *InfluxDB) SaveNodeEnergy(data *types.NodeData) error {
 	} else if db.enabled.GPU {
 		fields["total_energy_j"] = data.GPU.Energy
 		tags["energy_source"] = "gpu"
-	} else {
-		return fmt.Errorf("no energy source enabled")
+	} else if !db.enabled.System && !db.enabled.Job {
+		return fmt.Errorf("no monitoring source enabled")
 	}
 
 	tags["node_id"] = data.NodeID

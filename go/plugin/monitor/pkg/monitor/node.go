@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/config"
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/db"
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/gpu"
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/ipmi"
@@ -19,7 +18,6 @@ import (
 
 type NodeMonitor struct {
 	samplePeriod time.Duration
-	config       *config.MonitorConfig
 
 	raplReader    *rapl.RAPLReader
 	ipmiReader    *ipmi.IPMIReader
@@ -27,17 +25,33 @@ type NodeMonitor struct {
 	sysLoadReader *sysload.SystemLoadReader
 	jobMonitor    *JobMonitor
 
+	mu        sync.Mutex
+	started   bool
+	stopped   bool
 	stopCh    chan struct{}
-	stopOnce  sync.Once
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 }
 
 func (r *NodeMonitor) Start() {
+	r.mu.Lock()
+	if r.started || r.stopped {
+		r.mu.Unlock()
+		return
+	}
+	if r.stopCh == nil {
+		r.stopCh = make(chan struct{})
+	}
+	r.started = true
 	r.wg.Go(r.collectNodeEnergy)
+	r.mu.Unlock()
 }
 
 func (r *NodeMonitor) collectNodeEnergy() {
+	if r.samplePeriod <= 0 {
+		log.Errorf("invalid node monitor sample period: %s", r.samplePeriod)
+		return
+	}
 	ticker := time.NewTicker(r.samplePeriod)
 	defer ticker.Stop()
 
@@ -100,6 +114,11 @@ func (r *NodeMonitor) collectNodeEnergy() {
 			default:
 			}
 			data := metricsCollector()
+			select {
+			case <-r.stopCh:
+				return
+			default:
+			}
 			r.broadcastNodeData(data)
 			if dbInst := db.GetInstance(); dbInst != nil {
 				if err := dbInst.SaveNodeEnergy(data); err != nil {
@@ -129,11 +148,14 @@ func (r *NodeMonitor) broadcastNodeData(data *types.NodeData) {
 }
 
 func (r *NodeMonitor) requestStop() {
-	r.stopOnce.Do(func() {
+	r.mu.Lock()
+	if !r.stopped {
+		r.stopped = true
 		if r.stopCh != nil {
 			close(r.stopCh)
 		}
-	})
+	}
+	r.mu.Unlock()
 }
 
 func (r *NodeMonitor) Close() {

@@ -54,6 +54,7 @@ type IluvatarManager struct {
 	binary    string
 	samples   map[int]deviceSample
 	err       error
+	startedAt time.Time
 	sampledAt time.Time
 
 	// ctx is cancelled by Close so shutdown does not wait out the timeout of a
@@ -287,23 +288,30 @@ func (m *IluvatarManager) clock() time.Time {
 	return time.Now()
 }
 
-func (m *IluvatarManager) snapshot() (map[int]deviceSample, error) {
+func (m *IluvatarManager) snapshot() (map[int]deviceSample, time.Time, time.Time, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if !m.sampledAt.IsZero() && m.clock().Sub(m.sampledAt) < ixsmiCacheTTL {
-		return m.samples, m.err
+		return m.samples, m.startedAt, m.sampledAt, m.err
 	}
 
+	// Record start time before executing the query so job readers can reject
+	// snapshots whose collection window began before the job started.
 	// A failure is cached like a success: a wedged ixsmi costs one timeout per
 	// collection cycle instead of one per device, while the next cycle retries.
-	m.samples, m.err = m.query()
-	m.sampledAt = m.clock()
-	return m.samples, m.err
+	startedAt := m.clock()
+	samples, err := m.query()
+	sampledAt := m.clock()
+	m.samples = samples
+	m.err = err
+	m.startedAt = startedAt
+	m.sampledAt = sampledAt
+	return m.samples, m.startedAt, m.sampledAt, m.err
 }
 
 func (m *IluvatarManager) sample(index int) (deviceSample, error) {
-	samples, err := m.snapshot()
+	samples, _, _, err := m.snapshot()
 	if err != nil {
 		return deviceSample{}, err
 	}
@@ -326,7 +334,7 @@ func (m *IluvatarManager) Init() error {
 		m.mu.Unlock()
 	}
 
-	if _, err := m.snapshot(); err != nil {
+	if _, _, _, err := m.snapshot(); err != nil {
 		// A query can fail while the driver is still settling after boot.
 		// Falling back to the device nodes keeps collection enabled immediately,
 		// and the cached-failure TTL retries on the next poll so the node starts
@@ -356,6 +364,7 @@ func (m *IluvatarManager) Close() error {
 	defer m.mu.Unlock()
 	m.samples = nil
 	m.err = nil
+	m.startedAt = time.Time{}
 	m.sampledAt = time.Time{}
 	return nil
 }
@@ -363,12 +372,12 @@ func (m *IluvatarManager) Close() error {
 // GetDeviceCount spans the highest device present rather than counting parsed
 // rows: callers enumerate 0..count-1 and map those onto /dev/iluvatar<N>, so a
 // row dropped from a snapshot must not hide the physical devices behind it.
-// Reader sizes its device list once, which is why the driver's own inventory
-// is consulted even when the query succeeded: a row missing from the very
-// first snapshot would otherwise exclude that card for the plugin's lifetime.
-// A gap only surfaces as a per-device error that the next snapshot clears.
+// The driver's own inventory is consulted even when the query succeeded so a
+// row missing from the first snapshot does not delay discovery until later
+// snapshots include it. A gap only surfaces as a per-device error that the next
+// snapshot clears.
 func (m *IluvatarManager) GetDeviceCount() (int, error) {
-	samples, err := m.snapshot()
+	samples, _, _, err := m.snapshot()
 	if err != nil {
 		if count := m.deviceNodeCount(); count > 0 {
 			return count, nil

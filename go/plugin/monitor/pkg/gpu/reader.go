@@ -29,8 +29,9 @@ const (
 	// MaxDevices bounds GPU device indices across monitoring and cgroup GRES binding.
 	MaxDevices = 128
 
-	initRetryBase = 5 * time.Second
-	initRetryMax  = 60 * time.Second
+	initRetryBase              = 5 * time.Second
+	initRetryMax               = 60 * time.Second
+	deviceCountRefreshInterval = 5 * time.Second
 )
 
 var errNoGPUsDetected = errors.New("no GPU devices detected")
@@ -38,6 +39,34 @@ var errNoGPUsDetected = errors.New("no GPU devices detected")
 // NormalizeGPUType canonicalizes a configured GPU type string.
 func NormalizeGPUType(gpuType string) GPUType {
 	return GPUType(strings.ToLower(strings.TrimSpace(gpuType)))
+}
+
+// ResolveGPUType canonicalizes gpuType, defaulting empty values to NVIDIA for
+// backwards compatibility with configs predating GPUType. The boolean reports
+// whether the resolved GPU type is supported.
+func ResolveGPUType(gpuType string) (GPUType, bool) {
+	normalized := NormalizeGPUType(gpuType)
+	switch normalized {
+	case "", NVIDIA:
+		return NVIDIA, true
+	case ILUVATAR:
+		return ILUVATAR, true
+	default:
+		return normalized, false
+	}
+}
+
+// ValidateGPUType checks that gpuType names a supported GPU backend that is
+// available in the current build.
+func ValidateGPUType(gpuType string) (GPUType, error) {
+	resolved, ok := ResolveGPUType(gpuType)
+	if !ok {
+		return resolved, fmt.Errorf("unsupported GPU type %q (supported: %s, %s)", gpuType, NVIDIA, ILUVATAR)
+	}
+	if resolved == NVIDIA && !withNVML {
+		return resolved, fmt.Errorf("NVIDIA GPU monitoring requires monitor.so built with NVML (CHECK_GPU=1 / -tags with_nvml); disable Monitor.Enabled.Gpu or rebuild with NVML")
+	}
+	return resolved, nil
 }
 
 // ValidDeviceIndex reports whether index is within [0, MaxDevices).
@@ -60,29 +89,39 @@ type deviceState struct {
 // Backend owns a shared GPUManager with bounded initialization retries so
 // node and per-job Readers share one backend while keeping separate energy state.
 type Backend struct {
-	mu              sync.Mutex
-	initMu          sync.Mutex
-	manager         GPUManager
-	newManager      func() GPUManager
-	initialized     bool
-	closing         bool
-	closed          bool
-	disableRetry    bool
-	deviceCount     int
-	initFailures    int
-	lastInitAttempt time.Time
-	retryBackoff    time.Duration
-	now             func() time.Time
+	mu               sync.Mutex
+	initMu           sync.Mutex
+	readWG           sync.WaitGroup
+	closeDone        chan struct{}
+	closeErr         error
+	manager          GPUManager
+	newManager       func() GPUManager
+	initialized      bool
+	closing          bool
+	closed           bool
+	disableRetry     bool
+	deviceCount      int
+	initFailures     int
+	lastInitAttempt  time.Time
+	lastCountRefresh time.Time
+	retryBackoff     time.Duration
+	now              func() time.Time
 }
 
 // NewBackend creates a shared GPU backend for gpuType and attempts initial discovery.
 func NewBackend(gpuType string) *Backend {
+	resolved, ok := ResolveGPUType(gpuType)
+	if !ok {
+		log.Errorf("Unsupported GPU type: %s, GPU monitoring disabled", gpuType)
+		return &Backend{disableRetry: true}
+	}
+
 	var (
 		factory      func() GPUManager
 		disableRetry bool
 	)
 
-	switch NormalizeGPUType(gpuType) {
+	switch resolved {
 	case NVIDIA:
 		factory = func() GPUManager { return &NVMLManager{} }
 		if !withNVML {
@@ -94,14 +133,12 @@ func NewBackend(gpuType string) *Backend {
 	case ILUVATAR:
 		factory = func() GPUManager { return NewIluvatarManager() }
 		log.Info("Using Iluvatar CoreX GPU with ixsmi")
-	default:
-		log.Warnf("Unsupported GPU type: %s, falling back to nvidia", gpuType)
-		factory = func() GPUManager { return &NVMLManager{} }
-		disableRetry = !withNVML
 	}
 
 	b := &Backend{newManager: factory, disableRetry: disableRetry}
-	b.ensureInitialized()
+	if _, _, ok := b.acquireRead(); ok {
+		b.releaseRead()
+	}
 	return b
 }
 
@@ -109,7 +146,9 @@ func NewBackend(gpuType string) *Backend {
 // and attempts initial discovery.
 func NewBackendWithFactory(factory func() GPUManager) *Backend {
 	b := &Backend{newManager: factory}
-	b.ensureInitialized()
+	if _, _, ok := b.acquireRead(); ok {
+		b.releaseRead()
+	}
 	return b
 }
 
@@ -144,7 +183,7 @@ func (b *Backend) recordInitFailureLocked(err error) {
 }
 
 func (b *Backend) checkStateLocked() (mgr GPUManager, count int, ready, retryable bool) {
-	if b.closed || b.closing {
+	if b.closed || b.closing || b.newManager == nil {
 		return nil, 0, false, false
 	}
 	if b.initialized {
@@ -153,12 +192,19 @@ func (b *Backend) checkStateLocked() (mgr GPUManager, count int, ready, retryabl
 	return nil, 0, false, b.canRetryLocked()
 }
 
-func (b *Backend) ensureInitialized() (GPUManager, int, bool) {
+// acquireRead returns an initialized GPUManager and pins it with readWG until
+// releaseRead is called so Close cannot tear down the manager mid-read.
+func (b *Backend) acquireRead() (GPUManager, int, bool) {
 	b.mu.Lock()
 	mgr, count, ready, retryable := b.checkStateLocked()
+	if ready {
+		b.readWG.Add(1)
+		b.mu.Unlock()
+		return mgr, count, true
+	}
 	b.mu.Unlock()
-	if ready || !retryable {
-		return mgr, count, ready
+	if !retryable {
+		return nil, 0, false
 	}
 
 	b.initMu.Lock()
@@ -166,9 +212,14 @@ func (b *Backend) ensureInitialized() (GPUManager, int, bool) {
 
 	b.mu.Lock()
 	mgr, count, ready, retryable = b.checkStateLocked()
-	if ready || !retryable {
+	if ready {
+		b.readWG.Add(1)
 		b.mu.Unlock()
-		return mgr, count, ready
+		return mgr, count, true
+	}
+	if !retryable {
+		b.mu.Unlock()
+		return nil, 0, false
 	}
 	mgr = b.newManager()
 	b.manager = mgr
@@ -187,25 +238,31 @@ func (b *Backend) ensureInitialized() (GPUManager, int, bool) {
 	}
 
 	b.mu.Lock()
-	if err != nil || b.closed || b.closing {
-		shouldClose := b.manager == mgr
-		if shouldClose {
-			b.manager = nil
-		}
-		if err != nil && !b.closed && !b.closing {
+	closing := b.closed || b.closing
+	if err != nil || closing {
+		// initMu serializes initialization and Close waits on initMu before
+		// clearing b.manager, so clearing unconditionally avoids interface comparison.
+		b.manager = nil
+		if err != nil && !closing {
 			b.recordInitFailureLocked(err)
 		}
 		b.mu.Unlock()
-		if shouldClose {
-			_ = mgr.Close()
+		if closeErr := mgr.Close(); closeErr != nil {
+			b.mu.Lock()
+			if (b.closed || b.closing) && b.closeErr == nil {
+				b.closeErr = fmt.Errorf("failed to cleanup GPU manager: %w", closeErr)
+			}
+			b.mu.Unlock()
 		}
 		return nil, 0, false
 	}
 	recovered := b.initFailures > 0
 	b.initialized = true
 	b.deviceCount = count
+	b.lastCountRefresh = clockNow(b.now)
 	b.initFailures = 0
 	b.retryBackoff = 0
+	b.readWG.Add(1)
 	b.mu.Unlock()
 
 	if recovered {
@@ -214,6 +271,51 @@ func (b *Backend) ensureInitialized() (GPUManager, int, bool) {
 		log.Infof("detected %d GPUs", count)
 	}
 	return mgr, count, true
+}
+
+func (b *Backend) releaseRead() {
+	b.readWG.Done()
+}
+
+func (b *Backend) growDeviceCount(minCount int) int {
+	if minCount > MaxDevices {
+		minCount = MaxDevices
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if minCount > b.deviceCount {
+		b.deviceCount = minCount
+		log.Infof("GPU device count grew to %d", b.deviceCount)
+	}
+	return b.deviceCount
+}
+
+func (b *Backend) refreshDeviceCount(mgr GPUManager) int {
+	b.mu.Lock()
+	if b.closed || b.closing || !b.initialized {
+		count := b.deviceCount
+		b.mu.Unlock()
+		return count
+	}
+	now := clockNow(b.now)
+	if !b.lastCountRefresh.IsZero() && now.Sub(b.lastCountRefresh) < deviceCountRefreshInterval {
+		count := b.deviceCount
+		b.mu.Unlock()
+		return count
+	}
+	b.lastCountRefresh = now
+	b.mu.Unlock()
+
+	newCount, err := mgr.GetDeviceCount()
+	if err != nil {
+		log.WithError(err).Debug("Failed to refresh GPU device count")
+		return b.DeviceCount()
+	}
+	if newCount > MaxDevices {
+		log.Warnf("GPU manager reported %d devices, clamping to %d", newCount, MaxDevices)
+		newCount = MaxDevices
+	}
+	return b.growDeviceCount(newCount)
 }
 
 // DeviceCount returns the currently discovered GPU count.
@@ -235,18 +337,25 @@ func (b *Backend) Cancel() {
 	}
 }
 
-// Close stops new initializations, cancels any in-flight query, waits for any
-// in-flight initialization to finish, and then closes the underlying GPUManager.
+// Close stops new initializations and reads, cancels any in-flight query,
+// waits for in-flight initialization and active reads to drain, and then closes
+// the underlying GPUManager. Concurrent callers wait for the same teardown.
 func (b *Backend) Close() error {
 	b.mu.Lock()
-	if b.closed {
+	if b.closeDone != nil {
+		done := b.closeDone
 		b.mu.Unlock()
-		return nil
+		<-done
+		return b.closeErr
 	}
+	done := make(chan struct{})
+	b.closeDone = done
 	b.closed = true
 	b.closing = true
 	inFlight := b.manager
 	b.mu.Unlock()
+
+	defer close(done)
 
 	if cm, ok := inFlight.(cancellableManager); ok {
 		cm.cancelInFlight()
@@ -255,6 +364,8 @@ func (b *Backend) Close() error {
 	b.initMu.Lock()
 	b.initMu.Unlock()
 
+	b.readWG.Wait()
+
 	b.mu.Lock()
 	mgr := b.manager
 	b.manager = nil
@@ -262,15 +373,16 @@ func (b *Backend) Close() error {
 
 	if mgr != nil {
 		if err := mgr.Close(); err != nil {
-			return fmt.Errorf("failed to cleanup GPU manager: %w", err)
+			b.closeErr = fmt.Errorf("failed to cleanup GPU manager: %w", err)
 		}
 	}
-	return nil
+	return b.closeErr
 }
 
 type Reader struct {
 	backend     *Backend
 	ownsBackend bool
+	notBefore   time.Time
 	mu          sync.Mutex
 	devices     []deviceState
 	now         func() time.Time
@@ -288,6 +400,12 @@ func NewReaderFromBackend(backend *Backend) *Reader {
 	return &Reader{backend: backend}
 }
 
+// NewReaderFromBackendSince borrows an existing Backend and ignores cached
+// snapshots collected before notBefore (used by per-job readers).
+func NewReaderFromBackendSince(backend *Backend, notBefore time.Time) *Reader {
+	return &Reader{backend: backend, notBefore: notBefore}
+}
+
 func (r *Reader) ensureDevicesLocked(count int) {
 	if len(r.devices) < count {
 		grown := make([]deviceState, count)
@@ -296,13 +414,33 @@ func (r *Reader) ensureDevicesLocked(count int) {
 	}
 }
 
-func readSnapshot(mgr GPUManager) (map[int]deviceSample, bool, error) {
+func readSnapshot(mgr GPUManager) (map[int]deviceSample, time.Time, time.Time, bool, error) {
 	sm, ok := mgr.(snapshotManager)
 	if !ok {
-		return nil, false, nil
+		return nil, time.Time{}, time.Time{}, false, nil
 	}
-	samples, err := sm.snapshot()
-	return samples, true, err
+	samples, startedAt, sampledAt, err := sm.snapshot()
+	return samples, startedAt, sampledAt, true, err
+}
+
+func snapshotPredates(notBefore, startedAt, sampledAt time.Time) bool {
+	if notBefore.IsZero() {
+		return false
+	}
+	if !startedAt.IsZero() && startedAt.Before(notBefore) {
+		return true
+	}
+	return !sampledAt.IsZero() && sampledAt.Before(notBefore)
+}
+
+func snapshotDeviceCount(snapshot map[int]deviceSample) int {
+	count := 0
+	for idx := range snapshot {
+		if ValidDeviceIndex(idx) && idx+1 > count {
+			count = idx + 1
+		}
+	}
+	return count
 }
 
 func readDeviceSample(mgr GPUManager, snapshot map[int]deviceSample, useSnapshot bool, index int) (deviceSample, error) {
@@ -348,32 +486,58 @@ func (r *Reader) recordSampleLocked(index int, sample deviceSample, currentTime 
 		}
 	}
 
-	state.lastPower = metrics.Power
-	state.lastTime = currentTime
+	if state.lastTime.IsZero() || currentTime.After(state.lastTime) {
+		state.lastPower = metrics.Power
+		state.lastTime = currentTime
+	}
 	return metrics
+}
+
+func (r *Reader) sampleTimestamp(useSnapshot bool, sampledAt time.Time) time.Time {
+	if useSnapshot && !sampledAt.IsZero() {
+		return sampledAt
+	}
+	return clockNow(r.now)
 }
 
 func (r *Reader) collect(indices []int, all bool) *types.GPUMetrics {
 	if r.backend == nil {
-		return &types.GPUMetrics{}
+		return nil
 	}
-	mgr, count, ok := r.backend.ensureInitialized()
+	mgr, count, ok := r.backend.acquireRead()
 	if !ok {
 		log.Debug("no GPU available")
-		return &types.GPUMetrics{}
+		return nil
 	}
+	defer r.backend.releaseRead()
 
-	snapshot, useSnapshot, err := readSnapshot(mgr)
+	snapshot, startedAt, sampledAt, useSnapshot, err := readSnapshot(mgr)
 	if err != nil {
 		log.Errorf("Failed to collect metrics: %v", err)
-		return &types.GPUMetrics{}
+		return nil
+	}
+	if useSnapshot {
+		if sc := snapshotDeviceCount(snapshot); sc > count {
+			count = r.backend.growDeviceCount(sc)
+		}
+		if snapshotPredates(r.notBefore, startedAt, sampledAt) {
+			return nil
+		}
+	} else if all {
+		count = r.backend.refreshDeviceCount(mgr)
+	} else {
+		for _, idx := range indices {
+			if ValidDeviceIndex(idx) && idx >= count {
+				count = r.backend.refreshDeviceCount(mgr)
+				break
+			}
+		}
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	r.ensureDevicesLocked(count)
-	now := clockNow(r.now)
 
 	metrics := &types.GPUMetrics{}
 	activeDevices := 0
@@ -387,7 +551,7 @@ func (r *Reader) collect(indices []int, all bool) *types.GPUMetrics {
 			log.Errorf("Failed to collect metrics: %v", err)
 			return
 		}
-		dm := r.recordSampleLocked(idx, sample, now)
+		dm := r.recordSampleLocked(idx, sample, r.sampleTimestamp(useSnapshot, sampledAt))
 		metrics.Power += dm.Power
 		metrics.Energy += dm.Energy
 		metrics.Util += dm.Util
@@ -401,16 +565,22 @@ func (r *Reader) collect(indices []int, all bool) *types.GPUMetrics {
 			accumulate(i)
 		}
 	} else {
+		seen := make(map[int]struct{}, len(indices))
 		for _, idx := range indices {
+			if _, dup := seen[idx]; dup {
+				continue
+			}
+			seen[idx] = struct{}{}
 			accumulate(idx)
 		}
 	}
 
-	if activeDevices > 0 {
-		metrics.Util /= float64(activeDevices)
-		metrics.MemUtil /= float64(activeDevices)
-		metrics.Temp /= float64(activeDevices)
+	if activeDevices == 0 {
+		return nil
 	}
+	metrics.Util /= float64(activeDevices)
+	metrics.MemUtil /= float64(activeDevices)
+	metrics.Temp /= float64(activeDevices)
 	return metrics
 }
 
@@ -422,33 +592,47 @@ func (r *Reader) GetDeviceMetrics(index int) (*types.GPUMetrics, error) {
 	if r.backend == nil {
 		return nil, errNoGPUsDetected
 	}
-	mgr, count, ok := r.backend.ensureInitialized()
+	mgr, count, ok := r.backend.acquireRead()
 	if !ok {
 		return nil, errNoGPUsDetected
+	}
+	defer r.backend.releaseRead()
+
+	snapshot, startedAt, sampledAt, useSnapshot, err := readSnapshot(mgr)
+	if err != nil {
+		return nil, err
+	}
+	if useSnapshot {
+		if sc := snapshotDeviceCount(snapshot); sc > count {
+			count = r.backend.growDeviceCount(sc)
+		}
+		if snapshotPredates(r.notBefore, startedAt, sampledAt) {
+			return nil, fmt.Errorf("snapshot predates reader start time")
+		}
+	} else if ValidDeviceIndex(index) && index >= count {
+		count = r.backend.refreshDeviceCount(mgr)
 	}
 	if index < 0 || index >= count {
 		return nil, fmt.Errorf("invalid device index: %d, total devices: %d", index, count)
 	}
 
-	snapshot, useSnapshot, err := readSnapshot(mgr)
-	if err != nil {
-		return nil, err
-	}
 	sample, err := readDeviceSample(mgr, snapshot, useSnapshot, index)
 	if err != nil {
 		return nil, err
 	}
 
+	sampleTime := r.sampleTimestamp(useSnapshot, sampledAt)
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	r.ensureDevicesLocked(count)
-	return r.recordSampleLocked(index, sample, clockNow(r.now)), nil
+	return r.recordSampleLocked(index, sample, sampleTime), nil
 }
 
 func (r *Reader) GetBoundGpuMetrics(indices []int) *types.GPUMetrics {
 	if len(indices) == 0 {
-		return &types.GPUMetrics{}
+		return nil
 	}
 	if len(indices) == 1 && indices[0] == -1 {
 		return r.GetMetrics()

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/cgroup"
@@ -28,70 +29,83 @@ func newTestJobMonitor(cfg *config.MonitorConfig, backend *gpu.Backend, cg cgrou
 	}
 }
 
+func newJobWithReaders(
+	jobID uint32,
+	cgroupName string,
+	samplePeriod time.Duration,
+	cfg *config.MonitorConfig,
+	resourceRequest ResourceRequest,
+	cgroupReader cgroup.CgroupReader,
+	gpuReader *gpu.Reader,
+) *Job {
+	return newJobWithReadersAt(jobID, cgroupName, samplePeriod, cfg, resourceRequest, cgroupReader, gpuReader, time.Now())
+}
+
 func TestJobMonitorPureGPUCollectionAndNonBlockingStop(t *testing.T) {
-	// Distinct metrics per GPU so selecting GPU 0 instead of bound GPU 1 fails.
-	mgr := &fakeGPUManager{
-		devices: []fakeGPUDevice{
-			{powerMw: 40000, util: 10, mem: 20, temp: 40},
-			{powerMw: 100000, util: 75, mem: 55, temp: 62},
-		},
-	}
-	backend := gpu.NewBackendWithFactory(func() gpu.GPUManager { return mgr })
-	defer backend.Close()
+	synctest.Test(t, func(t *testing.T) {
+		// Distinct metrics per GPU so selecting GPU 0 instead of bound GPU 1 fails.
+		mgr := &fakeGPUManager{
+			devices: []fakeGPUDevice{
+				{powerMw: 40000, util: 10, mem: 20, temp: 40},
+				{powerMw: 100000, util: 75, mem: 55, temp: 62},
+			},
+		}
+		backend := gpu.NewBackendWithFactory(func() gpu.GPUManager { return mgr })
+		defer backend.Close()
 
-	sampled := make(chan struct{}, 1)
-	var reads atomic.Int32
-	cg := &fakeCgroupReader{
-		stats: types.CgroupStats{CPUStats: types.CPUStats{Utilization: 25, UsageSeconds: 1.5}},
-		onRead: func() {
-			if reads.Add(1) == 3 {
-				sampled <- struct{}{}
-			}
-		},
-	}
+		sampled := make(chan struct{}, 1)
+		var reads atomic.Int32
+		cg := &fakeCgroupReader{
+			stats: types.CgroupStats{CPUStats: types.CPUStats{Utilization: 25, UsageSeconds: 1.5}},
+			onRead: func() {
+				if reads.Add(1) == 3 {
+					sampled <- struct{}{}
+				}
+			},
+		}
 
-	saveStarted, releaseSave := make(chan struct{}), make(chan struct{})
-	var saved *types.JobData
-	cfg := &config.MonitorConfig{SamplePeriod: "2ms", GPUType: "iluvatar", Enabled: config.Enabled{Job: true, GPU: true}}
-	jm := newTestJobMonitor(cfg, backend, cg)
-	jm.saveJobEnergy = func(d *types.JobData) error {
-		saved = d
-		close(saveStarted)
-		<-releaseSave
-		return nil
-	}
+		saveStarted, releaseSave := make(chan struct{}), make(chan struct{})
+		var saved *types.JobData
+		cfg := &config.MonitorConfig{SamplePeriod: "2ms", GPUType: "iluvatar", Enabled: config.Enabled{Job: true, GPU: true}}
+		jm := newTestJobMonitor(cfg, backend, cg)
+		jm.saveJobEnergy = func(d *types.JobData) error {
+			saved = d
+			close(saveStarted)
+			<-releaseSave
+			return nil
+		}
 
-	jm.Start(101, "crane_job_101", ResourceRequest{ReqCPU: 2, ReqGPUs: []int{1}})
-	waitSignal(t, sampled, "pure-GPU job was not sampled")
+		jm.Start(101, "crane_job_101", ResourceRequest{ReqCPU: 2, ReqGPUs: []int{1}})
+		<-sampled
 
-	// Stop waits only for sampling exit, not the blocking InfluxDB write.
-	stopDone := make(chan struct{})
-	go func() { jm.Stop(101); close(stopDone) }()
-	waitSignal(t, stopDone, "JobMonitor.Stop blocked on slow SaveJobEnergy")
-	waitSignal(t, saveStarted, "SaveJobEnergy was not invoked after Stop")
+		// Stop returns immediately without waiting on blocking InfluxDB writes.
+		jm.Stop(101)
+		<-saveStarted
 
-	// Close waits for already-stopped jobs' in-flight SaveJobEnergy.
-	closeDone := make(chan struct{})
-	go func() { jm.Close(); close(closeDone) }()
-	select {
-	case <-closeDone:
-		t.Fatal("JobMonitor.Close returned before in-flight SaveJobEnergy finished")
-	case <-time.After(10 * time.Millisecond):
-	}
-	close(releaseSave)
-	waitSignal(t, closeDone, "JobMonitor.Close did not finish after releasing SaveJobEnergy")
+		// Close waits for already-stopped jobs' in-flight SaveJobEnergy.
+		closeDone := make(chan struct{})
+		go func() { jm.Close(); close(closeDone) }()
+		synctest.Wait()
+		select {
+		case <-closeDone:
+			t.Fatal("JobMonitor.Close returned before in-flight SaveJobEnergy finished")
+		default:
+		}
+		close(releaseSave)
+		<-closeDone
 
-	if mgr.initCalls.Load() != 1 || mgr.closeCalls.Load() != 0 {
-		t.Errorf("shared manager init=%d close=%d, want 1 and 0", mgr.initCalls.Load(), mgr.closeCalls.Load())
-	}
-	if saved.CgroupStats.GPUStats.Utilization != 75 || saved.CgroupStats.GPUStats.MemoryUtil != 55 {
-		t.Errorf("bound GPU stats = (%.1f, %.1f), want GPU 1 (75, 55)",
-			saved.CgroupStats.GPUStats.Utilization, saved.CgroupStats.GPUStats.MemoryUtil)
-	}
-	if saved.CPUEnergy != 0 || saved.GPUEnergy <= 0 || saved.TotalEnergy != saved.GPUEnergy {
-		t.Errorf("energy = (cpu=%.3f, gpu=%.3f, total=%.3f), want cpu=0 and total==gpu>0",
-			saved.CPUEnergy, saved.GPUEnergy, saved.TotalEnergy)
-	}
+		if mgr.initCalls.Load() != 1 || mgr.closeCalls.Load() != 0 {
+			t.Errorf("shared manager init=%d close=%d, want 1 and 0", mgr.initCalls.Load(), mgr.closeCalls.Load())
+		}
+		if saved.CgroupStats.GPUStats.Utilization != 75 || saved.CgroupStats.GPUStats.MemoryUtil != 55 {
+			t.Errorf("bound GPU stats = (%.1f, %.1f), want GPU 1 (75, 55)",
+				saved.CgroupStats.GPUStats.Utilization, saved.CgroupStats.GPUStats.MemoryUtil)
+		}
+		if saved.CPUEnergy != 0 || saved.GPUEnergy <= 0 || saved.TotalEnergy != saved.GPUEnergy {
+			t.Errorf("energy = (cpu=%.3f, gpu=%.3f, total=%.3f), want cpu=0 and total==gpu>0",
+				saved.CPUEnergy, saved.GPUEnergy, saved.TotalEnergy)
+		}
+	})
 }
 
 func TestJobMonitorSkipsGPUReader(t *testing.T) {
@@ -190,13 +204,10 @@ func TestJobStopDropsLateSampleAndFreezesEndTime(t *testing.T) {
 	stopDone := make(chan struct{})
 	go func() { jm.Stop(601); close(stopDone) }()
 
-	// Wait deterministically until Stop has cancelled the job, then hold for 30ms
-	// before releasing the blocked cgroup read to confirm EndTime stays frozen.
-	waitSignal(t, job.ctx.Done(), "Stop did not cancel job")
+	// Stop must return immediately even while the 3rd cgroup read is still blocked.
+	waitSignal(t, stopDone, "Stop blocked on in-flight cgroup read")
 	canceledAt := time.Now()
-	time.Sleep(30 * time.Millisecond)
 	close(releaseThird)
-	waitSignal(t, stopDone, "Stop did not return after releasing cgroup read")
 	jm.Close()
 
 	if gpuReads.Load() != gpuBeforeStop {
@@ -205,8 +216,118 @@ func TestJobStopDropsLateSampleAndFreezesEndTime(t *testing.T) {
 	if saved == nil || saved.EndTime.IsZero() {
 		t.Fatal("expected saved job data with non-zero EndTime")
 	}
-	if saved.EndTime.After(canceledAt) {
-		t.Errorf("EndTime %v is after cancel time %v, want frozen at stop", saved.EndTime, canceledAt)
+	if !saved.EndTime.Equal(job.stoppedAt) || saved.EndTime.After(canceledAt) {
+		t.Errorf("EndTime %v != stoppedAt %v or after cancel %v", saved.EndTime, job.stoppedAt, canceledAt)
+	}
+}
+
+func TestJobMonitorStopDoesNotBlockDuringHungGPUQuery(t *testing.T) {
+	gpuEntered := make(chan struct{})
+	releaseGPU := make(chan struct{})
+	var enteredOnce sync.Once
+
+	mgr := &fakeGPUManager{
+		devices: []fakeGPUDevice{{powerMw: 100000, util: 50, mem: 40, temp: 55}},
+		onGetDevice: func(int) {
+			enteredOnce.Do(func() {
+				close(gpuEntered)
+				<-releaseGPU
+			})
+		},
+	}
+	backend := gpu.NewBackendWithFactory(func() gpu.GPUManager { return mgr })
+	defer backend.Close()
+
+	var saves atomic.Int32
+	cfg := &config.MonitorConfig{SamplePeriod: "2ms", GPUType: "iluvatar", Enabled: config.Enabled{Job: true, GPU: true}}
+	jm := newTestJobMonitor(cfg, backend, &fakeCgroupReader{})
+	jm.saveJobEnergy = func(*types.JobData) error { saves.Add(1); return nil }
+
+	jm.Start(603, "cg_603", ResourceRequest{ReqCPU: 1, ReqGPUs: []int{0}})
+	waitSignal(t, gpuEntered, "job did not enter GPU query")
+
+	stopDone := make(chan struct{})
+	go func() { jm.Stop(603); close(stopDone) }()
+	waitSignal(t, stopDone, "JobMonitor.Stop blocked on hung shared GPU query")
+
+	close(releaseGPU)
+	jm.Close()
+	if saves.Load() != 0 {
+		t.Errorf("saves = %d, want 0 because the only in-flight GPU sample completed after Stop", saves.Load())
+	}
+}
+
+func TestJobGPUFailureDoesNotDiluteGPUStats(t *testing.T) {
+	secondTick := make(chan struct{})
+	thirdTick := make(chan struct{})
+	releaseThird := make(chan struct{})
+	var reads atomic.Int32
+
+	var failGPU atomic.Bool
+	mgr := &fakeGPUManager{
+		devices:     []fakeGPUDevice{{powerMw: 100000, util: 80, mem: 60, temp: 55}},
+		onGetDevice: func(int) {},
+	}
+	mgr.failGetDevice = func() bool { return failGPU.Load() }
+	backend := gpu.NewBackendWithFactory(func() gpu.GPUManager { return mgr })
+	defer backend.Close()
+
+	cg := &fakeCgroupReader{
+		stats: types.CgroupStats{CPUStats: types.CPUStats{Utilization: 40, UsageSeconds: 1.0}},
+		onRead: func() {
+			switch reads.Add(1) {
+			case 2:
+				// Enable GPU failure before the 2nd sample's GPU query.
+				failGPU.Store(true)
+				close(secondTick)
+			case 3:
+				close(thirdTick)
+				<-releaseThird
+			}
+		},
+	}
+
+	var saved *types.JobData
+	cfg := &config.MonitorConfig{SamplePeriod: "2ms", GPUType: "iluvatar", Enabled: config.Enabled{Job: true, GPU: true}}
+	jm := newTestJobMonitor(cfg, backend, cg)
+	jm.saveJobEnergy = func(d *types.JobData) error { saved = d; return nil }
+
+	jm.Start(604, "cg_604", ResourceRequest{ReqCPU: 1, ReqGPUs: []int{0}})
+	waitSignal(t, secondTick, "2nd cgroup read never started")
+	waitSignal(t, thirdTick, "3rd cgroup read never started")
+	jm.Stop(604)
+	close(releaseThird)
+	jm.Close()
+
+	if saved == nil {
+		t.Fatal("expected saved job data")
+	}
+	if saved.CgroupStats.GPUStats.Utilization != 80 || saved.CgroupStats.GPUStats.MemoryUtil != 60 {
+		t.Errorf("GPU stats = (%.1f, %.1f), want (80, 60) without 0-dilution from failed GPU query",
+			saved.CgroupStats.GPUStats.Utilization, saved.CgroupStats.GPUStats.MemoryUtil)
+	}
+	if saved.CgroupStats.CPUStats.Utilization != 40 {
+		t.Errorf("CPU util = %.1f, want 40", saved.CgroupStats.CPUStats.Utilization)
+	}
+}
+
+func TestJobInvalidSamplePeriodSelfStopsWithoutHanging(t *testing.T) {
+	for _, bad := range []string{"", "0s", "-1s", "not-a-duration"} {
+		mon, err := NewMonitor(config.MonitorConfig{SamplePeriod: bad})
+		if err == nil || mon != nil {
+			if mon != nil {
+				mon.Close()
+			}
+			t.Errorf("NewMonitor(%q) = (%v, %v), want (nil, error)", bad, mon, err)
+		}
+	}
+
+	cfg := &config.MonitorConfig{SamplePeriod: "0s", Enabled: config.Enabled{Job: true, GPU: true}}
+	job := newJobWithReaders(605, "cg_605", 0, cfg, ResourceRequest{ReqCPU: 1}, &fakeCgroupReader{}, nil)
+	job.StartMonitor()
+	waitSignal(t, job.done, "job with invalid samplePeriod hung instead of self-stopping")
+	if _, ok := GetSubscriberManagerInstance().subscribers.Load(uint32(605)); ok {
+		t.Error("subscriber leaked after invalid samplePeriod self-stop")
 	}
 }
 
