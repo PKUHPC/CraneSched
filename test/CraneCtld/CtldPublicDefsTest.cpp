@@ -2489,7 +2489,10 @@ TEST_F(StepLifecycleTest,
                      ->StepStatusChange(crane::grpc::JobStatus::Completing, 0U,
                                         "", "node-b", TimestampAt(806), &ctx)
                      .has_value());
-    EXPECT_EQ(job.DaemonStep()->Status(), crane::grpc::JobStatus::Completing);
+    // Active peer step is still Configuring: Pending steps cancel immediately,
+    // while Daemon defers Completing/FreeSteps until the active peer finishes.
+    EXPECT_EQ(job.DaemonStep()->Status(), crane::grpc::JobStatus::Running);
+    EXPECT_TRUE(ctx.craned_step_free_map.empty());
     EXPECT_EQ(job.GetStep(held_on_partial_daemon_exit->StepId()), nullptr);
     EXPECT_EQ(held_on_partial_daemon_exit->Status(), crane::grpc::Cancelled);
 
@@ -3439,5 +3442,326 @@ TEST(CtldStepStateMachineTest,
                      .has_value());
     EXPECT_EQ(daemon->PendingFinalStatus(), crane::grpc::JobStatus::Cancelled);
     EXPECT_EQ(daemon->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
+  }
+}
+
+TEST(CtldStepStateMachineTest,
+     PrimaryFinishDefersDaemonFreeUntilLastCommonStepFinishes) {
+  constexpr job_id_t kJobId = 95;
+  Ctld::JobInCtld job;
+  InitRunningJob(&job, kJobId, {"node-a", "node-b"}, {"node-a"});
+  auto* daemon = job.DaemonStep();
+  auto* primary = job.PrimaryStep();
+  auto* step2 = AddCommonStep(&job, 2, {"node-a", "node-b"});
+
+  // Direct guard: RequestCleanupFromPrimaryFinish must be a no-op while any
+  // non-daemon step is still active.
+  {
+    Ctld::StepStatusChangeContext guard_ctx;
+    daemon->RequestCleanupFromPrimaryFinish(&guard_ctx);
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Running);
+    EXPECT_TRUE(guard_ctx.craned_step_free_map.empty());
+  }
+
+  // Primary completes normally -> cancels Step 2, frees Primary, and defers
+  // FreeSteps(daemon) while Step 2 is still active.
+  Ctld::StepStatusChangeContext ctx;
+  ASSERT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Completing, 0U,
+                                      "", "node-a", TimestampAt(1010), &ctx)
+                   .has_value());
+  EXPECT_TRUE(ctx.craned_cancel_steps["node-a"][kJobId].contains(2));
+  EXPECT_TRUE(ctx.craned_cancel_steps["node-b"][kJobId].contains(2));
+
+  ctx.craned_step_free_map.clear();
+  ctx.rn_step_raw_ptrs.clear();
+  ASSERT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
+                                      "node-a", TimestampAt(1011), &ctx)
+                   .has_value());
+  EXPECT_EQ(job.PrimaryStep(), nullptr);
+  EXPECT_EQ(job.PrimaryStepStatus(), crane::grpc::JobStatus::Completed);
+  EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Running);
+  EXPECT_TRUE(ctx.craned_step_free_map.empty());
+  EXPECT_TRUE(ctx.rn_step_raw_ptrs.contains(daemon));
+
+  // Step 2 finishes -> now FreeSteps(daemon) is dispatched to all daemon nodes.
+  for (const auto& node : {"node-a", "node-b"}) {
+    ASSERT_FALSE(step2
+                     ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                        ExitCode::EC_TERMINATED, "", node,
+                                        TimestampAt(1012), &ctx)
+                     .has_value());
+  }
+  ctx.craned_step_free_map.clear();
+  for (const auto& node : {"node-a", "node-b"}) {
+    ASSERT_FALSE(step2
+                     ->StepStatusChange(crane::grpc::JobStatus::Cancelled,
+                                        ExitCode::EC_TERMINATED, "", node,
+                                        TimestampAt(1013), &ctx)
+                     .has_value());
+  }
+  EXPECT_EQ(job.GetStep(2), nullptr);
+  EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Completing);
+  ExpectStepFreeRequested(ctx, "node-a", kJobId, kDaemonStepId);
+  ExpectStepFreeRequested(ctx, "node-b", kJobId, kDaemonStepId);
+
+  ASSERT_FALSE(daemon
+                   ->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
+                                      "node-a", TimestampAt(1014), &ctx)
+                   .has_value());
+  auto res = daemon->StepStatusChange(crane::grpc::JobStatus::Completed, 0U, "",
+                                      "node-b", TimestampAt(1015), &ctx);
+  ASSERT_TRUE(res.has_value());
+  EXPECT_EQ(*res, (std::pair{crane::grpc::JobStatus::Completed, 0U}));
+}
+
+TEST(CtldStepStateMachineTest,
+     SecondaryStepConfiguringDuringPrimaryTeardownCancelsWithoutLaunching) {
+  constexpr job_id_t kJobId = 96;
+  Ctld::JobInCtld job;
+  InitRunningJob(&job, kJobId, {"node-a", "node-b"}, {"node-a"});
+  auto* primary = job.PrimaryStep();
+  auto* step2 =
+      AddCommonStep(&job, 2, {"node-a"}, crane::grpc::JobStatus::Configuring);
+  step2->SetConfiguringNodes({"node-a"});
+
+  Ctld::StepStatusChangeContext ctx;
+  ASSERT_FALSE(primary
+                   ->StepStatusChange(crane::grpc::JobStatus::Completing, 0U,
+                                      "", "node-a", TimestampAt(1020), &ctx)
+                   .has_value());
+  ctx.craned_cancel_steps.clear();
+  ctx.craned_step_exec_map.clear();
+
+  ASSERT_FALSE(step2
+                   ->StepStatusChange(crane::grpc::JobStatus::Starting, 0U, "",
+                                      "node-a", TimestampAt(1021), &ctx)
+                   .has_value());
+  EXPECT_TRUE(ctx.craned_step_exec_map.empty());
+  EXPECT_TRUE(ctx.craned_cancel_steps["node-a"][kJobId].contains(2));
+  EXPECT_EQ(step2->PendingFinalStatus(), crane::grpc::JobStatus::Cancelled);
+}
+
+TEST(CtldStepStateMachineTest,
+     NonUnexpectedDaemonTeardownDefersDaemonFreeAndCancelsActiveSteps) {
+  // 1) Single-node daemon fails (non-unexpected) while Primary is Configuring:
+  //    defers FreeSteps(daemon), never launches ExecuteSteps, frees daemon only
+  //    after Primary finishes.
+  {
+    constexpr job_id_t kJobId = 97;
+    Ctld::JobInCtld job;
+    InitRunningJob(&job, kJobId, {"node-a"}, {"node-a"});
+    job.SetStatus(crane::grpc::Configuring);
+    auto* daemon = job.DaemonStep();
+    auto* primary = job.PrimaryStep();
+    primary->SetConfiguringNodes({"node-a"});
+    primary->SetStatus(crane::grpc::JobStatus::Configuring);
+
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(daemon
+                     ->StepStatusChange(
+                         crane::grpc::JobStatus::Completing, 42U, "pod failed",
+                         "node-a", TimestampAt(1030), &ctx,
+                         /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                         /*node_drain_reason=*/{},
+                         /*supervisor_unexpected_exit=*/false,
+                         crane::grpc::JobStatus::Failed)
+                     .has_value());
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Running);
+    EXPECT_EQ(daemon->PendingFinalStatus(), crane::grpc::JobStatus::Failed);
+    EXPECT_EQ(daemon->PendingFinalExitCode(), 42U);
+    EXPECT_TRUE(ctx.craned_step_free_map.empty());
+
+    ASSERT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Starting, 0U,
+                                        "", "node-a", TimestampAt(1031), &ctx)
+                     .has_value());
+    EXPECT_TRUE(ctx.craned_step_exec_map.empty());
+    EXPECT_TRUE(
+        ctx.craned_cancel_steps["node-a"][kJobId].contains(kPrimaryStepId));
+    EXPECT_TRUE(ctx.craned_step_free_map.empty());
+
+    ASSERT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(1032), &ctx)
+                     .has_value());
+    ctx.craned_step_free_map.clear();
+    ASSERT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Cancelled,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(1033), &ctx)
+                     .has_value());
+    EXPECT_EQ(job.PrimaryStep(), nullptr);
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Completing);
+    ExpectStepFreeRequested(ctx, "node-a", kJobId, kDaemonStepId);
+
+    auto res = daemon->StepStatusChange(crane::grpc::JobStatus::Failed, 42U,
+                                        "pod failed", "node-a",
+                                        TimestampAt(1034), &ctx);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res, (std::pair{crane::grpc::JobStatus::Failed, 42U}));
+  }
+
+  // 2) Multi-node daemon reports non-unexpected Failed Completing on one node:
+  //    cancels pending and active non-daemon steps, defers FreeSteps(daemon),
+  //    frees daemon on all nodes once non-daemon steps finish, and preserves
+  //    Failed/EC_CRANED_DOWN (and requeue eligibility).
+  {
+    constexpr job_id_t kJobId = 98;
+    Ctld::JobInCtld job;
+    InitRunningJob(&job, kJobId, {"node-a", "node-b"}, {"node-a"});
+    job.requeue_if_failed = true;
+    auto* daemon = job.DaemonStep();
+    auto* primary = job.PrimaryStep();
+    auto* pending = AddCommonStep(&job, 2, {}, crane::grpc::JobStatus::Pending);
+
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(daemon
+                     ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                        ExitCode::EC_CRANED_DOWN, "node lost",
+                                        "node-a", TimestampAt(1040), &ctx,
+                                        /*is_synthetic=*/false,
+                                        /*node_launch_fault=*/false,
+                                        /*node_drain_reason=*/{},
+                                        /*supervisor_unexpected_exit=*/false,
+                                        crane::grpc::JobStatus::Failed)
+                     .has_value());
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Running);
+    EXPECT_TRUE(ctx.craned_step_free_map.empty());
+    EXPECT_EQ(job.GetStep(2), nullptr);
+    EXPECT_EQ(pending->Status(), crane::grpc::JobStatus::Cancelled);
+    EXPECT_TRUE(
+        ctx.craned_cancel_steps["node-a"][kJobId].contains(kPrimaryStepId));
+
+    ASSERT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(1041), &ctx)
+                     .has_value());
+    ctx.craned_step_free_map.clear();
+    ASSERT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Cancelled,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(1042), &ctx)
+                     .has_value());
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Completing);
+    ExpectStepFreeRequested(ctx, "node-a", kJobId, kDaemonStepId);
+    ExpectStepFreeRequested(ctx, "node-b", kJobId, kDaemonStepId);
+
+    ASSERT_FALSE(daemon
+                     ->StepStatusChange(crane::grpc::JobStatus::Failed,
+                                        ExitCode::EC_CRANED_DOWN, "node lost",
+                                        "node-a", TimestampAt(1043), &ctx)
+                     .has_value());
+    auto res = daemon->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
+                                        "", "node-b", TimestampAt(1044), &ctx);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res, (std::pair{crane::grpc::JobStatus::Failed,
+                               ExitCode::EC_CRANED_DOWN}));
+    job.SetStatus(res->first);
+    job.SetExitCode(res->second);
+    EXPECT_TRUE(job.ShouldRequeue());
+  }
+
+  // 3) Single-node plain Completing without final_status while Primary is
+  //    Running still cancels Primary first and defers FreeSteps(daemon).
+  {
+    constexpr job_id_t kJobId = 99;
+    Ctld::JobInCtld job;
+    InitRunningJob(&job, kJobId, {"node-a"}, {"node-a"});
+    auto* daemon = job.DaemonStep();
+    auto* primary = job.PrimaryStep();
+
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(daemon
+                     ->StepStatusChange(crane::grpc::JobStatus::Completing, 0U,
+                                        "", "node-a", TimestampAt(1050), &ctx)
+                     .has_value());
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Running);
+    EXPECT_TRUE(ctx.craned_step_free_map.empty());
+    EXPECT_TRUE(
+        ctx.craned_cancel_steps["node-a"][kJobId].contains(kPrimaryStepId));
+
+    ASSERT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(1051), &ctx)
+                     .has_value());
+    ctx.craned_step_free_map.clear();
+    ASSERT_FALSE(primary
+                     ->StepStatusChange(crane::grpc::JobStatus::Cancelled,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(1052), &ctx)
+                     .has_value());
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Completing);
+    ExpectStepFreeRequested(ctx, "node-a", kJobId, kDaemonStepId);
+
+    auto res = daemon->StepStatusChange(crane::grpc::JobStatus::Completed, 0U,
+                                        "", "node-a", TimestampAt(1053), &ctx);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res, (std::pair{crane::grpc::JobStatus::Cancelled,
+                               ExitCode::EC_TERMINATED}));
+  }
+
+  // 4) Explicit user cancel precedence: a non-unexpected Completing(Failed)
+  //    report after cancel_requested must not overwrite Cancelled with Failed.
+  {
+    constexpr job_id_t kJobId = 100;
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Batch;
+    job.SetJobId(kJobId);
+    job.SetCranedIds({"node-a"});
+    job.SetStatus(crane::grpc::Configuring);
+    job.SetCancelRequested(true);
+    job.SetDaemonStep(MakeDaemonStep(&job, {"node-a"}));
+    auto* daemon = job.DaemonStep();
+    daemon->SetConfiguringNodes({"node-a"});
+    daemon->SetStatus(crane::grpc::JobStatus::Configuring);
+
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(daemon
+                     ->StepStatusChange(
+                         crane::grpc::JobStatus::Completing, 42U, "pod failed",
+                         "node-a", TimestampAt(1060), &ctx,
+                         /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                         /*node_drain_reason=*/{},
+                         /*supervisor_unexpected_exit=*/false,
+                         crane::grpc::JobStatus::Failed)
+                     .has_value());
+    EXPECT_EQ(daemon->PendingFinalStatus(), crane::grpc::JobStatus::Cancelled);
+    EXPECT_EQ(daemon->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
+  }
+
+  // 5) Legacy Completing daemon whose nodes already finished finalizes cleanly
+  //    when the last active common step finishes (no deadlock).
+  {
+    constexpr job_id_t kJobId = 101;
+    Ctld::JobInCtld job;
+    InitRunningJob(&job, kJobId, {"node-a"}, {"node-a"});
+    job.SetPrimaryStepStatus(crane::grpc::JobStatus::Completed);
+    job.SetPrimaryStepExitCode(0U);
+    std::unique_ptr<Ctld::CommonStepInCtld> drop_primary(
+        job.ReleasePrimaryStep());
+    auto* daemon = job.DaemonStep();
+    daemon->SetStatus(crane::grpc::JobStatus::Completing);
+    daemon->SetRunningNodes({});
+    auto* step2 = AddCommonStep(&job, 2, {"node-a"});
+
+    Ctld::StepStatusChangeContext ctx;
+    ASSERT_FALSE(step2
+                     ->StepStatusChange(crane::grpc::JobStatus::Completing,
+                                        ExitCode::EC_TERMINATED, "", "node-a",
+                                        TimestampAt(1070), &ctx)
+                     .has_value());
+    ctx.craned_step_free_map.clear();
+    auto res = step2->StepStatusChange(crane::grpc::JobStatus::Cancelled,
+                                       ExitCode::EC_TERMINATED, "", "node-a",
+                                       TimestampAt(1071), &ctx);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res, (std::pair{crane::grpc::JobStatus::Completed, 0U}));
+    EXPECT_EQ(daemon->Status(), crane::grpc::JobStatus::Completed);
+    EXPECT_TRUE(ctx.craned_step_free_map.empty());
   }
 }

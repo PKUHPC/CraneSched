@@ -683,6 +683,98 @@ TEST_F(JobSchedulerTest,
 }
 
 TEST_F(JobSchedulerTest,
+       RecoveryDefersNormalDaemonCleanupUntilActiveCommonStepFinishes) {
+  SetJobAllocation(1);
+  auto common = MakeStep(Request(1, 1), 2);
+  ASSERT_TRUE(Admit(common.get()).has_value());
+  common->SetStepDbId(12);
+  job_.AddStep(std::move(common));
+  std::vector<Ctld::CommonStepInCtld*> scheduled;
+  ASSERT_EQ(job_.SchedulePendingSteps(&scheduled), 1);
+  ASSERT_EQ(scheduled.size(), 1);
+  scheduled.front()->SetStatus(crane::grpc::Running);
+  auto common_record = SaveStep(*scheduled.front());
+
+  Ctld::DaemonStepInCtld daemon;
+  daemon.InitFromJob(job_);
+  daemon.SetStepDbId(10);
+  daemon.SetConfiguringNodes({});
+  daemon.SetStatus(crane::grpc::Running);
+  auto daemon_record = SaveStep(daemon);
+
+  auto primary_record = common_record;
+  primary_record.mutable_runtime_attr()->set_step_id(kPrimaryStepId);
+  primary_record.mutable_runtime_attr()->set_step_db_id(11);
+  primary_record.mutable_runtime_attr()->set_step_type(crane::grpc::PRIMARY);
+  primary_record.mutable_runtime_attr()->set_status(crane::grpc::Completed);
+  primary_record.mutable_runtime_attr()->set_exit_code(0U);
+
+  Ctld::JobInCtld recovered;
+  recovered.SetFieldsByJobToCtld(job_.JobToCtld());
+  recovered.SetJobId(job_.JobId());
+  recovered.SetCranedIds({"node0"});
+  recovered.SetAllocatedRes(ResourceV3(job_.AllocatedRes()));
+  recovered.SetReqTotalResView(job_.req_total_res_view);
+  recovered.SetPrimaryStepStatus(crane::grpc::Completed);
+  recovered.SetPrimaryStepExitCode(0U);
+
+  std::vector<crane::grpc::StepInEmbeddedDb> records{
+      daemon_record, primary_record, common_record};
+  std::vector<Ctld::step_db_id_t> rejected;
+  Ctld::JobScheduler::RecoverJobSteps(recovered, records, rejected);
+  EXPECT_TRUE(rejected.empty());
+  ASSERT_NE(recovered.DaemonStep(), nullptr);
+  ASSERT_NE(recovered.GetStep(2), nullptr);
+  // Daemon must stay Running (never Completing) while Step 2 is still active.
+  EXPECT_EQ(recovered.DaemonStep()->Status(), crane::grpc::Running);
+  EXPECT_TRUE(
+      Ctld::JobScheduler::StepNeedsPeriodicRetry(recovered.DaemonStep()));
+
+  // Periodic retry replays TerminateSteps for Step 2, not FreeSteps(daemon).
+  Ctld::JobScheduler::StepRetryActions actions;
+  ASSERT_TRUE(Ctld::JobScheduler::CollectStepRetryActions(
+      &recovered, kDaemonStepId, &actions));
+  EXPECT_TRUE(actions.free_steps_by_craned.empty());
+  EXPECT_EQ(actions.terminate_steps_by_craned["node0"][job_.JobId()],
+            (std::set<step_id_t>{2}));
+}
+
+TEST_F(JobSchedulerTest,
+       RecoveryFinalizesCompletingDaemonWithEmptyRunningNodesWhenNoPeers) {
+  SetJobAllocation(1);
+  Ctld::DaemonStepInCtld daemon;
+  daemon.InitFromJob(job_);
+  daemon.SetStepId(kDaemonStepId);
+  daemon.SetStepDbId(10);
+  daemon.SetStatus(crane::grpc::Completing);
+  daemon.SetRunningNodes({});
+  daemon.SetPendingFinalResultIfUnset(crane::grpc::Failed, 42U);
+  daemon.SetEndTime(absl::FromUnixSeconds(120));
+  auto daemon_record = SaveStep(daemon);
+
+  Ctld::JobInCtld recovered;
+  recovered.SetFieldsByJobToCtld(job_.JobToCtld());
+  recovered.SetJobId(job_.JobId());
+  recovered.SetCranedIds({"node0"});
+  recovered.SetAllocatedRes(ResourceV3(job_.AllocatedRes()));
+  recovered.SetReqTotalResView(job_.req_total_res_view);
+  recovered.SetStatus(crane::grpc::Running);
+  recovered.SetPrimaryStepStatus(crane::grpc::Invalid);
+  recovered.SetEndTimeByUnixSecond(1000);
+
+  std::vector<crane::grpc::StepInEmbeddedDb> records{daemon_record};
+  std::vector<Ctld::step_db_id_t> rejected;
+  EXPECT_TRUE(
+      Ctld::JobScheduler::RecoverJobSteps(recovered, records, rejected));
+  EXPECT_TRUE(rejected.empty());
+  ASSERT_NE(recovered.DaemonStep(), nullptr);
+  EXPECT_EQ(recovered.DaemonStep()->Status(), crane::grpc::Failed);
+  EXPECT_EQ(recovered.DaemonStep()->ExitCode(), 42U);
+  EXPECT_EQ(recovered.Status(), crane::grpc::Failed);
+  EXPECT_EQ(recovered.ExitCode(), 42U);
+}
+
+TEST_F(JobSchedulerTest,
        RecoveryRetainsAllocationWhenTerminalDaemonHasActivePrimary) {
   SetJobAllocation(1);
   job_.executing_craned_ids = {"node0"};
@@ -2826,5 +2918,71 @@ TEST(JobSchedulerRetryTest,
             (std::set<step_id_t>{2}));
   EXPECT_EQ(completing_actions.free_steps_by_craned["node1"][kJobId],
             (std::set<step_id_t>{2}));
+}
+
+TEST(JobSchedulerRetryTest,
+     CollectStepRetryActionsDefersCompletingDaemonWhileCommonStepActive) {
+  constexpr job_id_t kJobId = 902;
+  JobInCtld job;
+  job.type = crane::grpc::Batch;
+  job.SetJobId(kJobId);
+  job.SetCranedIds({"node0"});
+  job.SetStatus(crane::grpc::Running);
+  job.SetPrimaryStepStatus(crane::grpc::Completed);
+  job.SetPrimaryStepExitCode(0U);
+
+  auto daemon = std::make_unique<DaemonStepInCtld>();
+  daemon->job = &job;
+  daemon->job_id = kJobId;
+  daemon->SetStepId(kDaemonStepId);
+  daemon->SetStepType(crane::grpc::DAEMON);
+  daemon->SetExecutionNodes({"node0"});
+  daemon->SetRunningNodes({"node0"});
+  daemon->SetStatus(crane::grpc::Completing);
+  job.SetDaemonStep(std::move(daemon));
+
+  auto common = std::make_unique<CommonStepInCtld>();
+  common->job = &job;
+  common->job_id = kJobId;
+  common->type = crane::grpc::Interactive;
+  common->SetStepId(2);
+  common->SetStepType(crane::grpc::COMMON);
+  common->SetExecutionNodes({"node0"});
+  common->SetRunningNodes({"node0"});
+  common->SetStatus(crane::grpc::Running);
+  job.AddStep(std::move(common));
+
+  // Legacy/recovered Completing daemon must not send FreeSteps(0) while Step 2
+  // is still active; instead it replays TerminateSteps for Step 2.
+  JobScheduler::StepRetryActions deferred;
+  ASSERT_TRUE(
+      JobScheduler::CollectStepRetryActions(&job, kDaemonStepId, &deferred));
+  EXPECT_TRUE(deferred.free_steps_by_craned.empty());
+  EXPECT_EQ(deferred.terminate_steps_by_craned["node0"][kJobId],
+            (std::set<step_id_t>{2}));
+
+  // Non-unexpected terminal daemon with an orphaned active common step must
+  // also be tracked for periodic cascade termination.
+  job.DaemonStep()->SetStatus(crane::grpc::Failed);
+  job.DaemonStep()->SetExitCode(42U);
+  EXPECT_TRUE(JobScheduler::StepNeedsPeriodicRetry(job.DaemonStep()));
+  JobScheduler::StepRetryActions terminal_actions;
+  ASSERT_TRUE(JobScheduler::CollectStepRetryActions(&job, kDaemonStepId,
+                                                    &terminal_actions));
+  EXPECT_TRUE(terminal_actions.free_steps_by_craned.empty());
+  EXPECT_EQ(terminal_actions.terminate_steps_by_craned["node0"][kJobId],
+            (std::set<step_id_t>{2}));
+
+  // Once Step 2 is removed, terminal daemon needs no more retries, and a
+  // Completing daemon resumes FreeSteps(0).
+  (void)job.EraseStep(2);
+  EXPECT_FALSE(JobScheduler::StepNeedsPeriodicRetry(job.DaemonStep()));
+  job.DaemonStep()->SetStatus(crane::grpc::Completing);
+  JobScheduler::StepRetryActions ready;
+  ASSERT_TRUE(
+      JobScheduler::CollectStepRetryActions(&job, kDaemonStepId, &ready));
+  EXPECT_TRUE(ready.terminate_steps_by_craned.empty());
+  EXPECT_EQ(ready.free_steps_by_craned["node0"][kJobId],
+            (std::set<step_id_t>{kDaemonStepId}));
 }
 }  // namespace Ctld

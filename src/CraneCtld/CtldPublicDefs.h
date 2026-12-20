@@ -915,6 +915,10 @@ struct DaemonStepInCtld : StepInCtld {
 
   // An unconfirmed terminal record stays in the embedded store for replay.
   bool archive_confirmed{false};
+  // Set when a daemon failure caused PrimaryStep to be cancelled before it
+  // finished, so ResolveFinalJobResult() preserves the daemon failure instead
+  // of reporting PrimaryStep's collateral Cancelled status.
+  bool m_cascaded_failure_to_primary_{false};
 
   ~DaemonStepInCtld() override = default;
 
@@ -932,18 +936,24 @@ struct DaemonStepInCtld : StepInCtld {
       const CranedId& craned_id) const override;
 
   std::optional<std::pair<crane::grpc::JobStatus, uint32_t /*exit code*/>>
-  StepStatusChange(crane::grpc::JobStatus new_status, uint32_t exit_code,
-                   const std::string& reason, const CranedId& craned_id,
-                   const google::protobuf::Timestamp& timestamp,
-                   StepStatusChangeContext* context, bool is_synthetic = false,
-                   bool node_launch_fault = false,
-                   const std::string& node_drain_reason = {},
-                   bool supervisor_unexpected_exit = false);
+  StepStatusChange(
+      crane::grpc::JobStatus new_status, uint32_t exit_code,
+      const std::string& reason, const CranedId& craned_id,
+      const google::protobuf::Timestamp& timestamp,
+      StepStatusChangeContext* context, bool is_synthetic = false,
+      bool node_launch_fault = false, const std::string& node_drain_reason = {},
+      bool supervisor_unexpected_exit = false,
+      std::optional<crane::grpc::JobStatus> final_status = std::nullopt);
   void RequestCleanupFromPrimaryFinish(
       StepStatusChangeContext* context,
       const google::protobuf::Timestamp* timestamp = nullptr);
+  void MarkCascadedFailureToPrimary() { m_cascaded_failure_to_primary_ = true; }
+  bool CascadedFailureToPrimary() const {
+    return m_cascaded_failure_to_primary_;
+  }
+  bool HasPendingCleanup() const;
   std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
-  UnexpectedExitFailureResult() const;
+  CascadeFailureResult() const;
 
   void RecoverFromDb(const JobInCtld& job,
                      const crane::grpc::StepInEmbeddedDb& step_in_db) override;

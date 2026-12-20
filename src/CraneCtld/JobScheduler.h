@@ -1719,8 +1719,8 @@ class JobScheduler {
   bool SynthesizeStepStatusIfCranedDown_(
       const CranedId& craned_id,
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
-      crane::grpc::JobStatus new_status, uint32_t exit_code,
-      const char* reason);
+      crane::grpc::JobStatus new_status, uint32_t exit_code, const char* reason,
+      std::optional<crane::grpc::JobStatus> final_status = std::nullopt);
   void DispatchFreeSteps_(
       CranedId craned_id,
       std::unordered_map<job_id_t, std::set<step_id_t>> steps);
