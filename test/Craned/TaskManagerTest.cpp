@@ -282,7 +282,7 @@ class NonRecursiveCgroup : public Common::CgroupInterface {
   bool SetCpuSet(const std::unordered_set<uint32_t>&) override { return false; }
   bool SetCpusetMems(const std::string&) override { return false; }
   bool SetMemoryLimitBytes(uint64_t) override { return false; }
-  bool SetMemorySwLimitBytes(uint64_t) override { return false; }
+  bool SetMemorySwLimitBytes(uint64_t, uint64_t) override { return false; }
   bool SetMemorySoftLimitBytes(uint64_t) override { return false; }
   bool SetBlockioWeight(uint64_t) override { return false; }
   bool SetDeviceAccess(const std::unordered_set<SlotId>&, bool, bool,

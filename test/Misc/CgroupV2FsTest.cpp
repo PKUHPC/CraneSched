@@ -299,4 +299,147 @@ TEST(CgroupManagerHelperTest,
   }
 }
 
+TEST(CgroupSwapLimitTest, ComputeCgroupSwapLimitBytesHandlesPolicyAndBounds) {
+  using Craned::Common::CgroupSwapPolicy;
+  using Craned::Common::ComputeCgroupSwapLimitBytes;
+
+  constexpr uint64_t k300M = 300ULL * 1024 * 1024;
+  constexpr uint64_t k400M = 400ULL * 1024 * 1024;
+
+  // Default policy: ConstrainSwapSpace=true, AllowedSwapSpace=0 -> swap = memsw
+  // - mem.
+  const CgroupSwapPolicy default_policy{};
+  EXPECT_EQ(ComputeCgroupSwapLimitBytes(k300M, k300M, default_policy), 0ULL);
+  EXPECT_EQ(ComputeCgroupSwapLimitBytes(k300M, 0, default_policy), 0ULL);
+  EXPECT_EQ(ComputeCgroupSwapLimitBytes(k300M, k400M, default_policy),
+            100ULL * 1024 * 1024);
+  EXPECT_EQ(ComputeCgroupSwapLimitBytes(0, 0, default_policy), std::nullopt);
+  EXPECT_EQ(ComputeCgroupSwapLimitBytes(0, k300M, default_policy),
+            std::nullopt);
+
+  // AllowedSwapSpace percentage applies to memory_bytes without premature
+  // division rounding.
+  EXPECT_EQ(ComputeCgroupSwapLimitBytes(k300M, k300M,
+                                        {.constrain_swap_space = true,
+                                         .allowed_swap_space_percent = 21.0}),
+            66060288ULL);
+  EXPECT_EQ(ComputeCgroupSwapLimitBytes(k300M, k300M,
+                                        {.constrain_swap_space = true,
+                                         .allowed_swap_space_percent = 50.0}),
+            150ULL * 1024 * 1024);
+  EXPECT_EQ(ComputeCgroupSwapLimitBytes(k300M, k300M,
+                                        {.constrain_swap_space = true,
+                                         .allowed_swap_space_percent = 100.0}),
+            k300M);
+  // Overflow safety near UINT64_MAX.
+  constexpr uint64_t kNearMax = std::numeric_limits<uint64_t>::max() - 1024ULL;
+  EXPECT_EQ(ComputeCgroupSwapLimitBytes(kNearMax, kNearMax,
+                                        {.constrain_swap_space = true,
+                                         .allowed_swap_space_percent = 100.0}),
+            1024ULL);
+  // Explicit memsw - mem larger than AllowedSwapSpace is preserved.
+  EXPECT_EQ(ComputeCgroupSwapLimitBytes(k300M, k400M,
+                                        {.constrain_swap_space = true,
+                                         .allowed_swap_space_percent = 10.0}),
+            100ULL * 1024 * 1024);
+
+  // ConstrainSwapSpace=false leaves swap unconstrained.
+  EXPECT_EQ(ComputeCgroupSwapLimitBytes(k300M, k300M,
+                                        {.constrain_swap_space = false,
+                                         .allowed_swap_space_percent = 50.0}),
+            std::nullopt);
+}
+
+TEST(CgroupSwapLimitTest,
+     CgroupV2AllocateWritesSwapDeltaAndLeavesMemoryHighUnset) {
+  using Craned::Common::CgroupSwapPolicy;
+  using Craned::Common::CgroupV2;
+  using Craned::Common::ResourceInNodeV3Allocator;
+
+  const auto saved_policy = CgroupManager::SwapPolicy();
+  const auto saved_constrain_env =
+      std::getenv("CRANE_CGROUP_CONSTRAIN_SWAP_SPACE")
+          ? std::optional<std::string>(
+                std::getenv("CRANE_CGROUP_CONSTRAIN_SWAP_SPACE"))
+          : std::nullopt;
+  const auto saved_allowed_env = std::getenv("CRANE_CGROUP_ALLOWED_SWAP_SPACE")
+                                     ? std::optional<std::string>(std::getenv(
+                                           "CRANE_CGROUP_ALLOWED_SWAP_SPACE"))
+                                     : std::nullopt;
+  struct RestorePolicy {
+    CgroupSwapPolicy policy;
+    std::optional<std::string> constrain_env;
+    std::optional<std::string> allowed_env;
+    ~RestorePolicy() {
+      CgroupManager::ConfigureSwapPolicy(policy);
+      if (constrain_env.has_value()) {
+        setenv("CRANE_CGROUP_CONSTRAIN_SWAP_SPACE", constrain_env->c_str(), 1);
+      } else {
+        unsetenv("CRANE_CGROUP_CONSTRAIN_SWAP_SPACE");
+      }
+      if (allowed_env.has_value()) {
+        setenv("CRANE_CGROUP_ALLOWED_SWAP_SPACE", allowed_env->c_str(), 1);
+      } else {
+        unsetenv("CRANE_CGROUP_ALLOWED_SWAP_SPACE");
+      }
+    }
+  } restore{saved_policy, saved_constrain_env, saved_allowed_env};
+
+  FakeCgroupFs fs;
+  fs.PrepareNode(fs.Root() / "crane");
+  fs.PrepareNode(fs.Root() / "crane/job_1");
+  const auto cg_dir = fs.Root() / "crane/job_1";
+  WriteText(cg_dir / "memory.max", "");
+  WriteText(cg_dir / "memory.swap.max", "");
+  WriteText(cg_dir / "memory.high", "max");
+
+  auto backend = std::make_shared<CgroupV2FsBackend>(
+      CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
+  CgroupV2 cg("crane/job_1", nullptr, 0, backend);
+
+  constexpr uint64_t k300M = 300ULL * 1024 * 1024;
+  ResourceInNodeV3 res;
+  res.SetMemoryBytes(k300M);
+  res.SetMemorySwBytes(k300M);
+
+  // Default policy: memory.max=300M, memory.swap.max=0, memory.high untouched.
+  CgroupManager::ConfigureSwapPolicy({true, 0.0});
+  ASSERT_TRUE(ResourceInNodeV3Allocator::Allocate(res, &cg, false, false));
+  EXPECT_EQ(ReadText(cg_dir / "memory.max"), std::to_string(k300M));
+  EXPECT_EQ(ReadText(cg_dir / "memory.swap.max"), "0");
+  EXPECT_EQ(ReadText(cg_dir / "memory.high"), "max");
+
+  // AllowedSwapSpace=50% allows 150 MiB of swap and updates env vars for
+  // csupervisor inheritance.
+  WriteText(cg_dir / "memory.max", "");
+  WriteText(cg_dir / "memory.swap.max", "");
+  CgroupManager::ConfigureSwapPolicy({true, 50.0});
+  EXPECT_STREQ(std::getenv("CRANE_CGROUP_CONSTRAIN_SWAP_SPACE"), "1");
+  EXPECT_STREQ(std::getenv("CRANE_CGROUP_ALLOWED_SWAP_SPACE"), "50");
+  ASSERT_TRUE(ResourceInNodeV3Allocator::Allocate(res, &cg, false, false));
+  EXPECT_EQ(ReadText(cg_dir / "memory.max"), std::to_string(k300M));
+  EXPECT_EQ(ReadText(cg_dir / "memory.swap.max"),
+            std::to_string(150ULL * 1024 * 1024));
+  EXPECT_EQ(ReadText(cg_dir / "memory.high"), "max");
+
+  // ConstrainSwapSpace=false leaves memory.swap.max untouched.
+  WriteText(cg_dir / "memory.max", "");
+  WriteText(cg_dir / "memory.swap.max", "max");
+  CgroupManager::ConfigureSwapPolicy({false, 50.0});
+  ASSERT_TRUE(ResourceInNodeV3Allocator::Allocate(res, &cg, false, false));
+  EXPECT_EQ(ReadText(cg_dir / "memory.max"), std::to_string(k300M));
+  EXPECT_EQ(ReadText(cg_dir / "memory.swap.max"), "max");
+  EXPECT_EQ(ReadText(cg_dir / "memory.high"), "max");
+
+  // Task with no per-task memory limit (0) does not write memory/swap files.
+  WriteText(cg_dir / "memory.max", "max");
+  WriteText(cg_dir / "memory.swap.max", "max");
+  CgroupManager::ConfigureSwapPolicy({true, 0.0});
+  ResourceInNodeV3 zero_mem;
+  ASSERT_TRUE(ResourceInNodeV3Allocator::Allocate(zero_mem, &cg, false, false));
+  EXPECT_EQ(ReadText(cg_dir / "memory.max"), "max");
+  EXPECT_EQ(ReadText(cg_dir / "memory.swap.max"), "max");
+  EXPECT_EQ(ReadText(cg_dir / "memory.high"), "max");
+}
+
 }  // namespace

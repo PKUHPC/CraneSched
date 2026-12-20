@@ -26,10 +26,14 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <bit>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <sstream>
 
 #include "CgroupV2Fs.h"
@@ -60,6 +64,9 @@ constexpr char kCgroupOpConcurrencyEnv[] = "CRANE_CGROUP_OP_CONCURRENCY";
 constexpr char kCgroupOpSemaphoreEnv[] = "CRANE_CGROUP_OP_SEM_NAME";
 constexpr char kCgroupV2FastPathEnv[] = "CRANE_CGROUP_V2_FAST_PATH";
 constexpr char kCgroupV2CleanupModeEnv[] = "CRANE_CGROUP_V2_CLEANUP_MODE";
+constexpr char kCgroupConstrainSwapSpaceEnv[] =
+    "CRANE_CGROUP_CONSTRAIN_SWAP_SPACE";
+constexpr char kCgroupAllowedSwapSpaceEnv[] = "CRANE_CGROUP_ALLOWED_SWAP_SPACE";
 
 std::optional<std::string> ReadParentCpusetMems(
     const std::filesystem::path& cgroup_path) {
@@ -113,6 +120,26 @@ CgroupV2CleanupMode ParseCleanupMode(std::string_view mode) {
 std::string_view CleanupModeString(CgroupV2CleanupMode mode) {
   return mode == CgroupV2CleanupMode::ASYNC_RMDIR ? "async_rmdir"
                                                   : "sync_rmdir";
+}
+
+double SanitizeAllowedSwapPercent(double percent) {
+  if (!std::isfinite(percent) || percent <= 0.0) return 0.0;
+  if (percent >= 100.0) return 100.0;
+  return percent;
+}
+
+double ParseAllowedSwapPercentEnv(const char* value, double default_value) {
+  if (value == nullptr || value[0] == '\0') return default_value;
+  char* end = nullptr;
+  errno = 0;
+  const double parsed = std::strtod(value, &end);
+  if (errno != 0 || end == value || *end != '\0' || !std::isfinite(parsed) ||
+      parsed < 0.0 || parsed > 100.0) {
+    CRANE_WARN("Invalid {} value '{}'; falling back to {:.6g}%",
+               kCgroupAllowedSwapSpaceEnv, value, default_value);
+    return default_value;
+  }
+  return parsed;
 }
 
 bool CgroupNameHasPart(const std::string& cgroup_name, std::string_view part) {
@@ -271,6 +298,16 @@ CraneErrCode CgroupManager::Init(spdlog::level::level_enum debug_level) {
   if (const char* cleanup_mode_env = getenv(kCgroupV2CleanupModeEnv);
       cleanup_mode_env != nullptr) {
     m_cgroup_v2_cleanup_mode_ = ParseCleanupMode(cleanup_mode_env);
+  }
+  if (const char* constrain_swap_env = getenv(kCgroupConstrainSwapSpaceEnv);
+      constrain_swap_env != nullptr) {
+    m_swap_policy_.constrain_swap_space =
+        ParseBoolEnv(constrain_swap_env, m_swap_policy_.constrain_swap_space);
+  }
+  if (const char* allowed_swap_env = getenv(kCgroupAllowedSwapSpaceEnv);
+      allowed_swap_env != nullptr) {
+    m_swap_policy_.allowed_swap_space_percent = ParseAllowedSwapPercentEnv(
+        allowed_swap_env, m_swap_policy_.allowed_swap_space_percent);
   }
   if (const char* concurrency_env = getenv(kCgroupOpConcurrencyEnv);
       concurrency_env != nullptr) {
@@ -496,6 +533,43 @@ void CgroupManager::ConfigureCgroupV2CleanupMode(std::string_view mode) {
   m_cgroup_v2_cleanup_mode_ = ParseCleanupMode(mode);
   setenv(kCgroupV2CleanupModeEnv,
          std::string(CleanupModeString(m_cgroup_v2_cleanup_mode_)).c_str(), 1);
+}
+
+void CgroupManager::ConfigureSwapPolicy(const CgroupSwapPolicy& policy) {
+  m_swap_policy_.constrain_swap_space = policy.constrain_swap_space;
+  m_swap_policy_.allowed_swap_space_percent =
+      SanitizeAllowedSwapPercent(policy.allowed_swap_space_percent);
+  setenv(kCgroupConstrainSwapSpaceEnv,
+         m_swap_policy_.constrain_swap_space ? "1" : "0", 1);
+  setenv(
+      kCgroupAllowedSwapSpaceEnv,
+      fmt::format("{:.17g}", m_swap_policy_.allowed_swap_space_percent).c_str(),
+      1);
+}
+
+std::optional<uint64_t> ComputeCgroupSwapLimitBytes(
+    uint64_t memory_bytes, uint64_t memory_sw_bytes,
+    const CgroupSwapPolicy& policy) {
+  if (!policy.constrain_swap_space || memory_bytes == 0) {
+    return std::nullopt;
+  }
+  const uint64_t resource_swap =
+      memory_sw_bytes > memory_bytes ? memory_sw_bytes - memory_bytes : 0;
+  const double pct =
+      SanitizeAllowedSwapPercent(policy.allowed_swap_space_percent);
+  uint64_t config_swap = 0;
+  if (pct >= 100.0) {
+    config_swap = memory_bytes;
+  } else if (pct > 0.0) {
+    const long double scaled =
+        std::floor((static_cast<long double>(memory_bytes) *
+                    static_cast<long double>(pct)) /
+                   100.0L);
+    config_swap = static_cast<uint64_t>(scaled);
+  }
+  const uint64_t swap_bytes = std::max(resource_swap, config_swap);
+  return std::min(swap_bytes,
+                  std::numeric_limits<uint64_t>::max() - memory_bytes);
 }
 
 void CgroupManager::ShutdownCgroupV2FastPath() {
@@ -1095,7 +1169,7 @@ CgroupManager::AllocateAndGetCgroup(
           "Cgroup {} memory limit is smaller than min_mem, set to min_mem",
           cgroup_str);
       res_v3.SetMemoryBytes(min_mem);
-      res_v3.SetMemorySwBytes(min_mem);
+      res_v3.SetMemorySwBytes(std::max(res_v3.GetMemorySwBytes(), min_mem));
     }
   }
 
@@ -1157,7 +1231,7 @@ CraneErrCode CgroupManager::SetCgroupResource(
           "Cgroup {} memory limit is smaller than min_mem, set to min_mem",
           cg->CgroupName());
       res_v3.SetMemoryBytes(min_mem);
-      res_v3.SetMemorySwBytes(min_mem);
+      res_v3.SetMemorySwBytes(std::max(res_v3.GetMemorySwBytes(), min_mem));
     }
   }
 
@@ -1718,10 +1792,15 @@ bool CgroupV1::SetMemorySoftLimitBytes(uint64_t memory_bytes) {
       CgConstant::ControllerFile::MEMORY_SOFT_LIMIT_BYTES, memory_bytes);
 }
 
-bool CgroupV1::SetMemorySwLimitBytes(uint64_t mem_bytes) {
+bool CgroupV1::SetMemorySwLimitBytes(uint64_t memory_bytes,
+                                     uint64_t swap_bytes) {
+  const uint64_t memsw_bytes =
+      swap_bytes > std::numeric_limits<uint64_t>::max() - memory_bytes
+          ? std::numeric_limits<uint64_t>::max()
+          : memory_bytes + swap_bytes;
   return m_cgroup_info_.SetControllerValue(
       CgConstant::Controller::MEMORY_CONTROLLER,
-      CgConstant::ControllerFile::MEMORY_MEMSW_LIMIT_IN_BYTES, mem_bytes);
+      CgConstant::ControllerFile::MEMORY_MEMSW_LIMIT_IN_BYTES, memsw_bytes);
 }
 
 bool CgroupV1::SetMemoryLimitBytes(uint64_t memory_bytes) {
@@ -2048,13 +2127,14 @@ bool CgroupV2::SetMemorySoftLimitBytes(uint64_t memory_bytes) {
       CgConstant::ControllerFile::MEMORY_HIGH_V2, memory_bytes);
 }
 
-bool CgroupV2::SetMemorySwLimitBytes(uint64_t memory_bytes) {
+bool CgroupV2::SetMemorySwLimitBytes(uint64_t /*memory_bytes*/,
+                                     uint64_t swap_bytes) {
   if (m_v2_fs_backend_)
     return WriteControllerFile_(CgConstant::ControllerFile::MEMORY_SWAP_MAX_V2,
-                                std::to_string(memory_bytes));
+                                std::to_string(swap_bytes));
   return m_cgroup_info_.SetControllerValue(
       CgConstant::Controller::MEMORY_CONTROLLER_V2,
-      CgConstant::ControllerFile::MEMORY_SWAP_MAX_V2, memory_bytes);
+      CgConstant::ControllerFile::MEMORY_SWAP_MAX_V2, swap_bytes);
 }
 
 bool CgroupV2::SetBlockioWeight(uint64_t weight) {
@@ -2459,13 +2539,18 @@ bool ResourceInNodeV3Allocator::Allocate(const ResourceInNodeV3& resource,
     ok &= cg->SetCpuCoreLimit(static_cast<double>(cpu_set.cpu_count));
   }
 
-  // Memory (skip if 0 — e.g. task cgroup with no per-task memory limit)
-  if (resource.GetMemoryBytes() != 0) {
-    ok &= cg->SetMemoryLimitBytes(resource.GetMemoryBytes());
-  }
-  if (resource.GetMemorySwBytes() != 0) {
-    cg->SetMemorySoftLimitBytes(resource.GetMemorySwBytes());
-    cg->SetMemorySwLimitBytes(resource.GetMemorySwBytes());
+  // Memory (skip if 0 — e.g. task cgroup with no per-task memory limit).
+  // Leave memory.high (v2) unset ("max"): unlike v1 memory.soft_limit_in_bytes,
+  // v2 memory.high throttles processes without invoking the OOM killer.
+  const uint64_t memory_bytes = resource.GetMemoryBytes();
+  if (memory_bytes != 0) {
+    ok &= cg->SetMemoryLimitBytes(memory_bytes);
+    if (const auto swap_bytes = ComputeCgroupSwapLimitBytes(
+            memory_bytes, resource.GetMemorySwBytes(),
+            CgroupManager::SwapPolicy());
+        swap_bytes.has_value()) {
+      cg->SetMemorySwLimitBytes(memory_bytes, *swap_bytes);
+    }
   }
 
   // GRES: collect all slot IDs and set device access

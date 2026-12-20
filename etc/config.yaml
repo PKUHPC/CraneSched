@@ -125,6 +125,12 @@ Craned:
   CgroupV2FastPath: true
   # sync_rmdir or async_rmdir. async_rmdir lets a background janitor remove dirs.
   CgroupV2CleanupMode: sync_rmdir
+  # Constrain job/step swap usage via cgroup memory.swap.max (v2) or
+  # memory.memsw.limit_in_bytes (v1). Default: true.
+  ConstrainSwapSpace: true
+  # Percentage of allocated RAM allowed as swap when ConstrainSwapSpace is true.
+  # Range: 0-100. Default: 0 (no swap beyond allocated memory).
+  AllowedSwapSpace: 0
 
 # Scheduling settings
 # Current implemented scheduling algorithms are:
