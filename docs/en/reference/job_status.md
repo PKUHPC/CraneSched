@@ -19,6 +19,13 @@ Job status and exit code are separate. OOM detection preserves the main
 process's actual exit code, including zero; it does not synthesize an exit code
 of 137.
 
+For PMI/PMIx steps that experience an MPI runtime failure (such as a rank
+disconnecting before Finalize or calling abort), accounting preserves a rank's
+natural non-signaled nonzero exit code so job and step accounting match `crun`,
+while still propagating step-wide termination to remaining peer nodes. Zero
+exits before Finalize, termination signals caused by MPI cleanup, and pre-launch
+MPI failures record `EC_MPI_ERR` (331).
+
 On older cgroup v1 kernels without an OOM-kill counter, notifications identify
 an OOM condition rather than a particular victim. A job-level notification can
 mark a batch primary as `OutOfMemory`; it does not identify every sibling step

@@ -369,6 +369,7 @@ TEST(PmixModex, ConcurrentResponseTimeoutAndFailureCompleteOnce) {
       });
       start.arrive_and_wait();
     }
+    ASSERT_EQ(calls.load(), 1);
     manager.DrainAllRequests();
     EXPECT_EQ(calls.load(), 1);
   }
