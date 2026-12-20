@@ -2,6 +2,15 @@ include(GoogleTest)
 
 add_executable(mpi_test MpiRuntimeTest.cpp)
 target_link_libraries(mpi_test PRIVATE Utility_Mpi GTest::gtest_main)
+if (CRANE_ENABLE_PMIX)
+    target_compile_definitions(mpi_test PRIVATE
+            HAVE_PMIX
+            CRANE_PMIX_PLUGIN_FILE="$<TARGET_FILE:crane_mpi_pmix>")
+    add_dependencies(mpi_test crane_mpi_pmix)
+endif ()
+if (CRANE_ENABLE_PMI2)
+    target_compile_definitions(mpi_test PRIVATE HAVE_PMI2)
+endif ()
 gtest_discover_tests(mpi_test PROPERTIES TIMEOUT 20)
 
 if (CRANE_ENABLE_PMI2)

@@ -16,6 +16,7 @@ add_library(Utility_PublicHeader
         GrpcHelper.cpp
         include/crane/GrpcHelper.h)
 target_include_directories(Utility_PublicHeader PUBLIC include)
+set_target_properties(Utility_PublicHeader PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(Utility_PublicHeader PUBLIC
         spdlog::spdlog
         crane_proto_lib

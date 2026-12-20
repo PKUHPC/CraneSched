@@ -23,7 +23,9 @@ When distribution packages are insufficient, follow the [OpenPMIx installation g
 to build and distribute a maintained dependency version. Installing it only on the build host is insufficient.
 
 For a custom installation, set `PMIx_ROOT` or `CMAKE_PREFIX_PATH`. A custom shared-library directory may require
-`CMAKE_INSTALL_RPATH_USE_LINK_PATH=ON`; verify the installed binary's actual library resolution. A matching SONAME alone does not prove version compatibility.
+`CMAKE_INSTALL_RPATH_USE_LINK_PATH=ON`; verify library resolution on the installed PMIx plugin (`${libdir}/crane/mpi/libcrane_mpi_pmix.so`).
+`csupervisor` does not link `libpmix.so` directly and only loads the plugin on demand via `dlopen` for `--mpi=pmix` steps,
+isolating non-PMIx steps from shared-filesystem stalls on PMIx libraries; installing `libpmix.so` on node-local storage is still recommended in production. A matching SONAME alone does not prove version compatibility.
 
 ### 1.3 Installing an MPI Implementation with PMIx Support
 
