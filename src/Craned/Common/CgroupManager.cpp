@@ -2549,7 +2549,9 @@ bool ResourceInNodeV3Allocator::Allocate(const ResourceInNodeV3& resource,
             memory_bytes, resource.GetMemorySwBytes(),
             CgroupManager::SwapPolicy());
         swap_bytes.has_value()) {
-      cg->SetMemorySwLimitBytes(memory_bytes, *swap_bytes);
+      if (!cg->SetMemorySwLimitBytes(memory_bytes, *swap_bytes)) {
+        CRANE_WARN("Failed to set swap limit for cgroup {}", cg->CgroupName());
+      }
     }
   }
 

@@ -264,7 +264,7 @@ Craned 和 csupervisor 必须使用同一版本部署，不支持新旧版本混
 取正整数，默认 `30`。超时后 Craned 发送 `SIGKILL`，保留已收到的步骤终态，缺少终态时报告失败。
 启用 `RunInJob` 时，为 Job Epilog 留足时间。修改后需重启 Craned。
 
-`Craned.ConstrainSwapSpace`（布尔值，默认 `true`）控制是否在 cgroup 中限制 swap 使用量（cgroup v2 写 `memory.swap.max`，cgroup v1 写 `memory.memsw.limit_in_bytes`）；设为 `false` 时不限制 swap。`Craned.AllowedSwapSpace`（`0`–`100` 的数值，默认 `0`）在开启 `ConstrainSwapSpace` 时设置允许使用的 swap 占已分配内存上限的百分比（默认 `0` 表示不允许额外使用 swap，使 cgroup v1 与 v2 行为一致）。修改后需重启 Craned。
+`Craned.ConstrainSwapSpace`（布尔值，默认 `true`）控制是否在 cgroup 中限制 swap 使用量（cgroup v2 写 `memory.swap.max`，cgroup v1 写 `memory.memsw.limit_in_bytes`）；设为 `false` 时不限制 swap。`Craned.AllowedSwapSpace`（`0`–`100` 的数值，默认 `0`）在开启 `ConstrainSwapSpace` 时设置允许使用的 swap 占已分配内存上限的百分比（默认 `0` 表示不允许额外使用 swap，使 cgroup v1 与 v2 行为一致）。修改后需重启 Craned；新策略仅对新创建的 cgroup 和新启动的 Supervisor 生效，已有运行中的作业会保持原有 swap 限制直至结束。
 
 ## 高级选项
 

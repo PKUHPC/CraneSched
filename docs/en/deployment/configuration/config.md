@@ -284,7 +284,9 @@ unconstrained. `Craned.AllowedSwapSpace` (number in `0`–`100`, default `0`) se
 the swap allowance as a percentage of the allocated RAM limit when
 `ConstrainSwapSpace` is `true` (`0` disallows swap beyond the RAM limit,
 matching cgroup v1 `memory.memsw.limit_in_bytes == memory.limit_in_bytes`).
-Restart Craned after changing either setting.
+Restart Craned after changing either setting. The updated policy applies only
+to newly created cgroups and newly started supervisors; existing running jobs
+retain their previous swap limits until they finish.
 
 ## Advanced Options
 
