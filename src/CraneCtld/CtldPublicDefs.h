@@ -745,6 +745,7 @@ struct StepInCtld {
   // If this job is RUNNING, start_time is the actual starting time.
   absl::Time m_submit_time_;
   absl::Time m_start_time_;
+  absl::Time m_start_time_exact_{absl::UnixEpoch()};
   absl::Time m_end_time_;
 
   // Final result received before every node has finished cleanup.

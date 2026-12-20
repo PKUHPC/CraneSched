@@ -137,6 +137,7 @@ struct Config {
   EnvMap JobEnv;
   step_id_t StepId;
   StepToSupv StepSpec;
+  int64_t PreSupervisorElapsedMs{0};
   std::atomic_int TaskCount;
 
   // Cgroup path of this supervisor (crane system cgroup)

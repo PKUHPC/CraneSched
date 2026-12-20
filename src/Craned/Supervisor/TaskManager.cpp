@@ -5042,7 +5042,7 @@ void TaskManager::EvGrpcExecuteStepCb_() {
     std::optional<absl::Time> deadline_time;
     if (step.has_deadline_remaining_ms()) {
       const int64_t remaining_ms =
-          step.deadline_remaining_ms() - m_step_.MonotonicElapsedMs();
+          step.deadline_remaining_ms() - m_step_.SupervisorElapsedMs();
       deadline_time = now + absl::Milliseconds(remaining_ms);
       m_deadline_steady_end_ = SteadyMsAfter(steady_now_ms, remaining_ms);
     } else if (step.has_deadline_time() &&

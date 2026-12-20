@@ -2941,6 +2941,54 @@ TEST(CtldStepClockSkewTest,
         /*node_drain_reason=*/{}, /*monotonic_elapsed_ms=*/25000);
     EXPECT_EQ(daemon.step->EndTime(), absl::FromUnixSeconds(1700000025));
   }
+
+  // 4. Live controller timestamp within 2s of exact_start + monotonic_elapsed
+  // preserves the controller completion second (no 1s early truncation on
+  // sub-second start_time / dispatch RTT), while a 40s-delayed report anchors
+  // on exact_start + monotonic_elapsed.
+  {
+    const absl::Time exact_start =
+        absl::FromUnixSeconds(1700000011) + absl::Milliseconds(950);
+    {
+      Ctld::JobInCtld job;
+      job.SetJobId(92);
+      job.SetStartTime(exact_start);
+      auto step = MakePrimaryStep(&job, {"node-a"});
+      step->SetStartTime(exact_start);
+      step->SetStatus(crane::grpc::Completing);
+      step->SetConfiguringNodes({});
+      step->SetRunningNodes({"node-a"});
+      Ctld::StepStatusChangeContext ctx;
+
+      google::protobuf::Timestamp live_ctld_ts;
+      live_ctld_ts.set_seconds(1700000015);
+      live_ctld_ts.set_nanos(50'000'000);
+      step->StepStatusChange(crane::grpc::Deadline,
+                             ExitCode::EC_REACHED_DEADLINE, "deadline",
+                             "node-a", live_ctld_ts, &ctx, std::nullopt, false,
+                             false, false, {}, /*monotonic_elapsed_ms=*/3020);
+      EXPECT_EQ(step->EndTime(), absl::FromUnixSeconds(1700000015));
+    }
+    {
+      Ctld::JobInCtld job;
+      job.SetJobId(93);
+      job.SetStartTime(exact_start);
+      auto step = MakePrimaryStep(&job, {"node-a"});
+      step->SetStartTime(exact_start);
+      step->SetStatus(crane::grpc::Completing);
+      step->SetConfiguringNodes({});
+      step->SetRunningNodes({"node-a"});
+      Ctld::StepStatusChangeContext ctx;
+
+      // 40s delayed report must NOT inflate end_time to 1700000055.
+      step->StepStatusChange(crane::grpc::Deadline,
+                             ExitCode::EC_REACHED_DEADLINE, "deadline",
+                             "node-a", TimestampAt(1700000055), &ctx,
+                             std::nullopt, false, false, false, {},
+                             /*monotonic_elapsed_ms=*/3100);
+      EXPECT_EQ(step->EndTime(), absl::FromUnixSeconds(1700000015));
+    }
+  }
 }
 
 TEST(CtldStepClockSkewTest,
@@ -2999,4 +3047,7 @@ TEST(CtldStepClockSkewTest,
                         /*always_warn=*/false, t0);
   EXPECT_EQ(obs.event, ClockSkewEvent::kWarn);
   EXPECT_EQ(obs.skew_sec, std::numeric_limits<int64_t>::max());
+  EXPECT_TRUE(tracker.IsSkewed("cn02"));
+  tracker.RemoveNode("cn02");
+  EXPECT_FALSE(tracker.IsSkewed("cn02"));
 }

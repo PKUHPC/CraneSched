@@ -2969,13 +2969,19 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
         if (!node_deadline_time && resync) {
           node_deadline_time = absl::ToUnixSeconds(new_deadline);
         }
+        // Only include a relative remaining duration when its corresponding
+        // constraint is actually being updated/resynced, so a time-limit-only
+        // edit cannot overwrite a newer concurrent deadline edit (and vice
+        // versa).
         std::optional<absl::Time> tl_end;
-        if (target->StartTime() > absl::UnixEpoch()) {
+        if (node_time_limit_seconds.has_value() &&
+            target->StartTime() > absl::UnixEpoch()) {
           tl_end = target->StartTime() + new_time_limit + suspended_duration;
         }
         std::optional<absl::Time> deadline_end;
-        if (new_deadline != absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
-          deadline_end = new_deadline;
+        if (node_deadline_time.has_value() &&
+            *node_deadline_time != kJobMaxTimeStampSec) {
+          deadline_end = absl::FromUnixSeconds(*node_deadline_time);
         }
         running_jobs_craneds.push_back(
             {.job_id = target->JobId(),
@@ -3773,20 +3779,23 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
 
     bool timelimit_update_failed = false;
     CraneErrCode timelimit_failure_code = CraneErrCode::SUCCESS;
-    const absl::Time resume_sync_now = absl::Now();
-    const std::optional<int64_t> resumed_tl_remaining_ms =
-        resumed_tl_end > absl::UnixEpoch()
-            ? std::optional<int64_t>(
-                  absl::ToInt64Milliseconds(resumed_tl_end - resume_sync_now))
-            : std::nullopt;
-    const std::optional<int64_t> resumed_deadline_remaining_ms =
-        resumed_deadline.has_value()
-            ? std::optional<int64_t>(absl::ToInt64Milliseconds(
-                  *resumed_deadline - resume_sync_now))
-            : std::nullopt;
     for (const CranedId& craned_id : executing_nodes) {
       auto stub = g_craned_keeper->GetCranedStub(craned_id);
       if (stub && !stub->Invalid()) {
+        // Compute fresh relative remaining durations right before each node
+        // RPC so latency from preceding nodes does not inflate subsequent
+        // nodes' timer budgets.
+        const absl::Time resume_sync_now = absl::Now();
+        const std::optional<int64_t> resumed_tl_remaining_ms =
+            resumed_tl_end > absl::UnixEpoch()
+                ? std::optional<int64_t>(absl::ToInt64Milliseconds(
+                      resumed_tl_end - resume_sync_now))
+                : std::nullopt;
+        const std::optional<int64_t> resumed_deadline_remaining_ms =
+            resumed_deadline.has_value()
+                ? std::optional<int64_t>(absl::ToInt64Milliseconds(
+                      *resumed_deadline - resume_sync_now))
+                : std::nullopt;
         CraneErrCode err = stub->ChangeJobTimeConstraint(
             job_id, new_time_limit_secs, new_deadline_secs,
             resumed_tl_remaining_ms, resumed_deadline_remaining_ms);

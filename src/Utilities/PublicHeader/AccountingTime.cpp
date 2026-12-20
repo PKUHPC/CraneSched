@@ -79,8 +79,23 @@ ClockSkewObservation NodeClockSkewTracker::Observe(
       skew_sec <= resolve_threshold_sec && skew_sec >= -resolve_threshold_sec;
 
   std::lock_guard lock(mu_);
+  // Prune stale entries for retired/deleted nodes so dynamic clusters do not
+  // accumulate historical node state indefinitely.
+  constexpr auto kStaleRetention = std::chrono::hours(1);
+  if (states_.size() >= 64) {
+    for (auto it = states_.begin(); it != states_.end();) {
+      if (it->first != node_id &&
+          (steady_now - it->second.last_seen) >= kStaleRetention) {
+        it = states_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   if (is_skewed) {
     auto& state = states_[node_id];
+    state.last_seen = steady_now;
     const bool interval_elapsed =
         !state.has_warned || (steady_now - state.last_warn) >= warn_interval_;
     const bool should_warn = always_warn_if_skewed || interval_elapsed;
@@ -99,6 +114,7 @@ ClockSkewObservation NodeClockSkewTracker::Observe(
   }
 
   auto& state = it->second;
+  state.last_seen = steady_now;
   if (state.skewed && is_resolved) {
     state.skewed = false;
     return {.event = ClockSkewEvent::kResolved, .skew_sec = skew_sec};
@@ -108,6 +124,17 @@ ClockSkewObservation NodeClockSkewTracker::Observe(
     states_.erase(it);
   }
   return {.event = ClockSkewEvent::kNone, .skew_sec = skew_sec};
+}
+
+bool NodeClockSkewTracker::IsSkewed(const std::string& node_id) const {
+  std::lock_guard lock(mu_);
+  const auto it = states_.find(node_id);
+  return it != states_.end() && it->second.skewed;
+}
+
+void NodeClockSkewTracker::RemoveNode(const std::string& node_id) {
+  std::lock_guard lock(mu_);
+  states_.erase(node_id);
 }
 
 }  // namespace util::accounting

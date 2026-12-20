@@ -279,11 +279,14 @@ class StepInstance {
 
   // OOM monitoring methods
   void InitOomMonitor();
-  int64_t MonotonicElapsedMs() const {
+  int64_t SupervisorElapsedMs() const {
     return std::max<int64_t>(
         0, std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now() - m_steady_start_time_)
                .count());
+  }
+  int64_t MonotonicElapsedMs() const {
+    return m_pre_supervisor_elapsed_ms_ + SupervisorElapsedMs();
   }
   void RecordTaskResult(StepStatus new_status, uint32_t exit_code,
                         std::optional<std::string> reason,
@@ -304,6 +307,8 @@ class StepInstance {
   bool m_has_explicit_termination_{false};
   std::string m_task_oom_reason_;
   std::atomic<StepStatus> m_status_{StepStatus::Configuring};
+  int64_t m_pre_supervisor_elapsed_ms_{
+      std::max<int64_t>(0, g_config.PreSupervisorElapsedMs)};
   std::chrono::steady_clock::time_point m_steady_start_time_{
       std::chrono::steady_clock::now()};
   crane::grpc::StepToD m_step_to_supv_;

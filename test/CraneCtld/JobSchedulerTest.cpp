@@ -2360,16 +2360,22 @@ TEST_F(RunningDeadlineUpdateTest,
   const auto requests = fake_craned_.Requests();
   ASSERT_EQ(requests.size(), 3U);
   EXPECT_FALSE(requests[0].has_time_limit_seconds());
+  EXPECT_FALSE(requests[0].has_time_limit_remaining_ms());
   ASSERT_TRUE(requests[0].has_deadline_time());
   EXPECT_EQ(requests[0].deadline_time(), new_deadline_sec);
+  EXPECT_TRUE(requests[0].has_deadline_remaining_ms());
 
   EXPECT_FALSE(requests[1].has_time_limit_seconds());
+  EXPECT_FALSE(requests[1].has_time_limit_remaining_ms());
   ASSERT_TRUE(requests[1].has_deadline_time());
   EXPECT_EQ(requests[1].deadline_time(), extended_deadline_sec);
+  EXPECT_TRUE(requests[1].has_deadline_remaining_ms());
 
   ASSERT_TRUE(requests[2].has_time_limit_seconds());
   EXPECT_EQ(requests[2].time_limit_seconds(), 60);
+  EXPECT_TRUE(requests[2].has_time_limit_remaining_ms());
   EXPECT_FALSE(requests[2].has_deadline_time());
+  EXPECT_FALSE(requests[2].has_deadline_remaining_ms());
 }
 
 TEST_F(RunningDeadlineUpdateTest,
@@ -2671,16 +2677,16 @@ TEST_F(RunningDeadlineUpdateTest,
   EXPECT_FALSE(requests[1].has_time_limit_seconds());
   ASSERT_TRUE(requests[1].has_deadline_time());
   EXPECT_EQ(requests[1].deadline_time(), absl::ToUnixSeconds(start) + 55);
-  // Both updates carry controller-relative remaining durations so compute nodes
-  // with skewed wall clocks never subtract controller timestamps from local
-  // wall clocks.
+  // Resynced update carries both relative remaining durations; subsequent
+  // deadline-only edit omits time_limit_remaining_ms so it cannot overwrite a
+  // concurrent time-limit edit.
   ASSERT_TRUE(requests[0].has_time_limit_remaining_ms());
   ASSERT_TRUE(requests[0].has_deadline_remaining_ms());
   EXPECT_GT(requests[0].time_limit_remaining_ms(),
             requests[0].deadline_remaining_ms());
-  ASSERT_TRUE(requests[1].has_time_limit_remaining_ms());
+  EXPECT_FALSE(requests[1].has_time_limit_remaining_ms());
   ASSERT_TRUE(requests[1].has_deadline_remaining_ms());
-  EXPECT_GT(requests[1].time_limit_remaining_ms(),
-            requests[1].deadline_remaining_ms());
+  EXPECT_GT(requests[1].deadline_remaining_ms(),
+            requests[0].deadline_remaining_ms());
 }
 }  // namespace Ctld

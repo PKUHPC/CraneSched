@@ -320,13 +320,26 @@ bool StepInCtld::StepOnNodeFinish(const CranedId& node,
       return false;
   }
 
-  absl::Time resolved_end;
+  const absl::Time ctld_ts = absl::FromUnixSeconds(timestamp.seconds()) +
+                             absl::Nanoseconds(timestamp.nanos());
+  absl::Time resolved_end = ctld_ts;
   if (!is_synthetic && monotonic_elapsed_ms.has_value() &&
       *monotonic_elapsed_ms >= 0 && m_start_time_ > absl::UnixEpoch()) {
-    resolved_end = m_start_time_ + absl::Milliseconds(*monotonic_elapsed_ms);
-  } else {
-    resolved_end = absl::FromUnixSeconds(timestamp.seconds()) +
-                   absl::Nanoseconds(timestamp.nanos());
+    const absl::Time base_start = m_start_time_exact_ > absl::UnixEpoch()
+                                      ? m_start_time_exact_
+                                      : m_start_time_;
+    const absl::Time mono_end =
+        base_start + absl::Milliseconds(*monotonic_elapsed_ms);
+    // When the live controller-domain receipt timestamp is within normal
+    // dispatch + RPC RTT of mono_end, prefer ctld_ts so whole-second
+    // normalization cannot round a deadline/timeout completion down by 1s.
+    // Otherwise (delayed delivery after outage/epilog or skewed wall clock),
+    // anchor on base_start + monotonic_elapsed_ms.
+    if (ctld_ts >= mono_end && (ctld_ts - mono_end) <= absl::Seconds(2)) {
+      resolved_end = ctld_ts;
+    } else {
+      resolved_end = mono_end;
+    }
   }
   const int64_t seconds =
       ToUnixSeconds(util::accounting::Normalize(resolved_end));
@@ -357,6 +370,8 @@ void StepInCtld::SetSubmitTime(absl::Time submit_time) {
       ToUnixSeconds(submit_time));
 }
 void StepInCtld::SetStartTime(absl::Time start_time) {
+  m_start_time_exact_ =
+      start_time > absl::UnixEpoch() ? start_time : absl::UnixEpoch();
   m_start_time_ = util::accounting::Normalize(start_time);
   this->m_runtime_attr_.mutable_start_time()->set_seconds(
       ToUnixSeconds(m_start_time_));

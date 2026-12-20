@@ -58,6 +58,9 @@ class NodeClockSkewTracker {
       std::chrono::steady_clock::time_point steady_now =
           std::chrono::steady_clock::now());
 
+  bool IsSkewed(const std::string& node_id) const;
+  void RemoveNode(const std::string& node_id);
+
   int64_t WarnThresholdSec() const { return warn_threshold_sec_; }
 
  private:
@@ -65,11 +68,12 @@ class NodeClockSkewTracker {
     bool skewed{false};
     bool has_warned{false};
     std::chrono::steady_clock::time_point last_warn{};
+    std::chrono::steady_clock::time_point last_seen{};
   };
 
   int64_t warn_threshold_sec_;
   std::chrono::seconds warn_interval_;
-  std::mutex mu_;
+  mutable std::mutex mu_;
   std::unordered_map<std::string, NodeState> states_;
 };
 

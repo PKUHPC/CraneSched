@@ -186,13 +186,24 @@ grpc::Status CtldForInternalServiceImpl::StepStatusChange(
       request->monotonic_elapsed_ms() >= 0) {
     monotonic_elapsed_ms = request->monotonic_elapsed_ms();
   }
-  // Always stamp fallback wall-clock timestamps in CraneCtld's clock domain so
-  // compute-node clock skew never corrupts job/step elapsed accounting.
+  // Prefer CraneCtld's own wall-clock domain when monotonic_elapsed_ms is
+  // available or the reporting node has detected/plausible clock skew. For
+  // synchronized legacy nodes that omit monotonic_elapsed_ms, preserve the
+  // event timestamp so retried deliveries do not inflate end_time.
   const auto ctld_now = google::protobuf::util::TimeUtil::GetCurrentTime();
+  google::protobuf::Timestamp effective_ts = ctld_now;
+  if (!monotonic_elapsed_ms.has_value() && request->has_timestamp() &&
+      request->timestamp().seconds() > 0 &&
+      !m_clock_skew_tracker_.IsSkewed(request->craned_id()) &&
+      request->timestamp().seconds() <=
+          ctld_now.seconds() +
+              util::accounting::kNodeClockSkewWarnThresholdSec) {
+    effective_ts = request->timestamp();
+  }
   g_job_scheduler->StepStatusChangeAsync(
       request->job_id(), request->step_id(), request->craned_id(),
-      request->new_status(), request->exit_code(), request->reason(), ctld_now,
-      final_status, request->mpi_failure(),
+      request->new_status(), request->exit_code(), request->reason(),
+      effective_ts, final_status, request->mpi_failure(),
       /*clamp_to_expected_end=*/false, request->node_launch_fault(),
       request->node_drain_reason(), monotonic_elapsed_ms);
   response->set_ok(true);

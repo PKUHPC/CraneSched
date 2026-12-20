@@ -1372,6 +1372,15 @@ TEST_F(SuspendTimerTest,
     g_config.StepSpec.clear_deadline_time();
     manager_ = std::make_unique<TaskManager>();
     ObservedTermination obs;
+    struct ManagerGuard {
+      std::unique_ptr<TaskManager>& mgr;
+      ~ManagerGuard() {
+        if (mgr) {
+          mgr->Shutdown();
+          mgr.reset();
+        }
+      }
+    } stop_manager{manager_};
     Step().AddTaskInstance(0, std::make_unique<RecordingTask>(&Step(), &obs));
     Step().GotNewStatus(StepStatus::Starting);
     Step().GotNewStatus(StepStatus::Running);
@@ -1426,6 +1435,15 @@ TEST_F(SuspendTimerTest,
     g_config.StepSpec.clear_deadline_time();
     manager_ = std::make_unique<TaskManager>();
     ObservedTermination obs;
+    struct ManagerGuard {
+      std::unique_ptr<TaskManager>& mgr;
+      ~ManagerGuard() {
+        if (mgr) {
+          mgr->Shutdown();
+          mgr.reset();
+        }
+      }
+    } stop_manager{manager_};
     Step().AddTaskInstance(0, std::make_unique<RecordingTask>(&Step(), &obs));
     Step().GotNewStatus(StepStatus::Starting);
     Step().GotNewStatus(StepStatus::Running);
