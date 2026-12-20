@@ -99,6 +99,8 @@ struct Config {
     bool CgroupV2FastPath{true};
     std::string CgroupV2CleanupMode{"sync_rmdir"};
     uint64_t PidsMaxPerCpu{1024};
+    bool ConstrainSwapSpace{true};
+    double AllowedSwapSpace{0.0};
   };
   CranedConfig CranedConf;
   struct CranedListenConf {

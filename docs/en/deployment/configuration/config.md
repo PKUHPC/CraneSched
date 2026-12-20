@@ -238,6 +238,8 @@ Craned:
   CraneCtldTimeout: 5     # Timeout for cranectld connection
   KillWait: 30
   SupervisorCompletionTimeout: 30
+  ConstrainSwapSpace: true
+  AllowedSwapSpace: 0
 ```
 
 <a id="killwait"></a>
@@ -285,6 +287,15 @@ step processes, and failing to write `pids.max` fails job cgroup setup). Set to
 `0` to skip writing `pids.max` and leave it unconstrained (`max`). Restart
 Craned after changing this setting; existing running jobs keep the `pids.max`
 applied when their job cgroup was created.
+
+`Craned.ConstrainSwapSpace` (boolean, default `true`) controls whether job and
+step cgroups constrain swap space via `memory.swap.max` on cgroup v2 or
+`memory.memsw.limit_in_bytes` on cgroup v1. When `false`, swap is left
+unconstrained. `Craned.AllowedSwapSpace` (number in `0`–`100`, default `0`) sets
+the swap allowance as a percentage of the allocated RAM limit when
+`ConstrainSwapSpace` is `true` (`0` disallows swap beyond the RAM limit,
+matching cgroup v1 `memory.memsw.limit_in_bytes == memory.limit_in_bytes`).
+Restart Craned after changing either setting.
 
 ## Advanced Options
 

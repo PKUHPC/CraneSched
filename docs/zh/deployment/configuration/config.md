@@ -236,6 +236,8 @@ Craned:
   CraneCtldTimeout: 5     # cranectld 连接超时时间
   KillWait: 30
   SupervisorCompletionTimeout: 30
+  ConstrainSwapSpace: true
+  AllowedSwapSpace: 0
 ```
 
 <a id="killwait"></a>
@@ -269,6 +271,8 @@ Craned 和 csupervisor 必须使用同一版本部署，不支持新旧版本混
 `pids.max`（内部下限 `512` 用于为 `csupervisor` 与步骤进程保留基本余量；写入失败会阻断作业
 cgroup 创建）。设为 `0` 表示不写入限额，保持 `max`。修改后需重启 Craned；对新创建的作业
 生效，已有运行中作业保留创建时的 `pids.max`。
+
+`Craned.ConstrainSwapSpace`（布尔值，默认 `true`）控制是否在 cgroup 中限制 swap 使用量（cgroup v2 写 `memory.swap.max`，cgroup v1 写 `memory.memsw.limit_in_bytes`）；设为 `false` 时不限制 swap。`Craned.AllowedSwapSpace`（`0`–`100` 的数值，默认 `0`）在开启 `ConstrainSwapSpace` 时设置允许使用的 swap 占已分配内存上限的百分比（默认 `0` 表示不允许额外使用 swap，使 cgroup v1 与 v2 行为一致）。修改后需重启 Craned。
 
 ## 高级选项
 
