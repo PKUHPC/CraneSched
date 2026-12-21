@@ -125,7 +125,7 @@ func init() {
 	RootCmd.PersistentFlags().StringVarP(&FlagDebugLevel, "debug-level", "",
 		"info", "Available debug level: trace, debug, info")
 	RootCmd.Flags().Uint32VarP(&FlagNodes, NodesOptionStr, "N", 0, "Number of nodes requested")
-	RootCmd.Flags().Float64VarP(&FlagCpuPerTask, CpuPerTaskOptionStr, "c", 1, util.CPUsPerTaskUsage)
+	RootCmd.Flags().Float64VarP(&FlagCpuPerTask, CpuPerTaskOptionStr, "c", 1, "CPU cores per task (minimum 0.02)")
 	RootCmd.Flags().StringVar(&FlagGres, "gres", "", "Gres required per node, format: \"gpu:a100:1\" or \"gpu:1\"")
 	RootCmd.Flags().Uint32VarP(&FlagNtasks, NtasksOptionStr, "n", 0, "Total number of tasks")
 	RootCmd.Flags().Uint32Var(&FlagNtasksPerNode, NtasksPerNodeOptionStr, 0, "Maximum number of tasks per node (default: unlimited)")

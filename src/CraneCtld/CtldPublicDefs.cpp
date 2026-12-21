@@ -18,8 +18,6 @@
 
 #include "CtldPublicDefs.h"
 
-#include <cmath>
-
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
 #include "JobScheduler.h"

@@ -19,7 +19,6 @@
 package ccon
 
 import (
-	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"github.com/spf13/pflag"
 )
 
@@ -158,7 +157,7 @@ func (f *Flags) InitializeCraneFlags() {
 
 	f.flagSetCrane.StringVar(&f.Crane.Mem, "mem", "", "Maximum amount of real memory, support GB(G, g), MB(M, m), KB(K, k) and Bytes(B), default unit is MB")
 	f.flagSetCrane.StringVar(&f.Crane.Gres, "gres", "", "Gres required per node, format: \"gpu:a100:1\" or \"gpu:1\"")
-	f.flagSetCrane.Float64VarP(&f.Crane.CpusPerTask, "cpus-per-task", "c", 1, util.CPUsPerTaskUsage)
+	f.flagSetCrane.Float64VarP(&f.Crane.CpusPerTask, "cpus-per-task", "c", 1, "CPU cores per task (minimum 0.02)")
 
 	f.flagSetCrane.StringVarP(&f.Crane.Partition, "partition", "p", "", "Partition for job scheduling")
 	f.flagSetCrane.StringVarP(&f.Crane.Nodelist, "nodelist", "w", "", "Nodes to be allocated to the job (comma-separated list or hostlist expression)")

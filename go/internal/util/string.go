@@ -827,8 +827,6 @@ func CheckJobNameLength(name string) error {
 
 const minCPUsPerTask = 0.02
 
-var CPUsPerTaskUsage = fmt.Sprintf("CPU cores per task (minimum %g)", minCPUsPerTask)
-
 func checkCPUsPerTask(cpus *float64) error {
 	if cpus != nil && (math.IsNaN(*cpus) || math.IsInf(*cpus, 0) || *cpus < minCPUsPerTask) {
 		return fmt.Errorf("invalid --cpus-per-task. Expected a finite value of at least %g", minCPUsPerTask)
