@@ -1383,7 +1383,8 @@ class JobScheduler {
       google::protobuf::Timestamp timestamp,
       std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
       bool mpi_failure = false, bool clamp_to_expected_end = false,
-      bool node_launch_fault = false, std::string node_drain_reason = {});
+      bool node_launch_fault = false, std::string node_drain_reason = {},
+      bool supervisor_unexpected_exit = false);
 
   void StepCompletingAndStatusChangeAsync(
       job_id_t job_id, step_id_t step_id, const CranedId& craned_index,
@@ -1543,6 +1544,7 @@ class JobScheduler {
       std::unordered_map<job_id_t, std::unordered_set<step_id_t>> job_steps,
       crane::grpc::TerminateSource terminate_source =
           crane::grpc::TERMINATE_SOURCE_USER_CANCEL) {
+    std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
 
     std::vector<CommonStepInCtld*> steps;
@@ -1579,6 +1581,22 @@ class JobScheduler {
                                                       bool is_recovery = false);
   static CraneExpectedRich<void> CheckJobValidity(JobInCtld* job,
                                                   bool recovering = false);
+
+  struct StepRetryActions {
+    std::unordered_map<CranedId,
+                       std::unordered_map<job_id_t, std::set<step_id_t>>>
+        free_steps_by_craned;
+    std::unordered_map<CranedId,
+                       std::unordered_map<job_id_t, std::set<step_id_t>>>
+        terminate_steps_by_craned;
+    std::vector<
+        std::pair<std::function<void(StepInteractiveMeta::StepCancelArgs)>,
+                  StepInteractiveMeta::StepCancelArgs>>
+        interactive_cancels;
+  };
+  static bool StepNeedsPeriodicRetry(const StepInCtld* step);
+  static bool CollectStepRetryActions(JobInCtld* job, step_id_t step_id,
+                                      StepRetryActions* actions);
 
   static CraneExpected<void> HandleUnsetOptionalInStepToCtld(StepInCtld* step);
   static bool RecoverJobSteps(
@@ -1928,6 +1946,7 @@ class JobScheduler {
     bool clamp_to_expected_end{false};
     bool node_launch_fault{false};
     std::string node_drain_reason;
+    bool supervisor_unexpected_exit{false};
     std::optional<std::pair<crane::grpc::JobStatus, uint32_t>> ApplyTo(
         CommonStepInCtld& step, StepStatusChangeContext& context) const;
   };

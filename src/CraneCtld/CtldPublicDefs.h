@@ -748,6 +748,8 @@ struct StepInCtld {
   crane::grpc::JobStatus m_pending_final_status_{
       crane::grpc::JobStatus::Invalid};
   uint32_t m_pending_final_exit_code_{0u};
+  bool m_has_supervisor_unexpected_exit_{false};
+  bool m_cancel_requested_{false};
   crane::grpc::JobStatus m_status_{crane::grpc::JobStatus::Invalid};
   uint32_t m_exit_code_{};
 
@@ -839,6 +841,9 @@ struct StepInCtld {
   void StepOnNodeCompleting(const CranedId& node);
   bool AllNodesCompleting() const;
   bool HasCompletingNodes() const { return !m_completing_nodes_.empty(); }
+  bool IsNodeCompleting(const CranedId& node) const {
+    return m_completing_nodes_.contains(node);
+  }
 
   void SetSubmitTime(absl::Time submit_time);
   absl::Time SubmitTime() const { return m_submit_time_; }
@@ -860,6 +865,16 @@ struct StepInCtld {
   uint32_t PendingFinalExitCode() const { return m_pending_final_exit_code_; }
   bool SetPendingFinalResultIfUnset(crane::grpc::JobStatus status,
                                     uint32_t exit_code);
+  bool SetPendingFinalResultForSupervisorUnexpectedExit(
+      crane::grpc::JobStatus status, uint32_t exit_code, bool cancel_requested);
+  bool HasSupervisorUnexpectedExit() const {
+    return m_has_supervisor_unexpected_exit_;
+  }
+  void SetCancelRequested(bool val) {
+    m_cancel_requested_ = val;
+    m_runtime_attr_.set_cancel_requested(val);
+  }
+  bool CancelRequested() const { return m_cancel_requested_; }
   void SetStatus(crane::grpc::JobStatus new_status);
   crane::grpc::JobStatus Status() const { return m_status_; }
 
@@ -922,8 +937,13 @@ struct DaemonStepInCtld : StepInCtld {
                    const google::protobuf::Timestamp& timestamp,
                    StepStatusChangeContext* context, bool is_synthetic = false,
                    bool node_launch_fault = false,
-                   const std::string& node_drain_reason = {});
-  void RequestCleanupFromPrimaryFinish(StepStatusChangeContext* context);
+                   const std::string& node_drain_reason = {},
+                   bool supervisor_unexpected_exit = false);
+  void RequestCleanupFromPrimaryFinish(
+      StepStatusChangeContext* context,
+      const google::protobuf::Timestamp* timestamp = nullptr);
+  std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
+  UnexpectedExitFailureResult() const;
 
   void RecoverFromDb(const JobInCtld& job,
                      const crane::grpc::StepInEmbeddedDb& step_in_db) override;
@@ -959,6 +979,10 @@ struct CommonStepInCtld : StepInCtld {
 
   void InitPrimaryStepFromJob(JobInCtld& job);
   bool IsPrimaryStep() const noexcept;
+  std::pair<crane::grpc::JobStatus, uint32_t> ResolveInteractiveFinalResult()
+      const;
+  std::optional<StepInteractiveMeta::StepCancelArgs>
+  TakeInteractiveDaemonFailureCancelArgs();
   void SetFieldsByStepToCtld(const crane::grpc::StepToCtld& step_to_ctld);
   [[nodiscard]] crane::grpc::StepToD GetStepToD(
       const CranedId& craned_id) const override;
@@ -970,8 +994,8 @@ struct CommonStepInCtld : StepInCtld {
       StepStatusChangeContext* context,
       std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
       bool mpi_failure = false, bool is_synthetic = false,
-      bool node_launch_fault = false,
-      const std::string& node_drain_reason = {});
+      bool node_launch_fault = false, const std::string& node_drain_reason = {},
+      bool supervisor_unexpected_exit = false);
   void RecoverFromDb(const JobInCtld& job,
                      const crane::grpc::StepInEmbeddedDb& step_in_db) override;
   void SetFieldsOfStepInfo(
@@ -1275,6 +1299,8 @@ struct JobInCtld {
   void SetPrimaryStepExitCode(uint32_t val);
   uint32_t PrimaryStepExitCode() const { return primary_exit_code; }
 
+  std::pair<crane::grpc::JobStatus, uint32_t> ResolveFinalJobResult() const;
+
   void SetExitCode(uint32_t val);
   uint32_t ExitCode() const { return exit_code; }
 
@@ -1322,7 +1348,10 @@ struct JobInCtld {
   std::string_view HoldReason() const;
   bool const& Held() const { return held; }
 
-  void SetCancelRequested(bool val) { cancel_requested = val; }
+  void SetCancelRequested(bool val) {
+    cancel_requested = val;
+    runtime_attr.set_cancel_requested(val);
+  }
   bool CancelRequested() const { return cancel_requested; }
 
   void SetRequeueRequested(bool val) {
@@ -1384,8 +1413,12 @@ struct JobInCtld {
   // unfinished cleanup work. Caller must hold the running-job lock.
   std::optional<std::unordered_set<CranedId>> AllocationCleanupNodes() const;
 
+  bool HasActiveNonDaemonSteps() const {
+    return m_primary_step_ != nullptr || !m_steps_.empty();
+  }
+
   bool AllStepsFinished() const {
-    return m_steps_.empty() && !m_primary_step_ &&
+    return !HasActiveNonDaemonSteps() &&
            (!m_daemon_step_ || IsFinishedStepStatus(m_daemon_step_->Status()));
   }
 

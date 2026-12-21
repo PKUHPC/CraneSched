@@ -130,7 +130,7 @@ bool CheckSupervisorCompletion_(CompletingStepState& state,
   const step_id_t step_id = step->step_id;
   const auto timeout =
       std::chrono::seconds{g_config.CranedConf.SupervisorCompletionTimeoutSec};
-  if (kill(step->supv_pid, 0) == 0) {
+  if (step->supv_pid > 0 && kill(step->supv_pid, 0) == 0) {
     if (!state.sigkill_sent && now - state.completion_started_at >= timeout) {
       CRANE_WARN(
           "[Step #{}.{}] Supervisor is still running after {} seconds of "
@@ -263,14 +263,30 @@ void ThawFrozenJobWithPendingSigkill_(JobInD& job) {
   }
 }
 
+std::string FormatSignalName_(int signal) {
+  static constexpr std::pair<int, const char*> kSignalNames[] = {
+      {SIGHUP, "SIGHUP"},   {SIGINT, "SIGINT"},   {SIGQUIT, "SIGQUIT"},
+      {SIGILL, "SIGILL"},   {SIGTRAP, "SIGTRAP"}, {SIGABRT, "SIGABRT"},
+      {SIGBUS, "SIGBUS"},   {SIGFPE, "SIGFPE"},   {SIGKILL, "SIGKILL"},
+      {SIGSEGV, "SIGSEGV"}, {SIGPIPE, "SIGPIPE"}, {SIGALRM, "SIGALRM"},
+      {SIGTERM, "SIGTERM"}, {SIGSYS, "SIGSYS"},   {SIGXCPU, "SIGXCPU"},
+      {SIGXFSZ, "SIGXFSZ"},
+  };
+  for (const auto& [num, name] : kSignalNames) {
+    if (num == signal) return name;
+  }
+  return fmt::format("SIG{}", signal);
+}
+
 std::optional<std::pair<uint32_t, std::string>>
 BuildUnexpectedSupervisorExitInfo_(pid_t pid, int status) {
   if (WIFSIGNALED(status)) {
     int signal = WTERMSIG(status);
     return std::make_pair(
         static_cast<uint32_t>(ExitCode::kTerminationSignalBase + signal),
-        fmt::format("Supervisor pid {} exited unexpectedly due to signal {}.",
-                    pid, signal));
+        fmt::format(
+            "Supervisor pid {} exited unexpectedly due to signal {} ({}).", pid,
+            signal, FormatSignalName_(signal)));
   }
 
   if (WIFEXITED(status)) {
@@ -1098,41 +1114,107 @@ void JobManager::RecordUnexpectedSupervisorExit_(pid_t pid, int status) {
     return;
   }
 
+  auto try_record = [&](job_id_t job_id, step_id_t step_id,
+                        StepInstance* step) -> bool {
+    if (step == nullptr || step->supv_pid != pid) return false;
+    // Clear the reaped PID immediately so a recycled PID for a later step
+    // cannot collide with this finished step.
+    step->supv_pid = 0;
+
+    if (step->err_before_supv_start ||
+        step->pending_terminal_status.has_value() ||
+        IsFinishedStepStatus(step->status)) {
+      CRANE_TRACE(
+          "[Step #{}.{}] Supervisor pid {} exited after step reached status "
+          "{} (has_pending_terminal={}), ignoring.",
+          job_id, step_id, pid, step->status,
+          step->pending_terminal_status.has_value());
+      return true;
+    }
+
+    {
+      absl::MutexLock unexpected_lock(&m_unexpected_supervisor_exit_mtx_);
+      m_unexpected_supervisor_exit_map_[{job_id, step_id}] = {
+          .exit_code = exit_info->first,
+          .reason = exit_info->second,
+          .retry_count = 0};
+    }
+
+    CRANE_WARN(
+        "[Step #{}.{}] {} (exit_code={}); waiting briefly for an in-flight "
+        "final status update before forcing Failed.",
+        job_id, step_id, exit_info->second, exit_info->first);
+    return true;
+  };
+
+  {
+    absl::MutexLock lk(&m_free_job_step_mtx_);
+    for (const auto& [step_key, state] : m_completing_step_retry_map_) {
+      if (try_record(step_key.first, step_key.second, state.step)) return;
+    }
+  }
+
   auto job_map_ptr = m_job_map_.GetMapSharedPtr();
   for (auto& [job_id, job] : *job_map_ptr) {
     auto* job_ptr = job.RawPtr();
     absl::MutexLock step_lock(job_ptr->step_map_mtx.get());
     for (const auto& [step_id, step] : job_ptr->step_map) {
-      if (step == nullptr || step->supv_pid != pid) continue;
-
-      if (step->err_before_supv_start ||
-          step->status == StepStatus::Completing ||
-          IsFinishedStepStatus(step->status)) {
-        CRANE_TRACE(
-            "[Step #{}.{}] Supervisor pid {} exited after step reached status "
-            "{}, ignoring.",
-            job_id, step_id, pid, step->status);
-        return;
-      }
-
-      {
-        absl::MutexLock unexpected_lock(&m_unexpected_supervisor_exit_mtx_);
-        m_unexpected_supervisor_exit_map_[{job_id, step_id}] = {
-            .exit_code = exit_info->first,
-            .reason = exit_info->second,
-            .retry_count = 0};
-      }
-
-      CRANE_WARN(
-          "[Step #{}.{}] Supervisor pid {} exited unexpectedly; waiting "
-          "briefly for an in-flight final status update before forcing "
-          "Failed.",
-          job_id, step_id, pid);
-      return;
+      if (try_record(job_id, step_id, step.get())) return;
     }
   }
 
   CRANE_TRACE("Child pid {} exited but is not a tracked supervisor.", pid);
+}
+
+std::optional<JobManager::UnexpectedSupervisorExitInfo>
+JobManager::TakeUnexpectedSupervisorExit_(job_id_t job_id, step_id_t step_id,
+                                          bool non_zero_only) {
+  absl::MutexLock unexpected_lock(&m_unexpected_supervisor_exit_mtx_);
+  auto it = m_unexpected_supervisor_exit_map_.find({job_id, step_id});
+  if (it == m_unexpected_supervisor_exit_map_.end()) return std::nullopt;
+  if (non_zero_only && it->second.exit_code == 0) return std::nullopt;
+  auto info = std::move(it->second);
+  m_unexpected_supervisor_exit_map_.erase(it);
+  return info;
+}
+
+std::optional<JobManager::UnexpectedSupervisorExitInfo>
+JobManager::TryConsumeUnexpectedSupervisorExitForStep_(job_id_t job_id,
+                                                       step_id_t step_id,
+                                                       StepInstance* step,
+                                                       bool non_zero_only) {
+  if (auto recorded =
+          TakeUnexpectedSupervisorExit_(job_id, step_id, non_zero_only);
+      recorded.has_value()) {
+    return recorded;
+  }
+  if (step == nullptr || step->supv_pid <= 0) return std::nullopt;
+  const pid_t supv_pid = step->supv_pid;
+
+  int wait_status = 0;
+  pid_t reaped = 0;
+  {
+    std::unique_lock<std::mutex> reap_lock(m_fork_reap_mu_);
+    do {
+      reaped = waitpid(supv_pid, &wait_status, WNOHANG);
+    } while (reaped < 0 && errno == EINTR);
+  }
+  if (reaped != supv_pid) return std::nullopt;
+  step->supv_pid = 0;
+
+  auto exit_info = BuildUnexpectedSupervisorExitInfo_(supv_pid, wait_status);
+  if (!exit_info.has_value()) return std::nullopt;
+  if (non_zero_only && exit_info->first == 0) {
+    absl::MutexLock unexpected_lock(&m_unexpected_supervisor_exit_mtx_);
+    m_unexpected_supervisor_exit_map_[{job_id, step_id}] = {
+        .exit_code = exit_info->first,
+        .reason = exit_info->second,
+        .retry_count = 0};
+    return std::nullopt;
+  }
+  return UnexpectedSupervisorExitInfo{.exit_code = exit_info->first,
+                                      .reason = std::move(exit_info->second),
+                                      .retry_count = 0};
 }
 
 void JobManager::HandleUnexpectedSupervisorExits_() {
@@ -1168,6 +1250,38 @@ void JobManager::HandleUnexpectedSupervisorExits_() {
 
   for (const auto& entry : pending) {
     const auto& [job_id, step_id] = entry.key;
+
+    bool handled_in_completing_map = false;
+    {
+      absl::MutexLock lk(&m_free_job_step_mtx_);
+      if (auto completing_it = m_completing_step_retry_map_.find(entry.key);
+          completing_it != m_completing_step_retry_map_.end()) {
+        handled_in_completing_map = true;
+        auto* step = completing_it->second.step;
+        if (step == nullptr || step->pending_terminal_status.has_value() ||
+            step->silent_cleanup) {
+          resolved_keys.emplace_back(entry.key);
+        } else if (entry.retry_count + 1 <
+                   kUnexpectedSupervisorExitGraceRetryCount) {
+          retry_keys.emplace_back(entry.key);
+        } else {
+          CRANE_WARN(
+              "[Step #{}.{}] Supervisor exited during cleanup without "
+              "reporting a final status (exit_code={}, reason={}). Preserving "
+              "Failed status.",
+              job_id, step_id, entry.exit_code, entry.reason);
+          step->pending_terminal_status = StepInstance::PendingTerminalStatus{
+              .final_status = StepStatus::Failed,
+              .exit_code = entry.exit_code,
+              .reason = entry.reason,
+              .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime(),
+              .supervisor_unexpected_exit = true};
+          resolved_keys.emplace_back(entry.key);
+        }
+      }
+    }
+    if (handled_in_completing_map) continue;
+
     auto job_ptr = m_job_map_.GetValueExclusivePtr(job_id);
     if (!job_ptr) {
       resolved_keys.emplace_back(entry.key);
@@ -1182,7 +1296,7 @@ void JobManager::HandleUnexpectedSupervisorExits_() {
         resolved = true;
       } else {
         auto* step = step_it->second.get();
-        resolved = step->status == StepStatus::Completing ||
+        resolved = step->pending_terminal_status.has_value() ||
                    IsFinishedStepStatus(step->status);
       }
     }
@@ -1219,11 +1333,14 @@ void JobManager::HandleUnexpectedSupervisorExits_() {
   for (auto& failure : failures) {
     CRANE_WARN(
         "[Step #{}.{}] Supervisor exited without reporting a final step "
-        "status. Marking step Failed.",
-        failure.job_id, failure.step_id);
+        "status (exit_code={}, reason={}). Marking step Failed.",
+        failure.job_id, failure.step_id, failure.exit_code, failure.reason);
     SendCompletingAndTerminal_(failure.job_id, failure.step_id,
                                StepStatus::Failed, failure.exit_code,
-                               std::move(failure.reason));
+                               std::move(failure.reason),
+                               /*node_launch_fault=*/false,
+                               /*node_drain_reason=*/{},
+                               /*supervisor_unexpected_exit=*/true);
   }
 }
 
@@ -1283,7 +1400,8 @@ bool JobManager::EvCheckSupervisorRunning_() {
               .reason = pt.reason,
               .timestamp = pt.timestamp,
               .node_launch_fault = pt.node_launch_fault,
-              .node_drain_reason = pt.node_drain_reason};
+              .node_drain_reason = pt.node_drain_reason,
+              .supervisor_unexpected_exit = pt.supervisor_unexpected_exit};
         }
         daemon_cleanup_requests.emplace_back(
             DaemonCleanupRequest{.job_id = step->job_id,
@@ -1841,15 +1959,16 @@ void JobManager::FreeStepAllocation_(
       auto& pt = terminal_status.value();
       CRANE_TRACE("[Step #{}.{}] Sending terminal status {} after cleanup.",
                   job_id, step_id, pt.final_status);
-      g_ctld_client->StepStatusChangeAsync(
-          StepStatusChangeQueueElem{.job_id = job_id,
-                                    .step_id = step_id,
-                                    .new_status = pt.final_status,
-                                    .exit_code = pt.exit_code,
-                                    .reason = pt.reason,
-                                    .timestamp = pt.timestamp,
-                                    .node_launch_fault = pt.node_launch_fault,
-                                    .node_drain_reason = pt.node_drain_reason});
+      g_ctld_client->StepStatusChangeAsync(StepStatusChangeQueueElem{
+          .job_id = job_id,
+          .step_id = step_id,
+          .new_status = pt.final_status,
+          .exit_code = pt.exit_code,
+          .reason = pt.reason,
+          .timestamp = pt.timestamp,
+          .node_launch_fault = pt.node_launch_fault,
+          .node_drain_reason = pt.node_drain_reason,
+          .supervisor_unexpected_exit = pt.supervisor_unexpected_exit});
     }
     ResolveStepCleanupWaiters_(StepKey{job_id, step_id}, CraneErrCode::SUCCESS);
   }
@@ -2117,7 +2236,9 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
           .reason = status_change.reason.value_or(""),
           .timestamp = status_change.timestamp,
           .node_launch_fault = status_change.node_launch_fault,
-          .node_drain_reason = status_change.node_drain_reason};
+          .node_drain_reason = status_change.node_drain_reason,
+          .supervisor_unexpected_exit =
+              status_change.supervisor_unexpected_exit};
     } else if (daemon_terminal) {
       pending_terminal = StepInstance::PendingTerminalStatus{
           .final_status = status_change.new_status,
@@ -2125,13 +2246,20 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
           .reason = status_change.reason.value_or(""),
           .timestamp = status_change.timestamp,
           .node_launch_fault = status_change.node_launch_fault,
-          .node_drain_reason = status_change.node_drain_reason};
+          .node_drain_reason = status_change.node_drain_reason,
+          .supervisor_unexpected_exit =
+              status_change.supervisor_unexpected_exit};
     }
 
     // Lambda to update step fields once we have the pointer.
     auto update_step = [&](StepInstance* step) {
       step->GotNewStatus(status_change.new_status);
-      if (pending_terminal) step->pending_terminal_status = *pending_terminal;
+      if (pending_terminal &&
+          (!step->pending_terminal_status.has_value() ||
+           pending_terminal->supervisor_unexpected_exit ||
+           !step->pending_terminal_status->supervisor_unexpected_exit)) {
+        step->pending_terminal_status = *pending_terminal;
+      }
       should_forward = !step->silent_cleanup &&
                        !(IsFinishedStepStatus(status_change.new_status) &&
                          step->pending_terminal_status.has_value());
@@ -2197,7 +2325,8 @@ void JobManager::ActivateStepStatusChangeAsync_(
     uint32_t exit_code, std::optional<std::string> reason,
     std::optional<crane::grpc::JobStatus> final_status,
     const google::protobuf::Timestamp& timestamp, bool mpi_failure,
-    bool node_launch_fault, std::string node_drain_reason) {
+    bool node_launch_fault, std::string node_drain_reason,
+    bool supervisor_unexpected_exit) {
   StepStatusChangeQueueElem status_change{
       .job_id = job_id,
       .step_id = step_id,
@@ -2207,7 +2336,8 @@ void JobManager::ActivateStepStatusChangeAsync_(
       .mpi_failure = mpi_failure,
       .timestamp = std::move(timestamp),
       .node_launch_fault = node_launch_fault,
-      .node_drain_reason = std::move(node_drain_reason)};
+      .node_drain_reason = std::move(node_drain_reason),
+      .supervisor_unexpected_exit = supervisor_unexpected_exit};
   if (reason.has_value()) status_change.reason = std::move(reason);
 
   m_step_status_change_queue_.enqueue(std::move(status_change));
@@ -2217,18 +2347,19 @@ void JobManager::ActivateStepStatusChangeAsync_(
 void JobManager::SendCompletingAndTerminal_(
     job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus terminal_status,
     uint32_t exit_code, std::string reason, bool node_launch_fault,
-    std::string node_drain_reason) {
+    std::string node_drain_reason, bool supervisor_unexpected_exit) {
   auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
   // Completing (drives AllNodesCompleting → FreeSteps)
   ActivateStepStatusChangeAsync_(job_id, step_id, StepStatus::Completing,
                                  exit_code, reason, terminal_status, now,
                                  /*mpi_failure=*/false, node_launch_fault,
-                                 node_drain_reason);
+                                 node_drain_reason, supervisor_unexpected_exit);
   // Terminal (drives AllNodesFinished → release/FreeJobs)
   ActivateStepStatusChangeAsync_(job_id, step_id, terminal_status, exit_code,
                                  std::move(reason), std::nullopt, now,
                                  /*mpi_failure=*/false, node_launch_fault,
-                                 std::move(node_drain_reason));
+                                 std::move(node_drain_reason),
+                                 supervisor_unexpected_exit);
 }
 
 /**
@@ -2608,8 +2739,50 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
 
       for (auto step_id : terminate_step_ids) {
         auto& step_instance = job_instance->step_map.at(step_id);
+        if (step_instance->pending_terminal_status.has_value() ||
+            step_instance->status == StepStatus::Completing ||
+            IsFinishedStepStatus(step_instance->status)) {
+          CRANE_DEBUG(
+              "[Step #{}.{}] Step is already {} (has_pending_terminal={}), "
+              "skipping terminate.",
+              elem.job_id, step_id, step_instance->status,
+              step_instance->pending_terminal_status.has_value());
+          continue;
+        }
         if (!step_instance->IsDaemonStep())
           step_instance->termination_started = true;
+        auto try_report_unexpected_exit = [&](const char* stage) -> bool {
+          auto unexpected = TryConsumeUnexpectedSupervisorExitForStep_(
+              elem.job_id, step_id, step_instance.get(),
+              /*non_zero_only=*/true);
+          if (!unexpected.has_value()) return false;
+          CRANE_WARN(
+              "[Step #{}.{}] {} (exit_code={}, reason={}). Reporting Failed.",
+              elem.job_id, step_id, stage, unexpected->exit_code,
+              unexpected->reason);
+          // Record pending_terminal_status immediately under step_map_mtx so
+          // duplicate TerminateStep entries in the same queue batch skip the
+          // dead stub without corrupting the Running -> Completing transition.
+          step_instance->pending_terminal_status =
+              StepInstance::PendingTerminalStatus{
+                  .final_status = StepStatus::Failed,
+                  .exit_code = unexpected->exit_code,
+                  .reason = unexpected->reason,
+                  .timestamp =
+                      google::protobuf::util::TimeUtil::GetCurrentTime(),
+                  .supervisor_unexpected_exit = true};
+          SendCompletingAndTerminal_(elem.job_id, step_id, StepStatus::Failed,
+                                     unexpected->exit_code,
+                                     std::move(unexpected->reason),
+                                     /*node_launch_fault=*/false,
+                                     /*node_drain_reason=*/{},
+                                     /*supervisor_unexpected_exit=*/true);
+          return true;
+        };
+        if (try_report_unexpected_exit("Supervisor already exited unexpectedly "
+                                       "before TerminateStep")) {
+          continue;
+        }
         auto stub = step_instance->supervisor_stub;
         if (!stub) {
           CRANE_ERROR("[Step #{}.{}] Supervisor stub is null when terminating",
@@ -2621,6 +2794,11 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
         }
         auto err = stub->TerminateStep(elem.terminate_source);
         if (err != CraneErrCode::SUCCESS) {
+          if (try_report_unexpected_exit(
+                  "TerminateStep RPC failed because supervisor exited "
+                  "unexpectedly")) {
+            continue;
+          }
           // Supervisor dead for some reason.
           CRANE_ERROR("[Step #{}.{}] Failed to terminate.", elem.job_id,
                       step_id);
