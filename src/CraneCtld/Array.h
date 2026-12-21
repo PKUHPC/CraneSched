@@ -96,7 +96,8 @@ class ArrayMeta {
   void OnChildTerminal(job_id_t child_job_id);
   // Returns true if the parent start event is triggered by this call.
   bool MarkParentStarted(absl::Time start_time);
-  void RecordRecoveredParentStart(absl::Time start_time);
+  // Returns true if parent runtime_attr changed and should be persisted.
+  bool RecordRecoveredParentStart(absl::Time start_time);
   void RecordTerminalResult(crane::grpc::JobStatus status, uint32_t exit_code);
   void ApplyTerminalResult(absl::Time end_time);
   // Returns nullopt if another child can spawn; otherwise returns the pending

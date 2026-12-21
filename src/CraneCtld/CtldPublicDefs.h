@@ -1197,8 +1197,6 @@ struct JobInCtld {
   // next edit to resend both authoritative constraints until acknowledged.
   bool legacy_time_constraints_need_resync{false};
 
-  bool array_parent_started{false};
-
   // Helper function
  public:
   // =================== Get Attr ==================
@@ -1346,8 +1344,8 @@ struct JobInCtld {
   // Array job tracking accessors
   bool ArrayMaterializationComplete() const;
   void SetArrayMaterializationComplete(bool complete);
-  void SetArrayParentStarted(bool started) { array_parent_started = started; }
-  bool IsArrayParentStarted() const { return array_parent_started; }
+  bool IsArrayParentStarted() const;
+  void SetArrayParentStarted(bool started);
 
   void SetArrayTaskIdentity(job_id_t array_job_id, array_task_id_t task_id);
   [[nodiscard]] std::optional<job_id_t> ArrayJobId() const {

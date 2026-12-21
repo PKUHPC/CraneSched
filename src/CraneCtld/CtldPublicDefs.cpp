@@ -2372,6 +2372,19 @@ void JobInCtld::SetArrayMaterializationComplete(bool complete) {
   }
 }
 
+bool JobInCtld::IsArrayParentStarted() const {
+  return runtime_attr.has_array_parent_started() &&
+         runtime_attr.array_parent_started();
+}
+
+void JobInCtld::SetArrayParentStarted(bool started) {
+  if (started) {
+    runtime_attr.set_array_parent_started(true);
+  } else {
+    runtime_attr.clear_array_parent_started();
+  }
+}
+
 void JobInCtld::SetArrayTaskIdentity(job_id_t val, array_task_id_t task_id) {
   auto* array_task = runtime_attr.mutable_array_task();
   array_task->set_array_job_id(val);

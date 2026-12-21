@@ -349,6 +349,10 @@ message RuntimeAttrOfJob {
   google.protobuf.Timestamp last_step_end_time = 36;
   // Total duration the job spent suspended across prior suspend/resume cycles.
   google.protobuf.Duration accumulated_suspended_duration = 37;
+  // For array parents: whether at least one child has actually started,
+  // distinguishing persisted actual start_time from pending scheduler
+  // estimates.
+  optional bool array_parent_started = 38;
 }
 
 message StepToCtld {

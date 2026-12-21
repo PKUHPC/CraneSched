@@ -1837,6 +1837,214 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_EQ(dependent.Dependencies().ready_time, absl::FromUnixSeconds(1600));
   }
 
+  void ExerciseRecoveredParentPreservesPersistedStartTimeOverLaterChild() {
+    auto& scheduler = *g_job_scheduler;
+    const absl::Time first_start = absl::FromUnixSeconds(1000);
+    const absl::Time second_start = absl::FromUnixSeconds(1200);
+
+    // 1. New checkpoint: OnChildStarted persists array_parent_started=true and
+    //    start_time=1000. After task 1 is archived/purged and only task 2
+    //    (start=1200) remains across restart, recovery preserves 1000.
+    {
+      auto* parent = MakeParent(scheduler, 1, 2);
+      const job_id_t parent_id = parent->JobId();
+      const job_db_id_t parent_db_id = parent->JobDbId();
+      auto& arrays = *scheduler.m_array_manager_;
+
+      auto child_a = arrays.MaterializeChildForAllocation(parent, absl::Now());
+      ASSERT_NE(child_a, nullptr);
+      child_a->SetStatus(crane::grpc::Running);
+      child_a->SetStartTime(first_start);
+      ASSERT_TRUE(arrays.OnChildStarted(child_a.get()));
+
+      crane::grpc::JobInEmbeddedDb persisted;
+      ASSERT_TRUE(
+          g_embedded_db_client->FetchJobDataInDb(0, parent_db_id, &persisted));
+      EXPECT_TRUE(persisted.runtime_attr().array_parent_started());
+      EXPECT_EQ(persisted.runtime_attr().start_time().seconds(), 1000);
+
+      // Materialize task 2 as the final task (simulating task 1 already
+      // finished & purged before restart).
+      child_a->SetStatus(crane::grpc::Completed);
+      arrays.OnChildTerminal(child_a.get(), {child_a.get()});
+      auto child_b = arrays.MaterializeChildForAllocation(parent, absl::Now());
+      ASSERT_NE(child_b, nullptr);
+      child_b->SetStatus(crane::grpc::Running);
+      child_b->SetStartTime(second_start);
+      ASSERT_TRUE(
+          g_embedded_db_client->FetchJobDataInDb(0, parent_db_id, &persisted));
+      EXPECT_TRUE(persisted.runtime_attr().array_children_expanded());
+      EXPECT_TRUE(persisted.runtime_attr().array_parent_started());
+      EXPECT_EQ(persisted.runtime_attr().start_time().seconds(), 1000);
+
+      // Simulate restart into a fresh ArrayManager with only persisted parent
+      // and running child B (task 1 is gone from EmbeddedDB).
+      ArrayManager recovered_arrays;
+      auto recovered_parent = std::make_unique<JobInCtld>();
+      recovered_parent->SetFieldsByJobToCtld(persisted.job_to_ctld());
+      recovered_parent->SetFieldsByRuntimeAttrOfJob(persisted.runtime_attr());
+      recovered_arrays.RegisterParent(recovered_parent.get());
+
+      ASSERT_TRUE(
+          recovered_arrays
+              .BindRecoveredRunningChildrenForParent(parent_id, {child_b.get()})
+              .has_value());
+      EXPECT_TRUE(recovered_parent->IsArrayParentStarted());
+      EXPECT_EQ(recovered_parent->StartTime(), first_start);
+
+      JobInCtld dependent;
+      crane::grpc::Dependencies deps;
+      auto* cond = deps.add_deps();
+      cond->set_job_id(parent_id);
+      cond->set_type(crane::grpc::AFTER);
+      cond->set_delay_seconds(600);
+      dependent.SetDependency(deps);
+
+      recovered_parent->AddDependent(crane::grpc::AFTER, 975);
+      JobScheduler::DependencyEvent event;
+      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+      EXPECT_EQ(event.dependent_job_id, 975U);
+      EXPECT_EQ(event.dependee_job_id, parent_id);
+      EXPECT_EQ(event.event_time, first_start);
+      EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+
+      dependent.UpdateDependency(event.dependee_job_id, event.event_time);
+      EXPECT_TRUE(dependent.Dependencies().deps.empty());
+      EXPECT_EQ(dependent.Dependencies().ready_time,
+                absl::FromUnixSeconds(1600));
+    }
+
+    // 2. Legacy checkpoint (no array_parent_started field, but
+    //    array_children_expanded=true and start_time=1000 persisted when task 2
+    //    was materialized): recovering terminal task 2 (start=1200) from
+    //    final_queue must preserve 1000 instead of overwriting with 1200.
+    {
+      auto* parent = MakeParent(scheduler, 1, 2);
+      const job_id_t parent_id = parent->JobId();
+      const job_db_id_t parent_db_id = parent->JobDbId();
+      parent->SetArrayMaterializationComplete(true);
+      parent->SetStartTime(first_start);
+      parent->SetArrayParentStarted(false);
+      ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+          0, parent_db_id, parent->RuntimeAttr()));
+
+      crane::grpc::JobInEmbeddedDb persisted;
+      ASSERT_TRUE(
+          g_embedded_db_client->FetchJobDataInDb(0, parent_db_id, &persisted));
+      EXPECT_FALSE(persisted.runtime_attr().has_array_parent_started());
+
+      ArrayManager recovered_arrays;
+      auto recovered_parent = std::make_unique<JobInCtld>();
+      recovered_parent->SetFieldsByJobToCtld(persisted.job_to_ctld());
+      recovered_parent->SetFieldsByRuntimeAttrOfJob(persisted.runtime_attr());
+      recovered_arrays.RegisterParent(recovered_parent.get());
+
+      ASSERT_TRUE(recovered_arrays
+                      .TrackRecoveredTerminalChild(parent_id, 2, parent_id + 50,
+                                                   second_start)
+                      .has_value());
+      EXPECT_TRUE(recovered_parent->IsArrayParentStarted());
+      EXPECT_EQ(recovered_parent->StartTime(), first_start);
+
+      ASSERT_TRUE(
+          g_embedded_db_client->FetchJobDataInDb(0, parent_db_id, &persisted));
+      EXPECT_TRUE(persisted.runtime_attr().array_parent_started());
+      EXPECT_EQ(persisted.runtime_attr().start_time().seconds(), 1000);
+
+      JobInCtld dependent;
+      crane::grpc::Dependencies deps;
+      auto* cond = deps.add_deps();
+      cond->set_job_id(parent_id);
+      cond->set_type(crane::grpc::AFTER);
+      cond->set_delay_seconds(600);
+      dependent.SetDependency(deps);
+
+      recovered_parent->AddDependent(crane::grpc::AFTER, 976);
+      JobScheduler::DependencyEvent event;
+      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+      EXPECT_EQ(event.dependent_job_id, 976U);
+      EXPECT_EQ(event.dependee_job_id, parent_id);
+      EXPECT_EQ(event.event_time, first_start);
+      EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+
+      dependent.UpdateDependency(event.dependee_job_id, event.event_time);
+      EXPECT_TRUE(dependent.Dependencies().deps.empty());
+      EXPECT_EQ(dependent.Dependencies().ready_time,
+                absl::FromUnixSeconds(1600));
+    }
+  }
+
+  void ExercisePendingEstimatedStartTimeIsNotTreatedAsStarted() {
+    auto& scheduler = *g_job_scheduler;
+    const absl::Time estimated_start = absl::FromUnixSeconds(1000);
+    const absl::Time actual_child_start = absl::FromUnixSeconds(1200);
+
+    auto* parent = MakeParent(scheduler, 1, 3);
+    const job_id_t parent_id = parent->JobId();
+    const job_db_id_t parent_db_id = parent->JobDbId();
+    // Simulate a pending unstarted parent whose estimated scheduling start_time
+    // was persisted (e.g. by chold/cmodify) before any child ever started.
+    parent->SetStartTime(estimated_start);
+    parent->SetArrayParentStarted(false);
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+        0, parent_db_id, parent->RuntimeAttr()));
+
+    crane::grpc::JobInEmbeddedDb persisted;
+    ASSERT_TRUE(
+        g_embedded_db_client->FetchJobDataInDb(0, parent_db_id, &persisted));
+    EXPECT_FALSE(persisted.runtime_attr().array_parent_started());
+    EXPECT_FALSE(persisted.runtime_attr().array_children_expanded());
+
+    ArrayManager recovered_arrays;
+    auto recovered_parent = std::make_unique<JobInCtld>();
+    recovered_parent->SetFieldsByJobToCtld(persisted.job_to_ctld());
+    recovered_parent->SetFieldsByRuntimeAttrOfJob(persisted.runtime_attr());
+    recovered_arrays.RegisterParent(recovered_parent.get());
+
+    EXPECT_FALSE(recovered_parent->IsArrayParentStarted());
+    recovered_parent->AddDependent(crane::grpc::AFTER, 980);
+    JobScheduler::DependencyEvent event;
+    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+
+    // When the first real child recovers with actual_child_start=1200, it must
+    // replace the stale pending estimate (1000) rather than preserving 1000.
+    auto child = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld sub;
+    sub.set_uid(::getuid());
+    sub.set_type(crane::grpc::Batch);
+    child->SetFieldsByJobToCtld(sub);
+    child->SetJobId(parent_id + 60);
+    child->SetArrayTaskIdentity(parent_id, 1);
+    child->SetStatus(crane::grpc::Running);
+    child->SetStartTime(actual_child_start);
+
+    ASSERT_TRUE(
+        recovered_arrays
+            .BindRecoveredRunningChildrenForParent(parent_id, {child.get()})
+            .has_value());
+    EXPECT_TRUE(recovered_parent->IsArrayParentStarted());
+    EXPECT_EQ(recovered_parent->StartTime(), actual_child_start);
+
+    JobInCtld dependent;
+    crane::grpc::Dependencies deps;
+    auto* cond = deps.add_deps();
+    cond->set_job_id(parent_id);
+    cond->set_type(crane::grpc::AFTER);
+    cond->set_delay_seconds(600);
+    dependent.SetDependency(deps);
+
+    recovered_parent->AddDependent(crane::grpc::AFTER, 981);
+    ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+    EXPECT_EQ(event.dependent_job_id, 981U);
+    EXPECT_EQ(event.dependee_job_id, parent_id);
+    EXPECT_EQ(event.event_time, actual_child_start);
+    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+
+    dependent.UpdateDependency(event.dependee_job_id, event.event_time);
+    EXPECT_TRUE(dependent.Dependencies().deps.empty());
+    EXPECT_EQ(dependent.Dependencies().ready_time, absl::FromUnixSeconds(1800));
+  }
+
   JobInCtld* MakeParent(JobScheduler& scheduler, uint32_t concurrency = 1,
                         uint32_t end = 2) {
     auto parent = std::make_unique<JobInCtld>();
@@ -2748,6 +2956,14 @@ TEST_F(ArrayRequeueCancellationTest,
 TEST_F(ArrayRequeueCancellationTest,
        LaterFailedChildDoesNotOverrideEarlierRunningChildStartTime) {
   ExerciseLaterFailedChildDoesNotOverrideEarlierRunningChildStartTime();
+}
+TEST_F(ArrayRequeueCancellationTest,
+       RecoveredParentPreservesPersistedStartTimeOverLaterChild) {
+  ExerciseRecoveredParentPreservesPersistedStartTimeOverLaterChild();
+}
+TEST_F(ArrayRequeueCancellationTest,
+       PendingEstimatedStartTimeIsNotTreatedAsStarted) {
+  ExercisePendingEstimatedStartTimeIsNotTreatedAsStarted();
 }
 
 TEST_F(ArrayRequeueCancellationTest,
