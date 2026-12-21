@@ -96,6 +96,7 @@ class ArrayMeta {
   void OnChildTerminal(job_id_t child_job_id);
   // Returns true if the parent start event is triggered by this call.
   bool MarkParentStarted(absl::Time start_time);
+  void RecordRecoveredParentStart(absl::Time start_time);
   void RecordTerminalResult(crane::grpc::JobStatus status, uint32_t exit_code);
   void ApplyTerminalResult(absl::Time end_time);
   // Returns nullopt if another child can spawn; otherwise returns the pending
@@ -179,9 +180,9 @@ class ArrayManager {
   CraneExpected<void> BindRecoveredRunningChildrenForParent(
       job_id_t array_job_id, const std::vector<JobInCtld*>& children);
   CraneExpected<void> TrackRecoveredTerminalChild(JobInCtld* child);
-  CraneExpected<void> TrackRecoveredTerminalChild(job_id_t array_job_id,
-                                                  array_task_id_t task_id,
-                                                  job_id_t child_job_id);
+  CraneExpected<void> TrackRecoveredTerminalChild(
+      job_id_t array_job_id, array_task_id_t task_id, job_id_t child_job_id,
+      absl::Time start_time = absl::UnixEpoch());
   void RecoverAccountingForRegisteredParents();
 
   bool IsRegisteredParent(job_id_t array_job_id) const;

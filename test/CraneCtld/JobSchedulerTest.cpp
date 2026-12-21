@@ -20,7 +20,9 @@
 #include <vector>
 
 #include "Account/AccountDefs.h"
+#include "Account/AccountManager.h"
 #include "Accounting/AccountMetaContainer.h"
+#include "Accounting/LicenseManager.h"
 #include "Array.h"
 #include "Database/DbClient.h"
 #include "Database/EmbeddedDbClient.h"
@@ -35,6 +37,91 @@
 namespace Ctld {
 
 namespace {
+struct TestMongodbOverrides {
+  std::string username;
+  uid_t uid{0};
+  std::string partition;
+};
+
+class SharedTestMongodbClient final : public MongodbClient {
+ public:
+  void SetOverrides(std::optional<TestMongodbOverrides> overrides) {
+    overrides_ = std::move(overrides);
+  }
+
+  bool CheckJobDbIdExisted(int64_t job_db_id, int32_t requeue_count) override {
+    if (overrides_.has_value()) return true;
+    return MongodbClient::CheckJobDbIdExisted(job_db_id, requeue_count);
+  }
+
+  bool InsertRecoveredJob(
+      const crane::grpc::JobInEmbeddedDb& job_in_embedded_db) override {
+    if (overrides_.has_value()) return true;
+    return MongodbClient::InsertRecoveredJob(job_in_embedded_db);
+  }
+
+  void SelectAllUser(std::list<User>* user_list) override {
+    if (!overrides_.has_value()) {
+      MongodbClient::SelectAllUser(user_list);
+      return;
+    }
+    User user{};
+    user.uid = overrides_->uid;
+    user.name = overrides_->username;
+    user.default_account = "root";
+    user.admin_level = User::Root;
+    User::AttrsInAccount attrs{};
+    attrs.blocked = false;
+    attrs.allowed_partition_qos_map[overrides_->partition] = {"normal",
+                                                              {"normal"}};
+    user.account_to_attrs_map["root"] = std::move(attrs);
+    user_list->push_back(std::move(user));
+  }
+
+  void SelectAllAccount(std::list<Account>* account_list) override {
+    if (!overrides_.has_value()) {
+      MongodbClient::SelectAllAccount(account_list);
+      return;
+    }
+    Account account{};
+    account.name = "root";
+    account.default_qos = "normal";
+    account.allowed_qos_list = {"normal"};
+    account.allowed_partition = {overrides_->partition};
+    account.users = {overrides_->username};
+    account_list->push_back(std::move(account));
+  }
+
+  void SelectAllQos(std::list<Qos>* qos_list) override {
+    if (!overrides_.has_value()) {
+      MongodbClient::SelectAllQos(qos_list);
+      return;
+    }
+    Qos qos{};
+    qos.name = "normal";
+    qos.priority = 1;
+    qos.max_jobs_per_user = std::numeric_limits<uint32_t>::max();
+    qos.max_jobs_per_account = std::numeric_limits<uint32_t>::max();
+    qos.max_running_jobs_per_user = std::numeric_limits<uint32_t>::max();
+    qos.max_time_limit_per_job = absl::Hours(24);
+    qos.max_cpus_per_user = cpu_t{1000};
+    qos.max_submit_jobs_per_user = std::numeric_limits<uint32_t>::max();
+    qos.max_submit_jobs_per_account = std::numeric_limits<uint32_t>::max();
+    qos.max_jobs = std::numeric_limits<uint32_t>::max();
+    qos.max_submit_jobs = std::numeric_limits<uint32_t>::max();
+    qos_list->push_back(std::move(qos));
+  }
+
+  void SelectAllWckey(std::list<Ctld::Wckey>* wckey_list) override {
+    if (!overrides_.has_value()) {
+      MongodbClient::SelectAllWckey(wckey_list);
+    }
+  }
+
+ private:
+  std::optional<TestMongodbOverrides> overrides_;
+};
+
 std::unique_ptr<MongodbClient>& SharedTestMongodbClientStorage() {
   static std::unique_ptr<MongodbClient> client;
   return client;
@@ -56,12 +143,15 @@ const ::testing::Environment* const kSharedTestMongodbClientEnv =
 std::unique_ptr<MongodbClient> TakeSharedTestMongodbClient() {
   auto& storage = SharedTestMongodbClientStorage();
   if (!storage) {
-    storage = std::make_unique<MongodbClient>();
+    storage = std::make_unique<SharedTestMongodbClient>();
   }
   return std::move(storage);
 }
 
 void ReturnSharedTestMongodbClient(std::unique_ptr<MongodbClient> client) {
+  if (auto* shared = dynamic_cast<SharedTestMongodbClient*>(client.get())) {
+    shared->SetOverrides(std::nullopt);
+  }
   SharedTestMongodbClientStorage() = std::move(client);
 }
 
@@ -1496,6 +1586,257 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(extra));
   }
 
+  void ExerciseFinalQueueTerminalChildRecoveryRestoresParentAfter() {
+    constexpr char kRecoveryPartition[] = "array-recovery-cpu";
+    const uid_t uid = ::getuid();
+    const gid_t gid = ::getgid();
+    PasswordEntry pw(uid);
+    ASSERT_TRUE(pw.Valid());
+
+    auto saved_partitions = std::exchange(g_config.Partitions, {});
+    auto saved_partition_order = std::exchange(g_config.PartitionOrder, {});
+    auto saved_nodes = std::exchange(g_config.Nodes, {});
+    auto saved_node_order = std::exchange(g_config.NodeOrder, {});
+    auto saved_aliases = std::exchange(g_config.CranedIdByAlias, {});
+    auto saved_wckey_valid = std::exchange(g_config.WckeyValid, false);
+    auto saved_log_level = std::exchange(g_config.CraneCtldDebugLevel, "off");
+
+    auto node_cfg = std::make_shared<Config::Node>();
+    node_cfg->node_hostname = "node0";
+    node_cfg->cpu = 4;
+    node_cfg->memory_bytes = 8ULL * 1024 * 1024 * 1024;
+    g_config.Nodes["node0"] = std::move(node_cfg);
+    g_config.NodeOrder = {"node0"};
+    g_config.CranedIdByAlias = {{"node0", "node0"}};
+
+    auto& part_cfg = g_config.Partitions[kRecoveryPartition];
+    part_cfg.nodes = {"node0"};
+    part_cfg.priority = 1;
+    part_cfg.default_mem_per_cpu = 1024ULL * 1024;
+    part_cfg.max_mem_per_cpu = 1024ULL * 1024 * 1024;
+    g_config.PartitionOrder = {kRecoveryPartition};
+
+    struct Cleanup {
+      decltype(g_config.Partitions)& saved_partitions;
+      decltype(g_config.PartitionOrder)& saved_partition_order;
+      decltype(g_config.Nodes)& saved_nodes;
+      decltype(g_config.NodeOrder)& saved_node_order;
+      decltype(g_config.CranedIdByAlias)& saved_aliases;
+      bool saved_wckey_valid;
+      std::string& saved_log_level;
+      ~Cleanup() {
+        if (g_job_scheduler) {
+          g_job_scheduler->Shutdown();
+          g_job_scheduler.reset();
+        }
+        g_license_manager.reset();
+        g_account_manager.reset();
+        g_meta_container.reset();
+        ReturnSharedTestMongodbClient(std::move(g_db_client));
+        g_config.Partitions = std::move(saved_partitions);
+        g_config.PartitionOrder = std::move(saved_partition_order);
+        g_config.Nodes = std::move(saved_nodes);
+        g_config.NodeOrder = std::move(saved_node_order);
+        g_config.CranedIdByAlias = std::move(saved_aliases);
+        g_config.WckeyValid = saved_wckey_valid;
+        g_config.CraneCtldDebugLevel = std::move(saved_log_level);
+      }
+    } cleanup{saved_partitions, saved_partition_order, saved_nodes,
+              saved_node_order, saved_aliases,         saved_wckey_valid,
+              saved_log_level};
+
+    g_meta_container = std::make_unique<CranedMetaContainer>();
+    g_meta_container->InitFromConfig(g_config);
+    g_license_manager = std::make_unique<LicenseManager>();
+    g_db_client = TakeSharedTestMongodbClient();
+    static_cast<SharedTestMongodbClient*>(g_db_client.get())
+        ->SetOverrides(TestMongodbOverrides{
+            .username = pw.Username(),
+            .uid = uid,
+            .partition = kRecoveryPartition,
+        });
+    g_account_manager = std::make_unique<AccountManager>();
+
+    const auto make_submission = [&]() {
+      crane::grpc::JobToCtld req;
+      req.set_uid(uid);
+      req.add_gids(gid);
+      req.set_type(crane::grpc::Batch);
+      req.set_partition_name(kRecoveryPartition);
+      req.set_account("root");
+      req.set_qos("normal");
+      req.set_node_num_min(1);
+      req.set_node_num_max(1);
+      req.set_ntasks(1);
+      req.set_ntasks_per_node(1);
+      req.set_cpus_per_task(1);
+      req.mutable_time_limit()->set_seconds(300);
+      return req;
+    };
+
+    auto parent = std::make_unique<JobInCtld>();
+    auto parent_sub = make_submission();
+    parent_sub.set_hold(true);
+    parent_sub.mutable_array_spec()->set_start(1);
+    parent_sub.mutable_array_spec()->set_end(3);
+    parent_sub.mutable_array_spec()->set_max_concurrent(1);
+    parent->SetFieldsByJobToCtld(parent_sub);
+    parent->SetStatus(crane::grpc::Pending);
+    parent->SetHeld(true);
+    parent->SetStartTime(absl::UnixEpoch());
+    parent->SetEndTime(absl::UnixEpoch());
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {parent.get()}));
+    const job_id_t parent_id = parent->JobId();
+
+    const absl::Time first_start = absl::FromUnixSeconds(2500);
+    const absl::Time second_start = absl::FromUnixSeconds(2600);
+    for (auto [task_id, start_time, end_time] :
+         {std::tuple{2U, second_start, absl::FromUnixSeconds(2610)},
+          std::tuple{1U, first_start, absl::FromUnixSeconds(2510)}}) {
+      auto child = std::make_unique<JobInCtld>();
+      child->SetFieldsByJobToCtld(make_submission());
+      child->SetArrayTaskIdentity(parent_id, task_id);
+      child->SetStatus(crane::grpc::Completed);
+      child->SetExitCode(0);
+      child->SetStartTime(start_time);
+      child->SetEndTime(end_time);
+      ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+          {child.get()}));
+      ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+          0, child->JobDbId(), child->RuntimeAttr()));
+    }
+
+    auto dependent = std::make_unique<JobInCtld>();
+    auto dep_sub = make_submission();
+    dep_sub.set_hold(true);
+    auto* cond = dep_sub.mutable_dependencies()->add_deps();
+    cond->set_job_id(parent_id);
+    cond->set_type(crane::grpc::AFTER);
+    cond->set_delay_seconds(60);
+    dependent->SetFieldsByJobToCtld(dep_sub);
+    dependent->SetStatus(crane::grpc::Pending);
+    dependent->SetHeld(true);
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {dependent.get()}));
+    const job_id_t dependent_id = dependent->JobId();
+
+    // Stop the fixture's pre-wired scheduler handles before replacing it with a
+    // freshly initialized scheduler that exercises full EmbeddedDB recovery.
+    g_job_scheduler->m_cancel_job_async_handle_->close();
+    g_job_scheduler->m_job_status_change_async_handle_->close();
+    g_job_scheduler->m_clean_job_status_change_handle_->close();
+    loop_->run();
+    g_job_scheduler = std::make_unique<JobScheduler>();
+
+    ASSERT_TRUE(g_job_scheduler->Init());
+
+    bool dep_updated = false;
+    for (int i = 0; i < 200; ++i) {
+      {
+        absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+        auto it = g_job_scheduler->m_pending_job_map_.find(dependent_id);
+        ASSERT_NE(it, g_job_scheduler->m_pending_job_map_.end());
+        if (it->second->Dependencies().deps.empty()) {
+          dep_updated = true;
+          EXPECT_EQ(it->second->Dependencies().ready_time,
+                    first_start + absl::Seconds(60));
+          break;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(dep_updated);
+
+    g_job_scheduler->Shutdown();
+
+    {
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      auto it = g_job_scheduler->m_pending_job_map_.find(parent_id);
+      ASSERT_NE(it, g_job_scheduler->m_pending_job_map_.end());
+      JobInCtld* recovered_parent = it->second.get();
+      EXPECT_EQ(recovered_parent->Status(), crane::grpc::Pending);
+      EXPECT_TRUE(recovered_parent->IsArrayParentStarted());
+      EXPECT_EQ(recovered_parent->StartTime(), first_start);
+      auto remaining =
+          g_job_scheduler->m_array_manager_->RemainingTaskSpec(parent_id);
+      ASSERT_TRUE(remaining.has_value());
+      EXPECT_EQ(remaining->start(), 3U);
+      EXPECT_EQ(remaining->end(), 3U);
+
+      recovered_parent->AddDependent(crane::grpc::AFTER, 999);
+    }
+
+    JobScheduler::DependencyEvent event;
+    ASSERT_TRUE(g_job_scheduler->m_dependency_event_queue_.try_dequeue(event));
+    EXPECT_EQ(event.dependent_job_id, 999U);
+    EXPECT_EQ(event.dependee_job_id, parent_id);
+    EXPECT_EQ(event.event_time, first_start);
+    EXPECT_FALSE(g_job_scheduler->m_dependency_event_queue_.try_dequeue(event));
+  }
+
+  void ExerciseLaterFailedChildDoesNotOverrideEarlierRunningChildStartTime() {
+    auto& scheduler = *g_job_scheduler;
+    auto* parent = MakeParent(scheduler, 2, 3);
+    const job_id_t parent_id = parent->JobId();
+    auto& arrays = *scheduler.m_array_manager_;
+
+    const auto make_recovered_child =
+        [&](job_id_t child_id, array_task_id_t task_id,
+            crane::grpc::JobStatus status, absl::Time start_time) {
+          auto child = std::make_unique<JobInCtld>();
+          crane::grpc::JobToCtld sub;
+          sub.set_uid(::getuid());
+          sub.set_type(crane::grpc::Batch);
+          child->SetFieldsByJobToCtld(sub);
+          child->SetJobId(child_id);
+          child->SetArrayTaskIdentity(parent_id, task_id);
+          child->SetStatus(status);
+          child->SetStartTime(start_time);
+          return child;
+        };
+
+    const absl::Time earlier_start = absl::FromUnixSeconds(1000);
+    const absl::Time later_start = absl::FromUnixSeconds(2000);
+    auto child_b_failed = make_recovered_child(
+        parent_id + 20, 2, crane::grpc::Failed, later_start);
+    auto child_a_running = make_recovered_child(
+        parent_id + 10, 1, crane::grpc::Running, earlier_start);
+
+    ASSERT_TRUE(
+        arrays.TrackRecoveredTerminalChild(child_b_failed.get()).has_value());
+    EXPECT_TRUE(parent->IsArrayParentStarted());
+    EXPECT_EQ(parent->StartTime(), later_start);
+
+    ASSERT_TRUE(arrays
+                    .BindRecoveredRunningChildrenForParent(
+                        parent_id, {child_a_running.get()})
+                    .has_value());
+    EXPECT_TRUE(parent->IsArrayParentStarted());
+    EXPECT_EQ(parent->StartTime(), earlier_start);
+
+    JobInCtld dependent;
+    crane::grpc::Dependencies deps;
+    auto* cond = deps.add_deps();
+    cond->set_job_id(parent_id);
+    cond->set_type(crane::grpc::AFTER);
+    cond->set_delay_seconds(600);
+    dependent.SetDependency(deps);
+
+    parent->AddDependent(crane::grpc::AFTER, 970);
+
+    JobScheduler::DependencyEvent event;
+    ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+    EXPECT_EQ(event.dependent_job_id, 970U);
+    EXPECT_EQ(event.dependee_job_id, parent_id);
+    EXPECT_EQ(event.event_time, earlier_start);
+    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+
+    dependent.UpdateDependency(event.dependee_job_id, event.event_time);
+    EXPECT_TRUE(dependent.Dependencies().deps.empty());
+    EXPECT_EQ(dependent.Dependencies().ready_time, absl::FromUnixSeconds(1600));
+  }
+
   JobInCtld* MakeParent(JobScheduler& scheduler, uint32_t concurrency = 1,
                         uint32_t end = 2) {
     auto parent = std::make_unique<JobInCtld>();
@@ -2399,6 +2740,14 @@ TEST_F(ArrayRequeueCancellationTest,
 }
 TEST_F(ArrayRequeueCancellationTest, FailedRequeueNotifiesChildDependents) {
   ExerciseFailedRequeueNotifiesChildDependents();
+}
+TEST_F(ArrayRequeueCancellationTest,
+       FinalQueueTerminalChildRecoveryRestoresParentAfter) {
+  ExerciseFinalQueueTerminalChildRecoveryRestoresParentAfter();
+}
+TEST_F(ArrayRequeueCancellationTest,
+       LaterFailedChildDoesNotOverrideEarlierRunningChildStartTime) {
+  ExerciseLaterFailedChildDoesNotOverrideEarlierRunningChildStartTime();
 }
 
 TEST_F(ArrayRequeueCancellationTest,

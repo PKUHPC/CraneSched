@@ -256,6 +256,18 @@ bool ArrayMeta::MarkParentStarted(absl::Time start_time) {
   return true;
 }
 
+void ArrayMeta::RecordRecoveredParentStart(absl::Time start_time) {
+  if (parent_job_ == nullptr || start_time <= absl::UnixEpoch() ||
+      IsFinishedStepStatus(parent_job_->Status())) {
+    return;
+  }
+  if (!parent_start_event_triggered_ || start_time < parent_job_->StartTime()) {
+    parent_job_->SetStartTime(start_time);
+    parent_start_event_triggered_ = true;
+    parent_job_->SetArrayParentStarted(true);
+  }
+}
+
 std::optional<std::string> ArrayMeta::SpawnBlockReason(absl::Time now) const {
   if (parent_job_ == nullptr) {
     return "";
@@ -473,7 +485,7 @@ CraneExpected<void> ArrayManager::BindRecoveredRunningChildrenForParent(
   for (JobInCtld* child : children) {
     materialization_complete |= meta->TrackMaterialized(child);
     meta->TrackUnfinishedChild(child->JobId());
-    meta->MarkParentStarted(child->StartTime());
+    meta->RecordRecoveredParentStart(child->StartTime());
   }
 
   if (materialization_complete) {
@@ -498,18 +510,13 @@ CraneExpected<void> ArrayManager::TrackRecoveredTerminalChild(
     return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
   }
 
-  auto result = TrackRecoveredTerminalChild(child->ArrayJobId().value(),
-                                            *task_id, child->JobId());
-  if (result.has_value() && child->StartTimeInUnixSecond() > 0) {
-    if (auto* meta = FindMeta_(child->ArrayJobId().value())) {
-      meta->MarkParentStarted(child->StartTime());
-    }
-  }
-  return result;
+  return TrackRecoveredTerminalChild(child->ArrayJobId().value(), *task_id,
+                                     child->JobId(), child->StartTime());
 }
 
 CraneExpected<void> ArrayManager::TrackRecoveredTerminalChild(
-    job_id_t array_job_id, array_task_id_t task_id, job_id_t child_job_id) {
+    job_id_t array_job_id, array_task_id_t task_id, job_id_t child_job_id,
+    absl::Time start_time) {
   auto* meta = FindMeta_(array_job_id);
   if (meta == nullptr || meta->ParentPtr() == nullptr) {
     return std::unexpected(CraneErrCode::ERR_NON_EXISTENT);
@@ -518,6 +525,8 @@ CraneExpected<void> ArrayManager::TrackRecoveredTerminalChild(
                                  task_id)) {
     return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
   }
+
+  meta->RecordRecoveredParentStart(start_time);
 
   if (meta->TrackMaterialized(task_id, child_job_id)) {
     if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(

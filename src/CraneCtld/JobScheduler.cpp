@@ -374,7 +374,13 @@ bool JobScheduler::Init() {
       recovered_running_jobs;
   std::unordered_map<job_id_t, std::vector<job_id_t>>
       recovered_array_child_ids_by_parent;
-  std::vector<std::tuple<job_id_t, array_task_id_t, job_id_t>>
+  struct RecoveredTerminalArrayChild {
+    job_id_t parent_id{0};
+    array_task_id_t task_id{0};
+    job_id_t child_id{0};
+    absl::Time start_time{absl::UnixEpoch()};
+  };
+  std::vector<RecoveredTerminalArrayChild>
       recovered_terminal_array_children_to_track;
   std::vector<job_id_t> failed_recovered_running_job_ids;
   auto fail_recovered_running_job = [this, &recovered_running_jobs](
@@ -593,8 +599,11 @@ bool JobScheduler::Init() {
             "must never be pending in the direct-to-running design.",
             job_id);
         if (job->ArrayJobId().has_value() && job->ArrayTaskId().has_value()) {
-          recovered_terminal_array_children_to_track.emplace_back(
-              job->ArrayJobId().value(), job->ArrayTaskId().value(), job_id);
+          recovered_terminal_array_children_to_track.push_back(
+              {.parent_id = job->ArrayJobId().value(),
+               .task_id = job->ArrayTaskId().value(),
+               .child_id = job_id,
+               .start_time = job->StartTime()});
         }
         mark_job_as_failed = true;
       }
@@ -869,9 +878,15 @@ bool JobScheduler::Init() {
         return false;
       }
       if (attr.has_array_task()) {
-        recovered_terminal_array_children_to_track.emplace_back(
-            attr.array_task().array_job_id(), attr.array_task().task_id(),
-            job_id);
+        const absl::Time start_time =
+            attr.start_time().seconds() > 0
+                ? absl::FromUnixSeconds(attr.start_time().seconds())
+                : absl::UnixEpoch();
+        recovered_terminal_array_children_to_track.push_back(
+            {.parent_id = attr.array_task().array_job_id(),
+             .task_id = attr.array_task().task_id(),
+             .child_id = job_id,
+             .start_time = start_time});
       }
 
       db_ids[job_id] = db_id;
@@ -918,22 +933,21 @@ bool JobScheduler::Init() {
       fail_recovered_running_job(child_id, "array parent bind failed");
     }
 
-    for (auto [parent_id, task_id, child_id] :
-         recovered_terminal_array_children_to_track) {
-      if (!m_array_manager_->IsRegisteredParent(parent_id)) {
+    for (const auto& entry : recovered_terminal_array_children_to_track) {
+      if (!m_array_manager_->IsRegisteredParent(entry.parent_id)) {
         CRANE_ERROR(
             "Recovered terminal array child #{} for missing parent "
             "#{}.",
-            child_id, parent_id);
+            entry.child_id, entry.parent_id);
         continue;
       }
       if (auto track = m_array_manager_->TrackRecoveredTerminalChild(
-              parent_id, task_id, child_id);
+              entry.parent_id, entry.task_id, entry.child_id, entry.start_time);
           !track.has_value()) {
         CRANE_ERROR(
             "Failed to track recovered terminal pending array child #{} for "
             "parent #{}: {}.",
-            child_id, parent_id, CraneErrStr(track.error()));
+            entry.child_id, entry.parent_id, CraneErrStr(track.error()));
       }
     }
 
