@@ -113,10 +113,7 @@ class JobSchedulerTest : public ::testing::Test {
       auto node = "node" + std::to_string(i);
       craned_ids.push_back(node);
       g_config.Partitions.at(kPartition).nodes.insert(node);
-      auto config = std::make_shared<Ctld::Config::Node>();
-      config->cpu = 4;
-      config->memory_bytes = memory_per_node;
-      g_config.Nodes[node] = std::move(config);
+      g_config.Nodes.try_emplace(node, std::make_shared<Ctld::Config::Node>());
       ResourceInNodeV3 resource;
       resource.GetCpuSet().cpu_count = cpu_t{4};
       resource.GetCpuSet().core_ids = {0, 1, 2, 3};
@@ -849,30 +846,19 @@ TEST_F(JobSchedulerTest, MinimumCpusPerTaskUsesSubmittedValue) {
       EXPECT_NE(step_check.error().find("0.02"), std::string::npos);
     if (!admission)
       EXPECT_EQ(admission.error(), CraneErrCode::ERR_INVALID_PARAM);
+    if (!accepted) {
+      const auto invalid_job =
+          Ctld::JobScheduler::CheckJobValidity(&job, /*recovering=*/true);
+      ASSERT_FALSE(invalid_job.has_value());
+      EXPECT_EQ(invalid_job.error().code(), CraneErrCode::ERR_INVALID_PARAM);
+      EXPECT_NE(invalid_job.error().description().find("0.02"),
+                std::string::npos);
+      const auto invalid_step = Ctld::JobScheduler::AcquireStepAttributes(
+          step.get(), /*is_recovery=*/true);
+      ASSERT_FALSE(invalid_step.has_value());
+      EXPECT_EQ(invalid_step.error(), CraneErrCode::ERR_INVALID_PARAM);
+    }
   }
-}
-
-TEST_F(JobSchedulerTest, RecoveryKeepsPreviouslyAcceptedFractionalCpus) {
-  constexpr double kLegacyCpus = 0.015625;
-  auto job_request = job_.JobToCtld();
-  job_request.set_cpus_per_task(kLegacyCpus);
-  Ctld::JobInCtld job;
-  job.SetFieldsByJobToCtld(job_request);
-  job.SetReqTotalResView(job.req_node_res_view * job.node_num +
-                         job.req_task_res_view * job.ntasks);
-  const auto submit = Ctld::JobScheduler::CheckJobValidity(&job);
-  ASSERT_FALSE(submit.has_value());
-  EXPECT_EQ(submit.error().code(), CraneErrCode::ERR_INVALID_PARAM);
-  const auto recovered =
-      Ctld::JobScheduler::CheckJobValidity(&job, /*recovering=*/true);
-  ASSERT_TRUE(recovered.has_value()) << recovered.error().description();
-
-  auto request = Request();
-  request.set_cpus_per_task(kLegacyCpus);
-  auto step = MakeStep(request);
-  ASSERT_TRUE(Ctld::JobScheduler::AcquireStepAttributes(step.get(),
-                                                        /*is_recovery=*/true));
-  EXPECT_TRUE(Ctld::JobScheduler::CheckStepValidity(step.get()));
 }
 
 TEST(ContainerSubmitCheckTest,

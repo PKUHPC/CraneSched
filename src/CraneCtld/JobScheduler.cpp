@@ -1285,11 +1285,9 @@ bool JobScheduler::Init() {
 
 // Compile-time and feature-gate pre-submit checks
 std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
-    const JobInCtld* job, bool recovering) {
+    const JobInCtld* job) {
   if (job == nullptr) return std::unexpected("null job pointer");
-  if (!recovering) {
-    if (auto valid = CheckCpusPerTask(job->JobToCtld()); !valid) return valid;
-  }
+  if (auto valid = CheckCpusPerTask(job->JobToCtld()); !valid) return valid;
   if (job->gids.empty()) return std::unexpected("GID list must not be empty");
   if (job->gids.size() > kMaxExecutionGroups)
     return std::unexpected("GID list exceeds maximum size");
@@ -9547,7 +9545,7 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
 
 CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
                                                        bool recovering) {
-  if (auto valid = PreJobSubmitCheck(job, recovering); !valid) {
+  if (auto valid = PreJobSubmitCheck(job); !valid) {
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_INVALID_PARAM, "{}", valid.error()));
   }
@@ -10008,7 +10006,7 @@ bool JobScheduler::RecoverJobSteps(
 CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
                                                         bool is_recovery) {
   // Container steps enter the submission queue without PreStepSubmitCheck.
-  if (!is_recovery && !CheckCpusPerTask(step->StepToCtld()))
+  if (!CheckCpusPerTask(step->StepToCtld()))
     return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
 
   // The parent Pod configuration first becomes available during submission
