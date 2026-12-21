@@ -20,6 +20,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <list>
 #include <optional>
 #include <sstream>
@@ -1560,7 +1561,10 @@ TEST(ShouldRequeueTest, ExplicitRequeueDoesNotRetryUserFailures) {
                         crane::grpc::Cancelled, crane::grpc::ExceedTimeLimit,
                         crane::grpc::OutOfMemory, crane::grpc::Deadline}) {
       job.SetStatus(status);
-      for (uint32_t exit_code : {0U, 1U, 137U, 255U, 265U}) {
+      for (uint32_t exit_code : std::initializer_list<uint32_t>{
+               0U, 1U, 137U, 255U, 265U, ExitCode::EC_EXCEED_TIME_LIMIT,
+               ExitCode::EC_REACHED_DEADLINE, ExitCode::EC_EXEC_ERR,
+               ExitCode::EC_PERMISSION_DENIED}) {
         job.SetExitCode(exit_code);
         EXPECT_FALSE(job.ShouldRequeue());
       }
@@ -1614,7 +1618,7 @@ TEST(ShouldRequeueTest, DaemonLaunchFailureRequeuesWhenPrimaryNeverFinished) {
   }
 
   // Primary step spawn failure (e.g. invalid user working directory) must not
-  // trigger automatic requeue even when --requeue was explicitly requested.
+  // trigger automatic requeue even when the cluster default allows requeue.
   {
     Ctld::JobInCtld job;
     job.type = crane::grpc::Batch;
