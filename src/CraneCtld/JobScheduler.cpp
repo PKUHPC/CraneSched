@@ -599,17 +599,19 @@ bool JobScheduler::Init() {
       }
 
       bool defer_purge_for_array_tracking = false;
-      if (!mark_job_as_failed && job->IsArrayChild()) {
-        CRANE_ERROR(
-            "Recovered array child #{} from pending queue, but array children "
-            "must never be pending in the direct-to-running design.",
-            job_id);
+      if (job->IsArrayChild()) {
+        if (!mark_job_as_failed) {
+          CRANE_ERROR(
+              "Recovered array child #{} from pending queue, but array "
+              "children must never be pending in the direct-to-running design.",
+              job_id);
+        }
         if (job->ArrayJobId().has_value() && job->ArrayTaskId().has_value()) {
           recovered_terminal_array_children_to_track.push_back(
               {.parent_id = job->ArrayJobId().value(),
                .task_id = job->ArrayTaskId().value(),
                .child_id = job_id,
-               .start_time = job->StartTime()});
+               .start_time = absl::UnixEpoch()});
           defer_purge_for_array_tracking = true;
         }
         mark_job_as_failed = true;
@@ -644,15 +646,31 @@ bool JobScheduler::Init() {
             "move it to the ended queue.",
             job_id);
         job->SetStatus(crane::grpc::Failed);
-        job->SetStartTimeByUnixSecond(recovery_time_sec);
         job->SetEndTimeByUnixSecond(recovery_time_sec);
-        ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
-                                                          job->RuntimeAttr());
-        if (!ok) {
-          CRANE_ERROR(
-              "UpdateRuntimeAttrOfJob failed for job #{} when "
-              "mark the job as FAILED.",
-              job_id);
+        if (defer_purge_for_array_tracking) {
+          // Keep start_time unset in EmbeddedDB so replaying final_queue after
+          // an aborted Init() does not mistake the synthetic archival timestamp
+          // for an actual child start.
+          job->SetStartTimeByUnixSecond(0);
+          ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
+                                                            job->RuntimeAttr());
+          if (!ok) {
+            CRANE_ERROR(
+                "UpdateRuntimeAttrOfJob failed for job #{} when "
+                "mark the job as FAILED.",
+                job_id);
+          }
+          job->SetStartTimeByUnixSecond(recovery_time_sec);
+        } else {
+          job->SetStartTimeByUnixSecond(recovery_time_sec);
+          ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
+                                                            job->RuntimeAttr());
+          if (!ok) {
+            CRANE_ERROR(
+                "UpdateRuntimeAttrOfJob failed for job #{} when "
+                "mark the job as FAILED.",
+                job_id);
+          }
         }
 
         ok = g_db_client->InsertJob(job.get());

@@ -1764,6 +1764,53 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
         {dependent.get()}));
     const job_id_t dependent_id = dependent->JobId();
 
+    job_id_t unstarted_parent_id = 0;
+    job_db_id_t unstarted_parent_db_id = 0;
+    job_db_id_t pending_child_db_id = 0;
+    job_id_t unstarted_dependent_id = 0;
+    if (inject_parent_write_failure) {
+      auto unstarted_parent = std::make_unique<JobInCtld>();
+      auto unstarted_sub = make_submission();
+      unstarted_sub.set_hold(true);
+      unstarted_sub.mutable_array_spec()->set_start(1);
+      unstarted_sub.mutable_array_spec()->set_end(3);
+      unstarted_sub.mutable_array_spec()->set_max_concurrent(1);
+      unstarted_parent->SetFieldsByJobToCtld(unstarted_sub);
+      unstarted_parent->SetStatus(crane::grpc::Pending);
+      unstarted_parent->SetHeld(true);
+      unstarted_parent->SetStartTime(absl::UnixEpoch());
+      unstarted_parent->SetEndTime(absl::UnixEpoch());
+      ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+          {unstarted_parent.get()}));
+      unstarted_parent_id = unstarted_parent->JobId();
+      unstarted_parent_db_id = unstarted_parent->JobDbId();
+
+      auto pending_child = std::make_unique<JobInCtld>();
+      pending_child->SetFieldsByJobToCtld(make_submission());
+      pending_child->SetArrayTaskIdentity(unstarted_parent_id, 1);
+      pending_child->SetStatus(crane::grpc::Pending);
+      pending_child->SetStartTime(absl::UnixEpoch());
+      pending_child->SetEndTime(absl::UnixEpoch());
+      ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+          {pending_child.get()}));
+      pending_child_db_id = pending_child->JobDbId();
+
+      auto unstarted_dep = std::make_unique<JobInCtld>();
+      auto unstarted_dep_sub = make_submission();
+      unstarted_dep_sub.set_hold(true);
+      auto* unstarted_cond =
+          unstarted_dep_sub.mutable_dependencies()->add_deps();
+      unstarted_cond->set_job_id(unstarted_parent_id);
+      unstarted_cond->set_type(crane::grpc::AFTER);
+      unstarted_cond->set_delay_seconds(60);
+      unstarted_dep->SetFieldsByJobToCtld(unstarted_dep_sub);
+      unstarted_dep->SetStatus(crane::grpc::Pending);
+      unstarted_dep->SetHeld(true);
+      ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+          {unstarted_dep.get()}));
+      unstarted_dependent_id = unstarted_dep->JobId();
+    }
+
     // Stop the fixture's pre-wired scheduler handles before replacing it with a
     // freshly initialized scheduler that exercises full EmbeddedDB recovery.
     g_job_scheduler->m_cancel_job_async_handle_->close();
@@ -1786,6 +1833,10 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       ASSERT_TRUE(
           g_embedded_db_client->FetchJobDataInDb(0, parent_db_id, &stored));
       EXPECT_FALSE(stored.runtime_attr().array_parent_started());
+      ASSERT_TRUE(g_embedded_db_client->FetchJobDataInDb(0, pending_child_db_id,
+                                                         &stored));
+      EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Failed);
+      EXPECT_EQ(stored.runtime_attr().start_time().seconds(), 0);
 
       g_job_scheduler->Shutdown();
       g_account_meta_container = std::make_unique<AccountMetaContainer>();
@@ -1805,6 +1856,14 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       EXPECT_TRUE(stored.runtime_attr().array_parent_started());
       EXPECT_EQ(stored.runtime_attr().start_time().seconds(),
                 absl::ToUnixSeconds(first_start));
+      if (inject_parent_write_failure) {
+        EXPECT_FALSE(g_embedded_db_client->FetchJobDataInDb(
+            0, pending_child_db_id, &stored));
+        ASSERT_TRUE(g_embedded_db_client->FetchJobDataInDb(
+            0, unstarted_parent_db_id, &stored));
+        EXPECT_FALSE(stored.runtime_attr().array_parent_started());
+        EXPECT_EQ(stored.runtime_attr().start_time().seconds(), 0);
+      }
     }
 
     bool dep_updated = false;
@@ -1849,6 +1908,32 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_EQ(event.dependee_job_id, parent_id);
     EXPECT_EQ(event.event_time, first_start);
     EXPECT_FALSE(g_job_scheduler->m_dependency_event_queue_.try_dequeue(event));
+
+    if (inject_parent_write_failure) {
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      auto parent_it =
+          g_job_scheduler->m_pending_job_map_.find(unstarted_parent_id);
+      ASSERT_NE(parent_it, g_job_scheduler->m_pending_job_map_.end());
+      JobInCtld* unstarted_parent = parent_it->second.get();
+      EXPECT_EQ(unstarted_parent->Status(), crane::grpc::Pending);
+      EXPECT_FALSE(unstarted_parent->IsArrayParentStarted());
+      EXPECT_EQ(unstarted_parent->StartTime(), absl::UnixEpoch());
+      auto remaining = g_job_scheduler->m_array_manager_->RemainingTaskSpec(
+          unstarted_parent_id);
+      ASSERT_TRUE(remaining.has_value());
+      EXPECT_EQ(remaining->start(), 2U);
+      EXPECT_EQ(remaining->end(), 3U);
+
+      auto dep_it =
+          g_job_scheduler->m_pending_job_map_.find(unstarted_dependent_id);
+      ASSERT_NE(dep_it, g_job_scheduler->m_pending_job_map_.end());
+      EXPECT_TRUE(
+          dep_it->second->Dependencies().deps.contains(unstarted_parent_id));
+
+      unstarted_parent->AddDependent(crane::grpc::AFTER, 1000);
+      EXPECT_FALSE(
+          g_job_scheduler->m_dependency_event_queue_.try_dequeue(event));
+    }
   }
 
   void ExerciseLaterFailedChildDoesNotOverrideEarlierRunningChildStartTime() {
