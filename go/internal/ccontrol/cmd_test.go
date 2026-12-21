@@ -2,10 +2,12 @@ package ccontrol
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/testutil"
+	"github.com/tidwall/gjson"
 	"google.golang.org/grpc"
 )
 
@@ -66,5 +68,96 @@ func TestReservationFlexCreateOptions(t *testing.T) {
 	before := len(client.requests)
 	if err := executeCreateReservationCommand(command); err == nil || len(client.requests) != before {
 		t.Fatalf("invalid option reached server: err=%v", err)
+	}
+}
+
+type jobExtraAttrClient struct {
+	protos.CraneCtldClient
+	initialExtra string
+	modified     []*protos.ModifyJobsExtraAttrsRequest
+}
+
+func (c *jobExtraAttrClient) QueryJobsInfo(_ context.Context, _ *protos.QueryJobsInfoRequest, _ ...grpc.CallOption) (*protos.QueryJobsInfoReply, error) {
+	return &protos.QueryJobsInfoReply{
+		Ok: true,
+		JobInfoList: []*protos.JobInfo{{
+			JobId:           42,
+			ExtraAttr:       c.initialExtra,
+			QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+		}},
+	}, nil
+}
+
+func (c *jobExtraAttrClient) ModifyJobsExtraAttrs(_ context.Context, req *protos.ModifyJobsExtraAttrsRequest, _ ...grpc.CallOption) (*protos.ModifyJobsExtraAttrsReply, error) {
+	c.modified = append(c.modified, req)
+	return &protos.ModifyJobsExtraAttrsReply{ModifiedJobs: []uint32{42}}, nil
+}
+
+func TestUpdateJobMailOptions(t *testing.T) {
+	oldStub, oldJSON, oldJobIds := stub, FlagJson, FlagJobIds
+	t.Cleanup(func() {
+		stub, FlagJson, FlagJobIds = oldStub, oldJSON, oldJobIds
+	})
+	client := &jobExtraAttrClient{initialExtra: `{"mail":{"type":"BEGIN","user":"old@pku.edu.cn"}}`}
+	stub, FlagJson, FlagJobIds = client, false, "42"
+
+	runUpdate := func(cmdLine string) error {
+		cmd, err := CControlParser.ParseString("", cmdLine)
+		if err != nil {
+			t.Fatalf("parse %q: %v", cmdLine, err)
+		}
+		_, err = testutil.CaptureStdout(t, func() error { return executeUpdateJobCommand(cmd) })
+		return err
+	}
+
+	if err := runUpdate(`update jobid=42 mailtype=time_limit,end mailuser=u@pku.edu.cn,alice`); err != nil && err.Error() != "" {
+		t.Fatalf("valid update failed: %v", err)
+	}
+	if len(client.modified) != 1 {
+		t.Fatalf("got %d modify requests, want 1", len(client.modified))
+	}
+	extra := client.modified[0].ExtraAttrsList[42]
+	if gjson.Get(extra, "mail.type").String() != "TIMELIMIT,END" || gjson.Get(extra, "mail.user").String() != "u@pku.edu.cn,alice" {
+		t.Fatalf("updated extra = %s", extra)
+	}
+
+	if err := runUpdate(`update jobid=42 mailuser=""`); err != nil && err.Error() != "" {
+		t.Fatalf("clear mailuser failed: %v", err)
+	}
+	if len(client.modified) != 2 {
+		t.Fatalf("got %d modify requests, want 2", len(client.modified))
+	}
+	cleared := client.modified[1].ExtraAttrsList[42]
+	if gjson.Get(cleared, "mail.user").Exists() || gjson.Get(cleared, "mail.type").String() != "BEGIN" {
+		t.Fatalf("cleared extra = %s, want mail.user deleted and mail.type preserved", cleared)
+	}
+
+	for _, bad := range []string{
+		`update jobid=42 mailuser="-Ssendmail=/bin/sh"`,
+		`update jobid=42 mailtype=bogus`,
+	} {
+		err := runUpdate(bad)
+		if err == nil || !strings.Contains(err.Error(), "Invalid") {
+			t.Fatalf("command %q: got err=%v, want Invalid error", bad, err)
+		}
+	}
+	if len(client.modified) != 2 {
+		t.Fatalf("invalid updates reached server: got %d requests, want 2", len(client.modified))
+	}
+
+	// Duplicate keys must be normalized before sjson.Delete/Set so the last key wins.
+	client.initialExtra = `{"mail":{"user":"old1@pku.edu.cn","type":"END"},"mail":{"user":"old2@pku.edu.cn","type":"BEGIN"}}`
+	if err := runUpdate(`update jobid=42 mailuser=""`); err != nil && err.Error() != "" {
+		t.Fatalf("clear mailuser on duplicate keys failed: %v", err)
+	}
+	if len(client.modified) != 3 {
+		t.Fatalf("got %d modify requests, want 3", len(client.modified))
+	}
+	dedup := client.modified[2].ExtraAttrsList[42]
+	if gjson.Get(dedup, "mail.user").Exists() || gjson.Get(dedup, "mail.type").String() != "BEGIN" {
+		t.Fatalf("deduped extra = %s, want mail.user deleted and mail.type BEGIN", dedup)
+	}
+	if got := getJobExtraAttr(`{"mail":{"type":"END"},"mail":{"type":"NONE"}}`, "mail.type"); got != "NONE" {
+		t.Fatalf("getJobExtraAttr duplicate key = %q, want NONE", got)
 	}
 }

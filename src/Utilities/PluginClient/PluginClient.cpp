@@ -29,8 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
-#include <iterator>
-#include <list>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -138,12 +137,16 @@ void PluginClient::EnqueueHook_(HookEvent event) {
   if (m_stop_notification_.HasBeenNotified()) return;
 
   const bool is_trace = event.type == HookType::TRACE;
+  try {
+    m_event_queue_.push_back(std::move(event));
+  } catch (...) {
+    return;
+  }
   if (is_trace) m_trace_hooks_enqueued_.fetch_add(1, std::memory_order_release);
-  if (!m_event_queue_.enqueue(std::move(event)) && is_trace)
-    MarkTraceHooksCompleted_(1);
 }
 
-size_t PluginClient::CountTraceHookEvents_(const std::list<HookEvent>& events) {
+size_t PluginClient::CountTraceHookEvents_(
+    const std::deque<HookEvent>& events) {
   return std::count_if(
       events.begin(), events.end(),
       [](const HookEvent& event) { return event.type == HookType::TRACE; });
@@ -151,13 +154,21 @@ size_t PluginClient::CountTraceHookEvents_(const std::list<HookEvent>& events) {
 
 void PluginClient::AsyncSendThread_() {
   bool prev_conn_state = false;
+  bool stop_and_drop = false;
+  std::deque<HookEvent> events;
 
-  while (true) {
-    if (m_stop_notification_.HasBeenNotified() &&
-        (m_event_queue_.size_approx() == 0 ||
-         std::chrono::system_clock::now() >=
-             m_shutdown_deadline_.load(std::memory_order_acquire)))
-      break;
+  while (!stop_and_drop) {
+    if (m_stop_notification_.HasBeenNotified()) {
+      bool queue_empty = false;
+      {
+        std::lock_guard lock(m_rpc_mutex_);
+        queue_empty = m_event_queue_.empty();
+      }
+      if ((events.empty() && queue_empty) ||
+          std::chrono::system_clock::now() >=
+              m_shutdown_deadline_.load(std::memory_order_acquire))
+        break;
+    }
 
     // Poll in short intervals so shutdown does not wait for reconnection.
     bool connected = m_channel_->GetState(true) == GRPC_CHANNEL_READY;
@@ -181,22 +192,19 @@ void PluginClient::AsyncSendThread_() {
       continue;
     }
 
-    auto approx_size = m_event_queue_.size_approx();
-    if (approx_size == 0) {
-      if (m_stop_notification_.HasBeenNotified()) break;
-      m_stop_notification_.WaitForNotificationWithTimeout(
-          absl::Milliseconds(100));
-      continue;
+    if (events.empty()) {
+      {
+        std::lock_guard lock(m_rpc_mutex_);
+        events.swap(m_event_queue_);
+      }
+      if (events.empty()) {
+        if (m_stop_notification_.HasBeenNotified()) break;
+        m_stop_notification_.WaitForNotificationWithTimeout(
+            absl::Milliseconds(100));
+        continue;
+      }
+      CRANE_DEBUG("[Plugin] Dequeued {} hook events.", events.size());
     }
-
-    // Move events to local list
-    std::list<HookEvent> events;
-    events.resize(approx_size);
-
-    auto actual_size =
-        m_event_queue_.try_dequeue_bulk(events.begin(), approx_size);
-    events.resize(actual_size);
-    CRANE_DEBUG("[Plugin] Dequeued {} hook events.", actual_size);
 
     while (!events.empty()) {
       auto& e = events.front();
@@ -207,7 +215,7 @@ void PluginClient::AsyncSendThread_() {
           const auto shutdown_deadline =
               m_shutdown_deadline_.load(std::memory_order_acquire);
           if (std::chrono::system_clock::now() >= shutdown_deadline) {
-            MarkTraceHooksCompleted_(CountTraceHookEvents_(events));
+            stop_and_drop = true;
             break;
           }
           context.set_deadline(shutdown_deadline);
@@ -230,15 +238,14 @@ void PluginClient::AsyncSendThread_() {
             int(status.error_code()));
 
         if (status.error_code() == grpc::UNAVAILABLE) {
-          // During shutdown, drop unsent events instead of retrying
+          // During shutdown, drop unsent events instead of retrying.
           if (m_stop_notification_.HasBeenNotified()) {
-            MarkTraceHooksCompleted_(CountTraceHookEvents_(events));
+            stop_and_drop = true;
             break;
           }
-          if (!events.empty()) {
-            m_event_queue_.enqueue_bulk(std::make_move_iterator(events.begin()),
-                                        events.size());
-          }
+          // Retain the local FIFO head so later events cannot overtake it.
+          m_stop_notification_.WaitForNotificationWithTimeout(
+              absl::Milliseconds(100));
           break;
         }
       } else {
@@ -250,8 +257,14 @@ void PluginClient::AsyncSendThread_() {
     }
   }
 
-  HookEvent event;
-  while (m_event_queue_.try_dequeue(event)) MarkTraceHookCompleted_(event);
+  MarkTraceHooksCompleted_(CountTraceHookEvents_(events));
+  events.clear();
+  std::deque<HookEvent> remaining;
+  {
+    std::lock_guard lock(m_rpc_mutex_);
+    remaining.swap(m_event_queue_);
+  }
+  for (const auto& event : remaining) MarkTraceHookCompleted_(event);
 }
 
 grpc::Status PluginClient::SendStartHook_(grpc::ClientContext* context,

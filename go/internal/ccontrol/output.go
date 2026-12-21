@@ -930,10 +930,11 @@ func printResourceRequests(job *protos.JobInfo) {
 }
 
 func getJobExtraAttr(extraAttr, key string) string {
-	if !gjson.Valid(extraAttr) {
+	normalized, ok := util.NormalizeJSONObject(extraAttr)
+	if !ok {
 		return ""
 	}
-	return gjson.Get(extraAttr, key).String()
+	return gjson.Get(normalized, key).String()
 }
 
 func printMailNotification(extraAttr string) {

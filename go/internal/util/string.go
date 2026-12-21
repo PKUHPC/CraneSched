@@ -19,8 +19,11 @@
 package util
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"io"
 	"maps"
 	"math"
 	"net"
@@ -37,7 +40,6 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -735,27 +737,6 @@ func ParseJobIdStepIdStrict(jobStepId string) (uint32, uint32, error) {
 	return uint32(jobID64), uint32(stepID64), nil
 }
 
-var allowedMailTypes = map[string]struct{}{
-	"NONE":      {},
-	"BEGIN":     {},
-	"END":       {},
-	"FAIL":      {},
-	"TIMELIMIT": {},
-	"OOM":       {},
-	"ALL":       {},
-}
-
-func CheckMailType(mailtype string) bool {
-	parts := strings.Split(mailtype, ",")
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if _, ok := allowedMailTypes[part]; !ok {
-			return false
-		}
-	}
-	return true
-}
-
 func ParseLicensesString(val string) ([]*protos.JobToCtld_License, bool, error) {
 	tmpStr := strings.ReplaceAll(val, " ", "")
 	var licenseVec []string
@@ -935,16 +916,8 @@ func CheckJobArgs(job *protos.JobToCtld) error {
 			return fmt.Errorf("requesting too many CPUs: %f", CpusTotal)
 		}
 	}
-	if job.ExtraAttr != "" {
-		// Check attrs in job.ExtraAttr, e.g., mail.type, mail.user
-		mailtype := gjson.Get(job.ExtraAttr, "mail.type")
-		mailuser := gjson.Get(job.ExtraAttr, "mail.user")
-		if mailtype.Exists() != mailuser.Exists() {
-			return fmt.Errorf("incomplete mail arguments")
-		}
-		if mailtype.Exists() && !CheckMailType(mailtype.String()) {
-			return fmt.Errorf("invalid --mail-type")
-		}
+	if err := ValidateJobExtraAttrMail(&job.ExtraAttr); err != nil {
+		return err
 	}
 	if job.Dependencies != nil {
 		jobIds := make(map[uint32]bool)
@@ -1032,16 +1005,8 @@ func CheckStepArgs(step *protos.StepToCtld) error {
 			return fmt.Errorf("requesting too many CPUs: %f", CpusTotal)
 		}
 	}
-	if step.ExtraAttr != "" {
-		// Check attrs in job.ExtraAttr, e.g., mail.type, mail.user
-		mailtype := gjson.Get(step.ExtraAttr, "mail.type")
-		mailuser := gjson.Get(step.ExtraAttr, "mail.user")
-		if mailtype.Exists() != mailuser.Exists() {
-			return fmt.Errorf("incomplete mail arguments")
-		}
-		if mailtype.Exists() && !CheckMailType(mailtype.String()) {
-			return fmt.Errorf("invalid --mail-type")
-		}
+	if err := ValidateJobExtraAttrMail(&step.ExtraAttr); err != nil {
+		return err
 	}
 
 	return nil
@@ -1925,49 +1890,123 @@ func BuildNodeAliasMap(nodes []ConfigNodesList) (map[string]string, error) {
 }
 
 // Merge two JSON strings.
-// If there are overlapping keys, values from the second JSON take precedence.
+// If there are overlapping keys, values from the second JSON take precedence;
+// nested JSON objects are merged recursively.
 func AmendJobExtraAttrs(origin, new string) string {
-	if origin == "" {
-		return new
+	origMap, okOrig := unmarshalJSONObject(origin)
+	patchMap, okPatch := unmarshalJSONObject(new)
+	if !okOrig {
+		if okPatch {
+			encoded, err := marshalJSONObject(patchMap)
+			if err != nil {
+				return ""
+			}
+			return encoded
+		}
+		return ""
 	}
+	if !okPatch {
+		encoded, err := marshalJSONObject(origMap)
+		if err != nil {
+			return origin
+		}
+		return encoded
+	}
+	mergeJSONMaps(origMap, patchMap)
+	encoded, err := marshalJSONObject(origMap)
+	if err != nil {
+		return origin
+	}
+	return encoded
+}
 
-	result := gjson.Parse(new)
-	result.ForEach(func(key, value gjson.Result) bool {
-		var err error
-		// Use sjson to set/override the value in the first JSON
-		origin, err = sjson.Set(origin, key.String(), value.Value())
-		return err == nil
-	})
+func marshalJSONObject(obj map[string]any) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(obj); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
 
-	return origin
+func NormalizeJSONObject(raw string) (string, bool) {
+	obj, ok := unmarshalJSONObject(raw)
+	if !ok {
+		return "", false
+	}
+	encoded, err := marshalJSONObject(obj)
+	if err != nil {
+		return "", false
+	}
+	return encoded, true
+}
+
+func unmarshalJSONObject(raw string) (map[string]any, bool) {
+	if raw == "" {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, false
+	}
+	return obj, true
+}
+
+func mergeJSONMaps(dst, src map[string]any) {
+	for k, v := range src {
+		if srcChild, ok := v.(map[string]any); ok {
+			if dstChild, ok := dst[k].(map[string]any); ok {
+				mergeJSONMaps(dstChild, srcChild)
+				continue
+			}
+		}
+		dst[k] = v
+	}
 }
 
 type JobExtraAttrs struct {
-	ExtraAttr string
-	MailType  string
-	MailUser  string
-	Comment   string
+	ExtraAttr   string
+	MailType    string
+	MailTypeSet bool
+	MailUser    string
+	MailUserSet bool
+	Comment     string
 }
 
 func (j *JobExtraAttrs) Marshal(r *string) error {
 	var err error
 
 	extra := j.ExtraAttr
-	if extra != "" && !gjson.Valid(extra) {
-		return fmt.Errorf("invalid --extra-attr: invalid JSON string")
+	if extra != "" {
+		normalized, ok := NormalizeJSONObject(extra)
+		if !ok {
+			return fmt.Errorf("invalid --extra-attr: invalid JSON string")
+		}
+		extra = normalized
 	}
 
-	if j.MailType != "" {
-		if !CheckMailType(j.MailType) {
-			return fmt.Errorf("invalid --mail-type")
+	if j.MailType != "" || j.MailTypeSet {
+		normalized, _, err := ParseMailType(j.MailType)
+		if err != nil {
+			return err
 		}
-		extra, err = sjson.Set(extra, "mail.type", j.MailType)
+		extra, err = sjson.Set(extra, "mail.type", normalized)
 		if err != nil {
 			return fmt.Errorf("invalid --mail-type: %v", err)
 		}
 	}
 
-	if j.MailUser != "" {
+	if j.MailUser != "" || j.MailUserSet {
+		if _, err := ParseMailUser(j.MailUser); err != nil {
+			return err
+		}
 		extra, err = sjson.Set(extra, "mail.user", j.MailUser)
 		if err != nil {
 			return fmt.Errorf("invalid --mail-user: %v", err)
