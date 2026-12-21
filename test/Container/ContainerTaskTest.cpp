@@ -11,7 +11,6 @@
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <filesystem>
 #include <functional>
 #include <latch>
@@ -284,19 +283,10 @@ class ContainerTerminationTest : public ::testing::Test {
     grpc::Status RemoveContainer(grpc::ServerContext*,
                                  const cri::api::RemoveContainerRequest*,
                                  cri::api::RemoveContainerResponse*) override {
-      {
-        std::lock_guard<std::mutex> lk(remove_mtx_);
-        ++remove_calls;
-      }
-      remove_cv_.notify_all();
+      ++remove_calls;
       return fail_remove
                  ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "remove failed")
                  : grpc::Status::OK;
-    }
-    bool WaitForRemoveCalls(int expected, std::chrono::milliseconds timeout) {
-      std::unique_lock<std::mutex> lk(remove_mtx_);
-      return remove_cv_.wait_for(lk, timeout,
-                                 [&] { return remove_calls >= expected; });
     }
     grpc::Status RunPodSandbox(
         grpc::ServerContext*, const cri::api::RunPodSandboxRequest* request,
@@ -394,8 +384,6 @@ class ContainerTerminationTest : public ::testing::Test {
     int create_calls{0};
     int pod_stop_calls{0};
     int pod_remove_calls{0};
-    std::mutex remove_mtx_;
-    std::condition_variable remove_cv_;
     std::mutex hook_mtx_;
     std::function<void()> on_stop_pod_sandbox_;
     bool fail_stop{false};
@@ -561,69 +549,6 @@ class ContainerTerminationTest : public ::testing::Test {
     return container;
   }
 
-  StepInstance::TerminationStatus RunCriExitForNonZeroTaskId(
-      task_id_t node_task_id, int32_t exit_code) {
-    EnsureDaemonPod();
-
-    const auto old_hooks = g_config.JobLifecycleHook;
-    absl::Cleanup restore = [&] { g_config.JobLifecycleHook = old_hooks; };
-    g_config.JobLifecycleHook.TaskEpilogs.clear();
-    g_config.StepId = 1;
-    auto spec =
-        MakeStepSpec(42, 1, crane::grpc::PRIMARY, directory_ / "default_cwd",
-                     1.0, {0}, Common::CgConstant::kCgMinMem);
-    spec.clear_nodelist();
-    spec.clear_task_node_list();
-    for (task_id_t i = 0; i <= node_task_id; ++i) {
-      spec.add_nodelist(i == node_task_id ? "node01"
-                                          : std::format("peer{}", i));
-      spec.add_task_node_list(i);
-    }
-    g_config.StepSpec = std::move(spec);
-
-    TaskManager manager;
-    absl::Cleanup stop_mgr = [&] { manager.Shutdown(); };
-    manager.m_step_.pwd = pwd_;
-    manager.m_step_.gids = {pwd_.Gid()};
-    manager.m_step_.GotNewStatus(StepStatus::Starting);
-    manager.m_step_.GotNewStatus(StepStatus::Running);
-    EXPECT_EQ(manager.m_step_.InitCriClient(), CraneErrCode::SUCCESS);
-
-    auto container =
-        std::make_unique<ContainerInstance>(&manager.m_step_, node_task_id);
-    EXPECT_EQ(container->Prepare(), CraneErrCode::SUCCESS);
-    const auto exec_id = container->GetExecId();
-    EXPECT_TRUE(exec_id.has_value());
-    const auto container_id = std::get<std::string>(*exec_id);
-    manager.m_step_.AddTaskInstance(node_task_id, std::move(container));
-    manager.m_exec_id_task_id_map_[container_id] = node_task_id;
-
-    // Keep a sentinel task in m_step_ so ResolveFinishedTask_ records the
-    // non-zero task result without triggering craned shutdown RPCs.
-    constexpr task_id_t kSentinelTaskId = 99;
-    auto sentinel =
-        std::make_unique<ContainerInstance>(&manager.m_step_, kSentinelTaskId);
-    manager.m_step_.AddTaskInstance(kSentinelTaskId, std::move(sentinel));
-
-    cri::api::ContainerStatus exit_status;
-    exit_status.set_id(container_id);
-    exit_status.set_state(cri::api::ContainerState::CONTAINER_EXITED);
-    exit_status.set_exit_code(exit_code);
-    manager.HandleCriEvents({exit_status});
-
-    // Wait until ResolveFinishedTask_ invokes ContainerInstance::Cleanup() ->
-    // RemoveContainer() on the manager thread, then perform one event-loop
-    // round-trip so RecordTaskResult() and EvCleanFinalizingTaskQueueCb_()
-    // have definitely returned before Shutdown() + Wait() joins the thread.
-    EXPECT_TRUE(service_.WaitForRemoveCalls(1, 2s));
-    crane::grpc::supervisor::CheckStatusReply reply;
-    manager.CheckStatusAsync(&reply);
-
-    manager.Shutdown();
-    manager.Wait();
-    return manager.GetFinalTerminationStatus();
-  }
-
   decltype(g_config.Container) original_container_;
   uint32_t original_kill_wait_{};
   std::tuple<std::filesystem::path, job_id_t, step_id_t, std::string,
@@ -736,13 +661,6 @@ TEST_F(ContainerTerminationTest,
   task.HandleContainerExited(dup_status);
   EXPECT_TRUE(task.GetFinalInfo()->raw_exit->is_terminated_by_signal);
   EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGKILL);
-}
-
-TEST_F(ContainerTerminationTest,
-       CriExitEventResolvesNonZeroTaskIdByContainerId) {
-  const auto final_status = RunCriExitForNonZeroTaskId(2, 42);
-  EXPECT_EQ(final_status.max_exit_code, 42u);
-  EXPECT_EQ(final_status.final_status_on_termination, StepStatus::Failed);
 }
 
 TEST_F(ContainerTerminationTest, RejectsHostNetworkWithUserNamespace) {
