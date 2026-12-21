@@ -382,11 +382,12 @@ bool JobScheduler::Init() {
   };
   std::vector<RecoveredTerminalArrayChild>
       recovered_terminal_array_children_to_track;
+  std::unordered_map<job_id_t, job_db_id_t> deferred_ended_job_db_ids_to_purge;
   std::vector<job_id_t> failed_recovered_running_job_ids;
   auto fail_recovered_running_job = [this, &recovered_running_jobs](
                                         job_id_t job_id, const char* reason) {
     auto job_it = recovered_running_jobs.find(job_id);
-    if (job_it == recovered_running_jobs.end()) return;
+    if (job_it == recovered_running_jobs.end()) return true;
     JobInCtld* job = job_it->second.get();
     job->SetStatus(crane::grpc::Failed);
     job->SetEndTime(absl::Now());
@@ -397,6 +398,9 @@ bool JobScheduler::Init() {
             "Failed to track recovered terminal array child #{} for parent "
             "#{}: {}.",
             job_id, job->ArrayJobId().value(), CraneErrStr(track.error()));
+        if (track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+          return false;
+        }
       }
     }
     if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job->JobDbId(),
@@ -417,6 +421,7 @@ bool JobScheduler::Init() {
           job_id);
     }
     recovered_running_jobs.erase(job_it);
+    return true;
   };
   if (!running_queue.empty()) {
     CRANE_INFO("{} running job(s) recovered.", running_queue.size());
@@ -593,6 +598,7 @@ bool JobScheduler::Init() {
         mark_job_as_failed = true;
       }
 
+      bool defer_purge_for_array_tracking = false;
       if (!mark_job_as_failed && job->IsArrayChild()) {
         CRANE_ERROR(
             "Recovered array child #{} from pending queue, but array children "
@@ -604,6 +610,7 @@ bool JobScheduler::Init() {
                .task_id = job->ArrayTaskId().value(),
                .child_id = job_id,
                .start_time = job->StartTime()});
+          defer_purge_for_array_tracking = true;
         }
         mark_job_as_failed = true;
       }
@@ -656,13 +663,17 @@ bool JobScheduler::Init() {
               job->JobId());
         }
 
-        ok = g_embedded_db_client->PurgeEndedJobs(
-            {{job->JobId(), job->JobDbId()}});
-        if (!ok) {
-          CRANE_ERROR(
-              "PurgeEndedJobs failed for job #{} when recovering "
-              "pending queue.",
-              job->JobId());
+        if (defer_purge_for_array_tracking) {
+          deferred_ended_job_db_ids_to_purge[job->JobId()] = job->JobDbId();
+        } else {
+          ok = g_embedded_db_client->PurgeEndedJobs(
+              {{job->JobId(), job->JobDbId()}});
+          if (!ok) {
+            CRANE_ERROR(
+                "PurgeEndedJobs failed for job #{} when recovering "
+                "pending queue.",
+                job->JobId());
+          }
         }
       }
     }
@@ -673,9 +684,12 @@ bool JobScheduler::Init() {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     m_array_manager_->RecoverAccountingForRegisteredParents();
 
-    for (job_id_t job_id : failed_recovered_running_job_ids)
-      fail_recovered_running_job(job_id,
-                                 "reservation or allocated node missing");
+    for (job_id_t job_id : failed_recovered_running_job_ids) {
+      if (!fail_recovered_running_job(
+              job_id, "reservation or allocated node missing")) {
+        return false;
+      }
+    }
 
     std::unordered_set<job_id_t> failed_recovered_array_child_ids;
     for (const auto& [parent_id, child_ids] :
@@ -691,7 +705,9 @@ bool JobScheduler::Init() {
       }
     }
     for (job_id_t child_id : failed_recovered_array_child_ids) {
-      fail_recovered_running_job(child_id, "missing array parent");
+      if (!fail_recovered_running_job(child_id, "missing array parent")) {
+        return false;
+      }
     }
   }
 
@@ -707,7 +723,9 @@ bool JobScheduler::Init() {
   std::unordered_map<job_id_t, std::vector<step_db_id_t>>
       nonterminal_step_db_ids_by_job;
   std::vector<step_db_id_t> orphaned_recovered_step_db_ids;
-  auto mark_job_invalid = [this, &recovered_running_jobs](JobInCtld* job) {
+  bool mark_job_invalid_db_failed = false;
+  auto mark_job_invalid = [this, &recovered_running_jobs,
+                           &mark_job_invalid_db_failed](JobInCtld* job) {
     job_id_t job_id = job->JobId();
     CRANE_ERROR(
         "[Job #{}] Running job without a valid daemon step, mark the job as "
@@ -724,6 +742,10 @@ bool JobScheduler::Init() {
               "Failed to track invalid recovered array child #{} for parent "
               "#{}: {}.",
               job_id, job->ArrayJobId().value(), CraneErrStr(track.error()));
+          if (track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+            mark_job_invalid_db_failed = true;
+            return recovered_running_jobs.end();
+          }
         }
       }
     }
@@ -761,6 +783,7 @@ bool JobScheduler::Init() {
     auto it = step_snapshot.steps.find(job_id);
     if (it == step_snapshot.steps.end()) {
       job_it = mark_job_invalid(job.get());
+      if (mark_job_invalid_db_failed) return false;
       continue;
     }
     auto& records = it->second;
@@ -803,6 +826,7 @@ bool JobScheduler::Init() {
             orphaned_recovered_step_db_ids.end(), orphaned_it->second.begin(),
             orphaned_it->second.end());
       job_it = mark_job_invalid(job.get());
+      if (mark_job_invalid_db_failed) return false;
     } else {
       ++job_it;
     }
@@ -826,7 +850,6 @@ bool JobScheduler::Init() {
     CRANE_INFO("{} final job(s) might not have been put to mongodb.",
                snapshot.final_queue.size());
 
-    std::unordered_map<job_id_t, job_db_id_t> db_ids;
     for (auto& [db_id, job_in_embedded_db] : snapshot.final_queue) {
       job_id_t job_id = job_in_embedded_db.runtime_attr().job_id();
       if (job_in_embedded_db.runtime_attr().requeue_requested() &&
@@ -866,7 +889,7 @@ bool JobScheduler::Init() {
           RequeueRecoveredJobIntoPendingQueueLock_(std::move(job));
         } else {
           CRANE_ERROR("[Job #{}] Requeue DB ops failed, dropping.", job_id);
-          db_ids[job_id] = db_id;
+          deferred_ended_job_db_ids_to_purge[job_id] = db_id;
         }
         continue;
       }
@@ -889,14 +912,7 @@ bool JobScheduler::Init() {
              .start_time = start_time});
       }
 
-      db_ids[job_id] = db_id;
-    }
-
-    if (!db_ids.empty()) {
-      ok = g_embedded_db_client->PurgeEndedJobs(db_ids);
-      if (!ok) {
-        CRANE_ERROR("Failed to call g_embedded_db_client->PurgeEndedJobs()");
-      }
+      deferred_ended_job_db_ids_to_purge[job_id] = db_id;
     }
   }
 
@@ -923,6 +939,9 @@ bool JobScheduler::Init() {
           !bind.has_value()) {
         CRANE_ERROR("Failed to bind recovered array children to parent #{}",
                     parent_id);
+        if (bind.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+          return false;
+        }
         failed_recovered_array_child_ids.insert(
             failed_recovered_array_child_ids.end(), child_ids.begin(),
             child_ids.end());
@@ -930,7 +949,9 @@ bool JobScheduler::Init() {
     }
 
     for (job_id_t child_id : failed_recovered_array_child_ids) {
-      fail_recovered_running_job(child_id, "array parent bind failed");
+      if (!fail_recovered_running_job(child_id, "array parent bind failed")) {
+        return false;
+      }
     }
 
     for (const auto& entry : recovered_terminal_array_children_to_track) {
@@ -948,6 +969,9 @@ bool JobScheduler::Init() {
             "Failed to track recovered terminal pending array child #{} for "
             "parent #{}: {}.",
             entry.child_id, entry.parent_id, CraneErrStr(track.error()));
+        if (track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+          return false;
+        }
       }
     }
 
@@ -959,6 +983,16 @@ bool JobScheduler::Init() {
     if (!recovered_final_array_parents.empty()) {
       SpliceFinalArrayParentsFromPendingMapNoLock_(
           recovered_final_array_parents);
+    }
+  }
+
+  // Purge archived final-queue/terminal child records only after parent
+  // recovery metadata (including started state and start_time) has persisted.
+  if (!deferred_ended_job_db_ids_to_purge.empty()) {
+    ok = g_embedded_db_client->PurgeEndedJobs(
+        deferred_ended_job_db_ids_to_purge);
+    if (!ok) {
+      CRANE_ERROR("Failed to call g_embedded_db_client->PurgeEndedJobs()");
     }
   }
 

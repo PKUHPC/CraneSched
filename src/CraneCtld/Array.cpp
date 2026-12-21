@@ -509,6 +509,7 @@ CraneExpected<void> ArrayManager::BindRecoveredRunningChildrenForParent(
             0, meta->Parent().JobDbId(), meta->Parent().RuntimeAttr())) {
       CRANE_ERROR("Failed to persist recovered array parent #{} runtime attr.",
                   array_job_id);
+      return std::unexpected(CraneErrCode::ERR_DB_INSERT_FAILED);
     }
   }
   return {};
@@ -550,6 +551,7 @@ CraneExpected<void> ArrayManager::TrackRecoveredTerminalChild(
             0, meta->Parent().JobDbId(), meta->Parent().RuntimeAttr())) {
       CRANE_ERROR("Failed to persist recovered array parent #{} runtime attr.",
                   array_job_id);
+      return std::unexpected(CraneErrCode::ERR_DB_INSERT_FAILED);
     }
   }
   return {};

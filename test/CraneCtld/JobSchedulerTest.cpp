@@ -1088,6 +1088,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     bool fail_reset{false};
     bool fail_pending{false};
     bool fail_fixed_update{false};
+    std::optional<db_id_t> fail_update_if_exists_for_id;
     bool failed{false};
     std::function<void(job_id_t)> on_reset_step_counter;
 
@@ -1119,6 +1120,18 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       }
       return RocksDbEmbeddedStore::UpdateJobToCtldIfExists(txn, id,
                                                            job_to_ctld);
+    }
+    bool UpdateRuntimeAttrOfJobIfExists(
+        txn_id_t txn, db_id_t id,
+        const crane::grpc::RuntimeAttrOfJob& attr) override {
+      if (fail_update_if_exists_for_id.has_value() &&
+          *fail_update_if_exists_for_id == id) {
+        fail_update_if_exists_for_id.reset();
+        failed = true;
+        return false;
+      }
+      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfJobIfExists(txn, id,
+                                                                  attr);
     }
   };
 
@@ -1586,7 +1599,34 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(extra));
   }
 
-  void ExerciseFinalQueueTerminalChildRecoveryRestoresParentAfter() {
+  void ExpectParentAfterReadyTime(JobInCtld& parent, job_id_t dependent_id,
+                                  uint32_t delay_seconds,
+                                  absl::Time expected_event_time,
+                                  absl::Time expected_ready_time) {
+    JobInCtld dependent;
+    crane::grpc::Dependencies deps;
+    auto* cond = deps.add_deps();
+    cond->set_job_id(parent.JobId());
+    cond->set_type(crane::grpc::AFTER);
+    cond->set_delay_seconds(delay_seconds);
+    dependent.SetDependency(deps);
+
+    parent.AddDependent(crane::grpc::AFTER, dependent_id);
+
+    JobScheduler::DependencyEvent event;
+    ASSERT_TRUE(g_job_scheduler->m_dependency_event_queue_.try_dequeue(event));
+    EXPECT_EQ(event.dependent_job_id, dependent_id);
+    EXPECT_EQ(event.dependee_job_id, parent.JobId());
+    EXPECT_EQ(event.event_time, expected_event_time);
+    EXPECT_FALSE(g_job_scheduler->m_dependency_event_queue_.try_dequeue(event));
+
+    dependent.UpdateDependency(event.dependee_job_id, event.event_time);
+    EXPECT_TRUE(dependent.Dependencies().deps.empty());
+    EXPECT_EQ(dependent.Dependencies().ready_time, expected_ready_time);
+  }
+
+  void ExerciseFinalQueueTerminalChildRecoveryRestoresParentAfter(
+      bool inject_parent_write_failure) {
     constexpr char kRecoveryPartition[] = "array-recovery-cpu";
     const uid_t uid = ::getuid();
     const gid_t gid = ::getgid();
@@ -1688,9 +1728,11 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
         {parent.get()}));
     const job_id_t parent_id = parent->JobId();
+    const job_db_id_t parent_db_id = parent->JobDbId();
 
     const absl::Time first_start = absl::FromUnixSeconds(2500);
     const absl::Time second_start = absl::FromUnixSeconds(2600);
+    std::vector<job_db_id_t> child_db_ids;
     for (auto [task_id, start_time, end_time] :
          {std::tuple{2U, second_start, absl::FromUnixSeconds(2610)},
           std::tuple{1U, first_start, absl::FromUnixSeconds(2510)}}) {
@@ -1705,6 +1747,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
           {child.get()}));
       ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
           0, child->JobDbId(), child->RuntimeAttr()));
+      child_db_ids.push_back(child->JobDbId());
     }
 
     auto dependent = std::make_unique<JobInCtld>();
@@ -1729,7 +1772,40 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     loop_->run();
     g_job_scheduler = std::make_unique<JobScheduler>();
 
+    if (inject_parent_write_failure) {
+      auto* fault = static_cast<FailingStore*>(g_embedded_db_client.get());
+      fault->fail_update_if_exists_for_id = parent_db_id;
+      EXPECT_FALSE(g_job_scheduler->Init());
+      EXPECT_TRUE(fault->failed);
+
+      crane::grpc::JobInEmbeddedDb stored;
+      for (job_db_id_t child_db_id : child_db_ids) {
+        EXPECT_TRUE(
+            g_embedded_db_client->FetchJobDataInDb(0, child_db_id, &stored));
+      }
+      ASSERT_TRUE(
+          g_embedded_db_client->FetchJobDataInDb(0, parent_db_id, &stored));
+      EXPECT_FALSE(stored.runtime_attr().array_parent_started());
+
+      g_job_scheduler->Shutdown();
+      g_account_meta_container = std::make_unique<AccountMetaContainer>();
+      g_job_scheduler = std::make_unique<JobScheduler>();
+    }
+
     ASSERT_TRUE(g_job_scheduler->Init());
+
+    {
+      crane::grpc::JobInEmbeddedDb stored;
+      for (job_db_id_t child_db_id : child_db_ids) {
+        EXPECT_FALSE(
+            g_embedded_db_client->FetchJobDataInDb(0, child_db_id, &stored));
+      }
+      ASSERT_TRUE(
+          g_embedded_db_client->FetchJobDataInDb(0, parent_db_id, &stored));
+      EXPECT_TRUE(stored.runtime_attr().array_parent_started());
+      EXPECT_EQ(stored.runtime_attr().start_time().seconds(),
+                absl::ToUnixSeconds(first_start));
+    }
 
     bool dep_updated = false;
     for (int i = 0; i < 200; ++i) {
@@ -1815,26 +1891,8 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_TRUE(parent->IsArrayParentStarted());
     EXPECT_EQ(parent->StartTime(), earlier_start);
 
-    JobInCtld dependent;
-    crane::grpc::Dependencies deps;
-    auto* cond = deps.add_deps();
-    cond->set_job_id(parent_id);
-    cond->set_type(crane::grpc::AFTER);
-    cond->set_delay_seconds(600);
-    dependent.SetDependency(deps);
-
-    parent->AddDependent(crane::grpc::AFTER, 970);
-
-    JobScheduler::DependencyEvent event;
-    ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-    EXPECT_EQ(event.dependent_job_id, 970U);
-    EXPECT_EQ(event.dependee_job_id, parent_id);
-    EXPECT_EQ(event.event_time, earlier_start);
-    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-
-    dependent.UpdateDependency(event.dependee_job_id, event.event_time);
-    EXPECT_TRUE(dependent.Dependencies().deps.empty());
-    EXPECT_EQ(dependent.Dependencies().ready_time, absl::FromUnixSeconds(1600));
+    ExpectParentAfterReadyTime(*parent, 970, 600, earlier_start,
+                               absl::FromUnixSeconds(1600));
   }
 
   void ExerciseRecoveredParentPreservesPersistedStartTimeOverLaterChild() {
@@ -1892,26 +1950,8 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       EXPECT_TRUE(recovered_parent->IsArrayParentStarted());
       EXPECT_EQ(recovered_parent->StartTime(), first_start);
 
-      JobInCtld dependent;
-      crane::grpc::Dependencies deps;
-      auto* cond = deps.add_deps();
-      cond->set_job_id(parent_id);
-      cond->set_type(crane::grpc::AFTER);
-      cond->set_delay_seconds(600);
-      dependent.SetDependency(deps);
-
-      recovered_parent->AddDependent(crane::grpc::AFTER, 975);
-      JobScheduler::DependencyEvent event;
-      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-      EXPECT_EQ(event.dependent_job_id, 975U);
-      EXPECT_EQ(event.dependee_job_id, parent_id);
-      EXPECT_EQ(event.event_time, first_start);
-      EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-
-      dependent.UpdateDependency(event.dependee_job_id, event.event_time);
-      EXPECT_TRUE(dependent.Dependencies().deps.empty());
-      EXPECT_EQ(dependent.Dependencies().ready_time,
-                absl::FromUnixSeconds(1600));
+      ExpectParentAfterReadyTime(*recovered_parent, 975, 600, first_start,
+                                 absl::FromUnixSeconds(1600));
     }
 
     // 2. Legacy checkpoint (no array_parent_started field, but
@@ -1951,26 +1991,8 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       EXPECT_TRUE(persisted.runtime_attr().array_parent_started());
       EXPECT_EQ(persisted.runtime_attr().start_time().seconds(), 1000);
 
-      JobInCtld dependent;
-      crane::grpc::Dependencies deps;
-      auto* cond = deps.add_deps();
-      cond->set_job_id(parent_id);
-      cond->set_type(crane::grpc::AFTER);
-      cond->set_delay_seconds(600);
-      dependent.SetDependency(deps);
-
-      recovered_parent->AddDependent(crane::grpc::AFTER, 976);
-      JobScheduler::DependencyEvent event;
-      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-      EXPECT_EQ(event.dependent_job_id, 976U);
-      EXPECT_EQ(event.dependee_job_id, parent_id);
-      EXPECT_EQ(event.event_time, first_start);
-      EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-
-      dependent.UpdateDependency(event.dependee_job_id, event.event_time);
-      EXPECT_TRUE(dependent.Dependencies().deps.empty());
-      EXPECT_EQ(dependent.Dependencies().ready_time,
-                absl::FromUnixSeconds(1600));
+      ExpectParentAfterReadyTime(*recovered_parent, 976, 600, first_start,
+                                 absl::FromUnixSeconds(1600));
     }
   }
 
@@ -2025,24 +2047,8 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_TRUE(recovered_parent->IsArrayParentStarted());
     EXPECT_EQ(recovered_parent->StartTime(), actual_child_start);
 
-    JobInCtld dependent;
-    crane::grpc::Dependencies deps;
-    auto* cond = deps.add_deps();
-    cond->set_job_id(parent_id);
-    cond->set_type(crane::grpc::AFTER);
-    cond->set_delay_seconds(600);
-    dependent.SetDependency(deps);
-
-    recovered_parent->AddDependent(crane::grpc::AFTER, 981);
-    ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-    EXPECT_EQ(event.dependent_job_id, 981U);
-    EXPECT_EQ(event.dependee_job_id, parent_id);
-    EXPECT_EQ(event.event_time, actual_child_start);
-    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
-
-    dependent.UpdateDependency(event.dependee_job_id, event.event_time);
-    EXPECT_TRUE(dependent.Dependencies().deps.empty());
-    EXPECT_EQ(dependent.Dependencies().ready_time, absl::FromUnixSeconds(1800));
+    ExpectParentAfterReadyTime(*recovered_parent, 981, 600, actual_child_start,
+                               absl::FromUnixSeconds(1800));
   }
 
   JobInCtld* MakeParent(JobScheduler& scheduler, uint32_t concurrency = 1,
@@ -2951,7 +2957,11 @@ TEST_F(ArrayRequeueCancellationTest, FailedRequeueNotifiesChildDependents) {
 }
 TEST_F(ArrayRequeueCancellationTest,
        FinalQueueTerminalChildRecoveryRestoresParentAfter) {
-  ExerciseFinalQueueTerminalChildRecoveryRestoresParentAfter();
+  ExerciseFinalQueueTerminalChildRecoveryRestoresParentAfter(false);
+}
+TEST_F(ArrayRequeueCancellationTest,
+       FinalQueueRecoveryPreservesChildrenOnParentWriteFailure) {
+  ExerciseFinalQueueTerminalChildRecoveryRestoresParentAfter(true);
 }
 TEST_F(ArrayRequeueCancellationTest,
        LaterFailedChildDoesNotOverrideEarlierRunningChildStartTime) {
