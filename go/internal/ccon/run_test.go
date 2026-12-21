@@ -441,7 +441,7 @@ func TestAttachAfterRunStateMachine(t *testing.T) {
 		}
 	}
 
-	t.Run("not_ready uses phase-aware backoff with zero status queries then streams", func(t *testing.T) {
+	t.Run("not_ready uses phase-aware backoff with zero status queries before stream then checks exit", func(t *testing.T) {
 		replies := []*protos.AttachContainerStepReply{
 			errReply(protos.ErrCode_ERR_CRI_CONTAINER_NOT_READY, "pending", new(protos.JobStatus_Pending)),
 			errReply(protos.ErrCode_ERR_CRI_CONTAINER_NOT_READY, "pending", new(protos.JobStatus_Pending)),
@@ -454,22 +454,26 @@ func TestAttachAfterRunStateMachine(t *testing.T) {
 		idx := 0
 		var sleeps []time.Duration
 		streamCalls := 0
+		queryCalls := 0
 		deps := attachDeps{
 			queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
-				t.Fatal("normal attach loop must not call QueryJobsInfo")
-				return nil, nil, nil
+				if streamCalls == 0 {
+					t.Fatal("normal attach loop must not call QueryJobsInfo before stream ends")
+				}
+				queryCalls++
+				return makeJob(protos.JobStatus_Completed), makeStep(1, protos.JobStatus_Completed, "node01"), nil
 			},
 			attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
 				r := replies[idx]
 				idx++
 				return r, nil
 			},
-			stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) error {
+			stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
 				streamCalls++
 				if url != "http://node01/attach/1" {
 					t.Fatalf("stream url = %q, want http://node01/attach/1", url)
 				}
-				return nil
+				return false, nil
 			},
 			sleep: func(ctx context.Context, d time.Duration) error {
 				sleeps = append(sleeps, d)
@@ -481,8 +485,8 @@ func TestAttachAfterRunStateMachine(t *testing.T) {
 		if err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if streamCalls != 1 {
-			t.Fatalf("streamCalls = %d, want 1", streamCalls)
+		if streamCalls != 1 || queryCalls != 1 {
+			t.Fatalf("streamCalls=%d queryCalls=%d, want 1 and 1", streamCalls, queryCalls)
 		}
 		wantSleeps := []time.Duration{
 			500 * time.Millisecond, // Pending #1
@@ -497,59 +501,295 @@ func TestAttachAfterRunStateMachine(t *testing.T) {
 		}
 	})
 
-	t.Run("exited with terminal status exits immediately without querying", func(t *testing.T) {
-		for _, tc := range []struct {
-			name    string
-			status  protos.JobStatus
-			wantErr bool
-			wantSub string
-		}{
-			{
-				name:    "completed returns nil with logs hint",
-				status:  protos.JobStatus_Completed,
-				wantErr: false,
-				wantSub: "Container 100.1 already completed before attach; use 'ccon logs 100.1'",
-			},
-			{
-				name:    "failed returns backend error with status",
-				status:  protos.JobStatus_Failed,
-				wantErr: true,
-				wantSub: "status: Failed",
-			},
-			{
-				name:    "OOM returns backend error with status",
-				status:  protos.JobStatus_OutOfMemory,
-				wantErr: true,
-				wantSub: "status: OutOfMemory",
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				var out bytes.Buffer
-				deps := attachDeps{
-					queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
-						t.Fatal("queryStep should not be called when CurrentStatus is already terminal")
-						return nil, nil, nil
-					},
-					attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
-						return errReply(protos.ErrCode_ERR_CRI_CONTAINER_EXITED, "exited", new(tc.status)), nil
-					},
-					out: &out,
-				}
-				err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps)
-				if tc.wantErr {
-					if err == nil || !strings.Contains(err.Error(), tc.wantSub) || strings.Contains(err.Error(), "Stream connection lost") {
-						t.Fatalf("err = %v, want substring %q without Stream connection lost", err, tc.wantSub)
+	t.Run("post-stream EOF waits for terminal status and forwards real exit code", func(t *testing.T) {
+		t.Run("container exit 0 returns nil", func(t *testing.T) {
+			deps := attachDeps{
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
+				},
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					return false, nil
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					return makeJob(protos.JobStatus_Completed), makeStep(1, protos.JobStatus_Completed, "node01"), nil
+				},
+				out: &bytes.Buffer{},
+			}
+			if err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+
+		t.Run("container exit 42 after brief Running/Completing forwards CommandExitError(42)", func(t *testing.T) {
+			now := time.Unix(2000, 0)
+			queryCalls := 0
+			var sleeps []time.Duration
+			deps := attachDeps{
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
+				},
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					return false, nil
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					queryCalls++
+					switch queryCalls {
+					case 1:
+						return makeJob(protos.JobStatus_Running), makeStep(1, protos.JobStatus_Running, "node01"), nil
+					case 2:
+						return makeJob(protos.JobStatus_Completing), makeStep(1, protos.JobStatus_Completing, "node01"), nil
+					default:
+						step := makeStep(1, protos.JobStatus_Failed, "node01")
+						step.ExitCode = 42
+						return makeJob(protos.JobStatus_Failed), step, nil
 					}
-				} else {
-					if err != nil {
-						t.Fatalf("unexpected error: %v", err)
+				},
+				sleep: func(ctx context.Context, d time.Duration) error {
+					sleeps = append(sleeps, d)
+					now = now.Add(d)
+					return nil
+				},
+				now: func() time.Time { return now },
+				out: &bytes.Buffer{},
+			}
+			err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps)
+			var cmdExitErr *util.CommandExitError
+			if !errors.As(err, &cmdExitErr) || cmdExitErr.Code != 42 {
+				t.Fatalf("err = (%T, %v), want CommandExitError(42)", err, err)
+			}
+			wantSleeps := []time.Duration{200 * time.Millisecond, 400 * time.Millisecond}
+			if !slices.Equal(sleeps, wantSleeps) {
+				t.Fatalf("sleeps = %v, want %v", sleeps, wantSleeps)
+			}
+		})
+
+		t.Run("signal-encoded and high process exit codes decode across both paths while 324 stays ErrorBackend", func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				status   protos.JobStatus
+				rawCode  uint32
+				wantCode int
+			}{
+				{"OOM SIGKILL 256+9 -> 137", protos.JobStatus_OutOfMemory, 256 + 9, 137},
+				{"signal boundary 256+63 -> 191", protos.JobStatus_Failed, 256 + 63, 191},
+				{"high process exit 192", protos.JobStatus_Failed, 192, 192},
+				{"high process exit 196", protos.JobStatus_Failed, 196, 196},
+				{"high process exit 255", protos.JobStatus_Failed, 255, 255},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					// Post-stream EOF path
+					deps := attachDeps{
+						attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+							return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
+						},
+						stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+							return false, nil
+						},
+						queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+							step := makeStep(1, tc.status, "node01")
+							step.ExitCode = tc.rawCode
+							return makeJob(tc.status), step, nil
+						},
+						out:    &bytes.Buffer{},
+						errOut: &bytes.Buffer{},
 					}
-					if !strings.Contains(out.String(), tc.wantSub) {
-						t.Fatalf("stdout = %q, want substring %q", out.String(), tc.wantSub)
+					err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps)
+					cmdExitErr, ok := err.(*util.CommandExitError)
+					if !ok || cmdExitErr.Code != tc.wantCode {
+						t.Fatalf("post-stream err = (%T, %v), want *util.CommandExitError(%d)", err, err, tc.wantCode)
 					}
-				}
-			})
-		}
+
+					// Pre-attach exited path
+					var preErrOut bytes.Buffer
+					preDeps := attachDeps{
+						attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+							return errReply(protos.ErrCode_ERR_CRI_CONTAINER_EXITED, "exited", new(tc.status)), nil
+						},
+						queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+							step := makeStep(1, tc.status, "node01")
+							step.ExitCode = tc.rawCode
+							return makeJob(tc.status), step, nil
+						},
+						out:    &bytes.Buffer{},
+						errOut: &preErrOut,
+					}
+					preErr := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, preDeps)
+					preCmdErr, ok := preErr.(*util.CommandExitError)
+					if !ok || preCmdErr.Code != tc.wantCode {
+						t.Fatalf("pre-attach err = (%T, %v), want *util.CommandExitError(%d)", preErr, preErr, tc.wantCode)
+					}
+					if !strings.Contains(preErrOut.String(), tc.status.String()) {
+						t.Fatalf("pre-attach errOut = %q, want status %q", preErrOut.String(), tc.status.String())
+					}
+				})
+			}
+		})
+
+		t.Run("non-Completed with zero or Crane-internal exit code falls back to ErrorBackend", func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				status   protos.JobStatus
+				exitCode uint32
+			}{
+				{"failed with zero exit code", protos.JobStatus_Failed, 0},
+				{"failed with internal EC_SPAWN_FAILED 324", protos.JobStatus_Failed, 324},
+				{"exceed time limit with internal EC_EXCEED_TIME_LIMIT", protos.JobStatus_ExceedTimeLimit, 325},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					deps := attachDeps{
+						attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+							return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
+						},
+						stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+							return false, nil
+						},
+						queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+							step := makeStep(1, tc.status, "node01")
+							step.ExitCode = tc.exitCode
+							return makeJob(tc.status), step, nil
+						},
+						out: &bytes.Buffer{},
+					}
+					err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps)
+					craneErr, ok := errors.AsType[*util.CraneError](err)
+					if !ok || craneErr.Code != util.ErrorBackend {
+						t.Fatalf("err = (%T, %v), want ErrorBackend", err, err)
+					}
+				})
+			}
+		})
+
+		t.Run("user Ctrl-P Ctrl-Q detach skips terminal query and returns nil", func(t *testing.T) {
+			deps := attachDeps{
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
+				},
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					return true, nil
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					t.Fatal("queryStep must not be called after user detach")
+					return nil, nil, nil
+				},
+				out: &bytes.Buffer{},
+			}
+			if err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps); err != nil {
+				t.Fatalf("unexpected error on detach: %v", err)
+			}
+		})
+
+		t.Run("common step post-stream wait does not inherit completed parent and fails on timeout", func(t *testing.T) {
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			now := start
+			deps := attachDeps{
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/2"}, nil
+				},
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					return false, nil
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					return makeJob(protos.JobStatus_Completed), nil, nil
+				},
+				sleep: func(ctx context.Context, d time.Duration) error {
+					now = now.Add(d)
+					return nil
+				},
+				now: func() time.Time { return now },
+				out: &bytes.Buffer{},
+			}
+			err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 2, deps)
+			craneErr, ok := errors.AsType[*util.CraneError](err)
+			if !ok || craneErr.Code != util.ErrorBackend {
+				t.Fatalf("err = (%T, %v), want ErrorBackend timeout", err, err)
+			}
+			if elapsed := now.Sub(start); elapsed != attachCompletingMaxWait {
+				t.Fatalf("elapsed = %s, want %s", elapsed, attachCompletingMaxWait)
+			}
+		})
+	})
+
+	t.Run("exited with terminal status handles Completed fast path and forwards exit code on Failed", func(t *testing.T) {
+		t.Run("completed returns nil with logs hint without querying", func(t *testing.T) {
+			var out bytes.Buffer
+			deps := attachDeps{
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					t.Fatal("queryStep should not be called when CurrentStatus is Completed")
+					return nil, nil, nil
+				},
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					return errReply(protos.ErrCode_ERR_CRI_CONTAINER_EXITED, "exited", new(protos.JobStatus_Completed)), nil
+				},
+				out: &out,
+			}
+			if err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			wantSub := "Container 100.1 already completed before attach; use 'ccon logs 100.1'"
+			if !strings.Contains(out.String(), wantSub) {
+				t.Fatalf("stdout = %q, want substring %q", out.String(), wantSub)
+			}
+		})
+
+		t.Run("failed with nonzero process exit code prints hint and forwards CommandExitError", func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			deps := attachDeps{
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					return errReply(protos.ErrCode_ERR_CRI_CONTAINER_EXITED, "exited", new(protos.JobStatus_Failed)), nil
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					step := makeStep(1, protos.JobStatus_Failed, "node01")
+					step.ExitCode = 42
+					return makeJob(protos.JobStatus_Failed), step, nil
+				},
+				out:    &out,
+				errOut: &errOut,
+			}
+			err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps)
+			var cmdExitErr *util.CommandExitError
+			if !errors.As(err, &cmdExitErr) || cmdExitErr.Code != 42 {
+				t.Fatalf("err = (%T, %v), want CommandExitError(42)", err, err)
+			}
+			if !strings.Contains(errOut.String(), "status: Failed") || strings.Contains(errOut.String(), "Stream connection lost") {
+				t.Fatalf("errOut = %q, want Failed hint without Stream connection lost", errOut.String())
+			}
+		})
+
+		t.Run("failed with EC_SPAWN_FAILED or unavailable query returns ErrorBackend with status", func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				status   protos.JobStatus
+				exitCode uint32
+				qErr     error
+				wantSub  string
+			}{
+				{"spawn failure 324", protos.JobStatus_Failed, 324, nil, "status: Failed"},
+				{"OOM query failure fallback", protos.JobStatus_OutOfMemory, 0, errors.New("db unavailable"), "status: OutOfMemory"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					deps := attachDeps{
+						attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+							return errReply(protos.ErrCode_ERR_CRI_CONTAINER_EXITED, "exited", new(tc.status)), nil
+						},
+						queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+							if tc.qErr != nil {
+								return nil, nil, tc.qErr
+							}
+							step := makeStep(1, tc.status, "node01")
+							step.ExitCode = tc.exitCode
+							return makeJob(tc.status), step, nil
+						},
+						out:    &bytes.Buffer{},
+						errOut: &bytes.Buffer{},
+					}
+					err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps)
+					craneErr, ok := errors.AsType[*util.CraneError](err)
+					if !ok || craneErr.Code != util.ErrorBackend || !strings.Contains(craneErr.Error(), tc.wantSub) {
+						t.Fatalf("err = (%T, %v), want ErrorBackend containing %q", err, err, tc.wantSub)
+					}
+				})
+			}
+		})
 	})
 
 	t.Run("exited with completing waits then resolves via terminal query", func(t *testing.T) {
@@ -669,8 +909,8 @@ func TestAttachAfterRunStateMachine(t *testing.T) {
 				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
 					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
 				},
-				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) error {
-					return errors.New("connection reset by peer")
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					return false, errors.New("connection reset by peer")
 				},
 				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
 					return makeJob(protos.JobStatus_Running), makeStep(1, protos.JobStatus_Running, "node01"), nil
@@ -689,8 +929,8 @@ func TestAttachAfterRunStateMachine(t *testing.T) {
 				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
 					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
 				},
-				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) error {
-					return errors.New("404 container exited")
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					return false, errors.New("404 container exited")
 				},
 				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
 					return makeJob(protos.JobStatus_Completed), makeStep(1, protos.JobStatus_Completed, "node01"), nil
@@ -705,13 +945,44 @@ func TestAttachAfterRunStateMachine(t *testing.T) {
 			}
 		})
 
-		t.Run("canceled by signal returns nil", func(t *testing.T) {
+		t.Run("failed before attach forwards process exit code", func(t *testing.T) {
+			var errOut bytes.Buffer
 			deps := attachDeps{
 				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
 					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
 				},
-				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) error {
-					return context.Canceled
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					return false, errors.New("404 container exited")
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					step := makeStep(1, protos.JobStatus_Failed, "node01")
+					step.ExitCode = 42
+					return makeJob(protos.JobStatus_Failed), step, nil
+				},
+				out:    &bytes.Buffer{},
+				errOut: &errOut,
+			}
+			err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps)
+			var cmdExitErr *util.CommandExitError
+			if !errors.As(err, &cmdExitErr) || cmdExitErr.Code != 42 {
+				t.Fatalf("err = (%T, %v), want CommandExitError(42)", err, err)
+			}
+			if !strings.Contains(errOut.String(), "status: Failed") {
+				t.Fatalf("errOut = %q, want Failed hint", errOut.String())
+			}
+		})
+
+		t.Run("canceled by signal skips terminal query and returns nil", func(t *testing.T) {
+			deps := attachDeps{
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
+				},
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					return false, context.Canceled
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					t.Fatal("queryStep must not be called after local signal cancellation")
+					return nil, nil, nil
 				},
 				out: &bytes.Buffer{},
 			}
@@ -970,8 +1241,8 @@ func TestAttachAfterRunStateMachine(t *testing.T) {
 				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
 					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/2"}, nil
 				},
-				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) error {
-					return errors.New("connection reset by peer")
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					return false, errors.New("connection reset by peer")
 				},
 				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
 					return makeJob(protos.JobStatus_Completed), makeStep(2, protos.JobStatus_Running, "node01"), nil
@@ -1000,6 +1271,139 @@ func TestAttachAfterRunStateMachine(t *testing.T) {
 			err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps)
 			if err == nil || !strings.Contains(err.Error(), "status: Cancelled") {
 				t.Fatalf("err = %v, want Cancelled terminal status", err)
+			}
+		})
+	})
+
+	t.Run("local cancellation winning against buffered successful RPCs returns nil silently without extra queries", func(t *testing.T) {
+		t.Run("attach returns EXITED/Failed after ctx canceled", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			var out, errOut bytes.Buffer
+			attachCalls := 0
+			deps := attachDeps{
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					attachCalls++
+					cancel()
+					return errReply(protos.ErrCode_ERR_CRI_CONTAINER_EXITED, "exited", new(protos.JobStatus_Failed)), nil
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					t.Fatal("queryStep must not be called after local cancellation")
+					return nil, nil, nil
+				},
+				out:    &out,
+				errOut: &errOut,
+			}
+			if err := attachAfterRunWithDeps(ctx, &Flags{}, 100, 1, deps); err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+			if attachCalls != 1 {
+				t.Fatalf("attachCalls = %d, want 1", attachCalls)
+			}
+			if out.Len() != 0 || errOut.Len() != 0 {
+				t.Fatalf("unexpected output out=%q errOut=%q", out.String(), errOut.String())
+			}
+		})
+
+		t.Run("attach returns Ok after ctx canceled", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			var out, errOut bytes.Buffer
+			attachCalls := 0
+			deps := attachDeps{
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					attachCalls++
+					cancel()
+					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
+				},
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					t.Fatal("stream must not be called after local cancellation")
+					return false, nil
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					t.Fatal("queryStep must not be called after local cancellation")
+					return nil, nil, nil
+				},
+				out:    &out,
+				errOut: &errOut,
+			}
+			if err := attachAfterRunWithDeps(ctx, &Flags{}, 100, 1, deps); err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+			if attachCalls != 1 {
+				t.Fatalf("attachCalls = %d, want 1", attachCalls)
+			}
+			if out.Len() != 0 || errOut.Len() != 0 {
+				t.Fatalf("unexpected output out=%q errOut=%q", out.String(), errOut.String())
+			}
+		})
+
+		t.Run("post-stream queryStep returns Failed(42) after ctx canceled", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			var out, errOut bytes.Buffer
+			attachCalls := 0
+			streamCalls := 0
+			queryCalls := 0
+			deps := attachDeps{
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					attachCalls++
+					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
+				},
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					streamCalls++
+					return false, nil
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					queryCalls++
+					cancel()
+					step := makeStep(1, protos.JobStatus_Failed, "node01")
+					step.ExitCode = 42
+					return makeJob(protos.JobStatus_Failed), step, nil
+				},
+				out:    &out,
+				errOut: &errOut,
+			}
+			if err := attachAfterRunWithDeps(ctx, &Flags{}, 100, 1, deps); err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+			if attachCalls != 1 || streamCalls != 1 || queryCalls != 1 {
+				t.Fatalf("call counts attach=%d stream=%d query=%d, want 1/1/1", attachCalls, streamCalls, queryCalls)
+			}
+			if out.Len() != 0 || errOut.Len() != 0 {
+				t.Fatalf("unexpected output out=%q errOut=%q", out.String(), errOut.String())
+			}
+		})
+
+		t.Run("pre-attach queryStep returns Failed(42) after ctx canceled", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			var out, errOut bytes.Buffer
+			attachCalls := 0
+			queryCalls := 0
+			deps := attachDeps{
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					attachCalls++
+					return errReply(protos.ErrCode_ERR_CRI_CONTAINER_EXITED, "exited", new(protos.JobStatus_Failed)), nil
+				},
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					t.Fatal("stream must not be called when attach returned EXITED")
+					return false, nil
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					queryCalls++
+					cancel()
+					step := makeStep(1, protos.JobStatus_Failed, "node01")
+					step.ExitCode = 42
+					return makeJob(protos.JobStatus_Failed), step, nil
+				},
+				out:    &out,
+				errOut: &errOut,
+			}
+			if err := attachAfterRunWithDeps(ctx, &Flags{}, 100, 1, deps); err != nil {
+				t.Fatalf("err = %v, want nil", err)
+			}
+			if attachCalls != 1 || queryCalls != 1 {
+				t.Fatalf("call counts attach=%d query=%d, want 1/1", attachCalls, queryCalls)
+			}
+			if out.Len() != 0 || errOut.Len() != 0 {
+				t.Fatalf("unexpected output out=%q errOut=%q", out.String(), errOut.String())
 			}
 		})
 	})

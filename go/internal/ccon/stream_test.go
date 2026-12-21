@@ -20,9 +20,17 @@ package ccon
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/PKUHPC/CraneSched/go/internal/util"
+	k8sexec "k8s.io/client-go/util/exec"
 )
 
 // TestDetachOnPQ_SameRead verifies the canonical P-then-Q sequence delivered
@@ -254,6 +262,137 @@ func TestShouldEnableDetachRequiresStdinTTYAndTerminal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStreamWithRunnerExitErrorAndRetry(t *testing.T) {
+	t.Run("exec ExitError stops on first attempt without retry and forwards exit code", func(t *testing.T) {
+		attempts := 0
+		var sleeps []time.Duration
+		detached, err := streamWithRunner(
+			t.Context(),
+			"http://node01/exec/one-shot",
+			StreamOptions{Stdout: true, Stderr: true, Transport: "spdy"},
+			100, 1,
+			nil, false, &bytes.Buffer{},
+			func(ctx context.Context, streamURL string, opts StreamOptions, stdin io.Reader) error {
+				attempts++
+				if attempts > 1 {
+					return errors.New("404 Not Found")
+				}
+				return k8sexec.CodeExitError{
+					Err:  errors.New("command terminated with exit code 37"),
+					Code: 37,
+				}
+			},
+			func(ctx context.Context, d time.Duration) error {
+				sleeps = append(sleeps, d)
+				return nil
+			},
+		)
+		if detached {
+			t.Fatal("detached = true, want false")
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts = %d, want 1 (must not retry ExitError)", attempts)
+		}
+		if len(sleeps) != 0 {
+			t.Fatalf("sleeps = %v, want none", sleeps)
+		}
+		wrapped := wrapStreamError(err)
+		cmdExitErr, ok := wrapped.(*util.CommandExitError)
+		if !ok || cmdExitErr.Code != 37 {
+			t.Fatalf("wrapStreamError(err) = (%T, %v), want direct *util.CommandExitError(37)", wrapped, wrapped)
+		}
+	})
+
+	t.Run("wrapped exec ExitError with code 0 returns nil without retry", func(t *testing.T) {
+		attempts := 0
+		detached, err := streamWithRunner(
+			t.Context(),
+			"http://node01/exec/zero",
+			StreamOptions{Stdout: true, Transport: "spdy"},
+			100, 1,
+			nil, false, &bytes.Buffer{},
+			func(ctx context.Context, streamURL string, opts StreamOptions, stdin io.Reader) error {
+				attempts++
+				return fmt.Errorf("remotecommand: %w", k8sexec.CodeExitError{
+					Err:  errors.New("command exited with code 0"),
+					Code: 0,
+				})
+			},
+			func(ctx context.Context, d time.Duration) error {
+				t.Fatal("must not sleep on ExitError")
+				return nil
+			},
+		)
+		if detached || err != nil || attempts != 1 {
+			t.Fatalf("got (detached=%v, err=%v, attempts=%d), want (false, nil, 1)", detached, err, attempts)
+		}
+	})
+
+	t.Run("ordinary stream errors retry 3 times and wrap into backend stream-lost error", func(t *testing.T) {
+		attempts := 0
+		var sleeps []time.Duration
+		detached, err := streamWithRunner(
+			t.Context(),
+			"http://node01/exec/flaky",
+			StreamOptions{Stdout: true, Transport: "spdy"},
+			100, 1,
+			nil, false, &bytes.Buffer{},
+			func(ctx context.Context, streamURL string, opts StreamOptions, stdin io.Reader) error {
+				attempts++
+				return errors.New("connection reset by peer")
+			},
+			func(ctx context.Context, d time.Duration) error {
+				sleeps = append(sleeps, d)
+				return nil
+			},
+		)
+		if detached {
+			t.Fatal("detached = true, want false")
+		}
+		if attempts != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts)
+		}
+		wantSleeps := []time.Duration{1 * time.Second, 2 * time.Second}
+		if !slices.Equal(sleeps, wantSleeps) {
+			t.Fatalf("sleeps = %v, want %v", sleeps, wantSleeps)
+		}
+		wrapped := wrapStreamError(err)
+		craneErr, ok := errors.AsType[*util.CraneError](wrapped)
+		if !ok || craneErr.Code != util.ErrorBackend || !strings.Contains(craneErr.Error(), "Stream connection lost") || !strings.Contains(craneErr.Error(), "connection reset by peer") {
+			t.Fatalf("wrapStreamError(err) = (%T, %v), want ErrorBackend with Stream connection lost", wrapped, wrapped)
+		}
+	})
+
+	t.Run("Ctrl-P Ctrl-Q returns detached=true without retry", func(t *testing.T) {
+		attempts := 0
+		var detachOut bytes.Buffer
+		detached, err := streamWithRunner(
+			t.Context(),
+			"http://node01/attach/1",
+			StreamOptions{Stdin: true, Stdout: true, Tty: true, Transport: "spdy"},
+			100, 1,
+			bytes.NewReader([]byte{DetachFirstKey, DetachSecondKey}), true, &detachOut,
+			func(ctx context.Context, streamURL string, opts StreamOptions, stdin io.Reader) error {
+				attempts++
+				buf := make([]byte, 16)
+				_, _ = stdin.Read(buf)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			func(ctx context.Context, d time.Duration) error {
+				t.Fatal("must not retry after detach")
+				return nil
+			},
+		)
+		if !detached || err != nil || attempts != 1 {
+			t.Fatalf("got (detached=%v, err=%v, attempts=%d), want (true, nil, 1)", detached, err, attempts)
+		}
+		if !strings.Contains(detachOut.String(), "Detached from container 100.1") {
+			t.Fatalf("detachOut = %q, want detach notice", detachOut.String())
+		}
+	})
 }
 
 // stepReader hands out its chunks one at a time, simulating a TTY that

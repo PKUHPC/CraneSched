@@ -32,10 +32,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/term"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+	k8sexec "k8s.io/client-go/util/exec"
 )
 
 const (
@@ -260,10 +262,64 @@ func (t *TerminalSizeQueue) getTerminalSize() *remotecommand.TerminalSize {
 	}
 }
 
-// streamWithURL is the single ccon streaming entry point. It preserves retry
-// for ordinary stream failures and exits without retry after Ctrl-P-Q detach.
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func commandExitErrorFromExec(exitErr k8sexec.ExitError) error {
+	code := exitErr.ExitStatus()
+	if code == 0 {
+		return nil
+	}
+	if code < 0 || code > int(craneExitStatusMax) {
+		return util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("Command exited with invalid status: %d", code))
+	}
+	return &util.CommandExitError{Code: code}
+}
+
+func wrapStreamError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var cmdExitErr *util.CommandExitError
+	if errors.As(err, &cmdExitErr) {
+		return cmdExitErr
+	}
+	var craneErr *util.CraneError
+	if errors.As(err, &craneErr) {
+		return craneErr
+	}
+	return util.WrapCraneErr(util.ErrorBackend, "Stream connection lost. Please check container status with 'ccon ps' or reattach with 'ccon attach': %v", err)
+}
+
+// streamWithURL is the single ccon streaming entry point. It returns
+// detached=true after Ctrl-P-Q detach, stops immediately without retry on
+// remote command ExitError, and preserves retry for ordinary stream failures.
 func streamWithURL(ctx context.Context, streamURL string,
-	opts StreamOptions, jobID, stepID uint32) error {
+	opts StreamOptions, jobID, stepID uint32) (bool, error) {
+	return streamWithRunner(ctx, streamURL, opts, jobID, stepID,
+		os.Stdin, term.IsTerminal(int(os.Stdin.Fd())), os.Stderr,
+		streamOnce, sleepWithContext)
+}
+
+func streamWithRunner(
+	ctx context.Context,
+	streamURL string,
+	opts StreamOptions,
+	jobID, stepID uint32,
+	stdinSrc io.Reader,
+	stdinIsTerminal bool,
+	detachOut io.Writer,
+	runOnce func(ctx context.Context, streamURL string, opts StreamOptions, stdin io.Reader) error,
+	sleep func(ctx context.Context, d time.Duration) error,
+) (bool, error) {
 	var lastErr error
 	const maxRetries = 3
 
@@ -275,10 +331,10 @@ func streamWithURL(ctx context.Context, streamURL string,
 		var stdin io.Reader
 		var detector *DetachDetector
 		if opts.Stdin {
-			stdin = os.Stdin
-			if shouldEnableDetach(opts, term.IsTerminal(int(os.Stdin.Fd()))) {
+			stdin = stdinSrc
+			if shouldEnableDetach(opts, stdinIsTerminal) {
 				streamCtx, cancel = context.WithCancel(ctx)
-				detector = NewDetachDetector(os.Stdin)
+				detector = NewDetachDetector(stdinSrc)
 				stdin = detector
 				go func() {
 					select {
@@ -290,17 +346,27 @@ func streamWithURL(ctx context.Context, streamURL string,
 			}
 		}
 
-		err := streamOnce(streamCtx, streamURL, opts, stdin)
+		err := runOnce(streamCtx, streamURL, opts, stdin)
 		cancel()
 		if detector != nil && detector.IsDetached() {
-			fmt.Fprintf(os.Stderr,
+			fmt.Fprintf(detachOut,
 				"\nDetached from container %d.%d. The container is still running; "+
 					"re-attach with: ccon attach %d.%d\n",
 				jobID, stepID, jobID, stepID)
-			return nil
+			return true, nil
 		}
-		if err == nil || errors.Is(err, context.Canceled) {
-			return nil
+		if err == nil {
+			return false, nil
+		}
+		if errors.Is(err, context.Canceled) {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, nil
+		}
+		var exitErr k8sexec.ExitError
+		if errors.As(err, &exitErr) {
+			return false, commandExitErrorFromExec(exitErr)
 		}
 
 		lastErr = err
@@ -308,15 +374,13 @@ func streamWithURL(ctx context.Context, streamURL string,
 
 		if attempt < maxRetries {
 			// Wait a bit before retrying, especially for server readiness issues
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(attempt) * time.Second):
+			if sleepErr := sleep(ctx, time.Duration(attempt)*time.Second); sleepErr != nil {
+				return false, sleepErr
 			}
 		}
 	}
 
-	return fmt.Errorf("stream failed after %d attempts, last error: %w", maxRetries, lastErr)
+	return false, fmt.Errorf("stream failed after %d attempts, last error: %w", maxRetries, lastErr)
 }
 
 func streamOnce(ctx context.Context, streamURL string,

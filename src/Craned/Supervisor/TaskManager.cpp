@@ -2644,10 +2644,20 @@ const TaskExitInfo& ContainerInstance::HandleContainerExited(
   if (is_exited) {
     m_has_cri_exit_status_ = true;
   }
-  bool signaled = status.exit_code() > 128;
+  const int32_t exit_code = status.exit_code();
+  constexpr int32_t kSignalExitMin =
+      static_cast<int32_t>(ExitCode::KCrunExitCodeStatusNum) + 1;
+  constexpr int32_t kSignalExitMax =
+      static_cast<int32_t>(ExitCode::KCrunExitCodeStatusNum +
+                           ExitCode::kTerminationSignalNum) -
+      1;
+  const bool signaled =
+      exit_code >= kSignalExitMin && exit_code <= kSignalExitMax;
   m_final_info_.raw_exit = TaskExitInfo{
       .is_terminated_by_signal = signaled,
-      .value = signaled ? status.exit_code() - 128 : status.exit_code(),
+      .value = signaled ? exit_code - static_cast<int32_t>(
+                                          ExitCode::KCrunExitCodeStatusNum)
+                        : exit_code,
   };
   if (status.reason() == "OOMKilled") {
     m_final_info_.oom_reason =
