@@ -111,6 +111,34 @@ func TestBuildPodMetaRejectsHostNetworkWithUserns(t *testing.T) {
 	}
 }
 
+func TestContainerCPUFlagsPreserveExplicitValues(t *testing.T) {
+	for _, arg := range []string{"--cpus-per-task=0", "--cpus-per-task=0.01", "--cpus=0.01"} {
+		t.Run(arg, func(t *testing.T) {
+			flags := &Flags{Run: RunFlags{Network: "default"}}
+			cmd := &cobra.Command{}
+			cmd.Flags().AddFlagSet(flags.GetCraneFlagSet())
+			cmd.Flags().Float64Var(&flags.Run.Cpus, "cpus", 0, "")
+			if err := cmd.ParseFlags([]string{arg}); err != nil {
+				t.Fatal(err)
+			}
+			job, err := buildContainerJob(cmd, flags, "example.invalid/test:1", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := util.CheckJobArgs(job); err == nil || !strings.Contains(err.Error(), "0.02") {
+				t.Errorf("expected minimum CPU error for job, got %v", err)
+			}
+			step, err := buildContainerStep(cmd, flags, 1, "example.invalid/test:1", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := util.CheckStepArgs(step); err == nil || !strings.Contains(err.Error(), "0.02") {
+				t.Errorf("expected minimum CPU error for step, got %v", err)
+			}
+		})
+	}
+}
+
 func TestContainerJobEnforcesSingleTaskPerNode(t *testing.T) {
 	tests := []struct {
 		name              string

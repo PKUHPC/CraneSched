@@ -18,6 +18,8 @@
 
 #include "CtldPublicDefs.h"
 
+#include <cmath>
+
 #include "Array.h"
 #include "Database/EmbeddedDbClient.h"
 #include "JobScheduler.h"
@@ -25,6 +27,15 @@
 
 namespace Ctld {
 namespace {
+
+cpu_t RequestedCpuCount(const auto& request) {
+  if (!request.has_cpus_per_task()) return cpu_t{1};
+  // Admission checks the original double. Avoid converting malformed inputs
+  // to fixed point or using them in memory calculations before that check.
+  const double cpus = request.cpus_per_task();
+  if (!std::isfinite(cpus) || cpus < 0) return cpu_t{0};
+  return cpu_t{cpus};
+}
 
 void CancelPendingSteps_(JobInCtld* job, absl::Time cancel_time,
                          StepStatusChangeContext* context) {
@@ -1390,11 +1401,7 @@ void CommonStepInCtld::SetFieldsByStepToCtld(
         FromGrpcGresMap(step_to_ctld.gres_per_node());
   }
 
-  if (step_to_ctld.has_cpus_per_task()) {
-    req_task_res_view.SetCpuCount(cpu_t(step_to_ctld.cpus_per_task()));
-  } else {
-    req_task_res_view.SetCpuCount(cpu_t(1));
-  }
+  req_task_res_view.SetCpuCount(RequestedCpuCount(step_to_ctld));
 
   if (step_to_ctld.has_mem_per_cpu()) {
     uint64_t mem_per_task =
@@ -2547,11 +2554,7 @@ void JobInCtld::SetFieldsByJobToCtld(crane::grpc::JobToCtld const& val) {
     req_node_res_view.GetGresMap() = FromGrpcGresMap(val.gres_per_node());
   }
 
-  if (val.has_cpus_per_task()) {
-    req_task_res_view.SetCpuCount(cpu_t(val.cpus_per_task()));
-  } else {
-    req_task_res_view.SetCpuCount(cpu_t(1));
-  }
+  req_task_res_view.SetCpuCount(RequestedCpuCount(val));
 
   effective_memory_per_cpu.reset();
   if (val.has_mem_per_cpu()) SetMemoryPerCpu(val.mem_per_cpu());

@@ -12,8 +12,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -802,6 +804,63 @@ TEST_F(JobSchedulerTest, ChecksCapacityWithinNodeFilters) {
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), CraneErrCode::ERR_NO_ENOUGH_NODE);
   }
+}
+
+TEST_F(JobSchedulerTest, MinimumCpusPerTaskUsesSubmittedValue) {
+  // 0.019 and 0.02 both round to 5/256 in the scheduler.
+  const struct {
+    std::optional<double> cpus;
+    bool accepted;
+  } cases[] = {{std::nullopt, true},
+               {-1.0, false},
+               {0.0, false},
+               {0.01, false},
+               {0.015625, false},
+               {0.019, false},
+               {0.02, true},
+               {0.5, true},
+               {std::numeric_limits<double>::quiet_NaN(), false},
+               {std::numeric_limits<double>::infinity(), false}};
+  for (const auto& [cpus, accepted] : cases) {
+    auto job_request = job_.JobToCtld();
+    auto request = Request();
+    if (cpus) {
+      job_request.set_cpus_per_task(*cpus);
+      request.set_cpus_per_task(*cpus);
+    } else {
+      job_request.clear_cpus_per_task();
+      request.clear_cpus_per_task();
+    }
+    SCOPED_TRACE(request.ShortDebugString());
+    Ctld::JobInCtld job;
+    job.SetFieldsByJobToCtld(job_request);
+    auto step = MakeStep(request);
+
+    auto job_check = Ctld::JobScheduler::PreJobSubmitCheck(&job);
+    auto step_check = Ctld::JobScheduler::PreStepSubmitCheck(step.get());
+    auto admission = Admit(step.get());
+    EXPECT_EQ(job_check.has_value(), accepted);
+    EXPECT_EQ(step_check.has_value(), accepted);
+    EXPECT_EQ(admission.has_value(), accepted);
+    if (!job_check)
+      EXPECT_NE(job_check.error().find("0.02"), std::string::npos);
+    if (!step_check)
+      EXPECT_NE(step_check.error().find("0.02"), std::string::npos);
+    if (!admission)
+      EXPECT_EQ(admission.error(), CraneErrCode::ERR_INVALID_PARAM);
+  }
+}
+
+TEST_F(JobSchedulerTest, RecoveryKeepsPreviouslyAcceptedFractionalCpus) {
+  job_.MutableJobToCtld()->set_cpus_per_task(0.015625);
+  EXPECT_TRUE(
+      Ctld::JobScheduler::PreJobSubmitCheck(&job_, /*recovering=*/true));
+
+  auto request = Request();
+  request.set_cpus_per_task(0.015625);
+  auto step = MakeStep(request);
+  EXPECT_TRUE(Ctld::JobScheduler::AcquireStepAttributes(step.get(),
+                                                        /*is_recovery=*/true));
 }
 
 TEST(ContainerSubmitCheckTest,
