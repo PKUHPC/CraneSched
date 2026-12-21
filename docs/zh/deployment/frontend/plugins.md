@@ -233,7 +233,7 @@ echo "Test Mail Body" | mail -s "Test Mail Subject" recipient@example.com
 1. **创建邮件插件配置**（例如 `/etc/crane/mail.yaml`）：
 
 ```yaml
-# 邮件通知的发件人地址
+# 邮件通知的发件人地址（可选；留空时使用 /etc/s-nail.rc 中的默认发件人）
 SenderAddr: example@example.com
 
 # 仅发送主题的电子邮件（无正文）
@@ -276,17 +276,21 @@ cbatch --mail-type=ALL --mail-user=user@example.com test.job
 
 | 类型 | 描述 |
 |------|------|
-| `BEGIN` | 作业开始运行（Pending → Running）|
-| `FAILED` | 作业执行失败 |
-| `TIMELIMIT` | 作业超出时间限制 |
-| `END` | 作业完成（Running → Completed/Failed/Cancelled）|
+| `NONE` | 关闭邮件通知 |
+| `BEGIN` | 主步骤开始运行（Configuring → Running，在执行步骤之前触发）|
+| `FAIL` | 作业执行失败 |
+| `TIMELIMIT` / `TIME_LIMIT` | 作业超出时间限制（`TIME_LIMIT_50`/`80`/`90` 退化为 `TIMELIMIT` 并输出前端警告）|
+| `OOM` | 作业因内存超限终止 |
+| `END` | 作业进入终态（所有触发 EndHook 的终态，包括 Completed/Failed/Cancelled/ExceedTimeLimit/OutOfMemory 及 Pending → Cancelled 等）|
 | `ALL` | 上述所有事件 |
+
+支持以逗号组合多个事件（如 `--mail-type=END,FAIL`）。`--mail-type` 与 `--mail-user` 可单独指定；省略 `--mail-user` 时默认投递给作业属主用户名（`JobInfo.username`）。其余 Slurm 事件名（`REQUEUE`、`STAGE_OUT`、`INVALID_DEPEND`、`ARRAY_TASKS`）提交时会输出前端警告并接受，邮件插件暂不触发。
 
 ### 参数优先级
 
 - `--mail-type` 和 `--mail-user` 自动更新内部 `--extra-attr` 参数
-- 在作业脚本中：后面的选项会覆盖前面的选项
-- 在命令行上：`--mail-type/user` 始终优先于 `--extra-attr`
+- 同一来源内重复指定同一选项时，后面的值覆盖前面的值；无论出现顺序如何，`--mail-type` 和 `--mail-user` 始终覆盖 `--extra-attr` 中的对应字段
+- 命令行选项始终覆盖作业脚本中的指令
 - **建议**：除非您对 `--extra-attr` 有特定要求，否则使用 `--mail-type/user`
 
 ## 故障排除

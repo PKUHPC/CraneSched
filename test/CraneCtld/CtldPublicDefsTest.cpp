@@ -2723,3 +2723,113 @@ TEST(CtldStepStateMachineTest,
     current.ExpectFinish("node-b", 1040, tc.expected);
   }
 }
+
+TEST(CtldStepStateMachineTest, PrimaryStepStartHookSnapshot) {
+  struct PluginEnabledGuard {
+    bool original{g_config.Plugin.Enabled};
+    ~PluginEnabledGuard() { g_config.Plugin.Enabled = original; }
+  } restore_plugin;
+  g_config.Plugin.Enabled = true;
+
+  auto init_job = [](Ctld::JobInCtld& j, job_id_t id,
+                     const std::vector<CranedId>& nodes) {
+    j.type = crane::grpc::Batch;
+    j.SetJobId(id);
+    j.SetStatus(crane::grpc::JobStatus::Configuring);
+    SetupJobAllocation(j, nodes);
+    j.SetPrimaryStep(MakePrimaryStep(&j, nodes));
+  };
+
+  // Multi-node Batch executes only on the first allocated node while retaining
+  // all allocated nodes in craned_list.
+  Ctld::JobInCtld batch_job{};
+  batch_job.type = crane::grpc::Batch;
+  batch_job.SetJobId(62);
+  batch_job.SetStatus(crane::grpc::JobStatus::Configuring);
+  SetupJobAllocation(batch_job, {"node-1", "node-2"});
+  batch_job.executing_craned_ids = {"node-1"};
+  batch_job.SetPrimaryStep(MakePrimaryStep(&batch_job, {"node-1"}));
+  batch_job.SetUsername("alice");
+  batch_job.name = "begin-mail";
+  batch_job.extra_attr = R"({"mail":{"type":"BEGIN"}})";
+  batch_job.allocated_craneds_regex = "node-[1-2]";
+  batch_job.SetStartTime(absl::FromUnixSeconds(700));
+  {
+    Ctld::StepStatusChangeContext ctx;
+    batch_job.PrimaryStep()->StepStatusChange(crane::grpc::JobStatus::Starting,
+                                              0U, "", "node-1",
+                                              TimestampAt(701), &ctx);
+    ASSERT_EQ(ctx.started_jobs.size(), 1U);
+    EXPECT_EQ(ctx.started_jobs[0].job_id(), 62U);
+    EXPECT_EQ(ctx.started_jobs[0].status(), crane::grpc::JobStatus::Running);
+    EXPECT_EQ(ctx.started_jobs[0].username(), "alice");
+    EXPECT_EQ(ctx.started_jobs[0].extra_attr(), R"({"mail":{"type":"BEGIN"}})");
+    EXPECT_EQ(ctx.started_jobs[0].craned_list(), "node-[1-2]");
+    EXPECT_EQ(ctx.started_jobs[0].start_time().seconds(), 700);
+    EXPECT_EQ(ctx.started_jobs[0].requeue_count(), 0);
+    ASSERT_EQ(ctx.started_jobs[0].execution_node_size(), 1);
+    EXPECT_EQ(ctx.started_jobs[0].execution_node(0), "node-1");
+  }
+
+  // Multi-node Interactive job snapshots all execution nodes and requeue_count.
+  Ctld::JobInCtld job{};
+  init_job(job, 65, {"node-1", "node-2"});
+  auto interactive_attr = job.RuntimeAttr();
+  interactive_attr.set_requeue_count(2);
+  job.SetFieldsByRuntimeAttrOfJob(interactive_attr);
+  job.type = crane::grpc::Interactive;
+  job.PrimaryStep()->type = crane::grpc::Interactive;
+  job.SetUsername("bob");
+  job.allocated_craneds_regex = "node-[1-2]";
+  job.executing_craned_ids = {"node-1", "node-2"};
+  job.SetStartTime(absl::FromUnixSeconds(800));
+  {
+    Ctld::StepStatusChangeContext ctx;
+    job.PrimaryStep()->StepStatusChange(crane::grpc::JobStatus::Starting, 0U,
+                                        "", "node-1", TimestampAt(801), &ctx);
+    EXPECT_TRUE(ctx.started_jobs.empty());
+    job.PrimaryStep()->StepStatusChange(crane::grpc::JobStatus::Starting, 0U,
+                                        "", "node-2", TimestampAt(802), &ctx);
+    ASSERT_EQ(ctx.started_jobs.size(), 1U);
+    EXPECT_EQ(ctx.started_jobs[0].job_id(), 65U);
+    EXPECT_EQ(ctx.started_jobs[0].start_time().seconds(), 800);
+    EXPECT_EQ(ctx.started_jobs[0].requeue_count(), 2);
+    ASSERT_EQ(ctx.started_jobs[0].execution_node_size(), 2);
+    EXPECT_EQ(ctx.started_jobs[0].execution_node(0), "node-1");
+    EXPECT_EQ(ctx.started_jobs[0].execution_node(1), "node-2");
+  }
+
+  // Non-primary step entering Running must not snapshot a job StartHook.
+  {
+    auto secondary = MakePrimaryStep(&job, {"node-1"});
+    secondary->SetStepType(crane::grpc::StepType::COMMON);
+    secondary->SetStepId(1);
+    secondary->SetStepDbId(1);
+    Ctld::StepStatusChangeContext ctx;
+    secondary->StepStatusChange(crane::grpc::JobStatus::Starting, 0U, "",
+                                "node-1", TimestampAt(703), &ctx);
+    EXPECT_TRUE(ctx.started_jobs.empty());
+  }
+
+  // Cancelled job during Configuring or disabled plugin config skips snapshot.
+  {
+    Ctld::JobInCtld cancelled{};
+    init_job(cancelled, 63, {"node-1"});
+    cancelled.SetCancelRequested(true);
+    Ctld::StepStatusChangeContext ctx;
+    cancelled.PrimaryStep()->StepStatusChange(crane::grpc::JobStatus::Starting,
+                                              0U, "", "node-1",
+                                              TimestampAt(704), &ctx);
+    EXPECT_TRUE(ctx.started_jobs.empty());
+  }
+  {
+    g_config.Plugin.Enabled = false;
+    Ctld::JobInCtld disabled{};
+    init_job(disabled, 64, {"node-1"});
+    Ctld::StepStatusChangeContext ctx;
+    disabled.PrimaryStep()->StepStatusChange(crane::grpc::JobStatus::Starting,
+                                             0U, "", "node-1", TimestampAt(705),
+                                             &ctx);
+    EXPECT_TRUE(ctx.started_jobs.empty());
+  }
+}

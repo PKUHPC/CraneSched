@@ -1676,6 +1676,8 @@ class JobScheduler {
       std::vector<ArrayManager::FinalizedArrayParent>& parents)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_pending_job_map_mtx_);
 
+  static void CallPluginHookForStartedJobs_(
+      std::vector<crane::grpc::JobInfo> jobs);
   static int64_t CallPluginHookForFinalJobs_(
       std::unordered_set<JobInCtld*> const& jobs);
 
@@ -1741,9 +1743,17 @@ class JobScheduler {
   // completion writes so an older snapshot cannot overwrite durable intent.
   std::mutex m_step_runtime_mtx_;
 
+  struct RequeuingJobMeta {
+    job_db_id_t job_db_id{0};
+    crane::grpc::JobToCtld job_to_ctld;
+    std::optional<std::string> committed_extra_attr;
+  };
+
   // Ordered by job id. Those who comes earlier are in the head,
   // Because they have smaller job id.
   TreeMap<job_id_t, std::unique_ptr<JobInCtld>> m_pending_job_map_
+      ABSL_GUARDED_BY(m_pending_job_map_mtx_);
+  std::unordered_map<job_id_t, RequeuingJobMeta> m_requeuing_jobs_
       ABSL_GUARDED_BY(m_pending_job_map_mtx_);
   Mutex m_pending_job_map_mtx_;
 

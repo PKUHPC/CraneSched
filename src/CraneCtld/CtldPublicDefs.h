@@ -671,6 +671,9 @@ struct StepStatusChangeContext {
   // Jobs to requeue (collected during status change, processed after lock
   // release)
   std::vector<std::unique_ptr<JobInCtld>> requeue_jobs;
+
+  // Snapshot of jobs that just entered Running and started step execution.
+  std::vector<crane::grpc::JobInfo> started_jobs;
 };
 
 // Abstract interface of all the steps in Ctld.

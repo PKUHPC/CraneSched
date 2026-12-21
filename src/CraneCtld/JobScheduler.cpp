@@ -3889,41 +3889,65 @@ CraneErrCode JobScheduler::ChangeJobExtraAttrs(
     }
   }
 
+  std::vector<JobInCtld*> jobs_to_update;
+  std::vector<std::pair<job_id_t, RequeuingJobMeta*>> requeuing_targets;
+
   if (job == nullptr) {
-    CRANE_DEBUG("Job #{} not in Pd/Rn queue for extra attribute change!",
-                job_id);
-    return CraneErrCode::ERR_NON_EXISTENT;
-  }
-
-  std::vector<JobInCtld*> jobs_to_update{job};
-
-  if (job->IsArrayParent()) {
-    if (!m_array_manager_->IsRegisteredParent(job_id)) {
-      CRANE_ERROR(
-          "Array parent #{} is in the pending map but missing ArrayMeta.",
-          job_id);
+    if (auto rq_it = m_requeuing_jobs_.find(job_id);
+        rq_it != m_requeuing_jobs_.end()) {
+      requeuing_targets.emplace_back(rq_it->first, &rq_it->second);
+    } else {
+      CRANE_DEBUG("Job #{} not in Pd/Rn queue for extra attribute change!",
+                  job_id);
       return CraneErrCode::ERR_NON_EXISTENT;
     }
-
-    // Extra attr changes on array parent propagate only to running
-    // materialized children. Future children inherit from the parent when
-    // they are materialized.
-    for (job_id_t child_id :
-         m_array_manager_->UnfinishedChildJobIdsForParent(job_id)) {
-      auto child_it = m_running_job_map_.find(child_id);
-      if (child_it == m_running_job_map_.end()) {
-        continue;
+  } else {
+    jobs_to_update.emplace_back(job);
+    if (job->IsArrayParent()) {
+      if (!m_array_manager_->IsRegisteredParent(job_id)) {
+        CRANE_ERROR(
+            "Array parent #{} is in the pending map but missing ArrayMeta.",
+            job_id);
+        return CraneErrCode::ERR_NON_EXISTENT;
       }
-      jobs_to_update.emplace_back(child_it->second.get());
+
+      // Extra attr changes on array parent propagate to running,
+      // requeued-pending, and in-flight requeuing materialized children. Future
+      // children inherit from the parent when they are materialized.
+      for (job_id_t child_id :
+           m_array_manager_->UnfinishedChildJobIdsForParent(job_id)) {
+        if (auto child_it = m_running_job_map_.find(child_id);
+            child_it != m_running_job_map_.end()) {
+          jobs_to_update.emplace_back(child_it->second.get());
+          continue;
+        }
+        if (auto child_it = m_pending_job_map_.find(child_id);
+            child_it != m_pending_job_map_.end()) {
+          jobs_to_update.emplace_back(child_it->second.get());
+          continue;
+        }
+        if (auto rq_it = m_requeuing_jobs_.find(child_id);
+            rq_it != m_requeuing_jobs_.end()) {
+          requeuing_targets.emplace_back(rq_it->first, &rq_it->second);
+        }
+      }
     }
   }
 
-  std::vector<std::pair<JobInCtld*, crane::grpc::JobToCtld>> pending_updates;
-  pending_updates.reserve(jobs_to_update.size());
+  std::vector<std::tuple<job_id_t, job_db_id_t, crane::grpc::JobToCtld>>
+      pending_updates;
+  pending_updates.reserve(jobs_to_update.size() + requeuing_targets.size());
   for (JobInCtld* target : jobs_to_update) {
     crane::grpc::JobToCtld job_to_ctld = target->JobToCtld();
     job_to_ctld.set_extra_attr(new_extra_attr);
-    pending_updates.emplace_back(target, std::move(job_to_ctld));
+    pending_updates.emplace_back(target->JobId(), target->JobDbId(),
+                                 std::move(job_to_ctld));
+  }
+  for (const auto& [target_id, meta] : requeuing_targets) {
+    crane::grpc::JobToCtld job_to_ctld = meta->job_to_ctld;
+    job_to_ctld.set_extra_attr(new_extra_attr);
+    pending_updates.emplace_back(target_id, meta->job_db_id,
+                                 std::move(job_to_ctld));
   }
 
   txn_id_t fixed_txn_id{0};
@@ -3935,13 +3959,13 @@ CraneErrCode JobScheduler::ChangeJobExtraAttrs(
     return CraneErrCode::ERR_UPDATE_DATABASE;
   }
 
-  for (const auto& [target, job_to_ctld] : pending_updates) {
+  for (const auto& [target_id, target_db_id, job_to_ctld] : pending_updates) {
     if (!g_embedded_db_client->UpdateJobToCtldIfExists(
-            fixed_txn_id, target->JobDbId(), job_to_ctld)) {
+            fixed_txn_id, target_db_id, job_to_ctld)) {
       CRANE_ERROR(
           "Failed to persist extra attrs change for job #{} in fixed-db "
           "transaction.",
-          target->JobId());
+          target_id);
       return CraneErrCode::ERR_UPDATE_DATABASE;
     }
   }
@@ -3958,6 +3982,10 @@ CraneErrCode JobScheduler::ChangeJobExtraAttrs(
   for (JobInCtld* target : jobs_to_update) {
     target->extra_attr = new_extra_attr;
     target->MutableJobToCtld()->set_extra_attr(new_extra_attr);
+  }
+  for (auto& [target_id, meta] : requeuing_targets) {
+    meta->job_to_ctld.set_extra_attr(new_extra_attr);
+    meta->committed_extra_attr = new_extra_attr;
   }
 
   return CraneErrCode::SUCCESS;
@@ -6714,6 +6742,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
 
           // Collect raw ptr for batch EmbeddedDB write (first write:
           // terminal status). ResetAndRequeueJobs_ handles the reset afterward.
+          m_requeuing_jobs_.insert_or_assign(
+              job->JobId(), RequeuingJobMeta{.job_db_id = job->JobDbId(),
+                                             .job_to_ctld = job->JobToCtld()});
           context.rn_job_raw_ptrs.insert(job.get());
           context.requeue_jobs.emplace_back(std::move(job));
           m_running_job_map_.erase(iter);
@@ -6931,6 +6962,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   for (auto& [craned_id, steps] : context.craned_step_free_map) {
     DispatchFreeSteps_(std::move(craned_id), std::move(steps));
   }
+
+  CallPluginHookForStartedJobs_(std::move(context.started_jobs));
 
   for (auto& [craned_id, steps] : context.craned_step_exec_map) {
     // Collect traceparents before moving steps into lambda
@@ -8915,8 +8948,7 @@ void JobScheduler::PurgeFinalSteps_(const std::vector<step_db_id_t>& db_ids,
 JobScheduler::FinalTransferResult JobScheduler::ProcessFinalJobs_(
     const std::unordered_set<JobInCtld*>& jobs) {
   FinalTransferResult result = PersistAndTransferJobsToMongodb_(jobs);
-  if (result.ok || result.mongo_inserted)
-    result.plugin_hook_enqueue_ms = CallPluginHookForFinalJobs_(jobs);
+  result.plugin_hook_enqueue_ms = CallPluginHookForFinalJobs_(jobs);
   return result;
 }
 
@@ -8943,10 +8975,18 @@ void JobScheduler::SpliceFinalArrayParentsFromPendingMapNoLock_(
                                    std::memory_order::release);
 }
 
+void JobScheduler::CallPluginHookForStartedJobs_(
+    std::vector<crane::grpc::JobInfo> jobs) {
+  if (!g_config.Plugin.Enabled || g_plugin_client == nullptr || jobs.empty())
+    return;
+  g_plugin_client->StartHookAsync(std::move(jobs));
+}
+
 int64_t JobScheduler::CallPluginHookForFinalJobs_(
     std::unordered_set<JobInCtld*> const& jobs) {
   auto begin = std::chrono::steady_clock::now();
-  if (!g_config.Plugin.Enabled || jobs.empty()) return 0;
+  if (!g_config.Plugin.Enabled || g_plugin_client == nullptr || jobs.empty())
+    return 0;
 
   std::vector<crane::grpc::JobInfo> jobs_post_comp;
   jobs_post_comp.reserve(jobs.size());
@@ -9051,6 +9091,7 @@ JobScheduler::ResetAndRequeueJobs_(
   std::vector<std::unique_ptr<JobInCtld>> requeued;
   std::unordered_map<job_id_t, job_db_id_t> drop_ids;
   std::unordered_set<JobInCtld*> dropped_children;
+  std::unordered_set<JobInCtld*> dropped_jobs;
   std::vector<ArrayManager::FinalizedArrayParent> final_parents;
 
   for (auto& job : jobs) {
@@ -9063,9 +9104,8 @@ JobScheduler::ResetAndRequeueJobs_(
       job->ResetForRequeue();
       ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
                                                         job->RuntimeAttr());
-      // No new attempt was admitted. Aggregate the archived child's result.
-      if (!ok && job->IsArrayChild())
-        job->SetFieldsByRuntimeAttrOfJob(terminal_attr);
+      // No new attempt was admitted; restore terminal fields before dropping.
+      if (!ok) job->SetFieldsByRuntimeAttrOfJob(terminal_attr);
     }
     if (ok) {
       if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount) {
@@ -9080,12 +9120,24 @@ JobScheduler::ResetAndRequeueJobs_(
     } else {
       CRANE_ERROR("[Job #{}] Requeue DB ops failed, dropping.", job_id);
       if (job->IsArrayChild()) dropped_children.insert(job.get());
+      dropped_jobs.insert(job.get());
       drop_ids[job_id] = job_db_id;
     }
   }
 
-  if (!dropped_children.empty()) {
+  if (!dropped_jobs.empty()) {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
+    for (auto* dropped : dropped_jobs) {
+      if (auto rq_it = m_requeuing_jobs_.find(dropped->JobId());
+          rq_it != m_requeuing_jobs_.end()) {
+        if (rq_it->second.committed_extra_attr.has_value()) {
+          dropped->extra_attr = *rq_it->second.committed_extra_attr;
+          dropped->MutableJobToCtld()->set_extra_attr(
+              *rq_it->second.committed_extra_attr);
+        }
+        m_requeuing_jobs_.erase(rq_it);
+      }
+    }
     for (auto* child : dropped_children) {
       auto parents = m_array_manager_->OnChildTerminal(child, dropped_children);
       final_parents.insert(final_parents.end(),
@@ -9096,6 +9148,7 @@ JobScheduler::ResetAndRequeueJobs_(
   }
 
   if (!drop_ids.empty()) g_embedded_db_client->PurgeEndedJobs(drop_ids);
+  if (!dropped_jobs.empty()) CallPluginHookForFinalJobs_(dropped_jobs);
 
   if (!requeued.empty()) {
     std::vector<DeadlineTimerQueueElem> deadline_timer_vec;
@@ -9112,6 +9165,15 @@ JobScheduler::ResetAndRequeueJobs_(
 
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     for (auto& job : requeued) {
+      if (auto rq_it = m_requeuing_jobs_.find(job->JobId());
+          rq_it != m_requeuing_jobs_.end()) {
+        if (rq_it->second.committed_extra_attr.has_value()) {
+          job->extra_attr = *rq_it->second.committed_extra_attr;
+          job->MutableJobToCtld()->set_extra_attr(
+              *rq_it->second.committed_extra_attr);
+        }
+        m_requeuing_jobs_.erase(rq_it);
+      }
       if (!job->reservation.empty()) {
         bool reservation_deleted;
         {

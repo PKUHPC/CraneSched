@@ -508,11 +508,13 @@ func MainCalloc(cmd *cobra.Command, args []string) error {
 	if FlagExtraAttr != "" {
 		structExtraFromCli.ExtraAttr = FlagExtraAttr
 	}
-	if FlagMailType != "" {
+	if cmd.Flags().Changed("mail-type") || FlagMailType != "" {
 		structExtraFromCli.MailType = FlagMailType
+		structExtraFromCli.MailTypeSet = true
 	}
-	if FlagMailUser != "" {
+	if cmd.Flags().Changed("mail-user") || FlagMailUser != "" {
 		structExtraFromCli.MailUser = FlagMailUser
+		structExtraFromCli.MailUserSet = true
 	}
 	if FlagComment != "" {
 		structExtraFromCli.Comment = FlagComment
@@ -579,6 +581,7 @@ func MainCalloc(cmd *cobra.Command, args []string) error {
 	if err := util.CheckJobArgs(job); err != nil {
 		return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: %s", err))
 	}
+	util.WarnMailType(os.Stderr, "Warning: ", util.EffectiveMailType(structExtraFromCli.MailType, structExtraFromCli.ExtraAttr))
 	util.SetPropagatedEnviron(&job.Env, &job.GetUserEnv)
 
 	return StartCallocStream(job)

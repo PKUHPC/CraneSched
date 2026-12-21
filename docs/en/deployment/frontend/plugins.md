@@ -232,7 +232,7 @@ echo "Test Mail Body" | mail -s "Test Mail Subject" recipient@example.com
 1. **Create mail plugin configuration** (e.g., `/etc/crane/mail.yaml`):
 
 ```yaml
-# Sender address for mail notifications
+# Sender address for mail notifications (optional; omit to use the default from /etc/s-nail.rc)
 SenderAddr: example@example.com
 
 # Send subject-only emails (no body)
@@ -275,17 +275,21 @@ cbatch --mail-type=ALL --mail-user=user@example.com test.job
 
 | Type | Description |
 |------|-------------|
-| `BEGIN` | Job starts running (Pending → Running) |
-| `FAILED` | Job execution fails |
-| `TIMELIMIT` | Job exceeds time limit |
-| `END` | Job finishes (Running → Completed/Failed/Cancelled) |
+| `NONE` | Disable email notifications |
+| `BEGIN` | Primary step starts running (Configuring → Running, triggered before executing steps) |
+| `FAIL` | Job execution fails |
+| `TIMELIMIT` / `TIME_LIMIT` | Job exceeds time limit (`TIME_LIMIT_50`/`80`/`90` degrade to `TIMELIMIT` with a frontend warning) |
+| `OOM` | Job is killed due to out-of-memory |
+| `END` | Job reaches a terminal state (all terminal states triggering EndHook, including Completed/Failed/Cancelled/ExceedTimeLimit/OutOfMemory and Pending → Cancelled) |
 | `ALL` | All of the above events |
+
+Multiple event types can be combined with commas (for example, `--mail-type=END,FAIL`). `--mail-type` and `--mail-user` can be specified independently; when `--mail-user` is omitted, notifications default to the job owner's username (`JobInfo.username`). Additional Slurm event names (`REQUEUE`, `STAGE_OUT`, `INVALID_DEPEND`, `ARRAY_TASKS`) are accepted at submission with a frontend warning and ignored by the mail plugin.
 
 ### Parameter Priority
 
 - `--mail-type` and `--mail-user` automatically update the internal `--extra-attr` parameter
-- In job scripts: Later options override earlier ones
-- On command line: `--mail-type/user` always take precedence over `--extra-attr`
+- Within the same source, repeated flags let later values override earlier ones; regardless of flag order, `--mail-type` and `--mail-user` always override the corresponding fields in `--extra-attr`
+- Command-line options always override job script directives
 - **Recommendation**: Use `--mail-type/user` unless you have specific requirements for `--extra-attr`
 
 ## Troubleshooting
