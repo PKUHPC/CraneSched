@@ -2467,8 +2467,8 @@ void JobInCtld::UpdateDependency(job_id_t dep_job_id, absl::Time event_time) {
 void JobInCtld::AddDependent(crane::grpc::DependencyType dep_type,
                              job_id_t dep_job_id) {
   if (dep_type == crane::grpc::DependencyType::AFTER &&
-      status != crane::grpc::JobStatus::Pending) {
-    // already satisfied
+      (status != crane::grpc::JobStatus::Pending ||
+       (IsArrayParent() && IsArrayParentStarted()))) {
     g_job_scheduler->AddDependencyEvent(dep_job_id, job_id, start_time);
   } else {
     dependents[dep_type].push_back(dep_job_id);

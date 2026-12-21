@@ -498,8 +498,14 @@ CraneExpected<void> ArrayManager::TrackRecoveredTerminalChild(
     return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
   }
 
-  return TrackRecoveredTerminalChild(child->ArrayJobId().value(), *task_id,
-                                     child->JobId());
+  auto result = TrackRecoveredTerminalChild(child->ArrayJobId().value(),
+                                            *task_id, child->JobId());
+  if (result.has_value() && child->StartTimeInUnixSecond() > 0) {
+    if (auto* meta = FindMeta_(child->ArrayJobId().value())) {
+      meta->MarkParentStarted(child->StartTime());
+    }
+  }
+  return result;
 }
 
 CraneExpected<void> ArrayManager::TrackRecoveredTerminalChild(

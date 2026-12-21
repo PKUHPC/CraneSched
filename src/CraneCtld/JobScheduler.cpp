@@ -2386,10 +2386,9 @@ void JobScheduler::ScheduleThread_() {
         if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
           // Keep the parent deadline timer until the array finalizes.
           m_array_manager_->OnChildStarted(job);
-        } else {
-          job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER,
-                                       job->StartTime());
         }
+        job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER,
+                                     job->StartTime());
         // Start CraneCtld prolog after daemon allocation succeeded.
         // Sets m_ctld_prolog_pending_ on DaemonStep if prolog is configured.
         StartCraneCtldPrologThread(job);
@@ -2467,6 +2466,9 @@ void JobScheduler::ScheduleThread_() {
           job->SetStatus(crane::grpc::Failed);
           job->SetExitCode(ExitCode::EC_CGROUP_ERR);
           job->SetEndTime(absl::Now());
+          job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER,
+                                       job->EndTime());
+          job->TriggerTerminalDependencyEvents(job->EndTime());
           if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
             auto parents = m_array_manager_->OnChildTerminal(
                 job.get(), failed_job_raw_ptrs);
@@ -6771,9 +6773,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
           m_running_job_map_.erase(iter);
         } else {
           // Normal completion path
-          if (!job->IsArrayChild()) {
-            job->TriggerTerminalDependencyEvents(job->EndTime());
-          }
+          job->TriggerTerminalDependencyEvents(job->EndTime());
 
           g_account_meta_container->FreeMetaResource(*job);
           if (!job->licenses_count.empty())
@@ -9125,7 +9125,9 @@ JobScheduler::ResetAndRequeueJobs_(
       job->ResetForRequeue();
       ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
                                                         job->RuntimeAttr());
-      // No new attempt was admitted; restore terminal fields before dropping.
+      // No new attempt was admitted. Restore the terminal record before
+      // notifying dependents, firing hooks, or aggregating an array child's
+      // result.
       if (!ok) job->SetFieldsByRuntimeAttrOfJob(terminal_attr);
     }
     if (ok) {
@@ -9140,6 +9142,7 @@ JobScheduler::ResetAndRequeueJobs_(
       requeued.emplace_back(std::move(job));
     } else {
       CRANE_ERROR("[Job #{}] Requeue DB ops failed, dropping.", job_id);
+      job->TriggerTerminalDependencyEvents(job->EndTime());
       if (job->IsArrayChild()) dropped_children.insert(job.get());
       dropped_jobs.insert(job.get());
       drop_ids[job_id] = job_db_id;

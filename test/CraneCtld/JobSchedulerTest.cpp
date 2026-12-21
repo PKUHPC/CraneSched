@@ -1317,14 +1317,194 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_TRUE(arrays.OnChildTerminal(configuring_child, {}).empty());
   }
 
-  JobInCtld* MakeParent(JobScheduler& scheduler, uint32_t concurrency = 1) {
+  void ExerciseArrayChildCompletionTriggersOwnDependents() {
+    ScopedArchiveClient archive;
+    auto& scheduler = *g_job_scheduler;
+    auto* parent = MakeParent(scheduler, 1, 3);
+    const job_id_t parent_id = parent->JobId();
+    auto& arrays = *scheduler.m_array_manager_;
+
+    const auto install_running_child = [&](absl::Time start_time,
+                                           crane::grpc::JobStatus primary_st,
+                                           uint32_t primary_ec) {
+      auto child = arrays.MaterializeChildForAllocation(parent, start_time);
+      EXPECT_NE(child, nullptr);
+      child->MutableJobToCtld()->set_no_requeue(true);
+      child->SetStatus(crane::grpc::Running);
+      child->SetStartTime(start_time);
+      child->SetEndTime(start_time + absl::Seconds(60));
+      child->SetPrimaryStepStatus(primary_st);
+      child->SetPrimaryStepExitCode(primary_ec);
+      const job_id_t child_id = child->JobId();
+
+      auto daemon = std::make_unique<DaemonStepInCtld>();
+      daemon->job = child.get();
+      daemon->job_id = child_id;
+      daemon->type = crane::grpc::Batch;
+      daemon->SetStepType(crane::grpc::DAEMON);
+      daemon->SetStepId(kDaemonStepId);
+      daemon->SetExecutionNodes({"n1"});
+      daemon->SetRunningNodes({"n1"});
+      daemon->SetStatus(crane::grpc::Completing);
+      EXPECT_TRUE(g_embedded_db_client->AppendSteps({daemon.get()}));
+      child->SetDaemonStep(std::move(daemon));
+
+      auto* raw = child.get();
+      scheduler.m_running_job_map_.emplace(child_id, std::move(child));
+      arrays.OnChildStarted(raw);
+      return raw;
+    };
+
+    auto* child1 = install_running_child(absl::FromUnixSeconds(1000),
+                                         crane::grpc::Completed, 0);
+    const job_id_t child1_id = child1->JobId();
+    child1->AddDependent(crane::grpc::AFTER_ANY, 910);
+    child1->AddDependent(crane::grpc::AFTER_OK, 911);
+    child1->AddDependent(crane::grpc::AFTER_NOT_OK, 912);
+
+    google::protobuf::Timestamp end1_ts;
+    end1_ts.set_seconds(1015);
+    scheduler.StepStatusChangeAsync(child1_id, kDaemonStepId, "n1",
+                                    crane::grpc::Completed, 0, "", end1_ts);
+    scheduler.CleanJobStatusChangeQueueCb_();
+    scheduler.m_rpc_worker_pool_->wait();
+
+    EXPECT_TRUE(arrays.IsRegisteredParent(parent_id));
+    for (auto [dependent, expected_time] :
+         {std::pair{910U, absl::FromUnixSeconds(1015)},
+          {911U, absl::FromUnixSeconds(1015)},
+          {912U, absl::InfiniteFuture()}}) {
+      JobScheduler::DependencyEvent event;
+      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+      EXPECT_EQ(event.dependent_job_id, dependent);
+      EXPECT_EQ(event.dependee_job_id, child1_id);
+      EXPECT_EQ(event.event_time, expected_time);
+    }
+    JobScheduler::DependencyEvent extra;
+    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(extra));
+
+    auto* child2 = install_running_child(absl::FromUnixSeconds(1020),
+                                         crane::grpc::Failed, 7);
+    const job_id_t child2_id = child2->JobId();
+    child2->AddDependent(crane::grpc::AFTER_ANY, 920);
+    child2->AddDependent(crane::grpc::AFTER_OK, 921);
+    child2->AddDependent(crane::grpc::AFTER_NOT_OK, 922);
+
+    google::protobuf::Timestamp end2_ts;
+    end2_ts.set_seconds(1035);
+    scheduler.StepStatusChangeAsync(child2_id, kDaemonStepId, "n1",
+                                    crane::grpc::Completed, 0, "", end2_ts);
+    scheduler.CleanJobStatusChangeQueueCb_();
+    scheduler.m_rpc_worker_pool_->wait();
+
+    EXPECT_TRUE(arrays.IsRegisteredParent(parent_id));
+    for (auto [dependent, expected_time] :
+         {std::pair{920U, absl::FromUnixSeconds(1035)},
+          {921U, absl::InfiniteFuture()},
+          {922U, absl::FromUnixSeconds(1035)}}) {
+      JobScheduler::DependencyEvent event;
+      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+      EXPECT_EQ(event.dependent_job_id, dependent);
+      EXPECT_EQ(event.dependee_job_id, child2_id);
+      EXPECT_EQ(event.event_time, expected_time);
+    }
+    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(extra));
+  }
+
+  void ExerciseStartedArrayParentImmediatelySatisfiesAfterDependent() {
+    auto& scheduler = *g_job_scheduler;
+    auto* parent = MakeParent(scheduler, 1);
+    const job_id_t parent_id = parent->JobId();
+    auto& arrays = *scheduler.m_array_manager_;
+
+    auto child = arrays.MaterializeChildForAllocation(parent, absl::Now());
+    ASSERT_NE(child, nullptr);
+    const absl::Time child_start = absl::FromUnixSeconds(2000);
+    child->SetStatus(crane::grpc::Running);
+    child->SetStartTime(child_start);
+    ASSERT_TRUE(arrays.OnChildStarted(child.get()));
+    EXPECT_EQ(parent->Status(), crane::grpc::Pending);
+
+    parent->AddDependent(crane::grpc::AFTER, 940);
+    parent->AddDependent(crane::grpc::AFTER_OK, 941);
+
+    JobScheduler::DependencyEvent event;
+    ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+    EXPECT_EQ(event.dependent_job_id, 940U);
+    EXPECT_EQ(event.dependee_job_id, parent_id);
+    EXPECT_EQ(event.event_time, child_start);
+    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+
+    auto* recovered_parent = MakeParent(scheduler, 1);
+    const job_id_t recovered_parent_id = recovered_parent->JobId();
+    auto recovered_child = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld child_sub;
+    child_sub.set_uid(::getuid());
+    child_sub.set_type(crane::grpc::Batch);
+    recovered_child->SetFieldsByJobToCtld(child_sub);
+    recovered_child->SetJobId(recovered_parent_id + 100);
+    recovered_child->SetArrayTaskIdentity(recovered_parent_id, 1);
+    const absl::Time recovered_start = absl::FromUnixSeconds(2500);
+    recovered_child->SetStartTime(recovered_start);
+    recovered_child->SetStatus(crane::grpc::Failed);
+    ASSERT_TRUE(
+        arrays.TrackRecoveredTerminalChild(recovered_child.get()).has_value());
+
+    recovered_parent->AddDependent(crane::grpc::AFTER, 950);
+    ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+    EXPECT_EQ(event.dependent_job_id, 950U);
+    EXPECT_EQ(event.dependee_job_id, recovered_parent_id);
+    EXPECT_EQ(event.event_time, recovered_start);
+    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+  }
+
+  void ExerciseFailedRequeueNotifiesChildDependents() {
+    auto& scheduler = *g_job_scheduler;
+    auto* parent = MakeParent(scheduler, 1);
+    auto& arrays = *scheduler.m_array_manager_;
+    auto child = arrays.MaterializeChildForAllocation(parent, absl::Now());
+    ASSERT_NE(child, nullptr);
+    const job_id_t child_id = child->JobId();
+    const absl::Time end_time = absl::FromUnixSeconds(3020);
+    child->SetCranedIds({"node0"});
+    child->SetStatus(crane::grpc::Failed);
+    child->SetExitCode(17);
+    child->SetStartTime(absl::FromUnixSeconds(3000));
+    child->SetEndTime(end_time);
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, child->JobDbId(), child->RuntimeAttr()));
+    child->AddDependent(crane::grpc::AFTER_ANY, 960);
+    child->AddDependent(crane::grpc::AFTER_OK, 961);
+    child->AddDependent(crane::grpc::AFTER_NOT_OK, 962);
+
+    auto* fault = static_cast<FailingStore*>(g_embedded_db_client.get());
+    fault->fail_pending = true;
+    std::vector<std::unique_ptr<JobInCtld>> jobs;
+    jobs.emplace_back(std::move(child));
+    (void)scheduler.ResetAndRequeueJobs_(jobs);
+
+    for (auto [dependent, expected_time] : {std::pair{960U, end_time},
+                                            {961U, absl::InfiniteFuture()},
+                                            {962U, end_time}}) {
+      JobScheduler::DependencyEvent event;
+      ASSERT_TRUE(scheduler.m_dependency_event_queue_.try_dequeue(event));
+      EXPECT_EQ(event.dependent_job_id, dependent);
+      EXPECT_EQ(event.dependee_job_id, child_id);
+      EXPECT_EQ(event.event_time, expected_time);
+    }
+    JobScheduler::DependencyEvent extra;
+    EXPECT_FALSE(scheduler.m_dependency_event_queue_.try_dequeue(extra));
+  }
+
+  JobInCtld* MakeParent(JobScheduler& scheduler, uint32_t concurrency = 1,
+                        uint32_t end = 2) {
     auto parent = std::make_unique<JobInCtld>();
     crane::grpc::JobToCtld submission;
     submission.set_uid(::getuid());
     submission.set_type(crane::grpc::Batch);
     submission.mutable_time_limit()->set_seconds(300);
     submission.mutable_array_spec()->set_start(1);
-    submission.mutable_array_spec()->set_end(2);
+    submission.mutable_array_spec()->set_end(end);
     submission.mutable_array_spec()->set_max_concurrent(concurrency);
     parent->SetFieldsByJobToCtld(submission);
     parent->account_chain.emplace_back("test-account");
@@ -2208,6 +2388,17 @@ TEST_F(ArrayRequeueCancellationTest,
 TEST_F(ArrayRequeueCancellationTest,
        OnlineFinalizationUsesLatestConfirmedStepExit) {
   ExerciseOnlineFinalizationUsesLatestConfirmedStepExit();
+}
+TEST_F(ArrayRequeueCancellationTest,
+       ArrayChildCompletionTriggersOwnDependents) {
+  ExerciseArrayChildCompletionTriggersOwnDependents();
+}
+TEST_F(ArrayRequeueCancellationTest,
+       StartedArrayParentImmediatelySatisfiesAfterDependent) {
+  ExerciseStartedArrayParentImmediatelySatisfiesAfterDependent();
+}
+TEST_F(ArrayRequeueCancellationTest, FailedRequeueNotifiesChildDependents) {
+  ExerciseFailedRequeueNotifiesChildDependents();
 }
 
 TEST_F(ArrayRequeueCancellationTest,
