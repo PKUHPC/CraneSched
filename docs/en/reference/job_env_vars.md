@@ -264,7 +264,8 @@ job metadata only; submission and service environments are not inherited. Set an
 Available fields are `CRANE_CLUSTER_NAME`, `CRANE_JOB_{ID,UID,USER,GID,NAME,ACCOUNT,PARTITION,QOS,NODELIST,NUM_NODES,WORK_DIR}`
 and `CRANE_WORKING_DIR` (a work-directory alias). Materialized array children also receive `CRANE_ARRAY_JOB_ID` and `CRANE_ARRAY_TASK_ID`.
 
-`EnableSlurmCompatibleEnv` adds matching `SLURM_` aliases except for `CRANE_WORKING_DIR`, plus `SLURM_JOBID`.
+`EnableSlurmCompatibleEnv` adds matching `SLURM_` aliases except for `CRANE_WORKING_DIR`, plus `SLURM_JOBID`, `SLURM_ACCOUNT` and `SLURM_PARTITION`.
+Materialized array children also receive `SLURM_ARRAY_TASK_COUNT`.
 Node lists use semicolons for Crane and commas for Slurm. Treat field values as data, not commands.
 
 ### Compute-node and Task Hooks
@@ -306,7 +307,7 @@ These PMIx additions replace same-name values in the prepared native task enviro
 
 ## Slurm-Compatible Environment Variables
 
-The shipped `etc/config.yaml` sets `EnableSlurmCompatibleEnv: true` at the top level, so CraneSched generates the additional variables listed below. If the cluster configuration omits this setting, CraneSched uses `false`. See [Cluster Configuration](../deployment/configuration/config.md). These variables support scripts and launchers and do not imply support for every Slurm command option.
+CraneSched generates the following variables by default. To opt out, set the top-level `EnableSlurmCompatibleEnv` to `false` in the [cluster configuration](../deployment/configuration/config.md). These variables support scripts and launchers and do not imply support for every Slurm command option.
 
 These tables describe compute-node task environments with the switch enabled. Disabling it does not remove user-propagated `SLURM_*` variables, and native PMIx still supplies the four-variable subset described above. Controller hooks use the separate field set documented under [Controller Prolog/Epilog](#controller-prologepilog).
 
@@ -316,6 +317,7 @@ These tables describe compute-node task environments with the switch enabled. Di
 | --- | --- |
 | `SLURM_JOB_ID`, `SLURM_JOBID` | Job ID |
 | `SLURM_JOB_NAME`, `SLURM_JOB_ACCOUNT`, `SLURM_JOB_PARTITION`, `SLURM_JOB_QOS` | Job name, account, partition, and QoS |
+| `SLURM_ACCOUNT`, `SLURM_PARTITION` | Aliases for `SLURM_JOB_ACCOUNT` and `SLURM_JOB_PARTITION`, respectively |
 | `SLURM_JOB_UID`, `SLURM_JOB_GID` | Job user's UID and effective GID |
 | `SLURM_JOB_USER` | Username resolved from the execution UID during step environment initialization; generated when account lookup succeeds |
 | `SLURM_CLUSTER_NAME`, `SLURMD_NODENAME` | Cluster name and current Craned node name |
@@ -327,6 +329,7 @@ These tables describe compute-node task environments with the switch enabled. Di
 | `SLURM_JOB_START_TIME` | Job start time as a Unix timestamp in seconds |
 | `SLURM_RESTART_COUNT` | Number of times the job has been requeued (`0` on the initial launch) |
 | `SLURM_ARRAY_JOB_ID`, `SLURM_ARRAY_TASK_ID` | Parent array job ID and task index, set only for expanded array tasks |
+| `SLURM_ARRAY_TASK_COUNT` | Total tasks in the original array, accounting for the stride. For example, each child of `1-7:3%2` receives `3` regardless of the concurrency limit |
 
 ### Step and Task Information
 
@@ -340,6 +343,7 @@ These tables describe compute-node task environments with the switch enabled. Di
 | `SLURM_STEP_NODELIST`, `SLURM_STEP_NUM_NODES` | Current step's comma-separated node list and node count, with the same context rules as `CRANE_STEP_NODELIST` |
 | `SLURM_STEP_NUM_TASKS` | Tasks actually launched for the current execution unit; for a batch PRIMARY this counts script tasks, not the MPI ranks the full allocation can accommodate |
 | `SLURM_STEP_TASKS_PER_NODE` | Actual task counts in node-list order inside a `crun` step |
+| `SLURM_MPI_TYPE` | MPI protocol selected by the current `crun` step (`pmix` or `pmi2`). Generated only for steps using MPI |
 | `SLURM_NODEID`, `SLURM_STEP_NODEID` | Zero-based node index, relative to the step's node list inside a `crun` step. `SLURM_STEP_NODEID` applies only to step contexts |
 | `SLURM_PROCID`, `SLURM_LOCALID` | Zero-based global and node-local task IDs in task processes and task epilogs |
 | `SLURM_STEP_PROCID`, `SLURM_STEP_LOCALID` | Corresponding task IDs in `crun` step processes and task epilogs; PMIx tasks use their ranks |

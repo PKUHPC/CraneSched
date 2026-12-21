@@ -699,6 +699,8 @@ crane::grpc::JobToD DaemonStepInCtld::GetJobToD(
     auto* array_task = job_to_d.mutable_array_task();
     array_task->set_array_job_id(identity->array_job_id);
     array_task->set_task_id(identity->task_id);
+    if (job->RuntimeAttr().has_array_task_count())
+      job_to_d.set_array_task_count(job->RuntimeAttr().array_task_count());
   }
   return job_to_d;
 }
@@ -2368,10 +2370,12 @@ void JobInCtld::SetArrayMaterializationComplete(bool complete) {
   }
 }
 
-void JobInCtld::SetArrayTaskIdentity(job_id_t val, array_task_id_t task_id) {
+void JobInCtld::SetArrayTaskIdentity(job_id_t val, array_task_id_t task_id,
+                                     uint32_t task_count) {
   auto* array_task = runtime_attr.mutable_array_task();
   array_task->set_array_job_id(val);
   array_task->set_task_id(task_id);
+  runtime_attr.set_array_task_count(task_count);
 }
 
 std::optional<JobInCtld::ArrayTaskIdentity> JobInCtld::GetArrayTaskIdentity()
@@ -2409,11 +2413,17 @@ RunPrologEpilogArgs JobInCtld::GetControllerHookArgs(bool is_epilog) const {
   hook_env.emplace("CRANE_WORKING_DIR", cwd);
   if (g_config.EnableSlurmCompatibleEnv) {
     hook_env.emplace("SLURM_JOBID", std::to_string(job_id));
+    hook_env.emplace("SLURM_ACCOUNT", account);
+    hook_env.emplace("SLURM_PARTITION", partition_id);
     hook_env.emplace("SLURM_JOB_NODELIST", absl::StrJoin(craned_ids, ","));
   }
   if (auto identity = GetArrayTaskIdentity()) {
     add("ARRAY_JOB_ID", std::to_string(identity->array_job_id));
     add("ARRAY_TASK_ID", std::to_string(identity->task_id));
+    if (g_config.EnableSlurmCompatibleEnv &&
+        runtime_attr.has_array_task_count())
+      hook_env.emplace("SLURM_ARRAY_TASK_COUNT",
+                       std::to_string(runtime_attr.array_task_count()));
   }
 
   const auto& hooks = g_config.JobLifecycleHook;

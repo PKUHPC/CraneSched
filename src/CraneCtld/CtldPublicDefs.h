@@ -251,7 +251,7 @@ struct Config {
   JobLifecycleHookConfig JobLifecycleHook;
 
   bool CompressedRpc{};
-  bool EnableSlurmCompatibleEnv{false};
+  bool EnableSlurmCompatibleEnv{kDefaultEnableSlurmCompatibleEnv};
 
   std::string CraneClusterName;
   uint32_t ConfigCrcVal;
@@ -1349,7 +1349,8 @@ struct JobInCtld {
   void SetArrayParentStarted(bool started) { array_parent_started = started; }
   bool IsArrayParentStarted() const { return array_parent_started; }
 
-  void SetArrayTaskIdentity(job_id_t array_job_id, array_task_id_t task_id);
+  void SetArrayTaskIdentity(job_id_t array_job_id, array_task_id_t task_id,
+                            uint32_t task_count);
   [[nodiscard]] std::optional<job_id_t> ArrayJobId() const {
     if (!runtime_attr.has_array_task()) {
       return std::nullopt;

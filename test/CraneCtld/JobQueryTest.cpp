@@ -173,7 +173,9 @@ TEST_F(ArrayChildQueryTest,
   dependency->set_type(crane::grpc::AFTER_OK);
   submission.mutable_time_limit()->set_seconds(300);
   submission.mutable_array_spec()->set_start(1);
-  submission.mutable_array_spec()->set_end(2);
+  submission.mutable_array_spec()->set_end(8);
+  submission.mutable_array_spec()->set_stride(3);
+  submission.mutable_array_spec()->set_max_concurrent(2);
 
   Ctld::JobInCtld parent;
   parent.SetFieldsByJobToCtld(submission);
@@ -186,7 +188,7 @@ TEST_F(ArrayChildQueryTest,
   // Release changes runtime state; the original submission remains held.
   parent.SetHeld(false);
   ASSERT_TRUE(parent.JobToCtld().hold());
-  for (uint32_t task_id : {1U, 2U}) {
+  for (uint32_t task_id : {1U, 4U}) {
     auto child = arrays.MaterializeChildForAllocation(&parent, absl::Now());
     ASSERT_NE(child, nullptr);
     EXPECT_EQ(child->ArrayTaskId(), task_id);
@@ -213,9 +215,21 @@ TEST_F(ArrayChildQueryTest,
     recovered.SetFieldsOfJobInfo(&info);
     EXPECT_FALSE(info.held());
     EXPECT_TRUE(recovered.IsArrayChild());
+    // The full range contains 1, 4 and 7 even with only two active slots.
+    EXPECT_EQ(recovered.RuntimeAttr().array_task_count(), 3);
     EXPECT_TRUE(recovered.Dependencies().deps.empty());
     child->ResetForRequeue();
+    EXPECT_EQ(child->RuntimeAttr().array_task_count(), 3);
     EXPECT_TRUE(child->Dependencies().deps.empty());
+
+    stored.mutable_runtime_attr()->clear_array_task_count();
+    recovered.SetFieldsByRuntimeAttrOfJob(stored.runtime_attr());
+    recovered.SetStatus(crane::grpc::Running);
+    Ctld::ArrayManager restored;
+    restored.RegisterParent(&parent);
+    ASSERT_TRUE(restored.BindRecoveredRunningChildrenForParent(parent.JobId(),
+                                                               {&recovered}));
+    EXPECT_EQ(recovered.RuntimeAttr().array_task_count(), 3);
   }
 }
 

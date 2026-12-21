@@ -72,7 +72,8 @@ class ControllerHookTest : public ::testing::Test {
     for (const auto* key :
          {"BASH_ENV", "LD_PRELOAD", "PATH", "HOME", "USER", "PRIVATE_JOB_VALUE",
           "CRANE_JOB_ID", "CRANE_JOB_UID", "CRANE_JOB_USER", "SLURM_JOB_ID",
-          "SLURM_JOB_USER", "CRANE_UNRECOGNIZED"})
+          "SLURM_JOB_USER", "SLURM_ACCOUNT", "SLURM_PARTITION",
+          "SLURM_ARRAY_TASK_COUNT", "CRANE_UNRECOGNIZED"})
       (*request.mutable_env())[key] = "submitted-value";
     job_.SetFieldsByJobToCtld(request);
     job_.SetJobId(42);
@@ -114,6 +115,9 @@ TEST_F(ControllerHookTest, BuildsTrustedMetadataAndOptionalSlurmAliases) {
       if (slurm) {
         EXPECT_EQ(env.at("SLURM_JOB_ID"), "42");
         EXPECT_EQ(env.at("SLURM_JOB_GID"), std::to_string(job_.gid));
+        EXPECT_EQ(env.at("SLURM_ACCOUNT"), "research");
+        EXPECT_EQ(env.at("SLURM_PARTITION"), "cpu");
+        EXPECT_FALSE(env.contains("SLURM_ARRAY_TASK_COUNT"));
         EXPECT_EQ(env.at("SLURM_JOB_NODELIST"), "node-b,node-a");
       } else {
         for (const auto& [key, value] : env)
@@ -129,12 +133,16 @@ TEST_F(ControllerHookTest, EmitsArrayIdentityOnlyForMaterializedChildren) {
   job_.MutableJobToCtld()->mutable_array_spec()->set_end(9);
   EXPECT_FALSE(
       job_.GetControllerHookArgs(false).envs.contains("CRANE_ARRAY_JOB_ID"));
-  job_.SetArrayTaskIdentity(40, 0);
+  job_.SetArrayTaskIdentity(40, 0, 10);
   const auto env = job_.GetControllerHookArgs(false).envs;
   EXPECT_EQ(env.at("CRANE_ARRAY_JOB_ID"), "40");
   EXPECT_EQ(env.at("SLURM_ARRAY_JOB_ID"), "40");
   EXPECT_EQ(env.at("CRANE_ARRAY_TASK_ID"), "0");
   EXPECT_EQ(env.at("SLURM_ARRAY_TASK_ID"), "0");
+  EXPECT_EQ(env.at("SLURM_ARRAY_TASK_COUNT"), "10");
+  g_config.EnableSlurmCompatibleEnv = false;
+  EXPECT_FALSE(
+      job_.GetControllerHookArgs(true).envs.contains("SLURM_ARRAY_TASK_COUNT"));
 }
 
 TEST_F(ControllerHookTest, ExecutesHooksWithServiceIdentityAndIsolatedEnv) {
@@ -803,6 +811,7 @@ TEST(CtldAccountingTimeTest, PendingCancellationAllowsZeroElapsedTime) {
 TEST(CtldDaemonStepTest, SerializesScheduledTaskNodeList) {
   Ctld::JobInCtld job;
   job.SetJobId(1);
+  job.SetArrayTaskIdentity(40, 7, 5);
   job.type = crane::grpc::Batch;
   const std::vector<CranedId> craned_ids{"node-a", "node-b"};
   SetupJobAllocation(job, craned_ids);
@@ -810,6 +819,9 @@ TEST(CtldDaemonStepTest, SerializesScheduledTaskNodeList) {
 
   Ctld::DaemonStepInCtld daemon_step;
   daemon_step.InitFromJob(job);
+  const auto job_to_d = daemon_step.GetJobToD("node-a");
+  EXPECT_EQ(job_to_d.array_task().task_id(), 7);
+  EXPECT_EQ(job_to_d.array_task_count(), 5);
   const auto step_to_d = daemon_step.GetStepToD("node-a");
 
   EXPECT_EQ(std::vector<uint32_t>(step_to_d.task_node_list().begin(),

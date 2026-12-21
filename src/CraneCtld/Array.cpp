@@ -162,7 +162,8 @@ std::unique_ptr<JobInCtld> ArrayMeta::BuildChild(
   child_job_to_ctld.clear_array_spec();
   child->SetFieldsByJobToCtld(child_job_to_ctld);
   child->SetStatus(crane::grpc::Pending);
-  child->SetArrayTaskIdentity(parent_job_->JobId(), task_id);
+  child->SetArrayTaskIdentity(parent_job_->JobId(), task_id,
+                              ArrayUtil::TaskCount(*array_spec));
   child->SetUsername(parent_job_->Username());
   child->SetQos(parent_job_->qos);
   child->SetTimeLimit(parent_job_->time_limit);
@@ -471,6 +472,13 @@ CraneExpected<void> ArrayManager::BindRecoveredRunningChildrenForParent(
 
   bool materialization_complete = false;
   for (JobInCtld* child : children) {
+    // Older checkpoints only stored the two IDs. The parent retains the full
+    // range.
+    if (!child->RuntimeAttr().has_array_task_count()) {
+      child->SetArrayTaskIdentity(
+          array_job_id, child->ArrayTaskId().value(),
+          ArrayUtil::TaskCount(meta->Parent().JobToCtld().array_spec()));
+    }
     materialization_complete |= meta->TrackMaterialized(child);
     meta->TrackUnfinishedChild(child->JobId());
     meta->MarkParentStarted(child->StartTime());
