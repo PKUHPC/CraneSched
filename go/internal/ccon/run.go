@@ -989,36 +989,73 @@ func phaseForNotReadyStatus(status *protos.JobStatus) attachPhase {
 	}
 }
 
-const primaryStepID uint32 = 1
+const (
+	primaryStepID           uint32 = 1
+	craneExitStatusMax      uint32 = 255
+	craneTerminationSigBase uint32 = 256
+	craneTerminationSigMax  uint32 = 319
+)
 
-func terminalStatusOf(stepID uint32, job *protos.JobInfo, step *protos.StepInfo) (protos.JobStatus, bool) {
-	if step != nil && isTerminalContainerStatus(step.GetStatus()) {
-		return step.GetStatus(), true
+// decodeContainerProcessExitCode converts Crane's StepInfo/JobInfo ExitCode
+// encoding back to a POSIX exit code (1..255) for user container exits and
+// signal terminations (256+sig -> 128+sig). Zero, signal 0, and Crane-internal
+// error codes (>=320) return ok=false so callers report ErrorBackend instead of
+// truncating internal codes mod 256 via os.Exit.
+func decodeContainerProcessExitCode(raw uint32) (int, bool) {
+	if raw >= 1 && raw <= craneExitStatusMax {
+		return int(raw), true
 	}
-	if stepID == primaryStepID && job != nil && isTerminalContainerStatus(job.GetStatus()) {
-		return job.GetStatus(), true
+	if raw > craneTerminationSigBase && raw <= craneTerminationSigMax {
+		return 128 + int(raw-craneTerminationSigBase), true
 	}
-	return protos.JobStatus_Invalid, false
+	return 0, false
 }
 
-func finishBeforeAttach(out io.Writer, jobID, stepID uint32, status protos.JobStatus) error {
-	if status == protos.JobStatus_Completed {
+func terminalOutcomeOf(stepID uint32, job *protos.JobInfo, step *protos.StepInfo) (protos.JobStatus, uint32, bool) {
+	if step != nil && isTerminalContainerStatus(step.GetStatus()) {
+		return step.GetStatus(), step.GetExitCode(), true
+	}
+	if stepID == primaryStepID && job != nil && isTerminalContainerStatus(job.GetStatus()) {
+		return job.GetStatus(), job.GetExitCode(), true
+	}
+	return protos.JobStatus_Invalid, 0, false
+}
+
+func finishBeforeAttach(out, errOut io.Writer, jobID, stepID uint32, status protos.JobStatus, rawExitCode uint32) error {
+	if status == protos.JobStatus_Completed && rawExitCode == 0 {
 		fmt.Fprintf(out, "Container %d.%d already completed before attach; use 'ccon logs %d.%d' to view output.\n",
 			jobID, stepID, jobID, stepID)
 		return nil
 	}
+	msg := fmt.Sprintf("Container %d.%d exited before attach (status: %s); use 'ccon logs %d.%d' to inspect output",
+		jobID, stepID, status.String(), jobID, stepID)
+	if code, ok := decodeContainerProcessExitCode(rawExitCode); ok {
+		fmt.Fprintln(errOut, msg)
+		return &util.CommandExitError{Code: code}
+	}
+	return util.NewCraneErr(util.ErrorBackend, msg)
+}
+
+func finishAfterStream(jobID, stepID uint32, status protos.JobStatus, rawExitCode uint32) error {
+	if status == protos.JobStatus_Completed && rawExitCode == 0 {
+		return nil
+	}
+	if code, ok := decodeContainerProcessExitCode(rawExitCode); ok {
+		return &util.CommandExitError{Code: code}
+	}
 	return util.NewCraneErr(util.ErrorBackend,
-		fmt.Sprintf("Container %d.%d exited before attach (status: %s); use 'ccon logs %d.%d' to inspect output",
+		fmt.Sprintf("Container %d.%d ended with status %s; use 'ccon logs %d.%d' to inspect output",
 			jobID, stepID, status.String(), jobID, stepID))
 }
 
 type attachDeps struct {
 	queryStep func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error)
 	attach    func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error)
-	stream    func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) error
+	stream    func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error)
 	sleep     func(ctx context.Context, d time.Duration) error
 	now       func() time.Time
 	out       io.Writer
+	errOut    io.Writer
 }
 
 func defaultAttachDeps() attachDeps {
@@ -1056,18 +1093,10 @@ func defaultAttachDepsWithClient(client protos.CraneCtldClient) attachDeps {
 			return reply, nil
 		},
 		stream: streamWithURL,
-		sleep: func(ctx context.Context, d time.Duration) error {
-			timer := time.NewTimer(d)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
-				return nil
-			}
-		},
-		now: time.Now,
-		out: os.Stdout,
+		sleep:  sleepWithContext,
+		now:    time.Now,
+		out:    os.Stdout,
+		errOut: os.Stderr,
 	}
 }
 
@@ -1116,8 +1145,14 @@ func attachAfterRunWithDeps(ctx context.Context, f *Flags, jobId, stepId uint32,
 	if deps.out == nil {
 		deps.out = os.Stdout
 	}
+	if deps.errOut == nil {
+		deps.errOut = os.Stderr
+	}
 	if deps.now == nil {
 		deps.now = time.Now
+	}
+	if deps.sleep == nil {
+		deps.sleep = sleepWithContext
 	}
 
 	streamOpt := StreamOptions{
@@ -1174,12 +1209,18 @@ func attachAfterRunWithDeps(ctx context.Context, f *Flags, jobId, stepId uint32,
 		return false
 	}
 
-	queryTerminalStatus := func() (handled bool, err error) {
+	queryTerminalStatus := func(knownTerminal *protos.JobStatus) (handled bool, err error) {
+		if ctx.Err() != nil {
+			return true, nil
+		}
 		queryCtx := ctx
 		var queryCancel context.CancelFunc
 		if !completingSince.IsZero() {
 			remaining := completingRemaining()
 			if remaining <= 0 {
+				if knownTerminal != nil {
+					return true, finishBeforeAttach(deps.out, deps.errOut, jobId, stepId, *knownTerminal, 0)
+				}
 				printCompletingTimeout()
 				return true, nil
 			}
@@ -1190,9 +1231,15 @@ func attachAfterRunWithDeps(ctx context.Context, f *Flags, jobId, stepId uint32,
 		if queryCancel != nil {
 			queryCancel()
 		}
+		if ctx.Err() != nil {
+			return true, nil
+		}
 		if qErr != nil {
-			if ctx.Err() != nil || errors.Is(qErr, context.Canceled) {
+			if errors.Is(qErr, context.Canceled) {
 				return true, nil
+			}
+			if knownTerminal != nil {
+				return true, finishBeforeAttach(deps.out, deps.errOut, jobId, stepId, *knownTerminal, 0)
 			}
 			if !completingSince.IsZero() &&
 				(queryTimedOut || errors.Is(qErr, context.DeadlineExceeded) || completingRemaining() <= 0) {
@@ -1201,10 +1248,60 @@ func attachAfterRunWithDeps(ctx context.Context, f *Flags, jobId, stepId uint32,
 			}
 			return false, nil
 		}
-		if status, ok := terminalStatusOf(stepId, job, step); ok {
-			return true, finishBeforeAttach(deps.out, jobId, stepId, status)
+		if status, exitCode, ok := terminalOutcomeOf(stepId, job, step); ok {
+			return true, finishBeforeAttach(deps.out, deps.errOut, jobId, stepId, status, exitCode)
+		}
+		if knownTerminal != nil {
+			return true, finishBeforeAttach(deps.out, deps.errOut, jobId, stepId, *knownTerminal, 0)
 		}
 		return false, nil
+	}
+
+	waitForPostStreamOutcome := func() error {
+		startedAt := deps.now()
+		var postBackoff attachBackoff
+		timeoutErr := func() error {
+			return util.NewCraneErr(util.ErrorBackend,
+				fmt.Sprintf("Container %d.%d exited, but final status was not reported within %s; use 'ccon ps' or 'ccon logs %d.%d' to inspect status and output",
+					jobId, stepId, attachCompletingMaxWait, jobId, stepId))
+		}
+		for {
+			if ctx.Err() != nil {
+				return nil
+			}
+			remaining := attachCompletingMaxWait - deps.now().Sub(startedAt)
+			if remaining <= 0 {
+				return timeoutErr()
+			}
+			queryCtx, queryCancel := context.WithTimeout(ctx, remaining)
+			job, step, qErr := deps.queryStep(queryCtx, jobId, stepId)
+			queryTimedOut := errors.Is(queryCtx.Err(), context.DeadlineExceeded)
+			queryCancel()
+			if ctx.Err() != nil {
+				return nil
+			}
+			if qErr != nil {
+				if errors.Is(qErr, context.Canceled) {
+					return nil
+				}
+				if queryTimedOut || errors.Is(qErr, context.DeadlineExceeded) || attachCompletingMaxWait-deps.now().Sub(startedAt) <= 0 {
+					return timeoutErr()
+				}
+				return qErr
+			}
+			if status, exitCode, ok := terminalOutcomeOf(stepId, job, step); ok {
+				return finishAfterStream(jobId, stepId, status, exitCode)
+			}
+			remaining = attachCompletingMaxWait - deps.now().Sub(startedAt)
+			if remaining <= 0 {
+				return timeoutErr()
+			}
+			delay := min(postBackoff.Next(attachPhaseCompleting), remaining)
+			log.Debugf("Container %d.%d stream ended; waiting for terminal status in %s...", jobId, stepId, delay)
+			if deps.sleep(ctx, delay) != nil {
+				return nil
+			}
+		}
 	}
 
 	for {
@@ -1228,8 +1325,11 @@ func attachAfterRunWithDeps(ctx context.Context, f *Flags, jobId, stepId uint32,
 		if attachCancel != nil {
 			attachCancel()
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			if errors.Is(err, context.Canceled) {
 				return nil
 			}
 			if !completingSince.IsZero() &&
@@ -1242,11 +1342,18 @@ func attachAfterRunWithDeps(ctx context.Context, f *Flags, jobId, stepId uint32,
 
 		if reply.GetOk() {
 			completingSince = time.Time{}
-			streamErr := deps.stream(ctx, reply.GetUrl(), streamOpt, jobId, stepId)
-			if streamErr == nil || ctx.Err() != nil || errors.Is(streamErr, context.Canceled) {
+			detached, streamErr := deps.stream(ctx, reply.GetUrl(), streamOpt, jobId, stepId)
+			if detached || ctx.Err() != nil || errors.Is(streamErr, context.Canceled) {
 				return nil
 			}
-			if handled, postErr := queryTerminalStatus(); handled {
+			if streamErr == nil {
+				return waitForPostStreamOutcome()
+			}
+			var cmdExitErr *util.CommandExitError
+			if errors.As(streamErr, &cmdExitErr) {
+				return cmdExitErr
+			}
+			if handled, postErr := queryTerminalStatus(nil); handled {
 				return postErr
 			}
 			return util.WrapCraneErr(util.ErrorBackend,
@@ -1273,8 +1380,12 @@ func attachAfterRunWithDeps(ctx context.Context, f *Flags, jobId, stepId uint32,
 		case protos.ErrCode_ERR_CRI_CONTAINER_EXITED:
 			if reply.CurrentStatus != nil {
 				status := *reply.CurrentStatus
+				if status == protos.JobStatus_Completed {
+					return finishBeforeAttach(deps.out, deps.errOut, jobId, stepId, status, 0)
+				}
 				if isTerminalContainerStatus(status) {
-					return finishBeforeAttach(deps.out, jobId, stepId, status)
+					_, postErr := queryTerminalStatus(&status)
+					return postErr
 				}
 				if status == protos.JobStatus_Completing {
 					if waitForCompleting() {
@@ -1283,11 +1394,11 @@ func attachAfterRunWithDeps(ctx context.Context, f *Flags, jobId, stepId uint32,
 					continue
 				}
 			}
-			if handled, postErr := queryTerminalStatus(); handled {
+			if handled, postErr := queryTerminalStatus(nil); handled {
 				return postErr
 			}
 		case protos.ErrCode_ERR_CRI_GENERIC:
-			if handled, postErr := queryTerminalStatus(); handled {
+			if handled, postErr := queryTerminalStatus(nil); handled {
 				return postErr
 			}
 		}
