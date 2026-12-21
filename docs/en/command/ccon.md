@@ -331,7 +331,7 @@ ccon stop -t 0 123.1
 
 ## wait Command
 
-Wait for all container steps in current job to complete. Usually used in cbatch scripts.
+Wait for all container steps in the current job to reach a terminal state and print each step's status and exit code. Usually used in `cbatch --pod` scripts.
 
 ```bash
 ccon wait [options]
@@ -341,11 +341,19 @@ ccon wait [options]
 
 :   Polling interval (seconds), minimum 10 seconds.
 
+Notes:
+
+- Exits with status `0` once waiting completes regardless of individual container step failures (similar to `docker wait`); parse the output or query `cacct` for authoritative step outcomes.
+- Text output prints `CONTAINER`, `STATUS`, and `EXITCODE` (`<exit>:<sig>`) for each container step; `--json` emits `step_id`, `status`, and `exit_code` under `data.steps`.
+
 ### Examples
 
 ```bash
-# Wait for all containers to complete in cbatch script
+# Wait for all containers to complete in a cbatch --pod script
 ccon wait
+
+# Output JSON for script parsing
+ccon --json wait
 ```
 
 ## logs Command

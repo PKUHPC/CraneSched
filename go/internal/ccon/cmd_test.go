@@ -20,6 +20,7 @@ package ccon
 
 import (
 	"bytes"
+	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"reflect"
 	"strings"
 	"testing"
@@ -174,4 +175,116 @@ func TestInteractiveCommandsMentionDetachKeysInHelp(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunFlagsPreserveCommasAndQuotes(t *testing.T) {
+	// Verify production RunCmd uses StringArray for -e/-v/-p and keeps StringSlice for --dns.
+	for _, tc := range []struct {
+		flagName string
+		wantType string
+	}{
+		{flagName: "env", wantType: "stringArray"},
+		{flagName: "volume", wantType: "stringArray"},
+		{flagName: "ports", wantType: "stringArray"},
+		{flagName: "dns", wantType: "stringSlice"},
+	} {
+		flag := RunCmd.Flags().Lookup(tc.flagName)
+		if flag == nil {
+			t.Fatalf("RunCmd missing flag %q", tc.flagName)
+		}
+		if got := flag.Value.Type(); got != tc.wantType {
+			t.Fatalf("RunCmd flag %q type = %q, want %q", tc.flagName, got, tc.wantType)
+		}
+	}
+
+	t.Run("env volume ports and dns parsing", func(t *testing.T) {
+		var f Flags
+		cmd := &cobra.Command{Use: RunCmd.Use}
+		configureRunFlags(cmd.Flags(), &f.Run)
+
+		argv := []string{
+			"-e", "VISIBLE_DEVICES=0,1,2,3",
+			"-e", "EMPTY_KEY",
+			"-e", `QUOTED="a,b"`,
+			"-v", "/data/a,b:/mnt/a,b",
+			"-v", "/tmp/work:/work",
+			"-p", "8080:80",
+			"-p", "8443:443",
+			"--dns", "1.1.1.1,8.8.8.8",
+			"--userns=false",
+			"example.invalid/app:v1",
+			"sh", "-c", "echo ok",
+		}
+		if err := cmd.Flags().Parse(argv); err != nil {
+			t.Fatalf("cmd.Flags().Parse failed: %v", err)
+		}
+
+		wantEnvSlice := []string{"VISIBLE_DEVICES=0,1,2,3", "EMPTY_KEY", `QUOTED="a,b"`}
+		if !reflect.DeepEqual(f.Run.Env, wantEnvSlice) {
+			t.Fatalf("Run.Env = %v, want %v", f.Run.Env, wantEnvSlice)
+		}
+		wantVolSlice := []string{"/data/a,b:/mnt/a,b", "/tmp/work:/work"}
+		if !reflect.DeepEqual(f.Run.Volume, wantVolSlice) {
+			t.Fatalf("Run.Volume = %v, want %v", f.Run.Volume, wantVolSlice)
+		}
+		wantPortSlice := []string{"8080:80", "8443:443"}
+		if !reflect.DeepEqual(f.Run.Ports, wantPortSlice) {
+			t.Fatalf("Run.Ports = %v, want %v", f.Run.Ports, wantPortSlice)
+		}
+		wantDnsSlice := []string{"1.1.1.1", "8.8.8.8"}
+		if !reflect.DeepEqual(f.Run.Dns, wantDnsSlice) {
+			t.Fatalf("Run.Dns = %v, want %v", f.Run.Dns, wantDnsSlice)
+		}
+
+		containerMeta, err := buildContainerMeta(&f, "example.invalid/app:v1", []string{"sh", "-c", "echo ok"})
+		if err != nil {
+			t.Fatalf("buildContainerMeta failed: %v", err)
+		}
+		wantEnvMap := map[string]string{
+			"VISIBLE_DEVICES": "0,1,2,3",
+			"EMPTY_KEY":       "",
+			"QUOTED":          `"a,b"`,
+		}
+		if !reflect.DeepEqual(containerMeta.Env, wantEnvMap) {
+			t.Fatalf("containerMeta.Env = %#v, want %#v", containerMeta.Env, wantEnvMap)
+		}
+		wantMounts := map[string]string{
+			"/data/a,b": "/mnt/a,b",
+			"/tmp/work": "/work",
+		}
+		if !reflect.DeepEqual(containerMeta.Mounts, wantMounts) {
+			t.Fatalf("containerMeta.Mounts = %#v, want %#v", containerMeta.Mounts, wantMounts)
+		}
+
+		job := &protos.JobToCtld{Uid: 1000, Gids: []uint32{1000}}
+		podMeta, err := buildPodMeta(cmd, &f, job)
+		if err != nil {
+			t.Fatalf("buildPodMeta failed: %v", err)
+		}
+		if len(podMeta.Ports) != 2 ||
+			podMeta.Ports[0].HostPort != 8080 || podMeta.Ports[0].ContainerPort != 80 ||
+			podMeta.Ports[1].HostPort != 8443 || podMeta.Ports[1].ContainerPort != 443 {
+			t.Fatalf("podMeta.Ports = %+v, want [8080:80 8443:443]", podMeta.Ports)
+		}
+		if !reflect.DeepEqual(podMeta.DnsServers, wantDnsSlice) {
+			t.Fatalf("podMeta.DnsServers = %v, want %v", podMeta.DnsServers, wantDnsSlice)
+		}
+	})
+
+	t.Run("comma-separated ports are rejected rather than silently split", func(t *testing.T) {
+		var f Flags
+		cmd := &cobra.Command{Use: RunCmd.Use}
+		configureRunFlags(cmd.Flags(), &f.Run)
+
+		if err := cmd.Flags().Parse([]string{"-p", "8080:80,8443:443", "--userns=false", "example.invalid/app:v1"}); err != nil {
+			t.Fatalf("cmd.Flags().Parse failed: %v", err)
+		}
+		if want := []string{"8080:80,8443:443"}; !reflect.DeepEqual(f.Run.Ports, want) {
+			t.Fatalf("Run.Ports = %v, want %v", f.Run.Ports, want)
+		}
+		job := &protos.JobToCtld{Uid: 1000, Gids: []uint32{1000}}
+		if _, err := buildPodMeta(cmd, &f, job); err == nil || !strings.Contains(err.Error(), "invalid port mapping") {
+			t.Fatalf("buildPodMeta error = %v, want invalid port mapping error", err)
+		}
+	})
 }

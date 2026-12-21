@@ -330,7 +330,7 @@ ccon stop -t 0 123.1
 
 ## wait 命令
 
-等待当前作业的所有容器步骤完成。通常在 cbatch 脚本中使用。
+等待当前作业的所有容器步骤进入终态，并输出每个容器步骤的状态与退出码。通常在 `cbatch --pod` 脚本中使用。
 
 ```bash
 ccon wait [选项]
@@ -340,11 +340,19 @@ ccon wait [选项]
 
 :   轮询间隔时间（秒），最小 10 秒。
 
+说明：
+
+- 等待完成后返回退出码 `0`（不代表各容器步骤均成功，语义类似 `docker wait`）；每步状态和退出码可在输出中解析，权威记录见 `cacct`。
+- 文本模式输出每个容器步骤的 `CONTAINER`、`STATUS` 与 `EXITCODE`（`<exit>:<sig>` 格式）；`--json` 模式在 `data.steps` 中输出 `step_id`、`status` 和 `exit_code`。
+
 ### 示例
 
 ```bash
-# 在 cbatch 脚本中等待所有容器完成
+# 在 cbatch --pod 脚本中等待所有容器完成并查看各步骤状态与退出码
 ccon wait
+
+# 以 JSON 格式输出，便于脚本解析判断各步骤是否成功
+ccon --json wait
 ```
 
 ## logs 命令

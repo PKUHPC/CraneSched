@@ -212,34 +212,7 @@ func InitializeCommandFlags() {
 		"info", "Available debug level: trace, debug, info")
 	RootCmd.PersistentFlags().BoolVar(&f.Global.Json, "json", false, "Output in JSON format")
 
-	RunCmd.Flags().StringVar(&f.Run.Name, "name", "", "Assign a name to the container")
-	RunCmd.Flags().StringSliceVarP(&f.Run.Ports, "ports", "p", []string{}, "Publish a container's port(s) to the host")
-	RunCmd.Flags().StringSliceVarP(&f.Run.Env, "env", "e", []string{}, "Set environment variables")
-	RunCmd.Flags().StringSliceVarP(&f.Run.Volume, "volume", "v", []string{}, "Bind mount a volume")
-	RunCmd.Flags().BoolVarP(&f.Run.Detach, "detach", "d", false, "Run container in background and print container ID")
-	RunCmd.Flags().BoolVarP(&f.Run.Interactive, "interactive", "i", false, "Make STDIN available to the contained process")
-	RunCmd.Flags().BoolVarP(&f.Run.Tty, "tty", "t", false, "Allocate a pseudo-TTY for container")
-	RunCmd.Flags().StringVar(&f.Run.Entrypoint, "entrypoint", "", "Override the default entrypoint of the image")
-	RunCmd.Flags().StringVarP(&f.Run.User, "user", "u", "", "UID[:GID]; mapped container IDs with userns (default 0:0), otherwise submitter UID/effective GID")
-	RunCmd.Flags().BoolVar(&f.Run.UserNS, "userns", util.DefaultUserNsEnabledByDefault, "Enable user namespace; default follows Container.UserNsEnabledByDefault in config")
-	RunCmd.Flags().Lookup("userns").DefValue = "from config"
-	RunCmd.Flags().StringVarP(&f.Run.Workdir, "workdir", "w", "", "Working directory inside the container")
-	RunCmd.Flags().StringVar(&f.Run.PullPolicy, "pull-policy", "", "Image pull policy: Always, IfNotPresent, or Never")
-	RunCmd.Flags().Int64Var(&f.Run.ImagePullingTimeout, "pull-timeout", 0, "Timeout for pulling the image, in seconds (1-3600; 0 uses the server configuration)")
-	RunCmd.Flags().StringVar(&f.Run.Network, "network", "default", "Network mode for the container (currently only 'host' and 'default' is supported)")
-
-	RunCmd.Flags().Float64Var(&f.Run.Cpus, "cpus", 0, "Number of CPUs (maps to cpus-per-task)")
-	RunCmd.Flags().StringVar(&f.Run.Memory, "memory", "", "Memory limit (e.g., 2g, 512m)")
-	RunCmd.Flags().StringVar(&f.Run.Gpus, "gpus", "", "GPU devices")
-	RunCmd.Flags().MarkDeprecated("cpus", "use --cpus-per-task instead. See \"Crane Flags\" for details.")
-	RunCmd.Flags().MarkDeprecated("memory", "use --mem instead. See \"Crane Flags\" for details.")
-	RunCmd.Flags().MarkDeprecated("gpus", "use --gres instead. See \"Crane Flags\" for details.")
-
-	// Disable interspersed flags to avoid confusion with IMAGE and COMMAND
-	// e.g., ccon run ubuntu /bin/bash -c 'echo hello'
-	// Here -c is part of COMMAND, not a flag
-	RunCmd.Flags().SetInterspersed(false)
-	RunCmd.Flags().StringSliceVar(&f.Run.Dns, "dns", []string{}, "Configure DNS server(s) for pod (comma-separated or repeated)")
+	configureRunFlags(RunCmd.Flags(), &f.Run)
 
 	StopCmd.Flags().IntVarP(&f.Stop.Timeout, "timeout", "t", 10, "Seconds to wait for stop before killing it")
 
@@ -270,6 +243,37 @@ func InitializeCommandFlags() {
 	configureExecFlags(ExecCmd.Flags(), &f.Exec)
 
 	WaitCmd.Flags().IntVarP(&f.Wait.Interval, "interval", "t", defaultWaitIntervalSeconds, "Polling interval in seconds (min 10s)")
+}
+
+func configureRunFlags(flags *pflag.FlagSet, runFlags *RunFlags) {
+	flags.StringVar(&runFlags.Name, "name", "", "Assign a name to the container")
+	flags.StringArrayVarP(&runFlags.Ports, "ports", "p", []string{}, "Publish a container's port(s) to the host")
+	flags.StringArrayVarP(&runFlags.Env, "env", "e", []string{}, "Set environment variables")
+	flags.StringArrayVarP(&runFlags.Volume, "volume", "v", []string{}, "Bind mount a volume")
+	flags.BoolVarP(&runFlags.Detach, "detach", "d", false, "Run container in background and print container ID")
+	flags.BoolVarP(&runFlags.Interactive, "interactive", "i", false, "Make STDIN available to the contained process")
+	flags.BoolVarP(&runFlags.Tty, "tty", "t", false, "Allocate a pseudo-TTY for container")
+	flags.StringVar(&runFlags.Entrypoint, "entrypoint", "", "Override the default entrypoint of the image")
+	flags.StringVarP(&runFlags.User, "user", "u", "", "UID[:GID]; mapped container IDs with userns (default 0:0), otherwise submitter UID/effective GID")
+	flags.BoolVar(&runFlags.UserNS, "userns", util.DefaultUserNsEnabledByDefault, "Enable user namespace; default follows Container.UserNsEnabledByDefault in config")
+	flags.Lookup("userns").DefValue = "from config"
+	flags.StringVarP(&runFlags.Workdir, "workdir", "w", "", "Working directory inside the container")
+	flags.StringVar(&runFlags.PullPolicy, "pull-policy", "", "Image pull policy: Always, IfNotPresent, or Never")
+	flags.Int64Var(&runFlags.ImagePullingTimeout, "pull-timeout", 0, "Timeout for pulling the image, in seconds (1-3600; 0 uses the server configuration)")
+	flags.StringVar(&runFlags.Network, "network", "default", "Network mode for the container (currently only 'host' and 'default' is supported)")
+
+	flags.Float64Var(&runFlags.Cpus, "cpus", 0, "Number of CPUs (maps to cpus-per-task)")
+	flags.StringVar(&runFlags.Memory, "memory", "", "Memory limit (e.g., 2g, 512m)")
+	flags.StringVar(&runFlags.Gpus, "gpus", "", "GPU devices")
+	flags.MarkDeprecated("cpus", "use --cpus-per-task instead. See \"Crane Flags\" for details.")
+	flags.MarkDeprecated("memory", "use --mem instead. See \"Crane Flags\" for details.")
+	flags.MarkDeprecated("gpus", "use --gres instead. See \"Crane Flags\" for details.")
+
+	// Disable interspersed flags to avoid confusion with IMAGE and COMMAND
+	// e.g., ccon run ubuntu /bin/bash -c 'echo hello'
+	// Here -c is part of COMMAND, not a flag
+	flags.SetInterspersed(false)
+	flags.StringSliceVar(&runFlags.Dns, "dns", []string{}, "Configure DNS server(s) for pod (comma-separated or repeated)")
 }
 
 func configureExecFlags(flags *pflag.FlagSet, execFlags *ExecFlags) {

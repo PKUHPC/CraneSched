@@ -22,19 +22,27 @@ import (
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	"os"
+	"sort"
+	"strings"
 	"time"
 
+	"github.com/olekukonko/tablewriter"
 	"github.com/spf13/cobra"
 )
 
 const (
-	defaultWaitIntervalSeconds = 30
-	minWaitIntervalSeconds     = 10
+	defaultWaitIntervalSeconds        = 30
+	minWaitIntervalSeconds            = 10
+	waitTerminationSignalBase  uint32 = 256
+	waitArchiveRetryInterval          = 250 * time.Millisecond
+	waitArchiveGraceTimeout           = 5 * time.Second
 )
 
 type waitStepStatus struct {
-	StepId uint32           `json:"step_id"`
-	Status protos.JobStatus `json:"status"`
+	StepId   uint32 `json:"step_id"`
+	Status   string `json:"status"`
+	ExitCode uint32 `json:"exit_code"`
 }
 
 type waitResult struct {
@@ -61,28 +69,74 @@ func waitExecute(cmd *cobra.Command, args []string) error {
 	}
 
 	interval := time.Duration(f.Wait.Interval) * time.Second
-	done, result, err := checkContainerStepsDone(jobId)
+	result, err := waitForContainerSteps(jobId, interval, waitArchiveRetryInterval, waitArchiveGraceTimeout)
 	if err != nil {
 		return err
 	}
-	if done {
-		return finishWait(f, result)
-	}
+	return finishWait(f, result)
+}
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+func waitForContainerSteps(jobId uint32, interval, archiveRetry, archiveGrace time.Duration) (waitResult, error) {
+	seenSteps := make(map[uint32]struct{})
+	var archiveDeadline time.Time
 
-	for range ticker.C {
-		done, result, err = checkContainerStepsDone(jobId)
+	for {
+		done, result, err := checkContainerStepsDone(jobId)
 		if err != nil {
-			return err
+			return waitResult{}, err
 		}
+		for _, step := range result.Steps {
+			seenSteps[step.StepId] = struct{}{}
+		}
+
 		if done {
-			return finishWait(f, result)
+			if !hasMissingSeenStep(seenSteps, result.Steps) {
+				return result, nil
+			}
+			now := time.Now()
+			if archiveDeadline.IsZero() {
+				archiveDeadline = now.Add(archiveGrace)
+			}
+			if !now.Before(archiveDeadline) {
+				return result, nil
+			}
+			sleepDuration := archiveRetry
+			if remaining := archiveDeadline.Sub(now); remaining < sleepDuration {
+				sleepDuration = remaining
+			}
+			if interval < sleepDuration {
+				sleepDuration = interval
+			}
+			time.Sleep(sleepDuration)
+			continue
+		}
+
+		archiveDeadline = time.Time{}
+		time.Sleep(interval)
+	}
+}
+
+func hasMissingSeenStep(seen map[uint32]struct{}, steps []waitStepStatus) bool {
+	if len(seen) == 0 {
+		return false
+	}
+	present := make(map[uint32]struct{}, len(steps))
+	for _, step := range steps {
+		present[step.StepId] = struct{}{}
+	}
+	for id := range seen {
+		if _, ok := present[id]; !ok {
+			return true
 		}
 	}
+	return false
+}
 
-	return nil
+func formatWaitExitCode(code uint32) string {
+	if code >= waitTerminationSignalBase {
+		return fmt.Sprintf("0:%d", code-waitTerminationSignalBase)
+	}
+	return fmt.Sprintf("%d:0", code)
 }
 
 func finishWait(f *Flags, result waitResult) error {
@@ -91,12 +145,27 @@ func finishWait(f *Flags, result waitResult) error {
 		return nil
 	}
 
-	fmt.Printf("All container steps in job %d have finished.\n", result.JobId)
+	if len(result.Steps) == 0 {
+		fmt.Printf("All container steps in job %d have finished.\n", result.JobId)
+		return nil
+	}
+
+	table := tablewriter.NewWriter(os.Stdout)
+	util.SetBorderlessTable(table)
+	table.SetHeader([]string{"CONTAINER", "STATUS", "EXITCODE"})
+	for _, step := range result.Steps {
+		table.Append([]string{
+			fmt.Sprintf("%d.%d", result.JobId, step.StepId),
+			strings.ToUpper(step.Status),
+			formatWaitExitCode(step.ExitCode),
+		})
+	}
+	table.Render()
 	return nil
 }
 
 func checkContainerStepsDone(jobId uint32) (bool, waitResult, error) {
-	job, err := GetContainerJob(jobId, false)
+	job, err := GetContainerJob(jobId, true)
 	if err != nil {
 		return false, waitResult{}, err
 	}
@@ -122,13 +191,18 @@ func checkContainerStepsDone(jobId uint32) (bool, waitResult, error) {
 	allDone := true
 	for _, step := range containerSteps {
 		result.Steps = append(result.Steps, waitStepStatus{
-			StepId: step.StepId,
-			Status: step.Status,
+			StepId:   step.StepId,
+			Status:   step.Status.String(),
+			ExitCode: step.GetExitCode(),
 		})
 		if !isTerminalStatus(step.Status) {
 			allDone = false
 		}
 	}
+
+	sort.Slice(result.Steps, func(i, j int) bool {
+		return result.Steps[i].StepId < result.Steps[j].StepId
+	})
 
 	return allDone, result, nil
 }
