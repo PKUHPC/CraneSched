@@ -26,7 +26,6 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <latch>
 #include <new>
 #include <set>
 #include <utility>
@@ -98,55 +97,70 @@ bool ParseHexMask_(const std::string& line, uint64_t* mask) {
   }
 }
 
-CraneErrCode WaitStepCleanupFutures_(StepCleanupFutureMap&& futures) {
-  CraneErrCode result = CraneErrCode::SUCCESS;
-  for (auto& [job_id, step_futures] : futures) {
-    for (auto& [step_id, future] : step_futures) {
-      try {
-        auto step_result = future.get();
-        if (step_result != CraneErrCode::SUCCESS &&
-            result == CraneErrCode::SUCCESS) {
-          result = step_result;
-        }
-      } catch (const std::exception& ex) {
-        CRANE_ERROR("[Step #{}.{}] Cleanup future failed: {}", job_id, step_id,
-                    ex.what());
-        if (result == CraneErrCode::SUCCESS)
-          result = CraneErrCode::ERR_SYSTEM_ERR;
-      }
-    }
-  }
-  return result;
+std::future<CraneErrCode> ReadyCleanupResult_(CraneErrCode code) {
+  std::promise<CraneErrCode> done;
+  done.set_value(code);
+  return done.get_future();
 }
 
-// Called by the completion timer under m_free_job_step_mtx_. Keep cleanup
-// progress separate from the execution result already reported by Supervisor.
-bool CheckSupervisorCompletion_(CompletingStepState& state,
-                                std::chrono::steady_clock::time_point now) {
-  auto* step = state.step;
-  if (step == nullptr || step->err_before_supv_start) return true;
+bool HasCranedProlog_() {
+  return !g_config.JobLifecycleHook.Prologs.empty() &&
+         !(g_config.JobLifecycleHook.PrologFlags & PrologFlagEnum::RunInJob);
+}
 
-  const job_id_t job_id = step->job_id;
-  const step_id_t step_id = step->step_id;
+// Caller holds job.step_map_mtx.
+bool HasJobOrStepStopIntent_(const JobInD& job, const StepInstance& step) {
+  if (step.HasStopIntent()) return true;
+  auto daemon = job.step_map.find(kDaemonStepId);
+  return daemon != job.step_map.end() && daemon->second->HasStopIntent();
+}
+
+void ThawJobCgroup_(JobInD& job) {
+  job.suspended = false;
+  // When a job is suspended, its cgroup may be frozen. In cgroup v1,
+  // frozen processes cannot respond to SIGKILL. Thaw the job cgroup
+  // before terminating or freeing steps to ensure cleanup can take effect.
+  if (job.cgroup) {
+    auto cg_path = job.cgroup->CgroupPath().string();
+    CgroupManager::ThawCgroupByPath(cg_path);
+    CgroupManager::ThawChildCgroupsByPath(cg_path);
+  }
+}
+
+bool CheckSupervisorCompletion_(StepInstance& step, CompletingStepState& state,
+                                std::chrono::steady_clock::time_point now) {
+  // A queued RPC can reconnect to the same socket after the old PID exits.
+  // Keep the allocation reserved and start the exit timeout at RPC return.
+  if (state.shutdown.valid()) {
+    if (state.shutdown.wait_for(0s) != std::future_status::ready) return false;
+    state.started_at = state.shutdown.get();
+  }
+  if (!step.HasSupervisor()) return true;
+
+  const job_id_t job_id = step.job_id;
+  const step_id_t step_id = step.step_id;
+  constexpr uint32_t kMinKillWaitSec = 5;
   const auto timeout =
-      std::chrono::seconds{g_config.CranedConf.SupervisorCompletionTimeoutSec};
-  if (kill(step->supv_pid, 0) == 0) {
-    if (!state.sigkill_sent && now - state.completion_started_at >= timeout) {
+      std::chrono::seconds{g_config.CranedConf.SupervisorCompletionTimeoutSec} +
+      (state.includes_kill_wait
+           ? std::chrono::seconds{std::max(g_config.CranedConf.KillWaitSec,
+                                           kMinKillWaitSec)}
+           : 0s);
+  if (step.IsSupervisorAlive()) {
+    if (!state.sigkill_sent && now - state.started_at >= timeout) {
       CRANE_WARN(
           "[Step #{}.{}] Supervisor is still running after {} seconds of "
           "step completion, sending SIGKILL.",
           job_id, step_id, timeout.count());
-      kill(step->supv_pid, SIGKILL);
+      step.KillSupervisor(SIGKILL);
       // A cleanup timeout does not invalidate a known execution result. In
       // particular, replacing Completed/0 with EC_RPC_ERR would requeue a
       // successfully completed batch job when JobRequeue is enabled.
-      if (!step->pending_terminal_status.has_value()) {
-        step->pending_terminal_status = StepInstance::PendingTerminalStatus{
-            .final_status = StepStatus::Failed,
-            .exit_code = ExitCode::EC_RPC_ERR,
-            .reason = "Supervisor not responding during step completion",
-            .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime()};
-      }
+      step.RecordFallbackTerminalStatus(StepInstance::PendingTerminalStatus{
+          .final_status = StepStatus::Failed,
+          .exit_code = ExitCode::EC_RPC_ERR,
+          .reason = "Supervisor not responding during step completion",
+          .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime()});
       state.sigkill_sent = true;
     }
     return false;
@@ -154,19 +168,27 @@ bool CheckSupervisorCompletion_(CompletingStepState& state,
 
   // Supervisor exited. The Completing message may still be in the status
   // change queue; give it time to arrive before declaring the result lost.
-  if (!step->pending_terminal_status.has_value() && !step->silent_cleanup) {
+  if (!step.HasAuthoritativeTerminal() && !state.sigkill_sent &&
+      !step.IsSilentCleanup()) {
     state.status_wait_count++;
     if (state.status_wait_count >= kMaxStatusWaitRetryCount) {
-      CRANE_ERROR(
-          "[Step #{}.{}] Timed out waiting for pending_terminal_status "
-          "after supervisor exit. Forcing Failed.",
-          job_id, step_id);
-      step->pending_terminal_status = StepInstance::PendingTerminalStatus{
-          .final_status = StepStatus::Failed,
-          .exit_code = ExitCode::EC_RPC_ERR,
-          .reason =
-              "Timed out waiting for terminal status after supervisor exit",
-          .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime()};
+      if (step.HasTerminalStatus()) {
+        CRANE_WARN(
+            "[Step #{}.{}] Timed out waiting for updated terminal status "
+            "after supervisor exit. Using fallback terminal status.",
+            job_id, step_id);
+      } else {
+        CRANE_ERROR(
+            "[Step #{}.{}] Timed out waiting for pending_terminal_status "
+            "after supervisor exit. Forcing Failed.",
+            job_id, step_id);
+        step.RecordFallbackTerminalStatus(StepInstance::PendingTerminalStatus{
+            .final_status = StepStatus::Failed,
+            .exit_code = ExitCode::EC_RPC_ERR,
+            .reason =
+                "Timed out waiting for terminal status after supervisor exit",
+            .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime()});
+      }
     } else {
       CRANE_TRACE(
           "[Step #{}.{}] Supervisor exited but pending_terminal_status "
@@ -176,6 +198,25 @@ bool CheckSupervisorCompletion_(CompletingStepState& state,
     }
   }
   return true;
+}
+
+void CleanUpStepCgroup_(job_id_t job_id, step_id_t step_id,
+                        std::unique_ptr<CgroupInterface> cgroup,
+                        const std::string& step_cg_str) {
+  if (!cgroup) return;
+  CgroupManager::KillAndDestroyCgroup(std::move(cgroup));
+
+  // The step directory is the parent of the system and user cgroups.
+  if (step_cg_str.empty()) return;
+  const auto step_cg_path =
+      (std::filesystem::path{Common::CgConstant::kSystemCgPathPrefix} /
+       Common::CgConstant::kRootCgNamePrefix / step_cg_str)
+          .parent_path();
+  std::error_code ec;
+  std::filesystem::remove(step_cg_path, ec);
+  if (ec)
+    CRANE_ERROR("[Step #{}.{}] Failed to remove step cgroup dir {}: {}", job_id,
+                step_id, step_cg_path, ec.message());
 }
 
 bool ProcHasPendingSigkill_(pid_t pid) {
@@ -510,15 +551,10 @@ JobManager::JobManager() {
       std::chrono::milliseconds{kStepRequestCheckIntervalMs * 3},
       std::chrono::milliseconds{kStepRequestCheckIntervalMs});
 
-  m_free_jobs_async_handle_ = m_uvw_loop_->resource<uvw::async_handle>();
-  m_free_jobs_async_handle_->on<uvw::async_event>(
-      [this](const uvw::async_event&, uvw::async_handle&) {
-        EvCleanFreeJobsQueueCb_();
-      });
-
   m_free_steps_async_handle_ = m_uvw_loop_->resource<uvw::async_handle>();
   m_free_steps_async_handle_->on<uvw::async_event>(
       [this](const uvw::async_event&, uvw::async_handle&) {
+        EvCleanStepInitializationFinishedQueueCb_();
         EvCleanFreeStepsQueueCb_();
       });
 }
@@ -645,8 +681,7 @@ void JobManager::AllocJobs(std::vector<JobInD>&& jobs,
     bool old_job_freeable = false;
     {
       absl::MutexLock lk(old_job->step_map_mtx.get());
-      old_job_freeable =
-          old_job->step_map.empty() && old_job->cgroup == nullptr;
+      old_job_freeable = old_job->CanRelease();
     }
 
     if (!old_job_freeable) {
@@ -726,83 +761,80 @@ bool JobManager::FreeJobs(std::set<job_id_t>&& job_ids) {
 
   auto begin_time = std::chrono::steady_clock::now();
   int64_t free_job_info_ms = 0;
-  int64_t queue_len = 0;
-  bool any_freed = false;
-  auto job_map_ptr = m_job_map_.GetMapExclusivePtr();
-  auto uid_map_ptr = m_uid_to_job_ids_map_.GetMapExclusivePtr();
-  for (job_id_t job_id : job_ids) {
-    auto free_info_begin = std::chrono::steady_clock::now();
-    if (!job_map_ptr->contains(job_id)) {
-      CRANE_DEBUG("[Job #{}] FreeJobs ignored because job is not found.",
-                  job_id);
+  std::vector<JobInD> freed_jobs;
+  {
+    auto job_map_ptr = m_job_map_.GetMapExclusivePtr();
+    auto uid_map_ptr = m_uid_to_job_ids_map_.GetMapExclusivePtr();
+    for (job_id_t job_id : job_ids) {
+      auto free_info_begin = std::chrono::steady_clock::now();
+      if (!job_map_ptr->contains(job_id)) {
+        CRANE_DEBUG("[Job #{}] FreeJobs ignored because job is not found.",
+                    job_id);
+        free_job_info_ms +=
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - free_info_begin)
+                .count();
+        continue;
+      }
+
+      auto* job_ptr = job_map_ptr->at(job_id).RawPtr();
+      bool freeable = false;
+      size_t step_count = 0;
+      bool has_job_cgroup = job_ptr->cgroup != nullptr;
+      {
+        absl::MutexLock lk(job_ptr->step_map_mtx.get());
+        step_count = job_ptr->step_map.size();
+        freeable = job_ptr->CanRelease();
+      }
+
+      if (!freeable) {
+        CRANE_DEBUG(
+            "[Job #{}] FreeJobs ignored because job is active or cleaning. "
+            "step_count={}, has_job_cgroup={}",
+            job_id, step_count, has_job_cgroup);
+        free_job_info_ms +=
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - free_info_begin)
+                .count();
+        continue;
+      }
+
+      auto job = FreeJobInfoNoLock_(job_id, job_map_ptr, uid_map_ptr);
       free_job_info_ms +=
           std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::steady_clock::now() - free_info_begin)
               .count();
-      continue;
-    }
+      if (!job.has_value()) {
+        CRANE_DEBUG("[Job #{}] FreeJobs ignored because job is not found.",
+                    job_id);
+        continue;
+      }
 
-    auto* job_ptr = job_map_ptr->at(job_id).RawPtr();
-    bool freeable = false;
-    size_t step_count = 0;
-    bool has_job_cgroup = job_ptr->cgroup != nullptr;
-    {
-      absl::MutexLock lk(job_ptr->step_map_mtx.get());
-      step_count = job_ptr->step_map.size();
-      freeable = step_count == 0 && !has_job_cgroup;
-    }
+      {
+        CRANE_TRACE_SCOPE_FROM_REMOTE(span, "job/free",
+                                      job->job_to_d.traceparent());
+        span.SetAttribute("job_id", job_id);
+      }
 
-    if (!freeable) {
-      CRANE_DEBUG(
-          "[Job #{}] FreeJobs ignored because job is active or cleaning. "
-          "step_count={}, has_job_cgroup={}",
-          job_id, step_count, has_job_cgroup);
-      free_job_info_ms +=
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::steady_clock::now() - free_info_begin)
-              .count();
-      continue;
+      freed_jobs.push_back(std::move(*job));
     }
-
-    auto job = FreeJobInfoNoLock_(job_id, job_map_ptr, uid_map_ptr);
-    free_job_info_ms += std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - free_info_begin)
-                            .count();
-    if (!job.has_value()) {
-      CRANE_DEBUG("[Job #{}] FreeJobs ignored because job is not found.",
-                  job_id);
-      continue;
-    }
-
-    {
-      CRANE_TRACE_SCOPE_FROM_REMOTE(span, "job/free",
-                                    job->job_to_d.traceparent());
-      span.SetAttribute("job_id", job_id);
-    }
-
-    m_free_jobs_queue_.enqueue(FreeJobElem{
-        .job = std::move(job.value()),
-        .enqueue_time = std::chrono::steady_clock::now(),
-        .queue_len_at_enqueue =
-            static_cast<int64_t>(m_free_jobs_queue_.size_approx() + 1)});
-    queue_len = static_cast<int64_t>(m_free_jobs_queue_.size_approx());
-    any_freed = true;
   }
+  const size_t freed_count = freed_jobs.size();
+  freed_jobs.clear();
 
-  if (any_freed) m_free_jobs_async_handle_->send();
   auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - begin_time)
                         .count();
-  if (elapsed_ms > 1000 || free_job_info_ms > 1000 || queue_len > 1000) {
+  if (elapsed_ms > 1000 || free_job_info_ms > 1000) {
     CRANE_WARN(
-        "JobManagerFreeJobsDiag phase=enqueue request_job_count={} "
-        "free_job_info_ms={} queue_len={} elapsed_ms={}",
-        job_ids.size(), free_job_info_ms, queue_len, elapsed_ms);
+        "JobManagerFreeJobsDiag request_job_count={} freed_job_count={} "
+        "free_job_info_ms={} elapsed_ms={}",
+        job_ids.size(), freed_count, free_job_info_ms, elapsed_ms);
   } else {
     CRANE_TRACE(
-        "JobManagerFreeJobsDiag phase=enqueue request_job_count={} "
-        "free_job_info_ms={} queue_len={} elapsed_ms={}",
-        job_ids.size(), free_job_info_ms, queue_len, elapsed_ms);
+        "JobManagerFreeJobsDiag request_job_count={} freed_job_count={} "
+        "free_job_info_ms={} elapsed_ms={}",
+        job_ids.size(), freed_count, free_job_info_ms, elapsed_ms);
   }
   return true;
 }
@@ -837,19 +869,10 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
   CRANE_TRACE("Allocating step [{}].",
               absl::StrJoin(steps | std::views::transform(GetStepIdStr), ","));
 
-  std::unordered_map<job_id_t, std::unordered_set<step_id_t>> accepted_steps;
   bool accepted_any_step = false;
   for (auto& step : steps) {
     job_id_t job_id = step.job_id();
     step_id_t step_id = step.step_id();
-    if (accepted_steps[job_id].contains(step_id)) {
-      CRANE_WARN("[Step #{}.{}] Duplicate step in AllocSteps request.", job_id,
-                 step_id);
-      fail_step(job_id, step_id, ExitCode::EC_RPC_ERR,
-                "Duplicate step in AllocSteps request");
-      continue;
-    }
-
     auto job_ptr = m_job_map_.GetValueExclusivePtr(step.job_id());
     if (!job_ptr) {
       CRANE_WARN("Try to allocate step for nonexistent job#{}, ignoring it.",
@@ -859,6 +882,11 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
     } else {
       {
         absl::MutexLock lk(job_ptr->step_map_mtx.get());
+        if (!job_ptr->invalid_cleanup_waiters.empty()) {
+          fail_step(job_id, step_id, ExitCode::EC_RPC_ERR,
+                    "Job allocation is being released");
+          continue;
+        }
         if (job_ptr->step_map.contains(step_id)) {
           CRANE_WARN(
               "[Step #{}.{}] Try to allocate existing step, ignoring it.",
@@ -913,22 +941,35 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
         continue;
       }
       RecordNssLookupResult_(true, {});
-      // Simply wrap the job structure within an Execution structure and
-      // pass it to the event loop. The cgroup field of this job is initialized
-      // in the corresponding handler.
-      auto step_inst = std::make_unique<StepInstance>(step);
-      step_inst->step_to_d = std::move(step);
+      auto step_inst = std::make_unique<StepInstance>(std::move(step));
       step_inst->traceparent = job_ptr->job_to_d.traceparent();
-      EvQueueAllocateStepElem elem{.step_inst = std::move(step_inst),
-                                   .need_run_prolog = false};
-      // GetJobEnvMap must step_map has the daemon step.
-      if (elem.step_inst->step_id != kDaemonStepId) {
-        elem.need_run_prolog = !job_ptr->is_prolog_run;
+
+      EvQueueAllocateStepElem elem{.job_id = job_id,
+                                   .step_id = step_id,
+                                   .traceparent = step_inst->traceparent};
+      {
+        absl::MutexLock lk(job_ptr->step_map_mtx.get());
+        auto daemon_it = job_ptr->step_map.find(kDaemonStepId);
+        if (daemon_it != job_ptr->step_map.end() &&
+            (daemon_it->second->HasStopIntent() ||
+             daemon_it->second->IsCompletingOrCleaning())) {
+          CRANE_WARN("[Step #{}.{}] Job daemon is being freed or cancelled.",
+                     job_id, step_id);
+          fail_step(job_id, step_id, ExitCode::EC_RPC_ERR,
+                    "Job daemon is being freed or cancelled");
+          continue;
+        }
+        if (step_id != kDaemonStepId && daemon_it == job_ptr->step_map.end()) {
+          CRANE_WARN("[Step #{}.{}] Daemon step is not allocated.", job_id,
+                     step_id);
+          fail_step(job_id, step_id, ExitCode::EC_RPC_ERR,
+                    "Daemon step is not allocated");
+          continue;
+        }
+        job_ptr->step_map.emplace(step_id, std::move(step_inst));
         elem.job_env = job_ptr->GetJobEnvMap();
-        job_ptr->is_prolog_run = true;
       }
       m_grpc_alloc_step_queue_.enqueue(std::move(elem));
-      accepted_steps[job_id].insert(step_id);
       accepted_any_step = true;
     }
   }
@@ -938,163 +979,148 @@ void JobManager::AllocSteps(std::vector<StepToD>&& steps,
 StepCleanupFutureMap JobManager::FreeSteps(
     std::unordered_map<job_id_t, std::unordered_set<step_id_t>>&& steps) {
   StepCleanupFutureMap futures;
-  std::vector<std::pair<StepKey, StepCleanupPromise>> waiters;
+  const bool ending = m_is_ending_now_.load(std::memory_order_acquire);
+  bool queued = false;
   for (const auto& [job_id, step_ids] : steps) {
+    auto job = m_job_map_.GetValueExclusivePtr(job_id);
+    if (ending || !job) {
+      for (step_id_t step_id : step_ids) {
+        futures[job_id].emplace(
+            step_id,
+            ReadyCleanupResult_(ending ? CraneErrCode::ERR_SHUTTING_DOWN
+                                       : CraneErrCode::SUCCESS));
+      }
+      continue;
+    }
+    absl::MutexLock lk(job->step_map_mtx.get());
     for (step_id_t step_id : step_ids) {
-      auto promise = std::make_shared<std::promise<CraneErrCode>>();
-      futures[job_id].emplace(step_id, promise->get_future());
-      waiters.emplace_back(StepKey{job_id, step_id}, std::move(promise));
-    }
-  }
+      auto it = job->step_map.find(step_id);
+      if (it == job->step_map.end()) {
+        futures[job_id].emplace(step_id,
+                                ReadyCleanupResult_(CraneErrCode::SUCCESS));
+        continue;
+      }
 
-  if (m_is_ending_now_.load(std::memory_order_acquire)) {
-    CRANE_TRACE("JobManager is ending now, ignoring FreeSteps request.");
-    for (auto& [_, promise] : waiters) {
-      promise->set_value(CraneErrCode::ERR_SHUTTING_DOWN);
-    }
-    return futures;
-  }
-
-  {
-    absl::MutexLock lk(&m_free_job_step_mtx_);
-    for (auto& [key, promise] : waiters) {
-      m_step_cleanup_waiters_[key].emplace_back(std::move(promise));
+      auto& step = *it->second;
+      futures[job_id].emplace(step_id, step.AddCleanupWaiter());
+      if (step.RequestFree()) {
+        m_free_steps_queue_.enqueue({job_id, step_id});
+        queued = true;
+      }
     }
   }
-
-  for (auto& [job_id, step_ids] : steps) {
-    for (step_id_t step_id : step_ids) {
-      m_free_steps_queue_.enqueue({job_id, step_id});
-    }
-  }
-  if (!steps.empty()) m_free_steps_async_handle_->send();
+  if (queued) m_free_steps_async_handle_->send();
   return futures;
 }
 
 JobCleanupFutureMap JobManager::FreeInvalidJobs(std::set<job_id_t>&& job_ids) {
   JobCleanupFutureMap futures;
+  bool queued = false;
   for (job_id_t job_id : job_ids) {
-    auto promise = std::make_shared<std::promise<CraneErrCode>>();
-    futures.emplace(job_id, promise->get_future());
-
     if (m_is_ending_now_.load(std::memory_order_acquire)) {
-      CRANE_TRACE(
-          "JobManager is ending now, ignoring FreeInvalidJobs request.");
-      promise->set_value(CraneErrCode::ERR_SHUTTING_DOWN);
+      futures.emplace(job_id,
+                      ReadyCleanupResult_(CraneErrCode::ERR_SHUTTING_DOWN));
+      continue;
+    }
+    auto job = m_job_map_.GetValueExclusivePtr(job_id);
+    if (!job) {
+      futures.emplace(job_id, ReadyCleanupResult_(CraneErrCode::SUCCESS));
       continue;
     }
 
-    std::thread([this, job_id, promise = std::move(promise)]() mutable {
-      util::SetCurrentThreadName("InvJobCleanup");
-
-      std::unordered_set<step_id_t> non_daemon_steps;
-      std::unordered_set<step_id_t> daemon_steps;
-      {
-        auto job_ptr = m_job_map_.GetValueExclusivePtr(job_id);
-        if (!job_ptr) {
-          CRANE_DEBUG("[Job #{}] Invalid job cleanup skipped; job not found.",
-                      job_id);
-          promise->set_value(CraneErrCode::SUCCESS);
-          return;
-        }
-
-        absl::MutexLock lk(job_ptr->step_map_mtx.get());
-        for (auto& [step_id, step] : job_ptr->step_map) {
-          if (!step) continue;
-          step->silent_cleanup = true;
-          if (step_id == kDaemonStepId)
-            daemon_steps.insert(step_id);
-          else
-            non_daemon_steps.insert(step_id);
-        }
+    absl::MutexLock lk(job->step_map_mtx.get());
+    auto& waiters = job->invalid_cleanup_waiters;
+    futures.emplace(job_id, waiters.emplace_back().get_future());
+    if (waiters.size() > 1) continue;
+    if (job->step_map.empty()) {
+      g_thread_pool->detach_task(
+          [this, job_id] { CleanUpInvalidJob_(job_id); });
+      continue;
+    }
+    // The last step to leave the map completes reconciliation. No waiting
+    // thread is needed, and a concurrent Free joins the same allocation.
+    for (auto& [step_id, step] : job->step_map) {
+      step->MarkSilentCleanup();
+      if (step->RequestFree()) {
+        m_free_steps_queue_.enqueue({job_id, step_id});
+        queued = true;
       }
-
-      {
-        absl::MutexLock lk(&m_free_job_step_mtx_);
-        for (auto& [step_key, state] : m_completing_step_retry_map_) {
-          if (step_key.first != job_id || state.step == nullptr) continue;
-          state.step->silent_cleanup = true;
-          if (step_key.second == kDaemonStepId)
-            daemon_steps.insert(step_key.second);
-          else
-            non_daemon_steps.insert(step_key.second);
-        }
-      }
-
-      CraneErrCode result = CraneErrCode::SUCCESS;
-      if (!non_daemon_steps.empty()) {
-        std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
-            steps_to_free;
-        steps_to_free[job_id] = std::move(non_daemon_steps);
-        result = WaitStepCleanupFutures_(FreeSteps(std::move(steps_to_free)));
-      }
-
-      if (result == CraneErrCode::SUCCESS && !daemon_steps.empty()) {
-        std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
-            steps_to_free;
-        steps_to_free[job_id] = std::move(daemon_steps);
-        result = WaitStepCleanupFutures_(FreeSteps(std::move(steps_to_free)));
-      }
-
-      if (result == CraneErrCode::SUCCESS) {
-        std::optional<StepInstance::DaemonJobCleanupCtx> fallback_cleanup_ctx;
-        bool release_job_record = false;
-        {
-          auto job_ptr = m_job_map_.GetValueExclusivePtr(job_id);
-          if (job_ptr) {
-            size_t remaining_steps = 0;
-            {
-              absl::MutexLock lk(job_ptr->step_map_mtx.get());
-              remaining_steps = job_ptr->step_map.size();
-            }
-
-            if (remaining_steps != 0) {
-              CRANE_ERROR(
-                  "[Job #{}] Invalid job cleanup failed; {} steps remain.",
-                  job_id, remaining_steps);
-              result = CraneErrCode::ERR_SYSTEM_ERR;
-            } else {
-              if (job_ptr->cgroup) {
-                CRANE_WARN(
-                    "[Job #{}] Invalid job has job cgroup but no daemon "
-                    "cleanup context; destroying job cgroup directly.",
-                    job_id);
-                fallback_cleanup_ctx.emplace(StepInstance::DaemonJobCleanupCtx{
-                    .resource = job_ptr->job_to_d.res(),
-                    .epilog_env = EnvMap{},
-                    .job_cgroup = std::move(job_ptr->cgroup)});
-              }
-
-              release_job_record = true;
-            }
-          }
-        }
-
-        if (fallback_cleanup_ctx.has_value()) {
-          CleanUpJobEnvironment_(job_id, std::move(*fallback_cleanup_ctx),
-                                 false);
-        }
-
-        if (result == CraneErrCode::SUCCESS && release_job_record &&
-            !FreeJobInfo_(job_id).has_value()) {
-          CRANE_DEBUG(
-              "[Job #{}] Invalid job record disappeared before release.",
-              job_id);
-        }
-      }
-
-      promise->set_value(result);
-    }).detach();
+    }
   }
-
+  if (queued) m_free_steps_async_handle_->send();
   return futures;
 }
 
-void JobManager::RecordUnexpectedSupervisorExit_(pid_t pid, int status) {
+void JobManager::CleanUpInvalidJob_(job_id_t job_id) {
+  std::optional<StepInstance::DaemonJobCleanupCtx> orphan;
+  {
+    auto job = m_job_map_.GetValueExclusivePtr(job_id);
+    if (!job) return;
+    if (job->cgroup) {
+      // Recovery found no daemon to release these resources.
+      orphan.emplace(StepInstance::DaemonJobCleanupCtx{
+          .resource = job->job_to_d.res(),
+          .job_cgroup = std::move(job->cgroup)});
+    }
+  }
+  if (orphan)
+    CleanUpJobEnvironment_(job_id, std::move(*orphan), /*run_epilog=*/false);
+
+  if (auto job = FreeJobInfo_(job_id)) {
+    for (auto& waiter : job->invalid_cleanup_waiters)
+      waiter.set_value(CraneErrCode::SUCCESS);
+  }
+}
+
+void JobManager::RecordUnexpectedSupervisorExit_(
+    pid_t pid, int status, std::optional<StepKey> target) {
   auto exit_info = BuildUnexpectedSupervisorExitInfo_(pid, status);
   if (!exit_info.has_value()) {
     CRANE_TRACE("Ignoring non-terminal child status {} for pid {}", status,
                 pid);
+    return;
+  }
+
+  auto handle_match = [&](job_id_t job_id, step_id_t step_id,
+                          StepInstance& step) {
+    step.MarkSupervisorReaped();
+    if (step.IsCompletingOrCleaning()) {
+      CRANE_TRACE(
+          "[Step #{}.{}] Supervisor pid {} exited after step reached status "
+          "{}, ignoring.",
+          job_id, step_id, pid, step.Status());
+      return;
+    }
+
+    {
+      absl::MutexLock unexpected_lock(&m_unexpected_supervisor_exit_mtx_);
+      m_unexpected_supervisor_exit_map_[{job_id, step_id}] = {
+          .exit_code = exit_info->first,
+          .reason = exit_info->second,
+          .retry_count = 0};
+    }
+
+    CRANE_WARN(
+        "[Step #{}.{}] Supervisor pid {} exited unexpectedly; waiting "
+        "briefly for an in-flight final status update before forcing "
+        "Failed.",
+        job_id, step_id, pid);
+  };
+
+  if (target.has_value()) {
+    auto job = m_job_map_.GetValueExclusivePtr(target->first);
+    if (job) {
+      absl::MutexLock step_lock(job->step_map_mtx.get());
+      auto it = job->step_map.find(target->second);
+      if (it != job->step_map.end() && it->second != nullptr &&
+          it->second->OwnsUnreapedSupervisorPid(pid)) {
+        handle_match(target->first, target->second, *it->second);
+        return;
+      }
+    }
+    CRANE_TRACE(
+        "Child pid {} exited but target step {}.{} is no longer active.", pid,
+        target->first, target->second);
     return;
   }
 
@@ -1103,31 +1129,10 @@ void JobManager::RecordUnexpectedSupervisorExit_(pid_t pid, int status) {
     auto* job_ptr = job.RawPtr();
     absl::MutexLock step_lock(job_ptr->step_map_mtx.get());
     for (const auto& [step_id, step] : job_ptr->step_map) {
-      if (step == nullptr || step->supv_pid != pid) continue;
-
-      if (step->err_before_supv_start ||
-          step->status == StepStatus::Completing ||
-          IsFinishedStepStatus(step->status)) {
-        CRANE_TRACE(
-            "[Step #{}.{}] Supervisor pid {} exited after step reached status "
-            "{}, ignoring.",
-            job_id, step_id, pid, step->status);
-        return;
+      if (step == nullptr || !step->OwnsUnreapedSupervisorPid(pid)) {
+        continue;
       }
-
-      {
-        absl::MutexLock unexpected_lock(&m_unexpected_supervisor_exit_mtx_);
-        m_unexpected_supervisor_exit_map_[{job_id, step_id}] = {
-            .exit_code = exit_info->first,
-            .reason = exit_info->second,
-            .retry_count = 0};
-      }
-
-      CRANE_WARN(
-          "[Step #{}.{}] Supervisor pid {} exited unexpectedly; waiting "
-          "briefly for an in-flight final status update before forcing "
-          "Failed.",
-          job_id, step_id, pid);
+      handle_match(job_id, step_id, *step);
       return;
     }
   }
@@ -1175,6 +1180,7 @@ void JobManager::HandleUnexpectedSupervisorExits_() {
     }
 
     bool resolved = false;
+    bool initializing = false;
     {
       absl::MutexLock step_lock(job_ptr->step_map_mtx.get());
       auto step_it = job_ptr->step_map.find(step_id);
@@ -1182,8 +1188,8 @@ void JobManager::HandleUnexpectedSupervisorExits_() {
         resolved = true;
       } else {
         auto* step = step_it->second.get();
-        resolved = step->status == StepStatus::Completing ||
-                   IsFinishedStepStatus(step->status);
+        initializing = step->IsInitializing();
+        resolved = step->IsCompletingOrCleaning();
       }
     }
 
@@ -1191,6 +1197,7 @@ void JobManager::HandleUnexpectedSupervisorExits_() {
       resolved_keys.emplace_back(entry.key);
       continue;
     }
+    if (initializing) continue;
 
     if (entry.retry_count + 1 < kUnexpectedSupervisorExitGraceRetryCount) {
       retry_keys.emplace_back(entry.key);
@@ -1228,145 +1235,73 @@ void JobManager::HandleUnexpectedSupervisorExits_() {
 }
 
 bool JobManager::EvCheckSupervisorRunning_() {
-  struct DaemonCleanupRequest {
-    job_id_t job_id;
-    step_id_t step_id;
-    std::optional<StepStatusChangeQueueElem> terminal;
-  };
-
   std::vector<job_id_t> jobs_to_check_pending_sigkill;
-  std::vector<DaemonCleanupRequest> daemon_cleanup_requests;
-  // Step is completing, get ownership here.
-  std::vector<std::unique_ptr<StepInstance>> steps_to_clean;
   {
-    {
-      auto job_map_ptr = m_job_map_.GetMapExclusivePtr();
-      jobs_to_check_pending_sigkill.reserve(job_map_ptr->size());
-      for (auto& [job_id, job] : *job_map_ptr) {
-        auto* job_ptr = job.RawPtr();
-        if (job_ptr->cgroup) {
-          jobs_to_check_pending_sigkill.push_back(job_id);
-        }
+    auto job_map_ptr = m_job_map_.GetMapExclusivePtr();
+    jobs_to_check_pending_sigkill.reserve(job_map_ptr->size());
+    for (auto& [job_id, job] : *job_map_ptr) {
+      auto* job_ptr = job.RawPtr();
+      if (job_ptr->cgroup) {
+        jobs_to_check_pending_sigkill.push_back(job_id);
       }
-    }
-
-    for (auto job_id : jobs_to_check_pending_sigkill) {
-      auto job = m_job_map_.GetValueExclusivePtr(job_id);
-      if (!job) continue;
-      absl::MutexLock lock(job->step_map_mtx.get());
-      ThawFrozenJobWithPendingSigkill_(*job);
-    }
-    HandleUnexpectedSupervisorExits_();
-
-    std::vector<StepKey> exit_steps;
-    absl::MutexLock lk(&m_free_job_step_mtx_);
-    for (auto& [step_key, state] : m_completing_step_retry_map_) {
-      if (CheckSupervisorCompletion_(state, std::chrono::steady_clock::now()))
-        exit_steps.push_back(step_key);
-    }
-    for (const auto& step_key : exit_steps) {
-      auto completing_it = m_completing_step_retry_map_.find(step_key);
-      if (completing_it == m_completing_step_retry_map_.end()) continue;
-      auto* step = completing_it->second.step;
-      m_completing_step_retry_map_.erase(completing_it);
-      if (step == nullptr) continue;
-      if (step->IsDaemonStep()) {
-        std::optional<StepStatusChangeQueueElem> terminal = std::nullopt;
-        if (step->pending_terminal_status.has_value() &&
-            !step->silent_cleanup) {
-          auto& pt = step->pending_terminal_status.value();
-          terminal = StepStatusChangeQueueElem{
-              .job_id = step->job_id,
-              .step_id = step->step_id,
-              .new_status = pt.final_status,
-              .exit_code = pt.exit_code,
-              .reason = pt.reason,
-              .timestamp = pt.timestamp,
-              .node_launch_fault = pt.node_launch_fault,
-              .node_drain_reason = pt.node_drain_reason};
-        }
-        daemon_cleanup_requests.emplace_back(
-            DaemonCleanupRequest{.job_id = step->job_id,
-                                 .step_id = step->step_id,
-                                 .terminal = std::move(terminal)});
-        continue;
-      }
-
-      steps_to_clean.emplace_back(step);
     }
   }
 
-  for (auto& request : daemon_cleanup_requests) {
-    g_thread_pool->detach_task([this, request = std::move(request)]() mutable {
-      StepInstance* step = nullptr;
-      std::optional<StepInstance::DaemonJobCleanupCtx> cleanup_ctx;
-      CraneErrCode cleanup_result = CraneErrCode::SUCCESS;
-      {
-        auto job_ptr = m_job_map_.GetValueExclusivePtr(request.job_id);
-        if (!job_ptr) {
-          CRANE_WARN("[Step #{}.{}] Job not found during daemon cleanup.",
-                     request.job_id, request.step_id);
-        } else {
-          absl::MutexLock lk(job_ptr->step_map_mtx.get());
-          auto step_it = job_ptr->step_map.find(request.step_id);
-          if (step_it == job_ptr->step_map.end()) {
-            CRANE_WARN("[Step #{}.{}] Step not found during daemon cleanup.",
-                       request.job_id, request.step_id);
-          } else {
-            step = step_it->second.get();
-            if (step->daemon_job_cleanup.has_value()) {
-              cleanup_ctx.emplace(std::move(*step->daemon_job_cleanup));
-            } else {
-              CRANE_WARN("[Step #{}.{}] Daemon cleanup context not found.",
-                         request.job_id, request.step_id);
-              cleanup_result = CraneErrCode::ERR_SYSTEM_ERR;
-            }
-          }
+  for (auto job_id : jobs_to_check_pending_sigkill) {
+    auto job = m_job_map_.GetValueExclusivePtr(job_id);
+    if (!job) continue;
+    absl::MutexLock lock(job->step_map_mtx.get());
+    ThawFrozenJobWithPendingSigkill_(*job);
+  }
+  HandleUnexpectedSupervisorExits_();
+
+  for (auto it = m_pending_executions_.begin();
+       it != m_pending_executions_.end();) {
+    if (it->second.wait_for(0s) != std::future_status::ready) {
+      ++it;
+      continue;
+    }
+    const auto [job_id, step_id] = it->first;
+    const bool accepted = it->second.get();
+    m_pending_executions_.erase(it++);
+    if (accepted) continue;
+    auto job = m_job_map_.GetValueExclusivePtr(job_id);
+    if (!job) continue;
+    absl::MutexLock lk(job->step_map_mtx.get());
+    auto step = job->step_map.find(step_id);
+    if (step == job->step_map.end() || step->second->HasStopIntent() ||
+        step->second->IsCompletingOrCleaning())
+      continue;
+    SendCompletingAndTerminal_(job_id, step_id, StepStatus::Failed,
+                               ExitCode::EC_RPC_ERR,
+                               "Supervisor not responding when execute step",
+                               /*ignore_if_terminal_or_missing=*/true);
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  for (auto it = m_completing_steps_.begin();
+       it != m_completing_steps_.end();) {
+    if (m_pending_executions_.contains(it->first)) {
+      ++it;
+      continue;
+    }
+    const auto [job_id, step_id] = it->first;
+    auto job = m_job_map_.GetValueExclusivePtr(job_id);
+    if (job) {
+      absl::MutexLock lk(job->step_map_mtx.get());
+      auto step = job->step_map.find(step_id);
+      if (step != job->step_map.end()) {
+        if (!CheckSupervisorCompletion_(*step->second, it->second, now)) {
+          ++it;
+          continue;
         }
+        g_thread_pool->detach_task(
+            [this, job_id, step_id] { CleanUpStep_(job_id, step_id); });
       }
-
-      if (step != nullptr) step->CleanUp(false);
-      if (cleanup_ctx.has_value()) {
-        CleanUpJobEnvironment_(request.job_id, std::move(*cleanup_ctx));
-      }
-
-      {
-        auto job_ptr = m_job_map_.GetValueExclusivePtr(request.job_id);
-        if (job_ptr) {
-          absl::MutexLock lk(job_ptr->step_map_mtx.get());
-          job_ptr->step_map.erase(request.step_id);
-        }
-      }
-
-      if (request.terminal.has_value()) {
-        CRANE_INFO(
-            "[Step #{}.{}] Daemon cleanup completed, sending terminal "
-            "status {}.",
-            request.job_id, request.step_id, request.terminal->new_status);
-        g_ctld_client->StepStatusChangeAsync(
-            std::move(request.terminal.value()));
-      }
-
-      ResolveStepCleanupWaiters_(StepKey{request.job_id, request.step_id},
-                                 cleanup_result);
-    });
+    }
+    m_completing_steps_.erase(it++);
   }
-
-  if (!steps_to_clean.empty()) {
-    CRANE_TRACE("Supervisor for Step [{}] found to be exited",
-                absl::StrJoin(steps_to_clean |
-                                  std::views::transform(
-                                      [](std::unique_ptr<StepInstance>& step) {
-                                        return step->StepIdString();
-                                      }),
-                              ","));
-    FreeStepAllocation_(std::move(steps_to_clean));
-  }
-
-  {
-    absl::MutexLock lk(&m_free_job_step_mtx_);
-    return m_completing_step_retry_map_.empty();
-  }
+  return m_completing_steps_.empty();
 }
 
 // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
@@ -1412,17 +1347,14 @@ void JobManager::EvCleanGrpcAllocStepsQueueCb_() {
   bool has_int_job = false;
 
   while (m_grpc_alloc_step_queue_.try_dequeue(elem)) {
-    std::unique_ptr step_inst = std::move(elem.step_inst);
-
-    if (!m_job_map_.Contains(step_inst->job_id)) {
+    auto job_ptr = m_job_map_.GetValueExclusivePtr(elem.job_id);
+    if (!job_ptr) {
       CRANE_ERROR("[Step #{}.{}] Failed to find a job allocation for the step",
-                  step_inst->job_id, step_inst->step_id);
-      elem.ok_prom.set_value(CraneErrCode::ERR_CGROUP);
+                  elem.job_id, elem.step_id);
       continue;
     }
 
-    auto job_ptr = m_job_map_.GetValueExclusivePtr(step_inst->job_id);
-    if (job_ptr && !job_ptr->cgroup) {
+    if (!job_ptr->cgroup) {
       ResourceInNodeV3 res_v3(job_ptr->job_to_d.res());
       if (res_v3.GetCpuSet().IsInteger()) {
         CgroupManager::ClaimCoresForIntJob(res_v3.GetCpuSet().core_ids);
@@ -1430,37 +1362,191 @@ void JobManager::EvCleanGrpcAllocStepsQueueCb_() {
       }
     }
 
-    elem.ok_prom.set_value(CraneErrCode::SUCCESS);
-
-    g_thread_pool->detach_task([this, execution = step_inst.release(),
-                                need_run_prolog = elem.need_run_prolog,
-                                job_env = elem.job_env] {
-      if (need_run_prolog) {
-        CRANE_TRACE_SCOPE_FROM_REMOTE(prolog_span, "step/prolog",
-                                      execution->traceparent);
-        prolog_span.SetAttribute("job_id", execution->job_id);
-        prolog_span.SetAttribute("step_id", execution->step_id);
-        if (!RunPrologWhenAllocSteps_(execution->job_id, execution->step_id,
-                                      job_env)) {
-          prolog_span.SetStatus(crane::StatusCode::kError, "prolog_failed");
-          return;
-        }
-      }
-
-      LaunchStepMt_(std::unique_ptr<StepInstance>(execution));
-    });
+    DispatchStepInitialization_(elem.job_id, elem.step_id,
+                                std::move(elem.traceparent),
+                                std::move(elem.job_env));
   }
 
   if (has_int_job) CgroupManager::WriteOverflowCpuset();
+}
+
+void JobManager::ReportPrologFailure_(job_id_t job_id, step_id_t step_id) {
+  SendCompletingAndTerminal_(
+      job_id, step_id, crane::grpc::JobStatus::Failed, ExitCode::EC_PROLOG_ERR,
+      fmt::format("Failed to run prolog for job#{} ", job_id));
+}
+
+void JobManager::RecordPreStartCompleting_(const JobInD& job,
+                                           StepInstance& step) {
+  if (step.HasTerminalStatus()) return;
+  if (step.HasSupervisor() && step.Status() != StepStatus::Starting &&
+      step.Status() != StepStatus::Configuring)
+    return;
+
+  const auto completing_ts = google::protobuf::util::TimeUtil::GetCurrentTime();
+  const auto daemon = job.step_map.find(kDaemonStepId);
+  const auto* parent = !step.IsDaemonStep() && daemon != job.step_map.end()
+                           ? daemon->second.get()
+                           : nullptr;
+  const bool cancelled =
+      step.HasNonNormalCancel() || (parent && parent->HasNonNormalCancel());
+  if (!cancelled && parent && parent->HasAuthoritativeTerminal() &&
+      parent->TerminalStatus()->final_status != StepStatus::Completed) {
+    // The supervisor may acknowledge a normal shutdown with Completed/0
+    // even though the daemon failed before this step could execute.
+    step.RecordTerminalStatus(*parent->TerminalStatus());
+  } else if (step.HasSupervisor()) {
+    return;  // The supervisor will report its own termination result.
+  } else {
+    step.RecordFallbackTerminalStatus(
+        {.final_status =
+             cancelled ? StepStatus::Cancelled : StepStatus::Completed,
+         .exit_code = cancelled ? ExitCode::EC_TERMINATED : 0U,
+         .reason = cancelled ? "Cancelled before supervisor startup"
+                             : "Allocation released before supervisor startup",
+         .timestamp = completing_ts});
+  }
+  step.ApplyStatusUpdate(StepStatus::Completing);
+  if (!step.IsSilentCleanup()) {
+    // A terminal-only report cannot release a Configuring step in Ctld.
+    // Publish cleanup intent before the poller can send the terminal.
+    const auto& terminal = *step.TerminalStatus();
+    g_ctld_client->StepStatusChangeAsync(StepStatusChangeQueueElem{
+        .job_id = step.job_id,
+        .step_id = step.step_id,
+        .new_status = StepStatus::Completing,
+        .exit_code = terminal.exit_code,
+        .reason = terminal.reason,
+        .final_status = terminal.final_status,
+        .timestamp = completing_ts,
+        .node_launch_fault = terminal.node_launch_fault,
+        .node_drain_reason = terminal.node_drain_reason});
+  }
+}
+
+void JobManager::DispatchStepInitialization_(job_id_t job_id, step_id_t step_id,
+                                             std::string traceparent,
+                                             EnvMap job_env) {
+  g_thread_pool->detach_task([this, job_id, step_id,
+                              traceparent = std::move(traceparent),
+                              job_env = std::move(job_env)]() mutable {
+    absl::Cleanup finish_initialization = [this, job_id, step_id] {
+      m_step_initialization_finished_queue_.enqueue({job_id, step_id});
+      m_free_steps_async_handle_->send();
+    };
+    if (step_id != kDaemonStepId && HasCranedProlog_()) {
+      std::shared_ptr<JobInD::PrologSync> prolog_sync;
+      {
+        auto job_ptr = m_job_map_.GetValueExclusivePtr(job_id);
+        if (!job_ptr) return;
+        absl::MutexLock lk(job_ptr->step_map_mtx.get());
+        auto it = job_ptr->step_map.find(step_id);
+        if (it == job_ptr->step_map.end() ||
+            HasJobOrStepStopIntent_(*job_ptr, *it->second)) {
+          return;
+        }
+        prolog_sync = job_ptr->prolog_sync;
+      }
+
+      bool should_run_prolog = false;
+      bool prolog_failed = false;
+      {
+        absl::MutexLock prolog_lk(&prolog_sync->mtx);
+        switch (prolog_sync->state) {
+        case JobInD::PrologSync::State::NotStarted:
+          prolog_sync->state = JobInD::PrologSync::State::Running;
+          should_run_prolog = true;
+          break;
+        case JobInD::PrologSync::State::Running:
+          prolog_sync->waiters.push_back(JobInD::PrologSync::PendingStep{
+              .step_id = step_id,
+              .traceparent = std::move(traceparent),
+              .job_env = std::move(job_env)});
+          std::move(finish_initialization).Cancel();
+          return;
+        case JobInD::PrologSync::State::Succeeded:
+          break;
+        case JobInD::PrologSync::State::Failed:
+          prolog_failed = true;
+          break;
+        }
+      }
+
+      if (should_run_prolog) {
+        JobInD::PrologSync::State next_state =
+            JobInD::PrologSync::State::NotStarted;
+        absl::Cleanup publish_prolog_state = [&] {
+          std::vector<JobInD::PrologSync::PendingStep> waiters;
+          {
+            absl::MutexLock prolog_lk(&prolog_sync->mtx);
+            prolog_sync->state = next_state;
+            waiters.swap(prolog_sync->waiters);
+          }
+          for (auto& waiter : waiters) {
+            if (next_state == JobInD::PrologSync::State::Failed) {
+              ReportPrologFailure_(job_id, waiter.step_id);
+              m_step_initialization_finished_queue_.enqueue(
+                  {job_id, waiter.step_id});
+              m_free_steps_async_handle_->send();
+            } else {
+              DispatchStepInitialization_(job_id, waiter.step_id,
+                                          std::move(waiter.traceparent),
+                                          std::move(waiter.job_env));
+            }
+          }
+        };
+        CRANE_TRACE_SCOPE_FROM_REMOTE(prolog_span, "step/prolog", traceparent);
+        prolog_span.SetAttribute("job_id", job_id);
+        prolog_span.SetAttribute("step_id", step_id);
+        if (!RunPrologWhenAllocSteps_(job_id, step_id, job_env)) {
+          prolog_span.SetStatus(crane::StatusCode::kError, "prolog_failed");
+          next_state = JobInD::PrologSync::State::Failed;
+          return;
+        }
+        next_state = JobInD::PrologSync::State::Succeeded;
+      } else if (prolog_failed) {
+        ReportPrologFailure_(job_id, step_id);
+        return;
+      }
+    }
+
+    LaunchStepMt_(job_id, step_id, job_env);
+  });
+}
+
+void JobManager::EvCleanStepInitializationFinishedQueueCb_() {
+  StepKey key;
+  bool any_finished = false;
+  while (m_step_initialization_finished_queue_.try_dequeue(key)) {
+    any_finished = true;
+    // Failure statuses were queued before the completion notification. Apply
+    // them before Free can move a never-started step to the cleanup path.
+    EvCleanStepStatusChangeQueueCb_();
+    auto job = m_job_map_.GetValueExclusivePtr(key.first);
+    if (!job) continue;
+    absl::MutexLock lk(job->step_map_mtx.get());
+    auto it = job->step_map.find(key.second);
+    if (it == job->step_map.end()) continue;
+    auto& step = *it->second;
+    step.CompleteInitialization();
+    if (step.IsFreeRequested())
+      m_free_steps_queue_.enqueue({key.first, key.second});
+    if (key.second != kDaemonStepId) {
+      auto daemon = job->step_map.find(kDaemonStepId);
+      if (daemon != job->step_map.end() && daemon->second->IsFreeRequested())
+        m_free_steps_queue_.enqueue({key.first, kDaemonStepId});
+    }
+  }
+  if (any_finished) {
+    m_grpc_execute_step_async_handle_->send();
+    m_terminate_step_async_handle_->send();
+  }
 }
 
 void JobManager::Wait() {
   if (m_uvw_thread_.joinable()) m_uvw_thread_.join();
 }
 
-// NOTE: V3 changed dedicated_res_in_node() -> gres() in proto.
-// This change needs to be applied in StepInstance.cpp which now holds
-// the SpawnSupervisor logic (moved there by x11_task branch).
 CraneErrCode JobManager::ExecuteStepAsync(
     std::unordered_map<job_id_t, std::unordered_set<step_id_t>>&& steps,
     std::unordered_map<job_id_t, std::string> traceparents) {
@@ -1469,21 +1555,17 @@ CraneErrCode JobManager::ExecuteStepAsync(
   }
 
   for (auto& [job_id, step_ids] : steps) {
+    auto job = m_job_map_.GetValueExclusivePtr(job_id);
+    if (!job) return CraneErrCode::ERR_CGROUP;
+    absl::MutexLock lk(job->step_map_mtx.get());
     for (auto step_id : step_ids) {
-      auto job = m_job_map_[job_id];
-      if (!job) {
-        CRANE_DEBUG("[Step #{}.{}] without job allocation. Ignoring it.",
-                    job_id, step_id);
-        return CraneErrCode::ERR_CGROUP;
-      }
-
-      EvQueueExecuteStepElem elem{
-          .job_id = job_id,
-          .step_id = step_id,
-          .traceparent = traceparents.count(job_id) ? traceparents[job_id] : "",
-          .ok_prom = std::promise<CraneErrCode>{}};
-
-      m_grpc_execute_step_queue_.enqueue(std::move(elem));
+      auto it = job->step_map.find(step_id);
+      if (it == job->step_map.end()) continue;
+      m_grpc_execute_step_queue_.enqueue(
+          EvQueueExecuteStepElem{.job_id = job_id,
+                                 .step_id = step_id,
+                                 .allocation = it->second->ExecutionToken(),
+                                 .traceparent = traceparents[job_id]});
     }
   }
   m_grpc_execute_step_async_handle_->send();
@@ -1503,8 +1585,7 @@ CraneExpected<void> JobManager::ChangeStepTimeConstraint(
     auto step_it = job->step_map.find(step_id);
     if (step_it == job->step_map.end()) return true;
 
-    auto status = step_it->second->status;
-    return status == StepStatus::Completing || IsFinishedStepStatus(status);
+    return step_it->second->Status() == StepStatus::Completing;
   };
 
   std::shared_ptr<SupervisorStub> stub;
@@ -1524,9 +1605,13 @@ CraneExpected<void> JobManager::ChangeStepTimeConstraint(
       return std::unexpected{CraneErrCode::ERR_NON_EXISTENT};
     }
 
-    auto status = step_it->second->status;
-    if (status == StepStatus::Completing || IsFinishedStepStatus(status))
+    if (step_it->second->Status() == StepStatus::Completing) {
       return {};
+    }
+
+    // An accepted allocation can be visible before its supervisor exists.
+    if (step_it->second->IsInitializing() && !step_it->second->supervisor_stub)
+      return std::unexpected{CraneErrCode::ERR_RPC_FAILURE};
 
     stub = step_it->second->supervisor_stub;
   }
@@ -1539,7 +1624,8 @@ CraneExpected<void> JobManager::ChangeStepTimeConstraint(
         job_id, step_id);
     SendCompletingAndTerminal_(
         job_id, step_id, StepStatus::Failed, ExitCode::EC_RPC_ERR,
-        "Supervisor stub is null when changing time constraint");
+        "Supervisor stub is null when changing time constraint",
+        /*ignore_if_terminal_or_missing=*/true);
     return std::unexpected{CraneErrCode::ERR_RPC_FAILURE};
   }
 
@@ -1570,7 +1656,8 @@ CraneExpected<void> JobManager::ChangeAllStepsTimelimit(
     absl::MutexLock lock(job->step_map_mtx.get());
     stubs.reserve(job->step_map.size());
     for (const auto& [step_id, step] : job->step_map) {
-      stubs.emplace_back(step_id, step->supervisor_stub);
+      if (!step->IsCompletingOrCleaning())
+        stubs.emplace_back(step_id, step->supervisor_stub);
     }
   }
 
@@ -1618,13 +1705,19 @@ CraneExpected<EnvMap> JobManager::QuerySshStepEnvVariables(job_id_t job_id,
                   step_id);
       return std::unexpected{CraneErrCode::ERR_NON_EXISTENT};
     }
+    if (step_it->second->IsCompletingOrCleaning())
+      return std::unexpected{CraneErrCode::ERR_NON_EXISTENT};
     stub = step_it->second->supervisor_stub;
+    if (!stub && (!step_it->second->HasSupervisor() ||
+                  step_it->second->IsInitializing()))
+      return std::unexpected{CraneErrCode::ERR_RPC_FAILURE};
     if (!stub) {
       CRANE_ERROR("[Step #{}.{}] Supervisor stub is null when query env",
                   job_id, step_id);
       SendCompletingAndTerminal_(job_id, step_id, StepStatus::Failed,
                                  ExitCode::EC_RPC_ERR,
-                                 "Supervisor stub is null when query env");
+                                 "Supervisor stub is null when query env",
+                                 /*ignore_if_terminal_or_missing=*/true);
       return std::unexpected{CraneErrCode::ERR_RPC_FAILURE};
     }
   }
@@ -1633,10 +1726,10 @@ CraneExpected<EnvMap> JobManager::QuerySshStepEnvVariables(job_id_t job_id,
 
 void JobManager::EvCleanGrpcExecuteStepQueueCb_() {
   EvQueueExecuteStepElem elem;
+  std::vector<EvQueueExecuteStepElem> deferred;
 
   while (m_grpc_execute_step_queue_.try_dequeue(elem)) {
-    // Once ExecuteStep RPC is processed, the Execution goes into m_job_map_.
-    auto& [job_id, step_id, traceparent, ok_prom] = elem;
+    auto& [job_id, step_id, allocation, traceparent] = elem;
 
     CRANE_TRACE_SCOPE_FROM_REMOTE(dispatch_span, "step/queue_dispatch",
                                   traceparent);
@@ -1648,7 +1741,6 @@ void JobManager::EvCleanGrpcExecuteStepQueueCb_() {
     if (!job) {
       CRANE_ERROR("[Step #{}.{}] Failed to find job allocation", job_id,
                   step_id);
-      elem.ok_prom.set_value(CraneErrCode::ERR_NON_EXISTENT);
       continue;
     }
     absl::MutexLock lk(job->step_map_mtx.get());
@@ -1656,20 +1748,28 @@ void JobManager::EvCleanGrpcExecuteStepQueueCb_() {
     if (step_it == job->step_map.end()) {
       CRANE_ERROR("[Step #{}.{}] Failed to find step allocation", job_id,
                   step_id);
-      elem.ok_prom.set_value(CraneErrCode::ERR_NON_EXISTENT);
       continue;
     }
-    if (step_it->second->status != StepStatus::Starting) {
+    if (allocation != step_it->second->ExecutionToken() ||
+        HasJobOrStepStopIntent_(*job, *step_it->second)) {
+      continue;
+    }
+    if (step_it->second->IsInitializing()) {
+      deferred.push_back(std::move(elem));
+      continue;
+    }
+    if (!step_it->second->CanExecute()) {
       CRANE_DEBUG(
           "[Step #{}.{}] Ignoring duplicate or late ExecuteStep in status {}.",
-          job_id, step_id, step_it->second->status);
-      elem.ok_prom.set_value(CraneErrCode::SUCCESS);
+          job_id, step_id, step_it->second->Status());
       continue;
     }
     step_it->second->wait_execute_span.End();
-    step_it->second->ExecuteStepAsync();
-    elem.ok_prom.set_value(CraneErrCode::SUCCESS);
+    m_pending_executions_.emplace(StepKey{job_id, step_id},
+                                  step_it->second->ExecuteStepAsync());
   }
+  m_grpc_execute_step_queue_.enqueue_bulk(
+      std::make_move_iterator(deferred.begin()), deferred.size());
 }
 
 std::optional<JobInD> JobManager::FreeJobInfo_(job_id_t job_id) {
@@ -1807,59 +1907,74 @@ void JobManager::CleanUpJobEnvironment_(job_id_t job_id,
   CgroupManager::KillAndDestroyCgroup(std::move(ctx.job_cgroup));
 }
 
-void JobManager::ResolveStepCleanupWaiters_(const StepKey& key,
-                                            CraneErrCode result) {
-  std::vector<StepCleanupPromise> waiters;
+void JobManager::CleanUpStep_(job_id_t job_id, step_id_t step_id) {
+  // Keep the allocation visible to late reports and duplicate Free requests
+  // while the worker tears down its resources outside the job locks.
+  std::optional<StepInstance::DaemonJobCleanupCtx> daemon_ctx;
+  std::unique_ptr<CgroupInterface> cgroup;
+  std::string cg_str;
   {
-    absl::MutexLock lk(&m_free_job_step_mtx_);
-    auto it = m_step_cleanup_waiters_.find(key);
-    if (it == m_step_cleanup_waiters_.end()) return;
-    waiters = std::move(it->second);
-    m_step_cleanup_waiters_.erase(it);
+    auto job = m_job_map_.GetValueExclusivePtr(job_id);
+    if (!job) return;
+    absl::MutexLock lk(job->step_map_mtx.get());
+    auto it = job->step_map.find(step_id);
+    if (it == job->step_map.end()) return;
+    auto& step = *it->second;
+    cgroup = std::move(step.crane_cgroup);
+    cg_str = std::move(step.cg_str);
+    if (step.IsDaemonStep()) {
+      daemon_ctx.emplace(StepInstance::DaemonJobCleanupCtx{
+          .resource = job->job_to_d.res(),
+          .epilog_env = job->GetJobEnvMap(),
+          .job_cgroup = std::move(job->cgroup)});
+    }
   }
 
-  for (auto& waiter : waiters) {
-    waiter->set_value(result);
-  }
-}
+  CleanUpStepCgroup_(job_id, step_id, std::move(cgroup), cg_str);
+  if (daemon_ctx) CleanUpJobEnvironment_(job_id, std::move(*daemon_ctx));
 
-void JobManager::FreeStepAllocation_(
-    std::vector<std::unique_ptr<StepInstance>>&& steps) {
-  for (auto& step : steps) {
-    job_id_t job_id = step->job_id;
-    step_id_t step_id = step->step_id;
-    step->CleanUp();
-    std::optional<StepInstance::PendingTerminalStatus> terminal_status =
-        std::nullopt;
-    if (step->pending_terminal_status.has_value() && !step->silent_cleanup) {
-      terminal_status = step->pending_terminal_status.value();
-    }
-    step.reset();
-    // Send terminal status after step cleanup is done (skip for silent
-    // cleanup).
-    if (terminal_status.has_value()) {
-      auto& pt = terminal_status.value();
-      CRANE_TRACE("[Step #{}.{}] Sending terminal status {} after cleanup.",
-                  job_id, step_id, pt.final_status);
-      g_ctld_client->StepStatusChangeAsync(
-          StepStatusChangeQueueElem{.job_id = job_id,
-                                    .step_id = step_id,
-                                    .new_status = pt.final_status,
-                                    .exit_code = pt.exit_code,
-                                    .reason = pt.reason,
-                                    .timestamp = pt.timestamp,
-                                    .node_launch_fault = pt.node_launch_fault,
-                                    .node_drain_reason = pt.node_drain_reason});
-    }
-    ResolveStepCleanupWaiters_(StepKey{job_id, step_id}, CraneErrCode::SUCCESS);
+  std::unique_ptr<StepInstance> step;
+  bool free_invalid_job = false;
+  bool free_daemon = false;
+  {
+    auto job = m_job_map_.GetValueExclusivePtr(job_id);
+    if (!job) return;
+    absl::MutexLock lk(job->step_map_mtx.get());
+    auto it = job->step_map.find(step_id);
+    if (it == job->step_map.end()) return;
+    step = std::move(it->second);
+    job->step_map.erase(it);
+    free_invalid_job =
+        job->step_map.empty() && !job->invalid_cleanup_waiters.empty();
+    auto daemon = job->step_map.find(kDaemonStepId);
+    free_daemon = job->step_map.size() == 1 && daemon != job->step_map.end() &&
+                  daemon->second->IsFreeRequested();
+  }
+
+  if (auto terminal = step->ResolveFinalTerminalStatus()) {
+    g_ctld_client->StepStatusChangeAsync(StepStatusChangeQueueElem{
+        .job_id = job_id,
+        .step_id = step_id,
+        .new_status = terminal->final_status,
+        .exit_code = terminal->exit_code,
+        .reason = std::move(terminal->reason),
+        .timestamp = terminal->timestamp,
+        .node_launch_fault = terminal->node_launch_fault,
+        .node_drain_reason = std::move(terminal->node_drain_reason)});
+  }
+  step->NotifyCleanupComplete();
+  if (free_invalid_job) {
+    CleanUpInvalidJob_(job_id);
+  } else if (free_daemon) {
+    m_free_steps_queue_.enqueue({job_id, kDaemonStepId});
+    m_free_steps_async_handle_->send();
   }
 }
 
 bool JobManager::RunPrologWhenAllocSteps_(job_id_t job_id, step_id_t step_id,
                                           const EnvMap& job_env) {
   // force the script to be executed at step allocation
-  if (!g_config.JobLifecycleHook.Prologs.empty() &&
-      !(g_config.JobLifecycleHook.PrologFlags & PrologFlagEnum::RunInJob)) {
+  if (HasCranedProlog_()) {
     bool script_lock = false;
     if (g_config.JobLifecycleHook.PrologFlags & PrologFlagEnum::Serial) {
       m_prolog_serial_mutex_.Lock();
@@ -1888,10 +2003,7 @@ bool JobManager::RunPrologWhenAllocSteps_(job_id_t job_id, step_id_t step_id,
       CRANE_DEBUG("[Step #{}.{}]: Prolog in AllocSteps failed status={}:{}",
                   job_id, step_id, status.exit_code, status.signal_num);
       g_ctld_client->UpdateNodeDrainState(true, "Prolog failed");
-      SendCompletingAndTerminal_(
-          job_id, step_id, crane::grpc::JobStatus::Failed,
-          ExitCode::EC_PROLOG_ERR,
-          fmt::format("Failed to run prolog for job#{} ", job_id));
+      ReportPrologFailure_(job_id, step_id);
       return false;
     }
     CRANE_DEBUG("[Step #{}.{}]: Prolog in AllocSteps success", job_id, step_id);
@@ -1954,140 +2066,151 @@ bool JobManager::RecordNssLookupResult_(bool ok, std::string_view reason) {
   return false;
 }
 
-void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
+void JobManager::LaunchStepMt_(job_id_t job_id, step_id_t step_id,
+                               const EnvMap& job_env) {
   // This function runs in a multi-threading manner. Take care of thread
   // safety. JobInstance will not be free during this function. Take care of
   // data race for job instance.
 
-  job_id_t job_id = step->job_id;
-  step_id_t step_id = step->step_id;
-  auto job_ptr = m_job_map_.GetValueExclusivePtr(job_id);
-  if (!job_ptr) {
-    CRANE_ERROR("[Step #{}.{}] Failed to find job allocation", job_id, step_id);
-    SendCompletingAndTerminal_(
-        job_id, step_id, crane::grpc::JobStatus::Failed,
-        ExitCode::EC_CGROUP_ERR,
-        fmt::format("Failed to get the allocation for job#{} ", job_id));
-    return;
-  }
-  auto* job = job_ptr.get();
-
-  // Register the step before any early failure returns so Step 0's
-  // Completing/terminal status pair is retained on the step and flushed when
-  // CraneCtld acknowledges cleanup with FreeSteps.
-  auto* step_ptr = step.get();
+  pid_t spawned_pid = 0;
+  std::optional<int> early_exit_status;
   {
-    absl::MutexLock lk(job->step_map_mtx.get());
-    job->step_map.emplace(step->step_id, std::move(step));
-  }
-
-  // Check if the step is acceptable.
-  // We keep this container check here in case we support enabling/disabling
-  // container functionality on parts of nodes in the future.
-  if (step_ptr->IsContainer() && !g_config.Container.Enabled) {
-    CRANE_ERROR("Container support is disabled but job #{} requires it.",
-                job_id);
-    step_ptr->err_before_supv_start = true;
-    SendCompletingAndTerminal_(job_id, step_id, crane::grpc::JobStatus::Failed,
-                               ExitCode::EC_EXEC_ERR,
-                               "Container is not enabled in this craned.");
-    return;
-  }
-
-  // Create job cgroup first.
-  // TODO: Create step cgroup later.
-  if (!job->cgroup) {
-    auto cg_expt = CgroupManager::AllocateAndGetCgroupForJob(
-        job->job_id, job->job_to_d.res(), false, Common::CgConstant::kCgMinMem);
-    if (cg_expt.has_value()) {
-      job->cgroup = std::move(cg_expt.value());
-      ResourceInNodeV3 res_v3(job->job_to_d.res());
-      job->path_info =
-          CgroupManager::MakeCgroupPathInfo(job->job_id, res_v3.GetCpuSet());
-
-      if (g_config.Plugin.Enabled && g_plugin_client) {
-        g_plugin_client->CreateCgroupHookAsync(
-            job_id, job->cgroup->CgroupName(), job->job_to_d.res());
-      }
-    } else {
-      CRANE_ERROR("Failed to get cgroup for job#{}", job_id);
-      step_ptr->err_before_supv_start = true;
-      const std::string drain_reason = "Job cgroup creation failed";
-      DrainNodeForLaunchFailure_(drain_reason);
+    auto job_ptr = m_job_map_.GetValueExclusivePtr(job_id);
+    if (!job_ptr) {
+      CRANE_ERROR("[Step #{}.{}] Failed to find job allocation", job_id,
+                  step_id);
       SendCompletingAndTerminal_(
           job_id, step_id, crane::grpc::JobStatus::Failed,
           ExitCode::EC_CGROUP_ERR,
-          fmt::format("Failed to get cgroup for job#{} ", job_id),
-          /*node_launch_fault=*/true, drain_reason);
+          fmt::format("Failed to get the allocation for job#{} ", job_id));
       return;
     }
-  }
+    auto* job = job_ptr.get();
+    StepInstance* step_ptr = nullptr;
+    {
+      absl::MutexLock step_map_lock(job->step_map_mtx.get());
+      auto it = job->step_map.find(step_id);
+      if (it == job->step_map.end()) return;
+      step_ptr = it->second.get();
+      if (HasJobOrStepStopIntent_(*job, *step_ptr)) return;
+    }
 
-  // SpawnSupervisor reports failure before registering a supervisor when
-  // setup, fork, or process-group isolation fails. In these cases, report the
-  // step status manually instead of waiting for a supervisor callback.
-  CraneErrCode err = step_ptr->Prepare(job->path_info);
-  if (err != CraneErrCode::SUCCESS) {
-    CRANE_ERROR("[Step #{}.{}] Failed to prepare.", job_id, step_id);
-    step_ptr->err_before_supv_start = true;
-    const auto& prepare_reason = step_ptr->PrepareErrorReason();
-    switch (step_ptr->PrepareFailure()) {
-    case StepInstance::PrepareFailureKind::kInvalidContainerIdentity:
+    // IsInitializing() keeps step_ptr alive in job->step_map until
+    // LaunchStepMt_ returns. Release step_map_mtx across
+    // Prepare/SpawnSupervisor so shared-map readers such as
+    // RecordUnexpectedSupervisorExit_ do not block on step_map_mtx, and publish
+    // supv_pid/supervisor_stub under step_map_mtx.
+    if (step_ptr->IsContainer() && !g_config.Container.Enabled) {
+      CRANE_ERROR("Container support is disabled but job #{} requires it.",
+                  job_id);
       SendCompletingAndTerminal_(
           job_id, step_id, crane::grpc::JobStatus::Failed,
-          ExitCode::EC_PERMISSION_DENIED, prepare_reason);
+          ExitCode::EC_EXEC_ERR, "Container is not enabled in this craned.");
       return;
-    case StepInstance::PrepareFailureKind::kGroupResolutionFailed:
-      if (IsNodeNssLookupFailure_(prepare_reason)) {
-        const bool should_drain = RecordNssLookupResult_(false, prepare_reason);
-        std::string drain_reason =
-            should_drain ? fmt::format("NSS lookup failed: {}", prepare_reason)
-                         : std::string{};
+    }
+
+    // Create job cgroup first.
+    // TODO: Create step cgroup later.
+    if (!job->cgroup) {
+      auto cg_expt = CgroupManager::AllocateAndGetCgroupForJob(
+          job->job_id, job->job_to_d.res(), false,
+          Common::CgConstant::kCgMinMem);
+      if (cg_expt.has_value()) {
+        job->cgroup = std::move(cg_expt.value());
+        ResourceInNodeV3 res_v3(job->job_to_d.res());
+        job->path_info =
+            CgroupManager::MakeCgroupPathInfo(job->job_id, res_v3.GetCpuSet());
+
+        if (g_config.Plugin.Enabled && g_plugin_client) {
+          g_plugin_client->CreateCgroupHookAsync(
+              job_id, job->cgroup->CgroupName(), job->job_to_d.res());
+        }
+      } else {
+        CRANE_ERROR("Failed to get cgroup for job#{}", job_id);
+        const std::string drain_reason = "Job cgroup creation failed";
+        DrainNodeForLaunchFailure_(drain_reason);
         SendCompletingAndTerminal_(
             job_id, step_id, crane::grpc::JobStatus::Failed,
-            ExitCode::EC_SPAWN_FAILED, prepare_reason,
-            /*node_launch_fault=*/should_drain, std::move(drain_reason));
-      } else {
+            ExitCode::EC_CGROUP_ERR,
+            fmt::format("Failed to get cgroup for job#{} ", job_id),
+            /*ignore_if_terminal_or_missing=*/false,
+            /*node_launch_fault=*/true, drain_reason);
+        return;
+      }
+    }
+
+    // SpawnSupervisor reports failure before registering a supervisor when
+    // setup, fork, or process-group isolation fails. In these cases, report the
+    // step status manually instead of waiting for a supervisor callback.
+    CraneErrCode err = step_ptr->Prepare(job->path_info);
+    if (err != CraneErrCode::SUCCESS) {
+      CRANE_ERROR("[Step #{}.{}] Failed to prepare.", job_id, step_id);
+      const auto& prepare_reason = step_ptr->PrepareErrorReason();
+      switch (step_ptr->PrepareFailure()) {
+      case StepInstance::PrepareFailureKind::kInvalidContainerIdentity:
         SendCompletingAndTerminal_(
             job_id, step_id, crane::grpc::JobStatus::Failed,
             ExitCode::EC_PERMISSION_DENIED, prepare_reason);
+        return;
+      case StepInstance::PrepareFailureKind::kGroupResolutionFailed:
+        if (IsNodeNssLookupFailure_(prepare_reason)) {
+          const bool should_drain =
+              RecordNssLookupResult_(false, prepare_reason);
+          std::string drain_reason =
+              should_drain
+                  ? fmt::format("NSS lookup failed: {}", prepare_reason)
+                  : std::string{};
+          SendCompletingAndTerminal_(
+              job_id, step_id, crane::grpc::JobStatus::Failed,
+              ExitCode::EC_SPAWN_FAILED, prepare_reason,
+              /*ignore_if_terminal_or_missing=*/false,
+              /*node_launch_fault=*/should_drain, std::move(drain_reason));
+        } else {
+          SendCompletingAndTerminal_(
+              job_id, step_id, crane::grpc::JobStatus::Failed,
+              ExitCode::EC_PERMISSION_DENIED, prepare_reason);
+        }
+        return;
+      case StepInstance::PrepareFailureKind::kCgroupError:
+      case StepInstance::PrepareFailureKind::kNone: {
+        const std::string drain_reason = "Step cgroup creation failed";
+        DrainNodeForLaunchFailure_(drain_reason);
+        SendCompletingAndTerminal_(
+            job_id, step_id, crane::grpc::JobStatus::Failed,
+            ExitCode::EC_CGROUP_ERR,
+            prepare_reason.empty()
+                ? fmt::format(
+                      "Cannot create cgroup for the instance of step {}.{}",
+                      job_id, step_id)
+                : prepare_reason,
+            /*ignore_if_terminal_or_missing=*/false,
+            /*node_launch_fault=*/true, drain_reason);
+        return;
       }
-      return;
-    case StepInstance::PrepareFailureKind::kCgroupError:
-    case StepInstance::PrepareFailureKind::kNone: {
-      const std::string drain_reason = "Step cgroup creation failed";
-      DrainNodeForLaunchFailure_(drain_reason);
+      }
+    }
+    RecordNssLookupResult_(true, {});
+    err =
+        step_ptr->SpawnSupervisor(job_env, *job->step_map_mtx, m_fork_reap_mu_,
+                                  m_exit_watcher_, &early_exit_status);
+    if (err != CraneErrCode::SUCCESS) {
+      auto drain_reason = FormatSpawnDrainReason_(step_ptr->SpawnFailure());
+      if (drain_reason.has_value()) {
+        DrainNodeForLaunchFailure_(*drain_reason);
+      }
+      const uint32_t spawn_exit_code = drain_reason.has_value()
+                                           ? ExitCode::EC_SPAWN_FAILED
+                                           : ExitCode::EC_EXEC_ERR;
       SendCompletingAndTerminal_(
-          job_id, step_id, crane::grpc::JobStatus::Failed,
-          ExitCode::EC_CGROUP_ERR,
-          prepare_reason.empty()
-              ? fmt::format(
-                    "Cannot create cgroup for the instance of step {}.{}",
-                    job_id, step_id)
-              : prepare_reason,
-          /*node_launch_fault=*/true, drain_reason);
+          job_id, step_id, crane::grpc::JobStatus::Failed, spawn_exit_code,
+          fmt::format(
+              "Cannot spawn a new process inside the instance of job #{}",
+              job_id),
+          /*ignore_if_terminal_or_missing=*/false,
+          /*node_launch_fault=*/drain_reason.has_value(),
+          drain_reason.value_or(""));
       return;
     }
-    }
-  }
-  RecordNssLookupResult_(true, {});
-  err = step_ptr->SpawnSupervisor(job->GetJobEnvMap());
-  if (err != CraneErrCode::SUCCESS) {
-    step_ptr->err_before_supv_start = true;
-    auto drain_reason = FormatSpawnDrainReason_(step_ptr->SpawnFailure());
-    if (drain_reason.has_value()) {
-      DrainNodeForLaunchFailure_(*drain_reason);
-    }
-    const uint32_t spawn_exit_code = drain_reason.has_value()
-                                         ? ExitCode::EC_SPAWN_FAILED
-                                         : ExitCode::EC_EXEC_ERR;
-    SendCompletingAndTerminal_(
-        job_id, step_id, crane::grpc::JobStatus::Failed, spawn_exit_code,
-        fmt::format("Cannot spawn a new process inside the instance of job #{}",
-                    job_id),
-        /*node_launch_fault=*/drain_reason.has_value(),
-        drain_reason.value_or(""));
-  } else {
     // kOk means that SpawnSupervisor_ has successfully forked a child
     // process.
     CRANE_TRACE("[Step #{}.{}] Supervisor spawned successfully.", job_id,
@@ -2096,7 +2219,13 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
                                    step_ptr->traceparent);
     wait_span.SetAttribute("job_id", job_id);
     wait_span.SetAttribute("step_id", step_id);
+    absl::MutexLock step_map_lock(job->step_map_mtx.get());
     step_ptr->wait_execute_span = std::move(wait_span);
+    spawned_pid = step_ptr->supv_pid;
+  }
+  if (early_exit_status.has_value() && spawned_pid > 0) {
+    RecordUnexpectedSupervisorExit_(spawned_pid, *early_exit_status,
+                                    StepKey{job_id, step_id});
   }
 }
 
@@ -2105,22 +2234,19 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
   while (m_step_status_change_queue_.try_dequeue(status_change)) {
     bool should_forward = true;
     bool local_step_found = false;
-    const StepKey key{status_change.job_id, status_change.step_id};
     const bool daemon_terminal = status_change.step_id == kDaemonStepId &&
                                  IsFinishedStepStatus(status_change.new_status);
-    std::optional<StepInstance::PendingTerminalStatus> pending_terminal;
+    std::optional<StepStatus> terminal_final;
     if (status_change.new_status == StepStatus::Completing &&
         status_change.final_status.has_value()) {
-      pending_terminal = StepInstance::PendingTerminalStatus{
-          .final_status = status_change.final_status.value(),
-          .exit_code = status_change.exit_code,
-          .reason = status_change.reason.value_or(""),
-          .timestamp = status_change.timestamp,
-          .node_launch_fault = status_change.node_launch_fault,
-          .node_drain_reason = status_change.node_drain_reason};
+      terminal_final = status_change.final_status;
     } else if (daemon_terminal) {
+      terminal_final = status_change.new_status;
+    }
+    std::optional<StepInstance::PendingTerminalStatus> pending_terminal;
+    if (terminal_final.has_value()) {
       pending_terminal = StepInstance::PendingTerminalStatus{
-          .final_status = status_change.new_status,
+          .final_status = *terminal_final,
           .exit_code = status_change.exit_code,
           .reason = status_change.reason.value_or(""),
           .timestamp = status_change.timestamp,
@@ -2128,44 +2254,42 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
           .node_drain_reason = status_change.node_drain_reason};
     }
 
-    // Lambda to update step fields once we have the pointer.
-    auto update_step = [&](StepInstance* step) {
-      step->GotNewStatus(status_change.new_status);
-      if (pending_terminal) step->pending_terminal_status = *pending_terminal;
-      should_forward = !step->silent_cleanup &&
-                       !(IsFinishedStepStatus(status_change.new_status) &&
-                         step->pending_terminal_status.has_value());
-    };
-
-    // Find and update the local step under its owning lock. StepInstance
-    // pointers must not escape these guards.
+    bool left_configuring = false;
     {
-      absl::MutexLock lk(&m_free_job_step_mtx_);
-      if (auto completing_it = m_completing_step_retry_map_.find(key);
-          completing_it != m_completing_step_retry_map_.end()) {
-        auto* step = completing_it->second.step;
-        local_step_found = true;
-        if (step == nullptr) {
-          should_forward = false;
-        } else {
-          update_step(step);
-        }
-      }
-    }
-
-    if (!local_step_found) {
-      auto job_ptr = m_job_map_.GetValueExclusivePtr(status_change.job_id);
-      if (job_ptr) {
-        absl::MutexLock lk(job_ptr->step_map_mtx.get());
-        if (auto it = job_ptr->step_map.find(status_change.step_id);
-            it != job_ptr->step_map.end()) {
-          auto* step = it->second.get();
+      auto job = m_job_map_.GetValueExclusivePtr(status_change.job_id);
+      if (job) {
+        absl::MutexLock lk(job->step_map_mtx.get());
+        if (auto it = job->step_map.find(status_change.step_id);
+            it != job->step_map.end()) {
           local_step_found = true;
-          update_step(step);
+          auto& step = *it->second;
+          if (status_change.ignore_if_terminal_or_missing &&
+              step.HasTerminalStatus()) {
+            should_forward = false;
+          } else {
+            const bool was_configuring = step.IsConfiguring();
+            bool accepted = step.ApplyStatusUpdate(status_change.new_status);
+            left_configuring = was_configuring && !step.IsConfiguring();
+            if (pending_terminal) {
+              // Do not forward a result rejected by the local state machine.
+              accepted &=
+                  step.RecordTerminalStatus(std::move(*pending_terminal));
+            }
+            should_forward = accepted && !step.IsSilentCleanup() &&
+                             !(IsFinishedStepStatus(status_change.new_status) &&
+                               step.HasTerminalStatus());
+          }
         }
       }
     }
 
+    if (!local_step_found && status_change.ignore_if_terminal_or_missing) {
+      CRANE_DEBUG(
+          "[Step #{}.{}] Stale inferred status arrived after local cleanup, "
+          "suppressing forward.",
+          status_change.job_id, status_change.step_id);
+      should_forward = false;
+    }
     if (!local_step_found && daemon_terminal) {
       CRANE_DEBUG(
           "[Step #{}.{}] Daemon terminal status arrived after local cleanup, "
@@ -2180,14 +2304,18 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
                 status_change.new_status);
 
     if (should_forward) {
-      if (status_change.new_status != StepStatus::Completing)
+      if (status_change.new_status != StepStatus::Completing) {
         status_change.final_status = std::nullopt;
+      }
       g_ctld_client->StepStatusChangeAsync(std::move(status_change));
     } else {
       CRANE_DEBUG(
           "[Step #{}.{}] Status change is handled locally, not forwarding to "
           "CraneCtld.",
           status_change.job_id, status_change.step_id);
+    }
+    if (left_configuring) {
+      m_terminate_step_async_handle_->send();
     }
   }
 }
@@ -2197,7 +2325,8 @@ void JobManager::ActivateStepStatusChangeAsync_(
     uint32_t exit_code, std::optional<std::string> reason,
     std::optional<crane::grpc::JobStatus> final_status,
     const google::protobuf::Timestamp& timestamp, bool mpi_failure,
-    bool node_launch_fault, std::string node_drain_reason) {
+    bool ignore_if_terminal_or_missing, bool node_launch_fault,
+    std::string node_drain_reason) {
   StepStatusChangeQueueElem status_change{
       .job_id = job_id,
       .step_id = step_id,
@@ -2207,7 +2336,8 @@ void JobManager::ActivateStepStatusChangeAsync_(
       .mpi_failure = mpi_failure,
       .timestamp = std::move(timestamp),
       .node_launch_fault = node_launch_fault,
-      .node_drain_reason = std::move(node_drain_reason)};
+      .node_drain_reason = std::move(node_drain_reason),
+      .ignore_if_terminal_or_missing = ignore_if_terminal_or_missing};
   if (reason.has_value()) status_change.reason = std::move(reason);
 
   m_step_status_change_queue_.enqueue(std::move(status_change));
@@ -2216,19 +2346,19 @@ void JobManager::ActivateStepStatusChangeAsync_(
 
 void JobManager::SendCompletingAndTerminal_(
     job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus terminal_status,
-    uint32_t exit_code, std::string reason, bool node_launch_fault,
-    std::string node_drain_reason) {
+    uint32_t exit_code, std::string reason, bool ignore_if_terminal_or_missing,
+    bool node_launch_fault, std::string node_drain_reason) {
   auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
   // Completing (drives AllNodesCompleting → FreeSteps)
-  ActivateStepStatusChangeAsync_(job_id, step_id, StepStatus::Completing,
-                                 exit_code, reason, terminal_status, now,
-                                 /*mpi_failure=*/false, node_launch_fault,
-                                 node_drain_reason);
+  ActivateStepStatusChangeAsync_(
+      job_id, step_id, StepStatus::Completing, exit_code, reason,
+      terminal_status, now, /*mpi_failure=*/false,
+      ignore_if_terminal_or_missing, node_launch_fault, node_drain_reason);
   // Terminal (drives AllNodesFinished → release/FreeJobs)
-  ActivateStepStatusChangeAsync_(job_id, step_id, terminal_status, exit_code,
-                                 std::move(reason), std::nullopt, now,
-                                 /*mpi_failure=*/false, node_launch_fault,
-                                 std::move(node_drain_reason));
+  ActivateStepStatusChangeAsync_(
+      job_id, step_id, terminal_status, exit_code, std::move(reason),
+      std::nullopt, now, /*mpi_failure=*/false, ignore_if_terminal_or_missing,
+      node_launch_fault, std::move(node_drain_reason));
 }
 
 /**
@@ -2256,6 +2386,7 @@ bool JobManager::MigrateProcToCgroupOfJob(pid_t pid, job_id_t job_id) {
       return false;
     }
     auto& daemon_step = daemon_step_it->second;
+    if (daemon_step->IsCompletingOrCleaning()) return false;
     stub = daemon_step->supervisor_stub;
     if (!stub) {
       CRANE_ERROR(
@@ -2285,7 +2416,7 @@ JobManager::GetAllocatedJobSteps() {
     absl::MutexLock lk(job_ptr->step_map_mtx.get());
     std::map<step_id_t, StepStatus> step_status_map;
     for (auto& [step_id, step] : job_ptr->step_map) {
-      step_status_map[step_id] = step->status;
+      step_status_map[step_id] = step->SyncStatus();
     }
     job_steps[job_id] = std::move(step_status_map);
   }
@@ -2308,12 +2439,12 @@ CraneErrCode JobManager::PrepareStepTermination(job_id_t job_id,
   auto job = m_job_map_.GetValueExclusivePtr(job_id);
   if (!job) return CraneErrCode::ERR_NON_EXISTENT;
   absl::MutexLock lock(job->step_map_mtx.get());
-  const auto it = job->step_map.find(step_id);
+  auto it = job->step_map.find(step_id);
   if (it == job->step_map.end()) return CraneErrCode::ERR_NON_EXISTENT;
   // A completed suspend wins over a local timeout not yet registered.
-  // Explicit cancellation clears suspended and thaws in its own Craned path.
+  // Explicit cancellation thaws the job in its own Craned path.
   if (job->suspended) return CraneErrCode::ERR_INVALID_PARAM;
-  it->second->termination_started = true;
+  it->second->MarkTerminationStarted();
   if (!job->cgroup) return CraneErrCode::ERR_CGROUP;
   // Freezer is optional on cgroup v1. With no controller mounted, the job
   // cannot be frozen and termination must not depend on thawing it.
@@ -2331,6 +2462,10 @@ CraneErrCode JobManager::PrepareStepTermination(job_id_t job_id,
 CraneErrCode JobManager::SuspendJobByCgroup(job_id_t job_id) {
   std::shared_ptr<SupervisorStub> primary_stub;
   std::string job_cg_abs_path;
+  const auto terminating = [](const auto& entry) {
+    return entry.second->IsFreeRequested() ||
+           entry.second->IsTerminationStarted();
+  };
   {
     auto job_ptr = m_job_map_.GetValueExclusivePtr(job_id);
     if (!job_ptr) {
@@ -2346,9 +2481,7 @@ CraneErrCode JobManager::SuspendJobByCgroup(job_id_t job_id) {
     job_cg_abs_path = job_ptr->cgroup->CgroupPath().string();
 
     absl::MutexLock lock(job_ptr->step_map_mtx.get());
-    if (std::ranges::any_of(job_ptr->step_map, [](const auto& entry) {
-          return entry.second->termination_started;
-        }))
+    if (std::ranges::any_of(job_ptr->step_map, terminating))
       return CraneErrCode::ERR_INVALID_PARAM;
     auto step_it = job_ptr->step_map.find(kPrimaryStepId);
     if (step_it != job_ptr->step_map.end()) {
@@ -2386,9 +2519,7 @@ CraneErrCode JobManager::SuspendJobByCgroup(job_id_t job_id) {
     auto job = m_job_map_.GetValueExclusivePtr(job_id);
     if (!job || !job->cgroup) return CraneErrCode::ERR_NON_EXISTENT;
     absl::MutexLock lock(job->step_map_mtx.get());
-    if (std::ranges::any_of(job->step_map, [](const auto& entry) {
-          return entry.second->termination_started;
-        })) {
+    if (std::ranges::any_of(job->step_map, terminating)) {
       CRANE_WARN("[Job #{}] Cannot suspend a terminating step.", job_id);
       return CraneErrCode::ERR_INVALID_PARAM;
     }
@@ -2448,7 +2579,8 @@ std::shared_ptr<SupervisorStub> JobManager::GetSupervisorStub(
   if (!job_ptr) return nullptr;
   absl::MutexLock lk(job_ptr->step_map_mtx.get());
   auto it = job_ptr->step_map.find(step_id);
-  if (it == job_ptr->step_map.end()) return nullptr;
+  if (it == job_ptr->step_map.end() || it->second->IsCompletingOrCleaning())
+    return nullptr;
   return it->second->supervisor_stub;
 }
 
@@ -2467,8 +2599,9 @@ uint32_t JobManager::GetStepExitCode(job_id_t job_id, step_id_t step_id) {
                step_id);
     return 0;
   }
-  if (step_it->second->pending_terminal_status.has_value())
-    return step_it->second->pending_terminal_status->exit_code;
+  if (const auto& terminal = step_it->second->TerminalStatus();
+      terminal.has_value())
+    return terminal->exit_code;
   else {
     CRANE_WARN(
         "[Step #{}.{}] Pending terminal status not found when getting exit "
@@ -2495,8 +2628,9 @@ google::protobuf::Timestamp JobManager::GetStepEndTime(job_id_t job_id,
     return {};
   }
 
-  if (step_it->second->pending_terminal_status.has_value())
-    return step_it->second->pending_terminal_status->timestamp;
+  if (const auto& terminal = step_it->second->TerminalStatus();
+      terminal.has_value())
+    return terminal->timestamp;
   else {
     CRANE_WARN(
         "[Step #{}.{}] Pending terminal status not found when getting end time",
@@ -2527,114 +2661,137 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
   StepTerminateQueueElem elem;
   std::vector<StepTerminateQueueElem> not_ready_elems;
 
-  std::unordered_map<job_id_t, std::unordered_set<step_id_t>> job_step_ids;
-
   while (m_step_terminate_queue_.try_dequeue(elem)) {
     CRANE_TRACE(
         "Receive TerminateRunningJob Request from internal queue. "
         "Step: {}.{}",
         elem.job_id, elem.step_id);
 
-    std::vector<StepInstance*> steps_to_clean;
-    std::vector<JobInD> job_to_clean;
     {
       CRANE_INFO("[Step #{}.{}] Terminating step, terminate_source:{}.",
                  elem.job_id, elem.step_id,
                  static_cast<int>(elem.terminate_source));
-      bool terminate_job = elem.step_id == kDaemonStepId;
-      auto map_ptr = m_job_map_.GetMapExclusivePtr();
-      if (!map_ptr->contains(elem.job_id)) {
-        CRANE_DEBUG(
-            "[Step #{}.{}] Terminating a non-existent job, sending a status "
-            "change",
-            elem.job_id, elem.step_id);
-        SendCompletingAndTerminal_(
-            elem.job_id, elem.step_id, crane::grpc::JobStatus::Cancelled,
-            ExitCode::EC_TERMINATED, "Terminated non-existent job.");
+      const bool terminate_job = elem.step_id == kDaemonStepId;
+      auto job_instance = m_job_map_.GetValueExclusivePtr(elem.job_id);
+      if (!job_instance) {
+        if (elem.allocation == std::stop_token{})
+          SendCompletingAndTerminal_(
+              elem.job_id, elem.step_id, StepStatus::Cancelled,
+              ExitCode::EC_TERMINATED, "Terminated non-existent job.");
         continue;
       }
-      auto job_instance = map_ptr->at(elem.job_id).RawPtr();
 
       absl::MutexLock lk(job_instance->step_map_mtx.get());
-      if (!job_instance->step_map.contains(elem.step_id)) {
-        CRANE_DEBUG(
-            "[Step #{}.{}] Terminating a non-existent step, sending a status "
-            "change",
-            elem.job_id, elem.step_id);
-
-        SendCompletingAndTerminal_(
-            elem.job_id, elem.step_id, crane::grpc::JobStatus::Cancelled,
-            ExitCode::EC_TERMINATED, "Terminated non-existent step.");
+      const auto requested = job_instance->step_map.find(elem.step_id);
+      if (requested == job_instance->step_map.end()) {
+        if (elem.allocation == std::stop_token{})
+          SendCompletingAndTerminal_(
+              elem.job_id, elem.step_id, StepStatus::Cancelled,
+              ExitCode::EC_TERMINATED, "Terminated non-existent step.");
         continue;
       }
-      auto& step = job_instance->step_map.at(elem.step_id);
-      if (step->status != StepStatus::Running &&
-          step->status != StepStatus::Starting) {
-        if (step->status == StepStatus::Completing ||
-            IsFinishedStepStatus(step->status)) {
-          CRANE_DEBUG(
-              "[Step #{}.{}] Step is already {}, terminate request is "
-              "idempotently complete.",
-              elem.job_id, elem.step_id, step->status);
-          continue;
+      // A deferred request belongs to the original allocation even if the
+      // scheduler has reused its job and step IDs.
+      auto& step = requested->second;
+      if (elem.allocation != step->ExecutionToken()) continue;
+
+      bool thawed = false;
+      auto ensure_thawed = [&] {
+        if (thawed) return;
+        thawed = true;
+        ThawJobCgroup_(*job_instance);
+        CRANE_DEBUG("[Job #{}] Thawed job cgroup before terminating steps.",
+                    elem.job_id);
+      };
+
+      if (step->IsInitializing() || step->IsConfiguring()) {
+        if (step->HasSupervisor()) ensure_thawed();
+        step->RequestCancel(elem.terminate_source);
+        if (terminate_job) {
+          for (auto& [id, child] : job_instance->step_map) {
+            if (id != kDaemonStepId && !child->IsCompletingOrCleaning()) {
+              if (child->HasSupervisor()) ensure_thawed();
+              child->RequestCancel(elem.terminate_source);
+            }
+          }
         }
         not_ready_elems.emplace_back(std::move(elem));
         CRANE_DEBUG(
             "[Step #{}.{}] Step not running/starting, current: {}, cannot "
             "terminate now.",
-            elem.job_id, elem.step_id, step->status);
+            elem.job_id, elem.step_id, step->Status());
         continue;
       }
 
       std::set<step_id_t> terminate_step_ids;
       if (terminate_job) {
+        step->RequestCancel(elem.terminate_source);
         terminate_step_ids = job_instance->step_map | std::views::keys |
                              std::ranges::to<std::set>();
       } else {
         terminate_step_ids = {elem.step_id};
       }
 
-      job_instance->suspended = false;
-      // When a job is suspended, its cgroup may be frozen. In cgroup v1,
-      // frozen processes cannot respond to SIGKILL. Thaw the job cgroup
-      // before terminating steps to ensure cancel can take effect.
-      if (job_instance->cgroup) {
-        auto cg_path = job_instance->cgroup->CgroupPath().string();
-        CgroupManager::ThawCgroupByPath(cg_path);
-        CgroupManager::ThawChildCgroupsByPath(cg_path);
-        CRANE_DEBUG("[Job #{}] Thawed job cgroup before terminating steps.",
-                    elem.job_id);
-      }
-
+      const bool retry_job_termination =
+          terminate_job &&
+          std::ranges::any_of(job_instance->step_map, [](const auto& entry) {
+            return entry.first != kDaemonStepId &&
+                   (entry.second->IsInitializing() ||
+                    entry.second->IsConfiguring());
+          });
+      if (retry_job_termination) ensure_thawed();
       for (auto step_id : terminate_step_ids) {
         auto& step_instance = job_instance->step_map.at(step_id);
-        if (!step_instance->IsDaemonStep())
-          step_instance->termination_started = true;
+        if (step_instance->IsInitializing() || step_instance->IsConfiguring()) {
+          step_instance->RequestCancel(elem.terminate_source);
+          continue;
+        }
+        if (step_id == kDaemonStepId && retry_job_termination) continue;
+        if (elem.terminated_steps.contains(step_id)) continue;
+        if (step_instance->IsCompletingOrCleaning()) {
+          if (!step_instance->HasSupervisor() &&
+              !step_instance->HasTerminalStatus() &&
+              !step_instance->IsCleaning()) {
+            step_instance->RequestCancel(elem.terminate_source);
+            RecordPreStartCompleting_(*job_instance, *step_instance);
+            elem.terminated_steps.insert(step_id);
+          }
+          continue;
+        }
+        ensure_thawed();
+        step_instance->RequestCancel(elem.terminate_source);
         auto stub = step_instance->supervisor_stub;
         if (!stub) {
           CRANE_ERROR("[Step #{}.{}] Supervisor stub is null when terminating",
                       elem.job_id, step_id);
-          SendCompletingAndTerminal_(
-              elem.job_id, step_id, StepStatus::Failed, ExitCode::EC_RPC_ERR,
-              "Supervisor stub is null when terminating");
+          SendCompletingAndTerminal_(elem.job_id, step_id, StepStatus::Failed,
+                                     ExitCode::EC_RPC_ERR,
+                                     "Supervisor stub is null when terminating",
+                                     /*ignore_if_terminal_or_missing=*/true);
+          elem.terminated_steps.insert(step_id);
           continue;
         }
-        auto err = stub->TerminateStep(elem.terminate_source);
+        auto err = stub->TerminateStep(
+            step_instance->EffectiveTerminateSource(elem.terminate_source));
         if (err != CraneErrCode::SUCCESS) {
           // Supervisor dead for some reason.
           CRANE_ERROR("[Step #{}.{}] Failed to terminate.", elem.job_id,
                       step_id);
           SendCompletingAndTerminal_(
               elem.job_id, step_id, crane::grpc::JobStatus::Cancelled,
-              ExitCode::EC_TERMINATED, "Terminated failed.");
+              ExitCode::EC_TERMINATED, "Terminated failed.",
+              /*ignore_if_terminal_or_missing=*/true);
         }
+        elem.terminated_steps.insert(step_id);
         CRANE_TRACE("[Step #{}.{}] Terminated.", elem.job_id, step_id);
+      }
+      if (retry_job_termination) {
+        not_ready_elems.emplace_back(std::move(elem));
       }
     }
   }
   m_step_terminate_queue_.enqueue_bulk(
       std::make_move_iterator(not_ready_elems.begin()), not_ready_elems.size());
-  not_ready_elems.clear();
 }
 
 void JobManager::TerminateStepAsync(
@@ -2643,6 +2800,27 @@ void JobManager::TerminateStepAsync(
   StepTerminateQueueElem elem{.job_id = job_id,
                               .step_id = step_id,
                               .terminate_source = terminate_source};
+  if (auto job = m_job_map_.GetValueExclusivePtr(job_id)) {
+    absl::MutexLock lk(job->step_map_mtx.get());
+    auto it = job->step_map.find(step_id);
+    if (it != job->step_map.end()) {
+      elem.allocation = it->second->ExecutionToken();
+      // An initialization completion can be dequeued before this command.
+      // Preserve its stop reason now so Free cannot turn cancellation into
+      // success.
+      if (!it->second->IsCompletingOrCleaning() ||
+          (step_id == kDaemonStepId && !it->second->IsCleaning())) {
+        it->second->RequestCancel(terminate_source);
+      }
+      if (step_id == kDaemonStepId) {
+        for (auto& [id, child] : job->step_map) {
+          if (id != kDaemonStepId && !child->IsCompletingOrCleaning()) {
+            child->RequestCancel(terminate_source);
+          }
+        }
+      }
+    }
+  }
   m_step_terminate_queue_.enqueue(std::move(elem));
   m_terminate_step_async_handle_->send();
 }
@@ -2653,176 +2831,91 @@ void JobManager::MarkStepSilentCleanup(job_id_t job_id, step_id_t step_id) {
     absl::MutexLock lk(job_ptr->step_map_mtx.get());
     if (auto it = job_ptr->step_map.find(step_id);
         it != job_ptr->step_map.end()) {
-      it->second->silent_cleanup = true;
+      it->second->MarkSilentCleanup();
     }
-  }
-
-  {
-    absl::MutexLock lk(&m_free_job_step_mtx_);
-    if (auto it = m_completing_step_retry_map_.find(StepKey{job_id, step_id});
-        it != m_completing_step_retry_map_.end() &&
-        it->second.step != nullptr) {
-      it->second.step->silent_cleanup = true;
-    }
-  }
-}
-
-void JobManager::EvCleanFreeJobsQueueCb_() {
-  auto begin_time = std::chrono::steady_clock::now();
-  FreeJobElem elem;
-  std::vector<JobInD> jobs_to_free;
-  std::vector<StepInstance*> steps_to_free;
-  int64_t max_queue_wait_ms = 0;
-  int64_t max_queue_len = 0;
-
-  while (m_free_jobs_queue_.try_dequeue(elem)) {
-    auto queue_wait_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - elem.enqueue_time)
-            .count();
-    max_queue_wait_ms = std::max(max_queue_wait_ms, queue_wait_ms);
-    max_queue_len = std::max(max_queue_len, elem.queue_len_at_enqueue);
-    JobInD& job = elem.job;
-    for (auto& step : job.step_map | std::views::values) {
-      steps_to_free.emplace_back(step.get());
-    }
-
-    if (job.step_map.size() != 1)
-      CRANE_DEBUG("Job #{} to free has more than one step.", job.job_id);
-
-    jobs_to_free.emplace_back(std::move(elem.job));
-  }
-
-  auto evclean_elapsed_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - begin_time)
-          .count();
-  if (max_queue_wait_ms > 1000 || evclean_elapsed_ms > 1000) {
-    CRANE_WARN(
-        "JobManagerFreeJobsDiag phase=evclean cleanup_batch_size={} "
-        "step_count={} queue_wait_ms={} queue_len={} evclean_elapsed_ms={}",
-        jobs_to_free.size(), steps_to_free.size(), max_queue_wait_ms,
-        max_queue_len, evclean_elapsed_ms);
-  } else {
-    CRANE_TRACE(
-        "JobManagerFreeJobsDiag phase=evclean cleanup_batch_size={} "
-        "step_count={} queue_wait_ms={} queue_len={} evclean_elapsed_ms={}",
-        jobs_to_free.size(), steps_to_free.size(), max_queue_wait_ms,
-        max_queue_len, evclean_elapsed_ms);
   }
 }
 
 void JobManager::EvCleanFreeStepsQueueCb_() {
   FreeStepElem elem;
-  std::vector<StepInstance*> steps_to_shutdown;
-  {
-    std::vector<StepInstance*> steps_to_free;
-    absl::flat_hash_set<StepKey> steps_to_free_keys;
-    while (m_free_steps_queue_.try_dequeue(elem)) {
-      const StepKey key{elem.job_id, elem.step_id};
-      auto job = m_job_map_.GetValueExclusivePtr(elem.job_id);
-      if (!job) {
-        CRANE_WARN("Try to free step [{}] for nonexistent job #{}.",
-                   elem.step_id, elem.job_id);
-        ResolveStepCleanupWaiters_(key, CraneErrCode::SUCCESS);
-        continue;
-      }
-      absl::MutexLock lk(job->step_map_mtx.get());
-      if (!job->step_map.contains(elem.step_id)) {
-        bool step_is_cleaning = false;
-        {
-          absl::MutexLock retry_lk(&m_free_job_step_mtx_);
-          step_is_cleaning = m_completing_step_retry_map_.contains(key);
-        }
-        if (step_is_cleaning || steps_to_free_keys.contains(key)) {
-          CRANE_DEBUG("[Step #{}.{}] is already cleaning, wait for cleanup.",
-                      elem.job_id, elem.step_id);
-          continue;
-        }
-
-        CRANE_WARN(
-            "[Step #{}.{}] Try to free nonexistent step, treating as "
-            "idempotent success.",
-            elem.job_id, elem.step_id);
-        ResolveStepCleanupWaiters_(key, CraneErrCode::SUCCESS);
-        continue;
-      }
-
-      auto& step = job->step_map.at(elem.step_id);
-      if (step->IsDaemonStep()) {
-        if (step->daemon_job_cleanup.has_value()) {
-          CRANE_DEBUG("[Step #{}.{}] Daemon step is already cleaning.",
-                      elem.job_id, elem.step_id);
-          ResolveStepCleanupWaiters_(key, CraneErrCode::SUCCESS);
-          continue;
-        }
-
-        StepInstance::DaemonJobCleanupCtx cleanup_ctx{
-            .resource = job->job_to_d.res(),
-            .epilog_env = job->GetJobEnvMap(),
-            .job_cgroup = std::move(job->cgroup)};
-        step->daemon_job_cleanup = std::move(cleanup_ctx);
-        steps_to_free.emplace_back(step.get());
-        steps_to_free_keys.insert(key);
-        continue;
-      }
-
-      steps_to_free.emplace_back(step.release());
-      steps_to_free_keys.insert(key);
-      job->step_map.erase(elem.step_id);
+  while (m_free_steps_queue_.try_dequeue(elem)) {
+    auto job = m_job_map_.GetValueExclusivePtr(elem.job_id);
+    if (!job) continue;
+    absl::MutexLock lk(job->step_map_mtx.get());
+    auto it = job->step_map.find(elem.step_id);
+    if (it == job->step_map.end()) continue;
+    auto& step = it->second;
+    if (!step->IsFreeRequested() || step->IsCleaning()) continue;
+    if (step->IsInitializing()) {
+      CRANE_DEBUG(
+          "[Step #{}.{}] Initialization is still running; defer FreeSteps.",
+          elem.job_id, elem.step_id);
+      continue;
     }
-
-    if (steps_to_free.empty()) return;
-
-    absl::MutexLock lk(&m_free_job_step_mtx_);
-    for (auto* step : steps_to_free) {
-      const StepKey key{step->job_id, step->step_id};
-      if (m_completing_step_retry_map_.contains(key)) {
-        CRANE_DEBUG("[Step #{}.{}] is already cleaning, ignore clean up.",
-                    step->job_id, step->step_id);
-        continue;
-      }
-      m_completing_step_retry_map_[key] = CompletingStepState{.step = step};
-      if (step->err_before_supv_start) continue;
-      if (!step->silent_cleanup && !step->IsDaemonStep()) continue;
-      steps_to_shutdown.emplace_back(step);
+    auto daemon = job->step_map.find(kDaemonStepId);
+    if (!step->IsDaemonStep() && daemon != job->step_map.end() &&
+        daemon->second->IsSilentCleanup()) {
+      step->MarkSilentCleanup();
     }
-  }
-
-  if (steps_to_shutdown.empty()) return;
-  std::latch shutdown_latch(steps_to_shutdown.size());
-
-  for (auto* step : steps_to_shutdown) {
-    auto stub = step->supervisor_stub;
-    if (!stub) {
-      CRANE_ERROR("[Step #{}.{}] Supervisor stub is null when terminating",
-                  step->job_id, step->step_id);
-      shutdown_latch.count_down();
+    const bool was_completing = step->IsCompletingOrCleaning();
+    const bool uses_kill_wait = step->UsesKillWaitOnFree();
+    const bool needs_shutdown =
+        step->HasSupervisor() &&
+        (step->IsSilentCleanup() || step->IsDaemonStep() || !was_completing);
+    RecordPreStartCompleting_(*job, *step);
+    if (step->IsDaemonStep() && job->step_map.size() > 1) {
+      if (job->suspended) {
+        ThawJobCgroup_(*job);
+        CRANE_DEBUG("[Job #{}] Thawed job cgroup before freeing daemon step.",
+                    elem.job_id);
+      }
+      for (auto& [id, child] : job->step_map) {
+        if (id == kDaemonStepId) continue;
+        if (step->IsSilentCleanup()) child->MarkSilentCleanup();
+        const bool child_unfinished =
+            !child->IsCompletingOrCleaning() || !child->HasSupervisor();
+        if (child_unfinished && !child->HasTerminalStatus()) {
+          if (step->HasNonNormalCancel()) {
+            child->RequestCancel(*step->CancelSource());
+          } else if (id != kPrimaryStepId && !step->IsSilentCleanup()) {
+            child->RequestCancel(crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+          }
+        }
+        if (child->RequestFree())
+          m_free_steps_queue_.enqueue({elem.job_id, id});
+      }
       continue;
     }
 
-    g_thread_pool->detach_task([step, stub = std::move(stub), &shutdown_latch] {
-      CraneErrCode err;
-      if (step->IsDaemonStep()) {
-        CRANE_TRACE("[Step #{}.{}] Shutting down daemon supervisor.",
-                    step->job_id, step->step_id);
-        err = stub->ShutdownSupervisor();
-      } else {
-        CRANE_TRACE(
-            "[Step #{}.{}] Terminating non-daemon supervisor for silent "
-            "cleanup.",
-            step->job_id, step->step_id);
-        err = stub->TerminateStep(
-            crane::grpc::TerminateSource::TERMINATE_SOURCE_NORMAL_COMPLETION);
-      }
-      if (err != CraneErrCode::SUCCESS) {
-        CRANE_ERROR("[Step #{}.{}] Failed to terminate supervisor.",
-                    step->job_id, step->step_id);
-      }
-      shutdown_latch.count_down();
-    });
+    step->BeginCleaning();
+    auto& state = m_completing_steps_[{elem.job_id, elem.step_id}];
+    if (job->suspended && (step->IsDaemonStep() || needs_shutdown ||
+                           step->MayHaveLiveSupervisor())) {
+      ThawJobCgroup_(*job);
+      CRANE_DEBUG("[Job #{}] Thawed job cgroup before freeing step {}.",
+                  elem.job_id, elem.step_id);
+    }
+    if (!needs_shutdown) continue;
+    if (!step->supervisor_stub) {
+      CRANE_ERROR("[Step #{}.{}] Supervisor stub is null when terminating",
+                  elem.job_id, elem.step_id);
+      continue;
+    }
+    state.includes_kill_wait = uses_kill_wait;
+
+    // The event loop must keep reaping SIGCHLD while workers are busy.
+    state.shutdown = g_thread_pool->submit_task(
+        [job_id = elem.job_id, step_id = elem.step_id,
+         is_daemon = step->IsDaemonStep(), stub = step->supervisor_stub,
+         source = step->EffectiveTerminateSource()] {
+          const auto err = is_daemon ? stub->ShutdownSupervisor()
+                                     : stub->TerminateStep(source);
+          if (err != CraneErrCode::SUCCESS)
+            CRANE_ERROR("[Step #{}.{}] Failed to terminate supervisor.", job_id,
+                        step_id);
+          return std::chrono::steady_clock::now();
+        });
   }
-  shutdown_latch.wait();
 }
 
 void JobManager::StepStatusChangeAsync(
@@ -2845,7 +2938,8 @@ bool JobManager::ReceiveMpiEndpoints(
     if (!job) return false;
     absl::MutexLock lock(job->step_map_mtx.get());
     auto step = job->step_map.find(request.step_id());
-    if (step == job->step_map.end() || !step->second->supervisor_stub)
+    if (step == job->step_map.end() || step->second->IsCompletingOrCleaning() ||
+        !step->second->supervisor_stub)
       return false;
     const auto& protocol = step->second->step_to_d.interactive_meta().mpi();
     if (!((request.protocol() == crane::grpc::mpi::PROTOCOL_PMI &&

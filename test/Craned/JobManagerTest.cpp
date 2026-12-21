@@ -69,10 +69,8 @@ class JobManagerTest : public ::testing::Test {
     spec.set_step_id(1);
     spec.set_step_type(crane::grpc::PRIMARY);
     spec.set_type(crane::grpc::Batch);
-    step_ = std::make_unique<StepInstance>(spec);
-    step_->status = StepStatus::Completing;
-    step_->supv_pid = pid_;
-    state_ = CompletingStepState{.step = step_.get()};
+    step_ = std::make_unique<StepInstance>(spec, pid_, StepStatus::Completing,
+                                           nullptr);
   }
 
   void TearDown() override {
@@ -88,16 +86,17 @@ class JobManagerTest : public ::testing::Test {
     google::protobuf::Timestamp timestamp;
     timestamp.set_seconds(1700000000);
     timestamp.set_nanos(123456789);
-    step_->pending_terminal_status = StepInstance::PendingTerminalStatus{
+    step_->RecordTerminalStatus(StepInstance::PendingTerminalStatus{
         .final_status = StepStatus::Completed,
         .exit_code = 0,
         .reason = "reported result",
-        .timestamp = timestamp};
+        .timestamp = timestamp});
   }
 
   void ExpectReportedTerminal() {
-    ASSERT_TRUE(step_->pending_terminal_status.has_value());
-    const auto& terminal = *step_->pending_terminal_status;
+    ASSERT_TRUE(step_->HasAuthoritativeTerminal());
+    ASSERT_TRUE(step_->TerminalStatus().has_value());
+    const auto& terminal = *step_->TerminalStatus();
     EXPECT_EQ(terminal.final_status, StepStatus::Completed);
     EXPECT_EQ(terminal.exit_code, 0U);
     EXPECT_EQ(terminal.reason, "reported result");
@@ -106,8 +105,8 @@ class JobManagerTest : public ::testing::Test {
   }
 
   bool PollAt(std::chrono::milliseconds elapsed) {
-    return CheckSupervisorCompletion_(state_,
-                                      state_.completion_started_at + elapsed);
+    return CheckSupervisorCompletion_(*step_, state_,
+                                      state_.started_at + elapsed);
   }
 
   void ReapSupervisor() {
@@ -156,9 +155,165 @@ TEST_F(JobManagerTest, UnreportedResultStillFailsOnSupervisorTimeout) {
   ASSERT_TRUE(state_.sigkill_sent);
   ASSERT_NO_FATAL_FAILURE(ReapSupervisor());
   EXPECT_TRUE(PollAt(30200ms));
-  ASSERT_TRUE(step_->pending_terminal_status.has_value());
-  EXPECT_EQ(step_->pending_terminal_status->final_status, StepStatus::Failed);
-  EXPECT_EQ(step_->pending_terminal_status->exit_code, ExitCode::EC_RPC_ERR);
+  EXPECT_FALSE(step_->HasAuthoritativeTerminal());
+  ASSERT_TRUE(step_->TerminalStatus().has_value());
+  EXPECT_EQ(step_->TerminalStatus()->final_status, StepStatus::Failed);
+  EXPECT_EQ(step_->TerminalStatus()->exit_code, ExitCode::EC_RPC_ERR);
+}
+
+TEST_F(JobManagerTest, RecoveredTerminalPreservedOnTimeoutAndAfterSigkill) {
+  // Branch 1: After SIGKILL on a recovered terminal step, completion succeeds
+  // immediately without spinning through the 50-tick status-wait grace period.
+  crane::grpc::StepToD spec = step_->step_to_d;
+  step_ = std::make_unique<StepInstance>(spec, step_->supv_pid,
+                                         StepStatus::Completed, nullptr);
+  EXPECT_FALSE(PollAt(30s));
+  ASSERT_TRUE(state_.sigkill_sent);
+  ASSERT_NO_FATAL_FAILURE(ReapSupervisor());
+  EXPECT_TRUE(PollAt(30200ms));
+  EXPECT_EQ(state_.status_wait_count, 0);
+  ASSERT_TRUE(step_->ResolveFinalTerminalStatus().has_value());
+  EXPECT_EQ(step_->ResolveFinalTerminalStatus()->final_status,
+            StepStatus::Completed);
+  EXPECT_EQ(step_->ResolveFinalTerminalStatus()->exit_code, 0U);
+
+  // Branch 2: When a recovered terminal supervisor exits cleanly without
+  // sending a fresh RPC, waiting out the grace period preserves the recovered
+  // status instead of forcing Failed/EC_RPC_ERR.
+  auto cancelled = std::make_unique<StepInstance>(
+      spec, step_->supv_pid, StepStatus::Cancelled, nullptr);
+  CompletingStepState cancelled_state;
+  bool done = false;
+  for (int i = 0; i < kMaxStatusWaitRetryCount + 5 && !done; ++i) {
+    done = CheckSupervisorCompletion_(
+        *cancelled, cancelled_state,
+        cancelled_state.started_at + std::chrono::milliseconds(i));
+  }
+  EXPECT_TRUE(done);
+  EXPECT_EQ(cancelled_state.status_wait_count, kMaxStatusWaitRetryCount);
+  EXPECT_FALSE(cancelled->HasAuthoritativeTerminal());
+  ASSERT_TRUE(cancelled->ResolveFinalTerminalStatus().has_value());
+  EXPECT_EQ(cancelled->ResolveFinalTerminalStatus()->final_status,
+            StepStatus::Cancelled);
+  EXPECT_EQ(cancelled->ResolveFinalTerminalStatus()->exit_code,
+            ExitCode::EC_TERMINATED);
+}
+
+TEST_F(JobManagerTest,
+       PendingAsyncShutdownDoesNotTriggerEarlySigkillAndArmsOnCompletion) {
+  g_config.CranedConf.SupervisorCompletionTimeoutSec = 5;
+  std::promise<std::chrono::steady_clock::time_point> shutdown;
+  state_.shutdown = shutdown.get_future();
+  const auto t0 = std::chrono::steady_clock::now();
+
+  // While the async shutdown RPC is still pending, polling must not escalate
+  // to SIGKILL regardless of elapsed time.
+  EXPECT_FALSE(CheckSupervisorCompletion_(*step_, state_, t0 + 120s));
+  EXPECT_FALSE(state_.sigkill_sent);
+
+  // Once the async RPC records completion, the timeout counts from that point.
+  const auto armed_at = t0 + 120s;
+  shutdown.set_value(armed_at);
+  EXPECT_FALSE(CheckSupervisorCompletion_(*step_, state_, armed_at + 4999ms));
+  EXPECT_FALSE(state_.sigkill_sent);
+
+  EXPECT_FALSE(CheckSupervisorCompletion_(*step_, state_, armed_at + 5s));
+  ASSERT_TRUE(state_.sigkill_sent);
+  ASSERT_NO_FATAL_FAILURE(ReapSupervisor());
+  ASSERT_TRUE(WIFSIGNALED(wait_status_));
+  EXPECT_EQ(WTERMSIG(wait_status_), SIGKILL);
+  EXPECT_TRUE(CheckSupervisorCompletion_(*step_, state_, armed_at + 5200ms));
+}
+
+TEST_F(JobManagerTest, ReapedSupervisorDoesNotProbeOrKillRecycledPid) {
+  g_config.CranedConf.SupervisorCompletionTimeoutSec = 5;
+  ReportTerminal();
+  // Keep the child alive to simulate an unrelated process reusing supv_pid
+  // after EvSigchldCb_ already reaped the original supervisor.
+  step_->MarkSupervisorReaped();
+
+  EXPECT_TRUE(PollAt(60s));
+  EXPECT_FALSE(state_.sigkill_sent);
+  EXPECT_EQ(kill(step_->supv_pid, 0), 0);
+}
+
+TEST_F(JobManagerTest,
+       RecoveredSupervisorUsesCgroupLivenessAndKillAllProcesses) {
+  class FakeStepCgroup final : public CgroupInterface {
+   public:
+    FakeStepCgroup() : CgroupInterface("fake_step_cg", nullptr) {}
+    bool SetCpuCoreLimit(double) override { return true; }
+    bool SetCpuShares(uint64_t) override { return true; }
+    bool SetCpuSet(const std::unordered_set<uint32_t>&) override {
+      return true;
+    }
+    bool SetCpusetMems(const std::string&) override { return true; }
+    bool SetMemoryLimitBytes(uint64_t) override { return true; }
+    bool SetMemorySwLimitBytes(uint64_t) override { return true; }
+    bool SetMemorySoftLimitBytes(uint64_t) override { return true; }
+    bool SetBlockioWeight(uint64_t) override { return true; }
+    bool SetDeviceAccess(const std::unordered_set<SlotId>&, bool, bool,
+                         bool) override {
+      return true;
+    }
+    bool KillAllProcesses(int signum) override {
+      kill_signals.push_back(signum);
+      return true;
+    }
+    bool Empty() override { return empty; }
+    void Destroy() override {}
+
+    bool empty{false};
+    std::vector<int> kill_signals;
+  };
+
+  g_config.CranedConf.SupervisorCompletionTimeoutSec = 5;
+  ReportTerminal();
+  auto cgroup = std::make_unique<FakeStepCgroup>();
+  auto* fake_cg = cgroup.get();
+  step_->crane_cgroup = std::move(cgroup);
+
+  // While the recovered cgroup still contains processes, polling waits until
+  // timeout and kills via the cgroup instead of the raw supv_pid.
+  EXPECT_FALSE(PollAt(4999ms));
+  EXPECT_TRUE(fake_cg->kill_signals.empty());
+  EXPECT_FALSE(PollAt(5s));
+  EXPECT_TRUE(state_.sigkill_sent);
+  ASSERT_EQ(fake_cg->kill_signals.size(), 1u);
+  EXPECT_EQ(fake_cg->kill_signals.front(), SIGKILL);
+  EXPECT_EQ(kill(step_->supv_pid, 0), 0);
+
+  // Once the cgroup drains, polling completes without probing the raw PID.
+  fake_cg->empty = true;
+  EXPECT_TRUE(PollAt(5200ms));
+  EXPECT_EQ(kill(step_->supv_pid, 0), 0);
+}
+
+TEST_F(JobManagerTest, FreeTriggeredNonDaemonTerminateIncludesKillWaitGrace) {
+  const auto original_kill_wait = g_config.CranedConf.KillWaitSec;
+  absl::Cleanup restore_kill_wait(
+      [&] { g_config.CranedConf.KillWaitSec = original_kill_wait; });
+  g_config.CranedConf.SupervisorCompletionTimeoutSec = 5;
+  g_config.CranedConf.KillWaitSec = 10;
+  state_.includes_kill_wait = true;
+  ReportTerminal();
+
+  EXPECT_FALSE(PollAt(5s));
+  EXPECT_FALSE(state_.sigkill_sent);
+  EXPECT_FALSE(PollAt(14999ms));
+  EXPECT_FALSE(state_.sigkill_sent);
+
+  // Also verify the 5-second TaskManager KillWait floor when KillWaitSec < 5.
+  g_config.CranedConf.KillWaitSec = 1;
+  EXPECT_FALSE(PollAt(9999ms));
+  EXPECT_FALSE(state_.sigkill_sent);
+  EXPECT_FALSE(PollAt(10s));
+  ASSERT_TRUE(state_.sigkill_sent);
+  ASSERT_NO_FATAL_FAILURE(ReapSupervisor());
+  ASSERT_TRUE(WIFSIGNALED(wait_status_));
+  EXPECT_EQ(WTERMSIG(wait_status_), SIGKILL);
+  EXPECT_TRUE(PollAt(10200ms));
+  ExpectReportedTerminal();
 }
 
 // Regular files stand in for cgroup controls. Exercise the actual locking,
@@ -335,7 +490,7 @@ TEST_F(TerminationSuspendTest, V1WithoutFreezerStillRegistersTermination) {
   EXPECT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::ERR_INVALID_PARAM);
   auto job = manager_->QueryJob(42);
   absl::MutexLock lock(job->step_map_mtx.get());
-  EXPECT_TRUE(job->step_map.at(2)->termination_started);
+  EXPECT_TRUE(job->step_map.at(2)->IsTerminationStarted());
 }
 
 TEST_F(TerminationSuspendTest, AutomaticThawAllowsTerminationRegistration) {
@@ -362,7 +517,7 @@ TEST_F(TerminationSuspendTest, RecoveredTerminationStillBlocksSuspend) {
   {
     auto job = manager_->QueryJob(job_id);
     absl::MutexLock lock(job->step_map_mtx.get());
-    job->step_map.at(step_id)->termination_started = terminating;
+    if (terminating) job->step_map.at(step_id)->MarkTerminationStarted();
   }
   EXPECT_EQ(manager_->SuspendJobByCgroup(job_id),
             CraneErrCode::ERR_INVALID_PARAM);
@@ -532,7 +687,26 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
   }
 
   static void LaunchStep(JobManager& jm, std::unique_ptr<StepInstance> step) {
-    jm.LaunchStepMt_(std::move(step));
+    const job_id_t job_id = step->job_id;
+    const step_id_t step_id = step->step_id;
+    EnvMap job_env;
+    {
+      auto job_ptr = jm.m_job_map_.GetValueExclusivePtr(job_id);
+      if (job_ptr) {
+        absl::MutexLock lk(job_ptr->step_map_mtx.get());
+        job_ptr->step_map.emplace(step_id, std::move(step));
+        job_env = job_ptr->GetJobEnvMap();
+      }
+    }
+    jm.LaunchStepMt_(job_id, step_id, job_env);
+    auto job_ptr = jm.m_job_map_.GetValueExclusivePtr(job_id);
+    if (job_ptr) {
+      absl::MutexLock lk(job_ptr->step_map_mtx.get());
+      if (auto it = job_ptr->step_map.find(step_id);
+          it != job_ptr->step_map.end()) {
+        it->second->CompleteInitialization();
+      }
+    }
   }
 
   static void InstallJob(JobManager& jm, job_id_t job_id,
@@ -584,13 +758,12 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
     absl::MutexLock lk(job_ptr->step_map_mtx.get());
     auto it = job_ptr->step_map.find(step_id);
     ASSERT_NE(it, job_ptr->step_map.end());
-    EXPECT_TRUE(it->second->err_before_supv_start.load());
-    ASSERT_TRUE(it->second->pending_terminal_status.has_value());
-    EXPECT_EQ(it->second->pending_terminal_status->final_status,
-              StepStatus::Failed);
-    EXPECT_EQ(it->second->pending_terminal_status->exit_code,
-              expected_exit_code);
-    EXPECT_EQ(it->second->pending_terminal_status->node_launch_fault,
+    EXPECT_FALSE(it->second->HasSupervisor());
+    EXPECT_TRUE(it->second->HasAuthoritativeTerminal());
+    ASSERT_TRUE(it->second->TerminalStatus().has_value());
+    EXPECT_EQ(it->second->TerminalStatus()->final_status, StepStatus::Failed);
+    EXPECT_EQ(it->second->TerminalStatus()->exit_code, expected_exit_code);
+    EXPECT_EQ(it->second->TerminalStatus()->node_launch_fault,
               expected_node_launch_fault);
   }
 
@@ -930,7 +1103,11 @@ TEST_F(EpilogCleanupIntegrationTest,
     std::filesystem::create_directories(step_cg_dir);
     step.crane_cgroup =
         std::make_unique<Common::CgroupV2>(step_cg_dir.string(), nullptr, 0);
-    EXPECT_NE(step.SpawnSupervisor({}), CraneErrCode::SUCCESS);
+    absl::Mutex publish_mtx;
+    std::mutex fork_reap_mu;
+    ChildExitWatcher exit_watcher;
+    EXPECT_NE(step.SpawnSupervisor({}, publish_mtx, fork_reap_mu, exit_watcher),
+              CraneErrCode::SUCCESS);
     const auto failure = step.SpawnFailure();
     EXPECT_TRUE(failure ==
                     StepInstance::SpawnFailureKind::kSupervisorNotReady ||
@@ -956,7 +1133,11 @@ TEST_F(EpilogCleanupIntegrationTest,
     auto spec = make_step_spec(505, 0, getuid(), getgid());
     spec.add_nodelist("missing-peer");
     StepInstance step(spec);
-    EXPECT_NE(step.SpawnSupervisor({}), CraneErrCode::SUCCESS);
+    absl::Mutex publish_mtx;
+    std::mutex fork_reap_mu;
+    ChildExitWatcher exit_watcher;
+    EXPECT_NE(step.SpawnSupervisor({}, publish_mtx, fork_reap_mu, exit_watcher),
+              CraneErrCode::SUCCESS);
     EXPECT_EQ(step.SpawnFailure(),
               StepInstance::SpawnFailureKind::kMissingNodeEndpoint);
     EXPECT_FALSE(FormatSpawnDrainReason(step.SpawnFailure()).has_value());
