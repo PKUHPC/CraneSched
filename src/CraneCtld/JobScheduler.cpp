@@ -647,30 +647,21 @@ bool JobScheduler::Init() {
             job_id);
         job->SetStatus(crane::grpc::Failed);
         job->SetEndTimeByUnixSecond(recovery_time_sec);
+        // Keep start_time unset in EmbeddedDB for deferred pending array
+        // children so replaying final_queue after an aborted Init() does not
+        // mistake the synthetic archival timestamp for an actual child start.
+        job->SetStartTimeByUnixSecond(
+            defer_purge_for_array_tracking ? 0 : recovery_time_sec);
+        ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
+                                                          job->RuntimeAttr());
+        if (!ok) {
+          CRANE_ERROR(
+              "UpdateRuntimeAttrOfJob failed for job #{} when "
+              "mark the job as FAILED.",
+              job_id);
+        }
         if (defer_purge_for_array_tracking) {
-          // Keep start_time unset in EmbeddedDB so replaying final_queue after
-          // an aborted Init() does not mistake the synthetic archival timestamp
-          // for an actual child start.
-          job->SetStartTimeByUnixSecond(0);
-          ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
-                                                            job->RuntimeAttr());
-          if (!ok) {
-            CRANE_ERROR(
-                "UpdateRuntimeAttrOfJob failed for job #{} when "
-                "mark the job as FAILED.",
-                job_id);
-          }
           job->SetStartTimeByUnixSecond(recovery_time_sec);
-        } else {
-          job->SetStartTimeByUnixSecond(recovery_time_sec);
-          ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
-                                                            job->RuntimeAttr());
-          if (!ok) {
-            CRANE_ERROR(
-                "UpdateRuntimeAttrOfJob failed for job #{} when "
-                "mark the job as FAILED.",
-                job_id);
-          }
         }
 
         ok = g_db_client->InsertJob(job.get());
@@ -913,10 +904,22 @@ bool JobScheduler::Init() {
       }
 
       const auto& attr = job_in_embedded_db.runtime_attr();
-      if (!g_db_client->CheckJobDbIdExisted(db_id, attr.requeue_count()) &&
-          !g_db_client->InsertRecoveredJob(job_in_embedded_db)) {
-        CRANE_ERROR("Failed to archive recovered job #{}", job_id);
-        return false;
+      if (!g_db_client->CheckJobDbIdExisted(db_id, attr.requeue_count())) {
+        bool archived = false;
+        if (attr.has_array_task() && attr.status() == crane::grpc::Failed &&
+            attr.start_time().seconds() == 0 && attr.end_time().seconds() > 0) {
+          crane::grpc::JobInEmbeddedDb archive_copy = job_in_embedded_db;
+          archive_copy.mutable_runtime_attr()
+              ->mutable_start_time()
+              ->set_seconds(attr.end_time().seconds());
+          archived = g_db_client->InsertRecoveredJob(archive_copy);
+        } else {
+          archived = g_db_client->InsertRecoveredJob(job_in_embedded_db);
+        }
+        if (!archived) {
+          CRANE_ERROR("Failed to archive recovered job #{}", job_id);
+          return false;
+        }
       }
       if (attr.has_array_task()) {
         const absl::Time start_time =

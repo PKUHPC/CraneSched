@@ -47,17 +47,52 @@ class SharedTestMongodbClient final : public MongodbClient {
  public:
   void SetOverrides(std::optional<TestMongodbOverrides> overrides) {
     overrides_ = std::move(overrides);
+    archived_keys_.clear();
+    archived_status_by_job_id_.clear();
   }
 
   bool CheckJobDbIdExisted(int64_t job_db_id, int32_t requeue_count) override {
-    if (overrides_.has_value()) return true;
+    if (overrides_.has_value()) {
+      return archived_keys_.contains({job_db_id, requeue_count});
+    }
     return MongodbClient::CheckJobDbIdExisted(job_db_id, requeue_count);
   }
 
   bool InsertRecoveredJob(
       const crane::grpc::JobInEmbeddedDb& job_in_embedded_db) override {
-    if (overrides_.has_value()) return true;
+    if (overrides_.has_value()) {
+      const auto& attr = job_in_embedded_db.runtime_attr();
+      archived_keys_.emplace(attr.job_db_id(), attr.requeue_count());
+      archived_status_by_job_id_[attr.job_id()] = {
+          attr.status(), attr.exit_code(), attr.end_time().seconds(),
+          attr.start_time().seconds()};
+      return true;
+    }
     return MongodbClient::InsertRecoveredJob(job_in_embedded_db);
+  }
+
+  std::unordered_map<
+      job_id_t, std::tuple<crane::grpc::JobStatus, uint32_t, int64_t, int64_t>>
+  FetchJobStatus(const std::unordered_set<job_id_t>& job_ids) override {
+    if (!overrides_.has_value()) {
+      return MongodbClient::FetchJobStatus(job_ids);
+    }
+    std::unordered_map<job_id_t, std::tuple<crane::grpc::JobStatus, uint32_t,
+                                            int64_t, int64_t>>
+        result;
+    for (job_id_t job_id : job_ids) {
+      if (auto it = archived_status_by_job_id_.find(job_id);
+          it != archived_status_by_job_id_.end()) {
+        result.emplace(job_id, it->second);
+      }
+    }
+    return result;
+  }
+
+  const std::unordered_map<
+      job_id_t, std::tuple<crane::grpc::JobStatus, uint32_t, int64_t, int64_t>>&
+  ArchivedJobStatus() const {
+    return archived_status_by_job_id_;
   }
 
   void SelectAllUser(std::list<User>* user_list) override {
@@ -120,6 +155,10 @@ class SharedTestMongodbClient final : public MongodbClient {
 
  private:
   std::optional<TestMongodbOverrides> overrides_;
+  std::set<std::pair<int64_t, int32_t>> archived_keys_;
+  std::unordered_map<
+      job_id_t, std::tuple<crane::grpc::JobStatus, uint32_t, int64_t, int64_t>>
+      archived_status_by_job_id_;
 };
 
 std::unique_ptr<MongodbClient>& SharedTestMongodbClientStorage() {
@@ -1766,8 +1805,10 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
 
     job_id_t unstarted_parent_id = 0;
     job_db_id_t unstarted_parent_db_id = 0;
+    job_id_t pending_child_id = 0;
     job_db_id_t pending_child_db_id = 0;
     job_id_t unstarted_dependent_id = 0;
+    job_id_t pending_child_dependent_id = 0;
     if (inject_parent_write_failure) {
       auto unstarted_parent = std::make_unique<JobInCtld>();
       auto unstarted_sub = make_submission();
@@ -1793,6 +1834,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       pending_child->SetEndTime(absl::UnixEpoch());
       ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
           {pending_child.get()}));
+      pending_child_id = pending_child->JobId();
       pending_child_db_id = pending_child->JobDbId();
 
       auto unstarted_dep = std::make_unique<JobInCtld>();
@@ -1809,6 +1851,20 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
           {unstarted_dep.get()}));
       unstarted_dependent_id = unstarted_dep->JobId();
+
+      auto child_dep = std::make_unique<JobInCtld>();
+      auto child_dep_sub = make_submission();
+      child_dep_sub.set_hold(true);
+      auto* child_cond = child_dep_sub.mutable_dependencies()->add_deps();
+      child_cond->set_job_id(pending_child_id);
+      child_cond->set_type(crane::grpc::AFTER);
+      child_cond->set_delay_seconds(60);
+      child_dep->SetFieldsByJobToCtld(child_dep_sub);
+      child_dep->SetStatus(crane::grpc::Pending);
+      child_dep->SetHeld(true);
+      ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+          {child_dep.get()}));
+      pending_child_dependent_id = child_dep->JobId();
     }
 
     // Stop the fixture's pre-wired scheduler handles before replacing it with a
@@ -1819,6 +1875,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     loop_->run();
     g_job_scheduler = std::make_unique<JobScheduler>();
 
+    int64_t pending_child_end_sec = 0;
     if (inject_parent_write_failure) {
       auto* fault = static_cast<FailingStore*>(g_embedded_db_client.get());
       fault->fail_update_if_exists_for_id = parent_db_id;
@@ -1837,6 +1894,8 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
                                                          &stored));
       EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Failed);
       EXPECT_EQ(stored.runtime_attr().start_time().seconds(), 0);
+      pending_child_end_sec = stored.runtime_attr().end_time().seconds();
+      EXPECT_GT(pending_child_end_sec, 0);
 
       g_job_scheduler->Shutdown();
       g_account_meta_container = std::make_unique<AccountMetaContainer>();
@@ -1863,25 +1922,49 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
             0, unstarted_parent_db_id, &stored));
         EXPECT_FALSE(stored.runtime_attr().array_parent_started());
         EXPECT_EQ(stored.runtime_attr().start_time().seconds(), 0);
+
+        const auto& archived =
+            static_cast<SharedTestMongodbClient*>(g_db_client.get())
+                ->ArchivedJobStatus();
+        auto archived_it = archived.find(pending_child_id);
+        ASSERT_NE(archived_it, archived.end());
+        const auto& [archived_status, archived_exit, archived_end,
+                     archived_start] = archived_it->second;
+        EXPECT_EQ(archived_status, crane::grpc::Failed);
+        EXPECT_EQ(archived_end, pending_child_end_sec);
+        EXPECT_EQ(archived_start, pending_child_end_sec);
       }
     }
 
     bool dep_updated = false;
+    bool child_dep_updated = !inject_parent_write_failure;
     for (int i = 0; i < 200; ++i) {
       {
         absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
         auto it = g_job_scheduler->m_pending_job_map_.find(dependent_id);
         ASSERT_NE(it, g_job_scheduler->m_pending_job_map_.end());
-        if (it->second->Dependencies().deps.empty()) {
+        if (!dep_updated && it->second->Dependencies().deps.empty()) {
           dep_updated = true;
           EXPECT_EQ(it->second->Dependencies().ready_time,
                     first_start + absl::Seconds(60));
-          break;
         }
+        if (!child_dep_updated) {
+          auto child_dep_it = g_job_scheduler->m_pending_job_map_.find(
+              pending_child_dependent_id);
+          ASSERT_NE(child_dep_it, g_job_scheduler->m_pending_job_map_.end());
+          if (child_dep_it->second->Dependencies().deps.empty()) {
+            child_dep_updated = true;
+            EXPECT_EQ(child_dep_it->second->Dependencies().ready_time,
+                      absl::FromUnixSeconds(pending_child_end_sec) +
+                          absl::Seconds(60));
+          }
+        }
+        if (dep_updated && child_dep_updated) break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_TRUE(dep_updated);
+    EXPECT_TRUE(child_dep_updated);
 
     g_job_scheduler->Shutdown();
 

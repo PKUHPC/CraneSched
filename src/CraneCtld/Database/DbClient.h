@@ -186,7 +186,7 @@ class MongodbClient {
   virtual bool CheckJobDbIdExisted(int64_t job_db_id, int32_t requeue_count);
 
   // Fetch job status (state, exit_code, time_end, time_start)
-  std::unordered_map<
+  virtual std::unordered_map<
       job_id_t, std::tuple<crane::grpc::JobStatus, uint32_t, int64_t, int64_t>>
   FetchJobStatus(const std::unordered_set<job_id_t>& job_ids);
 
