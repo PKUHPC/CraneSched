@@ -147,7 +147,7 @@ Same as the return values of `crane_job_submit`.
 | ntasks_per_node_max       | number  | Maximum number of tasks per node              |
 | included_nodes            | table(string list) | Nodes explicitly included            |
 | excluded_nodes            | table(string list) | Nodes explicitly excluded            |
-| requeue_if_failed         | boolean | Requeue eligibility for system failures or explicit requests (legacy field name)    |
+| requeue_if_failed         | boolean | Explicit opt-in to requeue (legacy field name); effective batch eligibility also allows JobRequeue=true, unless no_requeue is set    |
 | get_user_env              | boolean | Whether to load user environment variables    |
 | cmd_line                  | string  | Job command line                              |
 | env                       | table(map) | Environment variables                      |

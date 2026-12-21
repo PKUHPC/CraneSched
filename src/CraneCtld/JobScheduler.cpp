@@ -498,14 +498,26 @@ bool JobScheduler::Init() {
           continue;
         }
 
-        if (!result)
+        if (!result) {
+          if (job->RequeueRequested()) {
+            job->SetRequeueRequested(false);
+            if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(
+                    0, job_db_id, job->RuntimeAttr())) {
+              CRANE_ERROR("Failed to clear requeue request for job #{}",
+                          job_id);
+              return false;
+            }
+          }
+          *job_in_embedded_db.mutable_runtime_attr() = job->RuntimeAttr();
+          snapshot.final_queue.emplace(job_db_id,
+                                       std::move(job_in_embedded_db));
           CRANE_INFO(
               "Failed to acquire job attributes for restored running job "
               "#{}. "
               "Error Code: {}. "
               "Mark it as FAILED and move it to the ended queue.",
               job_id, CraneErrStr(result.error().code()));
-        else {
+        } else {
           CRANE_INFO("Mark running interactive job {} as FAILED.", job_id);
 
           ok = g_db_client->InsertJob(job.get());

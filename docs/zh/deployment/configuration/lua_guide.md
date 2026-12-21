@@ -129,7 +129,7 @@ function crane_job_modify(job_desc, job_ptr, part_list, uid)
 | ntasks_per_node_max     | number  | 每个节点最多task数目 |
 | included_nodes          | table(string list) | 包含的节点 |
 | excluded_nodes          | table(string list) | 排除的节点 |
-| requeue_if_failed       | boolean | 是否允许系统故障或显式请求重排（保留旧字段名）     |
+| requeue_if_failed       | boolean | 显式启用重排的提交标志（保留旧字段名）；批作业在 JobRequeue=true 时也具备资格，no_requeue 则优先禁用重排     |
 | get_user_env            | boolean | 是否获取用户环境变量   |
 | cmd_line                | string  | 作业命令行        |
 | env                     | table(map) | 环境变量       |
