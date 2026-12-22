@@ -741,6 +741,48 @@ TEST(CtldStepStateMachineTest,
             (std::set<step_id_t>{1}));
 }
 
+TEST(CtldStepStateMachineTest,
+     SameNodeOomWithMpiFailurePreservesOomAndTerminatesPeers) {
+  for (const uint32_t exit_code :
+       {265U, static_cast<uint32_t>(ExitCode::EC_MPI_ERR)}) {
+    SCOPED_TRACE(exit_code);
+    Ctld::JobInCtld job;
+    job.SetJobId(76);
+    auto step = MakePrimaryStep(&job, {"node-a", "node-b"});
+    step->SetStatus(crane::grpc::Running);
+    step->SetConfiguringNodes({});
+    Ctld::StepStatusChangeContext context;
+
+    step->StepStatusChange(crane::grpc::Completing, exit_code, "oom_and_mpi",
+                           "node-a", TimestampAt(100), &context,
+                           crane::grpc::OutOfMemory, /*mpi_failure=*/true);
+    EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::OutOfMemory);
+    EXPECT_EQ(step->PendingFinalExitCode(), exit_code);
+    ASSERT_EQ(context.craned_mpi_failure_steps.size(), 1U);
+    EXPECT_EQ(context.craned_mpi_failure_steps.at("node-b").at(job.JobId()),
+              (std::set<step_id_t>{1}));
+  }
+
+  // Same-report Cancelled final_status must not be overwritten by EC_MPI_ERR
+  // and must not trigger a spurious MPI failure broadcast.
+  {
+    Ctld::JobInCtld job;
+    job.SetJobId(77);
+    auto step = MakePrimaryStep(&job, {"node-a", "node-b"});
+    step->SetStatus(crane::grpc::Running);
+    step->SetConfiguringNodes({});
+    Ctld::StepStatusChangeContext context;
+
+    step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_MPI_ERR,
+                           "cancelled_during_mpi", "node-a", TimestampAt(100),
+                           &context, crane::grpc::Cancelled,
+                           /*mpi_failure=*/true);
+    EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Cancelled);
+    EXPECT_EQ(step->PendingFinalExitCode(), ExitCode::EC_MPI_ERR);
+    EXPECT_TRUE(context.craned_mpi_failure_steps.empty());
+  }
+}
+
 TEST(CtldStepStateMachineTest, IgnoresUnrelatedOrNonExecutionMpiFailure) {
   Ctld::JobInCtld job;
   job.SetJobId(72);

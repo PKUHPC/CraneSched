@@ -1600,19 +1600,34 @@ CommonStepInCtld::StepStatusChange(
       exit_code < ExitCode::kCraneExitCodeBase && (IsPmi2() || IsPmix()))
     SetPendingFinalExitCode(exit_code);
 
+  if (new_status == crane::grpc::JobStatus::Completing &&
+      final_status.has_value() && IsFinishedStepStatus(*final_status) &&
+      *final_status != crane::grpc::JobStatus::Completed) {
+    this->SetPendingFinalResultIfUnset(*final_status, exit_code);
+  }
+
   // A task-level MPI failure is a step failure. Preserve any earlier failure or
-  // termination cause, and independently dispatch step-wide MPI termination
-  // once to remaining active peers unless a step-wide termination (cancel,
-  // timeout, deadline) is already underway.
+  // termination cause (including same-report final_status such as OutOfMemory
+  // or Cancelled), and independently dispatch step-wide MPI termination once to
+  // remaining active peers unless a step-wide termination (cancel, timeout,
+  // deadline) is already underway.
+  const bool mpi_failure_status_eligible =
+      new_status == crane::grpc::JobStatus::Failed ||
+      new_status == crane::grpc::JobStatus::OutOfMemory ||
+      final_status == crane::grpc::JobStatus::Failed ||
+      final_status == crane::grpc::JobStatus::OutOfMemory;
   const bool is_mpi_failure_report =
       (exit_code == ExitCode::EC_MPI_ERR ||
-       (mpi_failure && (new_status == crane::grpc::JobStatus::Failed ||
-                        final_status == crane::grpc::JobStatus::Failed))) &&
+       (mpi_failure && mpi_failure_status_eligible)) &&
       (new_status == crane::grpc::JobStatus::Completing ||
-       new_status == crane::grpc::JobStatus::Failed);
+       new_status == crane::grpc::JobStatus::Failed ||
+       new_status == crane::grpc::JobStatus::OutOfMemory);
   if (is_mpi_failure_report) {
-    this->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,
-                                       exit_code);
+    const auto fallback_status =
+        new_status == crane::grpc::JobStatus::OutOfMemory
+            ? crane::grpc::JobStatus::OutOfMemory
+            : crane::grpc::JobStatus::Failed;
+    this->SetPendingFinalResultIfUnset(fallback_status, exit_code);
     const auto pending = this->PendingFinalStatus();
     const bool step_wide_termination_in_progress =
         pending == crane::grpc::Cancelled ||
@@ -1628,12 +1643,6 @@ CommonStepInCtld::StepStatusChange(
           context->craned_mpi_failure_steps[node][job->JobId()].insert(step_id);
       }
     }
-  }
-
-  if (new_status == crane::grpc::JobStatus::Completing &&
-      final_status.has_value() && IsFinishedStepStatus(*final_status) &&
-      *final_status != crane::grpc::JobStatus::Completed) {
-    this->SetPendingFinalResultIfUnset(*final_status, exit_code);
   }
 
   bool step_finished{false};
