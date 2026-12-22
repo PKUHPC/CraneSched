@@ -1,16 +1,22 @@
 Monitor:
   SamplePeriod: 5s
   LogPath: "/var/log/crane/monitor.log"
+  # Supported values when Enabled.Gpu is true (case-insensitive):
+  #   - nvidia (default when empty; requires monitor.so built with CHECK_GPU=1 / -tags with_nvml, otherwise startup fails)
+  #   - iluvatar (uses ixsmi; does not require NVML)
+  # When Enabled.Gpu is true, any other GPUType fails plugin initialization.
   GPUType: "nvidia"
 
   Enabled:
     Job: true
     Ipmi: true
-    Gpu: true
+    # Set to true on GPU nodes (for NVIDIA, rebuild monitor.so with CHECK_GPU=1 / -tags with_nvml)
+    Gpu: false
     Rapl: true
     System: true
     Event: true
 
+# Parsed for configuration compatibility; V1Reader currently resolves job cgroup v1 paths via containerd/cgroups.
 Cgroup:
   CPU: "/sys/fs/cgroup/cpuacct/%j/cpuacct.usage"
   Memory: "/sys/fs/cgroup/memory/%j/memory.usage_in_bytes"
@@ -27,6 +33,6 @@ Database:
     ClusterBucket: "your_cluster_bucket_name"
     EventMeasurement: "NodeEvents"
     ResourceMeasurement: "ResourceUsage"
-
-Interval: 1000
-BufferSize: 32
+  # Parsed for configuration compatibility; InfluxDB currently uses WriteAPIBlocking.
+  Interval: 1000
+  BufferSize: 32

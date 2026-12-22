@@ -136,41 +136,38 @@ Install InfluxDB (not required on compute nodes, but must be network-accessible)
 docker run -d -p 8086:8086 --name influxdb2 influxdb:2
 ```
 
-Access the web UI at `http://<Host IP>:8086` and complete the setup wizard. Record the following information:
+Access the web UI at `http://<Host IP>:8086` and complete the setup wizard. Record the following information for `Database.Influxdb` (the plugin creates missing buckets on startup if the token has permission):
 
-- **Username**: `your_username`
-- **Bucket**: `your_bucket_name`
 - **Org**: `your_organization`
 - **Token**: `your_token`
-- **Measurement**: `ResourceUsage`
+- **Buckets**: `NodeBucket`, `JobBucket`, `ClusterBucket`
+- **Measurements**: `EventMeasurement` (default `NodeEvents`), `ResourceMeasurement` (default `ResourceUsage`)
 
 ### Configuration
 
-1. **Create plugin configuration file** (e.g., `/etc/crane/monitor.yaml`):
+1. **Create plugin configuration file** (e.g., `/etc/crane/monitor.yaml`, based on `etc/plugins/monitor.yaml`):
 
 ```yaml
-# Cgroup path pattern (%j is replaced with job's cgroup path)
-Cgroup:
-  CPU: "/sys/fs/cgroup/cpuacct/%j/cpuacct.usage"
-  Memory: "/sys/fs/cgroup/memory/%j/memory.usage_in_bytes"
-  ProcList: "/sys/fs/cgroup/memory/%j/cgroup.procs"
-
-# InfluxDB Configuration
-Database:
-  Username: "your_username"
-  Bucket: "your_bucket_name"
-  Org: "your_organization"
-  Token: "your_token"
-  Measurement: "ResourceUsage"
-  Url: "http://localhost:8086"
-
-# Sampling interval in milliseconds
-Interval: 1000
-# Buffer size for batch writes
-BufferSize: 32
+Monitor:
+  SamplePeriod: 5s
+  LogPath: "/var/log/crane/monitor.log"
+  # Supported values: nvidia (default when empty), iluvatar (case-insensitive)
+  GPUType: "nvidia"
+  Enabled:
+    Job: true
+    Ipmi: true
+    Gpu: false
+    Rapl: true
+    System: true
+    Event: true
+# Configure Database.Type="influxdb" and Database.Influxdb following etc/plugins/monitor.yaml.
 ```
 
-**Note**: For cgroup v2, update paths accordingly.
+**Note**:
+
+- For NVIDIA nodes (`Enabled.Gpu: true` with `GPUType: "nvidia"` or empty), `monitor.so` must be built with NVML enabled (`make -C go plugin-monitor CHECK_GPU=1`, i.e., `-tags with_nvml`). Enabling NVIDIA GPU monitoring on a build without `with_nvml` (such as `CHECK_GPU=0`), or setting an unsupported `GPUType` when `Enabled.Gpu: true`, fails plugin initialization at startup.
+- For Iluvatar CoreX nodes (`Enabled.Gpu: true` with `GPUType: "iluvatar"`), NVML is not required; `monitor.so` locates `ixsmi` via `PATH` and falls back to `/usr/bin/ixsmi`, `/usr/local/bin/ixsmi`, and `/usr/local/corex/bin/ixsmi`.
+- Job cgroup metrics collection (`Enabled.Job: true`) currently requires cgroup v1 hierarchies (`cgroup v2` is not implemented yet).
 
 2. **Register plugin in plugin configuration** (`/etc/crane/plugin.yaml`):
 
