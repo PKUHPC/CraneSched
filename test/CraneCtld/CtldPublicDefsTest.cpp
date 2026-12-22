@@ -783,6 +783,30 @@ TEST(CtldStepStateMachineTest,
   }
 }
 
+TEST(CtldStepStateMachineTest,
+     PeerMpiErrIsReplacedByOriginatingNodeNaturalNonzeroExit) {
+  Ctld::JobInCtld job;
+  job.SetJobId(78);
+  auto step = MakePrimaryStep(&job, {"node-a", "node-b"});
+  step->SetStatus(crane::grpc::Running);
+  step->SetConfiguringNodes({});
+  Ctld::StepStatusChangeContext context;
+
+  // Peer node-b reports synthetic EC_MPI_ERR before originating node-a reports
+  // its natural nonzero process exit code 7.
+  step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_MPI_ERR,
+                         "MPI runtime failure", "node-b", TimestampAt(100),
+                         &context, crane::grpc::Failed, /*mpi_failure=*/true);
+  ASSERT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
+  ASSERT_EQ(step->PendingFinalExitCode(), ExitCode::EC_MPI_ERR);
+
+  step->StepStatusChange(crane::grpc::Completing, 7U, "rank 0 exited 7",
+                         "node-a", TimestampAt(101), &context,
+                         crane::grpc::Failed, /*mpi_failure=*/true);
+  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
+  EXPECT_EQ(step->PendingFinalExitCode(), 7U);
+}
+
 TEST(CtldStepStateMachineTest, IgnoresUnrelatedOrNonExecutionMpiFailure) {
   Ctld::JobInCtld job;
   job.SetJobId(72);

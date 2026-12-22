@@ -1600,6 +1600,18 @@ CommonStepInCtld::StepStatusChange(
       exit_code < ExitCode::kCraneExitCodeBase && (IsPmi2() || IsPmix()))
     SetPendingFinalExitCode(exit_code);
 
+  // EC_MPI_ERR is a synthetic fallback code (e.g. a peer node reporting MPI
+  // termination before the originating rank's node reports its natural nonzero
+  // exit). Prefer a concrete nonzero process exit code over EC_MPI_ERR,
+  // matching TaskManager's per-node RecordTaskResult aggregation.
+  if ((new_status == crane::grpc::Failed ||
+       (new_status == crane::grpc::Completing &&
+        final_status == crane::grpc::Failed)) &&
+      PendingFinalStatus() == crane::grpc::Failed &&
+      PendingFinalExitCode() == ExitCode::EC_MPI_ERR && exit_code != 0 &&
+      exit_code < ExitCode::kCraneExitCodeBase)
+    SetPendingFinalExitCode(exit_code);
+
   if (new_status == crane::grpc::JobStatus::Completing &&
       final_status.has_value() && IsFinishedStepStatus(*final_status) &&
       *final_status != crane::grpc::JobStatus::Completed) {
