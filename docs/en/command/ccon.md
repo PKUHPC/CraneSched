@@ -157,15 +157,15 @@ These options configure container runtime parameters:
 
 **-e, --env=&lt;KEY=VALUE&gt;**
 
-:   Set environment variable. Can be used multiple times.
+:   Set environment variable. Preserves literal commas in values (for example `-e VISIBLE_DEVICES=0,1,2,3`); repeat `-e` for multiple variables.
 
 **-v, --volume=&lt;host:container&gt;**
 
-:   Bind mount volume. Format: `host_path:container_path`. Can be used multiple times.
+:   Bind mount volume. Format: `host_path:container_path`. Preserves literal commas in paths; repeat `-v` for multiple mounts.
 
 **-p, --ports=&lt;host:container&gt;**
 
-:   Publish container port to host. Format: `host_port:container_port`. Can be used multiple times.
+:   Publish container port to host. Format: `host_port:container_port`. Repeat `-p` for multiple mappings (for example `-p 8080:80 -p 8443:443`); comma-separated lists are not split.
 
 **-d, --detach**
 

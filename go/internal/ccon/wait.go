@@ -19,6 +19,7 @@
 package ccon
 
 import (
+	"context"
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
@@ -35,6 +36,7 @@ const (
 	defaultWaitIntervalSeconds        = 30
 	minWaitIntervalSeconds            = 10
 	waitTerminationSignalBase  uint32 = 256
+	waitQueryTimeout                  = 30 * time.Second
 	waitArchiveRetryInterval          = 250 * time.Millisecond
 	waitArchiveGraceTimeout           = 5 * time.Second
 )
@@ -69,19 +71,45 @@ func waitExecute(cmd *cobra.Command, args []string) error {
 	}
 
 	interval := time.Duration(f.Wait.Interval) * time.Second
-	result, err := waitForContainerSteps(jobId, interval, waitArchiveRetryInterval, waitArchiveGraceTimeout)
+	result, err := waitForContainerSteps(jobId, interval, waitQueryTimeout, waitArchiveRetryInterval, waitArchiveGraceTimeout)
 	if err != nil {
 		return err
 	}
 	return finishWait(f, result)
 }
 
-func waitForContainerSteps(jobId uint32, interval, archiveRetry, archiveGrace time.Duration) (waitResult, error) {
+func waitForContainerSteps(jobId uint32, interval, queryTimeout, archiveRetry, archiveGrace time.Duration) (waitResult, error) {
 	seenSteps := make(map[uint32]struct{})
-	var archiveDeadline time.Time
+	var (
+		archiveDeadline time.Time
+		lastMissing     []uint32
+	)
 
 	for {
-		done, result, err := checkContainerStepsDone(jobId)
+		if !archiveDeadline.IsZero() && !time.Now().Before(archiveDeadline) {
+			return waitResult{}, util.NewCraneErr(util.ErrorBackend, formatMissingWaitStepsError(jobId, lastMissing))
+		}
+
+		var (
+			ctx    context.Context
+			cancel context.CancelFunc
+		)
+		if !archiveDeadline.IsZero() {
+			deadline := archiveDeadline
+			if queryTimeout > 0 {
+				if capped := time.Now().Add(queryTimeout); capped.Before(deadline) {
+					deadline = capped
+				}
+			}
+			ctx, cancel = context.WithDeadline(context.Background(), deadline)
+		} else if queryTimeout > 0 {
+			ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
+		} else {
+			ctx, cancel = context.Background(), func() {}
+		}
+
+		done, result, err := checkContainerStepsDoneContext(ctx, jobId)
+		cancel()
 		if err != nil {
 			return waitResult{}, err
 		}
@@ -90,46 +118,64 @@ func waitForContainerSteps(jobId uint32, interval, archiveRetry, archiveGrace ti
 		}
 
 		if done {
-			if !hasMissingSeenStep(seenSteps, result.Steps) {
+			missing := missingSeenSteps(seenSteps, result.Steps)
+			if len(missing) == 0 {
 				return result, nil
 			}
+			lastMissing = missing
 			now := time.Now()
 			if archiveDeadline.IsZero() {
 				archiveDeadline = now.Add(archiveGrace)
 			}
-			if !now.Before(archiveDeadline) {
-				return result, nil
+			remaining := archiveDeadline.Sub(now)
+			if remaining <= 0 {
+				return waitResult{}, util.NewCraneErr(util.ErrorBackend, formatMissingWaitStepsError(jobId, missing))
 			}
 			sleepDuration := archiveRetry
-			if remaining := archiveDeadline.Sub(now); remaining < sleepDuration {
-				sleepDuration = remaining
-			}
 			if interval < sleepDuration {
 				sleepDuration = interval
 			}
-			time.Sleep(sleepDuration)
+			if remaining < sleepDuration {
+				sleepDuration = remaining
+			}
+			if sleepDuration > 0 {
+				time.Sleep(sleepDuration)
+			}
 			continue
 		}
 
 		archiveDeadline = time.Time{}
+		lastMissing = nil
 		time.Sleep(interval)
 	}
 }
 
-func hasMissingSeenStep(seen map[uint32]struct{}, steps []waitStepStatus) bool {
+func missingSeenSteps(seen map[uint32]struct{}, steps []waitStepStatus) []uint32 {
 	if len(seen) == 0 {
-		return false
+		return nil
 	}
 	present := make(map[uint32]struct{}, len(steps))
 	for _, step := range steps {
 		present[step.StepId] = struct{}{}
 	}
+	var missing []uint32
 	for id := range seen {
 		if _, ok := present[id]; !ok {
-			return true
+			missing = append(missing, id)
 		}
 	}
-	return false
+	sort.Slice(missing, func(i, j int) bool {
+		return missing[i] < missing[j]
+	})
+	return missing
+}
+
+func formatMissingWaitStepsError(jobId uint32, missing []uint32) string {
+	stepRefs := make([]string, 0, len(missing))
+	for _, id := range missing {
+		stepRefs = append(stepRefs, fmt.Sprintf("%d.%d", jobId, id))
+	}
+	return fmt.Sprintf("timed out waiting for archived status of container step(s): %s", strings.Join(stepRefs, ", "))
 }
 
 func formatWaitExitCode(code uint32) string {
@@ -165,7 +211,11 @@ func finishWait(f *Flags, result waitResult) error {
 }
 
 func checkContainerStepsDone(jobId uint32) (bool, waitResult, error) {
-	job, err := GetContainerJob(jobId, true)
+	return checkContainerStepsDoneContext(context.Background(), jobId)
+}
+
+func checkContainerStepsDoneContext(ctx context.Context, jobId uint32) (bool, waitResult, error) {
+	job, err := getContainerJobContext(ctx, jobId, true)
 	if err != nil {
 		return false, waitResult{}, err
 	}
