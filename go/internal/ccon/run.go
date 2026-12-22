@@ -223,12 +223,30 @@ func runExecute(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// applyResourceOptions applies resource options to the job
-func applyResourceOptions(f *Flags, job *protos.JobToCtld) error {
-	// Check mutally exclusive flags
-	if f.Run.Cpus > 0 && f.Crane.CpusPerTask > 0 {
-		return fmt.Errorf("--cpus and --cpus-per-task are mutually exclusive")
+// Preserve explicit values for validation, including zero and negative inputs.
+func requestedCPUsPerTask(cmd *cobra.Command, f *Flags) (*float64, error) {
+	if flagChanged(cmd, "cpus") {
+		if flagChanged(cmd, "cpus-per-task") {
+			return nil, fmt.Errorf("--cpus and --cpus-per-task are mutually exclusive")
+		}
+		return new(f.Run.Cpus), nil
 	}
+	if flagChanged(cmd, "cpus-per-task") {
+		return new(f.Crane.CpusPerTask), nil
+	}
+	return nil, nil
+}
+
+// applyResourceOptions applies resource options to the job
+func applyResourceOptions(cmd *cobra.Command, f *Flags, job *protos.JobToCtld) error {
+	cpus, err := requestedCPUsPerTask(cmd, f)
+	if err != nil {
+		return err
+	}
+	if cpus == nil {
+		cpus = new(1.0)
+	}
+	job.CpusPerTask = cpus
 
 	if f.Run.Memory != "" && f.Crane.Mem != "" {
 		return fmt.Errorf("--memory and --mem are mutually exclusive")
@@ -236,20 +254,6 @@ func applyResourceOptions(f *Flags, job *protos.JobToCtld) error {
 
 	if f.Run.Gpus != "" && f.Crane.Gres != "" {
 		return fmt.Errorf("--gpus and --gres are mutually exclusive")
-	}
-
-	// CPU allocation
-	if f.Crane.CpusPerTask > 0 {
-		cpuPerTask := float64(f.Crane.CpusPerTask)
-		job.CpusPerTask = &cpuPerTask
-	} else if f.Run.Cpus > 0 {
-		log.Warn("--cpus is deprecated, please use --cpus-per-task instead")
-		cpuPerTask := float64(f.Run.Cpus)
-		job.CpusPerTask = &cpuPerTask
-	} else {
-		// Default to 1 CPU if not specified
-		cpuPerTask := float64(1)
-		job.CpusPerTask = &cpuPerTask
 	}
 
 	// Memory allocation - prefer --mem over --memory
@@ -290,20 +294,11 @@ func applyResourceOptions(f *Flags, job *protos.JobToCtld) error {
 
 // applyStepResourceOptions applies optional resource overrides to a container step.
 func applyStepResourceOptions(cmd *cobra.Command, f *Flags, step *protos.StepToCtld) error {
-	// CPU allocation
-	if flagChanged(cmd, "cpus-per-task") || flagChanged(cmd, "cpus") {
-		if f.Run.Cpus > 0 && f.Crane.CpusPerTask > 0 {
-			return fmt.Errorf("--cpus and --cpus-per-task are mutually exclusive")
-		}
-		if f.Crane.CpusPerTask > 0 {
-			cpuPerTask := float64(f.Crane.CpusPerTask)
-			step.CpusPerTask = &cpuPerTask
-		} else if f.Run.Cpus > 0 {
-			log.Warn("--cpus is deprecated, please use --cpus-per-task instead")
-			cpuPerTask := float64(f.Run.Cpus)
-			step.CpusPerTask = &cpuPerTask
-		}
+	cpus, err := requestedCPUsPerTask(cmd, f)
+	if err != nil {
+		return err
 	}
+	step.CpusPerTask = cpus
 
 	// Memory allocation
 	if flagChanged(cmd, "mem") || flagChanged(cmd, "memory") {
@@ -686,7 +681,7 @@ func buildContainerJob(cmd *cobra.Command, f *Flags, image string, command []str
 		Env:           make(map[string]string),
 	}
 
-	if err := applyResourceOptions(f, job); err != nil {
+	if err := applyResourceOptions(cmd, f, job); err != nil {
 		return nil, fmt.Errorf("failed to apply resource options: %v", err)
 	}
 

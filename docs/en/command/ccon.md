@@ -81,7 +81,7 @@ These options control job resource allocation and scheduling behavior:
 
 **-c, --cpus-per-task=&lt;ncpus&gt;**
 
-:   Number of CPU cores per task. Default: 1.
+:   CPU cores per task. The minimum is 0.02 and the default is 1.
 
 **--ntasks-per-node=&lt;ntasks&gt;**
 

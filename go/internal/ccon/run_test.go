@@ -111,6 +111,48 @@ func TestBuildPodMetaRejectsHostNetworkWithUserns(t *testing.T) {
 	}
 }
 
+func TestContainerCPUFlagsPreserveExplicitValues(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		wantErr string
+	}{
+		{[]string{"-c", "0", "run"}, "0.02"},
+		{[]string{"--cpus-per-task=0.01", "run"}, "0.02"},
+		{[]string{"run", "--cpus=0.01"}, "0.02"},
+		{[]string{"-c", "1", "run", "--cpus=1"}, "mutually exclusive"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			flags := &Flags{Run: RunFlags{Network: "default"}}
+			root := &cobra.Command{Use: "ccon", TraverseChildren: true}
+			root.Flags().AddFlagSet(flags.GetCraneFlagSet())
+			run := &cobra.Command{Use: "run"}
+			run.Flags().Float64Var(&flags.Run.Cpus, "cpus", 0, "")
+			root.AddCommand(run)
+			cmd, args, err := root.Traverse(tc.args)
+			if err != nil || cmd != run {
+				t.Fatalf("expected run subcommand, got %v, err %v", cmd, err)
+			}
+			if err := cmd.ParseFlags(args); err != nil {
+				t.Fatal(err)
+			}
+			job, err := buildContainerJob(cmd, flags, "example.invalid/test:1", nil)
+			if err == nil {
+				err = util.CheckJobArgs(job)
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("job error = %v, want %q", err, tc.wantErr)
+			}
+			step, err := buildContainerStep(cmd, flags, 1, "example.invalid/test:1", nil)
+			if err == nil {
+				err = util.CheckStepArgs(step)
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("step error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestContainerJobEnforcesSingleTaskPerNode(t *testing.T) {
 	tests := []struct {
 		name              string

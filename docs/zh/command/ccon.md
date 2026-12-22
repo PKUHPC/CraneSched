@@ -81,7 +81,7 @@ ccon [Crane 选项] run [Run 选项] IMAGE [COMMAND] [ARG...]
 
 **-c, --cpus-per-task=&lt;ncpus&gt;**
 
-:   每个任务所需的 CPU 核心数。默认值：1。
+:   每个任务所需的 CPU 核心数，最小值为 0.02，默认值为 1。
 
 **--ntasks-per-node=&lt;ntasks&gt;**
 

@@ -56,6 +56,19 @@ bool ViolatesContainerStepTaskLimit_(const StepInCtld& step) {
          step.ntasks > step.node_num;
 }
 
+std::expected<void, std::string> CheckCpusPerTask(const auto& request) {
+  // Check the original request. Both 0.019 and 0.02 round to 5/256 CPU.
+  constexpr double kMinCpusPerTask = 0.02;
+  if (request.has_cpus_per_task() &&
+      (!std::isfinite(request.cpus_per_task()) ||
+       request.cpus_per_task() < kMinCpusPerTask)) {
+    return std::unexpected(
+        fmt::format("Invalid --cpus-per-task: must be finite and at least {}",
+                    kMinCpusPerTask));
+  }
+  return {};
+}
+
 std::expected<void, std::string> CheckMpiProtocol(std::string_view protocol) {
   if (!protocol.empty() && protocol != kMpiTypePmix && protocol != kMpiTypePmi2)
     return std::unexpected("Unsupported MPI protocol.");
@@ -1273,6 +1286,7 @@ bool JobScheduler::Init() {
 std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
     const JobInCtld* job) {
   if (job == nullptr) return std::unexpected("null job pointer");
+  if (auto valid = CheckCpusPerTask(job->JobToCtld()); !valid) return valid;
   if (job->gids.empty()) return std::unexpected("GID list must not be empty");
   if (job->gids.size() > kMaxExecutionGroups)
     return std::unexpected("GID list exceeds maximum size");
@@ -1320,6 +1334,7 @@ std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
 std::expected<void, std::string> JobScheduler::PreStepSubmitCheck(
     const CommonStepInCtld* step) {
   if (step == nullptr) return std::unexpected("null step pointer");
+  if (auto valid = CheckCpusPerTask(step->StepToCtld()); !valid) return valid;
   if (step->gids.empty()) return std::unexpected("GID list must not be empty");
   if (step->gids.size() > kMaxExecutionGroups)
     return std::unexpected("GID list exceeds maximum size");
@@ -9989,6 +10004,10 @@ bool JobScheduler::RecoverJobSteps(
 
 CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
                                                         bool is_recovery) {
+  // Container steps enter the submission queue without PreStepSubmitCheck.
+  if (!CheckCpusPerTask(step->StepToCtld()))
+    return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
+
   // The parent Pod configuration first becomes available during submission
   // here. Apply the inherited identity before scheduling or node
   // reconciliation.
