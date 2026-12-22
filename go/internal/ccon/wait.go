@@ -26,6 +26,7 @@ import (
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,17 +54,38 @@ type waitResult struct {
 	Steps []waitStepStatus `json:"steps"`
 }
 
-func waitExecute(cmd *cobra.Command, args []string) error {
-	if len(args) != 0 {
-		return util.NewCraneErr(util.ErrorCmdArg, "wait command does not accept any arguments")
+func resolveWaitTarget(args []string) (uint32, bool, error) {
+	if len(args) > 1 {
+		return 0, false, util.NewCraneErr(util.ErrorCmdArg, "wait accepts at most one argument: [JOBID]")
 	}
 
-	jobId, stepMode, err := util.ParseJobNestedEnv()
-	if err != nil {
-		return util.WrapCraneErr(util.ErrorCmdArg, "invalid CRANE_JOB_ID: %v", err)
+	currentJobId, inJobStep, envErr := util.ParseJobNestedEnv()
+	if len(args) == 0 {
+		if envErr != nil {
+			return 0, false, util.WrapCraneErr(util.ErrorCmdArg, "%v", envErr)
+		}
+		if !inJobStep {
+			return 0, false, util.NewCraneErr(util.ErrorCmdArg, "wait requires a JOBID argument when used outside a job step (CRANE_JOB_ID is not set)")
+		}
+		if currentJobId == 0 {
+			return 0, false, util.NewCraneErr(util.ErrorCmdArg, "invalid CRANE_JOB_ID '0'")
+		}
+		return currentJobId, false, nil
 	}
-	if !stepMode {
-		return util.NewCraneErr(util.ErrorCmdArg, "wait can only be used inside a job step (CRANE_JOB_ID is not set)")
+
+	parsed, parseErr := strconv.ParseUint(args[0], 10, 32)
+	if parseErr != nil || parsed == 0 {
+		return 0, false, util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("invalid job ID: %s", args[0]))
+	}
+	targetJobId := uint32(parsed)
+	waitingOnCurrentJob := envErr == nil && inJobStep && currentJobId == targetJobId
+	return targetJobId, !waitingOnCurrentJob, nil
+}
+
+func waitExecute(cmd *cobra.Command, args []string) error {
+	jobId, waitForJobTerminal, err := resolveWaitTarget(args)
+	if err != nil {
+		return err
 	}
 
 	f := GetFlags()
@@ -72,23 +94,54 @@ func waitExecute(cmd *cobra.Command, args []string) error {
 	}
 
 	interval := time.Duration(f.Wait.Interval) * time.Second
-	result, err := waitForContainerSteps(jobId, interval, waitQueryTimeout, waitArchiveRetryInterval, waitArchiveGraceTimeout)
+	result, err := waitForContainerSteps(jobId, waitForJobTerminal, interval, waitQueryTimeout, waitArchiveRetryInterval, waitArchiveGraceTimeout)
 	if err != nil {
 		return err
 	}
 	return finishWait(f, result)
 }
 
-func waitForContainerSteps(jobId uint32, interval, queryTimeout, archiveRetry, archiveGrace time.Duration) (waitResult, error) {
+func waitForContainerSteps(jobId uint32, waitForJobTerminal bool, interval, queryTimeout, archiveRetry, archiveGrace time.Duration) (waitResult, error) {
+	seenJob := false
+	missingJob := false
 	seenSteps := make(map[uint32]struct{})
 	var (
 		archiveDeadline time.Time
 		lastMissing     []uint32
 	)
 
+	archiveTimeoutErr := func() error {
+		if missingJob {
+			return util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("timed out waiting for archived status of container job %d", jobId))
+		}
+		return util.NewCraneErr(util.ErrorBackend, formatMissingWaitStepsError(jobId, lastMissing))
+	}
+
+	retryArchive := func() error {
+		now := time.Now()
+		if archiveDeadline.IsZero() {
+			archiveDeadline = now.Add(archiveGrace)
+		}
+		remaining := archiveDeadline.Sub(now)
+		if remaining <= 0 {
+			return archiveTimeoutErr()
+		}
+		sleepDuration := archiveRetry
+		if interval < sleepDuration {
+			sleepDuration = interval
+		}
+		if remaining < sleepDuration {
+			sleepDuration = remaining
+		}
+		if sleepDuration > 0 {
+			time.Sleep(sleepDuration)
+		}
+		return nil
+	}
+
 	for {
 		if !archiveDeadline.IsZero() && !time.Now().Before(archiveDeadline) {
-			return waitResult{}, util.NewCraneErr(util.ErrorBackend, formatMissingWaitStepsError(jobId, lastMissing))
+			return waitResult{}, archiveTimeoutErr()
 		}
 
 		var (
@@ -109,15 +162,25 @@ func waitForContainerSteps(jobId uint32, interval, queryTimeout, archiveRetry, a
 			ctx, cancel = context.Background(), func() {}
 		}
 
-		done, result, err := checkContainerStepsDoneContext(ctx, jobId)
+		done, result, err := checkContainerStepsDoneContext(ctx, jobId, waitForJobTerminal)
 		ctxErr := ctx.Err()
 		cancel()
 		if err != nil {
 			if !archiveDeadline.IsZero() && errors.Is(ctxErr, context.DeadlineExceeded) && !time.Now().Before(archiveDeadline) {
-				return waitResult{}, util.NewCraneErr(util.ErrorBackend, formatMissingWaitStepsError(jobId, lastMissing))
+				return waitResult{}, archiveTimeoutErr()
+			}
+			if waitForJobTerminal && seenJob && errors.Is(err, errContainerJobNotFound) {
+				missingJob = true
+				if timeoutErr := retryArchive(); timeoutErr != nil {
+					return waitResult{}, timeoutErr
+				}
+				continue
 			}
 			return waitResult{}, err
 		}
+
+		seenJob = true
+		missingJob = false
 		for _, step := range result.Steps {
 			seenSteps[step.StepId] = struct{}{}
 		}
@@ -128,23 +191,8 @@ func waitForContainerSteps(jobId uint32, interval, queryTimeout, archiveRetry, a
 				return result, nil
 			}
 			lastMissing = missing
-			now := time.Now()
-			if archiveDeadline.IsZero() {
-				archiveDeadline = now.Add(archiveGrace)
-			}
-			remaining := archiveDeadline.Sub(now)
-			if remaining <= 0 {
-				return waitResult{}, util.NewCraneErr(util.ErrorBackend, formatMissingWaitStepsError(jobId, missing))
-			}
-			sleepDuration := archiveRetry
-			if interval < sleepDuration {
-				sleepDuration = interval
-			}
-			if remaining < sleepDuration {
-				sleepDuration = remaining
-			}
-			if sleepDuration > 0 {
-				time.Sleep(sleepDuration)
+			if timeoutErr := retryArchive(); timeoutErr != nil {
+				return waitResult{}, timeoutErr
 			}
 			continue
 		}
@@ -216,10 +264,10 @@ func finishWait(f *Flags, result waitResult) error {
 }
 
 func checkContainerStepsDone(jobId uint32) (bool, waitResult, error) {
-	return checkContainerStepsDoneContext(context.Background(), jobId)
+	return checkContainerStepsDoneContext(context.Background(), jobId, false)
 }
 
-func checkContainerStepsDoneContext(ctx context.Context, jobId uint32) (bool, waitResult, error) {
+func checkContainerStepsDoneContext(ctx context.Context, jobId uint32, waitForJobTerminal bool) (bool, waitResult, error) {
 	job, err := getContainerJobContext(ctx, jobId, true)
 	if err != nil {
 		return false, waitResult{}, err
@@ -239,11 +287,7 @@ func checkContainerStepsDoneContext(ctx context.Context, jobId uint32) (bool, wa
 		containerSteps = append(containerSteps, step)
 	}
 
-	if len(containerSteps) == 0 {
-		return true, result, nil
-	}
-
-	allDone := true
+	allDone := !waitForJobTerminal || isTerminalStatus(job.Status)
 	for _, step := range containerSteps {
 		result.Steps = append(result.Steps, waitStepStatus{
 			StepId:   step.StepId,
@@ -264,13 +308,14 @@ func checkContainerStepsDoneContext(ctx context.Context, jobId uint32) (bool, wa
 
 func isTerminalStatus(status protos.JobStatus) bool {
 	switch status {
-	case protos.JobStatus_Pending,
-		protos.JobStatus_Running,
-		protos.JobStatus_Configuring,
-		protos.JobStatus_Starting,
-		protos.JobStatus_Completing:
-		return false
-	default:
+	case protos.JobStatus_Completed,
+		protos.JobStatus_Failed,
+		protos.JobStatus_Cancelled,
+		protos.JobStatus_ExceedTimeLimit,
+		protos.JobStatus_OutOfMemory,
+		protos.JobStatus_Deadline:
 		return true
+	default:
+		return false
 	}
 }

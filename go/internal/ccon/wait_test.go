@@ -25,6 +25,7 @@ import (
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/testutil"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -66,15 +67,24 @@ func (c *waitQuerySequenceClient) QueryJobsInfo(ctx context.Context, request *pr
 }
 
 func makeWaitJobReply(jobID uint32, steps ...*protos.StepInfo) *protos.QueryJobsInfoReply {
+	return makeWaitJobReplyWithStatus(jobID, protos.JobStatus_Running, steps...)
+}
+
+func makeWaitJobReplyWithStatus(jobID uint32, jobStatus protos.JobStatus, steps ...*protos.StepInfo) *protos.QueryJobsInfoReply {
 	return &protos.QueryJobsInfoReply{
 		Ok: true,
 		JobInfoList: []*protos.JobInfo{{
 			JobId:           jobID,
 			Type:            protos.JobType_Container,
+			Status:          jobStatus,
 			QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
 			StepInfoList:    steps,
 		}},
 	}
+}
+
+func makeEmptyWaitJobReply() *protos.QueryJobsInfoReply {
+	return &protos.QueryJobsInfoReply{Ok: true}
 }
 
 func makeContainerStepInfo(jobID, stepID uint32, status protos.JobStatus, exitCode uint32) *protos.StepInfo {
@@ -86,6 +96,90 @@ func makeContainerStepInfo(jobID, stepID uint32, status protos.JobStatus, exitCo
 		Status:          status,
 		ExitCode:        exitCode,
 		QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+	}
+}
+
+func unsetEnvForTest(t *testing.T, key string) {
+	t.Helper()
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatalf("unset %s: %v", key, err)
+	}
+}
+
+func TestResolveWaitTarget(t *testing.T) {
+	t.Run("no args inside job targets current job without waiting on parent terminal status", func(t *testing.T) {
+		t.Setenv("CRANE_JOB_ID", "42")
+		jobID, waitForJob, err := resolveWaitTarget(nil)
+		if err != nil || jobID != 42 || waitForJob {
+			t.Fatalf("resolveWaitTarget(nil) = (%d, %v, %v), want (42, false, nil)", jobID, waitForJob, err)
+		}
+	})
+
+	t.Run("explicit JOBID matching current CRANE_JOB_ID avoids self-deadlock", func(t *testing.T) {
+		t.Setenv("CRANE_JOB_ID", "42")
+		jobID, waitForJob, err := resolveWaitTarget([]string{"42"})
+		if err != nil || jobID != 42 || waitForJob {
+			t.Fatalf("resolveWaitTarget([42]) = (%d, %v, %v), want (42, false, nil)", jobID, waitForJob, err)
+		}
+	})
+
+	t.Run("explicit JOBID different from CRANE_JOB_ID waits for external job terminal status", func(t *testing.T) {
+		t.Setenv("CRANE_JOB_ID", "42")
+		jobID, waitForJob, err := resolveWaitTarget([]string{"99"})
+		if err != nil || jobID != 99 || !waitForJob {
+			t.Fatalf("resolveWaitTarget([99]) = (%d, %v, %v), want (99, true, nil)", jobID, waitForJob, err)
+		}
+	})
+
+	t.Run("explicit JOBID outside job waits for external job terminal status", func(t *testing.T) {
+		unsetEnvForTest(t, "CRANE_JOB_ID")
+		jobID, waitForJob, err := resolveWaitTarget([]string{"77"})
+		if err != nil || jobID != 77 || !waitForJob {
+			t.Fatalf("resolveWaitTarget([77]) = (%d, %v, %v), want (77, true, nil)", jobID, waitForJob, err)
+		}
+	})
+
+	t.Run("explicit JOBID succeeds even if CRANE_JOB_ID is invalid", func(t *testing.T) {
+		t.Setenv("CRANE_JOB_ID", "bogus")
+		jobID, waitForJob, err := resolveWaitTarget([]string{"77"})
+		if err != nil || jobID != 77 || !waitForJob {
+			t.Fatalf("resolveWaitTarget([77]) = (%d, %v, %v), want (77, true, nil)", jobID, waitForJob, err)
+		}
+	})
+
+	t.Run("no args outside job fails with ErrorCmdArg", func(t *testing.T) {
+		unsetEnvForTest(t, "CRANE_JOB_ID")
+		_, _, err := resolveWaitTarget(nil)
+		var craneErr *util.CraneError
+		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorCmdArg || !strings.Contains(err.Error(), "CRANE_JOB_ID is not set") {
+			t.Fatalf("err = %v, want ErrorCmdArg mentioning CRANE_JOB_ID is not set", err)
+		}
+	})
+
+	for _, badEnv := range []string{"", "0", "bogus"} {
+		t.Run("no args rejects invalid CRANE_JOB_ID="+badEnv, func(t *testing.T) {
+			t.Setenv("CRANE_JOB_ID", badEnv)
+			_, _, err := resolveWaitTarget(nil)
+			var craneErr *util.CraneError
+			if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorCmdArg || !strings.Contains(err.Error(), "invalid CRANE_JOB_ID") {
+				t.Fatalf("err = %v, want ErrorCmdArg mentioning invalid CRANE_JOB_ID", err)
+			}
+			if strings.Count(err.Error(), "invalid CRANE_JOB_ID") != 1 {
+				t.Fatalf("err = %q, expected single invalid CRANE_JOB_ID prefix", err.Error())
+			}
+		})
+	}
+
+	for _, badArgs := range [][]string{{"0"}, {"abc"}, {"42.1"}, {"42", "43"}} {
+		t.Run("rejects invalid args "+strings.Join(badArgs, " "), func(t *testing.T) {
+			unsetEnvForTest(t, "CRANE_JOB_ID")
+			_, _, err := resolveWaitTarget(badArgs)
+			var craneErr *util.CraneError
+			if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorCmdArg {
+				t.Fatalf("resolveWaitTarget(%v) err = %v, want ErrorCmdArg", badArgs, err)
+			}
+		})
 	}
 }
 
@@ -162,7 +256,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		}
 		stub = client
 
-		result, err := waitForContainerSteps(42, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
+		result, err := waitForContainerSteps(42, false, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
 		if err != nil {
 			t.Fatalf("waitForContainerSteps error: %v", err)
 		}
@@ -194,7 +288,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		}
 		stub = client
 
-		_, err := waitForContainerSteps(42, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
+		_, err := waitForContainerSteps(42, false, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
 		var craneErr *util.CraneError
 		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
 			t.Fatalf("err = %v, want *util.CraneError(ErrorBackend)", err)
@@ -225,7 +319,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		}
 		stub = client
 
-		_, err := waitForContainerSteps(42, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
+		_, err := waitForContainerSteps(42, false, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
 		var craneErr *util.CraneError
 		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
 			t.Fatalf("err = %v, want *util.CraneError(ErrorBackend)", err)
@@ -250,7 +344,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		stub = client
 
 		start := time.Now()
-		_, err := waitForContainerSteps(42, 5*time.Millisecond, 5*time.Second, 5*time.Millisecond, 40*time.Millisecond)
+		_, err := waitForContainerSteps(42, false, 5*time.Millisecond, 5*time.Second, 5*time.Millisecond, 40*time.Millisecond)
 		elapsed := time.Since(start)
 
 		var craneErr *util.CraneError
@@ -276,7 +370,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		stub = client
 
 		start := time.Now()
-		_, err := waitForContainerSteps(42, 5*time.Millisecond, 30*time.Millisecond, 5*time.Millisecond, 200*time.Millisecond)
+		_, err := waitForContainerSteps(42, false, 5*time.Millisecond, 30*time.Millisecond, 5*time.Millisecond, 200*time.Millisecond)
 		elapsed := time.Since(start)
 
 		var craneErr *util.CraneError
@@ -289,15 +383,133 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 	})
 }
 
+func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
+	t.Run("waits across Pending, Suspended, Running, and transient job archival gap", func(t *testing.T) {
+		oldStub, oldFlags := stub, flags
+		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
+		flags = &Flags{}
+
+		client := &waitQuerySequenceClient{
+			replies: []*protos.QueryJobsInfoReply{
+				makeWaitJobReplyWithStatus(55, protos.JobStatus_Pending),
+				makeWaitJobReplyWithStatus(55, protos.JobStatus_Suspended,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Suspended, 0),
+				),
+				makeWaitJobReplyWithStatus(55, protos.JobStatus_Running,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Running, 0),
+				),
+				// Simulate job leaving RAM before ProcessFinalJobs_ commits has_job_info=true.
+				makeEmptyWaitJobReply(),
+				makeWaitJobReplyWithStatus(55, protos.JobStatus_Failed,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Failed, 9),
+				),
+			},
+		}
+		stub = client
+
+		result, err := waitForContainerSteps(55, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
+		if err != nil {
+			t.Fatalf("waitForContainerSteps error: %v", err)
+		}
+		if len(client.requests) != 5 {
+			t.Fatalf("query count = %d, want 5", len(client.requests))
+		}
+		want := waitResult{
+			JobId: 55,
+			Steps: []waitStepStatus{
+				{StepId: 1, Status: "Failed", ExitCode: 9},
+			},
+		}
+		if !reflect.DeepEqual(result, want) {
+			t.Fatalf("result = %+v, want %+v", result, want)
+		}
+	})
+
+	t.Run("fails immediately when external job was never found", func(t *testing.T) {
+		oldStub, oldFlags := stub, flags
+		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
+		flags = &Flags{}
+
+		client := &waitQuerySequenceClient{
+			replies: []*protos.QueryJobsInfoReply{makeEmptyWaitJobReply()},
+		}
+		stub = client
+
+		_, err := waitForContainerSteps(999, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
+		var craneErr *util.CraneError
+		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend || !strings.Contains(err.Error(), "container job 999 not found") {
+			t.Fatalf("err = %v, want ErrorBackend container job 999 not found", err)
+		}
+		if len(client.requests) != 1 {
+			t.Fatalf("query count = %d, want 1 (no archival retry when job was never observed)", len(client.requests))
+		}
+	})
+
+	t.Run("returns backend timeout error when observed external job stays missing during archival", func(t *testing.T) {
+		oldStub, oldFlags := stub, flags
+		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
+		flags = &Flags{}
+
+		client := &waitQuerySequenceClient{
+			replies: []*protos.QueryJobsInfoReply{
+				makeWaitJobReplyWithStatus(55, protos.JobStatus_Running,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Running, 0),
+				),
+				makeEmptyWaitJobReply(),
+			},
+		}
+		stub = client
+
+		_, err := waitForContainerSteps(55, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
+		var craneErr *util.CraneError
+		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend || !strings.Contains(err.Error(), "container job 55") {
+			t.Fatalf("err = %v, want ErrorBackend mentioning container job 55", err)
+		}
+	})
+
+	t.Run("cancels stalled job archival retry at grace deadline and reports container job ID", func(t *testing.T) {
+		oldStub, oldFlags := stub, flags
+		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
+		flags = &Flags{}
+
+		client := &waitQuerySequenceClient{
+			replies: []*protos.QueryJobsInfoReply{
+				makeWaitJobReplyWithStatus(55, protos.JobStatus_Running,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Running, 0),
+				),
+				makeEmptyWaitJobReply(),
+			},
+			blockAt: 3,
+		}
+		stub = client
+
+		start := time.Now()
+		_, err := waitForContainerSteps(55, true, 5*time.Millisecond, 5*time.Second, 5*time.Millisecond, 40*time.Millisecond)
+		elapsed := time.Since(start)
+
+		var craneErr *util.CraneError
+		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend || !strings.Contains(err.Error(), "container job 55") {
+			t.Fatalf("err = %v, want ErrorBackend mentioning container job 55", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("stalled job archival retry took %v, expected cancellation near 40ms grace deadline", elapsed)
+		}
+	})
+}
+
 func TestWaitExecutePrintsStatusesAndExitCodesAndExitsZero(t *testing.T) {
-	setupJob := func(t *testing.T, steps ...*protos.StepInfo) {
+	setupJob := func(t *testing.T, jobID uint32, craneJobIDEnv string, jobStatus protos.JobStatus, steps ...*protos.StepInfo) {
 		t.Helper()
 		oldStub, oldFlags := stub, flags
 		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
 		flags = &Flags{Wait: WaitFlags{Interval: minWaitIntervalSeconds}}
-		t.Setenv("CRANE_JOB_ID", "42")
+		if craneJobIDEnv == "" {
+			unsetEnvForTest(t, "CRANE_JOB_ID")
+		} else {
+			t.Setenv("CRANE_JOB_ID", craneJobIDEnv)
+		}
 		stub = &waitQuerySequenceClient{
-			replies: []*protos.QueryJobsInfoReply{makeWaitJobReply(42, steps...)},
+			replies: []*protos.QueryJobsInfoReply{makeWaitJobReplyWithStatus(jobID, jobStatus, steps...)},
 		}
 	}
 
@@ -309,7 +521,7 @@ func TestWaitExecutePrintsStatusesAndExitCodesAndExitsZero(t *testing.T) {
 	}
 
 	t.Run("text mode prints table with status and exit code", func(t *testing.T) {
-		setupJob(t, sampleSteps...)
+		setupJob(t, 42, "42", protos.JobStatus_Running, sampleSteps...)
 		out, err := testutil.CaptureStdout(t, func() error {
 			return waitExecute(&cobra.Command{}, nil)
 		})
@@ -338,7 +550,7 @@ func TestWaitExecutePrintsStatusesAndExitCodesAndExitsZero(t *testing.T) {
 	})
 
 	t.Run("json mode includes step status strings and explicit exit_code", func(t *testing.T) {
-		setupJob(t, sampleSteps...)
+		setupJob(t, 42, "42", protos.JobStatus_Running, sampleSteps...)
 		flags.Global.Json = true
 		out, err := testutil.CaptureStdout(t, func() error {
 			return waitExecute(&cobra.Command{}, nil)
@@ -376,8 +588,27 @@ func TestWaitExecutePrintsStatusesAndExitCodesAndExitsZero(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit JOBID works outside job without CRANE_JOB_ID", func(t *testing.T) {
+		setupJob(t, 88, "", protos.JobStatus_Failed,
+			makeContainerStepInfo(88, 1, protos.JobStatus_Failed, 13),
+		)
+		out, err := testutil.CaptureStdout(t, func() error {
+			return waitExecute(&cobra.Command{}, []string{"88"})
+		})
+		if err != nil {
+			t.Fatalf("waitExecute(88) returned error: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 lines (header + 1 step), got %d:\n%s", len(lines), out)
+		}
+		if got := strings.Fields(lines[1]); !reflect.DeepEqual(got, []string{"88.1", "FAILED", "13:0"}) {
+			t.Fatalf("row 1 = %v, want [88.1 FAILED 13:0]", got)
+		}
+	})
+
 	t.Run("text mode with no container steps prints summary line", func(t *testing.T) {
-		setupJob(t)
+		setupJob(t, 42, "42", protos.JobStatus_Running)
 		out, err := testutil.CaptureStdout(t, func() error {
 			return waitExecute(&cobra.Command{}, nil)
 		})

@@ -108,8 +108,8 @@ var (
 	}
 
 	WaitCmd = &cobra.Command{
-		Use:              "wait [flags]",
-		Short:            "Wait for all container steps in the current job to finish",
+		Use:              "wait [flags] [JOBID]",
+		Short:            "Wait for container steps in a job (defaults to current job) to finish",
 		PersistentPreRun: initConfigAndStub,
 		RunE:             waitExecute,
 	}
