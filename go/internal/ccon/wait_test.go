@@ -384,7 +384,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 }
 
 func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
-	t.Run("waits across Pending, Suspended, Running, and transient job archival gap", func(t *testing.T) {
+	t.Run("waits across Pending, Suspended, Running (even when current steps are terminal), and transient job archival gap", func(t *testing.T) {
 		oldStub, oldFlags := stub, flags
 		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
 		flags = &Flags{}
@@ -398,10 +398,16 @@ func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
 				makeWaitJobReplyWithStatus(55, protos.JobStatus_Running,
 					makeContainerStepInfo(55, 1, protos.JobStatus_Running, 0),
 				),
+				// Parent job is still Running even though all currently observed
+				// container steps are terminal; external wait must keep waiting.
+				makeWaitJobReplyWithStatus(55, protos.JobStatus_Running,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Completed, 0),
+				),
 				// Simulate job leaving RAM before ProcessFinalJobs_ commits has_job_info=true.
 				makeEmptyWaitJobReply(),
 				makeWaitJobReplyWithStatus(55, protos.JobStatus_Failed,
-					makeContainerStepInfo(55, 1, protos.JobStatus_Failed, 9),
+					makeContainerStepInfo(55, 1, protos.JobStatus_Completed, 0),
+					makeContainerStepInfo(55, 2, protos.JobStatus_Failed, 9),
 				),
 			},
 		}
@@ -411,13 +417,14 @@ func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("waitForContainerSteps error: %v", err)
 		}
-		if len(client.requests) != 5 {
-			t.Fatalf("query count = %d, want 5", len(client.requests))
+		if len(client.requests) != 6 {
+			t.Fatalf("query count = %d, want 6", len(client.requests))
 		}
 		want := waitResult{
 			JobId: 55,
 			Steps: []waitStepStatus{
-				{StepId: 1, Status: "Failed", ExitCode: 9},
+				{StepId: 1, Status: "Completed", ExitCode: 0},
+				{StepId: 2, Status: "Failed", ExitCode: 9},
 			},
 		}
 		if !reflect.DeepEqual(result, want) {
