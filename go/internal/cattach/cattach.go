@@ -769,9 +769,13 @@ writing:
 			for {
 				select {
 				case msg := <-m.chanErrOutputFromRemote:
-					writer.Write(msg)
+					if _, err := writer.Write(msg); err != nil {
+						return
+					}
 				default:
-					writer.Flush()
+					if err := writer.Flush(); err != nil {
+						log.Debugf("Failed to flush stderr on exit: %v", err)
+					}
 					return
 				}
 			}

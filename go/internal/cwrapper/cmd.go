@@ -61,7 +61,9 @@ func ParseCmdArgs() {
 		rootCmd.AddGroup(wrapper.Group())
 		rootCmd.AddCommand(wrapper.SubCommands()...)
 		if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") && wrapper.HasCommand(os.Args[1]) {
-			wrapper.Preprocess()
+			if err := wrapper.Preprocess(); err != nil {
+				exitWithCommandError(os.Args[1], err)
+			}
 		}
 	}
 

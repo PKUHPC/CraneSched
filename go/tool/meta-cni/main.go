@@ -26,7 +26,7 @@ are driven by GRES annotations to support dynamic multi-NIC scenarios.
 )
 
 func main() {
-	skel.PluginMainFuncsWithError(
+	skel.PluginMainFuncs(
 		skel.CNIFuncs{
 			Add:    cmdAdd,
 			Check:  cmdCheck,

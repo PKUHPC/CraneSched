@@ -42,7 +42,10 @@ type CconJsonSchema struct {
 func outputJson(action string, message string, flags any, data any) {
 	// Workaround: convert protobuf message to map[string]any
 	if msg, ok := data.(protoreflect.ProtoMessage); ok {
-		json.Unmarshal([]byte(util.FmtJson.FormatReply(msg)), &data)
+		var converted any
+		if err := json.Unmarshal([]byte(util.FmtJson.FormatReply(msg)), &converted); err == nil {
+			data = converted
+		}
 	}
 	output := CconJsonSchema{
 		Action:  action,

@@ -379,7 +379,9 @@ func (o *options) selectIDs() error {
 		// In 26.05.4 -s reads the signed decimal prefix, including zero
 		// for text such as "batch". Displayed step names are independent.
 		var index int64
-		fmt.Sscanf(step, "%d", &index)
+		if _, err := fmt.Sscanf(step, "%d", &index); err != nil {
+			index = 0
+		}
 		if int32(index) < 0 {
 			return fmt.Errorf("squeue: error: Invalid job_step id: %s", v)
 		}

@@ -278,7 +278,9 @@ CallocStateMachineLoop:
 				}
 
 				cancelRequestChannel <- true
-				<-terminalExitChannel
+				if err := <-terminalExitChannel; err != nil {
+					log.Debugf("Terminal exited with error during cancellation: %v", err)
+				}
 				if cforedReply != nil && cforedReply.Type == protos.StreamCallocReply_JOB_COMPLETION_ACK_REPLY {
 					break CallocStateMachineLoop
 				}

@@ -528,18 +528,6 @@ func (keeper *SupervisorChannelKeeper) getStepDoneChannel(taskId uint32, stepId 
 	return nil
 }
 
-func (keeper *SupervisorChannelKeeper) getRemoteHistory(jobId uint32, stepId uint32) []*protos.StreamStepIORequest {
-	keeper.stepIORequestChannelMtx.Lock()
-	defer keeper.stepIORequestChannelMtx.Unlock()
-
-	taskIOBuffer, exist := keeper.taskIOBufferMap[StepIdentifier{JobId: jobId, StepId: stepId}]
-	if exist {
-		return taskIOBuffer.GetHistory()
-	}
-
-	return []*protos.StreamStepIORequest{}
-}
-
 // forwardRemoteIoToFront forwards TASK_OUTPUT / TASK_EXIT_STATUS from Supervisor to all
 // connected front-end clients (crun and cattach) and pushes to the history buffer so that
 // late-joining cattach clients can replay the output.
@@ -761,7 +749,7 @@ CforedSupervisorStateMachineLoop:
 						case io.EOF:
 							fallthrough
 						default:
-							log.Errorf("[Supervisor->Cfored][Step #%d.%d] Superviso on Craned %s unexpected down",
+							log.Errorf("[Supervisor->Cfored][Step #%d.%d] Supervisor on Craned %s unexpected down",
 								jobId, stepId, cranedId)
 							gSupervisorChanKeeper.SupervisorCrashAndRemoveAllChannel(jobId, stepId, cranedId)
 							state = SupervisorUnReg
@@ -930,7 +918,7 @@ func (cforedServer *GrpcCforedServer) QueryStepFromPort(ctx context.Context,
 
 	pid, err := util.GetPidFromPort(uint16(request.Port))
 	if err != nil {
-		return &protos.QueryStepFromPortReply{Ok: false}, nil
+		return &protos.QueryStepFromPortReply{Ok: false}, nil //nolint:nilerr // Lookup miss reports Ok=false in reply.
 	}
 
 	for {
@@ -947,7 +935,7 @@ func (cforedServer *GrpcCforedServer) QueryStepFromPort(ctx context.Context,
 
 		pid, err = util.GetParentProcessID(pid)
 		if err != nil || pid == 1 {
-			return &protos.QueryStepFromPortReply{Ok: false}, nil
+			return &protos.QueryStepFromPortReply{Ok: false}, nil //nolint:nilerr // Lookup miss reports Ok=false in reply.
 		}
 	}
 }
