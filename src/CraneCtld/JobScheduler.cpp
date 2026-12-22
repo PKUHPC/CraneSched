@@ -2534,7 +2534,14 @@ void JobScheduler::ScheduleThread_() {
         for (auto& job : jobs_failed) {
           job->SetStatus(crane::grpc::Failed);
           job->SetExitCode(ExitCode::EC_CGROUP_ERR);
-          job->SetEndTime(absl::Now());
+          const absl::Time end_time = absl::Now();
+          if (job->IsArrayChild()) {
+            // Allocation failed before the child ever started; keep start_time
+            // unset in EmbeddedDB so recovery replay does not treat the
+            // pre-RPC scheduling timestamp as a parent start.
+            job->SetStartTimeByUnixSecond(0);
+          }
+          job->SetEndTime(end_time);
           if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
             auto parents = m_array_manager_->OnChildTerminal(
                 job.get(), failed_job_raw_ptrs);
@@ -9139,6 +9146,14 @@ JobScheduler::PersistAndTransferJobsToMongodb_(
                           std::chrono::steady_clock::now() - persist_begin)
                           .count();
   if (!result.ok) return result;
+
+  for (JobInCtld* job : job_vec) {
+    if (job->IsArrayChild() && job->Status() == crane::grpc::Failed &&
+        job->StartTimeInUnixSecond() == 0 &&
+        job->EndTime() > absl::UnixEpoch()) {
+      job->SetStartTime(job->EndTime());
+    }
+  }
 
   auto mongo_insert_begin = std::chrono::steady_clock::now();
   if (!g_db_client->InsertJobs(jobs)) {
