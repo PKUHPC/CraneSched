@@ -21,6 +21,7 @@ type QueryService struct {
 	config         *config.Config
 	hostConfigPath string
 	craneConfig    *util.Config
+	newCtldClient  func(*util.Config) (protos.CraneCtldClient, func() error)
 }
 
 func NewQueryService(cfg *config.Config) *QueryService {
@@ -129,7 +130,16 @@ func (s *QueryService) getJobInformation(ctx context.Context, jobIds []uint32) (
 		return nil, fmt.Errorf("crane config not initialized")
 	}
 
-	ctldClient := util.GetStubToCtldByConfig(s.craneConfig)
+	newClient := s.newCtldClient
+	if newClient == nil {
+		newClient = util.GetClosableStubToCtldByConfig
+	}
+	ctldClient, closeClient := newClient(s.craneConfig)
+	if closeClient != nil {
+		defer func() {
+			_ = closeClient()
+		}()
+	}
 	return getJobInformationWithClient(ctx, ctldClient, jobIds)
 }
 
