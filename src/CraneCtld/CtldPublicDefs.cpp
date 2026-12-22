@@ -2378,11 +2378,7 @@ bool JobInCtld::IsArrayParentStarted() const {
 }
 
 void JobInCtld::SetArrayParentStarted(bool started) {
-  if (started) {
-    runtime_attr.set_array_parent_started(true);
-  } else {
-    runtime_attr.clear_array_parent_started();
-  }
+  runtime_attr.set_array_parent_started(started);
 }
 
 void JobInCtld::SetArrayTaskIdentity(job_id_t val, array_task_id_t task_id) {
@@ -2531,6 +2527,9 @@ void JobInCtld::SetMemoryPerCpu(uint64_t bytes, uint64_t partition_max) {
 void JobInCtld::SetFieldsByJobToCtld(crane::grpc::JobToCtld const& val) {
   job_to_ctld = val;
   runtime_attr.set_max_step_wait_status(0);
+  if (val.has_array_spec()) {
+    runtime_attr.set_array_parent_started(false);
+  }
 
   partition_id = (val.partition_name().empty()) ? g_config.DefaultPartition
                                                 : val.partition_name();

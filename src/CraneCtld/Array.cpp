@@ -262,8 +262,10 @@ bool ArrayMeta::RecordRecoveredParentStart(absl::Time start_time) {
     return false;
   }
   absl::Time effective_start = start_time;
-  if (!parent_start_event_triggered_ &&
-      parent_job_->ArrayMaterializationComplete() &&
+  const bool is_legacy_materialized_checkpoint =
+      !parent_job_->RuntimeAttr().has_array_parent_started() &&
+      parent_job_->ArrayMaterializationComplete();
+  if (!parent_start_event_triggered_ && is_legacy_materialized_checkpoint &&
       parent_job_->StartTime() > absl::UnixEpoch() &&
       parent_job_->StartTime() < effective_start) {
     effective_start = parent_job_->StartTime();
@@ -466,10 +468,12 @@ void ArrayManager::RegisterParent(JobInCtld* parent) {
     meta->terminal_status_override_ =
         std::pair{parent->Status(), parent->ExitCode()};
     meta->parent_start_event_triggered_ = true;
+    meta->parent_start_persisted_ = true;
     parent->SetArrayParentStarted(true);
   } else if (parent->IsArrayParentStarted()) {
     if (parent->StartTime() > absl::UnixEpoch()) {
       meta->parent_start_event_triggered_ = true;
+      meta->parent_start_persisted_ = true;
     } else {
       parent->SetArrayParentStarted(false);
     }
@@ -510,6 +514,9 @@ CraneExpected<void> ArrayManager::BindRecoveredRunningChildrenForParent(
       CRANE_ERROR("Failed to persist recovered array parent #{} runtime attr.",
                   array_job_id);
       return std::unexpected(CraneErrCode::ERR_DB_INSERT_FAILED);
+    }
+    if (meta->Parent().IsArrayParentStarted()) {
+      meta->SetParentStartPersisted(true);
     }
   }
   return {};
@@ -552,6 +559,9 @@ CraneExpected<void> ArrayManager::TrackRecoveredTerminalChild(
       CRANE_ERROR("Failed to persist recovered array parent #{} runtime attr.",
                   array_job_id);
       return std::unexpected(CraneErrCode::ERR_DB_INSERT_FAILED);
+    }
+    if (meta->Parent().IsArrayParentStarted()) {
+      meta->SetParentStartPersisted(true);
     }
   }
   return {};
@@ -607,6 +617,9 @@ CraneExpected<void> ArrayManager::AdmitChildNoLock_(ArrayMeta& meta,
     return std::unexpected(CraneErrCode::ERR_DB_INSERT_FAILED);
   }
 
+  if (mark_materialization_complete && parent.IsArrayParentStarted()) {
+    meta.SetParentStartPersisted(true);
+  }
   meta.TrackMaterialized(&child);
   return {};
 }
@@ -812,15 +825,18 @@ bool ArrayManager::OnChildStarted(JobInCtld* child) {
   }
   auto* meta = FindMeta_(child->ArrayJobId().value());
   if (meta == nullptr || meta->ParentPtr() == nullptr) return false;
-  if (!meta->MarkParentStarted(child->StartTime())) return false;
-  if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+  const bool triggered = meta->MarkParentStarted(child->StartTime());
+  if (!triggered && meta->ParentStartPersisted()) return false;
+  if (g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
           0, meta->Parent().JobDbId(), meta->Parent().RuntimeAttr())) {
+    meta->SetParentStartPersisted(true);
+  } else {
     CRANE_WARN(
         "Failed to persist array parent #{} start time after child #{} "
         "started.",
         meta->Parent().JobId(), child->JobId());
   }
-  return true;
+  return triggered;
 }
 
 // ----------------------------------------------------------------------------

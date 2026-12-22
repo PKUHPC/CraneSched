@@ -96,6 +96,10 @@ class ArrayMeta {
   void OnChildTerminal(job_id_t child_job_id);
   // Returns true if the parent start event is triggered by this call.
   bool MarkParentStarted(absl::Time start_time);
+  bool ParentStartPersisted() const { return parent_start_persisted_; }
+  void SetParentStartPersisted(bool persisted) {
+    parent_start_persisted_ = persisted;
+  }
   // Returns true if parent runtime_attr changed and should be persisted.
   bool RecordRecoveredParentStart(absl::Time start_time);
   void RecordTerminalResult(crane::grpc::JobStatus status, uint32_t exit_code);
@@ -114,6 +118,7 @@ class ArrayMeta {
   absl::flat_hash_map<array_task_id_t, job_id_t> child_job_id_by_task_id_;
   absl::flat_hash_set<job_id_t> unfinished_child_job_ids_;
   bool parent_start_event_triggered_{false};
+  bool parent_start_persisted_{false};
   std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
       terminal_status_override_;
 };

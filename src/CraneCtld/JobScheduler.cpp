@@ -2535,9 +2535,6 @@ void JobScheduler::ScheduleThread_() {
           job->SetStatus(crane::grpc::Failed);
           job->SetExitCode(ExitCode::EC_CGROUP_ERR);
           job->SetEndTime(absl::Now());
-          job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER,
-                                       job->EndTime());
-          job->TriggerTerminalDependencyEvents(job->EndTime());
           if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
             auto parents = m_array_manager_->OnChildTerminal(
                 job.get(), failed_job_raw_ptrs);
@@ -2554,6 +2551,11 @@ void JobScheduler::ScheduleThread_() {
             std::make_move_iterator(failed_final_array_parents.begin()),
             std::make_move_iterator(failed_final_array_parents.end()));
         ProcessFinalJobs_(failed_job_raw_ptrs);
+        for (auto& job : jobs_failed) {
+          job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER,
+                                       job->EndTime());
+          job->TriggerTerminalDependencyEvents(job->EndTime());
+        }
 
         // No daemon/primary step will report completion for these jobs. Close
         // the existing frontend cancellation handshake and release its tracking
