@@ -31,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -189,10 +190,31 @@ func GetUnixSocket(path string, mode fs.FileMode) (net.Listener, error) {
 	return socket, nil
 }
 
+func newCtldTLSClientConn(serverAddr string, tlsConfig *tls.Config, extraOpts ...grpc.DialOption) (*grpc.ClientConn, error) {
+	opts := []grpc.DialOption{
+		grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)),
+		grpc.WithKeepaliveParams(ClientKeepAliveParams),
+		grpc.WithConnectParams(ClientConnectParams),
+		grpc.WithIdleTimeout(time.Duration(math.MaxInt64)),
+	}
+	opts = append(opts, extraOpts...)
+	return grpc.NewClient(serverAddr, opts...)
+}
+
 // TODO: Refactor this to return ErrCodes instead of exiting.
 func GetStubToCtldByConfig(config *Config) protos.CraneCtldClient {
+	stub, _ := GetClosableStubToCtldByConfig(config)
+	return stub
+}
+
+// GetClosableStubToCtldByConfig returns a CraneCtldClient together with a close
+// function that disposes of the active transport, including any replacement
+// connection installed by RefreshCertInterceptor.
+// TODO: Refactor this to return ErrCodes instead of exiting.
+func GetClosableStubToCtldByConfig(config *Config) (protos.CraneCtldClient, func() error) {
 	var serverAddr string
 	var stub protos.CraneCtldClient
+	var closeFn func() error
 
 	if config.TlsConfig.Enabled {
 		serverAddr = fmt.Sprintf("%s:%s", config.ControlMachineConnectAddr(), config.CraneCtldListenPort)
@@ -217,7 +239,7 @@ func GetStubToCtldByConfig(config *Config) protos.CraneCtldClient {
 			if err != nil {
 				return nil, err
 			}
-			return grpc.NewClient(serverAddr, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
+			return newCtldTLSClientConn(serverAddr, tlsConfig)
 		}
 
 		tlsConfig, err := UpdateTLSConfig(config)
@@ -225,19 +247,18 @@ func GetStubToCtldByConfig(config *Config) protos.CraneCtldClient {
 			log.Fatalf("Failed to load user certificate: %v", err)
 		}
 
-		conn, err := grpc.NewClient(serverAddr,
-			grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)),
-			grpc.WithUnaryInterceptor(RefreshCertInterceptor(refreshCertificateFunc, updateConnFunc)),
-			grpc.WithKeepaliveParams(ClientKeepAliveParams),
-			grpc.WithConnectParams(ClientConnectParams),
-			grpc.WithIdleTimeout(time.Duration(math.MaxInt64)),
+		state := &refreshConnState{}
+		conn, err := newCtldTLSClientConn(serverAddr, tlsConfig,
+			grpc.WithUnaryInterceptor(newRefreshCertInterceptor(state, refreshCertificateFunc, updateConnFunc)),
 		)
 		if err != nil {
 			log.Errorln("Cannot connect to CraneCtld: " + err.Error())
 			os.Exit(ErrorBackend)
 		}
+		state.setInitialConn(conn)
 
 		stub = protos.NewCraneCtldClient(conn)
+		closeFn = state.close
 	} else {
 		serverAddr = fmt.Sprintf("%s:%s", config.ControlMachineConnectAddr(), config.CraneCtldListenPort)
 
@@ -253,9 +274,10 @@ func GetStubToCtldByConfig(config *Config) protos.CraneCtldClient {
 		}
 
 		stub = protos.NewCraneCtldClient(conn)
+		closeFn = conn.Close
 	}
 
-	return stub
+	return stub, closeFn
 }
 
 func GetStubToCtldForInternalByConfig(config *Config) (*grpc.ClientConn, protos.CraneCtldForInternalClient) {
@@ -405,7 +427,254 @@ func GrpcErrorPrintf(err error, format string, a ...any) {
 	}
 }
 
-func RefreshCertInterceptor(refreshCertificateFunc func(context.Context) error, updateConnFunc func(context.Context) (*grpc.ClientConn, error)) grpc.UnaryClientInterceptor {
+type managedConn struct {
+	conn     *grpc.ClientConn
+	gen      uint64
+	inFlight int
+	retired  bool
+}
+
+type refreshAttempt struct {
+	done      chan struct{}
+	targetGen uint64
+	err       error
+	handOff   bool
+}
+
+type refreshConnState struct {
+	mu      sync.Mutex
+	active  *managedConn
+	refresh *refreshAttempt
+	closed  bool
+}
+
+func clientConnClosingError() error {
+	return grpcstatus.Error(grpccodes.Canceled, "grpc: the client connection is closing")
+}
+
+func (s *refreshConnState) setInitialConn(conn *grpc.ClientConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == nil {
+		s.active = &managedConn{conn: conn}
+	}
+}
+
+func (s *refreshConnState) close() error {
+	var toClose *grpc.ClientConn
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	if s.active != nil {
+		s.active.retired = true
+		if s.active.inFlight == 0 {
+			toClose = s.active.conn
+			s.active.conn = nil
+		}
+	}
+	s.mu.Unlock()
+	if toClose != nil {
+		return toClose.Close()
+	}
+	return nil
+}
+
+func (s *refreshConnState) acquire(defaultConn *grpc.ClientConn) (*managedConn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, clientConnClosingError()
+	}
+	if s.active == nil {
+		s.active = &managedConn{conn: defaultConn}
+	}
+	s.active.inFlight++
+	return s.active, nil
+}
+
+func (s *refreshConnState) release(entry *managedConn) {
+	if entry == nil {
+		return
+	}
+	var toClose *grpc.ClientConn
+	s.mu.Lock()
+	entry.inFlight--
+	if entry.retired && entry.inFlight == 0 {
+		toClose = entry.conn
+		entry.conn = nil
+	}
+	s.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+func (s *refreshConnState) refreshAndAcquire(
+	ctx context.Context,
+	failedGen uint64,
+	refreshCertificateFunc func(context.Context) error,
+	updateConnFunc func(context.Context) (*grpc.ClientConn, error),
+) (*managedConn, error) {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, clientConnClosingError()
+		}
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		// Join any renewal already in progress before checking whether active.gen
+		// advanced past failedGen so a delayed caller does not spend its single
+		// retry on an intermediate generation already being replaced.
+		if s.refresh != nil {
+			attempt := s.refresh
+			s.mu.Unlock()
+			select {
+			case <-attempt.done:
+				if attempt.handOff {
+					if attempt.targetGen > failedGen {
+						failedGen = attempt.targetGen
+					}
+					continue
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if attempt.err != nil {
+					return nil, attempt.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if s.active != nil && s.active.gen > failedGen {
+			entry := s.active
+			entry.inFlight++
+			s.mu.Unlock()
+			return entry, nil
+		}
+
+		attempt := &refreshAttempt{
+			done:      make(chan struct{}),
+			targetGen: failedGen,
+		}
+		s.refresh = attempt
+		s.mu.Unlock()
+
+		newEntry, connToClose, err := s.doRefresh(ctx, refreshCertificateFunc, updateConnFunc, attempt)
+		if connToClose != nil {
+			_ = connToClose.Close()
+		}
+		return newEntry, err
+	}
+}
+
+func (s *refreshConnState) doRefresh(
+	ctx context.Context,
+	refreshCertificateFunc func(context.Context) error,
+	updateConnFunc func(context.Context) (*grpc.ClientConn, error),
+	attempt *refreshAttempt,
+) (newEntry *managedConn, connToClose *grpc.ClientConn, err error) {
+	finished := false
+	finishAttempt := func(attemptErr error, handOff bool) {
+		s.mu.Lock()
+		attempt.err = attemptErr
+		attempt.handOff = handOff
+		s.refresh = nil
+		close(attempt.done)
+		finished = true
+		s.mu.Unlock()
+	}
+	defer func() {
+		if !finished {
+			finishAttempt(nil, true)
+		}
+	}()
+
+	if refreshErr := refreshCertificateFunc(ctx); refreshErr != nil {
+		log.Errorf("%s", refreshErr.Error())
+		finishAttempt(refreshErr, ctx.Err() != nil)
+		return nil, nil, refreshErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		finishAttempt(ctxErr, true)
+		return nil, nil, ctxErr
+	}
+
+	newConn, dialErr := updateConnFunc(ctx)
+	if dialErr != nil {
+		finishAttempt(dialErr, ctx.Err() != nil)
+		return nil, nil, dialErr
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		if newConn != nil && (s.active == nil || s.active.conn != newConn) {
+			connToClose = newConn
+		}
+		closeErr := clientConnClosingError()
+		attempt.err = closeErr
+		attempt.handOff = false
+		s.refresh = nil
+		close(attempt.done)
+		finished = true
+		s.mu.Unlock()
+		return nil, connToClose, closeErr
+	}
+
+	old := s.active
+	var nextGen uint64 = 1
+	if old != nil {
+		nextGen = old.gen + 1
+	}
+	ctxErr := ctx.Err()
+	inFlight := 1
+	if ctxErr != nil {
+		inFlight = 0
+	}
+	entry := &managedConn{
+		conn:     newConn,
+		gen:      nextGen,
+		inFlight: inFlight,
+	}
+	s.active = entry
+	if old != nil && old.conn != nil && old.conn != newConn {
+		old.retired = true
+		if old.inFlight == 0 {
+			connToClose = old.conn
+			old.conn = nil
+		}
+	}
+	attempt.err = nil
+	attempt.handOff = false
+	s.refresh = nil
+	close(attempt.done)
+	finished = true
+	s.mu.Unlock()
+
+	if ctxErr != nil {
+		return nil, connToClose, ctxErr
+	}
+	return entry, connToClose, nil
+}
+
+func isCertRefreshError(err error) bool {
+	rpcErr, _ := grpcstatus.FromError(err)
+	return (rpcErr.Code() == grpccodes.Unavailable && strings.Contains(rpcErr.Message(), "certificate")) ||
+		rpcErr.Code() == grpccodes.Unauthenticated
+}
+
+func newRefreshCertInterceptor(
+	state *refreshConnState,
+	refreshCertificateFunc func(context.Context) error,
+	updateConnFunc func(context.Context) (*grpc.ClientConn, error),
+) grpc.UnaryClientInterceptor {
 	return func(
 		ctx context.Context,
 		method string,
@@ -414,33 +683,32 @@ func RefreshCertInterceptor(refreshCertificateFunc func(context.Context) error, 
 		invoker grpc.UnaryInvoker,
 		opts ...grpc.CallOption,
 	) error {
-		err := invoker(ctx, method, req, reply, cc, opts...)
+		invokeOn := func(entry *managedConn) error {
+			defer state.release(entry)
+			return invoker(ctx, method, req, reply, entry.conn, opts...)
+		}
+
+		entry, acquireErr := state.acquire(cc)
+		if acquireErr != nil {
+			return acquireErr
+		}
+		err := invokeOn(entry)
 		if err == nil {
 			return nil
 		}
 
-		rpcErr, _ := grpcstatus.FromError(err)
-		if (rpcErr.Code() == grpccodes.Unavailable && strings.Contains(rpcErr.Message(), "certificate")) ||
-			rpcErr.Code() == grpccodes.Unauthenticated {
-			if refreshErr := refreshCertificateFunc(ctx); refreshErr != nil {
-				log.Errorf("%s", refreshErr.Error())
+		if isCertRefreshError(err) {
+			newEntry, refreshErr := state.refreshAndAcquire(ctx, entry.gen, refreshCertificateFunc, updateConnFunc)
+			if refreshErr != nil {
 				return refreshErr
 			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-
-			newConn, err := updateConnFunc(ctx)
-			if err != nil {
-				return err
-			}
-			cc.Close()
-			err = invoker(ctx, method, req, reply, newConn, opts...)
-			if err == nil {
-				return nil
-			}
+			return invokeOn(newEntry)
 		}
 
 		return err
 	}
+}
+
+func RefreshCertInterceptor(refreshCertificateFunc func(context.Context) error, updateConnFunc func(context.Context) (*grpc.ClientConn, error)) grpc.UnaryClientInterceptor {
+	return newRefreshCertInterceptor(&refreshConnState{}, refreshCertificateFunc, updateConnFunc)
 }
