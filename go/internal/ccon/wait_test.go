@@ -280,8 +280,8 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		elapsed := time.Since(start)
 
 		var craneErr *util.CraneError
-		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorNetwork {
-			t.Fatalf("err = %v, want *util.CraneError(ErrorNetwork)", err)
+		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorNetwork || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want *util.CraneError(ErrorNetwork) wrapping context.DeadlineExceeded", err)
 		}
 		if elapsed > 500*time.Millisecond {
 			t.Fatalf("stalled poll took %v, expected cancellation near 30ms query timeout", elapsed)
