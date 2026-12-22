@@ -795,7 +795,8 @@ bool ConvertStringToResourceView(const std::string &s, ResourceView *res) {
           } catch (const std::exception &e) {
             return false;
           }
-          if (!std::isfinite(cpu_count) || cpu_count < 0.0) {
+          if (!std::isfinite(cpu_count) || cpu_count < 0.0 ||
+              std::signbit(cpu_count)) {
             return false;
           }
           tmp.SetCpuCount(cpu_t(cpu_count));

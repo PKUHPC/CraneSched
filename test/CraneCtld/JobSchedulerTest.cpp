@@ -2746,9 +2746,12 @@ TEST(ResourceViewParseTest, RejectsNegativeAndNonFiniteCpuValues) {
   ResourceView view;
   EXPECT_FALSE(util::ConvertStringToResourceView("cpu:-1", &view));
   EXPECT_FALSE(util::ConvertStringToResourceView("cpu:-0.5", &view));
+  EXPECT_FALSE(util::ConvertStringToResourceView("cpu:-0.0", &view));
   EXPECT_FALSE(util::ConvertStringToResourceView("cpu:nan", &view));
   EXPECT_FALSE(util::ConvertStringToResourceView("cpu:inf", &view));
   EXPECT_FALSE(util::ConvertStringToResourceView("cpu:-inf", &view));
+  EXPECT_TRUE(util::ConvertStringToResourceView("cpu:+0.0", &view));
+  EXPECT_DOUBLE_EQ(view.CpuCountDouble(), 0.0);
   EXPECT_TRUE(util::ConvertStringToResourceView("cpu:2", &view));
   EXPECT_DOUBLE_EQ(view.CpuCountDouble(), 2.0);
 }

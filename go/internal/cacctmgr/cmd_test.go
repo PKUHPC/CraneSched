@@ -147,3 +147,96 @@ func TestDashedNamesRejectedBeforeRpcAndNeverTruncated(t *testing.T) {
 		})
 	}
 }
+
+func TestFullArgvPipelineGuardsDeleteAndPreservesNames(t *testing.T) {
+	oldStub, oldUid, oldForce, oldFormat := stub, userUid, FlagForce, FlagFormat
+	t.Cleanup(func() {
+		stub, userUid, FlagForce, FlagFormat = oldStub, oldUid, oldForce, oldFormat
+	})
+	userUid, FlagForce = 1234, false
+
+	runArgv := func(t *testing.T, args []string) (*accountingRequestRecorder, error) {
+		t.Helper()
+		FlagFormat = ""
+		remaining, err := preParseGlobalFlags(args)
+		if err != nil {
+			return &accountingRequestRecorder{}, err
+		}
+		cmdStr := getCmdStringByArgs(remaining)
+		command, err := ParseCAcctMgrCommand(cmdStr)
+		if err != nil {
+			return &accountingRequestRecorder{}, err
+		}
+		recorder := &accountingRequestRecorder{}
+		stub = recorder
+		return recorder, actionToExecute[command.GetAction()](command)
+	}
+
+	// Extra trailing numeric/unknown arguments must fail without sending a delete RPC.
+	for _, args := range [][]string{
+		{"delete", "account", "team", "123"},
+		{"delete", "qos", "team", "123"},
+		{"delete", "account", "team", "extra"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			recorder, err := runArgv(t, args)
+			if err == nil || errors.Is(err, errRecordedRequest) {
+				t.Fatalf("argv %v unexpectedly succeeded or reached RPC: err=%v req=%v", args, err, recorder.request)
+			}
+			if recorder.request != nil {
+				t.Fatalf("argv %v unexpectedly sent RPC %v", args, recorder.request)
+			}
+		})
+	}
+
+	// Digit-leading names, digit-leading hyphenated names, and entity names
+	// containing "format" must reach the RPC intact through the full argv pipeline.
+	for _, tc := range []struct {
+		args       []string
+		want       proto.Message
+		wantFormat string
+	}{
+		{
+			args: []string{"delete", "account", "123team"},
+			want: &protos.DeleteAccountRequest{Uid: 1234, AccountList: []string{"123team"}},
+		},
+		{
+			args: []string{"delete", "account", "Name=123-4abc"},
+			want: &protos.DeleteAccountRequest{Uid: 1234, AccountList: []string{"123-4abc"}},
+		},
+		{
+			args: []string{"show", "account", "Name=123-4abc"},
+			want: &protos.QueryAccountInfoRequest{Uid: 1234, AccountList: []string{"123-4abc"}},
+		},
+		{
+			args: []string{"delete", "account", "123-4-abc"},
+			want: &protos.DeleteAccountRequest{Uid: 1234, AccountList: []string{"123-4-abc"}},
+		},
+		{
+			args: []string{"delete", "user", "alice", "Account=a-format"},
+			want: &protos.DeleteUserRequest{Uid: 1234, UserList: []string{"alice"}, Account: "a-format"},
+		},
+		{
+			args: []string{"show", "account", "a-format"},
+			want: &protos.QueryAccountInfoRequest{Uid: 1234, AccountList: []string{"a-format"}},
+		},
+		{
+			args:       []string{"show", "account", "format=Name,Users"},
+			want:       &protos.QueryAccountInfoRequest{Uid: 1234},
+			wantFormat: "Name,Users",
+		},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			recorder, err := runArgv(t, tc.args)
+			if recorder.request == nil {
+				t.Fatalf("argv %v did not reach RPC (err = %v)", tc.args, err)
+			}
+			if !proto.Equal(recorder.request, tc.want) {
+				t.Fatalf("argv %v request = %v, want %v", tc.args, recorder.request, tc.want)
+			}
+			if FlagFormat != tc.wantFormat {
+				t.Fatalf("argv %v FlagFormat = %q, want %q", tc.args, FlagFormat, tc.wantFormat)
+			}
+		})
+	}
+}

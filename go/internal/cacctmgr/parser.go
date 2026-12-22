@@ -95,7 +95,7 @@ type EntityType struct {
 
 type KeyValueParam struct {
 	Key   string `parser:"@Ident"`
-	Value string `parser:"( '=' (@String | @Time | @Ident | @Number | @Duration) | (@String | @Time | @Ident | @Number | @Duration) )?"`
+	Value string `parser:"( '=' (@String | @Time | @Ident | @Number) | (@String | @Time | @Ident | @Number) )?"`
 }
 
 type WhereParam struct {
@@ -111,7 +111,7 @@ type WhereClause struct {
 type SetParam struct {
 	Key   string `parser:"@Ident"`
 	Op    string `parser:"@AssignOp?"`
-	Value string `parser:"@(String | Ident | Number | Duration)"`
+	Value string `parser:"@(String | Ident | Number)"`
 }
 
 type SetClause struct {
@@ -126,9 +126,9 @@ var CAcctMgrLexer = lexer.MustSimple([]lexer.SimpleRule{
 	{Name: "AssignOp", Pattern: `(\+=|\-=|=)`},
 	{Name: "String", Pattern: `("[^"]*"|'[^']*'|""|'')`},
 	{Name: "Time", Pattern: `(?:~)?[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:~)?`},
-	{Name: "Duration", Pattern: `\d+(?:-\d+(?::\d+){0,2}|(?::\d+){1,2})`},
-	// Keep internal hyphens attached to identifiers (without consuming "-=") so
-	// names like "teama-a" are not split and truncated into "teama" + "-a".
+	// Keep internal hyphens and colons attached to identifiers (without consuming
+	// "-=") so hyphenated names like "teama-a" or "123-4abc" and duration values
+	// like "1-00:00:00" are parsed as complete tokens without prefix truncation.
 	{Name: "Ident", Pattern: `[a-zA-Z0-9](?:[a-zA-Z0-9_\@\.,:\[\]T/]|-+[a-zA-Z0-9_\@\.,:\[\]T/])*`},
 	{Name: "Number", Pattern: `[-+]?\d+(\.\d+)?`},
 	{Name: "Punct", Pattern: `[-,:]`},
@@ -462,10 +462,10 @@ func getCmdStringByArgs(commandArgs []string) string {
 			processedArgs = append(processedArgs, "\"\"")
 			continue
 		}
-		//  FlagFormat
-		if strings.Contains(arg, "format") {
-			// format: format=Name...   format Name...
-			FlagFormat = arg[7:]
+		// Match only a standalone format=... option token so values like
+		// Account=a-format or entity names containing "format" are preserved.
+		if len(arg) >= len("format=") && strings.EqualFold(arg[:len("format=")], "format=") {
+			FlagFormat = arg[len("format="):]
 			continue
 		}
 

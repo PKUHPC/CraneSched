@@ -525,6 +525,8 @@ func executeDeleteAccountCommand(command *CAcctMgrCommand) error {
 		switch strings.ToLower(key) {
 		case "name":
 			FlagEntityName = value
+		default:
+			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("unknown flag: %s\n", key))
 		}
 	}
 
@@ -567,6 +569,8 @@ func executeDeleteQosCommand(command *CAcctMgrCommand) error {
 		switch strings.ToLower(key) {
 		case "name":
 			FlagEntityName = value
+		default:
+			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("unknown flag: %s\n", key))
 		}
 	}
 
@@ -633,6 +637,8 @@ func executeDeleteResourceCommand(command *CAcctMgrCommand) error {
 			FlagServer = value
 		case "cluster":
 			FlagClusters = value
+		default:
+			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("unknown flag: %s\n", key))
 		}
 	}
 	return DeleteLicenseResource(FlagEntityName, FlagServer, FlagClusters)
