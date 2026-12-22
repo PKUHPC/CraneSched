@@ -467,6 +467,8 @@ bool JobScheduler::Init() {
         auto max_end_time = job->EndTime();
         auto end_time = std::min(now, max_end_time);
         job->SetEndTime(end_time);
+        const bool should_requeue = job->ShouldRequeue();
+        if (!result && !should_requeue) job->SetRequeueRequested(false);
         ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
                                                           job->RuntimeAttr());
         if (!ok) {
@@ -474,9 +476,10 @@ bool JobScheduler::Init() {
               "UpdateRuntimeAttrOfJob failed for job #{} when "
               "mark the job as FAILED.",
               job_id);
+          return false;
         }
 
-        if (job->ShouldRequeue()) {
+        if (should_requeue) {
           g_db_client->InsertJob(job.get());
           bool requeue_ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
           if (requeue_ok) {
@@ -499,15 +502,6 @@ bool JobScheduler::Init() {
         }
 
         if (!result) {
-          if (job->RequeueRequested()) {
-            job->SetRequeueRequested(false);
-            if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(
-                    0, job_db_id, job->RuntimeAttr())) {
-              CRANE_ERROR("Failed to clear requeue request for job #{}",
-                          job_id);
-              return false;
-            }
-          }
           *job_in_embedded_db.mutable_runtime_attr() = job->RuntimeAttr();
           snapshot.final_queue.emplace(job_db_id,
                                        std::move(job_in_embedded_db));
