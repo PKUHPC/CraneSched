@@ -20,6 +20,7 @@ package ccon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
@@ -109,8 +110,12 @@ func waitForContainerSteps(jobId uint32, interval, queryTimeout, archiveRetry, a
 		}
 
 		done, result, err := checkContainerStepsDoneContext(ctx, jobId)
+		ctxErr := ctx.Err()
 		cancel()
 		if err != nil {
+			if !archiveDeadline.IsZero() && errors.Is(ctxErr, context.DeadlineExceeded) && !time.Now().Before(archiveDeadline) {
+				return waitResult{}, util.NewCraneErr(util.ErrorBackend, formatMissingWaitStepsError(jobId, lastMissing))
+			}
 			return waitResult{}, err
 		}
 		for _, step := range result.Steps {
