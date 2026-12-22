@@ -21,8 +21,10 @@ package ccon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/testutil"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"reflect"
 	"strings"
 	"testing"
@@ -36,14 +38,20 @@ type waitQuerySequenceClient struct {
 	protos.CraneCtldClient
 	requests []*protos.QueryJobsInfoRequest
 	replies  []*protos.QueryJobsInfoReply
+	blockAt  int // 1-based call index that blocks until ctx.Done()
 }
 
-func (c *waitQuerySequenceClient) QueryJobsInfo(_ context.Context, request *protos.QueryJobsInfoRequest, _ ...grpc.CallOption) (*protos.QueryJobsInfoReply, error) {
+func (c *waitQuerySequenceClient) QueryJobsInfo(ctx context.Context, request *protos.QueryJobsInfoRequest, _ ...grpc.CallOption) (*protos.QueryJobsInfoReply, error) {
 	if request.Uid == nil {
 		panic("missing caller UID")
 	}
 	c.requests = append(c.requests, request)
-	idx := len(c.requests) - 1
+	callIdx := len(c.requests)
+	if c.blockAt > 0 && callIdx == c.blockAt {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	idx := callIdx - 1
 	if idx >= len(c.replies) {
 		idx = len(c.replies) - 1
 	}
@@ -147,7 +155,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		}
 		stub = client
 
-		result, err := waitForContainerSteps(42, 5*time.Millisecond, 5*time.Millisecond, 200*time.Millisecond)
+		result, err := waitForContainerSteps(42, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
 		if err != nil {
 			t.Fatalf("waitForContainerSteps error: %v", err)
 		}
@@ -166,7 +174,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		}
 	})
 
-	t.Run("exits after bounded grace timeout if missing step never archives", func(t *testing.T) {
+	t.Run("returns backend error after grace timeout when observed step stays missing", func(t *testing.T) {
 		oldStub, oldFlags := stub, flags
 		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
 		flags = &Flags{}
@@ -179,15 +187,94 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		}
 		stub = client
 
-		result, err := waitForContainerSteps(42, 5*time.Millisecond, 5*time.Millisecond, 25*time.Millisecond)
-		if err != nil {
-			t.Fatalf("waitForContainerSteps error: %v", err)
+		_, err := waitForContainerSteps(42, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
+		var craneErr *util.CraneError
+		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
+			t.Fatalf("err = %v, want *util.CraneError(ErrorBackend)", err)
+		}
+		if !strings.Contains(err.Error(), "42.2") {
+			t.Fatalf("err = %q, want unresolved step 42.2", err.Error())
 		}
 		if len(client.requests) < 3 {
-			t.Fatalf("expected archival grace retries before returning, got %d requests", len(client.requests))
+			t.Fatalf("expected archival grace retries before failing, got %d requests", len(client.requests))
 		}
-		if len(result.Steps) != 0 {
-			t.Fatalf("result.Steps = %+v, want empty after grace timeout", result.Steps)
+	})
+
+	t.Run("returns backend error after grace timeout when partial observed steps stay missing", func(t *testing.T) {
+		oldStub, oldFlags := stub, flags
+		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
+		flags = &Flags{}
+
+		client := &waitQuerySequenceClient{
+			replies: []*protos.QueryJobsInfoReply{
+				makeWaitJobReply(42,
+					makeContainerStepInfo(42, 2, protos.JobStatus_Completed, 0),
+					makeContainerStepInfo(42, 3, protos.JobStatus_Running, 0),
+				),
+				makeWaitJobReply(42,
+					makeContainerStepInfo(42, 2, protos.JobStatus_Completed, 0),
+				),
+			},
+		}
+		stub = client
+
+		_, err := waitForContainerSteps(42, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
+		var craneErr *util.CraneError
+		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
+			t.Fatalf("err = %v, want *util.CraneError(ErrorBackend)", err)
+		}
+		if !strings.Contains(err.Error(), "42.3") || strings.Contains(err.Error(), "42.2") {
+			t.Fatalf("err = %q, want only unresolved step 42.3", err.Error())
+		}
+	})
+
+	t.Run("cancels stalled archival retry RPC at remaining grace deadline", func(t *testing.T) {
+		oldStub, oldFlags := stub, flags
+		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
+		flags = &Flags{}
+
+		client := &waitQuerySequenceClient{
+			replies: []*protos.QueryJobsInfoReply{
+				makeWaitJobReply(42, makeContainerStepInfo(42, 2, protos.JobStatus_Running, 0)),
+				makeWaitJobReply(42),
+			},
+			blockAt: 3,
+		}
+		stub = client
+
+		start := time.Now()
+		_, err := waitForContainerSteps(42, 5*time.Millisecond, 5*time.Second, 5*time.Millisecond, 40*time.Millisecond)
+		elapsed := time.Since(start)
+
+		var craneErr *util.CraneError
+		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorNetwork {
+			t.Fatalf("err = %v, want *util.CraneError(ErrorNetwork)", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("stalled archival retry took %v, expected cancellation near 40ms grace deadline", elapsed)
+		}
+	})
+
+	t.Run("cancels stalled regular poll RPC at query timeout", func(t *testing.T) {
+		oldStub, oldFlags := stub, flags
+		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
+		flags = &Flags{}
+
+		client := &waitQuerySequenceClient{
+			blockAt: 1,
+		}
+		stub = client
+
+		start := time.Now()
+		_, err := waitForContainerSteps(42, 5*time.Millisecond, 30*time.Millisecond, 5*time.Millisecond, 200*time.Millisecond)
+		elapsed := time.Since(start)
+
+		var craneErr *util.CraneError
+		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorNetwork {
+			t.Fatalf("err = %v, want *util.CraneError(ErrorNetwork)", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("stalled poll took %v, expected cancellation near 30ms query timeout", elapsed)
 		}
 	})
 }
