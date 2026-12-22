@@ -323,11 +323,11 @@ bool StepInCtld::StepOnNodeFinish(const CranedId& node,
   const absl::Time ctld_ts = absl::FromUnixSeconds(timestamp.seconds()) +
                              absl::Nanoseconds(timestamp.nanos());
   absl::Time resolved_end = ctld_ts;
+  const absl::Time base_start = m_monotonic_origin_time_ > absl::UnixEpoch()
+                                    ? m_monotonic_origin_time_
+                                    : m_start_time_;
   if (!is_synthetic && monotonic_elapsed_ms.has_value() &&
-      *monotonic_elapsed_ms >= 0 && m_start_time_ > absl::UnixEpoch()) {
-    const absl::Time base_start = m_start_time_exact_ > absl::UnixEpoch()
-                                      ? m_start_time_exact_
-                                      : m_start_time_;
+      *monotonic_elapsed_ms >= 0 && base_start > absl::UnixEpoch()) {
     const absl::Time mono_end =
         base_start + absl::Milliseconds(*monotonic_elapsed_ms);
     // When the live controller-domain receipt timestamp is within normal
@@ -370,12 +370,16 @@ void StepInCtld::SetSubmitTime(absl::Time submit_time) {
       ToUnixSeconds(submit_time));
 }
 void StepInCtld::SetStartTime(absl::Time start_time) {
-  m_start_time_exact_ =
+  m_monotonic_origin_time_ =
       start_time > absl::UnixEpoch() ? start_time : absl::UnixEpoch();
   m_start_time_ = util::accounting::Normalize(start_time);
   this->m_runtime_attr_.mutable_start_time()->set_seconds(
       ToUnixSeconds(m_start_time_));
   this->m_runtime_attr_.mutable_start_time()->set_nanos(0);
+}
+void StepInCtld::SetMonotonicOriginTime(absl::Time origin) {
+  m_monotonic_origin_time_ =
+      origin > absl::UnixEpoch() ? origin : absl::UnixEpoch();
 }
 void StepInCtld::SetEndTime(absl::Time end_time) {
   const absl::Time reported_end = util::accounting::Normalize(end_time);
@@ -647,6 +651,10 @@ void DaemonStepInCtld::InitFromJob(const JobInCtld& job) {
 
   SetSubmitTime(job.SubmitTime());
   SetStartTime(job.StartTime());
+  // Primary step inherits job.StartTime() for accounting, but Craned starts
+  // its monotonic timer when the primary step is dispatched after DaemonStep
+  // finishes Configuring (e.g., prolog or container setup).
+  SetMonotonicOriginTime(absl::Now());
   SetEndTime(job.EndTime());
 
   SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
@@ -1208,6 +1216,10 @@ void CommonStepInCtld::InitPrimaryStepFromJob(JobInCtld& job) {
 
   SetSubmitTime(job.SubmitTime());
   SetStartTime(job.StartTime());
+  // Primary step inherits job.StartTime() for accounting, but Craned starts
+  // its monotonic timer when the primary step is dispatched after DaemonStep
+  // finishes Configuring (e.g., prolog or container setup).
+  SetMonotonicOriginTime(absl::Now());
   SetEndTime(job.EndTime());
 
   SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);

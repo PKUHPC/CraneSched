@@ -7695,8 +7695,12 @@ void JobScheduler::QueryJobsInRam(
         req_step_it->second.contains(step->StepId())) {
       auto* step_info = step_info_list->Add();
       step->SetFieldsOfStepInfo(step_info);
-      step_info->mutable_elapsed_time()->set_seconds(
-          ToInt64Seconds(now - step->StartTime()));
+      const int64_t step_elapsed =
+          step->Status() == crane::grpc::Pending
+              ? 0
+              : util::accounting::ElapsedSeconds(step->StartTime(), now)
+                    .value_or(0);
+      step_info->mutable_elapsed_time()->set_seconds(step_elapsed);
       step_info->mutable_req_total_res_view()->set_cpu_count(
           ConvertCpuCountForClient(step->req_total_res_view.GetCpuCount()));
       step_info->mutable_allocated_res_view()->set_cpu_count(
@@ -7731,8 +7735,16 @@ void JobScheduler::QueryJobsInRam(
 
     crane::grpc::JobInfo job_info;
     job.SetFieldsOfJobInfo(&job_info);
-    job_info.mutable_elapsed_time()->set_seconds(
-        ToInt64Seconds(now - job.StartTime()));
+    const absl::Time elapsed_end =
+        (state == crane::grpc::Completing && job.Status() != state)
+            ? job.EndTime()
+            : now;
+    const int64_t job_elapsed =
+        state == crane::grpc::Pending
+            ? 0
+            : util::accounting::ElapsedSeconds(job.StartTime(), elapsed_end)
+                  .value_or(0);
+    job_info.mutable_elapsed_time()->set_seconds(job_elapsed);
     job_info.mutable_req_total_res_view()->set_cpu_count(
         ConvertCpuCountForClient(job.req_total_res_view.GetCpuCount()));
     job_info.mutable_allocated_res_view()->set_cpu_count(
@@ -7741,10 +7753,6 @@ void JobScheduler::QueryJobsInRam(
     if (remaining_array_spec)
       *job_info.mutable_array_spec() = *remaining_array_spec;
     job_info.set_status(state);
-    if (state == crane::grpc::Completing && job.Status() != state) {
-      job_info.mutable_elapsed_time()->set_seconds(
-          ToInt64Seconds(job.EndTime() - job.StartTime()));
-    }
 
     if (request->omit_steps()) return job_info;
     auto* proto_steps = job_info.mutable_step_info_list();

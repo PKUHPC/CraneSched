@@ -2689,4 +2689,77 @@ TEST_F(RunningDeadlineUpdateTest,
   EXPECT_GT(requests[1].deadline_remaining_ms(),
             requests[0].deadline_remaining_ms());
 }
+
+TEST_F(AccountMetaWallTimeTest, QueryJobsInfoReturnsZeroElapsedForPendingJobs) {
+  auto pending_unset = MakeJob(9001, absl::Minutes(5), cpu_t{1}, 256);
+  pending_unset->SetStatus(crane::grpc::Pending);
+  pending_unset->SetStartTime(absl::UnixEpoch());
+  InsertPendingJob(9001, std::move(pending_unset));
+
+  auto pending_estimated = MakeJob(9002, absl::Minutes(5), cpu_t{1}, 256);
+  pending_estimated->SetStatus(crane::grpc::Pending);
+  // Even if an estimated start_time sits slightly in the past before the next
+  // backfill tick, a Pending job must still report 0 elapsed time.
+  pending_estimated->SetStartTime(absl::Now() - absl::Seconds(30));
+  InsertPendingJob(9002, std::move(pending_estimated));
+
+  auto running = MakeJob(9003, absl::Minutes(5), cpu_t{1}, 256);
+  running->SetStatus(crane::grpc::Running);
+  const absl::Time running_start = absl::Now() - absl::Seconds(12);
+  running->SetStartTime(running_start);
+  running->SetEndTime(running_start + absl::Minutes(5));
+
+  auto primary = std::make_unique<CommonStepInCtld>();
+  primary->job = running.get();
+  primary->job_id = 9003;
+  primary->SetStepId(kPrimaryStepId);
+  primary->SetStepType(crane::grpc::StepType::PRIMARY);
+  primary->SetStatus(crane::grpc::Running);
+  primary->SetStartTime(running_start);
+  running->SetPrimaryStep(std::move(primary));
+
+  auto pending_step = std::make_unique<CommonStepInCtld>();
+  pending_step->job = running.get();
+  pending_step->job_id = 9003;
+  pending_step->SetStepId(2);
+  pending_step->SetStepType(crane::grpc::StepType::COMMON);
+  pending_step->SetStatus(crane::grpc::Pending);
+  pending_step->SetStartTime(absl::UnixEpoch());
+  running->AddStep(std::move(pending_step));
+
+  InsertRunningJob(9003, std::move(running));
+
+  crane::grpc::QueryJobsInfoRequest req;
+  req.set_option_include_completed_jobs(false);
+  std::unordered_map<job_id_t, crane::grpc::JobInfo> results;
+  g_job_scheduler->QueryJobsInRam(&req, &results, 100);
+
+  ASSERT_TRUE(results.contains(9001));
+  EXPECT_EQ(results.at(9001).status(), crane::grpc::Pending);
+  EXPECT_EQ(results.at(9001).elapsed_time().seconds(), 0);
+
+  ASSERT_TRUE(results.contains(9002));
+  EXPECT_EQ(results.at(9002).status(), crane::grpc::Pending);
+  EXPECT_EQ(results.at(9002).elapsed_time().seconds(), 0);
+
+  ASSERT_TRUE(results.contains(9003));
+  EXPECT_EQ(results.at(9003).status(), crane::grpc::Running);
+  EXPECT_GE(results.at(9003).elapsed_time().seconds(), 10);
+  EXPECT_LE(results.at(9003).elapsed_time().seconds(), 30);
+
+  bool saw_primary = false;
+  bool saw_pending_step = false;
+  for (const auto& step : results.at(9003).step_info_list()) {
+    if (step.step_id() == kPrimaryStepId) {
+      saw_primary = true;
+      EXPECT_GE(step.elapsed_time().seconds(), 10);
+      EXPECT_LE(step.elapsed_time().seconds(), 30);
+    } else if (step.step_id() == 2) {
+      saw_pending_step = true;
+      EXPECT_EQ(step.elapsed_time().seconds(), 0);
+    }
+  }
+  EXPECT_TRUE(saw_primary);
+  EXPECT_TRUE(saw_pending_step);
+}
 }  // namespace Ctld

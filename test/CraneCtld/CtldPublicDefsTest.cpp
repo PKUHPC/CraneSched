@@ -3051,3 +3051,54 @@ TEST(CtldStepClockSkewTest,
   tracker.RemoveNode("cn02");
   EXPECT_FALSE(tracker.IsSkewed("cn02"));
 }
+
+TEST(CtldStepClockSkewTest,
+     PrimaryStepMonotonicOriginIgnoresDaemonConfiguringDelay) {
+  // Simulate a job whose DaemonStep spent 10s in Configuring (e.g. prolog or
+  // container setup) before InitPrimaryStepFromJob created the Primary step.
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Batch;
+  job.SetJobId(91);
+  job.name = "delayed-primary";
+  job.time_limit = absl::Seconds(60);
+  const absl::Time job_start =
+      util::accounting::Normalize(absl::Now() - absl::Seconds(10));
+  job.SetStartTime(job_start);
+  job.SetEndTime(job_start + absl::Seconds(60));
+  SetupJobAllocation(job, {"node-a"});
+  job.executing_craned_ids = {"node-a"};
+  job.SetStepResAvail(job.AllocatedRes());
+
+  auto primary = std::make_unique<Ctld::CommonStepInCtld>();
+  primary->InitPrimaryStepFromJob(job);
+  EXPECT_EQ(primary->StartTime(), job_start);
+  // Monotonic origin is anchored at Primary dispatch time, ~10s after job_start
+  EXPECT_GE(primary->MonotonicOriginTime(), job_start + absl::Seconds(9));
+
+  // Pin deterministic origin at job_start + 10s and verify both live finish
+  // (ctld_ts = job_start + 15s) and delayed delivery (ctld_ts = job_start +
+  // 25s) resolve to job_start + 15s rather than rewinding to job_start + 5s.
+  const absl::Time dispatch = job_start + absl::Seconds(10);
+  for (const int64_t delivery_delay_sec : {0LL, 10LL}) {
+    SCOPED_TRACE(delivery_delay_sec);
+    Ctld::JobInCtld j;
+    j.SetJobId(92);
+    j.SetStartTime(job_start);
+    auto step = MakePrimaryStep(&j, {"node-a"});
+    step->SetStartTime(job_start);
+    step->SetMonotonicOriginTime(dispatch);
+    step->SetStatus(crane::grpc::Completing);
+    step->SetConfiguringNodes({});
+    step->SetRunningNodes({"node-a"});
+    Ctld::StepStatusChangeContext ctx;
+
+    const auto ctld_ts =
+        TimestampAt(absl::ToUnixSeconds(dispatch) + 5 + delivery_delay_sec);
+    step->StepStatusChange(crane::grpc::Completed, 0U, "", "node-a", ctld_ts,
+                           &ctx, std::nullopt, /*mpi_failure=*/false,
+                           /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                           /*node_drain_reason=*/{},
+                           /*monotonic_elapsed_ms=*/5000);
+    EXPECT_EQ(step->EndTime(), dispatch + absl::Seconds(5));
+  }
+}

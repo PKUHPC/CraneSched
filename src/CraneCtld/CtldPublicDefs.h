@@ -745,7 +745,11 @@ struct StepInCtld {
   // If this job is RUNNING, start_time is the actual starting time.
   absl::Time m_submit_time_;
   absl::Time m_start_time_;
-  absl::Time m_start_time_exact_{absl::UnixEpoch()};
+  // Sub-second controller wall-clock origin aligned with when Craned starts
+  // tracking this step's monotonic timer. Usually equals SetStartTime's input,
+  // except for a Primary step whose accounting StartTime inherits job.StartTime
+  // while its dispatch happens after DaemonStep finishes Configuring.
+  absl::Time m_monotonic_origin_time_{absl::UnixEpoch()};
   absl::Time m_end_time_;
 
   // Final result received before every node has finished cleanup.
@@ -851,6 +855,8 @@ struct StepInCtld {
 
   void SetStartTime(absl::Time start_time);
   absl::Time StartTime() const { return m_start_time_; }
+  void SetMonotonicOriginTime(absl::Time origin);
+  absl::Time MonotonicOriginTime() const { return m_monotonic_origin_time_; }
 
   void SetEndTime(absl::Time end_time);
   absl::Time EndTime() const { return m_end_time_; }
