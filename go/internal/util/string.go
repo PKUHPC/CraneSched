@@ -1400,57 +1400,187 @@ func RemoveBracketsWithoutDashOrComma(input string) string {
 	return output
 }
 
+// ParseGres parses a per-node request. A non-nil empty result is an explicit
+// request for no GRES; callers must not replace it with inherited resources.
 func ParseGres(gres string) (*protos.GresMap, error) {
 	result := &protos.GresMap{NameGresMap: make(map[string]*protos.GresCount)}
-	if gres == "" {
+	seenTyped := make(map[string]bool)
+	nonzeroUntyped := make(map[string]bool)
+	if strings.EqualFold(gres, "none") {
 		return result, nil
 	}
-	gresList := strings.Split(gres, ",")
-	for _, g := range gresList {
-		parts := strings.Split(g, ":")
-		name := parts[0]
-		if len(parts) == 2 {
-			gresNameCount, err := strconv.ParseUint(parts[1], 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("error parsing gres count: %s", g)
+	for _, item := range strings.Split(gres, ",") {
+		parts := strings.Split(item, ":")
+		if len(parts) > 3 || parts[0] == "" || strings.EqualFold(parts[0], "none") {
+			return nil, fmt.Errorf("invalid gres specification: %q", item)
+		}
+		name, kind, count := parts[0], "", uint64(1)
+		for _, part := range parts {
+			if part == "" || strings.TrimSpace(part) != part {
+				return nil, fmt.Errorf("invalid gres specification: %q", item)
 			}
-			if gresNameCount == 0 {
-				continue
-			}
-			if _, exist := result.NameGresMap[name]; !exist {
-				result.NameGresMap[name] = &protos.GresCount{Specified: make(map[string]uint64), Total: gresNameCount}
+		}
+		var err error
+		if len(parts) == 3 {
+			kind = parts[1]
+			count, err = parseGresCount(parts[2])
+		} else if len(parts) == 2 {
+			if isGresCount(parts[1]) {
+				count, err = parseGresCount(parts[1])
 			} else {
-				result.NameGresMap[name].Total += gresNameCount
+				kind = parts[1]
 			}
-		} else if len(parts) == 3 {
-			gresType := parts[1]
-			count, err := strconv.ParseUint(parts[2], 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("Error parsing count for %s: %v\n", name, err)
-			}
-			if count == 0 {
-				continue
-			}
-			if _, exist := result.NameGresMap[name]; !exist {
-				specified := make(map[string]uint64)
-				specified[gresType] = count
-				result.NameGresMap[name] = &protos.GresCount{Specified: specified, Total: count}
-			} else {
-				result.NameGresMap[name].Specified[gresType] = count
-				result.NameGresMap[name].Total += count
-			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid gres count in %q: %w", item, err)
+		}
+		typed := kind != ""
+		if (typed && nonzeroUntyped[name]) ||
+			(!typed && count != 0 && seenTyped[name]) {
+			return nil, fmt.Errorf("cannot mix typed and untyped gres %q", name)
+		}
+		if typed {
+			seenTyped[name] = true
+		} else if count != 0 {
+			nonzeroUntyped[name] = true
+		}
+		if count == 0 {
+			continue
+		}
+		entry := result.NameGresMap[name]
+		if entry == nil {
+			entry = &protos.GresCount{Specified: make(map[string]uint64)}
+			result.NameGresMap[name] = entry
+		}
+		if kind == "" {
+			entry.Total = count
 		} else {
-			return nil, fmt.Errorf("Error parsing gres: %s\n", g)
+			entry.Specified[kind] = count
 		}
 	}
-
+	for name, entry := range result.NameGresMap {
+		for _, count := range entry.Specified {
+			if ^uint64(0)-entry.Total < count {
+				return nil, fmt.Errorf("gres total overflows for %q", name)
+			}
+			entry.Total += count
+		}
+	}
+	if err := ValidateGres(result); err != nil {
+		return nil, err
+	}
 	return result, nil
+}
+
+// isGresCount distinguishes counts from types such as 2080ti. Numeric
+// spellings remain counts even when their value overflows or is unsupported.
+func isGresCount(value string) bool {
+	if value[0] == '-' || value[0] == '+' || value[0] == '.' {
+		return true
+	}
+	i := 0
+	for i < len(value) && value[i] >= '0' && value[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return false
+	}
+	switch strings.ToUpper(value[i:]) {
+	case "", "K", "KB", "KIB", "M", "MB", "MIB", "G", "GB", "GIB", "T", "TB", "TIB", "P", "PB", "PIB":
+		return true
+	}
+	return value[i] == '.'
+}
+
+func parseGresCount(value string) (uint64, error) {
+	i := 0
+	for i < len(value) && value[i] >= '0' && value[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0, fmt.Errorf("expected unsigned integer")
+	}
+	n, err := strconv.ParseUint(value[:i], 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	suffix := strings.ToUpper(value[i:])
+	if suffix == "" {
+		return n, nil
+	}
+	power := strings.IndexByte("KMGTP", suffix[0]) + 1
+	if power == 0 || (len(suffix) != 1 && suffix[1:] != "B" && suffix[1:] != "IB") {
+		return 0, fmt.Errorf("invalid count suffix %q", suffix)
+	}
+	base := uint64(1024)
+	if suffix[1:] == "B" {
+		base = 1000
+	}
+	for range power {
+		if n > ^uint64(0)/base {
+			return 0, fmt.Errorf("gres count overflows")
+		}
+		n *= base
+	}
+	return n, nil
+}
+
+// ValidateGres applies conflicts after the effective option sources are chosen.
+func ValidateGres(gres *protos.GresMap) error {
+	if gres.GetNameGresMap()["gpu"].GetTotal() > 0 && gres.GetNameGresMap()["shard"].GetTotal() > 0 {
+		return fmt.Errorf("gpu and shard cannot be requested together")
+	}
+	return nil
+}
+
+// BuildGresRequest processes selected native CLI values. A nil pointer means
+// the option was omitted; a non-nil pointer is specified even when it is empty.
+func BuildGresRequest(gresValue, gpusPerNodeValue *string) (*protos.GresMap, error) {
+	var request *protos.GresMap
+	if gresValue != nil {
+		var err error
+		request, err = ParseGres(*gresValue)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --gres value %q: %w", *gresValue, err)
+		}
+	}
+	if gpusPerNodeValue != nil {
+		gpu, err := ParseGpusPerNodeStr(*gpusPerNodeValue)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --gpus-per-node value %q: %w", *gpusPerNodeValue, err)
+		}
+		request, err = MergeGPURequest(request, gpu)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return request, nil
+}
+
+// MergeGPURequest preserves unrelated GRES and rejects duplicate GPU requests.
+func MergeGPURequest(gres, gpu *protos.GresMap) (*protos.GresMap, error) {
+	if gres == nil {
+		return gpu, nil
+	}
+	if gres.GetNameGresMap()[GresGpuName].GetTotal() != 0 {
+		return nil, fmt.Errorf("GPU requested both through --gres and a GPU option")
+	}
+	if gres.GetNameGresMap()["shard"].GetTotal() != 0 && gpu.GetNameGresMap()[GresGpuName].GetTotal() != 0 {
+		return nil, fmt.Errorf("gpu and shard cannot be requested together")
+	}
+	if gres.NameGresMap == nil {
+		gres.NameGresMap = make(map[string]*protos.GresCount)
+	}
+	for name, count := range gpu.GetNameGresMap() {
+		gres.NameGresMap[name] = count
+	}
+	return gres, nil
 }
 
 func ParseGpusPerNodeStr(gpuPerNodeStr string) (*protos.GresMap, error) {
 	result := &protos.GresMap{NameGresMap: make(map[string]*protos.GresCount)}
 	if strings.TrimSpace(gpuPerNodeStr) == "" {
-		return result, nil
+		return nil, fmt.Errorf("empty GPU specification")
 	}
 	gpusPerNodeStrList := strings.Split(gpuPerNodeStr, ",")
 
@@ -1477,7 +1607,7 @@ func ParseGpusPerNodeStr(gpuPerNodeStr string) (*protos.GresMap, error) {
 			if index != 0 {
 				return nil, fmt.Errorf("simple number format must be the only part")
 			}
-			val, err := strconv.ParseUint(parts[0], 10, 64)
+			val, err := parseGresCount(parts[0])
 			if err != nil || val == 0 {
 				return nil, fmt.Errorf("invalid number: %q", parts[0])
 			}
@@ -1493,17 +1623,22 @@ func ParseGpusPerNodeStr(gpuPerNodeStr string) (*protos.GresMap, error) {
 			if gpuType == "" {
 				return nil, fmt.Errorf("gpu type cannot be empty")
 			}
-			val, err := strconv.ParseUint(numStr, 10, 64)
+			val, err := parseGresCount(numStr)
 			if err != nil || val == 0 {
 				return nil, fmt.Errorf("invalid number for type %q: %q", gpuType, numStr)
 			}
 			gresCount.Specified[gpuType] = val
-			gresCount.Total += val
 		} else {
 			return nil, fmt.Errorf("invalid input: %q (too many colons)", gpuPerNodePart)
 		}
 	}
 
+	for _, count := range gresCount.Specified {
+		if ^uint64(0)-gresCount.Total < count {
+			return nil, fmt.Errorf("GPU count overflows")
+		}
+		gresCount.Total += count
+	}
 	result.NameGresMap[GresGpuName] = gresCount
 	return result, nil
 }

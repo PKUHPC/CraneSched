@@ -93,7 +93,7 @@ These options control job resource allocation and scheduling behavior:
 
 **--gres=&lt;list&gt;**
 
-:   Generic resources per task. Format: `gpu:a100:1` or `gpu:1`.
+:   Generic resources per node, such as `gpu:a100:1` or `gpu:1`; the count defaults to 1 when omitted. A COMMON step inherits the parent job's request when this option is omitted; explicit `none` or an all-zero request disables inheritance. An empty string is not `none`. See [GRES Requests and Inheritance](../reference/job_steps.md#gres-requests-and-inheritance).
 
 **-p, --partition=&lt;partition&gt;**
 

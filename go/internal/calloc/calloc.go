@@ -357,6 +357,19 @@ CallocStateMachineLoop:
 	}
 }
 
+func buildGresPerNode(cmd *cobra.Command) (*protos.GresMap, error) {
+	var gresValue, gpuValue *string
+	if cmd.Flags().Changed("gres") {
+		value, _ := cmd.Flags().GetString("gres")
+		gresValue = &value
+	}
+	if cmd.Flags().Changed("gpus-per-node") {
+		value, _ := cmd.Flags().GetString("gpus-per-node")
+		gpuValue = &value
+	}
+	return util.BuildGresRequest(gresValue, gpuValue)
+}
+
 func MainCalloc(cmd *cobra.Command, args []string) error {
 	util.InitDiagLogger(FlagDebugLevel)
 
@@ -441,16 +454,9 @@ func MainCalloc(cmd *cobra.Command, args []string) error {
 		job.CpusPerTask = &cpuPerTask
 	}
 
-	setGresGpusFlag := false
-	if FlagGres != "" {
-		gresMap, err := util.ParseGres(FlagGres)
-		if err != nil {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --gres value '%s'", FlagGres))
-		}
-		job.GresPerNode = gresMap
-		if _, exist := gresMap.NameGresMap[util.GresGpuName]; exist {
-			setGresGpusFlag = true
-		}
+	job.GresPerNode, err = buildGresPerNode(cmd)
+	if err != nil {
+		return util.NewCraneErr(util.ErrorCmdArg, err.Error())
 	}
 	if FlagMem != "" {
 		memInByte, err := util.ParseMemStringAsByte(FlagMem)
@@ -534,17 +540,6 @@ func MainCalloc(cmd *cobra.Command, args []string) error {
 	}
 	if cmd.Flags().Changed("wckey") {
 		job.Wckey = &FlagWckey
-	}
-	if FlagGpusPerNode != "" {
-		if setGresGpusFlag {
-			return util.NewCraneErr(util.ErrorCmdArg, "Cannot specify both --gres gpus and --gpus-per-node flags simultaneously")
-		}
-		gpuDeviceMap, err := util.ParseGpusPerNodeStr(FlagGpusPerNode)
-		if err != nil {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --gpus-per-node value '%s'", FlagGpusPerNode))
-
-		}
-		job.GresPerNode = gpuDeviceMap
 	}
 	if FlagDependency != "" {
 		err := util.SetJobDependencies(job, FlagDependency)
