@@ -48,8 +48,15 @@ func (c *waitQuerySequenceClient) QueryJobsInfo(ctx context.Context, request *pr
 	c.requests = append(c.requests, request)
 	callIdx := len(c.requests)
 	if c.blockAt > 0 && callIdx == c.blockAt {
-		<-ctx.Done()
-		return nil, ctx.Err()
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			return nil, errors.New("expected query context with deadline")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(2 * time.Second):
+			return nil, errors.New("test safety timeout: query context was not cancelled")
+		}
 	}
 	idx := callIdx - 1
 	if idx >= len(c.replies) {
@@ -247,8 +254,11 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		elapsed := time.Since(start)
 
 		var craneErr *util.CraneError
-		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorNetwork {
-			t.Fatalf("err = %v, want *util.CraneError(ErrorNetwork)", err)
+		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
+			t.Fatalf("err = %v, want *util.CraneError(ErrorBackend)", err)
+		}
+		if !strings.Contains(err.Error(), "42.2") {
+			t.Fatalf("err = %q, want unresolved step 42.2", err.Error())
 		}
 		if elapsed > 500*time.Millisecond {
 			t.Fatalf("stalled archival retry took %v, expected cancellation near 40ms grace deadline", elapsed)
