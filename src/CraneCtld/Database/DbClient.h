@@ -171,8 +171,8 @@ class MongodbClient {
   /* ----- Method of operating the job table ----------- */
   virtual bool InsertRecoveredJob(
       crane::grpc::JobInEmbeddedDb const& job_in_embedded_db);
-  bool InsertJob(JobInCtld* job);
-  bool InsertJobs(const std::unordered_set<JobInCtld*>& jobs);
+  virtual bool InsertJob(JobInCtld* job);
+  virtual bool InsertJobs(const std::unordered_set<JobInCtld*>& jobs);
 
   bool FetchJobRecords(
       const crane::grpc::QueryJobsInfoRequest* request,
@@ -196,7 +196,7 @@ class MongodbClient {
   /* ----- Method of operating the step table ----------- */
   bool InsertRecoveredStep(
       crane::grpc::StepInEmbeddedDb const& step_in_embedded_db);
-  bool InsertSteps(const std::unordered_set<StepInCtld*>& steps);
+  virtual bool InsertSteps(const std::unordered_set<StepInCtld*>& steps);
 
   bool QueryJobSizeSummary(
       const crane::grpc::QueryJobSizeSummaryRequest* request,

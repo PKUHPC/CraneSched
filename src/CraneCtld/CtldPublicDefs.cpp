@@ -2357,6 +2357,9 @@ void JobInCtld::ResetForRequeue() {
   runtime_attr.clear_accumulated_suspended_duration();
   accumulated_suspended_duration = absl::ZeroDuration();
   legacy_time_constraints_need_resync = false;
+  if (IsArrayChild()) {
+    SetArrayChildStarted(false);
+  }
 }
 
 bool JobInCtld::ArrayMaterializationComplete() const {
@@ -2381,10 +2384,26 @@ void JobInCtld::SetArrayParentStarted(bool started) {
   runtime_attr.set_array_parent_started(started);
 }
 
+bool JobInCtld::HasArrayChildStartedFlag() const {
+  return runtime_attr.has_array_child_started();
+}
+
+bool JobInCtld::IsArrayChildStarted() const {
+  return runtime_attr.has_array_child_started() &&
+         runtime_attr.array_child_started();
+}
+
+void JobInCtld::SetArrayChildStarted(bool started) {
+  runtime_attr.set_array_child_started(started);
+}
+
 void JobInCtld::SetArrayTaskIdentity(job_id_t val, array_task_id_t task_id) {
   auto* array_task = runtime_attr.mutable_array_task();
   array_task->set_array_job_id(val);
   array_task->set_task_id(task_id);
+  if (!runtime_attr.has_array_child_started()) {
+    runtime_attr.set_array_child_started(false);
+  }
 }
 
 std::optional<JobInCtld::ArrayTaskIdentity> JobInCtld::GetArrayTaskIdentity()

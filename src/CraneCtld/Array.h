@@ -216,6 +216,11 @@ class ArrayManager {
 
   // Called after a materialized child has successfully started.
   bool OnChildStarted(JobInCtld* child);
+  // Retries persisting an already-started pending array parent before its
+  // finishing child is purged from EmbeddedDB. Returns true when no retry is
+  // needed or persistence succeeded; false when the caller should retain the
+  // child record in EmbeddedDB for recovery replay.
+  bool EnsureParentStartPersisted(job_id_t array_job_id);
 
   // Called when a materialized child reaches a terminal status.
   std::vector<FinalizedArrayParent> OnChildTerminal(

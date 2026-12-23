@@ -796,12 +796,6 @@ bool RocksDbEmbeddedStore::GetScalar_(Cf cf, std::string const& key,
   return true;
 }
 
-bool RocksDbEmbeddedStore::KeyExists_(Cf cf, std::string const& key) const {
-  std::string data;
-  auto status = db_->Get(ReadOptions_(), Handle_(cf), key, &data);
-  return status.ok();
-}
-
 bool RocksDbEmbeddedStore::StoreProto_(
     rocks_txn_id_t txn_id, RocksStoreKind kind, std::string const& key,
     google::protobuf::MessageLite const& value) {
@@ -824,7 +818,15 @@ bool RocksDbEmbeddedStore::StoreProto_(
 bool RocksDbEmbeddedStore::StoreProtoIfExists_(
     rocks_txn_id_t txn_id, RocksStoreKind kind, std::string const& key,
     google::protobuf::MessageLite const& value) {
-  if (!KeyExists_(CfFromStoreKind_(kind), key)) return true;
+  std::string data;
+  auto status =
+      db_->Get(ReadOptions_(), Handle_(CfFromStoreKind_(kind)), key, &data);
+  if (status.IsNotFound()) return true;
+  if (!status.ok()) {
+    CRANE_ERROR("RocksDB failed to check key {} before update: {}", key,
+                ToString_(status));
+    return false;
+  }
   return StoreProto_(txn_id, kind, key, value);
 }
 

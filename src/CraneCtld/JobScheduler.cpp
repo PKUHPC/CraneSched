@@ -646,12 +646,14 @@ bool JobScheduler::Init() {
             "move it to the ended queue.",
             job_id);
         job->SetStatus(crane::grpc::Failed);
-        job->SetEndTimeByUnixSecond(recovery_time_sec);
-        // Keep start_time unset in EmbeddedDB for deferred pending array
-        // children so replaying final_queue after an aborted Init() does not
-        // mistake the synthetic archival timestamp for an actual child start.
+        // Set start_time before end_time so SetEndTime's ClampEnd cannot clamp
+        // recovery_time_sec forward to a stale future pending estimate. Keep
+        // start_time unset in EmbeddedDB for deferred pending array children so
+        // replaying final_queue after an aborted Init() does not mistake the
+        // synthetic archival timestamp for an actual child start.
         job->SetStartTimeByUnixSecond(
             defer_purge_for_array_tracking ? 0 : recovery_time_sec);
+        job->SetEndTimeByUnixSecond(recovery_time_sec);
         ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
                                                           job->RuntimeAttr());
         if (!ok) {
@@ -742,10 +744,16 @@ bool JobScheduler::Init() {
         job_id);
     job->SetStatus(crane::grpc::Failed);
     job->SetEndTime(absl::Now());
-    if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
+    if (job->IsArrayChild() && job->ArrayJobId().has_value() &&
+        job->ArrayTaskId().has_value()) {
       {
         LockGuard pending_guard(&m_pending_job_map_mtx_);
-        if (auto track = m_array_manager_->TrackRecoveredTerminalChild(job);
+        // A recovered job without a valid daemon step never reached the live
+        // start callback; track materialization without using its pre-RPC
+        // scheduling timestamp as parent start evidence.
+        if (auto track = m_array_manager_->TrackRecoveredTerminalChild(
+                job->ArrayJobId().value(), job->ArrayTaskId().value(), job_id,
+                absl::UnixEpoch());
             !track.has_value()) {
           CRANE_ERROR(
               "Failed to track invalid recovered array child #{} for parent "
@@ -922,8 +930,10 @@ bool JobScheduler::Init() {
         }
       }
       if (attr.has_array_task()) {
+        const bool child_unstarted =
+            attr.has_array_child_started() && !attr.array_child_started();
         const absl::Time start_time =
-            attr.start_time().seconds() > 0
+            (!child_unstarted && attr.start_time().seconds() > 0)
                 ? absl::FromUnixSeconds(attr.start_time().seconds())
                 : absl::UnixEpoch();
         recovered_terminal_array_children_to_track.push_back(
@@ -6840,6 +6850,10 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
           g_account_meta_container->FreeMetaRunningResource(*job);
           if (!job->licenses_count.empty())
             g_license_manager->FreeLicense(job->licenses_count);
+          if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
+            m_array_manager_->EnsureParentStartPersisted(
+                job->ArrayJobId().value());
+          }
 
           // Collect raw ptr for batch EmbeddedDB write (first write:
           // terminal status). ResetAndRequeueJobs_ handles the reset afterward.
@@ -6878,11 +6892,15 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
 
           context.job_raw_ptrs.insert(job.get());
           if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
+            const job_id_t parent_id = job->ArrayJobId().value();
             auto parents = m_array_manager_->OnChildTerminal(
                 job.get(), context.job_raw_ptrs);
             final_array_parents.insert(final_array_parents.end(),
                                        std::make_move_iterator(parents.begin()),
                                        std::make_move_iterator(parents.end()));
+            if (!m_array_manager_->EnsureParentStartPersisted(parent_id)) {
+              context.retain_in_embedded_db_job_ids.insert(job->JobId());
+            }
           }
           context.job_ptrs.emplace(std::move(job));
 
@@ -6915,6 +6933,12 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       if (!context.step_raw_ptrs.contains(step))
         rn_steps.push_back({step->job_id, step->StepId(), step->StepDbId(),
                             step->RuntimeAttr()});
+    }
+    for (auto* job : context.pending_append_steps_jobs) {
+      if (job->IsArrayChild() && job->ArrayJobId().has_value() &&
+          !job->IsArrayChildStarted()) {
+        m_array_manager_->OnChildStarted(job);
+      }
     }
     SpliceFinalArrayParentsFromPendingMapNoLock_(final_array_parents);
   }  // Release m_pending_job_map_mtx_, m_running_job_map_mtx_ and
@@ -7366,7 +7390,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
                             "status_change/mongo_insert_jobs");
     mongo_insert_span.SetAttribute(
         "job_count", static_cast<int64_t>(context.job_raw_ptrs.size()));
-    final_job_result = ProcessFinalJobs_(context.job_raw_ptrs);
+    final_job_result = ProcessFinalJobs_(context.job_raw_ptrs,
+                                         context.retain_in_embedded_db_job_ids);
     mongo_insert_span.SetAttribute("ok", final_job_result.ok);
     mongo_insert_span.SetAttribute("persist_ms", final_job_result.persist_ms);
     mongo_insert_span.SetAttribute("mongo_insert_ms",
@@ -9045,8 +9070,10 @@ void JobScheduler::PurgeFinalSteps_(const std::vector<step_db_id_t>& db_ids,
 }
 
 JobScheduler::FinalTransferResult JobScheduler::ProcessFinalJobs_(
-    const std::unordered_set<JobInCtld*>& jobs) {
-  FinalTransferResult result = PersistAndTransferJobsToMongodb_(jobs);
+    const std::unordered_set<JobInCtld*>& jobs,
+    const std::unordered_set<job_id_t>& retain_in_embedded_db_job_ids) {
+  FinalTransferResult result =
+      PersistAndTransferJobsToMongodb_(jobs, retain_in_embedded_db_job_ids);
   result.plugin_hook_enqueue_ms = CallPluginHookForFinalJobs_(jobs);
   return result;
 }
@@ -9102,7 +9129,8 @@ int64_t JobScheduler::CallPluginHookForFinalJobs_(
 
 JobScheduler::FinalTransferResult
 JobScheduler::PersistAndTransferJobsToMongodb_(
-    std::unordered_set<JobInCtld*> const& jobs) {
+    std::unordered_set<JobInCtld*> const& jobs,
+    const std::unordered_set<job_id_t>& retain_in_embedded_db_job_ids) {
   FinalTransferResult result;
   if (jobs.empty()) return result;
 
@@ -9173,19 +9201,24 @@ JobScheduler::PersistAndTransferJobsToMongodb_(
   result.mongo_inserted = true;
 
   std::unordered_map<job_id_t, job_db_id_t> db_ids;
-  for (JobInCtld* job : jobs) db_ids[job->JobId()] = job->JobDbId();
-
-  auto purge_begin = std::chrono::steady_clock::now();
-  if (!g_embedded_db_client->PurgeEndedJobs(db_ids)) {
-    result.ok = false;
-    result.failed_stage = "job_final_embedded_purge_failed";
-    CRANE_ERROR(
-        "Failed to call g_embedded_db_client->PurgeEndedJobs() "
-        "for final jobs");
+  for (JobInCtld* job : jobs) {
+    if (retain_in_embedded_db_job_ids.contains(job->JobId())) continue;
+    db_ids[job->JobId()] = job->JobDbId();
   }
-  result.purge_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - purge_begin)
-                        .count();
+
+  if (!db_ids.empty()) {
+    auto purge_begin = std::chrono::steady_clock::now();
+    if (!g_embedded_db_client->PurgeEndedJobs(db_ids)) {
+      result.ok = false;
+      result.failed_stage = "job_final_embedded_purge_failed";
+      CRANE_ERROR(
+          "Failed to call g_embedded_db_client->PurgeEndedJobs() "
+          "for final jobs");
+    }
+    result.purge_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - purge_begin)
+                          .count();
+  }
 
   return result;
 }
@@ -9253,6 +9286,11 @@ JobScheduler::ResetAndRequeueJobs_(
       final_parents.insert(final_parents.end(),
                            std::make_move_iterator(parents.begin()),
                            std::make_move_iterator(parents.end()));
+      if (child->ArrayJobId().has_value() &&
+          !m_array_manager_->EnsureParentStartPersisted(
+              child->ArrayJobId().value())) {
+        drop_ids.erase(child->JobId());
+      }
     }
     SpliceFinalArrayParentsFromPendingMapNoLock_(final_parents);
   }

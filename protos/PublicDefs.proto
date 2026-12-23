@@ -353,6 +353,10 @@ message RuntimeAttrOfJob {
   // distinguishing persisted actual start_time from pending scheduler
   // estimates.
   optional bool array_parent_started = 38;
+  // For array children: whether this child attempt passed the live start
+  // callback (AllocSteps succeeded), distinguishing genuine starts from
+  // pre-RPC scheduling timestamps during recovery.
+  optional bool array_child_started = 39;
 }
 
 message StepToCtld {
