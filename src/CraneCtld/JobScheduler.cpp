@@ -380,8 +380,15 @@ bool JobScheduler::Init() {
     job_id_t child_id{0};
     absl::Time start_time{absl::UnixEpoch()};
   };
+  struct RecoveredRequeuedArrayChild {
+    job_id_t parent_id{0};
+    array_task_id_t task_id{0};
+    job_id_t child_id{0};
+  };
   std::vector<RecoveredTerminalArrayChild>
       recovered_terminal_array_children_to_track;
+  std::vector<RecoveredRequeuedArrayChild>
+      recovered_requeued_pending_array_children;
   std::unordered_map<job_id_t, job_db_id_t> deferred_ended_job_db_ids_to_purge;
   std::vector<job_id_t> failed_recovered_running_job_ids;
   auto fail_recovered_running_job = [this, &recovered_running_jobs](
@@ -612,20 +619,15 @@ bool JobScheduler::Init() {
       }
 
       bool defer_purge_for_array_tracking = false;
-      if (job->IsArrayChild()) {
+      const bool is_legitimate_requeued_array_child =
+          job->IsArrayChild() && job->RequeueCount() > 0 &&
+          job->ArrayJobId().has_value() && job->ArrayTaskId().has_value();
+      if (job->IsArrayChild() && !is_legitimate_requeued_array_child) {
         if (!mark_job_as_failed) {
           CRANE_ERROR(
               "Recovered array child #{} from pending queue, but array "
               "children must never be pending in the direct-to-running design.",
               job_id);
-        }
-        if (job->ArrayJobId().has_value() && job->ArrayTaskId().has_value()) {
-          recovered_terminal_array_children_to_track.push_back(
-              {.parent_id = job->ArrayJobId().value(),
-               .task_id = job->ArrayTaskId().value(),
-               .child_id = job_id,
-               .start_time = absl::UnixEpoch()});
-          defer_purge_for_array_tracking = true;
         }
         mark_job_as_failed = true;
       }
@@ -639,8 +641,21 @@ bool JobScheduler::Init() {
               "job",
               job->Username());
           mark_job_as_failed = true;
-        } else
+        } else if (!job->IsArrayChild()) {
+          // Array parents own submit-slot accounting via
+          // RecoverAccountingForRegisteredParents().
           g_account_meta_container->UserAddJob(job->Username());
+        }
+      }
+
+      if (mark_job_as_failed && job->IsArrayChild() &&
+          job->ArrayJobId().has_value() && job->ArrayTaskId().has_value()) {
+        recovered_terminal_array_children_to_track.push_back(
+            {.parent_id = job->ArrayJobId().value(),
+             .task_id = job->ArrayTaskId().value(),
+             .child_id = job_id,
+             .start_time = absl::UnixEpoch()});
+        defer_purge_for_array_tracking = true;
       }
 
       if (!mark_job_as_failed && job->deadline_time != infiniteFuture) {
@@ -649,6 +664,12 @@ bool JobScheduler::Init() {
       }
 
       if (!mark_job_as_failed) {
+        if (is_legitimate_requeued_array_child) {
+          recovered_requeued_pending_array_children.push_back(
+              {.parent_id = job->ArrayJobId().value(),
+               .task_id = job->ArrayTaskId().value(),
+               .child_id = job_id});
+        }
         RequeueRecoveredJobIntoPendingQueueLock_(std::move(job));
       } else {
         // If a batch job failed to requeue the job into pending queue due to
@@ -1025,6 +1046,31 @@ bool JobScheduler::Init() {
       if (!fail_recovered_running_job(child_id, "array parent bind failed")) {
         return false;
       }
+    }
+
+    for (const auto& entry : recovered_requeued_pending_array_children) {
+      if (!m_array_manager_->IsRegisteredParent(entry.parent_id)) {
+        CRANE_ERROR(
+            "Recovered requeued pending array child #{} for missing parent "
+            "#{}.",
+            entry.child_id, entry.parent_id);
+        continue;
+      }
+      if (auto track = m_array_manager_->RecordRecoveredParentStartForChild(
+              entry.parent_id, entry.task_id, entry.child_id,
+              absl::UnixEpoch());
+          !track.has_value()) {
+        CRANE_ERROR(
+            "Failed to track recovered requeued pending array child #{} for "
+            "parent #{}: {}.",
+            entry.child_id, entry.parent_id, CraneErrStr(track.error()));
+        if (track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+          return false;
+        }
+        continue;
+      }
+      m_array_manager_->TrackRecoveredUnfinishedChild(entry.parent_id,
+                                                      entry.child_id);
     }
 
     for (const auto& entry : recovered_terminal_array_children_to_track) {
