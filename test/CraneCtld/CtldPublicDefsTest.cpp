@@ -774,6 +774,42 @@ TEST(CtldTerminalDependencyTest, SuccessRequiresCompletedStatusAndZeroExit) {
   }
 }
 
+TEST(CtldTerminalDependencyTest,
+     SetDependencyClearsPreviousAndNormalizesEmpty) {
+  Ctld::JobInCtld job;
+  crane::grpc::Dependencies first;
+  auto* c1 = first.add_deps();
+  c1->set_job_id(10);
+  c1->set_type(crane::grpc::AFTER_OK);
+  job.SetDependency(first);
+  ASSERT_EQ(job.Dependencies().deps.size(), 1U);
+  EXPECT_TRUE(job.Dependencies().deps.contains(10));
+
+  crane::grpc::Dependencies second;
+  second.set_is_or(true);
+  auto* c2 = second.add_deps();
+  c2->set_job_id(20);
+  c2->set_type(crane::grpc::AFTER_ANY);
+  c2->set_delay_seconds(30);
+  job.SetDependency(second);
+  ASSERT_EQ(job.Dependencies().deps.size(), 1U);
+  EXPECT_FALSE(job.Dependencies().deps.contains(10));
+  EXPECT_TRUE(job.Dependencies().deps.contains(20));
+  EXPECT_TRUE(job.Dependencies().is_or);
+
+  crane::grpc::Dependencies empty_or;
+  empty_or.set_is_or(true);
+  job.SetDependency(empty_or);
+  EXPECT_TRUE(job.Dependencies().deps.empty());
+  EXPECT_FALSE(job.Dependencies().is_or);
+  EXPECT_FALSE(job.Dependencies().is_failed());
+  EXPECT_TRUE(job.Dependencies().is_met(absl::FromUnixSeconds(100)));
+
+  crane::grpc::JobInfo info;
+  job.SetFieldsOfJobInfo(&info);
+  EXPECT_FALSE(info.has_dependency_status());
+}
+
 TEST(CtldAccountingTimeTest, TerminalReportIsClampedToStart) {
   const absl::Time start =
       absl::FromUnixSeconds(1'700'000'000) + absl::Milliseconds(900);

@@ -426,6 +426,7 @@ message ModifyJobRequest {
     Deadline = 3;
     Suspend = 4;
     Resume = 5;
+    Dependency = 6;
   }
 
   uint32 uid = 1;
@@ -442,6 +443,7 @@ message ModifyJobRequest {
     // If hold_seconds == MaxInt64, add a hold constraint without timer.
     int64 hold_seconds = 7;
     google.protobuf.Timestamp deadline_time = 8;
+    Dependencies dependencies = 9;
   }
 }
 

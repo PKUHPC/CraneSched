@@ -2083,13 +2083,22 @@ func StringToTxnAction(str string) (protos.TxnAction, bool) {
 
 	return 0, false
 }
-func SetJobDependencies(job *protos.JobToCtld, depStr string) error {
+
+var (
+	digitsOnlyPattern = regexp.MustCompile(`^\d+$`)
+	depJobListPattern = regexp.MustCompile(`^[\d+:a-zA-Z]+$`)
+)
+
+func ParseJobDependencies(depStr string) (*protos.Dependencies, error) {
 	depStr = strings.TrimSpace(depStr)
+	if depStr == "" {
+		return &protos.Dependencies{}, nil
+	}
 
 	hasComma := strings.Contains(depStr, ",")
 	hasQuestion := strings.Contains(depStr, "?")
 	if hasComma && hasQuestion {
-		return fmt.Errorf("cannot use both ',' and '?' in the dependency string")
+		return nil, fmt.Errorf("cannot use both ',' and '?' in the dependency string")
 	}
 
 	sep := ","
@@ -2097,25 +2106,14 @@ func SetJobDependencies(job *protos.JobToCtld, depStr string) error {
 		sep = "?"
 	}
 
-	job.Dependencies = &protos.Dependencies{
+	result := &protos.Dependencies{
 		IsOr: hasQuestion,
 	}
 
-	// Regex: (type):(job_id[+delay][:job_id[+delay]]...)
-	depPattern := regexp.MustCompile(`^(after|afterok|afternotok|afterany):(.+)$`)
-	jobPattern := regexp.MustCompile(`(\d+)(?:\+([^:]+))?(?::|$)`)
-
-	depStrList := strings.Split(depStr, sep)
-	for _, subDepStr := range depStrList {
-		matches := depPattern.FindStringSubmatch(subDepStr)
-		if matches == nil {
-			return fmt.Errorf("unrecognized dependency string: %s", subDepStr)
-		}
-
-		depTypeStr, jobsStr := matches[1], matches[2]
-
-		if !regexp.MustCompile(`^[\d+:a-zA-Z]+$`).MatchString(jobsStr) {
-			return fmt.Errorf("invalid job list format in '%s': should only contain job_id[+delay] separated by ':'", jobsStr)
+	for subDepStr := range strings.SplitSeq(depStr, sep) {
+		depTypeStr, jobsStr, ok := strings.Cut(subDepStr, ":")
+		if !ok || jobsStr == "" {
+			return nil, fmt.Errorf("unrecognized dependency string: %s", subDepStr)
 		}
 
 		var depType protos.DependencyType
@@ -2128,39 +2126,63 @@ func SetJobDependencies(job *protos.JobToCtld, depStr string) error {
 			depType = protos.DependencyType_AFTER_NOT_OK
 		case "afterany":
 			depType = protos.DependencyType_AFTER_ANY
+		default:
+			return nil, fmt.Errorf("unrecognized dependency string: %s", subDepStr)
 		}
 
-		jobMatches := jobPattern.FindAllStringSubmatch(jobsStr, -1)
-		if jobMatches == nil {
-			return fmt.Errorf("no valid job IDs found in: %s", subDepStr)
+		if !depJobListPattern.MatchString(jobsStr) {
+			return nil, fmt.Errorf("invalid job list format in '%s': should only contain job_id[+delay] separated by ':'", jobsStr)
 		}
 
-		for _, jobMatch := range jobMatches {
-			jobId, err := strconv.ParseUint(jobMatch[1], 10, 32)
-			if err != nil {
-				return fmt.Errorf("invalid job ID '%s' in dependency: %v", jobMatch[1], err)
+		for item := range strings.SplitSeq(jobsStr, ":") {
+			if item == "" {
+				return nil, fmt.Errorf("invalid job list format in '%s': should only contain job_id[+delay] separated by ':'", jobsStr)
 			}
-			var delaySeconds uint64 = 0
-			if jobMatch[2] != "" {
-				delayStr := jobMatch[2]
-				// If delayStr contains only digits, treat it as minutes by default
-				if regexp.MustCompile(`^\d+$`).MatchString(delayStr) {
-					delayStr = delayStr + "m"
+			idStr, delayRaw, hasDelay := strings.Cut(item, "+")
+			if !digitsOnlyPattern.MatchString(idStr) {
+				return nil, fmt.Errorf("invalid job ID '%s' in dependency", idStr)
+			}
+			jobId, err := strconv.ParseUint(idStr, 10, 32)
+			if err != nil {
+				return nil, fmt.Errorf("invalid job ID '%s' in dependency: %v", idStr, err)
+			}
+
+			var delaySeconds uint64
+			if hasDelay {
+				if delayRaw == "" {
+					return nil, fmt.Errorf("invalid delay format '' in dependency")
+				}
+				delayStr := delayRaw
+				if digitsOnlyPattern.MatchString(delayStr) {
+					delayStr += "m"
 				}
 				seconds, err := ParseRelativeTime(delayStr)
 				if err != nil {
-					return fmt.Errorf("invalid delay format '%s' in dependency: %v", jobMatch[2], err)
+					return nil, fmt.Errorf("invalid delay format '%s' in dependency: %v", delayRaw, err)
 				}
 				delaySeconds = uint64(seconds)
 			}
 
-			job.Dependencies.Deps = append(job.Dependencies.Deps, &protos.DependencyCondition{
+			result.Deps = append(result.Deps, &protos.DependencyCondition{
 				JobId:        uint32(jobId),
 				Type:         depType,
 				DelaySeconds: delaySeconds,
 			})
 		}
 	}
+
+	return result, nil
+}
+
+func SetJobDependencies(job *protos.JobToCtld, depStr string) error {
+	if strings.TrimSpace(depStr) == "" {
+		return fmt.Errorf("unrecognized dependency string: %s", depStr)
+	}
+	deps, err := ParseJobDependencies(depStr)
+	if err != nil {
+		return err
+	}
+	job.Dependencies = deps
 	return nil
 }
 

@@ -2476,6 +2476,12 @@ void JobInCtld::SetAllocatedRes(ResourceV3&& val) {
 }
 
 void JobInCtld::SetDependency(const crane::grpc::Dependencies& grpc_deps) {
+  dependencies.deps.clear();
+  if (grpc_deps.deps().empty()) {
+    dependencies.is_or = false;
+    dependencies.ready_time = absl::InfinitePast();
+    return;
+  }
   if (grpc_deps.is_or()) {
     dependencies.is_or = true;
     dependencies.ready_time = absl::InfiniteFuture();
@@ -2492,21 +2498,34 @@ void JobInCtld::UpdateDependency(job_id_t dep_job_id, absl::Time event_time) {
   dependencies.update(dep_job_id, event_time);
 }
 
+bool JobInCtld::IsAfterSatisfied() const {
+  return status != crane::grpc::JobStatus::Pending ||
+         (IsArrayParent() && IsArrayParentStarted());
+}
+
 void JobInCtld::AddDependent(crane::grpc::DependencyType dep_type,
-                             job_id_t dep_job_id) {
-  if (dep_type == crane::grpc::DependencyType::AFTER &&
-      (status != crane::grpc::JobStatus::Pending ||
-       (IsArrayParent() && IsArrayParentStarted()))) {
-    g_job_scheduler->AddDependencyEvent(dep_job_id, job_id, start_time);
+                             job_id_t dep_job_id, uint64_t dep_generation) {
+  if (dep_type == crane::grpc::DependencyType::AFTER && IsAfterSatisfied()) {
+    g_job_scheduler->AddDependencyEvent(dep_job_id, job_id, start_time,
+                                        dep_generation);
   } else {
-    dependents[dep_type].push_back(dep_job_id);
+    dependents[dep_type].push_back({dep_job_id, dep_generation});
   }
+}
+
+void JobInCtld::RemoveDependent(crane::grpc::DependencyType dep_type,
+                                job_id_t dep_job_id) {
+  if (!crane::grpc::DependencyType_IsValid(dep_type)) return;
+  std::erase_if(dependents[dep_type], [dep_job_id](const DependentEntry& e) {
+    return e.job_id == dep_job_id;
+  });
 }
 
 void JobInCtld::TriggerDependencyEvents(
     const crane::grpc::DependencyType& dep_type, absl::Time event_time) {
-  for (job_id_t dependent_id : dependents[dep_type]) {
-    g_job_scheduler->AddDependencyEvent(dependent_id, job_id, event_time);
+  for (const DependentEntry& entry : dependents[dep_type]) {
+    g_job_scheduler->AddDependencyEvent(entry.job_id, job_id, event_time,
+                                        entry.generation);
   }
 }
 

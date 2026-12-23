@@ -351,7 +351,7 @@ ERRO[0000] command execution failed
 Modify job attributes including priority, time limit, comment, and email settings.
 
 ```bash
-ccontrol update jobid=<job_id> [priority=<priority>] [timelimit=<timelimit>] [comment=<comment>] [mailuser=<email>] [mailtype=<type>] [deadline=<deadline>]
+ccontrol update jobid=<job_id> [priority=<priority>] [timelimit=<timelimit>] [comment=<comment>] [mailuser=<email>] [mailtype=<type>] [deadline=<deadline>] [dependency=<dependency>]
 ```
 
 **Parameters:**
@@ -363,6 +363,7 @@ ccontrol update jobid=<job_id> [priority=<priority>] [timelimit=<timelimit>] [co
 - **mailuser** (optional): Email address for notifications
 - **mailtype** (optional): Type of email notifications (NONE, BEGIN, END, FAIL, TIMELIMIT, ALL)
 - **deadline** (optional)：Deadline time(various time formats)
+- **dependency** (optional): New dependency expression for pending jobs (replaces existing dependencies; pass empty `dependency=` to clear)
 
 **Examples:**
 ```bash
@@ -377,6 +378,10 @@ ccontrol update jobid=11 priority=1 timelimit=01:00:00 comment="High priority jo
 
 # Update email notifications
 ccontrol update jobid=11 mailuser=user@example.com mailtype=END
+
+# Update or clear job dependencies
+ccontrol update jobid=11 dependency=afterok:10
+ccontrol update jobid=11 dependency=
 ```
 
 ```text
