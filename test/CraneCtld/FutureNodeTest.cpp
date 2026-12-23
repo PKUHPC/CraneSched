@@ -425,4 +425,32 @@ TEST_F(FutureNodeTest, ResetAndRemovedNodesClearPersistedRuntimeState) {
   EXPECT_FALSE(std::filesystem::exists(state_file));
 }
 
+TEST_F(FutureNodeTest, DirtySnapshotRetriesPersistenceOnIdempotentUpdate) {
+  g_meta_container->CranedUp("s1", {});
+  const auto state_file = g_config.CraneCtldDbPath.string() + ".nodes";
+  ASSERT_TRUE(std::filesystem::exists(state_file));
+
+  // Inject a transient storage failure by pointing CraneCtldDbPath into a
+  // nonexistent parent directory so SaveNodeState_ fails while in-memory drain
+  // isolation still succeeds.
+  const auto saved_db_path = g_config.CraneCtldDbPath;
+  g_config.CraneCtldDbPath = db_dir_ / "missing_dir" / "cranectld.db";
+  ASSERT_TRUE(
+      g_meta_container->UpdateNodeDrainState("s1", true, "transient-disk-err"));
+  EXPECT_EQ(ReadNode("s1").control_state(), crane::grpc::CRANE_DRAIN);
+  EXPECT_EQ(ReadNode("s1").state_reason(), "transient-disk-err");
+
+  // Restore storage path; an identical idempotent drain call must retry
+  // flushing the dirty snapshot instead of returning early.
+  g_config.CraneCtldDbPath = saved_db_path;
+  ASSERT_TRUE(
+      g_meta_container->UpdateNodeDrainState("s1", true, "transient-disk-err"));
+
+  RestartCtld();
+  const auto restored = ReadNode("s1");
+  EXPECT_EQ(restored.control_state(), crane::grpc::CRANE_DRAIN);
+  EXPECT_EQ(restored.state_reason(), "transient-disk-err");
+  EXPECT_TRUE(restored.has_registered());
+}
+
 }  // namespace

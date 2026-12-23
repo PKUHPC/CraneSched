@@ -255,14 +255,19 @@ class CranedMetaContainer final {
   std::vector<std::string> DeleteOrResetNodes_(
       const google::protobuf::RepeatedPtrField<std::string>& ids,
       bool reset_to_future);
-  bool SaveNodeState_(const crane::grpc::NodeStateSnapshot& snapshot);
+  bool SaveNodeState_(const crane::grpc::NodeStateSnapshot& snapshot,
+                      bool* dir_synced = nullptr);
   void RestoreNodeState_();
   // Updates the in-memory persisted runtime state for a single node.
-  // Acquires m_node_state_mtx_ as a strict leaf lock. Returns true if changed.
+  // Acquires m_node_state_mtx_ as a strict leaf lock (no disk I/O).
   bool SyncNodeRuntimeState_(const CranedMeta& node);
-  // Persists m_node_state_ if any runtime state update has not been flushed.
+  // Flushes any unpersisted node state snapshot to disk under
+  // m_node_state_io_mtx_ without holding m_node_state_mtx_ during I/O.
   bool FlushNodeState_();
 
+  // Serializes filesystem writes to .nodes; always ordered before
+  // m_node_state_mtx_ and never acquired inside SyncNodeRuntimeState_.
+  absl::Mutex m_node_state_io_mtx_;
   absl::Mutex m_node_state_mtx_;
   crane::grpc::NodeStateSnapshot m_node_state_
       ABSL_GUARDED_BY(m_node_state_mtx_);
