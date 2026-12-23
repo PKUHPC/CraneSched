@@ -1139,10 +1139,12 @@ bool JobScheduler::Init() {
       CRANE_ERROR(
           "UpdateRuntimeAttrOfJob failed for invalid requeued array child #{}.",
           job_id);
+      return false;
     }
     if (!g_db_client->InsertJob(job.get())) {
       CRANE_ERROR("InsertJob failed for invalid requeued array child #{}.",
                   job_id);
+      return false;
     }
     if (!g_embedded_db_client->PurgeEndedJobs({{job_id, job_db_id}})) {
       CRANE_ERROR("PurgeEndedJobs failed for invalid requeued array child #{}.",

@@ -49,6 +49,7 @@ class SharedTestMongodbClient final : public MongodbClient {
  public:
   void SetOverrides(std::optional<TestMongodbOverrides> overrides) {
     overrides_ = std::move(overrides);
+    fail_next_insert_job_for_id_.reset();
     archived_keys_.clear();
     archived_status_by_job_id_.clear();
   }
@@ -57,6 +58,10 @@ class SharedTestMongodbClient final : public MongodbClient {
     if (overrides_.has_value()) {
       overrides_->archive_live_inserts = enabled;
     }
+  }
+
+  void FailNextInsertJobFor(job_id_t job_id) {
+    fail_next_insert_job_for_id_ = job_id;
   }
 
   bool CheckJobDbIdExisted(int64_t job_db_id, int32_t requeue_count) override {
@@ -80,6 +85,11 @@ class SharedTestMongodbClient final : public MongodbClient {
   }
 
   bool InsertJob(JobInCtld* job) override {
+    if (fail_next_insert_job_for_id_.has_value() &&
+        *fail_next_insert_job_for_id_ == job->JobId()) {
+      fail_next_insert_job_for_id_.reset();
+      return false;
+    }
     if (overrides_.has_value() && overrides_->archive_live_inserts) {
       archived_keys_.emplace(job->JobDbId(), job->RequeueCount());
       archived_status_by_job_id_[job->JobId()] = {
@@ -194,6 +204,7 @@ class SharedTestMongodbClient final : public MongodbClient {
 
  private:
   std::optional<TestMongodbOverrides> overrides_;
+  std::optional<job_id_t> fail_next_insert_job_for_id_;
   std::set<std::pair<int64_t, int32_t>> archived_keys_;
   std::unordered_map<
       job_id_t, std::tuple<crane::grpc::JobStatus, uint32_t, int64_t, int64_t>>
@@ -3403,7 +3414,6 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     // does not auto-run after restart; parent stays unfinalized.
     ResetSchedulerForFreshInit();
     ASSERT_TRUE(g_job_scheduler->Init());
-    g_job_scheduler->Shutdown();
 
     ASSERT_TRUE(
         g_embedded_db_client->FetchJobDataInDb(0, child_db_id, &stored));
@@ -3425,12 +3435,14 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
           (std::vector<job_id_t>{child_id}));
     }
 
-    // Explicit release persisted to EmbeddedDB (held=false) must be preserved
-    // across a subsequent Init() rather than re-holding due to requeue_count.
-    auto released_attr = stored.runtime_attr();
-    released_attr.set_held(false);
-    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(0, child_db_id,
-                                                             released_attr));
+    // Explicit release via the real HoldReleaseJobAsync API must persist
+    // held=false and be preserved across a subsequent Init() rather than
+    // re-holding due to requeue_count.
+    EXPECT_EQ(
+        g_job_scheduler->HoldReleaseJobAsync(child_id, 0, /*by_admin=*/true)
+            .get(),
+        CraneErrCode::SUCCESS);
+    g_job_scheduler->Shutdown();
 
     ResetSchedulerForFreshInit();
     ASSERT_TRUE(g_job_scheduler->Init());
@@ -3471,6 +3483,8 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
         0, orphan_pending->JobDbId(), orphan_pending->RuntimeAttr()));
     const job_id_t orphan_pending_id = orphan_pending->JobId();
     const job_db_id_t orphan_pending_db_id = orphan_pending->JobDbId();
+    const job_id_t dep_orphan_any_id =
+        env.MakeDependent(orphan_pending_id, crane::grpc::AFTER_ANY, 0);
 
     // Case 2: pending_queue requeued child (requeue_count=1) with out-of-range
     // task_id (99 not in 1-2).
@@ -3523,11 +3537,49 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     const job_id_t oob_final_id = oob_final->JobId();
     const job_db_id_t oob_final_db_id = oob_final->JobDbId();
 
+    // First Init(): inject a one-shot Mongo InsertJob failure for
+    // orphan_pending. Init() must abort and retain the Failed record in
+    // EmbeddedDB instead of purging it before archival succeeds.
     ResetSchedulerForFreshInit();
-    ASSERT_TRUE(g_job_scheduler->Init());
-    g_job_scheduler->Shutdown();
+    static_cast<SharedTestMongodbClient*>(g_db_client.get())
+        ->FailNextInsertJobFor(orphan_pending_id);
+    EXPECT_FALSE(g_job_scheduler->Init());
 
     crane::grpc::JobInEmbeddedDb stored;
+    ASSERT_TRUE(g_embedded_db_client->FetchJobDataInDb(0, orphan_pending_db_id,
+                                                       &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Failed);
+    EXPECT_EQ(stored.runtime_attr().requeue_count(), 1);
+    const int64_t persisted_end_sec =
+        stored.runtime_attr().end_time().seconds();
+    EXPECT_GT(persisted_end_sec, 0);
+    EXPECT_EQ(stored.runtime_attr().start_time().seconds(), persisted_end_sec);
+
+    // Second Init(): replays the retained Failed record from final_queue,
+    // archives it to Mongo, purges EmbeddedDB, and satisfies direct
+    // afterany:<orphan_pending_id> with the archived end_time.
+    ResetSchedulerForFreshInit();
+    ASSERT_TRUE(g_job_scheduler->Init());
+
+    bool orphan_dep_resolved = false;
+    for (int i = 0; i < 200; ++i) {
+      {
+        absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+        auto it = g_job_scheduler->m_pending_job_map_.find(dep_orphan_any_id);
+        ASSERT_NE(it, g_job_scheduler->m_pending_job_map_.end());
+        if (it->second->Dependencies().deps.empty()) {
+          orphan_dep_resolved = true;
+          EXPECT_EQ(it->second->Dependencies().ready_time,
+                    absl::FromUnixSeconds(persisted_end_sec));
+          break;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(orphan_dep_resolved);
+
+    g_job_scheduler->Shutdown();
+
     for (auto [cid, cdb] : {std::pair{orphan_pending_id, orphan_pending_db_id},
                             std::pair{oob_pending_id, oob_pending_db_id},
                             std::pair{orphan_final_id, orphan_final_db_id},
