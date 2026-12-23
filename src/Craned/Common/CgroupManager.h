@@ -55,6 +55,7 @@ enum class Controller : uint8_t {
   CPU_CONTROLLER,
   DEVICES_CONTROLLER,
   CPUSET_CONTROLLER,
+  PIDS_CONTROLLER,
 
   MEMORY_CONTROLLER_V2,
   CPU_CONTROLLER_V2,
@@ -81,6 +82,7 @@ enum class ControllerFile : uint8_t {
 
   CPUSET_CPUS,
   CPUSET_MEMS,
+  PIDS_MAX,
 
   // V2
   CPU_WEIGHT_V2,
@@ -94,6 +96,7 @@ enum class ControllerFile : uint8_t {
 
   CPUSET_CPUS_V2,
   CPUSET_MEMS_V2,
+  PIDS_MAX_V2,
   // root cgroup controller can't be change or created
 
   CONTROLLER_FILE_COUNT,
@@ -130,6 +133,7 @@ constexpr std::array<std::string_view,
         "cpu",
         "devices",
         "cpuset",
+        "pids",
         // V2
         "memory",
         "cpu",
@@ -156,6 +160,7 @@ constexpr std::array<std::string_view,
 
         "cpuset.cpus",
         "cpuset.mems",
+        "pids.max",
 
         // V2
         "cpu.weight",
@@ -169,6 +174,7 @@ constexpr std::array<std::string_view,
 
         "cpuset.cpus",
         "cpuset.mems",
+        "pids.max",
     };
 
 }  // namespace Internal
@@ -283,7 +289,8 @@ constexpr ControllerFlags CG_V1_BASE_CONTROLLERS =
     CgConstant::Controller::MEMORY_CONTROLLER |
     CgConstant::Controller::FREEZE_CONTROLLER |
     CgConstant::Controller::DEVICES_CONTROLLER |
-    CgConstant::Controller::BLOCK_CONTROLLER;
+    CgConstant::Controller::BLOCK_CONTROLLER |
+    CgConstant::Controller::PIDS_CONTROLLER;
 
 constexpr ControllerFlags CG_V1_INT_JOB_CONTROLLERS =
     CG_V1_BASE_CONTROLLERS | CgConstant::Controller::CPUSET_CONTROLLER;
@@ -299,6 +306,19 @@ enum class CgroupV2CleanupMode : uint8_t {
   SYNC_RMDIR = 0,
   ASYNC_RMDIR,
 };
+
+struct CgroupPidsPolicy {
+  bool constrain_pids{true};
+  uint64_t pids_max_per_cpu{1024};
+  uint64_t min_pids_max{512};
+  uint64_t max_pids_max{0};
+};
+
+// Computes the effective pids.max limit for a job cgroup given its allocated
+// CPU count on this node. Returns std::nullopt when pids limiting is disabled
+// or yields no limit.
+std::optional<uint64_t> ComputeCgroupPidsMax(double cpu_count,
+                                             const CgroupPidsPolicy& policy);
 
 class CgroupV2FsBackend;
 
@@ -354,6 +374,7 @@ class CgroupInterface {
   virtual bool SetMemorySwLimitBytes(uint64_t mem_bytes) = 0;
   virtual bool SetMemorySoftLimitBytes(uint64_t memory_bytes) = 0;
   virtual bool SetBlockioWeight(uint64_t weight) = 0;
+  virtual bool SetPidsMax(uint64_t pids_max) = 0;
   virtual bool SetDeviceAccess(const std::unordered_set<SlotId>& devices,
                                bool set_read, bool set_write,
                                bool set_mknod) = 0;
@@ -390,6 +411,7 @@ class CgroupV1 : public CgroupInterface {
   bool SetMemorySwLimitBytes(uint64_t mem_bytes) override;
   bool SetMemorySoftLimitBytes(uint64_t memory_bytes) override;
   bool SetBlockioWeight(uint64_t weight) override;
+  bool SetPidsMax(uint64_t pids_max) override;
 
   bool SetDeviceAccess(const std::unordered_set<SlotId>& devices, bool set_read,
                        bool set_write, bool set_mknod) override;
@@ -415,6 +437,7 @@ class CgroupV2 : public CgroupInterface {
   bool SetMemorySwLimitBytes(uint64_t mem_bytes) override;
   bool SetMemorySoftLimitBytes(uint64_t memory_bytes) override;
   bool SetBlockioWeight(uint64_t weight) override;
+  bool SetPidsMax(uint64_t pids_max) override;
 
   // use BPF
   /**
@@ -570,6 +593,8 @@ class CgroupManager {
   static void ConfigureCgroupOpConcurrency(uint32_t concurrency);
   static void ConfigureCgroupV2FastPath(bool enabled);
   static void ConfigureCgroupV2CleanupMode(std::string_view mode);
+  static void ConfigurePidsPolicy(const CgroupPidsPolicy& policy);
+  static CgroupPidsPolicy PidsPolicy() { return m_pids_policy_; }
   static void ShutdownCgroupV2FastPath();
   static sem_t* CgroupOpSemaphore();
 
@@ -701,6 +726,7 @@ class CgroupManager {
   inline static bool m_cgroup_v2_fast_path_enabled_{true};
   inline static CgroupV2CleanupMode m_cgroup_v2_cleanup_mode_{
       CgroupV2CleanupMode::SYNC_RMDIR};
+  inline static CgroupPidsPolicy m_pids_policy_{};
   inline static std::shared_ptr<CgroupV2FsBackend> m_v2_fs_backend_;
 
   // Overflow pool — modified only from event loop (single-threaded).

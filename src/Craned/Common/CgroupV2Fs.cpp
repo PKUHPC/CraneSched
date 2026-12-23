@@ -333,7 +333,27 @@ bool CgroupV2FsBackend::Probe(ControllerFlags mounted_controllers) {
                              CgConstant::Controller::MEMORY_CONTROLLER_V2 |
                              CgConstant::Controller::IO_CONTROLLER_V2 |
                              CgConstant::Controller::CPUSET_CONTROLLER_V2;
-  if (!EnsureSubtreeControllers_(root_path_, required)) {
+  enabled_optional_controllers_ = NO_CONTROLLER_FLAG;
+  const bool want_pids = static_cast<bool>(
+      mounted_controllers & CgConstant::Controller::PIDS_CONTROLLER_V2);
+  if (want_pids) {
+    if (EnsureSubtreeControllers_(
+            root_path_,
+            required | CgConstant::Controller::PIDS_CONTROLLER_V2)) {
+      enabled_optional_controllers_ |=
+          ControllerFlags{CgConstant::Controller::PIDS_CONTROLLER_V2};
+    } else {
+      CRANE_WARN(
+          "Cgroup v2 pids controller could not be enabled in root "
+          "subtree_control; continuing without pids limits");
+      if (!EnsureSubtreeControllers_(root_path_, required)) {
+        CRANE_WARN(
+            "Cgroup v2 fast path disabled: failed to prepare root subtree "
+            "controllers");
+        return false;
+      }
+    }
+  } else if (!EnsureSubtreeControllers_(root_path_, required)) {
     CRANE_WARN(
         "Cgroup v2 fast path disabled: failed to prepare root subtree "
         "controllers");
