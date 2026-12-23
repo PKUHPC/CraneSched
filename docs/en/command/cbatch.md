@@ -51,7 +51,7 @@ JOBID PARTITION NAME     USER     ACCOUNT   STATUS TYPE TIME    TIMELIMIT NODES 
 
 ### Resource Specifications
 - **-N, --nodes uint32**: Number of nodes to run the job (default: 1)
-- **-c, --cpus-per-task float**: Number of CPU cores required per task (default: 1)
+- **-c, --cpus-per-task float**: CPU cores per task (minimum 0.02, default 1)
 - **--ntasks-per-node uint32**: Number of tasks to invoke on each node (default: 1)
 - **--mem string**: Maximum amount of real memory. Supports GB (G, g), MB (M, m), KB (K, k) and Bytes (B), default unit is MB
 - **--gres string**: Generic resources required per task, format: `gpu:a100:1` or `gpu:1`
@@ -120,6 +120,14 @@ Container-related options are used to create Pod jobs that support container exe
 - **-v, --version**: Display cbatch version
 - **--signal**: Send signal to job
 
+### Requeuing jobs
+
+- **--requeue**: Allow the job to be requeued after node failure, node communication failure, or a system-level launch failure, or by a `ccontrol requeue` request.
+- **--no-requeue**: Prevent the job from being requeued. Mutually exclusive with `--requeue`.
+
+When neither option is specified, the cluster's `JobRequeue` setting controls requeue eligibility.
+`--requeue` does not automatically retry ordinary nonzero exits, application crashes, timeouts, or out-of-memory failures. A requeued job keeps its job ID and starts the batch script from the beginning.
+
 ## Usage Examples
 
 ### Basic Job Submission
@@ -154,7 +162,7 @@ Flags:
   -D, --chdir string             Working directory of the job
       --comment string           Comment of the job
   -C, --config string            Path to configuration file (default "/etc/crane/config.yaml")
-  -c, --cpus-per-task float      Number of cpus required per job (default 1)
+  -c, --cpus-per-task float      CPU cores per task (minimum 0.02) (default 1)
   -d, --dependency string        Conditions for job to execute
   -e, --error string             Redirection path of standard error of the script
   -x, --exclude string           Exclude specific nodes from allocating (commas separated list)

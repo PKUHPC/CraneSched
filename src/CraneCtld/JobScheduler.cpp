@@ -56,6 +56,19 @@ bool ViolatesContainerStepTaskLimit_(const StepInCtld& step) {
          step.ntasks > step.node_num;
 }
 
+std::expected<void, std::string> CheckCpusPerTask(const auto& request) {
+  // Check the original request. Both 0.019 and 0.02 round to 5/256 CPU.
+  constexpr double kMinCpusPerTask = 0.02;
+  if (request.has_cpus_per_task() &&
+      (!std::isfinite(request.cpus_per_task()) ||
+       request.cpus_per_task() < kMinCpusPerTask)) {
+    return std::unexpected(
+        fmt::format("Invalid --cpus-per-task: must be finite and at least {}",
+                    kMinCpusPerTask));
+  }
+  return {};
+}
+
 std::expected<void, std::string> CheckMpiProtocol(std::string_view protocol) {
   if (!protocol.empty() && protocol != kMpiTypePmix && protocol != kMpiTypePmi2)
     return std::unexpected("Unsupported MPI protocol.");
@@ -454,6 +467,8 @@ bool JobScheduler::Init() {
         auto max_end_time = job->EndTime();
         auto end_time = std::min(now, max_end_time);
         job->SetEndTime(end_time);
+        const bool should_requeue = job->ShouldRequeue();
+        if (!result && !should_requeue) job->SetRequeueRequested(false);
         ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
                                                           job->RuntimeAttr());
         if (!ok) {
@@ -461,9 +476,10 @@ bool JobScheduler::Init() {
               "UpdateRuntimeAttrOfJob failed for job #{} when "
               "mark the job as FAILED.",
               job_id);
+          return false;
         }
 
-        if (job->ShouldRequeue()) {
+        if (should_requeue) {
           g_db_client->InsertJob(job.get());
           bool requeue_ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
           if (requeue_ok) {
@@ -485,14 +501,17 @@ bool JobScheduler::Init() {
           continue;
         }
 
-        if (!result)
+        if (!result) {
+          *job_in_embedded_db.mutable_runtime_attr() = job->RuntimeAttr();
+          snapshot.final_queue.emplace(job_db_id,
+                                       std::move(job_in_embedded_db));
           CRANE_INFO(
               "Failed to acquire job attributes for restored running job "
               "#{}. "
               "Error Code: {}. "
               "Mark it as FAILED and move it to the ended queue.",
               job_id, CraneErrStr(result.error().code()));
-        else {
+        } else {
           CRANE_INFO("Mark running interactive job {} as FAILED.", job_id);
 
           ok = g_db_client->InsertJob(job.get());
@@ -1273,6 +1292,7 @@ bool JobScheduler::Init() {
 std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
     const JobInCtld* job) {
   if (job == nullptr) return std::unexpected("null job pointer");
+  if (auto valid = CheckCpusPerTask(job->JobToCtld()); !valid) return valid;
   if (job->gids.empty()) return std::unexpected("GID list must not be empty");
   if (job->gids.size() > kMaxExecutionGroups)
     return std::unexpected("GID list exceeds maximum size");
@@ -1320,6 +1340,7 @@ std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
 std::expected<void, std::string> JobScheduler::PreStepSubmitCheck(
     const CommonStepInCtld* step) {
   if (step == nullptr) return std::unexpected("null step pointer");
+  if (auto valid = CheckCpusPerTask(step->StepToCtld()); !valid) return valid;
   if (step->gids.empty()) return std::unexpected("GID list must not be empty");
   if (step->gids.size() > kMaxExecutionGroups)
     return std::unexpected("GID list exceeds maximum size");
@@ -9989,6 +10010,10 @@ bool JobScheduler::RecoverJobSteps(
 
 CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
                                                         bool is_recovery) {
+  // Container steps enter the submission queue without PreStepSubmitCheck.
+  if (!CheckCpusPerTask(step->StepToCtld()))
+    return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
+
   // The parent Pod configuration first becomes available during submission
   // here. Apply the inherited identity before scheduling or node
   // reconciliation.

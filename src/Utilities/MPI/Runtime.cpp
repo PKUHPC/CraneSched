@@ -21,7 +21,7 @@
 #include <algorithm>
 #include <array>
 
-#include "Pmix/Server.h"
+#include "PmixPluginLoader.h"
 #ifdef HAVE_PMI2
 #  include "PMI/Server.h"
 #endif
@@ -49,7 +49,7 @@ bool IsInheritedIdentityVariable(std::string_view name) {
 
 std::unique_ptr<Runtime> CreateRuntime(std::string_view protocol) {
 #ifdef HAVE_PMIX
-  if (protocol == kMpiTypePmix) return pmix::CreateRuntime();
+  if (protocol == kMpiTypePmix) return CreatePmixRuntime();
 #endif
 #ifdef HAVE_PMI2
   if (protocol == kMpiTypePmi2) return pmi::CreateRuntime();

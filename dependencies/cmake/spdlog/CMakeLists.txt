@@ -1,5 +1,7 @@
 include(FetchContent)
 
+set(CMAKE_POSITION_INDEPENDENT_CODE TRUE)
+
 if (BUILD_SHARED_LIBS)
     set(SPDLOG_BUILD_SHARED ON)
 else ()

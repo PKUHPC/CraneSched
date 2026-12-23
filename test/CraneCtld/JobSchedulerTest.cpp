@@ -804,6 +804,63 @@ TEST_F(JobSchedulerTest, ChecksCapacityWithinNodeFilters) {
   }
 }
 
+TEST_F(JobSchedulerTest, MinimumCpusPerTaskUsesSubmittedValue) {
+  // 0.019 and 0.02 both round to 5/256 in the scheduler.
+  const struct {
+    std::optional<double> cpus;
+    bool accepted;
+  } cases[] = {{std::nullopt, true},
+               {-1.0, false},
+               {0.0, false},
+               {0.01, false},
+               {0.015625, false},
+               {0.019, false},
+               {0.02, true},
+               {0.5, true},
+               {std::numeric_limits<double>::quiet_NaN(), false},
+               {std::numeric_limits<double>::infinity(), false}};
+  for (const auto& [cpus, accepted] : cases) {
+    auto job_request = job_.JobToCtld();
+    auto request = Request();
+    if (cpus) {
+      job_request.set_cpus_per_task(*cpus);
+      request.set_cpus_per_task(*cpus);
+    } else {
+      job_request.clear_cpus_per_task();
+      request.clear_cpus_per_task();
+    }
+    SCOPED_TRACE(request.ShortDebugString());
+    Ctld::JobInCtld job;
+    job.SetFieldsByJobToCtld(job_request);
+    auto step = MakeStep(request);
+
+    auto job_check = Ctld::JobScheduler::PreJobSubmitCheck(&job);
+    auto step_check = Ctld::JobScheduler::PreStepSubmitCheck(step.get());
+    auto admission = Admit(step.get());
+    EXPECT_EQ(job_check.has_value(), accepted);
+    EXPECT_EQ(step_check.has_value(), accepted);
+    EXPECT_EQ(admission.has_value(), accepted);
+    if (!job_check)
+      EXPECT_NE(job_check.error().find("0.02"), std::string::npos);
+    if (!step_check)
+      EXPECT_NE(step_check.error().find("0.02"), std::string::npos);
+    if (!admission)
+      EXPECT_EQ(admission.error(), CraneErrCode::ERR_INVALID_PARAM);
+    if (!accepted) {
+      const auto invalid_job =
+          Ctld::JobScheduler::CheckJobValidity(&job, /*recovering=*/true);
+      ASSERT_FALSE(invalid_job.has_value());
+      EXPECT_EQ(invalid_job.error().code(), CraneErrCode::ERR_INVALID_PARAM);
+      EXPECT_NE(invalid_job.error().description().find("0.02"),
+                std::string::npos);
+      const auto invalid_step = Ctld::JobScheduler::AcquireStepAttributes(
+          step.get(), /*is_recovery=*/true);
+      ASSERT_FALSE(invalid_step.has_value());
+      EXPECT_EQ(invalid_step.error(), CraneErrCode::ERR_INVALID_PARAM);
+    }
+  }
+}
+
 TEST(ContainerSubmitCheckTest,
      PreJobSubmitCheckRejectsHostNetworkWithUsernsAndMultiTaskContainers) {
   auto make_container_job =

@@ -56,8 +56,7 @@ Number of nodes on which to run. Default: 1.
 **-c, --cpus-per-task=&lt;ncpus&gt;**
 
 :  **Applies to:** `job`, `step`  
-Number of CPUs required per task. This may be useful if the task is multithreaded and requires more than one CPU per
-task for optimal performance. Default: 1.
+CPU cores per task. The minimum is 0.02 and the default is 1. Multithreaded tasks can request more than one core.
 
 **--cpu-bind=&lt;mode&gt;**
 

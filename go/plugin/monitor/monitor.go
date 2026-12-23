@@ -32,6 +32,7 @@ import (
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/config"
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/db"
+	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/gpu"
 	"github.com/PKUHPC/CraneSched/go/plugin/monitor/pkg/monitor"
 
 	nested "github.com/antonfisher/nested-logrus-formatter"
@@ -69,18 +70,9 @@ var _ api.ResourceHooks = MonitorPlugin{}
 
 var PluginInstance = MonitorPlugin{}
 
-var gpuConfigs = map[string]struct {
-	pattern    *regexp.Regexp
-	validRange func(int) bool
-}{
-	"nvidia": {
-		pattern:    regexp.MustCompile(`/dev/nvidia(\d+)`),
-		validRange: func(num int) bool { return num >= 0 && num < 128 },
-	},
-	"iluvatar": {
-		pattern:    regexp.MustCompile(`/dev/iluvatar(\d+)`),
-		validRange: func(num int) bool { return num >= 0 && num < 128 },
-	},
+var gpuDevicePatterns = map[gpu.GPUType]*regexp.Regexp{
+	gpu.NVIDIA:   regexp.MustCompile(`^/dev/nvidia(\d+)$`),
+	gpu.ILUVATAR: regexp.MustCompile(`^/dev/iluvatar(\d+)$`),
 }
 
 type GlobalMonitor struct {
@@ -165,7 +157,10 @@ func (p MonitorPlugin) CreateCgroupHook(ctx *api.PluginContext) {
 
 	requestCpu := req.Resource.CpuCount
 	requestMemory := req.Resource.MemoryBytes
-	boundGPUs := getBoundGPUs(req.Resource.Gres, globalMonitor.config.Monitor.GPUType)
+	var boundGPUs []int
+	if globalMonitor.config.Monitor.Enabled.GPU {
+		boundGPUs = getBoundGPUs(req.Resource.Gres, globalMonitor.config.Monitor.GPUType)
+	}
 	resourceRequest := monitor.ResourceRequest{
 		ReqCPU:    requestCpu,
 		ReqMemory: requestMemory,
@@ -230,15 +225,22 @@ func (p MonitorPlugin) RegisterGrpcServices(server grpc.ServiceRegistrar) error 
 }
 
 func (p MonitorPlugin) ensureInitialized() error {
+	if globalMonitor.monitor == nil {
+		mon, err := monitor.NewMonitor(globalMonitor.config.Monitor)
+		if err != nil {
+			return fmt.Errorf("failed to create monitor: %w", err)
+		}
+		globalMonitor.monitor = mon
+		globalMonitor.config.Monitor.Enabled = mon.Enabled()
+	}
+
 	if db.GetInstance() == nil {
 		err := db.InitDB(globalMonitor.config)
 		if err != nil {
+			globalMonitor.monitor.Close()
+			globalMonitor.monitor = nil
 			return fmt.Errorf("failed to create database: %w", err)
 		}
-	}
-
-	if globalMonitor.monitor == nil {
-		globalMonitor.monitor = monitor.NewMonitor(globalMonitor.config.Monitor)
 	}
 
 	if globalMonitor.queryService == nil {
@@ -272,24 +274,26 @@ func setupLogging(logPath string) error {
 func getBoundGPUs(res *protos.DedicatedResourceInNode, gpuType string) []int {
 	boundGPUs := make([]int, 0)
 
-	gpuConfig, exists := gpuConfigs[gpuType]
-	if !exists {
+	resolvedType, ok := gpu.ResolveGPUType(gpuType)
+	pattern, exists := gpuDevicePatterns[resolvedType]
+	if !ok || !exists {
 		log.Errorf("Unsupported GPU type: %s", gpuType)
 		return boundGPUs
 	}
 
+	seen := make(map[int]struct{})
 	for deviceName, typeSlotMap := range res.GetNameTypeMap() {
 		if !strings.Contains(strings.ToLower(deviceName), "gpu") {
 			continue
 		}
 
-		for typeName, slots := range typeSlotMap.TypeSlotsMap {
+		for typeName, slots := range typeSlotMap.GetTypeSlotsMap() {
 			log.Infof("Device type: %s", typeName)
 
-			for _, slot := range slots.Slots {
-				matches := gpuConfig.pattern.FindStringSubmatch(slot)
+			for _, slot := range slots.GetSlots() {
+				matches := pattern.FindStringSubmatch(slot)
 				if len(matches) != 2 {
-					log.Errorf("Invalid %s GPU device path format: %s", gpuType, slot)
+					log.Errorf("Invalid %s GPU device path format: %s", resolvedType, slot)
 					continue
 				}
 
@@ -299,11 +303,15 @@ func getBoundGPUs(res *protos.DedicatedResourceInNode, gpuType string) []int {
 					continue
 				}
 
-				if gpuConfig.validRange(deviceNum) {
-					log.Infof("Bound %s GPU device number: %d", gpuType, deviceNum)
+				if gpu.ValidDeviceIndex(deviceNum) {
+					if _, dup := seen[deviceNum]; dup {
+						continue
+					}
+					seen[deviceNum] = struct{}{}
+					log.Infof("Bound %s GPU device number: %d", resolvedType, deviceNum)
 					boundGPUs = append(boundGPUs, deviceNum)
 				} else {
-					log.Warnf("Invalid %s GPU device number: %d", gpuType, deviceNum)
+					log.Warnf("Invalid %s GPU device number: %d", resolvedType, deviceNum)
 				}
 			}
 		}

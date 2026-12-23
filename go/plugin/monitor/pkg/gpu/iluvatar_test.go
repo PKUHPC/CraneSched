@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 package gpu
 
 import (
@@ -7,13 +9,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // fakeIxsmi drives a manager without the binary or the wall clock, so the
 // cache behaviour can be asserted rather than waited out.
 type fakeIxsmi struct {
 	calls   int
-	samples map[int]iluvatarSample
+	samples map[int]deviceSample
 	err     error
 	now     time.Time
 	nodes   int
@@ -22,7 +25,7 @@ type fakeIxsmi struct {
 func newFakeManager(f *fakeIxsmi) *IluvatarManager {
 	f.now = time.Unix(0, 0)
 	return &IluvatarManager{
-		queryFn: func() (map[int]iluvatarSample, error) {
+		queryFn: func() (map[int]deviceSample, error) {
 			f.calls++
 			return f.samples, f.err
 		},
@@ -71,7 +74,7 @@ func TestInitSurvivesTransientQueryFailure(t *testing.T) {
 	// Once ixsmi recovers, the next poll past the TTL must start reporting.
 	fake.advance(ixsmiCacheTTL)
 	fake.err = nil
-	fake.samples = map[int]iluvatarSample{0: {uuid: "GPU-0", temp: 42}}
+	fake.samples = map[int]deviceSample{0: {uuid: "GPU-0", temp: 42}}
 
 	device, err := m.GetDevice(0)
 	if err != nil {
@@ -208,7 +211,7 @@ func TestParseIxsmiOutputRejectsOutOfRangeIndex(t *testing.T) {
 func TestGetDeviceCountSpansHighestIndex(t *testing.T) {
 	// Device 1 dropped out of the snapshot: devices 0 and 2 must both stay
 	// reachable, so the count has to be 3 rather than the two rows parsed.
-	m := newFakeManager(&fakeIxsmi{samples: map[int]iluvatarSample{
+	m := newFakeManager(&fakeIxsmi{samples: map[int]deviceSample{
 		0: {uuid: "GPU-0"},
 		2: {uuid: "GPU-2"},
 	}})
@@ -234,7 +237,7 @@ func TestGetDeviceCountSpansDeviceNodes(t *testing.T) {
 	// sizes its device list once, so the driver's inventory has to win or
 	// device 3 stays excluded for the lifetime of the plugin.
 	m := newFakeManager(&fakeIxsmi{
-		samples: map[int]iluvatarSample{0: {uuid: "GPU-0"}, 1: {uuid: "GPU-1"}},
+		samples: map[int]deviceSample{0: {uuid: "GPU-0"}, 1: {uuid: "GPU-1"}},
 		nodes:   4,
 	})
 
@@ -255,7 +258,7 @@ func TestSnapshotCachesFailureAndRetriesAfterTTL(t *testing.T) {
 	m := newFakeManager(fake)
 
 	for i := 0; i < 8; i++ {
-		if _, err := m.snapshot(); !errors.Is(err, wantErr) {
+		if _, _, _, err := m.snapshot(); !errors.Is(err, wantErr) {
 			t.Fatalf("snapshot err = %v, want %v", err, wantErr)
 		}
 	}
@@ -265,11 +268,14 @@ func TestSnapshotCachesFailureAndRetriesAfterTTL(t *testing.T) {
 
 	fake.advance(ixsmiCacheTTL)
 	fake.err = nil
-	fake.samples = map[int]iluvatarSample{0: {uuid: "GPU-0", temp: 42}}
+	fake.samples = map[int]deviceSample{0: {uuid: "GPU-0", temp: 42}}
 
-	samples, err := m.snapshot()
+	samples, startedAt, sampledAt, err := m.snapshot()
 	if err != nil {
 		t.Fatalf("snapshot did not recover after the TTL expired: %v", err)
+	}
+	if !startedAt.Equal(fake.now) || !sampledAt.Equal(fake.now) {
+		t.Errorf("timestamps = (started=%v, sampled=%v), want %v", startedAt, sampledAt, fake.now)
 	}
 	if fake.calls != 2 {
 		t.Errorf("ixsmi invoked %d times, want a single retry", fake.calls)
@@ -280,11 +286,11 @@ func TestSnapshotCachesFailureAndRetriesAfterTTL(t *testing.T) {
 }
 
 func TestSnapshotServesSuccessFromCache(t *testing.T) {
-	fake := &fakeIxsmi{samples: map[int]iluvatarSample{0: {uuid: "GPU-0"}}}
+	fake := &fakeIxsmi{samples: map[int]deviceSample{0: {uuid: "GPU-0"}}}
 	m := newFakeManager(fake)
 
 	for i := 0; i < 5; i++ {
-		if _, err := m.snapshot(); err != nil {
+		if _, _, _, err := m.snapshot(); err != nil {
 			t.Fatalf("snapshot returned error: %v", err)
 		}
 	}
@@ -294,7 +300,7 @@ func TestSnapshotServesSuccessFromCache(t *testing.T) {
 }
 
 func TestIluvatarDeviceGetters(t *testing.T) {
-	fake := &fakeIxsmi{samples: map[int]iluvatarSample{
+	fake := &fakeIxsmi{samples: map[int]deviceSample{
 		1: {
 			uuid:     "GPU-3953cbaf",
 			pciBusID: "00000000:81:00.0",
@@ -350,6 +356,16 @@ func TestDescribeIxsmiExecErrorUsesStdout(t *testing.T) {
 	if !errors.Is(got, err) {
 		t.Error("wrapping must keep the original error inspectable")
 	}
+
+	timeoutCtx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	gotTimeout := describeIxsmiExecError(timeoutCtx, err, stdout)
+	if !errors.Is(gotTimeout, context.DeadlineExceeded) {
+		t.Errorf("timeout error = %v, want context.DeadlineExceeded in chain", gotTimeout)
+	}
+	if !strings.Contains(gotTimeout.Error(), "not a valid field to query") {
+		t.Errorf("timeout error = %q, want partial output detail preserved", gotTimeout)
+	}
 }
 
 func TestFirstLineTruncates(t *testing.T) {
@@ -364,19 +380,28 @@ func TestFirstLineTruncates(t *testing.T) {
 	if got := firstLine([]byte(long)); len(got) != 203 {
 		t.Errorf("firstLine length = %d, want 203", len(got))
 	}
+
+	multiByte := strings.Repeat("中", 250)
+	gotUTF8 := firstLine([]byte(multiByte))
+	if !utf8.ValidString(gotUTF8) {
+		t.Errorf("firstLine produced invalid UTF-8: %q", gotUTF8)
+	}
+	if gotRunes := utf8.RuneCountInString(gotUTF8); gotRunes != 203 {
+		t.Errorf("firstLine rune count = %d, want 203", gotRunes)
+	}
 }
 
 func TestCloseClearsCache(t *testing.T) {
-	fake := &fakeIxsmi{samples: map[int]iluvatarSample{0: {uuid: "GPU-0"}}}
+	fake := &fakeIxsmi{samples: map[int]deviceSample{0: {uuid: "GPU-0"}}}
 	m := newFakeManager(fake)
 
-	if _, err := m.snapshot(); err != nil {
+	if _, _, _, err := m.snapshot(); err != nil {
 		t.Fatalf("snapshot returned error: %v", err)
 	}
 	if err := m.Close(); err != nil {
 		t.Fatalf("Close returned error: %v", err)
 	}
-	if !m.sampledAt.IsZero() || m.samples != nil || m.err != nil {
+	if !m.startedAt.IsZero() || !m.sampledAt.IsZero() || m.samples != nil || m.err != nil {
 		t.Error("Close must drop the cached snapshot")
 	}
 }

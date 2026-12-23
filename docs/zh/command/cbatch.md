@@ -50,7 +50,7 @@ JOBID PARTITION NAME     USER     ACCOUNT   STATUS TYPE TIME    TIMELIMIT NODES 
 
 ### 资源规格
 - **-N, --nodes uint32**: 作业要运行的节点数量（默认值：1）
-- **-c, --cpus-per-task float**: 每个任务所需的 CPU 核心数（默认值：1）
+- **-c, --cpus-per-task float**: 每个任务所需的 CPU 核心数，最小值为 0.02，默认值为 1。
 - **--ntasks-per-node uint32**: 每个节点要调用的任务数量（默认值：1）
 - **--mem string**: 最大实际内存量，支持 GB（G，g）、MB（M，m）、KB（K，k）和字节（B），默认单位是 MB
 - **--gres string**: 每个任务所需的通用资源，格式：`gpu:a100:1` 或 `gpu:1`
@@ -119,6 +119,14 @@ JOBID PARTITION NAME     USER     ACCOUNT   STATUS TYPE TIME    TIMELIMIT NODES 
 - **-v, --version**: 显示 cbatch 版本
 - **--signal**: 发送信号给作业
 
+### 作业重新排队
+
+- **--requeue**：允许作业因节点故障、节点通信失败或系统侧启动失败重新排队，也允许通过 `ccontrol requeue` 请求重排。
+- **--no-requeue**：禁止作业重新排队，与 `--requeue` 互斥。
+
+未指定时，采用集群的 `JobRequeue` 配置判断作业是否允许重排。
+`--requeue` 不会让普通非零退出、程序崩溃、超时或 OOM 自动重试。重排保留作业 ID，批处理脚本从头执行。
+
 ## 使用示例
 
 ### 基本作业提交
@@ -154,7 +162,7 @@ Flags:
   -D, --chdir string             Working directory of the job
       --comment string           Comment of the job
   -C, --config string            Path to configuration file (default "/etc/crane/config.yaml")
-  -c, --cpus-per-task float      Number of cpus required per job (default 1)
+  -c, --cpus-per-task float      CPU cores per task (minimum 0.02) (default 1)
   -d, --dependency string        Conditions for job to execute
   -e, --error string             Redirection path of standard error of the script
   -x, --exclude string           Exclude specific nodes from allocating (commas separated list)

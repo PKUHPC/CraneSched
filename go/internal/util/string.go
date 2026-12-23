@@ -825,6 +825,15 @@ func CheckJobNameLength(name string) error {
 	return nil
 }
 
+const minCPUsPerTask = 0.02
+
+func checkCPUsPerTask(cpus *float64) error {
+	if cpus != nil && (math.IsNaN(*cpus) || math.IsInf(*cpus, 0) || *cpus < minCPUsPerTask) {
+		return fmt.Errorf("invalid --cpus-per-task. Expected a finite value of at least %g", minCPUsPerTask)
+	}
+	return nil
+}
+
 func CheckJobArgs(job *protos.JobToCtld) error {
 	if job.SubmittedSize == nil {
 		job.SubmittedSize = &protos.SubmittedJobSize{
@@ -877,8 +886,8 @@ func CheckJobArgs(job *protos.JobToCtld) error {
 	if job.NtasksPerNode > 0 && job.NtasksPerNode*job.NodeNumMax < job.Ntasks {
 		return fmt.Errorf("invalid argument: NtasksPerNode * NodeNum < Ntasks, unable to allocate resources")
 	}
-	if job.CpusPerTask != nil && *job.CpusPerTask <= 0 {
-		return fmt.Errorf("invalid --cpus-per-task")
+	if err := checkCPUsPerTask(job.CpusPerTask); err != nil {
+		return err
 	}
 	if err := CheckJobNameLength(job.Name); err != nil {
 		return err
@@ -966,8 +975,8 @@ func CheckStepArgs(step *protos.StepToCtld) error {
 		log.Warnf("Warning: NtasksPerNode * NodeNum < Ntasks, ignoring NtasksPerNode.")
 		step.NtasksPerNode = 0
 	}
-	if step.CpusPerTask != nil && *step.CpusPerTask <= 0 {
-		return fmt.Errorf("invalid --cpus-per-task")
+	if err := checkCPUsPerTask(step.CpusPerTask); err != nil {
+		return err
 	}
 	if err := CheckJobNameLength(step.Name); err != nil {
 		return err
