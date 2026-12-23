@@ -101,6 +101,9 @@ class CranedMetaContainer final {
   bool DrainNodeForFault(const std::string& craned_id,
                          const std::string& reason);
 
+  bool UpdateNodePowerState(const CranedId& craned_id,
+                            crane::grpc::CranedPowerState state);
+
   std::expected<CranedId, std::string> MatchFutureNode(
       const crane::grpc::FutureNodeCandidate& request,
       const std::string& craned_addr);
@@ -254,8 +257,17 @@ class CranedMetaContainer final {
       bool reset_to_future);
   bool SaveNodeState_(const crane::grpc::NodeStateSnapshot& snapshot);
   void RestoreNodeState_();
+  // Updates the in-memory persisted runtime state for a single node.
+  // Acquires m_node_state_mtx_ as a strict leaf lock. Returns true if changed.
+  bool SyncNodeRuntimeState_(const CranedMeta& node);
+  // Persists m_node_state_ if any runtime state update has not been flushed.
+  bool FlushNodeState_();
 
-  crane::grpc::NodeStateSnapshot m_node_state_;
+  absl::Mutex m_node_state_mtx_;
+  crane::grpc::NodeStateSnapshot m_node_state_
+      ABSL_GUARDED_BY(m_node_state_mtx_);
+  uint64_t m_node_state_version_ ABSL_GUARDED_BY(m_node_state_mtx_){0};
+  uint64_t m_node_state_flushed_version_ ABSL_GUARDED_BY(m_node_state_mtx_){0};
 
  private:  // Helper functions
   // Whether node_hostname is already the NodeName or NodeHostname of a node

@@ -276,4 +276,153 @@ TEST_F(FutureNodeTest, CreatedNodesAndBindingsSurviveRestart) {
   EXPECT_EQ(ReadNode("worker01").hostname(), "d1");
 }
 
+TEST_F(FutureNodeTest, DrainedPoweredOffNodeStateSurvivesRestart) {
+  // Never-registered static node starts unregistered.
+  {
+    const auto initial = ReadNode("s1");
+    EXPECT_EQ(initial.resource_state(), crane::grpc::CRANE_DOWN);
+    EXPECT_FALSE(initial.has_registered());
+    EXPECT_EQ(initial.control_state(), crane::grpc::CRANE_NONE);
+    EXPECT_TRUE(initial.state_reason().empty());
+  }
+
+  g_meta_container->CranedUp("s1", {});
+  {
+    crane::grpc::ModifyCranedStateRequest req;
+    req.set_uid(1000);
+    req.set_new_state(crane::grpc::CRANE_DRAIN);
+    req.set_reason("power-saving");
+    req.add_craned_ids("s1");
+    const auto reply = g_meta_container->ChangeNodeState(req);
+    ASSERT_EQ(reply.modified_nodes_size(), 1);
+  }
+  g_meta_container->CranedDown("s1");
+
+  const auto before_restart = ReadNode("s1");
+  ASSERT_EQ(before_restart.resource_state(), crane::grpc::CRANE_DOWN);
+  ASSERT_FALSE(before_restart.responding());
+  ASSERT_TRUE(before_restart.has_registered());
+  ASSERT_EQ(before_restart.control_state(), crane::grpc::CRANE_DRAIN);
+  ASSERT_EQ(before_restart.state_reason(), "power-saving");
+  ASSERT_TRUE(before_restart.has_state_reason_uid());
+  ASSERT_EQ(before_restart.state_reason_uid(), 1000U);
+  ASSERT_GT(before_restart.state_reason_time().seconds(), 0);
+  ASSERT_TRUE(before_restart.has_outage());
+  ASSERT_GT(before_restart.outage().time().seconds(), 0);
+
+  // Powered-off node does not reconnect after restart; state and reason must
+  // still be restored so clients report drain* instead of unk* without reason.
+  RestartCtld();
+
+  const auto after_restart = ReadNode("s1");
+  EXPECT_EQ(after_restart.resource_state(), crane::grpc::CRANE_DOWN);
+  EXPECT_FALSE(after_restart.responding());
+  EXPECT_TRUE(after_restart.has_registered());
+  EXPECT_EQ(after_restart.control_state(), crane::grpc::CRANE_DRAIN);
+  EXPECT_EQ(after_restart.state_reason(), "power-saving");
+  ASSERT_TRUE(after_restart.has_state_reason_uid());
+  EXPECT_EQ(after_restart.state_reason_uid(), 1000U);
+  EXPECT_EQ(after_restart.state_reason_time().seconds(),
+            before_restart.state_reason_time().seconds());
+  ASSERT_TRUE(after_restart.has_outage());
+  EXPECT_EQ(after_restart.outage().uid(), before_restart.outage().uid());
+  EXPECT_EQ(after_restart.outage().time().seconds(),
+            before_restart.outage().time().seconds());
+
+  // Reconnecting after restart keeps the drain state, reason, and outage until
+  // an explicit resume clears them.
+  g_meta_container->CranedUp("s1", {});
+  const auto reconnected = ReadNode("s1");
+  EXPECT_EQ(reconnected.resource_state(), crane::grpc::CRANE_IDLE);
+  EXPECT_TRUE(reconnected.responding());
+  EXPECT_EQ(reconnected.control_state(), crane::grpc::CRANE_DRAIN);
+  EXPECT_EQ(reconnected.state_reason(), "power-saving");
+  ASSERT_TRUE(reconnected.has_outage());
+
+  {
+    crane::grpc::ModifyCranedStateRequest req;
+    req.set_uid(1000);
+    req.set_new_state(crane::grpc::CRANE_NONE);
+    req.add_craned_ids("s1");
+    const auto reply = g_meta_container->ChangeNodeState(req);
+    ASSERT_EQ(reply.modified_nodes_size(), 1);
+  }
+  RestartCtld();
+  const auto after_resume_restart = ReadNode("s1");
+  EXPECT_EQ(after_resume_restart.control_state(), crane::grpc::CRANE_NONE);
+  EXPECT_TRUE(after_resume_restart.state_reason().empty());
+  EXPECT_FALSE(after_resume_restart.has_state_reason_uid());
+  EXPECT_FALSE(after_resume_restart.has_outage());
+  EXPECT_TRUE(after_resume_restart.has_registered());
+}
+
+TEST_F(FutureNodeTest, PowerStateAndAutoDrainSurviveRestart) {
+  g_meta_container->CranedUp("s1", {});
+  ASSERT_TRUE(
+      g_meta_container->UpdateNodeDrainState("s1", true, "Prolog failed"));
+  ASSERT_TRUE(g_meta_container->UpdateNodePowerState(
+      "s1", crane::grpc::CRANE_POWER_POWEREDOFF));
+  // Controlled power-off does not record an unexpected outage.
+  g_meta_container->CranedDown("s1");
+
+  RestartCtld();
+
+  const auto node = ReadNode("s1");
+  EXPECT_EQ(node.resource_state(), crane::grpc::CRANE_DOWN);
+  EXPECT_TRUE(node.has_registered());
+  EXPECT_EQ(node.control_state(), crane::grpc::CRANE_DRAIN);
+  EXPECT_EQ(node.state_reason(), "Prolog failed");
+  EXPECT_FALSE(node.has_state_reason_uid());
+  EXPECT_FALSE(node.has_outage());
+  EXPECT_EQ(node.power_state(), crane::grpc::CRANE_POWER_POWEREDOFF);
+
+  // Fault drain on an already-down node also persists across restarts.
+  ASSERT_TRUE(Match("worker01", "10.0.1.1"));
+  ASSERT_TRUE(g_meta_container->DrainNodeForFault(
+      "f1", "Supervisor launch failed (not ready)"));
+  RestartCtld();
+  const auto faulted = ReadNode("f1");
+  EXPECT_EQ(faulted.control_state(), crane::grpc::CRANE_DRAIN);
+  EXPECT_EQ(faulted.state_reason(), "Supervisor launch failed (not ready)");
+}
+
+TEST_F(FutureNodeTest, ResetAndRemovedNodesClearPersistedRuntimeState) {
+  ASSERT_EQ(Match("worker01", "10.0.1.1"), "f1");
+  g_meta_container->CranedUp("f1", {});
+  ASSERT_TRUE(
+      g_meta_container->UpdateNodeDrainState("f1", true, "maintenance"));
+  g_meta_container->CranedDown("f1");
+
+  const auto reply = ResetToFuture({"f1"});
+  ASSERT_EQ(reply.modified_nodes_size(), 1);
+  // No nodes or runtime states remain, so the .nodes file is removed.
+  const auto state_file = g_config.CraneCtldDbPath.string() + ".nodes";
+  EXPECT_FALSE(std::filesystem::exists(state_file));
+
+  RestartCtld();
+  const auto reset_node = ReadNode("f1");
+  EXPECT_EQ(reset_node.resource_state(), crane::grpc::CRANE_FUTURE);
+  EXPECT_EQ(reset_node.control_state(), crane::grpc::CRANE_NONE);
+  EXPECT_TRUE(reset_node.state_reason().empty());
+  EXPECT_FALSE(reset_node.has_registered());
+  EXPECT_FALSE(reset_node.has_outage());
+
+  // Removing a configured node that had persisted runtime state prunes the
+  // stale entry without failing controller startup.
+  g_meta_container->CranedUp("s1", {});
+  ASSERT_TRUE(
+      g_meta_container->UpdateNodeDrainState("s1", true, "power-saving"));
+  ASSERT_TRUE(std::filesystem::exists(state_file));
+
+  g_config.Nodes.erase("s1");
+  g_config.NodeOrder.erase(
+      std::remove(g_config.NodeOrder.begin(), g_config.NodeOrder.end(), "s1"),
+      g_config.NodeOrder.end());
+  g_config.Partitions["batch"].nodes.erase("s1");
+
+  RestartCtld();
+  EXPECT_TRUE(ReadNode("s1").hostname().empty());
+  EXPECT_FALSE(std::filesystem::exists(state_file));
+}
+
 }  // namespace

@@ -3216,12 +3216,11 @@ grpc::Status CraneCtldServiceImpl::PowerStateChange(
              request->craned_id(),
              crane::grpc::CranedPowerState_Name(request->state()));
 
-  auto craned_meta = g_meta_container->GetCranedMetaPtr(request->craned_id());
-  if (!craned_meta) {
+  if (!g_meta_container->UpdateNodePowerState(request->craned_id(),
+                                              request->state())) {
     response->set_ok(false);
     return grpc::Status::OK;
   }
-  craned_meta->power_state = request->state();
 
   if (g_config.Plugin.Enabled && g_plugin_client != nullptr) {
     std::vector<crane::grpc::plugin::CranedEventInfo> event_list;

@@ -57,6 +57,59 @@ bool NaturalLess(std::string_view a, std::string_view b) {
   return i == a.size();
 }
 
+bool HasNonDefaultRuntimeState(const CranedMeta& node) {
+  return node.drain || !node.state_reason.empty() ||
+         node.state_reason_uid.has_value() ||
+         node.state_reason_time != absl::UnixEpoch() || node.has_registered ||
+         node.outage.has_value() ||
+         node.power_state != crane::grpc::CRANE_POWER_IDLE;
+}
+
+crane::grpc::NodeRuntimeState BuildNodeRuntimeState(const CranedMeta& node) {
+  crane::grpc::NodeRuntimeState state;
+  state.set_node_name(node.static_meta.hostname);
+  state.set_drain(node.drain);
+  state.set_state_reason(node.state_reason);
+  if (node.state_reason_uid) state.set_state_reason_uid(*node.state_reason_uid);
+  if (node.state_reason_time != absl::UnixEpoch())
+    state.mutable_state_reason_time()->set_seconds(
+        absl::ToUnixSeconds(node.state_reason_time));
+  state.set_has_registered(node.has_registered);
+  if (node.outage) {
+    state.mutable_outage()->set_uid(node.outage->uid);
+    state.mutable_outage()->mutable_time()->set_seconds(
+        absl::ToUnixSeconds(node.outage->time));
+  }
+  state.set_power_state(node.power_state);
+  return state;
+}
+
+bool NodeRuntimeStateEqual(const crane::grpc::NodeRuntimeState& lhs,
+                           const crane::grpc::NodeRuntimeState& rhs) {
+  if (lhs.node_name() != rhs.node_name() || lhs.drain() != rhs.drain() ||
+      lhs.state_reason() != rhs.state_reason() ||
+      lhs.has_state_reason_uid() != rhs.has_state_reason_uid() ||
+      (lhs.has_state_reason_uid() &&
+       lhs.state_reason_uid() != rhs.state_reason_uid()) ||
+      lhs.has_state_reason_time() != rhs.has_state_reason_time() ||
+      (lhs.has_state_reason_time() && lhs.state_reason_time().seconds() !=
+                                          rhs.state_reason_time().seconds()) ||
+      lhs.has_registered() != rhs.has_registered() ||
+      lhs.has_outage() != rhs.has_outage() ||
+      lhs.power_state() != rhs.power_state()) {
+    return false;
+  }
+  if (lhs.has_outage()) {
+    if (lhs.outage().uid() != rhs.outage().uid() ||
+        lhs.outage().has_time() != rhs.outage().has_time() ||
+        (lhs.outage().has_time() &&
+         lhs.outage().time().seconds() != rhs.outage().time().seconds())) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
@@ -77,96 +130,104 @@ std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
   auto cpu_numa_map = AffinityManager::BuildCpuNumaMap(numa_nodes);
 
   auto part_ids = GetNodePartitions_(craned_id);
+  bool runtime_state_changed = false;
+  {
+    std::vector<util::Synchronized<PartitionMeta>::ExclusivePtr> part_meta_ptrs;
+    part_meta_ptrs.reserve(part_ids.size());
 
-  std::vector<util::Synchronized<PartitionMeta>::ExclusivePtr> part_meta_ptrs;
-  part_meta_ptrs.reserve(part_ids.size());
+    auto raw_part_metas_map_ = partition_meta_map_.GetMapSharedPtr();
 
-  auto raw_part_metas_map_ = partition_meta_map_.GetMapSharedPtr();
+    // Acquire all partition locks first.
+    for (PartitionId const& part_id : part_ids)
+      part_meta_ptrs.emplace_back(
+          raw_part_metas_map_->at(part_id).GetExclusivePtr());
 
-  // Acquire all partition locks first.
-  for (PartitionId const& part_id : part_ids)
-    part_meta_ptrs.emplace_back(
-        raw_part_metas_map_->at(part_id).GetExclusivePtr());
-
-  // Then acquire craned meta lock.
-  auto node_meta = craned_meta_map_[craned_id];
-  if (!node_meta) return nullptr;
-  if (node_meta->alive) {
-    CRANE_TRACE("Craned {} is trying to up, but it's already alive, skip it.",
-                craned_id);
-    return node_meta->cpu_numa_map;
-  }
-
-  node_meta->alive = true;
-  node_meta->has_registered = true;
-  if (!node_meta->drain) node_meta->outage.reset();
-
-  node_meta->remote_meta = CranedRemoteMeta(remote_meta);
-  if (remote_meta.has_node_topo_info() &&
-      remote_meta.node_topo_info().sockets() != 0) {
-    uint32_t reported = remote_meta.node_topo_info().sockets();
-    if (reported != node_meta->static_meta.node_topo_info.sockets) {
-      CRANE_WARN(
-          "Craned {} reports sockets={} but config has sockets={}; "
-          "using reported value.",
-          craned_id, reported, node_meta->static_meta.node_topo_info.sockets);
+    // Then acquire craned meta lock.
+    auto node_meta = craned_meta_map_[craned_id];
+    if (!node_meta) return nullptr;
+    if (node_meta->alive) {
+      CRANE_TRACE("Craned {} is trying to up, but it's already alive, skip it.",
+                  craned_id);
+      return node_meta->cpu_numa_map;
     }
-    node_meta->static_meta.node_topo_info.sockets = reported;
-  }
-  node_meta->static_meta.node_topo_info.numa_nodes = std::move(numa_nodes);
-  node_meta->cpu_numa_map = cpu_numa_map;
-  for (auto& partition_meta : part_meta_ptrs) {
-    PartitionGlobalMeta& part_global_meta =
-        partition_meta->partition_global_meta;
-    part_global_meta.res_avail += node_meta->res_avail;
-    part_global_meta.alive_craned_cnt++;
+
+    node_meta->alive = true;
+    node_meta->has_registered = true;
+    if (!node_meta->drain) node_meta->outage.reset();
+    runtime_state_changed = SyncNodeRuntimeState_(*node_meta);
+
+    node_meta->remote_meta = CranedRemoteMeta(remote_meta);
+    if (remote_meta.has_node_topo_info() &&
+        remote_meta.node_topo_info().sockets() != 0) {
+      uint32_t reported = remote_meta.node_topo_info().sockets();
+      if (reported != node_meta->static_meta.node_topo_info.sockets) {
+        CRANE_WARN(
+            "Craned {} reports sockets={} but config has sockets={}; "
+            "using reported value.",
+            craned_id, reported, node_meta->static_meta.node_topo_info.sockets);
+      }
+      node_meta->static_meta.node_topo_info.sockets = reported;
+    }
+    node_meta->static_meta.node_topo_info.numa_nodes = std::move(numa_nodes);
+    node_meta->cpu_numa_map = cpu_numa_map;
+    for (auto& partition_meta : part_meta_ptrs) {
+      PartitionGlobalMeta& part_global_meta =
+          partition_meta->partition_global_meta;
+      part_global_meta.res_avail += node_meta->res_avail;
+      part_global_meta.alive_craned_cnt++;
+    }
   }
 
+  if (runtime_state_changed) FlushNodeState_();
   CRANE_INFO("Craned {} is up now.", craned_id);
   return cpu_numa_map;
 }
 
 void CranedMetaContainer::CranedDown(const CranedId& craned_id) {
   auto part_ids = GetNodePartitions_(craned_id);
+  bool runtime_state_changed = false;
+  {
+    std::vector<util::Synchronized<PartitionMeta>::ExclusivePtr> part_meta_ptrs;
+    part_meta_ptrs.reserve(part_ids.size());
 
-  std::vector<util::Synchronized<PartitionMeta>::ExclusivePtr> part_meta_ptrs;
-  part_meta_ptrs.reserve(part_ids.size());
+    LockResReduceEvents();
 
-  LockResReduceEvents();
+    auto raw_part_metas_map = partition_meta_map_.GetMapSharedPtr();
 
-  auto raw_part_metas_map = partition_meta_map_.GetMapSharedPtr();
+    // Acquire all partition locks first.
+    for (PartitionId const& part_id : part_ids) {
+      auto& raw_part_meta = raw_part_metas_map->at(part_id);
+      part_meta_ptrs.emplace_back(raw_part_meta.GetExclusivePtr());
+    }
 
-  // Acquire all partition locks first.
-  for (PartitionId const& part_id : part_ids) {
-    auto& raw_part_meta = raw_part_metas_map->at(part_id);
-    part_meta_ptrs.emplace_back(raw_part_meta.GetExclusivePtr());
+    // Then acquire craned meta lock.
+    auto node_meta = craned_meta_map_[craned_id];
+    if (!node_meta || !node_meta->alive) {
+      UnlockResReduceEvents();
+      CRANE_TRACE("Craned {} trying to down, but it's not alive, skip clean.",
+                  craned_id);
+      return;
+    }
+    node_meta->alive = false;
+    node_meta->craned_down_time = absl::Now();
+    if (node_meta->power_state == crane::grpc::CRANE_POWER_ACTIVE ||
+        node_meta->power_state == crane::grpc::CRANE_POWER_IDLE)
+      node_meta->outage = NodeOutage{getuid(), node_meta->craned_down_time};
+    runtime_state_changed = SyncNodeRuntimeState_(*node_meta);
+
+    AddResReduceEventsAndUnlock({std::make_pair(
+        absl::InfinitePast(), std::vector<CranedId>{craned_id})});
+
+    for (auto& partition_meta : part_meta_ptrs) {
+      PartitionGlobalMeta& part_global_meta =
+          partition_meta->partition_global_meta;
+
+      part_global_meta.res_avail -= node_meta->res_avail;
+      part_global_meta.alive_craned_cnt--;
+    }
   }
 
-  // Then acquire craned meta lock.
-  auto node_meta = craned_meta_map_[craned_id];
-  if (!node_meta || !node_meta->alive) {
-    UnlockResReduceEvents();
-    CRANE_TRACE("Craned {} trying to down, but it's not alive, skip clean.",
-                craned_id);
-    return;
-  }
-  node_meta->alive = false;
-  node_meta->craned_down_time = absl::Now();
-  if (node_meta->power_state == crane::grpc::CRANE_POWER_ACTIVE ||
-      node_meta->power_state == crane::grpc::CRANE_POWER_IDLE)
-    node_meta->outage = NodeOutage{getuid(), node_meta->craned_down_time};
-
-  AddResReduceEventsAndUnlock(
-      {std::make_pair(absl::InfinitePast(), std::vector<CranedId>{craned_id})});
-
-  for (auto& partition_meta : part_meta_ptrs) {
-    PartitionGlobalMeta& part_global_meta =
-        partition_meta->partition_global_meta;
-
-    part_global_meta.res_avail -= node_meta->res_avail;
-    part_global_meta.alive_craned_cnt--;
-  }
-
+  if (runtime_state_changed) FlushNodeState_();
   CRANE_INFO("Craned {} is down now.", craned_id);
 }
 
@@ -837,6 +898,7 @@ crane::grpc::ModifyCranedStateReply CranedMetaContainer::ChangeNodeState(
   }
 
   std::vector<CranedId> affected_nodes;
+  bool runtime_state_changed = false;
 
   for (auto craned_id : request.craned_ids()) {
     auto craned_meta = craned_meta_map_[craned_id];
@@ -872,6 +934,7 @@ crane::grpc::ModifyCranedStateReply CranedMetaContainer::ChangeNodeState(
         craned_meta->state_reason_uid = request.uid();
         craned_meta->state_reason_time = absl::Now();
         craned_meta->outage.reset();
+        if (SyncNodeRuntimeState_(*craned_meta)) runtime_state_changed = true;
         reply.add_modified_nodes(craned_id);
       } else if (request.new_state() ==
                  crane::grpc::CranedControlState::CRANE_NONE) {
@@ -888,6 +951,7 @@ crane::grpc::ModifyCranedStateReply CranedMetaContainer::ChangeNodeState(
           craned_meta->state_reason_uid.reset();
           craned_meta->state_reason_time = absl::UnixEpoch();
           craned_meta->outage.reset();
+          if (SyncNodeRuntimeState_(*craned_meta)) runtime_state_changed = true;
         }
 
         reply.add_modified_nodes(craned_id);
@@ -905,6 +969,8 @@ crane::grpc::ModifyCranedStateReply CranedMetaContainer::ChangeNodeState(
         {std::make_pair(absl::InfinitePast(), std::move(affected_nodes))});
   }
 
+  if (runtime_state_changed) FlushNodeState_();
+
   if (g_config.Plugin.Enabled && !event_list.empty()) {
     g_plugin_client->NodeEventHookAsync(std::move(event_list));
   }
@@ -914,86 +980,113 @@ crane::grpc::ModifyCranedStateReply CranedMetaContainer::ChangeNodeState(
 bool CranedMetaContainer::UpdateNodeDrainState(const std::string& craned_id,
                                                bool is_drain,
                                                const std::string& reason) {
-  if (is_drain) LockResReduceEvents();
+  bool runtime_state_changed = false;
+  {
+    if (is_drain) LockResReduceEvents();
 
-  CRANE_DEBUG("Updating node '{}' state to {}, reason {}.", craned_id, is_drain,
-              reason);
+    CRANE_DEBUG("Updating node '{}' state to {}, reason {}.", craned_id,
+                is_drain, reason);
 
-  if (!craned_meta_map_.Contains(craned_id)) {
-    CRANE_ERROR("Unknown craned_id '{}', cannot update drain state.",
-                craned_id);
-    if (is_drain) UnlockResReduceEvents();
-    return false;
+    if (!craned_meta_map_.Contains(craned_id)) {
+      CRANE_ERROR("Unknown craned_id '{}', cannot update drain state.",
+                  craned_id);
+      if (is_drain) UnlockResReduceEvents();
+      return false;
+    }
+
+    auto craned_meta = craned_meta_map_[craned_id];
+
+    if (!craned_meta || !craned_meta->alive) {
+      CRANE_ERROR("craned '{}' is DOWN; refuse to change drain state.",
+                  craned_id);
+      if (is_drain) UnlockResReduceEvents();
+      return false;
+    }
+
+    if (craned_meta->drain == is_drain) {
+      if (is_drain) UnlockResReduceEvents();
+      return true;
+    }
+
+    craned_meta->drain = is_drain;
+    craned_meta->state_reason = reason;
+    craned_meta->state_reason_uid.reset();
+    craned_meta->state_reason_time =
+        reason.empty() ? absl::UnixEpoch() : absl::Now();
+    craned_meta->outage.reset();
+    runtime_state_changed = SyncNodeRuntimeState_(*craned_meta);
+
+    if (is_drain) {
+      AddResReduceEventsAndUnlock({std::make_pair(
+          absl::InfinitePast(), std::vector<CranedId>{craned_id})});
+    }
   }
 
-  auto craned_meta = craned_meta_map_[craned_id];
-
-  if (!craned_meta || !craned_meta->alive) {
-    CRANE_ERROR("craned '{}' is DOWN; refuse to change drain state.",
-                craned_id);
-    if (is_drain) UnlockResReduceEvents();
-    return false;
-  }
-
-  if (craned_meta->drain == is_drain) {
-    if (is_drain) UnlockResReduceEvents();
-    return true;
-  }
-
-  craned_meta->drain = is_drain;
-  craned_meta->state_reason = reason;
-  craned_meta->state_reason_uid.reset();
-  craned_meta->state_reason_time =
-      reason.empty() ? absl::UnixEpoch() : absl::Now();
-  craned_meta->outage.reset();
-
-  if (is_drain) {
-    AddResReduceEventsAndUnlock({std::make_pair(
-        absl::InfinitePast(), std::vector<CranedId>{craned_id})});
-  }
-
+  if (runtime_state_changed) FlushNodeState_();
   return true;
 }
 
 bool CranedMetaContainer::DrainNodeForFault(const std::string& craned_id,
                                             const std::string& reason) {
-  LockResReduceEvents();
+  bool runtime_state_changed = false;
+  {
+    LockResReduceEvents();
 
-  CRANE_DEBUG("Draining node '{}' for launch fault, reason: {}.", craned_id,
-              reason);
+    CRANE_DEBUG("Draining node '{}' for launch fault, reason: {}.", craned_id,
+                reason);
 
-  if (!craned_meta_map_.Contains(craned_id)) {
-    CRANE_ERROR("Unknown craned_id '{}', cannot drain for launch fault.",
-                craned_id);
-    UnlockResReduceEvents();
-    return false;
+    if (!craned_meta_map_.Contains(craned_id)) {
+      CRANE_ERROR("Unknown craned_id '{}', cannot drain for launch fault.",
+                  craned_id);
+      UnlockResReduceEvents();
+      return false;
+    }
+
+    auto craned_meta = craned_meta_map_[craned_id];
+    if (!craned_meta) {
+      UnlockResReduceEvents();
+      return false;
+    }
+
+    if (craned_meta->drain) {
+      UnlockResReduceEvents();
+      return true;
+    }
+
+    craned_meta->drain = true;
+    craned_meta->state_reason = reason;
+    craned_meta->state_reason_uid.reset();
+    craned_meta->state_reason_time =
+        reason.empty() ? absl::UnixEpoch() : absl::Now();
+
+    if (craned_meta->alive) {
+      craned_meta->outage.reset();
+      runtime_state_changed = SyncNodeRuntimeState_(*craned_meta);
+      AddResReduceEventsAndUnlock({std::make_pair(
+          absl::InfinitePast(), std::vector<CranedId>{craned_id})});
+    } else {
+      runtime_state_changed = SyncNodeRuntimeState_(*craned_meta);
+      UnlockResReduceEvents();
+    }
   }
 
-  auto craned_meta = craned_meta_map_[craned_id];
-  if (!craned_meta) {
-    UnlockResReduceEvents();
-    return false;
+  if (runtime_state_changed) FlushNodeState_();
+  return true;
+}
+
+bool CranedMetaContainer::UpdateNodePowerState(
+    const CranedId& craned_id, crane::grpc::CranedPowerState state) {
+  bool runtime_state_changed = false;
+  {
+    auto craned_meta = craned_meta_map_[craned_id];
+    if (!craned_meta) return false;
+    if (craned_meta->power_state != state) {
+      craned_meta->power_state = state;
+      runtime_state_changed = SyncNodeRuntimeState_(*craned_meta);
+    }
   }
 
-  if (craned_meta->drain) {
-    UnlockResReduceEvents();
-    return true;
-  }
-
-  craned_meta->drain = true;
-  craned_meta->state_reason = reason;
-  craned_meta->state_reason_uid.reset();
-  craned_meta->state_reason_time =
-      reason.empty() ? absl::UnixEpoch() : absl::Now();
-
-  if (craned_meta->alive) {
-    craned_meta->outage.reset();
-    AddResReduceEventsAndUnlock({std::make_pair(
-        absl::InfinitePast(), std::vector<CranedId>{craned_id})});
-  } else {
-    UnlockResReduceEvents();
-  }
-
+  if (runtime_state_changed) FlushNodeState_();
   return true;
 }
 
@@ -1107,12 +1200,45 @@ void CranedMetaContainer::RefreshPartitionNodeLists_(
   }
 }
 
+bool CranedMetaContainer::SyncNodeRuntimeState_(const CranedMeta& node) {
+  const std::string& node_name = node.static_meta.hostname;
+  const bool has_state = HasNonDefaultRuntimeState(node);
+  absl::MutexLock lock(&m_node_state_mtx_);
+  auto* runtime_states = m_node_state_.mutable_runtime_states();
+  for (auto it = runtime_states->begin(); it != runtime_states->end(); ++it) {
+    if (it->node_name() != node_name) continue;
+    if (!has_state) {
+      runtime_states->erase(it);
+      ++m_node_state_version_;
+      return true;
+    }
+    auto updated = BuildNodeRuntimeState(node);
+    if (NodeRuntimeStateEqual(*it, updated)) return false;
+    *it = std::move(updated);
+    ++m_node_state_version_;
+    return true;
+  }
+  if (!has_state) return false;
+  *runtime_states->Add() = BuildNodeRuntimeState(node);
+  ++m_node_state_version_;
+  return true;
+}
+
+bool CranedMetaContainer::FlushNodeState_() {
+  absl::MutexLock lock(&m_node_state_mtx_);
+  if (m_node_state_flushed_version_ == m_node_state_version_) return true;
+  if (!SaveNodeState_(m_node_state_)) return false;
+  m_node_state_flushed_version_ = m_node_state_version_;
+  return true;
+}
+
 bool CranedMetaContainer::SaveNodeState_(
     const crane::grpc::NodeStateSnapshot& snapshot) {
+  if (g_config.CraneCtldDbPath.empty()) return true;
   const std::string path = g_config.CraneCtldDbPath.string() + ".nodes";
   // An empty state is stored as no file, so that an existing empty file can
   // only be a damaged one.
-  if (snapshot.nodes().empty()) {
+  if (snapshot.nodes().empty() && snapshot.runtime_states().empty()) {
     if (unlink(path.c_str()) != 0 && errno != ENOENT) {
       CRANE_ERROR("Cannot remove node state {}: {}", path, strerror(errno));
       return false;
@@ -1153,6 +1279,7 @@ bool CranedMetaContainer::SaveNodeState_(
 }
 
 void CranedMetaContainer::RestoreNodeState_() {
+  if (g_config.CraneCtldDbPath.empty()) return;
   const std::string path = g_config.CraneCtldDbPath.string() + ".nodes";
   std::ifstream file(path, std::ios::binary);
   if (!file) {
@@ -1160,22 +1287,23 @@ void CranedMetaContainer::RestoreNodeState_() {
     CRANE_ERROR("Cannot open node state {}.", path);
     std::exit(1);
   }
-  if (!m_node_state_.ParseFromIstream(&file)) {
+  crane::grpc::NodeStateSnapshot snapshot;
+  if (!snapshot.ParseFromIstream(&file)) {
     CRANE_ERROR("Cannot parse node state {}.", path);
     std::exit(1);
   }
-  if (m_node_state_.nodes().empty()) {
+  if (snapshot.nodes().empty() && snapshot.runtime_states().empty()) {
     CRANE_ERROR(
-        "Node state {} is empty, so runtime nodes and FUTURE mappings would "
-        "be lost. Restore it from a backup, or remove it to start without "
-        "them.",
+        "Node state {} is empty, so persisted node definitions, FUTURE "
+        "mappings, and runtime states would be lost. Restore it from a backup, "
+        "or remove it to start without them.",
         path);
     std::exit(1);
   }
   std::unordered_set<std::string> restored;
   TreeSet<PartitionId> changed_part_ids;
   bool adopted = false;
-  for (auto& state : *m_node_state_.mutable_nodes()) {
+  for (auto& state : *snapshot.mutable_nodes()) {
     const auto& definition = state.definition();
     // A node created at runtime may be moved into YAML as a FUTURE node
     // with the same definition; it then follows the rules of YAML nodes.
@@ -1251,16 +1379,80 @@ void CranedMetaContainer::RestoreNodeState_() {
       std::exit(1);
     }
   }
+  std::unordered_set<std::string> restored_runtime;
+  bool runtime_pruned = false;
+  auto* runtime_states = snapshot.mutable_runtime_states();
+  for (auto it = runtime_states->begin(); it != runtime_states->end();) {
+    const auto& state = *it;
+    if (state.node_name().empty()) {
+      CRANE_ERROR("Persisted runtime state is missing node_name.");
+      std::exit(1);
+    }
+    if (!restored_runtime.emplace(state.node_name()).second) {
+      CRANE_ERROR("Duplicate persisted runtime state for node {}.",
+                  state.node_name());
+      std::exit(1);
+    }
+    auto node = craned_meta_map_[state.node_name()];
+    if (!node ||
+        (node->static_meta.flags[NodeFlags::Future] && !node->future_mapped)) {
+      CRANE_WARN(
+          "Ignoring persisted runtime state for node {} absent from active "
+          "configuration.",
+          state.node_name());
+      it = runtime_states->erase(it);
+      runtime_pruned = true;
+      continue;
+    }
+    node->drain = state.drain();
+    node->state_reason = state.state_reason();
+    if (state.has_state_reason_uid())
+      node->state_reason_uid = state.state_reason_uid();
+    else
+      node->state_reason_uid.reset();
+    if (state.has_state_reason_time() &&
+        state.state_reason_time().seconds() > 0) {
+      node->state_reason_time =
+          absl::FromUnixSeconds(state.state_reason_time().seconds());
+    } else {
+      node->state_reason_time = absl::UnixEpoch();
+    }
+    node->has_registered = state.has_registered();
+    if (state.has_outage()) {
+      const absl::Time outage_time =
+          state.outage().has_time()
+              ? absl::FromUnixSeconds(state.outage().time().seconds())
+              : absl::UnixEpoch();
+      node->outage = NodeOutage{state.outage().uid(), outage_time};
+    } else {
+      node->outage.reset();
+    }
+    if (crane::grpc::CranedPowerState_IsValid(state.power_state())) {
+      node->power_state = state.power_state();
+    } else {
+      CRANE_WARN("Ignoring invalid persisted power state {} for node {}.",
+                 static_cast<int>(state.power_state()), state.node_name());
+    }
+    ++it;
+  }
   if (adopted) {
     // YAML nodes are only recorded while they are mapped.
-    auto* states = m_node_state_.mutable_nodes();
+    auto* states = snapshot.mutable_nodes();
     states->erase(std::remove_if(states->begin(), states->end(),
                                  [](const auto& state) {
                                    return !state.dynamic() &&
                                           state.node_hostname().empty();
                                  }),
                   states->end());
-    if (!SaveNodeState_(m_node_state_)) std::exit(1);
+  }
+  {
+    absl::MutexLock lock(&m_node_state_mtx_);
+    m_node_state_ = std::move(snapshot);
+    m_node_state_version_ = 0;
+    m_node_state_flushed_version_ = 0;
+    if (adopted || runtime_pruned) {
+      if (!SaveNodeState_(m_node_state_)) std::exit(1);
+    }
   }
   RefreshPartitionNodeLists_(changed_part_ids);
 }
@@ -1278,6 +1470,7 @@ crane::grpc::CreateNodesReply CranedMetaContainer::CreateNodes(
   }
   if (std::ranges::any_of(errors,
                           [](const auto& error) { return error.empty(); })) {
+    absl::MutexLock lock(&m_node_state_mtx_);
     auto snapshot = m_node_state_;
     for (int i = 0; i < request.nodes_size(); ++i) {
       if (errors[i].empty()) {
@@ -1286,11 +1479,13 @@ crane::grpc::CreateNodesReply CranedMetaContainer::CreateNodes(
         state->set_dynamic(true);
       }
     }
-    if (SaveNodeState_(snapshot))
+    if (SaveNodeState_(snapshot)) {
       m_node_state_ = std::move(snapshot);
-    else
+      m_node_state_flushed_version_ = ++m_node_state_version_;
+    } else {
       for (auto& error : errors)
         if (error.empty()) error = "Failed to persist node definitions.";
+    }
   }
   TreeSet<PartitionId> changed_part_ids;
   for (int i = 0; i < request.nodes_size(); ++i) {
@@ -1388,6 +1583,7 @@ std::vector<std::string> CranedMetaContainer::DeleteOrResetNodes_(
     }
 
     if (!changed_ids.empty()) {
+      absl::MutexLock lock(&m_node_state_mtx_);
       auto snapshot = m_node_state_;
       auto* states = snapshot.mutable_nodes();
       for (auto it = states->begin(); it != states->end();) {
@@ -1401,6 +1597,13 @@ std::vector<std::string> CranedMetaContainer::DeleteOrResetNodes_(
           it = states->erase(it);
         }
       }
+      auto* runtime_states = snapshot.mutable_runtime_states();
+      runtime_states->erase(
+          std::remove_if(runtime_states->begin(), runtime_states->end(),
+                         [&](const auto& state) {
+                           return changed_ids.contains(state.node_name());
+                         }),
+          runtime_states->end());
       if (!SaveNodeState_(snapshot)) {
         for (int i = 0; i < ids.size(); ++i) {
           if (errors[i].empty() && changed_ids.contains(ids[i]))
@@ -1410,6 +1613,7 @@ std::vector<std::string> CranedMetaContainer::DeleteOrResetNodes_(
         changed_ids.clear();
       } else {
         m_node_state_ = std::move(snapshot);
+        m_node_state_flushed_version_ = ++m_node_state_version_;
       }
     }
 
@@ -1469,6 +1673,15 @@ std::expected<CranedId, std::string> CranedMetaContainer::MatchFutureNode(
       static_cast<double>(request.memory_bytes()) / kBytesPerGB;
 
   auto persist_mapping = [&](const CranedId& id) {
+    crane::grpc::DynamicNodeDefinition definition;
+    bool is_dynamic = false;
+    {
+      auto node = craned_meta_map_[id];
+      if (!node) return false;
+      definition = NodeDefinition_(*node);
+      is_dynamic = node->static_meta.flags[NodeFlags::Dynamic];
+    }
+    absl::MutexLock lock(&m_node_state_mtx_);
     for (const auto& state : m_node_state_.nodes()) {
       if (state.definition().name() == id &&
           state.node_hostname() == request.hostname() &&
@@ -1486,16 +1699,15 @@ std::expected<CranedId, std::string> CranedMetaContainer::MatchFutureNode(
       }
     }
     if (!found) {
-      auto node = craned_meta_map_[id];
-      if (!node) return false;
       auto* state = snapshot.add_nodes();
-      *state->mutable_definition() = NodeDefinition_(*node);
-      state->set_dynamic(node->static_meta.flags[NodeFlags::Dynamic]);
+      *state->mutable_definition() = std::move(definition);
+      state->set_dynamic(is_dynamic);
       state->set_node_hostname(request.hostname());
       state->set_node_addr(craned_addr);
     }
     if (!SaveNodeState_(snapshot)) return false;
     m_node_state_ = std::move(snapshot);
+    m_node_state_flushed_version_ = ++m_node_state_version_;
     return true;
   };
 
