@@ -20,6 +20,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <list>
 #include <optional>
 #include <sstream>
@@ -1549,20 +1550,41 @@ TEST(ShouldRequeueTest, SystemFailureRequeuesWithoutRequeueFlag) {
   EXPECT_TRUE(job.ShouldRequeue());
 }
 
-TEST(ShouldRequeueTest, RequeueIfFailedOnlyForNonSuccessNonCancel) {
-  Ctld::JobInCtld job;
-  job.type = crane::grpc::Batch;
-  job.requeue_if_failed = true;
-
-  job.SetStatus(crane::grpc::Failed);
-  job.SetExitCode(1U);
-  EXPECT_TRUE(job.ShouldRequeue());
-
-  job.SetStatus(crane::grpc::Completed);
-  EXPECT_FALSE(job.ShouldRequeue());
-
-  job.SetStatus(crane::grpc::Cancelled);
-  EXPECT_FALSE(job.ShouldRequeue());
+TEST(ShouldRequeueTest, ExplicitRequeueDoesNotRetryUserFailures) {
+  const bool old_default = g_config.CtldConf.JobRequeue;
+  for (bool policy : {false, true}) {
+    g_config.CtldConf.JobRequeue = policy;
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Batch;
+    job.requeue_if_failed = true;
+    for (auto status : {crane::grpc::Completed, crane::grpc::Failed,
+                        crane::grpc::Cancelled, crane::grpc::ExceedTimeLimit,
+                        crane::grpc::OutOfMemory, crane::grpc::Deadline}) {
+      job.SetStatus(status);
+      for (uint32_t exit_code : std::initializer_list<uint32_t>{
+               0U, 1U, 137U, 255U, 265U, ExitCode::EC_EXCEED_TIME_LIMIT,
+               ExitCode::EC_REACHED_DEADLINE, ExitCode::EC_EXEC_ERR,
+               ExitCode::EC_PERMISSION_DENIED}) {
+        job.SetExitCode(exit_code);
+        EXPECT_FALSE(job.ShouldRequeue());
+      }
+    }
+    job.SetStatus(crane::grpc::Failed);
+    for (auto exit_code : {ExitCode::EC_CRANED_DOWN, ExitCode::EC_RPC_ERR}) {
+      job.SetExitCode(exit_code);
+      EXPECT_TRUE(job.ShouldRequeue());
+    }
+    job.SetPrimaryStepStatus(crane::grpc::Failed);
+    job.SetExitCode(ExitCode::EC_SPAWN_FAILED);
+    EXPECT_FALSE(job.ShouldRequeue());
+    job.SetPrimaryStepStatus(crane::grpc::Pending);
+    for (auto exit_code :
+         {ExitCode::EC_SPAWN_FAILED, ExitCode::EC_CGROUP_ERR}) {
+      job.SetExitCode(exit_code);
+      EXPECT_TRUE(job.ShouldRequeue());
+    }
+  }
+  g_config.CtldConf.JobRequeue = old_default;
 }
 
 TEST(ShouldRequeueTest, NoRequeueByDefault) {
@@ -1596,7 +1618,7 @@ TEST(ShouldRequeueTest, DaemonLaunchFailureRequeuesWhenPrimaryNeverFinished) {
   }
 
   // Primary step spawn failure (e.g. invalid user working directory) must not
-  // trigger automatic requeue unless --requeue was explicitly requested.
+  // trigger automatic requeue even when the cluster default allows requeue.
   {
     Ctld::JobInCtld job;
     job.type = crane::grpc::Batch;
