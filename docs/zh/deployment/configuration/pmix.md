@@ -22,7 +22,9 @@ CraneSched 默认开启 PMIx，构建需要 PMIx 3 或更新版本的开发包�
 构建并交付依赖，确保运行节点也能安装对应版本；仅在构建机安装不能满足运行要求。
 
 自定义安装通过 `PMIx_ROOT` 或 `CMAKE_PREFIX_PATH` 提供前缀。使用自定义共享库目录时可设置
-`CMAKE_INSTALL_RPATH_USE_LINK_PATH=ON`，安装后检查实际加载路径。不能把同名 SONAME 当成版本兼容证明。
+`CMAKE_INSTALL_RPATH_USE_LINK_PATH=ON`，安装后检查 PMIx 插件（`${libdir}/crane/mpi/libcrane_mpi_pmix.so`）的实际加载路径。
+`csupervisor` 本身不直接链接 `libpmix.so`，仅在运行 `--mpi=pmix` 作业步时按需 `dlopen` 加载该插件，
+因此非 PMIx 作业步不会受 `libpmix.so` 所在共享存储抖动影响；生产环境仍建议将 `libpmix.so` 及其依赖部署在节点本地目录。不能把同名 SONAME 当成版本兼容证明。
 
 ### 1.3 安装启用了 PMIx 支持的 MPI 实现
 

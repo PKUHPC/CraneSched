@@ -123,6 +123,10 @@ if (NOT DEFINED CPACK_PACKAGING_INSTALL_PREFIX)
 endif ()
 message(STATUS "CPack packaging installation prefix: ${CPACK_PACKAGING_INSTALL_PREFIX}")
 
+# Adopt GNU standard installation directories before subdirectories define
+# install rules and plugin search paths.
+include(GNUInstallDirs)
+
 if (CRANE_ENABLE_BPF AND NOT CRANE_ENABLE_CGROUP_V2)
     message(FATAL_ERROR "CRANE_ENABLE_BPF requires CRANE_ENABLE_CGROUP_V2 to be enabled.")
 endif ()
@@ -137,6 +141,10 @@ endif ()
 
 if (CRANE_ENABLE_UCX AND NOT CRANE_ENABLE_PMIX)
     message(FATAL_ERROR "CRANE_ENABLE_UCX requires CRANE_ENABLE_PMIX to be enabled.")
+endif ()
+
+if (CRANE_FULL_DYNAMIC AND CRANE_ENABLE_PMIX)
+    message(FATAL_ERROR "CRANE_FULL_DYNAMIC=ON is not supported together with CRANE_ENABLE_PMIX=ON because the PMIx plugin requires static protobuf/spdlog isolation.")
 endif ()
 
 # Check optional system dependencies before downloading bundled dependencies.
@@ -433,9 +441,6 @@ if (CRANE_ENABLE_TESTS)
     # Exclude it from 'all' target
     add_subdirectory(test EXCLUDE_FROM_ALL)
 endif ()
-
-# Adopt GNU standard installation directories
-include(GNUInstallDirs)
 
 # Generate the configuration file
 configure_file(${CMAKE_SOURCE_DIR}/etc/cranectld.service.in ${CMAKE_BINARY_DIR}/etc/cranectld.service)

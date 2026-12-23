@@ -1,0 +1,12 @@
+{
+  global:
+    crane_pmix_plugin_abi_version;
+    crane_pmix_runtime_create;
+    crane_pmix_runtime_destroy;
+    crane_pmix_runtime_init;
+    crane_pmix_runtime_prepare_task;
+    crane_pmix_runtime_receive_peers;
+    crane_pmix_runtime_failed;
+  local:
+    *;
+};
