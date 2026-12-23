@@ -453,8 +453,21 @@ func unquoteIfQuoted(s string) string {
 	return s
 }
 
+func supportsFormatOption(commandArgs []string) bool {
+	if len(commandArgs) < 2 || !strings.EqualFold(commandArgs[0], "show") {
+		return false
+	}
+	switch strings.ToLower(commandArgs[1]) {
+	case "account", "user", "qos":
+		return true
+	default:
+		return false
+	}
+}
+
 func getCmdStringByArgs(commandArgs []string) string {
 	commandArgs = normalizeShowCommandArgs(commandArgs)
+	allowFormat := supportsFormatOption(commandArgs)
 
 	var processedArgs []string
 	for _, arg := range commandArgs {
@@ -462,9 +475,9 @@ func getCmdStringByArgs(commandArgs []string) string {
 			processedArgs = append(processedArgs, "\"\"")
 			continue
 		}
-		// Match only a standalone format=... option token so values like
-		// Account=a-format or entity names containing "format" are preserved.
-		if len(arg) >= len("format=") && strings.EqualFold(arg[:len("format=")], "format=") {
+		// Extract standalone format=... only for show subcommands that support
+		// column formatting; write commands must reject format=... as an error.
+		if allowFormat && len(arg) >= len("format=") && strings.EqualFold(arg[:len("format=")], "format=") {
 			FlagFormat = arg[len("format="):]
 			continue
 		}

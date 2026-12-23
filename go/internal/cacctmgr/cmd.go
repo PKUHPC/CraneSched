@@ -524,6 +524,9 @@ func executeDeleteAccountCommand(command *CAcctMgrCommand) error {
 	for key, value := range KVParams {
 		switch strings.ToLower(key) {
 		case "name":
+			if value == "" {
+				return util.NewCraneErr(util.ErrorCmdArg, "name value cannot be empty\n")
+			}
 			FlagEntityName = value
 		default:
 			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("unknown flag: %s\n", key))
@@ -545,8 +548,14 @@ func executeDeleteUserCommand(command *CAcctMgrCommand) error {
 	for key, value := range KVParams {
 		switch strings.ToLower(key) {
 		case "account":
+			if value == "" {
+				return util.NewCraneErr(util.ErrorCmdArg, "account value cannot be empty\n")
+			}
 			FlagEntityAccount = value
 		case "name":
+			if value == "" {
+				return util.NewCraneErr(util.ErrorCmdArg, "name value cannot be empty\n")
+			}
 			FlagEntityName = value
 		default:
 			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("unknown flag: %s\n", key))
@@ -568,6 +577,9 @@ func executeDeleteQosCommand(command *CAcctMgrCommand) error {
 	for key, value := range KVParams {
 		switch strings.ToLower(key) {
 		case "name":
+			if value == "" {
+				return util.NewCraneErr(util.ErrorCmdArg, "name value cannot be empty\n")
+			}
 			FlagEntityName = value
 		default:
 			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("unknown flag: %s\n", key))
@@ -791,7 +803,17 @@ func executeModifyCommand(command *CAcctMgrCommand) error {
 	}
 }
 
+func rejectUnexpectedModifyKVParams(command *CAcctMgrCommand, entity string) error {
+	for key := range command.GetKVMaps() {
+		return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("unexpected argument '%s' before 'where' for %s modification\n", key, entity))
+	}
+	return nil
+}
+
 func executeModifyAccountCommand(command *CAcctMgrCommand) error {
+	if err := rejectUnexpectedModifyKVParams(command, "account"); err != nil {
+		return err
+	}
 	// Reset related flags
 	FlagEntityName = ""
 	FlagDescription = ""
@@ -994,6 +1016,9 @@ func executeModifyAccountCommand(command *CAcctMgrCommand) error {
 }
 
 func executeModifyUserCommand(command *CAcctMgrCommand) error {
+	if err := rejectUnexpectedModifyKVParams(command, "user"); err != nil {
+		return err
+	}
 	FlagEntityName = ""
 	FlagEntityAccount = ""
 	FlagEntityPartitions = ""
@@ -1196,6 +1221,9 @@ func executeModifyUserCommand(command *CAcctMgrCommand) error {
 }
 
 func executeModifyWckeyCommand(command *CAcctMgrCommand) error {
+	if err := rejectUnexpectedModifyKVParams(command, "wckey"); err != nil {
+		return err
+	}
 	FlagWckey = protos.WckeyInfo{}
 
 	WhereParams := command.GetWhereParams()
@@ -1238,6 +1266,9 @@ func executeModifyWckeyCommand(command *CAcctMgrCommand) error {
 }
 
 func executeModifyQosCommand(command *CAcctMgrCommand) error {
+	if err := rejectUnexpectedModifyKVParams(command, "qos"); err != nil {
+		return err
+	}
 	FlagEntityName = ""
 	FlagMaxCpu = ""
 	FlagMaxTimeLimit = ""
@@ -1650,8 +1681,19 @@ func executeShowQosCommand(command *CAcctMgrCommand) error {
 // Reset cert
 func executeResetCommand(command *CAcctMgrCommand) error {
 	name := command.GetID()
-	if nameParam := command.GetKVParamValue("name"); nameParam != "" {
-		name = nameParam
+	for key, value := range command.GetKVMaps() {
+		switch strings.ToLower(key) {
+		case "name":
+			if value == "" {
+				return util.NewCraneErr(util.ErrorCmdArg, "name value cannot be empty\n")
+			}
+			if name != "" {
+				return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("unexpected extra argument: %s\n", key))
+			}
+			name = value
+		default:
+			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("unknown flag: %s\n", key))
+		}
 	}
 
 	return ResetUserCredential(name)

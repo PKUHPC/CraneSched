@@ -48,6 +48,30 @@ func (c *accountingRequestRecorder) DeleteQos(_ context.Context, req *protos.Del
 	c.request = req
 	return nil, errRecordedRequest
 }
+func (c *accountingRequestRecorder) ResetUserCredential(_ context.Context, req *protos.ResetUserCredentialRequest, _ ...grpc.CallOption) (*protos.ResetUserCredentialReply, error) {
+	c.request = req
+	return nil, errRecordedRequest
+}
+func (c *accountingRequestRecorder) ModifyAccount(_ context.Context, req *protos.ModifyAccountRequest, _ ...grpc.CallOption) (*protos.ModifyAccountReply, error) {
+	c.request = req
+	return nil, errRecordedRequest
+}
+func (c *accountingRequestRecorder) ModifyUser(_ context.Context, req *protos.ModifyUserRequest, _ ...grpc.CallOption) (*protos.ModifyUserReply, error) {
+	c.request = req
+	return nil, errRecordedRequest
+}
+func (c *accountingRequestRecorder) ModifyQos(_ context.Context, req *protos.ModifyQosRequest, _ ...grpc.CallOption) (*protos.ModifyQosReply, error) {
+	c.request = req
+	return nil, errRecordedRequest
+}
+func (c *accountingRequestRecorder) ModifyDefaultWckey(_ context.Context, req *protos.ModifyDefaultWckeyRequest, _ ...grpc.CallOption) (*protos.ModifyDefaultWckeyReply, error) {
+	c.request = req
+	return nil, errRecordedRequest
+}
+func (c *accountingRequestRecorder) AddOrModifyLicenseResource(_ context.Context, req *protos.AddOrModifyLicenseResourceRequest, _ ...grpc.CallOption) (*protos.AddOrModifyLicenseResourceReply, error) {
+	c.request = req
+	return nil, errRecordedRequest
+}
 
 func TestNameFiltersReachAccountingRequests(t *testing.T) {
 	oldStub, oldUid, oldForce := stub, userUid, FlagForce
@@ -172,11 +196,32 @@ func TestFullArgvPipelineGuardsDeleteAndPreservesNames(t *testing.T) {
 		return recorder, actionToExecute[command.GetAction()](command)
 	}
 
-	// Extra trailing numeric/unknown arguments must fail without sending a delete RPC.
+	// Extra trailing/pre-where arguments, format= on write commands, and explicit
+	// empty Account/Name parameters must fail without sending any write RPC.
 	for _, args := range [][]string{
 		{"delete", "account", "team", "123"},
 		{"delete", "qos", "team", "123"},
 		{"delete", "account", "team", "extra"},
+		{"delete", "user", "alice", "format=Name"},
+		{"delete", "user", "alice", "Format=Name"},
+		{"delete", "user", "alice", "FORMAT=Name"},
+		{"delete", "user", "alice", "Account", "Format=Name"},
+		{"delete", "user", "alice", "Account"},
+		{"delete", "user", "alice", "Account="},
+		{"delete", "user", "alice", `Account=""`},
+		{"delete", "account", "team", "Name="},
+		{"reset", "all", "123-4"},
+		{"reset", "all", "123"},
+		{"reset", "all", "extra"},
+		{"reset", "all", "Name=bob"},
+		{"reset", "Name="},
+		{"modify", "account", "123-4", "where", "Name=team", "set", "Description=updated"},
+		{"modify", "account", "123", "where", "Name=team", "set", "Description=updated"},
+		{"modify", "account", "extra", "where", "Name=team", "set", "Description=updated"},
+		{"modify", "user", "123-4", "where", "Name=alice", "set", "AdminLevel=none"},
+		{"modify", "qos", "123-4", "where", "Name=normal", "set", "Priority=10"},
+		{"modify", "wckey", "123-4", "where", "User=alice", "set", "DefaultWckey=wk1"},
+		{"modify", "resource", "123-4", "where", "Name=lic1", "Server=srv1", "set", "Count=10"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			recorder, err := runArgv(t, args)
@@ -189,8 +234,9 @@ func TestFullArgvPipelineGuardsDeleteAndPreservesNames(t *testing.T) {
 		})
 	}
 
-	// Digit-leading names, digit-leading hyphenated names, and entity names
-	// containing "format" must reach the RPC intact through the full argv pipeline.
+	// Digit-leading names, digit-leading hyphenated names, entity names
+	// containing "format", show format= options, reset targets, duration values,
+	// and modify resource key-value syntax must still reach their RPCs intact.
 	for _, tc := range []struct {
 		args       []string
 		want       proto.Message
@@ -213,6 +259,10 @@ func TestFullArgvPipelineGuardsDeleteAndPreservesNames(t *testing.T) {
 			want: &protos.DeleteAccountRequest{Uid: 1234, AccountList: []string{"123-4-abc"}},
 		},
 		{
+			args: []string{"delete", "user", "alice"},
+			want: &protos.DeleteUserRequest{Uid: 1234, UserList: []string{"alice"}, Account: ""},
+		},
+		{
 			args: []string{"delete", "user", "alice", "Account=a-format"},
 			want: &protos.DeleteUserRequest{Uid: 1234, UserList: []string{"alice"}, Account: "a-format"},
 		},
@@ -224,6 +274,56 @@ func TestFullArgvPipelineGuardsDeleteAndPreservesNames(t *testing.T) {
 			args:       []string{"show", "account", "format=Name,Users"},
 			want:       &protos.QueryAccountInfoRequest{Uid: 1234},
 			wantFormat: "Name,Users",
+		},
+		{
+			args:       []string{"show", "user", "Format=Account,UserName"},
+			want:       &protos.QueryUserInfoRequest{Uid: 1234},
+			wantFormat: "Account,UserName",
+		},
+		{
+			args:       []string{"show", "qos", "FORMAT=Name,Priority"},
+			want:       &protos.QueryQosInfoRequest{Uid: 1234},
+			wantFormat: "Name,Priority",
+		},
+		{
+			args: []string{"reset", "all"},
+			want: &protos.ResetUserCredentialRequest{Uid: 1234},
+		},
+		{
+			args: []string{"reset", "Name=alice"},
+			want: &protos.ResetUserCredentialRequest{Uid: 1234, UserList: []string{"alice"}},
+		},
+		{
+			args: []string{"modify", "account", "where", "Name=team", "set", "Description=updated"},
+			want: &protos.ModifyAccountRequest{
+				Uid:  1234,
+				Name: "team",
+				Operations: []*protos.ModifyFieldOperation{
+					{ModifyField: protos.ModifyField_Description, Type: protos.OperationType_Overwrite, ValueList: []string{"updated"}},
+				},
+			},
+		},
+		{
+			args: []string{"modify", "qos", "where", "Name=q1", "set", "MaxTimeLimitPerJob=1-00:00:00"},
+			want: &protos.ModifyQosRequest{
+				Uid:  1234,
+				Name: "q1",
+				Operations: []*protos.ModifyFieldOperation{
+					{ModifyField: protos.ModifyField_MaxTimeLimitPerJob, ValueList: []string{"86400"}},
+				},
+			},
+		},
+		{
+			args: []string{"modify", "resource", "Name=lic1", "Server=srv1", "set", "Count=10"},
+			want: &protos.AddOrModifyLicenseResourceRequest{
+				Uid:          1234,
+				ResourceName: "lic1",
+				Server:       "srv1",
+				IsAdd:        false,
+				Operators: []*protos.AddOrModifyLicenseResourceRequest_Operator{
+					{OperatorField: protos.LicenseResource_Count, Value: "10"},
+				},
+			},
 		},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
