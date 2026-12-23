@@ -265,7 +265,6 @@ CraneSched 为执行单元设置任务数量和任务标识。`CRANE_STEP_ID`、
 及工作目录别名 `CRANE_WORKING_DIR`。已物化数组子任务另有 `CRANE_ARRAY_JOB_ID`、`CRANE_ARRAY_TASK_ID`。
 
 `EnableSlurmCompatibleEnv` 为上述字段提供 `SLURM_` 别名（`CRANE_WORKING_DIR` 除外），另有 `SLURM_JOBID`、`SLURM_ACCOUNT` 和 `SLURM_PARTITION`。
-已物化的数组子任务还会收到 `SLURM_ARRAY_TASK_COUNT`。
 节点列表分别使用分号和逗号分隔。字段值应作为数据处理，不能当作命令执行。
 
 ### 计算节点与任务钩子
@@ -329,7 +328,6 @@ CraneSched 默认生成下列变量。要关闭此功能，请在[集群配置](
 | `SLURM_JOB_START_TIME` | 作业开始时间，Unix 秒级时间戳 |
 | `SLURM_RESTART_COUNT` | 作业被重新排队的次数（首次启动时为 `0`） |
 | `SLURM_ARRAY_JOB_ID`、`SLURM_ARRAY_TASK_ID` | 数组父作业 ID 和任务索引，仅在展开的数组子任务中设置 |
-| `SLURM_ARRAY_TASK_COUNT` | 按步长计算的原始数组任务总数。例如 `1-7:3%2` 的每个子任务都收到 `3`，不受并发上限影响 |
 
 ### 作业步与任务信息
 

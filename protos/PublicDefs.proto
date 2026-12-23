@@ -348,8 +348,6 @@ message RuntimeAttrOfJob {
   google.protobuf.Timestamp last_step_end_time = 36;
   // Total duration the job spent suspended across prior suspend/resume cycles.
   google.protobuf.Duration accumulated_suspended_duration = 37;
-  // Original array size for materialized children, independent of the run limit.
-  optional uint32 array_task_count = 38;
 }
 
 message StepToCtld {
@@ -466,7 +464,6 @@ message JobToD {
 
   optional string traceparent = 10;  // W3C traceparent for distributed tracing
   optional ArrayTaskIdentity array_task = 16;
-  optional uint32 array_task_count = 17;
 }
 
 enum StepType {

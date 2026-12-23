@@ -17,7 +17,7 @@
 namespace Craned {
 namespace {
 
-TEST(JobEnvironmentTest, SlurmAliasesAndArraySizeComeFromJobMetadata) {
+TEST(JobEnvironmentTest, SlurmAliasesComeFromJobMetadata) {
   const bool previous = g_config.EnableSlurmCompatibleEnv;
   absl::Cleanup restore = [&] { g_config.EnableSlurmCompatibleEnv = previous; };
   g_config.EnableSlurmCompatibleEnv = true;
@@ -32,19 +32,11 @@ TEST(JobEnvironmentTest, SlurmAliasesAndArraySizeComeFromJobMetadata) {
   const auto env = job.GetJobEnvMap();
   EXPECT_EQ(env.at("SLURM_ACCOUNT"), env.at("SLURM_JOB_ACCOUNT"));
   EXPECT_EQ(env.at("SLURM_PARTITION"), env.at("SLURM_JOB_PARTITION"));
-  EXPECT_FALSE(env.contains("SLURM_ARRAY_TASK_COUNT"));
-
-  job.job_to_d.mutable_array_task()->set_task_id(7);
-  EXPECT_FALSE(job.GetJobEnvMap().contains("SLURM_ARRAY_TASK_COUNT"));
-  job.job_to_d.set_array_task_count(3);
-  EXPECT_EQ(job.GetJobEnvMap().at("SLURM_ARRAY_TASK_COUNT"), "3");
 
   g_config.EnableSlurmCompatibleEnv = false;
   const auto disabled = job.GetJobEnvMap();
-  EXPECT_EQ(disabled.at("CRANE_ARRAY_TASK_ID"), "7");
-  for (const auto* key :
-       {"SLURM_ACCOUNT", "SLURM_PARTITION", "SLURM_ARRAY_TASK_COUNT"})
-    EXPECT_FALSE(disabled.contains(key)) << key;
+  EXPECT_FALSE(disabled.contains("SLURM_ACCOUNT"));
+  EXPECT_FALSE(disabled.contains("SLURM_PARTITION"));
 }
 
 TEST(JobManagerLifecycleTest, ClosesSignalHandlesWithoutStart) {

@@ -423,9 +423,6 @@ EnvMap JobInD::GetJobEnvMap() {
                                std::to_string(array_task.array_job_id()));
       env_map.insert_or_assign("SLURM_ARRAY_TASK_ID",
                                std::to_string(array_task.task_id()));
-      if (job_to_d.has_array_task_count())
-        env_map.insert_or_assign("SLURM_ARRAY_TASK_COUNT",
-                                 std::to_string(job_to_d.array_task_count()));
     }
   }
 

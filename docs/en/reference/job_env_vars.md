@@ -265,7 +265,6 @@ Available fields are `CRANE_CLUSTER_NAME`, `CRANE_JOB_{ID,UID,USER,GID,NAME,ACCO
 and `CRANE_WORKING_DIR` (a work-directory alias). Materialized array children also receive `CRANE_ARRAY_JOB_ID` and `CRANE_ARRAY_TASK_ID`.
 
 `EnableSlurmCompatibleEnv` adds matching `SLURM_` aliases except for `CRANE_WORKING_DIR`, plus `SLURM_JOBID`, `SLURM_ACCOUNT` and `SLURM_PARTITION`.
-Materialized array children also receive `SLURM_ARRAY_TASK_COUNT`.
 Node lists use semicolons for Crane and commas for Slurm. Treat field values as data, not commands.
 
 ### Compute-node and Task Hooks
@@ -329,7 +328,6 @@ These tables describe compute-node task environments with the switch enabled. Di
 | `SLURM_JOB_START_TIME` | Job start time as a Unix timestamp in seconds |
 | `SLURM_RESTART_COUNT` | Number of times the job has been requeued (`0` on the initial launch) |
 | `SLURM_ARRAY_JOB_ID`, `SLURM_ARRAY_TASK_ID` | Parent array job ID and task index, set only for expanded array tasks |
-| `SLURM_ARRAY_TASK_COUNT` | Total tasks in the original array, accounting for the stride. For example, each child of `1-7:3%2` receives `3` regardless of the concurrency limit |
 
 ### Step and Task Information
 
