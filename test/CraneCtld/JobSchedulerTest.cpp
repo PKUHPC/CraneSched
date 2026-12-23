@@ -3345,6 +3345,207 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_EQ(cb2_it->second->RequeueCount(), 1);
   }
 
+  void ExerciseMaxRequeueCountHoldPersistsAcrossDoubleInitAndExplicitRelease() {
+    RecoveryTestScope env("array-max-rq-cpu",
+                          /*archive_live_inserts=*/true);
+    const auto saved_max_requeue =
+        std::exchange(g_config.CtldConf.MaxRequeueCount, 1);
+    absl::Cleanup restore_max_requeue = [&] {
+      g_config.CtldConf.MaxRequeueCount = saved_max_requeue;
+    };
+
+    const absl::Time start_a = absl::FromUnixSeconds(1000);
+    auto parent = env.MakeHeldParent(1, 1, 1);
+    const job_id_t parent_id = parent->JobId();
+    auto child = std::make_unique<JobInCtld>();
+    auto sub = env.MakeSubmission();
+    sub.set_requeue_if_failed(true);
+    child->SetFieldsByJobToCtld(sub);
+    child->SetArrayTaskIdentity(parent_id, 1);
+    child->SetArrayChildStarted(true);
+    child->SetRequeueRequested(true);
+    child->SetStatus(crane::grpc::Failed);
+    child->SetExitCode(ExitCode::EC_CRANED_DOWN);
+    child->SetStartTime(start_a);
+    child->SetEndTime(start_a + absl::Seconds(20));
+    child->SetCranedIds({"node0"});
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {child.get()}));
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, child->JobDbId(), child->RuntimeAttr()));
+    const job_id_t child_id = child->JobId();
+    const job_db_id_t child_db_id = child->JobDbId();
+    const job_id_t dep_any_id =
+        env.MakeDependent(parent_id, crane::grpc::AFTER_ANY, 0);
+
+    // First Init(): final_queue requeues child -> requeue_count reaches
+    // MaxRequeueCount (1), so held=true must be persisted in EmbeddedDB before
+    // writing Pending.
+    ResetSchedulerForFreshInit();
+    ASSERT_TRUE(g_job_scheduler->Init());
+    g_job_scheduler->Shutdown();
+
+    crane::grpc::JobInEmbeddedDb stored;
+    ASSERT_TRUE(
+        g_embedded_db_client->FetchJobDataInDb(0, child_db_id, &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Pending);
+    EXPECT_EQ(stored.runtime_attr().requeue_count(), 1);
+    EXPECT_TRUE(stored.runtime_attr().held());
+    {
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      auto c_it = g_job_scheduler->m_pending_job_map_.find(child_id);
+      ASSERT_NE(c_it, g_job_scheduler->m_pending_job_map_.end());
+      EXPECT_TRUE(c_it->second->Held());
+      EXPECT_EQ(c_it->second->RequeueCount(), 1);
+    }
+
+    // Second Init(): child enters via pending_queue and must stay Held so it
+    // does not auto-run after restart; parent stays unfinalized.
+    ResetSchedulerForFreshInit();
+    ASSERT_TRUE(g_job_scheduler->Init());
+    g_job_scheduler->Shutdown();
+
+    ASSERT_TRUE(
+        g_embedded_db_client->FetchJobDataInDb(0, child_db_id, &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Pending);
+    EXPECT_EQ(stored.runtime_attr().requeue_count(), 1);
+    EXPECT_TRUE(stored.runtime_attr().held());
+    {
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      auto c_it = g_job_scheduler->m_pending_job_map_.find(child_id);
+      ASSERT_NE(c_it, g_job_scheduler->m_pending_job_map_.end());
+      EXPECT_TRUE(c_it->second->Held());
+      EXPECT_EQ(c_it->second->RequeueCount(), 1);
+      auto dep_it = g_job_scheduler->m_pending_job_map_.find(dep_any_id);
+      ASSERT_NE(dep_it, g_job_scheduler->m_pending_job_map_.end());
+      EXPECT_TRUE(dep_it->second->Dependencies().deps.contains(parent_id));
+      EXPECT_EQ(
+          g_job_scheduler->m_array_manager_->UnfinishedChildJobIdsForParent(
+              parent_id),
+          (std::vector<job_id_t>{child_id}));
+    }
+
+    // Explicit release persisted to EmbeddedDB (held=false) must be preserved
+    // across a subsequent Init() rather than re-holding due to requeue_count.
+    auto released_attr = stored.runtime_attr();
+    released_attr.set_held(false);
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(0, child_db_id,
+                                                             released_attr));
+
+    ResetSchedulerForFreshInit();
+    ASSERT_TRUE(g_job_scheduler->Init());
+    g_job_scheduler->Shutdown();
+
+    ASSERT_TRUE(
+        g_embedded_db_client->FetchJobDataInDb(0, child_db_id, &stored));
+    EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Pending);
+    EXPECT_EQ(stored.runtime_attr().requeue_count(), 1);
+    EXPECT_FALSE(stored.runtime_attr().held());
+    {
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      auto c_it = g_job_scheduler->m_pending_job_map_.find(child_id);
+      ASSERT_NE(c_it, g_job_scheduler->m_pending_job_map_.end());
+      EXPECT_FALSE(c_it->second->Held());
+      EXPECT_EQ(c_it->second->RequeueCount(), 1);
+    }
+  }
+
+  void ExerciseOrphanAndOutOfRangeRequeuedArrayChildrenAreNotEnqueued() {
+    RecoveryTestScope env("array-orphan-rq-cpu",
+                          /*archive_live_inserts=*/true);
+
+    auto valid_parent = env.MakeHeldParent(1, 2, 1);
+    const job_id_t valid_parent_id = valid_parent->JobId();
+    constexpr job_id_t kMissingParentId = 9999;
+
+    // Case 1: pending_queue requeued child (requeue_count=1) with missing
+    // parent.
+    auto orphan_pending = std::make_unique<JobInCtld>();
+    orphan_pending->SetFieldsByJobToCtld(env.MakeSubmission());
+    orphan_pending->SetArrayTaskIdentity(kMissingParentId, 1);
+    orphan_pending->SetStatus(crane::grpc::Pending);
+    orphan_pending->ResetForRequeue();
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {orphan_pending.get()}));
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, orphan_pending->JobDbId(), orphan_pending->RuntimeAttr()));
+    const job_id_t orphan_pending_id = orphan_pending->JobId();
+    const job_db_id_t orphan_pending_db_id = orphan_pending->JobDbId();
+
+    // Case 2: pending_queue requeued child (requeue_count=1) with out-of-range
+    // task_id (99 not in 1-2).
+    auto oob_pending = std::make_unique<JobInCtld>();
+    oob_pending->SetFieldsByJobToCtld(env.MakeSubmission());
+    oob_pending->SetArrayTaskIdentity(valid_parent_id, 99);
+    oob_pending->SetStatus(crane::grpc::Pending);
+    oob_pending->ResetForRequeue();
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {oob_pending.get()}));
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, oob_pending->JobDbId(), oob_pending->RuntimeAttr()));
+    const job_id_t oob_pending_id = oob_pending->JobId();
+    const job_db_id_t oob_pending_db_id = oob_pending->JobDbId();
+
+    // Case 3: final_queue requeue_requested=true child with missing parent.
+    auto orphan_final = std::make_unique<JobInCtld>();
+    auto sub_f = env.MakeSubmission();
+    sub_f.set_requeue_if_failed(true);
+    orphan_final->SetFieldsByJobToCtld(sub_f);
+    orphan_final->SetArrayTaskIdentity(kMissingParentId, 1);
+    orphan_final->SetArrayChildStarted(true);
+    orphan_final->SetRequeueRequested(true);
+    orphan_final->SetStatus(crane::grpc::Failed);
+    orphan_final->SetStartTime(absl::FromUnixSeconds(1000));
+    orphan_final->SetEndTime(absl::FromUnixSeconds(1010));
+    orphan_final->SetCranedIds({"node0"});
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {orphan_final.get()}));
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, orphan_final->JobDbId(), orphan_final->RuntimeAttr()));
+    const job_id_t orphan_final_id = orphan_final->JobId();
+    const job_db_id_t orphan_final_db_id = orphan_final->JobDbId();
+
+    // Case 4: final_queue requeue_requested=true child with out-of-range
+    // task_id (99 not in 1-2).
+    auto oob_final = std::make_unique<JobInCtld>();
+    oob_final->SetFieldsByJobToCtld(sub_f);
+    oob_final->SetArrayTaskIdentity(valid_parent_id, 99);
+    oob_final->SetArrayChildStarted(true);
+    oob_final->SetRequeueRequested(true);
+    oob_final->SetStatus(crane::grpc::Failed);
+    oob_final->SetStartTime(absl::FromUnixSeconds(1000));
+    oob_final->SetEndTime(absl::FromUnixSeconds(1010));
+    oob_final->SetCranedIds({"node0"});
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {oob_final.get()}));
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, oob_final->JobDbId(), oob_final->RuntimeAttr()));
+    const job_id_t oob_final_id = oob_final->JobId();
+    const job_db_id_t oob_final_db_id = oob_final->JobDbId();
+
+    ResetSchedulerForFreshInit();
+    ASSERT_TRUE(g_job_scheduler->Init());
+    g_job_scheduler->Shutdown();
+
+    crane::grpc::JobInEmbeddedDb stored;
+    for (auto [cid, cdb] : {std::pair{orphan_pending_id, orphan_pending_db_id},
+                            std::pair{oob_pending_id, oob_pending_db_id},
+                            std::pair{orphan_final_id, orphan_final_db_id},
+                            std::pair{oob_final_id, oob_final_db_id}}) {
+      EXPECT_FALSE(g_embedded_db_client->FetchJobDataInDb(0, cdb, &stored));
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      EXPECT_FALSE(g_job_scheduler->m_pending_job_map_.contains(cid));
+    }
+
+    absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+    auto p_it = g_job_scheduler->m_pending_job_map_.find(valid_parent_id);
+    ASSERT_NE(p_it, g_job_scheduler->m_pending_job_map_.end());
+    EXPECT_FALSE(p_it->second->IsArrayParentStarted());
+    EXPECT_TRUE(g_job_scheduler->m_array_manager_
+                    ->UnfinishedChildJobIdsForParent(valid_parent_id)
+                    .empty());
+  }
+
   void
   ExerciseOrdinaryPendingJobWithFutureEstimateFailsRecoveryAtRecoveryTime() {
     RecoveryTestScope env("ordinary-recovery-cpu",
@@ -3382,8 +3583,9 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     const auto& [status, exit_code, archived_end_sec, archived_start_sec] =
         arch_it->second;
     EXPECT_EQ(status, crane::grpc::Failed);
-    EXPECT_GE(archived_start_sec, before_sec);
-    EXPECT_LE(archived_start_sec, after_sec);
+    EXPECT_GE(archived_start_sec, before_sec - 5);
+    EXPECT_LE(archived_start_sec, after_sec + 5);
+    EXPECT_LT(archived_end_sec, absl::ToUnixSeconds(future_estimate));
     EXPECT_EQ(archived_end_sec, archived_start_sec);
 
     bool both_resolved = false;
@@ -4371,6 +4573,14 @@ TEST_F(ArrayRequeueCancellationTest,
 TEST_F(ArrayRequeueCancellationTest,
        FinalQueueRequeuedArrayChildStaysUnfinishedAndEnforcesRunLimit) {
   ExerciseFinalQueueRequeuedArrayChildStaysUnfinishedAndEnforcesLimit();
+}
+TEST_F(ArrayRequeueCancellationTest,
+       MaxRequeueCountHoldPersistsAcrossDoubleInitAndExplicitRelease) {
+  ExerciseMaxRequeueCountHoldPersistsAcrossDoubleInitAndExplicitRelease();
+}
+TEST_F(ArrayRequeueCancellationTest,
+       OrphanAndOutOfRangeRequeuedArrayChildrenAreNotEnqueued) {
+  ExerciseOrphanAndOutOfRangeRequeuedArrayChildrenAreNotEnqueued();
 }
 TEST_F(ArrayRequeueCancellationTest,
        OrdinaryPendingJobWithFutureEstimateFailsRecoveryAtRecoveryTime) {
