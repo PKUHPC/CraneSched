@@ -509,6 +509,10 @@ void CgroupManager::ConfigurePidsPolicy(const CgroupPidsPolicy& policy) {
 
 std::optional<uint64_t> ComputeCgroupPidsMax(double cpu_count,
                                              const CgroupPidsPolicy& policy) {
+  // Linux kernel cgroup pids.max rejects values above PID_MAX_LIMIT (2^22 on
+  // 64-bit systems) with -EINVAL.
+  constexpr uint64_t kCgroupPidsMaxKernelLimit = 4194304;
+
   if (!policy.constrain_pids) return std::nullopt;
   uint64_t limit = 0;
   if (policy.pids_max_per_cpu > 0 && std::isfinite(cpu_count) &&
@@ -528,6 +532,9 @@ std::optional<uint64_t> ComputeCgroupPidsMax(double cpu_count,
   }
   if (policy.max_pids_max > 0 && (limit == 0 || limit > policy.max_pids_max)) {
     limit = policy.max_pids_max;
+  }
+  if (limit > kCgroupPidsMaxKernelLimit) {
+    limit = kCgroupPidsMaxKernelLimit;
   }
   if (limit == 0) return std::nullopt;
   return limit;

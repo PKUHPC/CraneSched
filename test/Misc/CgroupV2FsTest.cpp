@@ -391,6 +391,22 @@ TEST(CgroupPidsPolicyTest, ComputesScaledClampedAndDisabledLimits) {
       .max_pids_max = 0,
   };
   EXPECT_FALSE(ComputeCgroupPidsMax(4.0, all_zero).has_value());
+
+  // Large scaled or minimum values clamp to Linux 64-bit PID_MAX_LIMIT.
+  const CgroupPidsPolicy huge{
+      .constrain_pids = true,
+      .pids_max_per_cpu = 100000,
+      .min_pids_max = 512,
+      .max_pids_max = 0,
+  };
+  EXPECT_EQ(ComputeCgroupPidsMax(64.0, huge), 4194304U);
+  const CgroupPidsPolicy huge_min{
+      .constrain_pids = true,
+      .pids_max_per_cpu = 0,
+      .min_pids_max = 5000000,
+      .max_pids_max = 0,
+  };
+  EXPECT_EQ(ComputeCgroupPidsMax(1.0, huge_min), 4194304U);
 }
 
 }  // namespace
