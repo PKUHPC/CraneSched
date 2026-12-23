@@ -20,7 +20,6 @@
 
 #include <absl/container/flat_hash_map.h>
 #include <absl/synchronization/notification.h>
-#include <concurrentqueue/concurrentqueue.h>
 #include <google/protobuf/message.h>
 #include <grpcpp/channel.h>
 #include <grpcpp/support/status.h>
@@ -29,7 +28,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <list>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -47,7 +46,6 @@ namespace plugin {
 
 using crane::grpc::plugin::CranePluginD;
 using grpc::Channel;
-using moodycamel::ConcurrentQueue;
 
 class PluginClient {
  public:
@@ -131,7 +129,7 @@ class PluginClient {
   void EnqueueHook_(HookEvent event);
   void MarkTraceHookCompleted_(const HookEvent& event);
   void MarkTraceHooksCompleted_(size_t count);
-  static size_t CountTraceHookEvents_(const std::list<HookEvent>& events);
+  static size_t CountTraceHookEvents_(const std::deque<HookEvent>& events);
 
   std::shared_ptr<Channel> m_channel_;
   std::unique_ptr<CranePluginD::Stub> m_stub_;
@@ -143,7 +141,7 @@ class PluginClient {
   grpc::ClientContext* m_active_context_{nullptr};  // Guarded by m_rpc_mutex_.
   std::atomic<std::chrono::system_clock::time_point> m_shutdown_deadline_{};
 
-  ConcurrentQueue<HookEvent> m_event_queue_;
+  std::deque<HookEvent> m_event_queue_;  // Guarded by m_rpc_mutex_.
   size_t m_trace_hook_max_request_bytes_{kDefaultTraceHookMaxRequestBytes};
   std::atomic<uint64_t> m_trace_hooks_enqueued_{0};
   std::atomic<uint64_t> m_trace_hooks_completed_{0};

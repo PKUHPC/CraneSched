@@ -631,7 +631,6 @@ class ProcInstance : public ITaskInstance {
 };
 
 class TaskManager {
-  friend class ContainerTerminationTest;
   friend class SuspendTimerTest;
 
  public:

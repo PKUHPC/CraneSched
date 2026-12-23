@@ -137,41 +137,38 @@ monitor 插件收集作业级别的资源使用指标，需要安装在计算节
 docker run -d -p 8086:8086 --name influxdb2 influxdb:2
 ```
 
-在 `http://<主机 IP>:8086` 访问 Web UI 并完成设置向导。记录以下信息：
+在 `http://<主机 IP>:8086` 访问 Web UI 并完成设置向导，记录以下信息用于配置 `Database.Influxdb`（若 Token 具备权限，插件启动时会自动创建不存在的 Bucket）：
 
-- **Username**：`your_username`
-- **Bucket**：`your_bucket_name`
 - **Org**：`your_organization`
 - **Token**：`your_token`
-- **Measurement**：`ResourceUsage`
+- **Buckets**：`NodeBucket`、`JobBucket`、`ClusterBucket`
+- **Measurements**：`EventMeasurement`（默认 `NodeEvents`）、`ResourceMeasurement`（默认 `ResourceUsage`）
 
 ### 配置
 
-1. **创建插件配置文件**（例如 `/etc/crane/monitor.yaml`）：
+1. **创建插件配置文件**（例如 `/etc/crane/monitor.yaml`，完整模板见 `etc/plugins/monitor.yaml`）：
 
 ```yaml
-# Cgroup 路径模式（%j 将替换为作业的 cgroup 路径）
-Cgroup:
-  CPU: "/sys/fs/cgroup/cpuacct/%j/cpuacct.usage"
-  Memory: "/sys/fs/cgroup/memory/%j/memory.usage_in_bytes"
-  ProcList: "/sys/fs/cgroup/memory/%j/cgroup.procs"
-
-# InfluxDB 配置
-Database:
-  Username: "your_username"
-  Bucket: "your_bucket_name"
-  Org: "your_organization"
-  Token: "your_token"
-  Measurement: "ResourceUsage"
-  Url: "http://localhost:8086"
-
-# 采样间隔（毫秒）
-Interval: 1000
-# 批量写入的缓冲区大小
-BufferSize: 32
+Monitor:
+  SamplePeriod: 5s
+  LogPath: "/var/log/crane/monitor.log"
+  # 可选值：nvidia（留空时默认）、iluvatar（不区分大小写）
+  GPUType: "nvidia"
+  Enabled:
+    Job: true
+    Ipmi: true
+    Gpu: false
+    Rapl: true
+    System: true
+    Event: true
+# Database.Type="influxdb" 与 Database.Influxdb 配置请参照 etc/plugins/monitor.yaml。
 ```
 
-**注意**：对于 cgroup v2，请相应更新路径。
+**注意**：
+
+- NVIDIA 节点（`Enabled.Gpu: true` 且 `GPUType: "nvidia"` 或留空）要求 `monitor.so` 在启用 NVML 的条件下构建（`make -C go plugin-monitor CHECK_GPU=1`，即 `-tags with_nvml`）。在未带 `with_nvml` 的构建（如 `CHECK_GPU=0`）上启用 NVIDIA GPU 监控，或在 `Enabled.Gpu: true` 时配置不支持的 `GPUType`，插件将在启动初始化阶段直接报错失败。
+- 天数智芯节点（`Enabled.Gpu: true` 且 `GPUType: "iluvatar"`）不需要 NVML；`monitor.so` 优先在 `PATH` 中查找 `ixsmi`，找不到时依次回退检查 `/usr/bin/ixsmi`、`/usr/local/bin/ixsmi` 和 `/usr/local/corex/bin/ixsmi`。
+- 采集作业 cgroup 指标（`Enabled.Job: true`）当前需要 cgroup v1 层级（cgroup v2 尚未实现）。
 
 2. **在插件配置中注册插件**（`/etc/crane/plugin.yaml`）：
 
@@ -233,7 +230,7 @@ echo "Test Mail Body" | mail -s "Test Mail Subject" recipient@example.com
 1. **创建邮件插件配置**（例如 `/etc/crane/mail.yaml`）：
 
 ```yaml
-# 邮件通知的发件人地址
+# 邮件通知的发件人地址（可选；留空时使用 /etc/s-nail.rc 中的默认发件人）
 SenderAddr: example@example.com
 
 # 仅发送主题的电子邮件（无正文）
@@ -276,17 +273,21 @@ cbatch --mail-type=ALL --mail-user=user@example.com test.job
 
 | 类型 | 描述 |
 |------|------|
-| `BEGIN` | 作业开始运行（Pending → Running）|
-| `FAILED` | 作业执行失败 |
-| `TIMELIMIT` | 作业超出时间限制 |
-| `END` | 作业完成（Running → Completed/Failed/Cancelled）|
+| `NONE` | 关闭邮件通知 |
+| `BEGIN` | 主步骤开始运行（Configuring → Running，在执行步骤之前触发）|
+| `FAIL` | 作业执行失败 |
+| `TIMELIMIT` / `TIME_LIMIT` | 作业超出时间限制（`TIME_LIMIT_50`/`80`/`90` 退化为 `TIMELIMIT` 并输出前端警告）|
+| `OOM` | 作业因内存超限终止 |
+| `END` | 作业进入终态（所有触发 EndHook 的终态，包括 Completed/Failed/Cancelled/ExceedTimeLimit/OutOfMemory 及 Pending → Cancelled 等）|
 | `ALL` | 上述所有事件 |
+
+支持以逗号组合多个事件（如 `--mail-type=END,FAIL`）。`--mail-type` 与 `--mail-user` 可单独指定；省略 `--mail-user` 时默认投递给作业属主用户名（`JobInfo.username`）。其余 Slurm 事件名（`REQUEUE`、`STAGE_OUT`、`INVALID_DEPEND`、`ARRAY_TASKS`）提交时会输出前端警告并接受，邮件插件暂不触发。
 
 ### 参数优先级
 
 - `--mail-type` 和 `--mail-user` 自动更新内部 `--extra-attr` 参数
-- 在作业脚本中：后面的选项会覆盖前面的选项
-- 在命令行上：`--mail-type/user` 始终优先于 `--extra-attr`
+- 同一来源内重复指定同一选项时，后面的值覆盖前面的值；无论出现顺序如何，`--mail-type` 和 `--mail-user` 始终覆盖 `--extra-attr` 中的对应字段
+- 命令行选项始终覆盖作业脚本中的指令
 - **建议**：除非您对 `--extra-attr` 有特定要求，否则使用 `--mail-type/user`
 
 ## 故障排除

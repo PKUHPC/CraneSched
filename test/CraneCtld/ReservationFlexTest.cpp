@@ -4,16 +4,10 @@
 
 #include <gtest/gtest.h>
 
-#include "Accounting/AccountMetaContainer.h"
+#include <set>
+
 #include "Accounting/LicenseManager.h"
 #include "JobScheduler.h"
-
-// Offline placement tests do not initialize database-backed account metadata.
-extern "C" std::expected<void, std::string>
-__wrap__ZN4Ctld20AccountMetaContainer17CheckMetaResourceB5cxx11ERKNS_16PdJobInSchedulerE(
-    Ctld::AccountMetaContainer*, const Ctld::PdJobInScheduler&) {
-  return {};
-}
 
 namespace {
 using namespace Ctld;
@@ -65,7 +59,6 @@ class ReservationFlexTest : public ::testing::Test {
     saved_config_ = std::move(g_config);
     saved_nodes_ = std::move(g_meta_container);
     saved_licenses_ = std::move(g_license_manager);
-    saved_account_meta_ = std::move(g_account_meta_container);
     g_config = Config{};
     g_config.ScheduledBatchSize = 100;
     g_config.DefaultPartition = "batch";
@@ -84,13 +77,11 @@ class ReservationFlexTest : public ::testing::Test {
     g_meta_container->InitFromConfig(g_config);
     for (const auto& id : {"n1", "n2"}) g_meta_container->CranedUp(id, {});
     g_license_manager = std::make_unique<LicenseManager>();
-    g_account_meta_container = std::make_unique<AccountMetaContainer>();
   }
 
   void TearDown() override {
     g_meta_container = std::move(saved_nodes_);
     g_license_manager = std::move(saved_licenses_);
-    g_account_meta_container = std::move(saved_account_meta_);
     g_config = std::move(saved_config_);
   }
 
@@ -153,32 +144,99 @@ class ReservationFlexTest : public ::testing::Test {
     running_.push_back(std::make_unique<RnJobInScheduler>(&source));
   }
 
-  void Schedule(int now = 100) {
+  void Schedule() {
+    Schedule(SchedulerAlgo::PendingJobGroups(pending_, /*collect_qos=*/false));
+  }
+
+  void Schedule(const SchedulerAlgo::PendingJobGroups& groups) {
     BasicPriority priority;
     SchedulerAlgo algo(&priority);
-    algo.NodeSelect(At(now), running_, pending_);
+    algo.NodeSelect(
+        At(100), running_, groups,
+        [](const PdJobInScheduler&) {
+          return std::expected<void, std::string>{};
+        },
+        [this](std::vector<job_id_t> ids) {
+          cancelled_.insert(cancelled_.end(), ids.begin(), ids.end());
+        });
   }
+
+  std::vector<job_id_t> cancelled_;
 
   Config saved_config_;
   std::unique_ptr<CranedMetaContainer> saved_nodes_;
   std::unique_ptr<LicenseManager> saved_licenses_;
-  std::unique_ptr<AccountMetaContainer> saved_account_meta_;
   std::vector<std::unique_ptr<PdJobInScheduler>> pending_;
   std::vector<std::unique_ptr<RnJobInScheduler>> running_;
   job_id_t next_id_{1};
 };
 
+void SetNumaTopology() {
+  auto node = g_meta_container->GetCranedMetaPtr("n2");
+  auto& topology = node->static_meta.node_topo_info.numa_nodes;
+  topology.resize(2);
+  topology[0].numa_id = 0;
+  topology[0].cpu_ids = {0, 2};
+  topology[1].numa_id = 1;
+  topology[1].cpu_ids = {1, 3};
+  node->cpu_numa_map = AffinityManager::BuildCpuNumaMap(topology);
+}
+
+TEST_F(ReservationFlexTest, RejectedJobDoesNotReserveCpusOrPreempt) {
+  Running(200);
+  running_.front()->qos = "low";
+  auto& denied = Pending("", 10);
+  denied.qos = "high";
+  auto& eligible = Pending("", 10);
+  BasicPriority priority;
+  SchedulerAlgo algo(&priority);
+  SchedulerAlgo::PendingJobGroups groups(pending_, /*collect_qos=*/true);
+  groups.qos_preempt_map.at("high") = {"low"};
+  algo.NodeSelect(
+      At(100), running_, groups,
+      [&](const PdJobInScheduler& job) -> std::expected<void, std::string> {
+        if (job.job_id == denied.job_id) return std::unexpected("QosLimit");
+        return {};
+      },
+      [](std::vector<job_id_t>) { FAIL() << "unexpected preemption"; });
+  EXPECT_EQ(denied.reason, "QosLimit");
+  EXPECT_TRUE(denied.craned_ids.empty());
+  EXPECT_EQ(eligible.start_time, At(200));
+}
+
+TEST_F(ReservationFlexTest, PreemptionReleasesNumaCpusForTheNextJob) {
+  SetNumaTopology();
+  Running(200, "", "n2");
+  auto& victim = *running_.front();
+  victim.qos = "low";
+  ResourceInNodeV3 used;
+  used.GetCpuSet().cpu_count = cpu_t{2};
+  used.GetCpuSet().core_ids = {0, 2};
+  ResourceV3 allocation;
+  allocation.AddResourceInNode("n2", used);
+  victim.allocated_res = std::move(allocation);
+  auto& high = Pending("", 10, "n2", 3);
+  high.qos = "high";
+  auto& next = Pending("", 10, "n2", 1);
+
+  SchedulerAlgo::PendingJobGroups groups(pending_, /*collect_qos=*/true);
+  groups.qos_preempt_map.at("high") = {"low"};
+  Schedule(groups);
+
+  EXPECT_EQ(cancelled_, (std::vector<job_id_t>{victim.job_id}));
+  ASSERT_EQ(high.start_time, At(100));
+  EXPECT_EQ(high.allocated_res.At("n2").GetCpuSet().core_ids,
+            (std::set<uint32_t>{0, 1, 2}));
+  ASSERT_TRUE(high.node_affinities.contains("n2"));
+  EXPECT_EQ(high.node_affinities.at("n2")->SelectCpus(2),
+            (std::set<uint32_t>{0, 2}));
+  ASSERT_EQ(next.start_time, At(100));
+  EXPECT_EQ(next.allocated_res.At("n2").GetCpuSet().core_ids,
+            (std::set<uint32_t>{3}));
+}
+
 TEST_F(ReservationFlexTest, NumaSelectionsSharePhysicalCpusAcrossReservations) {
-  {
-    auto node = g_meta_container->GetCranedMetaPtr("n2");
-    auto& topology = node->static_meta.node_topo_info.numa_nodes;
-    topology.resize(2);
-    topology[0].numa_id = 0;
-    topology[0].cpu_ids = {0, 2};
-    topology[1].numa_id = 1;
-    topology[1].cpu_ids = {1, 3};
-    node->cpu_numa_map = AffinityManager::BuildCpuNumaMap(topology);
-  }
+  SetNumaTopology();
   Reserve("a", 90, 120);
   Reserve("b", 130, 160);
   auto& first = Pending("a", 20, "n2", 2);

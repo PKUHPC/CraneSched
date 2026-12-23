@@ -56,6 +56,19 @@ bool ViolatesContainerStepTaskLimit_(const StepInCtld& step) {
          step.ntasks > step.node_num;
 }
 
+std::expected<void, std::string> CheckCpusPerTask(const auto& request) {
+  // Check the original request. Both 0.019 and 0.02 round to 5/256 CPU.
+  constexpr double kMinCpusPerTask = 0.02;
+  if (request.has_cpus_per_task() &&
+      (!std::isfinite(request.cpus_per_task()) ||
+       request.cpus_per_task() < kMinCpusPerTask)) {
+    return std::unexpected(
+        fmt::format("Invalid --cpus-per-task: must be finite and at least {}",
+                    kMinCpusPerTask));
+  }
+  return {};
+}
+
 std::expected<void, std::string> CheckMpiProtocol(std::string_view protocol) {
   if (!protocol.empty() && protocol != kMpiTypePmix && protocol != kMpiTypePmi2)
     return std::unexpected("Unsupported MPI protocol.");
@@ -188,6 +201,18 @@ absl::Time EffectiveJobEndTimeAfterTimeConstraintChange_(
     end_time = std::min(end_time, deadline_time);
 
   return end_time;
+}
+
+void SnapshotPreemptionRules(SchedulerAlgo::QosPreemptMap& rules) {
+  if (rules.empty()) return;
+  auto qos = g_account_manager->GetAllQosInfo();
+  if (!qos) return;
+  for (auto& [name, targets] : rules) {
+    auto it = qos->find(name);
+    if (it == qos->end() || !it->second || it->second->deleted) continue;
+    const auto& preempt = it->second->preempt;
+    targets.assign(preempt.begin(), preempt.end());
+  }
 }
 
 using Resolution = ArrayManager::JobIdSelectorResolution;
@@ -1261,6 +1286,7 @@ bool JobScheduler::Init() {
 std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
     const JobInCtld* job) {
   if (job == nullptr) return std::unexpected("null job pointer");
+  if (auto valid = CheckCpusPerTask(job->JobToCtld()); !valid) return valid;
   if (job->gids.empty()) return std::unexpected("GID list must not be empty");
   if (job->gids.size() > kMaxExecutionGroups)
     return std::unexpected("GID list exceeds maximum size");
@@ -1308,6 +1334,7 @@ std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
 std::expected<void, std::string> JobScheduler::PreStepSubmitCheck(
     const CommonStepInCtld* step) {
   if (step == nullptr) return std::unexpected("null step pointer");
+  if (auto valid = CheckCpusPerTask(step->StepToCtld()); !valid) return valid;
   if (step->gids.empty()) return std::unexpected("GID list must not be empty");
   if (step->gids.size() > kMaxExecutionGroups)
     return std::unexpected("GID list exceeds maximum size");
@@ -1717,7 +1744,18 @@ void JobScheduler::ScheduleThread_() {
         CRANE_TRACE_CHILD_NAMED(ns_span, sched_cycle, "scheduling/node_select");
         ns_span.SetAttribute("pending_count",
                              static_cast<int64_t>(pending_jobs.size()));
-        m_node_selection_algo_->NodeSelect(now, running_jobs, pending_jobs);
+        SchedulerAlgo::PendingJobGroups pending(
+            pending_jobs,
+            g_config.Preempt.PreemptType == crane::grpc::PREEMPT_QOS);
+        SnapshotPreemptionRules(pending.qos_preempt_map);
+        m_node_selection_algo_->NodeSelect(
+            now, running_jobs, pending,
+            [](const PdJobInScheduler& job) {
+              return g_account_meta_container->CheckMetaResource(job);
+            },
+            [this](std::vector<job_id_t> ids) {
+              EnqueuePreemptCancel(std::move(ids));
+            });
       }
 
       end = std::chrono::steady_clock::now();
@@ -3866,41 +3904,65 @@ CraneErrCode JobScheduler::ChangeJobExtraAttrs(
     }
   }
 
+  std::vector<JobInCtld*> jobs_to_update;
+  std::vector<std::pair<job_id_t, RequeuingJobMeta*>> requeuing_targets;
+
   if (job == nullptr) {
-    CRANE_DEBUG("Job #{} not in Pd/Rn queue for extra attribute change!",
-                job_id);
-    return CraneErrCode::ERR_NON_EXISTENT;
-  }
-
-  std::vector<JobInCtld*> jobs_to_update{job};
-
-  if (job->IsArrayParent()) {
-    if (!m_array_manager_->IsRegisteredParent(job_id)) {
-      CRANE_ERROR(
-          "Array parent #{} is in the pending map but missing ArrayMeta.",
-          job_id);
+    if (auto rq_it = m_requeuing_jobs_.find(job_id);
+        rq_it != m_requeuing_jobs_.end()) {
+      requeuing_targets.emplace_back(rq_it->first, &rq_it->second);
+    } else {
+      CRANE_DEBUG("Job #{} not in Pd/Rn queue for extra attribute change!",
+                  job_id);
       return CraneErrCode::ERR_NON_EXISTENT;
     }
-
-    // Extra attr changes on array parent propagate only to running
-    // materialized children. Future children inherit from the parent when
-    // they are materialized.
-    for (job_id_t child_id :
-         m_array_manager_->UnfinishedChildJobIdsForParent(job_id)) {
-      auto child_it = m_running_job_map_.find(child_id);
-      if (child_it == m_running_job_map_.end()) {
-        continue;
+  } else {
+    jobs_to_update.emplace_back(job);
+    if (job->IsArrayParent()) {
+      if (!m_array_manager_->IsRegisteredParent(job_id)) {
+        CRANE_ERROR(
+            "Array parent #{} is in the pending map but missing ArrayMeta.",
+            job_id);
+        return CraneErrCode::ERR_NON_EXISTENT;
       }
-      jobs_to_update.emplace_back(child_it->second.get());
+
+      // Extra attr changes on array parent propagate to running,
+      // requeued-pending, and in-flight requeuing materialized children. Future
+      // children inherit from the parent when they are materialized.
+      for (job_id_t child_id :
+           m_array_manager_->UnfinishedChildJobIdsForParent(job_id)) {
+        if (auto child_it = m_running_job_map_.find(child_id);
+            child_it != m_running_job_map_.end()) {
+          jobs_to_update.emplace_back(child_it->second.get());
+          continue;
+        }
+        if (auto child_it = m_pending_job_map_.find(child_id);
+            child_it != m_pending_job_map_.end()) {
+          jobs_to_update.emplace_back(child_it->second.get());
+          continue;
+        }
+        if (auto rq_it = m_requeuing_jobs_.find(child_id);
+            rq_it != m_requeuing_jobs_.end()) {
+          requeuing_targets.emplace_back(rq_it->first, &rq_it->second);
+        }
+      }
     }
   }
 
-  std::vector<std::pair<JobInCtld*, crane::grpc::JobToCtld>> pending_updates;
-  pending_updates.reserve(jobs_to_update.size());
+  std::vector<std::tuple<job_id_t, job_db_id_t, crane::grpc::JobToCtld>>
+      pending_updates;
+  pending_updates.reserve(jobs_to_update.size() + requeuing_targets.size());
   for (JobInCtld* target : jobs_to_update) {
     crane::grpc::JobToCtld job_to_ctld = target->JobToCtld();
     job_to_ctld.set_extra_attr(new_extra_attr);
-    pending_updates.emplace_back(target, std::move(job_to_ctld));
+    pending_updates.emplace_back(target->JobId(), target->JobDbId(),
+                                 std::move(job_to_ctld));
+  }
+  for (const auto& [target_id, meta] : requeuing_targets) {
+    crane::grpc::JobToCtld job_to_ctld = meta->job_to_ctld;
+    job_to_ctld.set_extra_attr(new_extra_attr);
+    pending_updates.emplace_back(target_id, meta->job_db_id,
+                                 std::move(job_to_ctld));
   }
 
   txn_id_t fixed_txn_id{0};
@@ -3912,13 +3974,13 @@ CraneErrCode JobScheduler::ChangeJobExtraAttrs(
     return CraneErrCode::ERR_UPDATE_DATABASE;
   }
 
-  for (const auto& [target, job_to_ctld] : pending_updates) {
+  for (const auto& [target_id, target_db_id, job_to_ctld] : pending_updates) {
     if (!g_embedded_db_client->UpdateJobToCtldIfExists(
-            fixed_txn_id, target->JobDbId(), job_to_ctld)) {
+            fixed_txn_id, target_db_id, job_to_ctld)) {
       CRANE_ERROR(
           "Failed to persist extra attrs change for job #{} in fixed-db "
           "transaction.",
-          target->JobId());
+          target_id);
       return CraneErrCode::ERR_UPDATE_DATABASE;
     }
   }
@@ -3935,6 +3997,10 @@ CraneErrCode JobScheduler::ChangeJobExtraAttrs(
   for (JobInCtld* target : jobs_to_update) {
     target->extra_attr = new_extra_attr;
     target->MutableJobToCtld()->set_extra_attr(new_extra_attr);
+  }
+  for (auto& [target_id, meta] : requeuing_targets) {
+    meta->job_to_ctld.set_extra_attr(new_extra_attr);
+    meta->committed_extra_attr = new_extra_attr;
   }
 
   return CraneErrCode::SUCCESS;
@@ -4785,8 +4851,7 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
 }
 
 CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
-    const ContainerStepTargetQuery& query,
-    const std::function<bool(uint32_t, const std::string&)>& has_perm) {
+    const ContainerStepTargetQuery& query) {
   LockGuard pending_guard(&m_pending_job_map_mtx_);
   LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -4849,7 +4914,8 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
     }
   }
 
-  if (!has_perm(query.uid, job->Username())) {
+  if (!g_account_manager->CheckIfUidHasPermOnUser(query.uid, job->Username(),
+                                                  false)) {
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_PERMISSION_USER,
                       query.is_exec ? "Insufficient permission to exec."
@@ -4883,18 +4949,13 @@ crane::grpc::AttachContainerStepReply JobScheduler::AttachContainerStep(
     const crane::grpc::AttachContainerStepRequest& request) {
   crane::grpc::AttachContainerStepReply response;
 
-  auto target = ResolveContainerStepTarget_(
-      {.job_id = request.job_id(),
-       .step_id = request.step_id(),
-       .uid = request.uid(),
-       .node_name = request.node_name(),
-       .is_exec = false,
-       .req_tty = request.tty(),
-       .req_stdin = request.stdin()},
-      [](uint32_t uid, const std::string& username) {
-        return g_account_manager->CheckIfUidHasPermOnUser(uid, username, false)
-            .has_value();
-      });
+  auto target = ResolveContainerStepTarget_({.job_id = request.job_id(),
+                                             .step_id = request.step_id(),
+                                             .uid = request.uid(),
+                                             .node_name = request.node_name(),
+                                             .is_exec = false,
+                                             .req_tty = request.tty(),
+                                             .req_stdin = request.stdin()});
   if (!target.has_value()) {
     *response.mutable_status() = std::move(target.error());
     response.set_ok(false);
@@ -4918,17 +4979,13 @@ crane::grpc::ExecInContainerStepReply JobScheduler::ExecInContainerStep(
     const crane::grpc::ExecInContainerStepRequest& request) {
   crane::grpc::ExecInContainerStepReply response;
 
-  auto target = ResolveContainerStepTarget_(
-      {.job_id = request.job_id(),
-       .step_id = request.step_id(),
-       .uid = request.uid(),
-       .node_name = request.node_name(),
-       .is_exec = true,
-       .has_command = request.command_size() > 0},
-      [](uint32_t uid, const std::string& username) {
-        return g_account_manager->CheckIfUidHasPermOnUser(uid, username, false)
-            .has_value();
-      });
+  auto target =
+      ResolveContainerStepTarget_({.job_id = request.job_id(),
+                                   .step_id = request.step_id(),
+                                   .uid = request.uid(),
+                                   .node_name = request.node_name(),
+                                   .is_exec = true,
+                                   .has_command = request.command_size() > 0});
   if (!target.has_value()) {
     *response.mutable_status() = std::move(target.error());
     response.set_ok(false);
@@ -6700,6 +6757,9 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
 
           // Collect raw ptr for batch EmbeddedDB write (first write:
           // terminal status). ResetAndRequeueJobs_ handles the reset afterward.
+          m_requeuing_jobs_.insert_or_assign(
+              job->JobId(), RequeuingJobMeta{.job_db_id = job->JobDbId(),
+                                             .job_to_ctld = job->JobToCtld()});
           context.rn_job_raw_ptrs.insert(job.get());
           context.requeue_jobs.emplace_back(std::move(job));
           m_running_job_map_.erase(iter);
@@ -6917,6 +6977,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   for (auto& [craned_id, steps] : context.craned_step_free_map) {
     DispatchFreeSteps_(std::move(craned_id), std::move(steps));
   }
+
+  CallPluginHookForStartedJobs_(std::move(context.started_jobs));
 
   for (auto& [craned_id, steps] : context.craned_step_exec_map) {
     // Collect traceparents before moving steps into lambda
@@ -7960,8 +8022,7 @@ void SchedulerAlgo::NodeState::UpdateResource(absl::Time start_time,
 
 bool SchedulerAlgo::LocalScheduler::CalculateRunningNodesAndStartTime_(
     const absl::Time& now, PdJobInScheduler* job,
-    const absl::flat_hash_map<std::string, std::vector<std::string>>&
-        qos_preempt_map,
+    const QosPreemptMap& qos_preempt_map,
     const absl::flat_hash_set<job_id_t>& preempting_set) {
   std::vector<NodeState*> nodes_to_sched;
   if (GetNodesAndTrySchedule_(now, job, &nodes_to_sched)) {
@@ -7973,7 +8034,7 @@ bool SchedulerAlgo::LocalScheduler::CalculateRunningNodesAndStartTime_(
         nodes_to_sched.size(), job->job_id, job->node_num);
     return false;
   }
-  if (g_config.Preempt.PreemptType != crane::grpc::PreemptType::PREEMPT_NONE &&
+  if (!qos_preempt_map.empty() &&
       TryPreempt_(now, job, nodes_to_sched, qos_preempt_map, preempting_set)) {
     return true;
   }
@@ -8285,8 +8346,7 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
 bool SchedulerAlgo::LocalScheduler::TryPreempt_(
     const absl::Time& now, PdJobInScheduler* job,
     const std::vector<NodeState*>& nodes_to_sched,
-    const absl::flat_hash_map<std::string, std::vector<std::string>>&
-        qos_preempt_map,
+    const QosPreemptMap& qos_preempt_map,
     const absl::flat_hash_set<job_id_t>& preempting_set) {
   auto qit = qos_preempt_map.find(job->qos);
   if (qit == qos_preempt_map.end() || qit->second.empty()) return false;
@@ -8511,42 +8571,29 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
   return true;
 }
 
+SchedulerAlgo::PendingJobGroups::PendingJobGroups(
+    const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs,
+    bool collect_qos)
+    : jobs(pending_jobs) {
+  for (const auto& job : jobs) {
+    partitions.insert(job->partition_id);
+    if (!job->reservation.empty())
+      reservations[job->reservation].push_back(job.get());
+    if (collect_qos) qos_preempt_map.try_emplace(job->qos);
+  }
+}
+
 void SchedulerAlgo::NodeSelect(
     const absl::Time& now,
     const std::vector<std::unique_ptr<RnJobInScheduler>>& running_jobs,
-    const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs) {
+    const PendingJobGroups& pending,
+    absl::FunctionRef<std::expected<void, std::string>(const PdJobInScheduler&)>
+        check_resources,
+    absl::FunctionRef<void(std::vector<job_id_t>)> cancel_preempted) {
   // FIXME: Model active suspension explicitly in scheduler predictions instead
   // of treating the stored end_time as a deterministic release time.
   for (const auto& rn : running_jobs)
     rn->end_time = std::max(rn->end_time, now + absl::Seconds(1));
-
-  // Split pending jobs by partition and reservation
-  absl::flat_hash_map<PartitionId, std::vector<PdJobInScheduler*>>
-      part_pd_job_ptr_map;
-  absl::flat_hash_map<ResvId, std::vector<PdJobInScheduler*>>
-      resv_pd_job_ptr_map;
-
-  absl::flat_hash_map<std::string, std::vector<std::string>> qos_preempt_map;
-
-  for (const auto& job : pending_jobs) {
-    part_pd_job_ptr_map[job->partition_id].emplace_back(job.get());
-    if (!job->reservation.empty())
-      resv_pd_job_ptr_map[job->reservation].emplace_back(job.get());
-    qos_preempt_map[job->qos];
-  }
-
-  if (g_config.Preempt.PreemptType == crane::grpc::PreemptType::PREEMPT_QOS) {
-    auto qos_meta_map = g_account_manager->GetAllQosInfo();
-    if (qos_meta_map) {
-      for (auto& [qos_name, preempt_list] : qos_preempt_map) {
-        auto it = qos_meta_map->find(qos_name);
-        if (it == qos_meta_map->end() || !it->second || it->second->deleted)
-          continue;
-        preempt_list.reserve(it->second->preempt.size());
-        for (const auto& p : it->second->preempt) preempt_list.push_back(p);
-      }
-    }
-  }
 
   {
     absl::flat_hash_map<job_id_t, RnJobInScheduler*> rn_job_id_map;
@@ -8577,7 +8624,7 @@ void SchedulerAlgo::NodeSelect(
         g_meta_container->GetAllPartitionsMetaMapConstPtr();
 
     for (auto& [partition_id, partition_metas] : *all_partitions_meta_map) {
-      if (!part_pd_job_ptr_map.contains(partition_id)) {
+      if (!pending.partitions.contains(partition_id)) {
         continue;  // no pending jobs, skip
       }
       auto part_meta_ptr = partition_metas.GetExclusivePtr();
@@ -8707,8 +8754,8 @@ void SchedulerAlgo::NodeSelect(
       node.part_node_state->resv_node_states.push_back(&node);
       node.res_avail = node.GetTimeAvailResView().begin()->second;
     }
-    auto jobs = resv_pd_job_ptr_map.find(resv_id);
-    if (jobs == resv_pd_job_ptr_map.end()) continue;
+    auto jobs = pending.reservations.find(resv_id);
+    if (jobs == pending.reservations.end()) continue;
     for (const auto* job : jobs->second) {
       auto [it, inserted] = resv_node_state_ptrs_map.try_emplace(
           std::make_pair(job->partition_id, resv_id));
@@ -8745,7 +8792,7 @@ void SchedulerAlgo::NodeSelect(
   }
 
   std::vector<PdJobInScheduler*> job_ptr_vec;
-  m_priority_sorter_->GetOrderedJobPtrVec(now, pending_jobs, running_jobs,
+  m_priority_sorter_->GetOrderedJobPtrVec(now, pending.jobs, running_jobs,
                                           g_config.ScheduledBatchSize,
                                           job_ptr_vec);
 
@@ -8780,14 +8827,13 @@ void SchedulerAlgo::NodeSelect(
       scheduler = &it->second;
     }
 
-    if (auto result = g_account_meta_container->CheckMetaResource(*job);
-        !result) {
+    if (auto result = check_resources(*job); !result) {
       job->reason = result.error();
       continue;
     }
 
     bool ok = scheduler->CalculateRunningNodesAndStartTime_(
-        now, job, qos_preempt_map, m_preempting_set_);
+        now, job, pending.qos_preempt_map, m_preempting_set_);
 
     if (job->start_time == now) {
       job->reason.clear();
@@ -8824,7 +8870,8 @@ void SchedulerAlgo::NodeSelect(
           preempted_rn_jobs.push_back(rn->job_id);
         }
         // TODO(preempt): dispatch to REQUEUE / SUSPEND queue when supported.
-        g_job_scheduler->EnqueuePreemptCancel(std::move(preempted_rn_jobs));
+        if (!preempted_rn_jobs.empty())
+          cancel_preempted(std::move(preempted_rn_jobs));
 
         scheduler->UpdateNodeSelectorWithScheduledJob(now, job);
       }
@@ -8916,8 +8963,7 @@ void JobScheduler::PurgeFinalSteps_(const std::vector<step_db_id_t>& db_ids,
 JobScheduler::FinalTransferResult JobScheduler::ProcessFinalJobs_(
     const std::unordered_set<JobInCtld*>& jobs) {
   FinalTransferResult result = PersistAndTransferJobsToMongodb_(jobs);
-  if (result.ok || result.mongo_inserted)
-    result.plugin_hook_enqueue_ms = CallPluginHookForFinalJobs_(jobs);
+  result.plugin_hook_enqueue_ms = CallPluginHookForFinalJobs_(jobs);
   return result;
 }
 
@@ -8944,10 +8990,18 @@ void JobScheduler::SpliceFinalArrayParentsFromPendingMapNoLock_(
                                    std::memory_order::release);
 }
 
+void JobScheduler::CallPluginHookForStartedJobs_(
+    std::vector<crane::grpc::JobInfo> jobs) {
+  if (!g_config.Plugin.Enabled || g_plugin_client == nullptr || jobs.empty())
+    return;
+  g_plugin_client->StartHookAsync(std::move(jobs));
+}
+
 int64_t JobScheduler::CallPluginHookForFinalJobs_(
     std::unordered_set<JobInCtld*> const& jobs) {
   auto begin = std::chrono::steady_clock::now();
-  if (!g_config.Plugin.Enabled || jobs.empty()) return 0;
+  if (!g_config.Plugin.Enabled || g_plugin_client == nullptr || jobs.empty())
+    return 0;
 
   std::vector<crane::grpc::JobInfo> jobs_post_comp;
   jobs_post_comp.reserve(jobs.size());
@@ -9052,6 +9106,7 @@ JobScheduler::ResetAndRequeueJobs_(
   std::vector<std::unique_ptr<JobInCtld>> requeued;
   std::unordered_map<job_id_t, job_db_id_t> drop_ids;
   std::unordered_set<JobInCtld*> dropped_children;
+  std::unordered_set<JobInCtld*> dropped_jobs;
   std::vector<ArrayManager::FinalizedArrayParent> final_parents;
 
   for (auto& job : jobs) {
@@ -9064,9 +9119,8 @@ JobScheduler::ResetAndRequeueJobs_(
       job->ResetForRequeue();
       ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
                                                         job->RuntimeAttr());
-      // No new attempt was admitted. Aggregate the archived child's result.
-      if (!ok && job->IsArrayChild())
-        job->SetFieldsByRuntimeAttrOfJob(terminal_attr);
+      // No new attempt was admitted; restore terminal fields before dropping.
+      if (!ok) job->SetFieldsByRuntimeAttrOfJob(terminal_attr);
     }
     if (ok) {
       if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount) {
@@ -9081,12 +9135,24 @@ JobScheduler::ResetAndRequeueJobs_(
     } else {
       CRANE_ERROR("[Job #{}] Requeue DB ops failed, dropping.", job_id);
       if (job->IsArrayChild()) dropped_children.insert(job.get());
+      dropped_jobs.insert(job.get());
       drop_ids[job_id] = job_db_id;
     }
   }
 
-  if (!dropped_children.empty()) {
+  if (!dropped_jobs.empty()) {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
+    for (auto* dropped : dropped_jobs) {
+      if (auto rq_it = m_requeuing_jobs_.find(dropped->JobId());
+          rq_it != m_requeuing_jobs_.end()) {
+        if (rq_it->second.committed_extra_attr.has_value()) {
+          dropped->extra_attr = *rq_it->second.committed_extra_attr;
+          dropped->MutableJobToCtld()->set_extra_attr(
+              *rq_it->second.committed_extra_attr);
+        }
+        m_requeuing_jobs_.erase(rq_it);
+      }
+    }
     for (auto* child : dropped_children) {
       auto parents = m_array_manager_->OnChildTerminal(child, dropped_children);
       final_parents.insert(final_parents.end(),
@@ -9097,6 +9163,7 @@ JobScheduler::ResetAndRequeueJobs_(
   }
 
   if (!drop_ids.empty()) g_embedded_db_client->PurgeEndedJobs(drop_ids);
+  if (!dropped_jobs.empty()) CallPluginHookForFinalJobs_(dropped_jobs);
 
   if (!requeued.empty()) {
     std::vector<DeadlineTimerQueueElem> deadline_timer_vec;
@@ -9113,6 +9180,15 @@ JobScheduler::ResetAndRequeueJobs_(
 
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     for (auto& job : requeued) {
+      if (auto rq_it = m_requeuing_jobs_.find(job->JobId());
+          rq_it != m_requeuing_jobs_.end()) {
+        if (rq_it->second.committed_extra_attr.has_value()) {
+          job->extra_attr = *rq_it->second.committed_extra_attr;
+          job->MutableJobToCtld()->set_extra_attr(
+              *rq_it->second.committed_extra_attr);
+        }
+        m_requeuing_jobs_.erase(rq_it);
+      }
       if (!job->reservation.empty()) {
         bool reservation_deleted;
         {
@@ -9928,6 +10004,10 @@ bool JobScheduler::RecoverJobSteps(
 
 CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
                                                         bool is_recovery) {
+  // Container steps enter the submission queue without PreStepSubmitCheck.
+  if (!CheckCpusPerTask(step->StepToCtld()))
+    return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
+
   // The parent Pod configuration first becomes available during submission
   // here. Apply the inherited identity before scheduling or node
   // reconciliation.

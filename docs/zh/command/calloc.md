@@ -21,7 +21,7 @@ shell 退出、启动失败或返回错误时都会释放分配。shell 出错�
 
 ### 资源规格
 - **-N, --nodes uint32**: 要分配的节点数量（默认：1）
-- **-c, --cpus-per-task float**: 每个任务的 CPU 核心数（默认：1）
+- **-c, --cpus-per-task float**: 每个任务所需的 CPU 核心数，最小值为 0.02，默认值为 1。
 - **--ntasks-per-node uint32**: 每个节点的任务数量（默认：1）
 - **--mem string**: 每个节点的最大内存。支持 GB（G，g）、MB（M，m）、KB（K，k）和字节（B），默认单位是 MB
 - **--gres string**: 每个任务所需的通用资源，格式：`gpu:a100:1` 或 `gpu:1`
@@ -84,7 +84,7 @@ Flags:
   -D, --chdir string             Working directory of the job
       --comment string           Comment of the job
   -C, --config string            Path to configuration file (default "/etc/crane/config.yaml")
-  -c, --cpus-per-task float      Number of cpus required per task (default 1)
+  -c, --cpus-per-task float      CPU cores per task (minimum 0.02) (default 1)
       --debug-level string       Available debug level: trace, debug, info (default "info")
   -d, --dependency string        Conditions for job to execute
   -x, --exclude string           Exclude specific nodes from allocating (commas separated list)

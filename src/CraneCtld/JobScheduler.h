@@ -32,6 +32,7 @@
 #include "Database/EmbeddedDbClient.h"
 #include "EndpointRendezvous.h"
 #include "Node/CranedMetaContainer.h"
+#include "absl/functional/function_ref.h"
 #include "crane/AffinityManager.h"
 #include "protos/Crane.pb.h"
 
@@ -352,27 +353,34 @@ class SchedulerAlgo {
    */
   using TimeAvailResMap = std::map<absl::Time, ResourceView>;
 
+  using QosPreemptMap =
+      absl::flat_hash_map<std::string, std::vector<std::string>>;
+
   SchedulerAlgo(IPrioritySorter* priority_sorter)
       : m_priority_sorter_(priority_sorter) {}
 
-  /**
-   * Do node selection for all pending jobs.
-   * Note: After this function call, events reduce resources should be
-   * handled.
-   * @param[in,out] running_jobs Const reference to the vector of running
-   jobs.
-   * @param[in,out] pending_jobs Const reference to the vector of pending jobs;
-   * results of scheduling are stored in JobInScheduler.
-   */
+  // Non-owning view of a single scheduling cycle. The job list must stay
+  // intact until node selection finishes.
+  struct PendingJobGroups {
+    PendingJobGroups(const std::vector<std::unique_ptr<PdJobInScheduler>>& jobs,
+                     bool collect_qos);
+
+    const std::vector<std::unique_ptr<PdJobInScheduler>>& jobs;
+    absl::flat_hash_set<PartitionId> partitions;
+    absl::flat_hash_map<ResvId, std::vector<PdJobInScheduler*>> reservations;
+    QosPreemptMap qos_preempt_map;
+  };
+
   void NodeSelect(
       const absl::Time& now,
       const std::vector<std::unique_ptr<RnJobInScheduler>>& running_jobs,
-      const std::vector<std::unique_ptr<PdJobInScheduler>>& pending_jobs);
+      const PendingJobGroups& pending,
+      absl::FunctionRef<
+          std::expected<void, std::string>(const PdJobInScheduler&)>
+          check_resources,
+      absl::FunctionRef<void(std::vector<job_id_t>)> cancel_preempted);
 
  private:
-  friend class
-      SchedulerAlgoTest_PreemptionTrialMatchesCommittedNumaRelease_Test;
-
   static constexpr bool kAlgoTraceOutput =
 #ifdef CRANE_ENABLE_SCHED_ALGO_TRACE_LOG
       true;
@@ -802,19 +810,16 @@ class SchedulerAlgo {
 
     bool CalculateRunningNodesAndStartTime_(
         const absl::Time& now, PdJobInScheduler* job,
-        const absl::flat_hash_map<std::string, std::vector<std::string>>&
-            qos_preempt_map,
+        const QosPreemptMap& qos_preempt_map,
         const absl::flat_hash_set<job_id_t>& preempting_set);
 
     bool GetNodesAndTrySchedule_(const absl::Time& now, PdJobInScheduler* job,
                                  std::vector<NodeState*>* nodes_to_sched);
 
-    bool TryPreempt_(
-        const absl::Time& now, PdJobInScheduler* job,
-        const std::vector<NodeState*>& nodes_to_sched,
-        const absl::flat_hash_map<std::string, std::vector<std::string>>&
-            qos_preempt_map,
-        const absl::flat_hash_set<job_id_t>& preempting_set);
+    bool TryPreempt_(const absl::Time& now, PdJobInScheduler* job,
+                     const std::vector<NodeState*>& nodes_to_sched,
+                     const QosPreemptMap& qos_preempt_map,
+                     const absl::flat_hash_set<job_id_t>& preempting_set);
 
     bool Backfill_(const absl::Time& now, PdJobInScheduler* job,
                    const std::vector<NodeState*>& nodes_to_sched);
@@ -1641,8 +1646,7 @@ class JobScheduler {
   };
 
   CraneExpectedRich<CranedId> ResolveContainerStepTarget_(
-      const ContainerStepTargetQuery& query,
-      const std::function<bool(uint32_t, const std::string&)>& has_perm);
+      const ContainerStepTargetQuery& query);
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
   void HandleFailToRecoverRngJob_(job_id_t job_id);
@@ -1672,6 +1676,8 @@ class JobScheduler {
       std::vector<ArrayManager::FinalizedArrayParent>& parents)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_pending_job_map_mtx_);
 
+  static void CallPluginHookForStartedJobs_(
+      std::vector<crane::grpc::JobInfo> jobs);
   static int64_t CallPluginHookForFinalJobs_(
       std::unordered_set<JobInCtld*> const& jobs);
 
@@ -1737,9 +1743,17 @@ class JobScheduler {
   // completion writes so an older snapshot cannot overwrite durable intent.
   std::mutex m_step_runtime_mtx_;
 
+  struct RequeuingJobMeta {
+    job_db_id_t job_db_id{0};
+    crane::grpc::JobToCtld job_to_ctld;
+    std::optional<std::string> committed_extra_attr;
+  };
+
   // Ordered by job id. Those who comes earlier are in the head,
   // Because they have smaller job id.
   TreeMap<job_id_t, std::unique_ptr<JobInCtld>> m_pending_job_map_
+      ABSL_GUARDED_BY(m_pending_job_map_mtx_);
+  std::unordered_map<job_id_t, RequeuingJobMeta> m_requeuing_jobs_
       ABSL_GUARDED_BY(m_pending_job_map_mtx_);
   Mutex m_pending_job_map_mtx_;
 

@@ -10,7 +10,6 @@ import (
 	"maps"
 	"math"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -120,6 +119,14 @@ func validateOptionSyntax(name, v string, now time.Time, testOnly bool) error {
 	case "requeue":
 		_, err = parseRequeueMode(v)
 		return err
+	case "mail-type":
+		if _, _, err = util.ParseSlurmMailType(v); err != nil {
+			return invalidOption("Invalid --mail-type specification")
+		}
+	case "mail-user":
+		if _, err = util.ParseMailUser(v); err != nil {
+			return invalidOption("Invalid --mail-user specification")
+		}
 	case "array":
 		return validateArrayChars(v, testOnly)
 	case "signal":
@@ -273,7 +280,11 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 		case "comment":
 			attrs.Comment = v
 		case "mail-type":
-			attrs.MailType = strings.ToUpper(v)
+			normalized, _, e := util.ParseSlurmMailType(v)
+			if e != nil {
+				return nil, invalidOption("Invalid --mail-type specification")
+			}
+			attrs.MailType = normalized
 		case "mail-user":
 			attrs.MailUser = v
 		case "licenses":
@@ -394,13 +405,6 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 		if j.ArraySpec != nil {
 			j.IoMeta.OutputFilePattern = "slurm-%A_%a.out"
 		}
-	}
-	if attrs.MailType != "" && attrs.MailUser == "" {
-		u, e := user.Current()
-		if e != nil {
-			return nil, e
-		}
-		attrs.MailUser = u.Username
 	}
 	if err = attrs.Marshal(&j.ExtraAttr); err != nil {
 		return nil, err

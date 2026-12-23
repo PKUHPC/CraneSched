@@ -28,3 +28,10 @@ target_link_libraries(prolog_epilog_test
         GTest::gtest_main
         Utility_PrologEpilogExecutor)
 gtest_discover_tests(prolog_epilog_test PROPERTIES TIMEOUT 15)
+
+add_executable(plugin_client_test PluginClientTest.cpp)
+target_link_libraries(plugin_client_test
+        GTest::gtest_main
+        Utility_PluginClient
+        grpc++)
+gtest_discover_tests(plugin_client_test PROPERTIES TIMEOUT 15)

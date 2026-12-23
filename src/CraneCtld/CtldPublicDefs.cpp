@@ -26,6 +26,15 @@
 namespace Ctld {
 namespace {
 
+cpu_t RequestedCpuCount(const auto& request) {
+  if (!request.has_cpus_per_task()) return cpu_t{1};
+  // Admission checks the original double. Avoid converting malformed inputs
+  // to fixed point or using them in memory calculations before that check.
+  const double cpus = request.cpus_per_task();
+  if (!std::isfinite(cpus) || cpus < 0) return cpu_t{0};
+  return cpu_t{cpus};
+}
+
 void CancelPendingSteps_(JobInCtld* job, absl::Time cancel_time,
                          StepStatusChangeContext* context) {
   std::vector<step_id_t> pending_step_ids;
@@ -1390,11 +1399,7 @@ void CommonStepInCtld::SetFieldsByStepToCtld(
         FromGrpcGresMap(step_to_ctld.gres_per_node());
   }
 
-  if (step_to_ctld.has_cpus_per_task()) {
-    req_task_res_view.SetCpuCount(cpu_t(step_to_ctld.cpus_per_task()));
-  } else {
-    req_task_res_view.SetCpuCount(cpu_t(1));
-  }
+  req_task_res_view.SetCpuCount(RequestedCpuCount(step_to_ctld));
 
   if (step_to_ctld.has_mem_per_cpu()) {
     uint64_t mem_per_task =
@@ -1708,6 +1713,11 @@ CommonStepInCtld::StepStatusChange(
           // Launch step execution
           for (const auto& node : this->ExecutionNodes())
             context->craned_step_exec_map[node][job_id].insert(step_id);
+          if (this->IsPrimaryStep() && g_config.Plugin.Enabled) {
+            crane::grpc::JobInfo info;
+            job->SetFieldsOfJobInfo(&info);
+            context->started_jobs.emplace_back(std::move(info));
+          }
         }
 
         context->rn_step_raw_ptrs.insert(this);
@@ -2542,11 +2552,7 @@ void JobInCtld::SetFieldsByJobToCtld(crane::grpc::JobToCtld const& val) {
     req_node_res_view.GetGresMap() = FromGrpcGresMap(val.gres_per_node());
   }
 
-  if (val.has_cpus_per_task()) {
-    req_task_res_view.SetCpuCount(cpu_t(val.cpus_per_task()));
-  } else {
-    req_task_res_view.SetCpuCount(cpu_t(1));
-  }
+  req_task_res_view.SetCpuCount(RequestedCpuCount(val));
 
   effective_memory_per_cpu.reset();
   if (val.has_mem_per_cpu()) SetMemoryPerCpu(val.mem_per_cpu());

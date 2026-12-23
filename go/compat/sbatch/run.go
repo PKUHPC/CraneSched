@@ -228,6 +228,13 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 		return fail(fmt.Errorf("Batch job submission returned an invalid job ID"))
 	}
 	if !chosen.has("quiet") {
+		if chosen.has("mail-type") {
+			if _, warns, err := util.ParseSlurmMailType(chosen.get("mail-type")); err == nil {
+				for _, w := range warns {
+					fmt.Fprintf(stderr, "sbatch: warning: %s\n", w)
+				}
+			}
+		}
 		if chosen.has("parsable") {
 			fmt.Fprintln(stdout, id)
 		} else {

@@ -21,7 +21,7 @@ Sending `SIGTERM` or `SIGHUP` to calloc stops the local shell and releases the a
 
 ### Resource Specifications
 - **-N, --nodes uint32**: Number of nodes to allocate (default: 1)
-- **-c, --cpus-per-task float**: Number of CPU cores per task (default: 1)
+- **-c, --cpus-per-task float**: CPU cores per task (minimum 0.02, default 1)
 - **--ntasks-per-node uint32**: Number of tasks per node (default: 1)
 - **--mem string**: Maximum memory per node. Supports GB (G, g), MB (M, m), KB (K, k), and Bytes (B), default unit is MB
 - **--gres string**: Generic resources required per task, format: `gpu:a100:1` or `gpu:1`
@@ -84,7 +84,7 @@ Flags:
   -D, --chdir string             Working directory of the job
       --comment string           Comment of the job
   -C, --config string            Path to configuration file (default "/etc/crane/config.yaml")
-  -c, --cpus-per-task float      Number of cpus required per task (default 1)
+  -c, --cpus-per-task float      CPU cores per task (minimum 0.02) (default 1)
       --debug-level string       Available debug level: trace, debug, info (default "info")
   -d, --dependency string        Conditions for job to execute
   -x, --exclude string           Exclude specific nodes from allocating (commas separated list)
