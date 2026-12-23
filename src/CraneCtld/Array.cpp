@@ -505,13 +505,15 @@ CraneExpected<void> ArrayManager::BindRecoveredRunningChildrenForParent(
   for (JobInCtld* child : children) {
     parent_attr_dirty |= meta->TrackMaterialized(child);
     meta->TrackUnfinishedChild(child->JobId());
-    const bool daemon_confirmed =
+    const bool daemon_running =
         child->DaemonStep() != nullptr &&
-        (child->DaemonStep()->Status() == crane::grpc::JobStatus::Running ||
-         child->DaemonStep()->Status() == crane::grpc::JobStatus::Completing);
-    const bool start_confirmed = !child->HasArrayChildStartedFlag() ||
-                                 child->IsArrayChildStarted() ||
-                                 daemon_confirmed;
+        child->DaemonStep()->Status() == crane::grpc::JobStatus::Running;
+    // Require explicit start evidence: Configuring->Completing cleanup after a
+    // partial AllocSteps failure and legacy Configuring checkpoints must not
+    // synthesize a parent start before the daemon actually reached Running.
+    const bool start_confirmed = child->IsArrayChildStarted() ||
+                                 daemon_running ||
+                                 child->PrimaryStep() != nullptr;
     if (start_confirmed) {
       parent_attr_dirty |= meta->RecordRecoveredParentStart(child->StartTime());
     }

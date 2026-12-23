@@ -491,6 +491,18 @@ bool JobScheduler::Init() {
         }
 
         if (should_requeue) {
+          if (job->IsArrayChild() && job->ArrayJobId().has_value() &&
+              job->ArrayTaskId().has_value()) {
+            const absl::Time effective_start =
+                (job->HasArrayChildStartedFlag() && !job->IsArrayChildStarted())
+                    ? absl::UnixEpoch()
+                    : job->StartTime();
+            recovered_terminal_array_children_to_track.push_back(
+                {.parent_id = job->ArrayJobId().value(),
+                 .task_id = job->ArrayTaskId().value(),
+                 .child_id = job_id,
+                 .start_time = effective_start});
+          }
           g_db_client->InsertJob(job.get());
           bool requeue_ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
           if (requeue_ok) {
@@ -885,7 +897,28 @@ bool JobScheduler::Init() {
           return false;
         }
       }
-      if (job_in_embedded_db.runtime_attr().requeue_requested()) {
+      const auto& attr = job_in_embedded_db.runtime_attr();
+      if (attr.requeue_requested()) {
+        if (attr.has_array_task()) {
+          const bool child_unstarted =
+              attr.has_array_child_started() && !attr.array_child_started();
+          const absl::Time start_time =
+              (!child_unstarted && attr.start_time().seconds() > 0)
+                  ? absl::FromUnixSeconds(attr.start_time().seconds())
+                  : absl::UnixEpoch();
+          if (start_time > absl::UnixEpoch()) {
+            // Persist parent start evidence BEFORE ResetForRequeue overwrites
+            // this child's start_time and array_child_started in EmbeddedDB.
+            LockGuard pending_guard(&m_pending_job_map_mtx_);
+            if (auto track = m_array_manager_->TrackRecoveredTerminalChild(
+                    attr.array_task().array_job_id(),
+                    attr.array_task().task_id(), job_id, start_time);
+                !track.has_value() &&
+                track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+              return false;
+            }
+          }
+        }
         auto job = std::make_unique<JobInCtld>();
         job->SetFieldsByJobToCtld(job_in_embedded_db.job_to_ctld());
         job->SetFieldsByRuntimeAttrOfJob(job_in_embedded_db.runtime_attr());
@@ -911,7 +944,6 @@ bool JobScheduler::Init() {
         continue;
       }
 
-      const auto& attr = job_in_embedded_db.runtime_attr();
       if (!g_db_client->CheckJobDbIdExisted(db_id, attr.requeue_count())) {
         bool archived = false;
         if (attr.has_array_task() && attr.status() == crane::grpc::Failed &&
@@ -6850,10 +6882,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
           g_account_meta_container->FreeMetaRunningResource(*job);
           if (!job->licenses_count.empty())
             g_license_manager->FreeLicense(job->licenses_count);
-          if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
-            m_array_manager_->EnsureParentStartPersisted(
-                job->ArrayJobId().value());
-          }
 
           // Collect raw ptr for batch EmbeddedDB write (first write:
           // terminal status). ResetAndRequeueJobs_ handles the reset afterward.
@@ -6898,7 +6926,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
             final_array_parents.insert(final_array_parents.end(),
                                        std::make_move_iterator(parents.begin()),
                                        std::make_move_iterator(parents.end()));
-            if (!m_array_manager_->EnsureParentStartPersisted(parent_id)) {
+            if (!m_array_manager_->EnsureParentStartPersisted(parent_id) &&
+                job->IsArrayChildStarted()) {
               context.retain_in_embedded_db_job_ids.insert(job->JobId());
             }
           }
@@ -9238,7 +9267,19 @@ JobScheduler::ResetAndRequeueJobs_(
     job_id_t job_id = job->JobId();
     job_db_id_t job_db_id = job->JobDbId();
 
-    bool ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
+    bool ok = true;
+    if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
+      LockGuard pending_guard(&m_pending_job_map_mtx_);
+      // Never let ResetForRequeue overwrite the child's fallback start evidence
+      // (start_time + array_child_started=true) while the array parent's start
+      // checkpoint is still unpersisted.
+      if (!m_array_manager_->EnsureParentStartPersisted(
+              job->ArrayJobId().value()) &&
+          job->IsArrayChildStarted()) {
+        ok = false;
+      }
+    }
+    if (ok) ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
     if (ok) {
       const auto terminal_attr = job->RuntimeAttr();
       job->ResetForRequeue();
@@ -9288,8 +9329,23 @@ JobScheduler::ResetAndRequeueJobs_(
                            std::make_move_iterator(parents.end()));
       if (child->ArrayJobId().has_value() &&
           !m_array_manager_->EnsureParentStartPersisted(
-              child->ArrayJobId().value())) {
+              child->ArrayJobId().value()) &&
+          child->IsArrayChildStarted()) {
         drop_ids.erase(child->JobId());
+        if (child->RequeueRequested()) {
+          // This child was already dropped (dependents notified and parent
+          // aggregated); clear requeue_requested in EmbeddedDB while keeping
+          // start_time and array_child_started intact so restart replays it as
+          // a terminal record instead of re-attempting requeue.
+          child->SetRequeueRequested(false);
+          if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(
+                  0, child->JobDbId(), child->RuntimeAttr())) {
+            CRANE_ERROR(
+                "[Job #{}] Failed to clear requeue_requested on retained "
+                "dropped array child.",
+                child->JobId());
+          }
+        }
       }
     }
     SpliceFinalArrayParentsFromPendingMapNoLock_(final_parents);
