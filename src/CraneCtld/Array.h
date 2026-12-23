@@ -189,6 +189,14 @@ class ArrayManager {
   CraneExpected<void> TrackRecoveredTerminalChild(
       job_id_t array_job_id, array_task_id_t task_id, job_id_t child_job_id,
       absl::Time start_time = absl::UnixEpoch());
+  // Persists recovered parent start evidence and task materialization before a
+  // recovery requeue overwrites the child's record. Unlike terminal tracking,
+  // callers follow up with TrackRecoveredUnfinishedChild once requeue succeeds.
+  CraneExpected<void> RecordRecoveredParentStartForChild(
+      job_id_t array_job_id, array_task_id_t task_id, job_id_t child_job_id,
+      absl::Time start_time = absl::UnixEpoch());
+  void TrackRecoveredUnfinishedChild(job_id_t array_job_id,
+                                     job_id_t child_job_id);
   void RecoverAccountingForRegisteredParents();
 
   bool IsRegisteredParent(job_id_t array_job_id) const;

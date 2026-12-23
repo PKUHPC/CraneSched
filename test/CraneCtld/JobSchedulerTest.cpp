@@ -3015,6 +3015,240 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
         g_embedded_db_client->FetchJobDataInDb(0, child_db_id, &stored_child));
   }
 
+  void ExerciseRunningQueueArrayChildRequeuePreservesParentStartAcrossInit() {
+    RecoveryTestScope env("array-rq-init-cpu",
+                          /*archive_live_inserts=*/true);
+    const absl::Time first_start = absl::FromUnixSeconds(1000);
+
+    auto parent = env.MakeHeldParent(1, 2, 1);
+    const job_id_t parent_id = parent->JobId();
+    const job_db_id_t parent_db_id = parent->JobDbId();
+
+    // Child in running_queue whose partition was removed so
+    // AcquireJobAttributes fails during Init() and enters the running_queue
+    // ShouldRequeue() branch.
+    auto child = std::make_unique<JobInCtld>();
+    auto child_sub = env.MakeSubmission("removed-partition");
+    child_sub.set_requeue_if_failed(true);
+    child->SetFieldsByJobToCtld(child_sub);
+    child->SetArrayTaskIdentity(parent_id, 1);
+    child->SetArrayChildStarted(true);
+    child->SetRequeueRequested(true);
+    child->SetStatus(crane::grpc::Running);
+    child->SetStartTime(first_start);
+    child->SetEndTime(first_start + absl::Seconds(300));
+    child->SetCranedIds({"node0"});
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {child.get()}));
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, child->JobDbId(), child->RuntimeAttr()));
+    const job_id_t child_id = child->JobId();
+    const job_db_id_t child_db_id = child->JobDbId();
+
+    const job_id_t dep_after_id =
+        env.MakeDependent(parent_id, crane::grpc::AFTER, 60);
+
+    // First Init(): inject parent write failure. Must abort BEFORE overwriting
+    // or purging the child record so its start_time=1000 survives for retry.
+    ResetSchedulerForFreshInit();
+    auto* fault = static_cast<FailingStore*>(g_embedded_db_client.get());
+    fault->fail_update_if_exists_for_id = parent_db_id;
+    EXPECT_FALSE(g_job_scheduler->Init());
+    EXPECT_TRUE(fault->failed);
+
+    crane::grpc::JobInEmbeddedDb persisted_parent;
+    crane::grpc::JobInEmbeddedDb stored_child;
+    ASSERT_TRUE(g_embedded_db_client->FetchJobDataInDb(0, parent_db_id,
+                                                       &persisted_parent));
+    EXPECT_FALSE(persisted_parent.runtime_attr().array_parent_started());
+    ASSERT_TRUE(
+        g_embedded_db_client->FetchJobDataInDb(0, child_db_id, &stored_child));
+    EXPECT_EQ(stored_child.runtime_attr().status(), crane::grpc::Failed);
+    EXPECT_TRUE(stored_child.runtime_attr().requeue_requested());
+    EXPECT_TRUE(stored_child.runtime_attr().array_child_started());
+    EXPECT_EQ(stored_child.runtime_attr().start_time().seconds(), 1000);
+
+    // Second Init(): succeeds, persists parent start=1000, requeues child into
+    // Pending, registers child as unfinished (enforcing %1), and resolves
+    // after:<parent>+60 at 1060.
+    ResetSchedulerForFreshInit();
+    ASSERT_TRUE(g_job_scheduler->Init());
+
+    bool dep_resolved = false;
+    for (int i = 0; i < 200; ++i) {
+      {
+        absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+        auto it = g_job_scheduler->m_pending_job_map_.find(dep_after_id);
+        ASSERT_NE(it, g_job_scheduler->m_pending_job_map_.end());
+        if (it->second->Dependencies().deps.empty()) {
+          dep_resolved = true;
+          EXPECT_EQ(it->second->Dependencies().ready_time,
+                    first_start + absl::Seconds(60));
+          break;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(dep_resolved);
+
+    g_job_scheduler->Shutdown();
+
+    {
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      auto p_it = g_job_scheduler->m_pending_job_map_.find(parent_id);
+      ASSERT_NE(p_it, g_job_scheduler->m_pending_job_map_.end());
+      EXPECT_TRUE(p_it->second->IsArrayParentStarted());
+      EXPECT_EQ(p_it->second->StartTime(), first_start);
+
+      auto unfinished =
+          g_job_scheduler->m_array_manager_->UnfinishedChildJobIdsForParent(
+              parent_id);
+      EXPECT_EQ(unfinished, std::vector<job_id_t>{child_id});
+
+      auto decision =
+          g_job_scheduler->m_array_manager_->PrepareParentForMaterialization(
+              *p_it->second, absl::Now());
+      EXPECT_FALSE(decision.can_materialize);
+      EXPECT_EQ(decision.pending_reason, "ArrayTaskLimit");
+
+      auto c_it = g_job_scheduler->m_pending_job_map_.find(child_id);
+      ASSERT_NE(c_it, g_job_scheduler->m_pending_job_map_.end());
+      EXPECT_EQ(c_it->second->Status(), crane::grpc::Pending);
+      EXPECT_EQ(c_it->second->RequeueCount(), 1);
+    }
+  }
+
+  void ExerciseFinalQueueRequeuedArrayChildStaysUnfinishedAndEnforcesLimit() {
+    RecoveryTestScope env("array-fq-requeue-cpu",
+                          /*archive_live_inserts=*/true);
+    const absl::Time start_a = absl::FromUnixSeconds(1000);
+    const absl::Time start_b = absl::FromUnixSeconds(1500);
+
+    // Array A (1-1%1, fully materialized once task 1 is tracked): child is in
+    // final_queue with requeue_requested=true. Must NOT finalize parent A or
+    // release afterany:<parent_a> prematurely.
+    auto parent_a = env.MakeHeldParent(1, 1, 1);
+    const job_id_t parent_a_id = parent_a->JobId();
+    auto child_a = std::make_unique<JobInCtld>();
+    auto sub_a = env.MakeSubmission();
+    sub_a.set_requeue_if_failed(true);
+    child_a->SetFieldsByJobToCtld(sub_a);
+    child_a->SetArrayTaskIdentity(parent_a_id, 1);
+    child_a->SetArrayChildStarted(true);
+    child_a->SetRequeueRequested(true);
+    child_a->SetStatus(crane::grpc::Failed);
+    child_a->SetExitCode(ExitCode::EC_CRANED_DOWN);
+    child_a->SetStartTime(start_a);
+    child_a->SetEndTime(start_a + absl::Seconds(20));
+    child_a->SetCranedIds({"node0"});
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {child_a.get()}));
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, child_a->JobDbId(), child_a->RuntimeAttr()));
+    const job_id_t child_a_id = child_a->JobId();
+    const job_id_t dep_a_after_id =
+        env.MakeDependent(parent_a_id, crane::grpc::AFTER, 60);
+    const job_id_t dep_a_any_id =
+        env.MakeDependent(parent_a_id, crane::grpc::AFTER_ANY, 0);
+
+    // Array B (1-3%1, partially materialized): task 1 child is in final_queue
+    // with requeue_requested=true. Must remain unfinished so %1 blocks task 2
+    // materialization until task 1 finishes.
+    auto parent_b = env.MakeHeldParent(1, 3, 1);
+    const job_id_t parent_b_id = parent_b->JobId();
+    auto child_b = std::make_unique<JobInCtld>();
+    auto sub_b = env.MakeSubmission();
+    sub_b.set_requeue_if_failed(true);
+    child_b->SetFieldsByJobToCtld(sub_b);
+    child_b->SetArrayTaskIdentity(parent_b_id, 1);
+    child_b->SetArrayChildStarted(true);
+    child_b->SetRequeueRequested(true);
+    child_b->SetStatus(crane::grpc::Failed);
+    child_b->SetExitCode(ExitCode::EC_CRANED_DOWN);
+    child_b->SetStartTime(start_b);
+    child_b->SetEndTime(start_b + absl::Seconds(20));
+    child_b->SetCranedIds({"node0"});
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {child_b.get()}));
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, child_b->JobDbId(), child_b->RuntimeAttr()));
+    const job_id_t child_b_id = child_b->JobId();
+    const job_id_t dep_b_after_id =
+        env.MakeDependent(parent_b_id, crane::grpc::AFTER, 60);
+
+    ResetSchedulerForFreshInit();
+    ASSERT_TRUE(g_job_scheduler->Init());
+
+    bool dep_a_after_resolved = false;
+    bool dep_b_after_resolved = false;
+    for (int i = 0; i < 200; ++i) {
+      {
+        absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+        auto it_a = g_job_scheduler->m_pending_job_map_.find(dep_a_after_id);
+        ASSERT_NE(it_a, g_job_scheduler->m_pending_job_map_.end());
+        if (!dep_a_after_resolved &&
+            it_a->second->Dependencies().deps.empty()) {
+          dep_a_after_resolved = true;
+          EXPECT_EQ(it_a->second->Dependencies().ready_time,
+                    start_a + absl::Seconds(60));
+        }
+        auto it_b = g_job_scheduler->m_pending_job_map_.find(dep_b_after_id);
+        ASSERT_NE(it_b, g_job_scheduler->m_pending_job_map_.end());
+        if (!dep_b_after_resolved &&
+            it_b->second->Dependencies().deps.empty()) {
+          dep_b_after_resolved = true;
+          EXPECT_EQ(it_b->second->Dependencies().ready_time,
+                    start_b + absl::Seconds(60));
+        }
+        if (dep_a_after_resolved && dep_b_after_resolved) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(dep_a_after_resolved);
+    EXPECT_TRUE(dep_b_after_resolved);
+
+    g_job_scheduler->Shutdown();
+
+    absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+    // Array A must still be Pending with child_a tracked as unfinished, and
+    // afterany:<parent_a> must still be waiting.
+    auto pa_it = g_job_scheduler->m_pending_job_map_.find(parent_a_id);
+    ASSERT_NE(pa_it, g_job_scheduler->m_pending_job_map_.end());
+    EXPECT_EQ(pa_it->second->Status(), crane::grpc::Pending);
+    EXPECT_TRUE(pa_it->second->IsArrayParentStarted());
+    EXPECT_EQ(pa_it->second->StartTime(), start_a);
+    EXPECT_EQ(g_job_scheduler->m_array_manager_->UnfinishedChildJobIdsForParent(
+                  parent_a_id),
+              (std::vector<job_id_t>{child_a_id}));
+    auto dep_any_it = g_job_scheduler->m_pending_job_map_.find(dep_a_any_id);
+    ASSERT_NE(dep_any_it, g_job_scheduler->m_pending_job_map_.end());
+    EXPECT_TRUE(dep_any_it->second->Dependencies().deps.contains(parent_a_id));
+    auto ca_it = g_job_scheduler->m_pending_job_map_.find(child_a_id);
+    ASSERT_NE(ca_it, g_job_scheduler->m_pending_job_map_.end());
+    EXPECT_EQ(ca_it->second->Status(), crane::grpc::Pending);
+    EXPECT_EQ(ca_it->second->RequeueCount(), 1);
+
+    // Array B must remain blocked by %1 (ArrayTaskLimit) while child_b is
+    // requeued Pending.
+    auto pb_it = g_job_scheduler->m_pending_job_map_.find(parent_b_id);
+    ASSERT_NE(pb_it, g_job_scheduler->m_pending_job_map_.end());
+    EXPECT_TRUE(pb_it->second->IsArrayParentStarted());
+    EXPECT_EQ(pb_it->second->StartTime(), start_b);
+    auto rem_b =
+        g_job_scheduler->m_array_manager_->RemainingTaskSpec(parent_b_id);
+    ASSERT_TRUE(rem_b.has_value());
+    EXPECT_EQ(rem_b->start(), 2U);
+    EXPECT_EQ(rem_b->end(), 3U);
+    EXPECT_EQ(g_job_scheduler->m_array_manager_->UnfinishedChildJobIdsForParent(
+                  parent_b_id),
+              (std::vector<job_id_t>{child_b_id}));
+    auto decision_b =
+        g_job_scheduler->m_array_manager_->PrepareParentForMaterialization(
+            *pb_it->second, absl::Now());
+    EXPECT_FALSE(decision_b.can_materialize);
+    EXPECT_EQ(decision_b.pending_reason, "ArrayTaskLimit");
+  }
+
   void
   ExerciseOrdinaryPendingJobWithFutureEstimateFailsRecoveryAtRecoveryTime() {
     RecoveryTestScope env("ordinary-recovery-cpu",
@@ -4033,6 +4267,14 @@ TEST_F(ArrayRequeueCancellationTest,
 TEST_F(ArrayRequeueCancellationTest,
        FirstChildRequeueBlocksOverwriteWhenParentRetryFails) {
   ExerciseFirstChildRequeuePreservesParentStartBeforeRestart(true);
+}
+TEST_F(ArrayRequeueCancellationTest,
+       RunningQueueArrayChildRequeuePreservesParentStartAcrossInitRetry) {
+  ExerciseRunningQueueArrayChildRequeuePreservesParentStartAcrossInit();
+}
+TEST_F(ArrayRequeueCancellationTest,
+       FinalQueueRequeuedArrayChildStaysUnfinishedAndEnforcesRunLimit) {
+  ExerciseFinalQueueRequeuedArrayChildStaysUnfinishedAndEnforcesLimit();
 }
 TEST_F(ArrayRequeueCancellationTest,
        OrdinaryPendingJobWithFutureEstimateFailsRecoveryAtRecoveryTime) {

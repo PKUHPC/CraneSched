@@ -480,6 +480,9 @@ bool JobScheduler::Init() {
         job->SetEndTime(end_time);
         const bool should_requeue = job->ShouldRequeue();
         if (!result && !should_requeue) job->SetRequeueRequested(false);
+        if (should_requeue && job->IsArrayChild()) {
+          job->SetRequeueRequested(true);
+        }
         ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
                                                           job->RuntimeAttr());
         if (!ok) {
@@ -490,19 +493,17 @@ bool JobScheduler::Init() {
           return false;
         }
 
+        if (should_requeue && job->IsArrayChild()) {
+          // Defer array-child requeue until pending_queue recovery has
+          // registered array parents, so parent start evidence is persisted
+          // before ResetForRequeue overwrites or purges this child record.
+          *job_in_embedded_db.mutable_runtime_attr() = job->RuntimeAttr();
+          snapshot.final_queue.emplace(job_db_id,
+                                       std::move(job_in_embedded_db));
+          continue;
+        }
+
         if (should_requeue) {
-          if (job->IsArrayChild() && job->ArrayJobId().has_value() &&
-              job->ArrayTaskId().has_value()) {
-            const absl::Time effective_start =
-                (job->HasArrayChildStartedFlag() && !job->IsArrayChildStarted())
-                    ? absl::UnixEpoch()
-                    : job->StartTime();
-            recovered_terminal_array_children_to_track.push_back(
-                {.parent_id = job->ArrayJobId().value(),
-                 .task_id = job->ArrayTaskId().value(),
-                 .child_id = job_id,
-                 .start_time = effective_start});
-          }
           g_db_client->InsertJob(job.get());
           bool requeue_ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
           if (requeue_ok) {
@@ -906,15 +907,19 @@ bool JobScheduler::Init() {
               (!child_unstarted && attr.start_time().seconds() > 0)
                   ? absl::FromUnixSeconds(attr.start_time().seconds())
                   : absl::UnixEpoch();
-          if (start_time > absl::UnixEpoch()) {
-            // Persist parent start evidence BEFORE ResetForRequeue overwrites
-            // this child's start_time and array_child_started in EmbeddedDB.
-            LockGuard pending_guard(&m_pending_job_map_mtx_);
-            if (auto track = m_array_manager_->TrackRecoveredTerminalChild(
-                    attr.array_task().array_job_id(),
-                    attr.array_task().task_id(), job_id, start_time);
-                !track.has_value() &&
-                track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+          // Persist parent start evidence and task materialization BEFORE
+          // ResetForRequeue overwrites this child's record in EmbeddedDB.
+          LockGuard pending_guard(&m_pending_job_map_mtx_);
+          if (auto track = m_array_manager_->RecordRecoveredParentStartForChild(
+                  attr.array_task().array_job_id(), attr.array_task().task_id(),
+                  job_id, start_time);
+              !track.has_value()) {
+            CRANE_ERROR(
+                "Failed to record recovered requeued array child #{} for "
+                "parent #{}: {}.",
+                job_id, attr.array_task().array_job_id(),
+                CraneErrStr(track.error()));
+            if (track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
               return false;
             }
           }
@@ -931,6 +936,11 @@ bool JobScheduler::Init() {
               0, db_id, job->RuntimeAttr());
         }
         if (requeue_ok) {
+          if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
+            LockGuard pending_guard(&m_pending_job_map_mtx_);
+            m_array_manager_->TrackRecoveredUnfinishedChild(
+                job->ArrayJobId().value(), job_id);
+          }
           if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount)
             job->SetHeld(true);
           if (job->deadline_time != infiniteFuture)

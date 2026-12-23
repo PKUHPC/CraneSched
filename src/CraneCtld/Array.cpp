@@ -556,6 +556,13 @@ CraneExpected<void> ArrayManager::TrackRecoveredTerminalChild(
 CraneExpected<void> ArrayManager::TrackRecoveredTerminalChild(
     job_id_t array_job_id, array_task_id_t task_id, job_id_t child_job_id,
     absl::Time start_time) {
+  return RecordRecoveredParentStartForChild(array_job_id, task_id, child_job_id,
+                                            start_time);
+}
+
+CraneExpected<void> ArrayManager::RecordRecoveredParentStartForChild(
+    job_id_t array_job_id, array_task_id_t task_id, job_id_t child_job_id,
+    absl::Time start_time) {
   auto* meta = FindMeta_(array_job_id);
   if (meta == nullptr || meta->ParentPtr() == nullptr) {
     return std::unexpected(CraneErrCode::ERR_NON_EXISTENT);
@@ -580,6 +587,13 @@ CraneExpected<void> ArrayManager::TrackRecoveredTerminalChild(
     }
   }
   return {};
+}
+
+void ArrayManager::TrackRecoveredUnfinishedChild(job_id_t array_job_id,
+                                                 job_id_t child_job_id) {
+  auto* meta = FindMeta_(array_job_id);
+  if (meta == nullptr || meta->ParentPtr() == nullptr) return;
+  meta->TrackUnfinishedChild(child_job_id);
 }
 
 void ArrayManager::RecoverAccountingForRegisteredParents() {
