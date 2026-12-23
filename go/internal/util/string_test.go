@@ -54,7 +54,9 @@ func TestGresReferenceRequests(t *testing.T) {
 		{"shard:1TiB", "", 1 << 40}, {"shard:1P", "", 1 << 50},
 		{"shard:2,shard:4", "", 4}, {"shard:4,shard:2", "", 2},
 		{"shard:4,shard:0", "", 4}, {"shard:a100:4,shard:a100:2", "a100", 2},
-		{"shard:0,shard:a100:1", "a100", 1}, {"shard:0,shard:a100:0", "", 0},
+		{"shard:0,shard:a100:1", "a100", 1}, {"shard:a100:0,shard:1", "", 1},
+		{"shard:1,shard:a100:0", "", 1}, {"shard:a100:0,shard:a100:1", "a100", 1},
+		{"shard:0,shard:a100:0", "", 0}, {"shard:a100:0", "", 0},
 		{"shard:0", "", 0}, {"none", "", 0}, {"NoNe", "", 0},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
@@ -79,7 +81,60 @@ func TestGresReferenceRequests(t *testing.T) {
 			}
 		})
 	}
-	for _, input := range []string{"", ":2", "shard:", "shard::2", "shard:a100:", "shard:a100:abc", "shard:-1", "shard:1.5", "shard:+1", "shard:a100:1XB", "shard:18446744073709551616", "shard:18014398509481984K", "shard:2,shard:a100:4", "shard:a100:4,shard:2", "shard:a100:0,shard:1", "none,shard:1", "gpu:1,shard:1", "shard:a:18446744073709551615,shard:b:1"} {
+	for _, input := range []string{"", ":2", "shard:", "shard::2", "shard:a100:", "shard:a100:abc", "shard:-1", "shard:1.5", "shard:+1", "shard:a100:1XB", "shard:18446744073709551616", "shard:18014398509481984K", "shard:2,shard:a100:4", "shard:a100:4,shard:2", "shard:a100:1,shard:1", "shard:1,shard:a100:1", "none,shard:1", "gpu:1,shard:1", "shard:a:18446744073709551615,shard:b:1"} {
+		t.Run("invalid/"+input, func(t *testing.T) {
+			if got, err := ParseGres(input); err == nil {
+				t.Fatalf("accepted %q: %v", input, got)
+			}
+		})
+	}
+}
+
+func TestGresZeroCountsDoNotDetermineTypedForm(t *testing.T) {
+	for _, input := range []string{"gpu:1,gpu:a100:0", "gpu:a100:0,gpu:1"} {
+		t.Run(input, func(t *testing.T) {
+			got, err := ParseGres(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+				"gpu": {Total: 1},
+			}}
+			if !proto.Equal(got, want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+		})
+	}
+	for _, input := range []string{"gpu:0,gpu:a100:1", "gpu:a100:1,gpu:0"} {
+		t.Run(input, func(t *testing.T) {
+			got, err := ParseGres(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+				"gpu": {Total: 1, Specified: map[string]uint64{"a100": 1}},
+			}}
+			if !proto.Equal(got, want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+		})
+	}
+	zero, err := ParseGres("gpu:a100:0")
+	if err != nil || zero == nil || len(zero.NameGresMap) != 0 {
+		t.Fatalf("zero request: got (%v, %v), want explicit empty map", zero, err)
+	}
+	wire, err := proto.Marshal(&protos.StepToCtld{GresPerNode: zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded := new(protos.StepToCtld)
+	if err := proto.Unmarshal(wire, decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.GresPerNode == nil {
+		t.Fatal("explicit empty zero request lost presence on wire")
+	}
+	for _, input := range []string{"gpu:1,gpu:a100:1", "gpu:a100:1,gpu:1"} {
 		t.Run("invalid/"+input, func(t *testing.T) {
 			if got, err := ParseGres(input); err == nil {
 				t.Fatalf("accepted %q: %v", input, got)

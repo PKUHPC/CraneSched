@@ -1434,18 +1434,18 @@ func ParseGres(gres string) (*protos.GresMap, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid gres count in %q: %w", item, err)
 		}
+		if count == 0 {
+			continue
+		}
 		typed := kind != ""
 		if (typed && nonzeroUntyped[name]) ||
-			(!typed && count != 0 && seenTyped[name]) {
+			(!typed && seenTyped[name]) {
 			return nil, fmt.Errorf("cannot mix typed and untyped gres %q", name)
 		}
 		if typed {
 			seenTyped[name] = true
-		} else if count != 0 {
+		} else {
 			nonzeroUntyped[name] = true
-		}
-		if count == 0 {
-			continue
 		}
 		entry := result.NameGresMap[name]
 		if entry == nil {

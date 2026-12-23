@@ -446,7 +446,7 @@ TEST_F(JobSchedulerTest, GresStepPresenceControlsWholeRequestInheritance) {
 
   auto zero_request = Request();
   auto& zero =
-      (*zero_request.mutable_gres_per_node()->mutable_name_gres_map())["shard"];
+      (*zero_request.mutable_gres_per_node()->mutable_name_gres_map())["gpu"];
   (*zero.mutable_specified())["a100"] = 0;
   auto zero_step = MakeStep(zero_request);
   ASSERT_TRUE(Admit(zero_step.get()).has_value());
