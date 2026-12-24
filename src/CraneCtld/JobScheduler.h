@@ -1633,6 +1633,7 @@ class JobScheduler {
   friend class ArrayRequeueCancellationTest;
   friend class AccountMetaWallTimeTest;
   friend class RunningDeadlineUpdateTest;
+  friend class PendingDeadlineTest;
 
   struct ContainerStepTargetQuery {
     job_id_t job_id{0};
@@ -1804,6 +1805,12 @@ class JobScheduler {
   std::unique_ptr<util::os::PrologEpilogExecutor> m_ctld_hook_executor_;
 
   std::thread m_schedule_thread_;
+  std::vector<std::unique_ptr<PdJobInScheduler>>
+  CollectSchedulablePendingJobsNoLock_(absl::Time now)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_pending_job_map_mtx_);
+  bool CanCommitPendingJobAllocationNoLock_(
+      JobInCtld& job, const PdJobInScheduler& job_in_scheduler, absl::Time now)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_pending_job_map_mtx_);
   void ScheduleThread_();
 
   std::thread m_step_schedule_thread_;
