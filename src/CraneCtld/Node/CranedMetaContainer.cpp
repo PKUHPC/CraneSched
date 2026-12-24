@@ -112,8 +112,6 @@ bool NodeRuntimeStateEqual(const crane::grpc::NodeRuntimeState& lhs,
 
 }  // namespace
 
-CranedMetaContainer::~CranedMetaContainer() { ShutdownNodeStatePersistence(); }
-
 void CranedMetaContainer::StartNodeStateFlushThread_() {
   if (g_config.CraneCtldDbPath.empty() || m_node_state_flush_thread_.joinable())
     return;

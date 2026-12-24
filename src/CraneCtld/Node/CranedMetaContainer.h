@@ -70,7 +70,15 @@ class CranedMetaContainer final {
                                      CranedMetaAtomicMap::CombinedLock>;
 
   CranedMetaContainer() = default;
-  ~CranedMetaContainer();
+  ~CranedMetaContainer() {
+    if (m_node_state_flush_thread_.joinable()) {
+      {
+        absl::MutexLock lock(&m_node_state_mtx_);
+        m_node_state_flush_stop_ = true;
+      }
+      m_node_state_flush_thread_.join();
+    }
+  }
 
   void InitFromConfig(const Config& config);
   void ShutdownNodeStatePersistence();

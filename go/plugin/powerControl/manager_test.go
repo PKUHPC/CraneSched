@@ -60,8 +60,9 @@ func TestRegisterNodeReconcilesAndReplaysExistingNodeState(t *testing.T) {
 		ctldClient: client,
 	}
 	pm.nodesInfo.Store("n1", &NodeInfo{
-		State: PoweredOff,
-		Jobs:  make(map[string]struct{}),
+		Exclude: true,
+		State:   PoweredOff,
+		Jobs:    make(map[string]struct{}),
 	})
 
 	pm.RegisterNode("n1")
@@ -70,8 +71,12 @@ func TestRegisterNodeReconcilesAndReplaysExistingNodeState(t *testing.T) {
 	if !ok {
 		t.Fatal("expected n1 in nodesInfo")
 	}
-	if got := val.(*NodeInfo).State; got != Idle {
-		t.Fatalf("expected re-registered PoweredOff node to reconcile to Idle, got %s", got)
+	gotInfo := val.(*NodeInfo)
+	if gotInfo.State != Idle {
+		t.Fatalf("expected re-registered PoweredOff node to reconcile to Idle, got %s", gotInfo.State)
+	}
+	if !gotInfo.Exclude {
+		t.Fatalf("expected re-registered excluded node to preserve Exclude=true")
 	}
 	if len(client.calls) != 1 || client.calls[0].State != protos.CranedPowerState_CRANE_POWER_IDLE {
 		t.Fatalf("expected 1 reconciled Idle PowerStateChange RPC, got %+v", client.calls)

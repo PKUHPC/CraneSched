@@ -290,6 +290,7 @@ func (c *PowerManager) updateNodeState(nodeID string, newState NodeState) {
 		}
 		oldState := info.State
 		newInfo := &NodeInfo{
+			Exclude:             info.Exclude,
 			State:               newState,
 			LastStateChangeTime: currentTime,
 			Jobs:                info.Jobs,
