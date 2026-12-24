@@ -19,7 +19,14 @@
 // Precompiled header comes first.
 
 #include <google/protobuf/util/delimited_message_util.h>
+#include <limits.h>
+#include <signal.h>
+#include <sys/select.h>
+#include <sys/syscall.h>
 
+#include <array>
+#include <atomic>
+#include <cstring>
 #include <cxxopts.hpp>
 
 #include "CranedClient.h"
@@ -34,6 +41,196 @@
 #endif
 
 using Craned::Supervisor::g_config;
+
+namespace {
+
+constexpr std::array<std::pair<int, const char*>, 9> kSupervisorCrashSignals = {
+    {{SIGBUS, "SIGBUS"},
+     {SIGSEGV, "SIGSEGV"},
+     {SIGABRT, "SIGABRT"},
+     {SIGFPE, "SIGFPE"},
+     {SIGILL, "SIGILL"},
+     {SIGTRAP, "SIGTRAP"},
+     {SIGSYS, "SIGSYS"},
+     {SIGXCPU, "SIGXCPU"},
+     {SIGXFSZ, "SIGXFSZ"}}};
+
+char g_crash_log_path[PATH_MAX] = {};
+uint32_t g_crash_job_id = 0;
+uint32_t g_crash_step_id = 0;
+std::array<struct sigaction, kSupervisorCrashSignals.size()>
+    g_prev_crash_actions = {};
+std::atomic<int> g_crash_signal{0};
+std::atomic<pid_t> g_crash_tid{0};
+static_assert(std::atomic<int>::is_always_lock_free,
+              "g_crash_signal must be lock-free for async-signal-safety");
+static_assert(std::atomic<pid_t>::is_always_lock_free,
+              "g_crash_tid must be lock-free for async-signal-safety");
+
+const char* CrashSignalName(int sig) noexcept {
+  for (const auto& [num, name] : kSupervisorCrashSignals) {
+    if (num == sig) return name;
+  }
+  return "UNKNOWN";
+}
+
+bool SignalHasFaultAddress(int sig, int si_code) noexcept {
+  if (si_code <= 0) return false;
+  switch (sig) {
+  case SIGBUS:
+  case SIGSEGV:
+  case SIGILL:
+  case SIGFPE:
+  case SIGTRAP:
+    return true;
+  default:
+    return false;
+  }
+}
+
+[[noreturn]] void TerminateWithSignal(int sig) noexcept {
+  struct sigaction dfl{};
+  dfl.sa_handler = SIG_DFL;
+  sigemptyset(&dfl.sa_mask);
+  (void)::sigaction(sig, &dfl, nullptr);
+  sigset_t unblock;
+  sigemptyset(&unblock);
+  sigaddset(&unblock, sig);
+  (void)::sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
+  (void)::raise(sig);
+  ::_exit(128 + (sig > 0 ? sig : 1));
+}
+
+void AppendStr(char* buf, size_t cap, size_t* pos, const char* s) noexcept {
+  if (s == nullptr) return;
+  while (*s != '\0' && *pos < cap) buf[(*pos)++] = *s++;
+}
+
+void AppendUint(char* buf, size_t cap, size_t* pos, uint64_t val) noexcept {
+  char tmp[32];
+  size_t n = 0;
+  do {
+    tmp[n++] = static_cast<char>('0' + (val % 10));
+    val /= 10;
+  } while (val != 0 && n < sizeof(tmp));
+  while (n > 0 && *pos < cap) buf[(*pos)++] = tmp[--n];
+}
+
+void AppendInt(char* buf, size_t cap, size_t* pos, int64_t val) noexcept {
+  if (val < 0) {
+    AppendStr(buf, cap, pos, "-");
+    AppendUint(buf, cap, pos,
+               static_cast<uint64_t>(-(val + 1)) + static_cast<uint64_t>(1));
+    return;
+  }
+  AppendUint(buf, cap, pos, static_cast<uint64_t>(val));
+}
+
+void AppendHex(char* buf, size_t cap, size_t* pos, uintptr_t val) noexcept {
+  static constexpr char kHex[] = "0123456789abcdef";
+  AppendStr(buf, cap, pos, "0x");
+  char tmp[2 * sizeof(uintptr_t)];
+  size_t n = 0;
+  do {
+    tmp[n++] = kHex[val & 0xfU];
+    val >>= 4U;
+  } while (val != 0 && n < sizeof(tmp));
+  while (n > 0 && *pos < cap) buf[(*pos)++] = tmp[--n];
+}
+
+void WriteAllAsyncSignalSafe(int fd, const char* buf, size_t len) noexcept {
+  size_t written = 0;
+  while (written < len) {
+    ssize_t rc = ::write(fd, buf + written, len - written);
+    if (rc > 0) {
+      written += static_cast<size_t>(rc);
+    } else if (rc == -1 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+}
+
+void SupervisorCrashSignalHandler(int sig, siginfo_t* info, void* ucontext) {
+  const pid_t my_tid = static_cast<pid_t>(::syscall(SYS_gettid));
+  int first_sig = 0;
+  if (!g_crash_signal.compare_exchange_strong(first_sig, sig,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+    const int exit_sig = first_sig != 0 ? first_sig : sig;
+    if (g_crash_tid.load(std::memory_order_acquire) != my_tid) {
+      // Another thread is actively writing the crash log; wait briefly so it
+      // can finish and terminate the process cleanly.
+      for (int i = 0; i < 10; ++i) {
+        struct timeval tv{.tv_sec = 0, .tv_usec = 100000};
+        (void)::select(0, nullptr, nullptr, nullptr, &tv);
+      }
+    }
+    TerminateWithSignal(exit_sig);
+  }
+  g_crash_tid.store(my_tid, std::memory_order_release);
+
+  if (g_crash_log_path[0] != '\0') {
+    int fd =
+        ::open(g_crash_log_path,
+               O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0) {
+      char line[256];
+      size_t pos = 0;
+      AppendStr(line, sizeof(line), &pos, "[csupervisor crash] pid=");
+      AppendInt(line, sizeof(line), &pos, ::getpid());
+      AppendStr(line, sizeof(line), &pos, " job=");
+      AppendUint(line, sizeof(line), &pos, g_crash_job_id);
+      AppendStr(line, sizeof(line), &pos, " step=");
+      AppendUint(line, sizeof(line), &pos, g_crash_step_id);
+      AppendStr(line, sizeof(line), &pos, " signal=");
+      AppendInt(line, sizeof(line), &pos, sig);
+      AppendStr(line, sizeof(line), &pos, " (");
+      AppendStr(line, sizeof(line), &pos, CrashSignalName(sig));
+      AppendStr(line, sizeof(line), &pos, ")");
+      if (info != nullptr) {
+        AppendStr(line, sizeof(line), &pos, " si_code=");
+        AppendInt(line, sizeof(line), &pos, info->si_code);
+        if (SignalHasFaultAddress(sig, info->si_code)) {
+          AppendStr(line, sizeof(line), &pos, " si_addr=");
+          AppendHex(line, sizeof(line), &pos,
+                    reinterpret_cast<uintptr_t>(info->si_addr));
+        } else if (info->si_code <= 0) {
+          AppendStr(line, sizeof(line), &pos, " si_pid=");
+          AppendInt(line, sizeof(line), &pos, info->si_pid);
+          AppendStr(line, sizeof(line), &pos, " si_uid=");
+          AppendUint(line, sizeof(line), &pos, info->si_uid);
+        }
+      }
+      AppendStr(line, sizeof(line), &pos, "\n");
+      WriteAllAsyncSignalSafe(fd, line, pos);
+      if (fd != STDERR_FILENO) {
+        (void)::dup3(fd, STDERR_FILENO, O_CLOEXEC);
+        ::close(fd);
+      }
+    }
+  }
+
+  for (size_t i = 0; i < kSupervisorCrashSignals.size(); ++i) {
+    if (kSupervisorCrashSignals[i].first != sig) continue;
+    const auto& prev = g_prev_crash_actions[i];
+    if ((prev.sa_flags & SA_SIGINFO) != 0 && prev.sa_sigaction != nullptr) {
+      prev.sa_sigaction(sig, info, ucontext);
+      break;
+    }
+    if ((prev.sa_flags & SA_SIGINFO) == 0 && prev.sa_handler != nullptr &&
+        prev.sa_handler != SIG_DFL && prev.sa_handler != SIG_IGN) {
+      prev.sa_handler(sig);
+      break;
+    }
+    break;
+  }
+
+  TerminateWithSignal(sig);
+}
+
+}  // namespace
 
 int InitFromStdin(int argc, char** argv) {
   auto supervisor_start_time = std::chrono::system_clock::now();
@@ -229,6 +426,16 @@ int InitFromStdin(int argc, char** argv) {
   g_config.SupervisorLogFile =
       std::filesystem::path(msg.log_dir()) /
       fmt::format("{}.{}.log", g_config.JobId, g_config.StepId);
+  const std::string crash_log_path =
+      (std::filesystem::path(msg.log_dir()) /
+       fmt::format("{}.{}.crash.log", g_config.JobId, g_config.StepId))
+          .string();
+  if (crash_log_path.size() < sizeof(g_crash_log_path)) {
+    std::memcpy(g_crash_log_path, crash_log_path.c_str(),
+                crash_log_path.size() + 1);
+  }
+  g_crash_job_id = g_config.JobId;
+  g_crash_step_id = g_config.StepId;
   g_config.SupervisorMaxLogFileSize = msg.max_log_file_size();
   g_config.SupervisorMaxLogFileNum = msg.max_log_file_num();
   g_config.SupervisorUnixSockPath =
@@ -577,6 +784,21 @@ void InstallStackTraceHooks() {
   if (!sh.loaded()) {
     CRANE_ERROR("Failed to install stacktrace hooks.");
     std::exit(1);
+  }
+  for (size_t i = 0; i < kSupervisorCrashSignals.size(); ++i) {
+    const int sig = kSupervisorCrashSignals[i].first;
+    if (sigaction(sig, nullptr, &g_prev_crash_actions[i]) != 0) continue;
+    struct sigaction sa{};
+    sa.sa_sigaction = SupervisorCrashSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    // Keep the wrapper installed (no SA_RESETHAND) so concurrent crashes with
+    // the same signal still hit the atomic guard and wait for the first crash
+    // log. Keep SA_NODEFER so backward's raise(signo) or a same-thread
+    // secondary fault re-enters immediately and calls TerminateWithSignal.
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    if ((g_prev_crash_actions[i].sa_flags & SA_ONSTACK) != 0)
+      sa.sa_flags |= SA_ONSTACK;
+    (void)sigaction(sig, &sa, nullptr);
   }
 }
 
