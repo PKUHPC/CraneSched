@@ -17,6 +17,28 @@
 namespace Craned {
 namespace {
 
+TEST(JobEnvironmentTest, SlurmAliasesComeFromJobMetadata) {
+  const bool previous = g_config.EnableSlurmCompatibleEnv;
+  absl::Cleanup restore = [&] { g_config.EnableSlurmCompatibleEnv = previous; };
+  g_config.EnableSlurmCompatibleEnv = true;
+  crane::grpc::JobToD spec;
+  spec.set_account("research");
+  spec.set_partition("cpu");
+  JobInD job(spec);
+  crane::grpc::StepToD daemon;
+  daemon.add_gids(1000);
+  daemon.add_nodelist("node-a");
+  job.step_map.emplace(kDaemonStepId, std::make_unique<StepInstance>(daemon));
+  const auto env = job.GetJobEnvMap();
+  EXPECT_EQ(env.at("SLURM_ACCOUNT"), env.at("SLURM_JOB_ACCOUNT"));
+  EXPECT_EQ(env.at("SLURM_PARTITION"), env.at("SLURM_JOB_PARTITION"));
+
+  g_config.EnableSlurmCompatibleEnv = false;
+  const auto disabled = job.GetJobEnvMap();
+  EXPECT_FALSE(disabled.contains("SLURM_ACCOUNT"));
+  EXPECT_FALSE(disabled.contains("SLURM_PARTITION"));
+}
+
 TEST(JobManagerLifecycleTest, ClosesSignalHandlesWithoutStart) {
   struct sigaction original{};
   ASSERT_EQ(sigaction(SIGTERM, nullptr, &original), 0);

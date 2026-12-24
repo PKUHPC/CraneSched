@@ -110,7 +110,7 @@ class PmixServer {
 
   StepInfo m_step_info_;
 
-  bool m_enable_slurm_compatible_env_{false};
+  bool m_enable_slurm_compatible_env_{kDefaultEnableSlurmCompatibleEnv};
 
   std::chrono::seconds m_timeout_{5};
 

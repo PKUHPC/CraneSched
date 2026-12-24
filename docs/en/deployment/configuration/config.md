@@ -78,7 +78,7 @@ CraneBaseDir: /var/crane/
 ### Slurm-Compatible Environment
 
 ```yaml
-# Shipped top-level setting. Omitting it defaults to false.
+# Enabled by default. Set to false to disable compatibility variables.
 EnableSlurmCompatibleEnv: true
 ```
 
