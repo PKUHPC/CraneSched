@@ -203,6 +203,11 @@ absl::Time EffectiveJobEndTimeAfterTimeConstraintChange_(
   return end_time;
 }
 
+bool IsPendingJobDeadlineExpired(const JobInCtld& job, absl::Time now) {
+  return job.deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec) &&
+         job.deadline_time <= now;
+}
+
 void SnapshotPreemptionRules(SchedulerAlgo::QosPreemptMap& rules) {
   if (rules.empty()) return;
   auto qos = g_account_manager->GetAllQosInfo();
@@ -1604,6 +1609,72 @@ void JobScheduler::CleanResvThread_(
   uvw_loop->run();
 }
 
+std::vector<std::unique_ptr<PdJobInScheduler>>
+JobScheduler::CollectSchedulablePendingJobsNoLock_(absl::Time now) {
+  std::vector<std::unique_ptr<PdJobInScheduler>> pending_jobs;
+  pending_jobs.reserve(m_pending_job_map_.size());
+  for (auto& it : m_pending_job_map_) {
+    const auto& job = it.second;
+
+    job->scheduled_nodes.clear();
+    if (job->Held()) continue;
+    if (job->begin_time > now) {
+      job->pending_reason = "BeginTime";
+      continue;
+    }
+    if (!job->Dependencies().is_met(now)) {
+      if (job->Dependencies().is_failed()) {
+        job->pending_reason = "DependencyNeverSatisfied";
+      } else {
+        job->pending_reason = "Dependency";
+      }
+      continue;
+    }
+
+    if (job->IsArrayParent()) {
+      auto decision =
+          m_array_manager_->PrepareParentForMaterialization(*job, now);
+      if (!decision.can_materialize) {
+        job->pending_reason = decision.pending_reason;
+        continue;
+      }
+      job->pending_reason.clear();
+      auto pd = std::make_unique<PdJobInScheduler>(job.get());
+      pd->materializes_array_child = true;
+      pending_jobs.emplace_back(std::move(pd));
+      continue;
+    }
+
+    if (IsPendingJobDeadlineExpired(*job, now)) {
+      job->pending_reason = "Deadline";
+      continue;
+    }
+
+    pending_jobs.emplace_back(std::make_unique<PdJobInScheduler>(job.get()));
+  }
+  return pending_jobs;
+}
+
+bool JobScheduler::CanCommitPendingJobAllocationNoLock_(
+    JobInCtld& job, const PdJobInScheduler& job_in_scheduler, absl::Time now) {
+  if (job.Held()) {
+    job.pending_reason = job.HoldReason();
+    return false;
+  }
+  if (job.reservation != job_in_scheduler.reservation ||
+      job.ReservationCreationOrder() !=
+          job_in_scheduler.reservation_creation_order ||
+      job.time_limit != job_in_scheduler.time_limit) {
+    return false;
+  }
+  if (!job_in_scheduler.materializes_array_child &&
+      IsPendingJobDeadlineExpired(job, now)) {
+    job.pending_reason = "Deadline";
+    return false;
+  }
+  return true;
+}
+
 void JobScheduler::ScheduleThread_() {
   util::SetCurrentThreadName("ScheduleThread");
 
@@ -1678,43 +1749,8 @@ void JobScheduler::ScheduleThread_() {
       }
 
       // Phase 1: Build pending_jobs list for scheduling.
-      std::vector<std::unique_ptr<PdJobInScheduler>> pending_jobs;
-      pending_jobs.reserve(m_pending_job_map_.size());
-      for (auto& it : m_pending_job_map_) {
-        const auto& job = it.second;
-
-        job->scheduled_nodes.clear();
-        if (job->Held()) continue;
-        if (job->begin_time > now) {
-          job->pending_reason = "BeginTime";
-          continue;
-        }
-        if (!job->Dependencies().is_met(now)) {
-          if (job->Dependencies().is_failed()) {
-            job->pending_reason = "DependencyNeverSatisfied";
-          } else {
-            job->pending_reason = "Dependency";
-          }
-          continue;
-        }
-
-        if (job->IsArrayParent()) {
-          auto decision =
-              m_array_manager_->PrepareParentForMaterialization(*job, now);
-          if (!decision.can_materialize) {
-            job->pending_reason = decision.pending_reason;
-            continue;
-          }
-          job->pending_reason.clear();
-          auto pd = std::make_unique<PdJobInScheduler>(job.get());
-          pd->materializes_array_child = true;
-          pending_jobs.emplace_back(std::move(pd));
-          continue;
-        }
-
-        pending_jobs.emplace_back(
-            std::make_unique<PdJobInScheduler>(job.get()));
-      }
+      std::vector<std::unique_ptr<PdJobInScheduler>> pending_jobs =
+          CollectSchedulablePendingJobsNoLock_(now);
 
       // ScheduleThread_ is the only thread move jobs from pending to
       // running, so it's safe to release m_pending_job_map_mtx_ before
@@ -1825,15 +1861,10 @@ void JobScheduler::ScheduleThread_() {
           continue;
         }
         auto& job = it->second;
-        if (job->Held()) {
-          job->pending_reason = job->HoldReason();
+        if (!CanCommitPendingJobAllocationNoLock_(*job, *job_in_scheduler,
+                                                  absl::Now())) {
           continue;
         }
-        if (job->reservation != job_in_scheduler->reservation ||
-            job->ReservationCreationOrder() !=
-                job_in_scheduler->reservation_creation_order ||
-            job->time_limit != job_in_scheduler->time_limit)
-          continue;
         job->SetCachedPriority(job_in_scheduler->priority);
         if (!job_in_scheduler->materializes_array_child ||
             !job->IsArrayParentStarted()) {
@@ -2757,7 +2788,7 @@ void JobScheduler::CreateDeadlineTimerCb_() {
       CRANE_ERROR("Job #{}'s deadline is earlier than now", job_id);
       m_job_deadline_timer_queue_.enqueue(job_id);
       m_job_deadline_timer_async_handle_->send();
-      return;
+      continue;
     }
 
     auto deadline_timer = uvw_deadline_loop->resource<uvw::timer_handle>();

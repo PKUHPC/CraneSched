@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "Accounting/AccountMetaContainer.h"
+#include "Accounting/LicenseManager.h"
 #include "Array.h"
 #include "Database/DbClient.h"
 #include "Database/EmbeddedDbClient.h"
@@ -2722,5 +2723,209 @@ TEST_F(RunningDeadlineUpdateTest,
   EXPECT_FALSE(requests[1].has_time_limit_seconds());
   ASSERT_TRUE(requests[1].has_deadline_time());
   EXPECT_EQ(requests[1].deadline_time(), absl::ToUnixSeconds(start) + 55);
+}
+
+class PendingDeadlineTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    saved_config_ = std::move(g_config);
+    g_config = Config{};
+    g_config.ScheduledBatchSize = 100;
+    g_config.DefaultPartition = "batch";
+    auto node = std::make_shared<Config::Node>();
+    node->cpu = 4;
+    node->memory_bytes = 8192;
+    g_config.Nodes.emplace("n1", node);
+    g_config.NodeOrder = {"n1"};
+    g_config.CranedIdByAlias.emplace("n1", "n1");
+    g_config.Partitions["batch"].nodes.emplace("n1");
+    g_config.PartitionOrder = {"batch"};
+
+    g_meta_container = std::make_unique<CranedMetaContainer>();
+    g_meta_container->InitFromConfig(g_config);
+    g_meta_container->CranedUp("n1", {});
+    saved_licenses_ = std::move(g_license_manager);
+    g_license_manager = std::make_unique<LicenseManager>();
+    g_job_scheduler = std::make_unique<JobScheduler>();
+    g_job_scheduler->uvw_deadline_loop = uvw::loop::create();
+    g_job_scheduler->m_job_deadline_timer_async_handle_ =
+        g_job_scheduler->uvw_deadline_loop->resource<uvw::async_handle>();
+  }
+
+  void TearDown() override {
+    if (g_job_scheduler) {
+      std::vector<job_id_t> active_timer_ids;
+      active_timer_ids.reserve(g_job_scheduler->m_deadline_timer_map_.size());
+      for (const auto& [job_id, _] : g_job_scheduler->m_deadline_timer_map_) {
+        active_timer_ids.push_back(job_id);
+      }
+      for (job_id_t job_id : active_timer_ids) {
+        g_job_scheduler->DelDeadlineTimer_(job_id);
+      }
+      if (g_job_scheduler->m_job_deadline_timer_async_handle_) {
+        g_job_scheduler->m_job_deadline_timer_async_handle_->close();
+      }
+      if (g_job_scheduler->uvw_deadline_loop) {
+        g_job_scheduler->uvw_deadline_loop->run();
+      }
+      g_job_scheduler.reset();
+    }
+    g_license_manager = std::move(saved_licenses_);
+    g_meta_container.reset();
+    g_config = std::move(saved_config_);
+  }
+
+  static JobInCtld* InstallPendingJob(job_id_t job_id,
+                                      std::optional<absl::Time> deadline_time) {
+    auto job = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld submission;
+    submission.set_uid(1001);
+    submission.set_type(crane::grpc::Batch);
+    submission.set_account("acct1");
+    submission.set_qos("normal");
+    submission.set_partition_name("batch");
+    submission.set_node_num_min(1);
+    submission.set_node_num_max(1);
+    submission.set_ntasks(1);
+    submission.set_ntasks_per_node(1);
+    submission.set_cpus_per_task(1);
+    submission.mutable_time_limit()->set_seconds(60);
+    if (deadline_time) {
+      submission.mutable_deadline_time()->set_seconds(
+          absl::ToUnixSeconds(*deadline_time));
+    }
+    job->SetFieldsByJobToCtld(submission);
+    job->SetJobId(job_id);
+    job->SetUsername("u1");
+    job->account = "acct1";
+    job->account_chain = {"acct1", "root"};
+    job->qos = "normal";
+    job->partition_id = "batch";
+    job->node_num = 1;
+    job->ntasks = 1;
+    job->ntasks_per_node_min = 1;
+    job->ntasks_per_node_max = 1;
+    job->exclusive = false;
+    job->req_task_res_view.SetCpuCount(cpu_t{1});
+    job->req_total_res_view.SetCpuCount(cpu_t{1});
+    job->SetStatus(crane::grpc::Pending);
+
+    auto* raw = job.get();
+    absl::MutexLock lock(&g_job_scheduler->m_pending_job_map_mtx_);
+    g_job_scheduler->m_pending_job_map_.emplace(job_id, std::move(job));
+    return raw;
+  }
+
+  void ExerciseCreateDeadlineTimerCbContinuesPastExpiredEntries() {
+    auto& scheduler = *g_job_scheduler;
+    const int64_t now_sec = absl::ToUnixSeconds(absl::Now());
+
+    // Seed an existing timer for job 101 so we also verify stale timer cleanup.
+    auto stale_timer =
+        scheduler.uvw_deadline_loop->resource<uvw::timer_handle>();
+    stale_timer->start(std::chrono::seconds(600), std::chrono::seconds(0));
+    scheduler.m_deadline_timer_map_.emplace(101, std::move(stale_timer));
+
+    const std::vector<JobScheduler::DeadlineTimerQueueElem> batch{
+        {101, now_sec - 10},
+        {102, now_sec + 600},
+        {103, now_sec},
+        {104, now_sec + 1200},
+    };
+    scheduler.m_job_deadline_timer_create_queue_.enqueue_bulk(batch.data(),
+                                                              batch.size());
+
+    scheduler.CreateDeadlineTimerCb_();
+
+    std::vector<job_id_t> expired_enqueued;
+    job_id_t expired_id = 0;
+    while (scheduler.m_job_deadline_timer_queue_.try_dequeue(expired_id)) {
+      expired_enqueued.push_back(expired_id);
+    }
+    EXPECT_EQ(expired_enqueued, (std::vector<job_id_t>{101, 103}));
+
+    EXPECT_FALSE(scheduler.m_deadline_timer_map_.contains(101));
+    EXPECT_FALSE(scheduler.m_deadline_timer_map_.contains(103));
+    ASSERT_TRUE(scheduler.m_deadline_timer_map_.contains(102));
+    ASSERT_TRUE(scheduler.m_deadline_timer_map_.contains(104));
+    EXPECT_NE(scheduler.m_deadline_timer_map_.at(102), nullptr);
+    EXPECT_NE(scheduler.m_deadline_timer_map_.at(104), nullptr);
+
+    JobScheduler::DeadlineTimerQueueElem leftover;
+    EXPECT_FALSE(
+        scheduler.m_job_deadline_timer_create_queue_.try_dequeue(leftover));
+  }
+
+  void ExerciseExpiredPendingJobsAreSkippedBeforeNodeSelectAndAllocation() {
+    auto& scheduler = *g_job_scheduler;
+    const absl::Time now =
+        absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+
+    JobInCtld* expired_past = InstallPendingJob(201, now - absl::Seconds(5));
+    JobInCtld* expired_boundary = InstallPendingJob(202, now);
+    JobInCtld* future_deadline =
+        InstallPendingJob(203, now + absl::Seconds(3600));
+    JobInCtld* unset_deadline = InstallPendingJob(204, std::nullopt);
+
+    std::vector<std::unique_ptr<PdJobInScheduler>> candidates;
+    {
+      absl::MutexLock lock(&scheduler.m_pending_job_map_mtx_);
+      candidates = scheduler.CollectSchedulablePendingJobsNoLock_(now);
+    }
+
+    std::vector<job_id_t> candidate_ids;
+    candidate_ids.reserve(candidates.size());
+    for (const auto& candidate : candidates) {
+      candidate_ids.push_back(candidate->job_id);
+    }
+    EXPECT_EQ(candidate_ids, (std::vector<job_id_t>{203, 204}));
+    EXPECT_EQ(expired_past->pending_reason, "Deadline");
+    EXPECT_EQ(expired_boundary->pending_reason, "Deadline");
+    EXPECT_TRUE(future_deadline->pending_reason.empty());
+    EXPECT_TRUE(unset_deadline->pending_reason.empty());
+
+    // Run NodeSelect on the surviving candidates to verify normal allocation
+    // still succeeds for both future-deadline and unset-deadline jobs.
+    std::vector<std::unique_ptr<RnJobInScheduler>> running_jobs;
+    SchedulerAlgo::PendingJobGroups groups(candidates, /*collect_qos=*/false);
+    scheduler.m_node_selection_algo_->NodeSelect(
+        now, running_jobs, groups,
+        [](const PdJobInScheduler&) {
+          return std::expected<void, std::string>{};
+        },
+        [](std::vector<job_id_t>) {});
+
+    ASSERT_EQ(candidates.size(), 2U);
+    for (const auto& candidate : candidates) {
+      EXPECT_TRUE(candidate->reason.empty());
+      EXPECT_EQ(candidate->start_time, now);
+      EXPECT_EQ(candidate->craned_ids, (std::vector<CranedId>{"n1"}));
+    }
+
+    // Verify the pre-allocation commit guard rejects a job whose deadline
+    // expires while NodeSelect is running, while keeping unset deadlines valid.
+    {
+      absl::MutexLock lock(&scheduler.m_pending_job_map_mtx_);
+      EXPECT_TRUE(scheduler.CanCommitPendingJobAllocationNoLock_(
+          *future_deadline, *candidates[0], now + absl::Seconds(3599)));
+      EXPECT_FALSE(scheduler.CanCommitPendingJobAllocationNoLock_(
+          *future_deadline, *candidates[0], now + absl::Seconds(3600)));
+      EXPECT_EQ(future_deadline->pending_reason, "Deadline");
+      EXPECT_TRUE(scheduler.CanCommitPendingJobAllocationNoLock_(
+          *unset_deadline, *candidates[1], now + absl::Seconds(3600)));
+    }
+  }
+
+  Config saved_config_;
+  std::unique_ptr<LicenseManager> saved_licenses_;
+};
+
+TEST_F(PendingDeadlineTest, CreateDeadlineTimerCbContinuesPastExpiredEntries) {
+  ExerciseCreateDeadlineTimerCbContinuesPastExpiredEntries();
+}
+
+TEST_F(PendingDeadlineTest,
+       ExpiredPendingJobsAreSkippedBeforeNodeSelectAndAllocation) {
+  ExerciseExpiredPendingJobsAreSkippedBeforeNodeSelectAndAllocation();
 }
 }  // namespace Ctld
