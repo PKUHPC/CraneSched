@@ -121,6 +121,7 @@ inline constexpr uint32_t kDefaultAsyncLogQueueSize = 8192;
 inline constexpr uint32_t kDefaultAsyncLogThreadCount = 1;
 inline constexpr bool kDefaultAsyncLogBlockWhenFull = true;
 inline constexpr bool kDefaultLogToConsole = true;
+inline constexpr bool kDefaultEnableSlurmCompatibleEnv = true;
 
 inline constexpr uint64_t kDefaultCertExpirationMinutes = 30;
 

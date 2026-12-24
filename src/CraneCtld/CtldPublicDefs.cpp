@@ -2413,6 +2413,8 @@ RunPrologEpilogArgs JobInCtld::GetControllerHookArgs(bool is_epilog) const {
   hook_env.emplace("CRANE_WORKING_DIR", cwd);
   if (g_config.EnableSlurmCompatibleEnv) {
     hook_env.emplace("SLURM_JOBID", std::to_string(job_id));
+    hook_env.emplace("SLURM_ACCOUNT", account);
+    hook_env.emplace("SLURM_PARTITION", partition_id);
     hook_env.emplace("SLURM_JOB_NODELIST", absl::StrJoin(craned_ids, ","));
   }
   if (auto identity = GetArrayTaskIdentity()) {

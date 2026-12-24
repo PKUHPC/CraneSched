@@ -73,7 +73,8 @@ class ControllerHookTest : public ::testing::Test {
     for (const auto* key :
          {"BASH_ENV", "LD_PRELOAD", "PATH", "HOME", "USER", "PRIVATE_JOB_VALUE",
           "CRANE_JOB_ID", "CRANE_JOB_UID", "CRANE_JOB_USER", "SLURM_JOB_ID",
-          "SLURM_JOB_USER", "CRANE_UNRECOGNIZED"})
+          "SLURM_JOB_USER", "SLURM_ACCOUNT", "SLURM_PARTITION",
+          "CRANE_UNRECOGNIZED"})
       (*request.mutable_env())[key] = "submitted-value";
     job_.SetFieldsByJobToCtld(request);
     job_.SetJobId(42);
@@ -115,6 +116,8 @@ TEST_F(ControllerHookTest, BuildsTrustedMetadataAndOptionalSlurmAliases) {
       if (slurm) {
         EXPECT_EQ(env.at("SLURM_JOB_ID"), "42");
         EXPECT_EQ(env.at("SLURM_JOB_GID"), std::to_string(job_.gid));
+        EXPECT_EQ(env.at("SLURM_ACCOUNT"), "research");
+        EXPECT_EQ(env.at("SLURM_PARTITION"), "cpu");
         EXPECT_EQ(env.at("SLURM_JOB_NODELIST"), "node-b,node-a");
       } else {
         for (const auto& [key, value] : env)
