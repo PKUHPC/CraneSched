@@ -18,6 +18,7 @@
 
 #include "LicenseManager.h"
 
+#include "Account/AccountDefs.h"
 #include "JobScheduler.h"
 
 namespace Ctld {
@@ -371,6 +372,13 @@ CraneExpectedRich<void> LicenseManager::AddLicenseResource(
   if (name.empty() || server.empty())
     return std::unexpected(FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
                                          "Name or server is empty"));
+  if (!IsValidEntityName(name))
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_INVALID_PARAM,
+        "Invalid resource name '{}': must be 1-30 chars, start with a letter "
+        "or number, contain only letters, numbers, or underscores, and not be "
+        "'ALL'",
+        name));
 
   LicenseResourceInDb new_lic_resource{.name = name, .server = server};
   bool is_exist = false;
