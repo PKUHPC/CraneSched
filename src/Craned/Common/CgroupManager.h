@@ -299,7 +299,8 @@ constexpr ControllerFlags CG_V2_REQUIRED_CONTROLLERS =
     NO_CONTROLLER_FLAG | CgConstant::Controller::CPU_CONTROLLER_V2 |
     CgConstant::Controller::MEMORY_CONTROLLER_V2 |
     CgConstant::Controller::IO_CONTROLLER_V2 |
-    CgConstant::Controller::CPUSET_CONTROLLER_V2;
+    CgConstant::Controller::CPUSET_CONTROLLER_V2 |
+    CgConstant::Controller::PIDS_CONTROLLER_V2;
 // NOLINTEND(readability-identifier-naming)
 
 enum class CgroupV2CleanupMode : uint8_t {
@@ -594,7 +595,6 @@ class CgroupManager {
   static void ConfigureCgroupV2FastPath(bool enabled);
   static void ConfigureCgroupV2CleanupMode(std::string_view mode);
   static void ConfigurePidsPolicy(const CgroupPidsPolicy& policy);
-  static CgroupPidsPolicy PidsPolicy() { return m_pids_policy_; }
   static void ShutdownCgroupV2FastPath();
   static sem_t* CgroupOpSemaphore();
 

@@ -277,12 +277,14 @@ Restart Craned after changing this setting.
 
 `Craned.ConstrainPids`, `Craned.PidsMaxPerCpu`, `Craned.MinPidsMax`, and
 `Craned.MaxPidsMax` configure the cgroup `pids` controller limit (`pids.max`)
-applied to each job cgroup on a compute node:
+applied to each job cgroup on a compute node. Compute nodes must have the Linux
+cgroup `pids` controller enabled alongside the other standard controllers
+(`cpu`, `memory`, `io`/`blkio`, `cpuset`):
 
-- `Craned.ConstrainPids`: boolean (default `true`). When `true`, Craned enables
-  the cgroup `pids` controller (when mounted by the kernel) and writes
-  `pids.max` on each job cgroup. Set to `false` to leave `pids.max`
-  unconstrained.
+- `Craned.ConstrainPids`: boolean (default `true`). Controls whether Craned
+  writes `pids.max` on each job cgroup at runtime. When `true`, failing to write
+  `pids.max` fails job cgroup setup. Set to `false` to skip writing `pids.max`
+  and leave it unconstrained (`max`).
 - `Craned.PidsMaxPerCpu`: non-negative integer (default `1024`). Scales
   `pids.max` by `ceil(allocated_cpus * PidsMaxPerCpu)` on the node. Set to `0`
   to use a fixed limit from `MinPidsMax` / `MaxPidsMax`.

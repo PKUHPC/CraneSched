@@ -263,10 +263,12 @@ Craned 和 csupervisor 必须使用同一版本部署，不支持新旧版本混
 启用 `RunInJob` 时，为 Job Epilog 留足时间。修改后需重启 Craned。
 
 `Craned.ConstrainPids`、`Craned.PidsMaxPerCpu`、`Craned.MinPidsMax` 和
-`Craned.MaxPidsMax` 用于配置计算节点作业 cgroup 的 `pids` 控制器上限（`pids.max`）：
+`Craned.MaxPidsMax` 用于配置计算节点作业 cgroup 的 `pids` 控制器上限（`pids.max`）。
+计算节点底层需启用内核 cgroup `pids` 控制器（与 `cpu`、`memory`、`io`/`blkio`、`cpuset`
+同等作为标准控制器）：
 
-- `Craned.ConstrainPids`：布尔值，默认 `true`。开启后，当内核已挂载 `pids` 控制器时，
-  Craned 为作业 cgroup 启用 `pids` 控制器并写入 `pids.max`；设为 `false` 则不限制进程数。
+- `Craned.ConstrainPids`：布尔值，默认 `true`。控制运行时是否为作业 cgroup 写入 `pids.max`；
+  开启后若写入失败会阻断作业 cgroup 创建，设为 `false` 则不写入限额，保持 `max`。
 - `Craned.PidsMaxPerCpu`：非负整数，默认 `1024`。按节点上分配给作业的核数伸缩计算
   `ceil(allocated_cpus * PidsMaxPerCpu)`；设为 `0` 时可配合 `MinPidsMax`/`MaxPidsMax`
   使用固定上限。

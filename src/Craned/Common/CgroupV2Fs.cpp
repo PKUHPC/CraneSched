@@ -316,44 +316,21 @@ CgroupV2FsBackend::~CgroupV2FsBackend() {
 
 bool CgroupV2FsBackend::Probe(ControllerFlags mounted_controllers) {
   int err = 0;
-  if (!ReadSmallFile(root_path_ / "cgroup.controllers", &err).has_value()) {
+  auto controllers_text =
+      ReadSmallFile(root_path_ / "cgroup.controllers", &err);
+  if (!controllers_text.has_value()) {
     CRANE_WARN("Cgroup v2 fast path disabled: cannot read {}: {}",
                (root_path_ / "cgroup.controllers").string(), strerror(err));
     return false;
   }
-  if (!(mounted_controllers & CgConstant::Controller::CPU_CONTROLLER_V2) ||
-      !(mounted_controllers & CgConstant::Controller::MEMORY_CONTROLLER_V2) ||
-      !(mounted_controllers & CgConstant::Controller::IO_CONTROLLER_V2) ||
-      !(mounted_controllers & CgConstant::Controller::CPUSET_CONTROLLER_V2)) {
+  const ControllerFlags available_controllers =
+      mounted_controllers & ParseControllerList(*controllers_text);
+  if ((available_controllers & CG_V2_REQUIRED_CONTROLLERS).Raw() !=
+      CG_V2_REQUIRED_CONTROLLERS.Raw()) {
     CRANE_WARN("Cgroup v2 fast path disabled: required controllers missing");
     return false;
   }
-  ControllerFlags required = NO_CONTROLLER_FLAG |
-                             CgConstant::Controller::CPU_CONTROLLER_V2 |
-                             CgConstant::Controller::MEMORY_CONTROLLER_V2 |
-                             CgConstant::Controller::IO_CONTROLLER_V2 |
-                             CgConstant::Controller::CPUSET_CONTROLLER_V2;
-  enabled_optional_controllers_ = NO_CONTROLLER_FLAG;
-  const bool want_pids = static_cast<bool>(
-      mounted_controllers & CgConstant::Controller::PIDS_CONTROLLER_V2);
-  if (want_pids) {
-    if (EnsureSubtreeControllers_(
-            root_path_,
-            required | CgConstant::Controller::PIDS_CONTROLLER_V2)) {
-      enabled_optional_controllers_ |=
-          ControllerFlags{CgConstant::Controller::PIDS_CONTROLLER_V2};
-    } else {
-      CRANE_WARN(
-          "Cgroup v2 pids controller could not be enabled in root "
-          "subtree_control; continuing without pids limits");
-      if (!EnsureSubtreeControllers_(root_path_, required)) {
-        CRANE_WARN(
-            "Cgroup v2 fast path disabled: failed to prepare root subtree "
-            "controllers");
-        return false;
-      }
-    }
-  } else if (!EnsureSubtreeControllers_(root_path_, required)) {
+  if (!EnsureSubtreeControllers_(root_path_, CG_V2_REQUIRED_CONTROLLERS)) {
     CRANE_WARN(
         "Cgroup v2 fast path disabled: failed to prepare root subtree "
         "controllers");

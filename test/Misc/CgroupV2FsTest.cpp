@@ -123,9 +123,9 @@ TEST(CgroupV2FsBackendTest, CreateOrOpenMergesControllerEnableAndUsesCache) {
       backend.CreateOrOpen("crane/job_1", CG_V2_REQUIRED_CONTROLLERS, false);
   ASSERT_TRUE(result.has_value());
   EXPECT_TRUE(std::filesystem::exists(fs.Root() / "crane/job_1"));
-  EXPECT_EQ("+cpu +memory +io +cpuset",
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
             ReadText(fs.Root() / "cgroup.subtree_control"));
-  EXPECT_EQ("+cpu +memory +io +cpuset",
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
             ReadText(fs.Root() / "crane/cgroup.subtree_control"));
 
   std::filesystem::remove(fs.Root() / "crane/cgroup.subtree_control");
@@ -159,7 +159,7 @@ TEST(CgroupV2FsBackendTest, InodeChangeInvalidatesControllerCache) {
   EXPECT_TRUE(
       backend.CreateOrOpen("crane/job_2", CG_V2_REQUIRED_CONTROLLERS, false)
           .has_value());
-  EXPECT_EQ("+cpu +memory +io +cpuset",
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
             ReadText(fs.Root() / "crane/cgroup.subtree_control"));
 }
 
@@ -299,20 +299,17 @@ TEST(CgroupManagerHelperTest,
   }
 }
 
-TEST(CgroupV2FsBackendTest, ProbeEnablesPidsWhenAvailableAndWritesPidsMax) {
-  using Craned::Common::CgConstant::Controller;
+TEST(CgroupV2FsBackendTest, ProbeEnablesPidsAndWritesPidsMax) {
   FakeCgroupFs fs;
   fs.PrepareNode(fs.Root() / "crane");
 
   CgroupV2FsBackend backend(CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
-  const auto with_pids =
-      CG_V2_REQUIRED_CONTROLLERS | Controller::PIDS_CONTROLLER_V2;
-  ASSERT_TRUE(backend.Probe(with_pids));
-  EXPECT_TRUE(backend.IsControllerEnabled(Controller::PIDS_CONTROLLER_V2));
+  ASSERT_TRUE(backend.Probe(CG_V2_REQUIRED_CONTROLLERS));
   EXPECT_EQ("+cpu +memory +io +cpuset +pids",
             ReadText(fs.Root() / "cgroup.subtree_control"));
 
-  auto result = backend.CreateOrOpen("crane/job_9", with_pids, false);
+  auto result =
+      backend.CreateOrOpen("crane/job_9", CG_V2_REQUIRED_CONTROLLERS, false);
   ASSERT_TRUE(result.has_value());
   EXPECT_EQ("+cpu +memory +io +cpuset +pids",
             ReadText(fs.Root() / "crane/cgroup.subtree_control"));
@@ -323,19 +320,26 @@ TEST(CgroupV2FsBackendTest, ProbeEnablesPidsWhenAvailableAndWritesPidsMax) {
   EXPECT_EQ("1024", ReadText(fs.Root() / "crane/job_9/pids.max"));
 }
 
-TEST(CgroupV2FsBackendTest,
-     ProbeFallsBackWhenPidsUnavailableInRootControllers) {
+TEST(CgroupV2FsBackendTest, ProbeFailsWhenPidsUnavailable) {
+  using Craned::Common::ControllerFlags;
   using Craned::Common::CgConstant::Controller;
-  FakeCgroupFs fs;
-  WriteText(fs.Root() / "cgroup.controllers", "cpu memory io cpuset\n");
+  {
+    FakeCgroupFs fs;
+    WriteText(fs.Root() / "cgroup.controllers", "cpu memory io cpuset\n");
 
-  CgroupV2FsBackend backend(CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
-  const auto with_pids =
-      CG_V2_REQUIRED_CONTROLLERS | Controller::PIDS_CONTROLLER_V2;
-  ASSERT_TRUE(backend.Probe(with_pids));
-  EXPECT_FALSE(backend.IsControllerEnabled(Controller::PIDS_CONTROLLER_V2));
-  EXPECT_EQ("+cpu +memory +io +cpuset",
-            ReadText(fs.Root() / "cgroup.subtree_control"));
+    CgroupV2FsBackend backend(CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
+    EXPECT_FALSE(backend.Probe(CG_V2_REQUIRED_CONTROLLERS));
+    EXPECT_EQ("", ReadText(fs.Root() / "cgroup.subtree_control"));
+  }
+  {
+    FakeCgroupFs fs;
+    const auto without_pids = CG_V2_REQUIRED_CONTROLLERS &
+                              ~ControllerFlags{Controller::PIDS_CONTROLLER_V2};
+
+    CgroupV2FsBackend backend(CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
+    EXPECT_FALSE(backend.Probe(without_pids));
+    EXPECT_EQ("", ReadText(fs.Root() / "cgroup.subtree_control"));
+  }
 }
 
 TEST(CgroupPidsPolicyTest, ComputesScaledClampedAndDisabledLimits) {

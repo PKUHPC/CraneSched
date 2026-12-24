@@ -58,9 +58,6 @@ class CgroupV2FsBackend {
 
   bool DrainJanitor(std::chrono::milliseconds timeout);
   CgroupV2CleanupMode CleanupMode() const { return cleanup_mode_; }
-  bool IsControllerEnabled(CgConstant::Controller controller) const {
-    return static_cast<bool>(enabled_optional_controllers_ & controller);
-  }
 
  private:
   struct NodeState;
@@ -85,7 +82,6 @@ class CgroupV2FsBackend {
 
   std::filesystem::path root_path_{CgConstant::kSystemCgPathPrefix};
   CgroupV2CleanupMode cleanup_mode_;
-  ControllerFlags enabled_optional_controllers_{NO_CONTROLLER_FLAG};
   std::atomic_bool kill_supported_{true};
 
   absl::Mutex nodes_mu_;

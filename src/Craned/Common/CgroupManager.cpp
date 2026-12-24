@@ -1120,20 +1120,12 @@ CgroupManager::AllocateAndGetCgroup(
         is_int_job ? CG_V1_INT_JOB_CONTROLLERS : CG_V1_BASE_CONTROLLERS,
         NO_CONTROLLER_FLAG, recover);
   } else if (GetCgroupVersion() == CgConstant::CgroupVersion::CGROUP_V2) {
-    ControllerFlags v2_preferred = CG_V2_REQUIRED_CONTROLLERS;
-    if (IsMounted(CgConstant::Controller::PIDS_CONTROLLER_V2) &&
-        (!m_v2_fs_backend_ ||
-         m_v2_fs_backend_->IsControllerEnabled(
-             CgConstant::Controller::PIDS_CONTROLLER_V2))) {
-      v2_preferred |=
-          ControllerFlags{CgConstant::Controller::PIDS_CONTROLLER_V2};
-    }
     if (m_v2_fs_backend_) {
-      cg_unique_ptr = CreateOrOpenV2Fast_(cgroup_str, v2_preferred,
-                                          NO_CONTROLLER_FLAG, recover);
+      cg_unique_ptr = CreateOrOpenV2Fast_(
+          cgroup_str, CG_V2_REQUIRED_CONTROLLERS, NO_CONTROLLER_FLAG, recover);
     } else {
-      cg_unique_ptr = CreateOrOpen_(cgroup_str, v2_preferred,
-                                    CG_V2_REQUIRED_CONTROLLERS, recover);
+      cg_unique_ptr = CreateOrOpen_(cgroup_str, CG_V2_REQUIRED_CONTROLLERS,
+                                    NO_CONTROLLER_FLAG, recover);
     }
   } else {
     CRANE_WARN("cgroup version is not supported.");
@@ -1179,10 +1171,7 @@ CgroupManager::AllocateAndGetCgroup(
     if (auto pids_max = ComputeCgroupPidsMax(
             static_cast<double>(res_v3.GetCpuSet().cpu_count),
             m_pids_policy_)) {
-      if (!cg_unique_ptr->SetPidsMax(*pids_max)) {
-        CRANE_WARN("Failed to set cgroup pids.max={} for {}", *pids_max,
-                   cgroup_str);
-      }
+      ok &= cg_unique_ptr->SetPidsMax(*pids_max);
     }
   }
   resource_span.SetAttribute("elapsed_ms", MsSince(set_resource_begin));
@@ -1201,20 +1190,12 @@ CgroupManager::CreateOrOpenCgroup(const std::string& cgroup_str,
     cg_unique_ptr = CreateOrOpen_(cgroup_str, CG_V1_BASE_CONTROLLERS,
                                   NO_CONTROLLER_FLAG, retrieve);
   } else if (GetCgroupVersion() == CgConstant::CgroupVersion::CGROUP_V2) {
-    ControllerFlags v2_preferred = CG_V2_REQUIRED_CONTROLLERS;
-    if (IsMounted(CgConstant::Controller::PIDS_CONTROLLER_V2) &&
-        (!m_v2_fs_backend_ ||
-         m_v2_fs_backend_->IsControllerEnabled(
-             CgConstant::Controller::PIDS_CONTROLLER_V2))) {
-      v2_preferred |=
-          ControllerFlags{CgConstant::Controller::PIDS_CONTROLLER_V2};
-    }
     if (m_v2_fs_backend_) {
-      cg_unique_ptr = CreateOrOpenV2Fast_(cgroup_str, v2_preferred,
-                                          NO_CONTROLLER_FLAG, retrieve);
+      cg_unique_ptr = CreateOrOpenV2Fast_(
+          cgroup_str, CG_V2_REQUIRED_CONTROLLERS, NO_CONTROLLER_FLAG, retrieve);
     } else {
-      cg_unique_ptr = CreateOrOpen_(cgroup_str, v2_preferred,
-                                    CG_V2_REQUIRED_CONTROLLERS, retrieve);
+      cg_unique_ptr = CreateOrOpen_(cgroup_str, CG_V2_REQUIRED_CONTROLLERS,
+                                    NO_CONTROLLER_FLAG, retrieve);
     }
   } else {
     CRANE_WARN("cgroup version is not supported.");
@@ -1890,10 +1871,6 @@ bool CgroupV1::SetBlockioWeight(uint64_t weight) {
 }
 
 bool CgroupV1::SetPidsMax(uint64_t pids_max) {
-  if (!CgroupManager::IsMounted(CgConstant::Controller::PIDS_CONTROLLER)) {
-    CRANE_WARN("PIDS controller is not mounted, cannot set pids.max for v1");
-    return false;
-  }
   return m_cgroup_info_.SetControllerValue(
       CgConstant::Controller::PIDS_CONTROLLER,
       CgConstant::ControllerFile::PIDS_MAX, pids_max);
@@ -2155,21 +2132,9 @@ bool CgroupV2::SetBlockioWeight(uint64_t weight) {
 }
 
 bool CgroupV2::SetPidsMax(uint64_t pids_max) {
-  if (!CgroupManager::IsMounted(CgConstant::Controller::PIDS_CONTROLLER_V2)) {
-    CRANE_WARN("PIDS controller is not mounted, cannot set pids.max for v2");
-    return false;
-  }
-  if (m_v2_fs_backend_) {
-    if (!m_v2_fs_backend_->IsControllerEnabled(
-            CgConstant::Controller::PIDS_CONTROLLER_V2)) {
-      CRANE_WARN(
-          "PIDS controller is not enabled in cgroup v2 subtree, cannot set "
-          "pids.max");
-      return false;
-    }
+  if (m_v2_fs_backend_)
     return WriteControllerFile_(CgConstant::ControllerFile::PIDS_MAX_V2,
                                 std::to_string(pids_max));
-  }
   return m_cgroup_info_.SetControllerValue(
       CgConstant::Controller::PIDS_CONTROLLER_V2,
       CgConstant::ControllerFile::PIDS_MAX_V2, pids_max);
