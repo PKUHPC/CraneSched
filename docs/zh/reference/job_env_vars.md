@@ -264,7 +264,7 @@ CraneSched 为执行单元设置任务数量和任务标识。`CRANE_STEP_ID`、
 提供 `CRANE_CLUSTER_NAME`、`CRANE_JOB_{ID,UID,USER,GID,NAME,ACCOUNT,PARTITION,QOS,NODELIST,NUM_NODES,WORK_DIR}`
 及工作目录别名 `CRANE_WORKING_DIR`。已物化数组子任务另有 `CRANE_ARRAY_JOB_ID`、`CRANE_ARRAY_TASK_ID`。
 
-`EnableSlurmCompatibleEnv` 为上述字段提供 `SLURM_` 别名（`CRANE_WORKING_DIR` 除外），另有 `SLURM_JOBID`。
+`EnableSlurmCompatibleEnv` 为上述字段提供 `SLURM_` 别名（`CRANE_WORKING_DIR` 除外），另有 `SLURM_JOBID`、`SLURM_ACCOUNT` 和 `SLURM_PARTITION`。
 节点列表分别使用分号和逗号分隔。字段值应作为数据处理，不能当作命令执行。
 
 ### 计算节点与任务钩子
@@ -306,7 +306,7 @@ Task prolog 使用准备好的任务环境，并可通过输出 `export name=val
 
 ## Slurm 兼容环境变量
 
-随仓库提供的 `etc/config.yaml` 在顶层设置了 `EnableSlurmCompatibleEnv: true`，因此 CraneSched 会额外生成下列变量。如果集群配置省略该项，CraneSched 会使用 `false`。参见[集群配置](../deployment/configuration/config.md)。这些变量用于脚本和启动器兼容，不表示所有 Slurm 命令选项都已实现。
+CraneSched 默认生成下列变量。要关闭此功能，请在[集群配置](../deployment/configuration/config.md)顶层显式设置 `EnableSlurmCompatibleEnv: false`。这些变量用于脚本和启动器兼容，不表示所有 Slurm 命令选项都已实现。
 
 下表描述计算节点任务在开关启用后的自动生成行为。关闭开关不会清除用户传播的 `SLURM_*` 变量，原生 PMIx 也仍会生成前述四个变量。控制节点钩子使用[控制节点 Prolog/Epilog](#控制节点-prologepilog)中单独列出的字段集合。
 
@@ -316,6 +316,7 @@ Task prolog 使用准备好的任务环境，并可通过输出 `export name=val
 | --- | --- |
 | `SLURM_JOB_ID`、`SLURM_JOBID` | 作业 ID |
 | `SLURM_JOB_NAME`、`SLURM_JOB_ACCOUNT`、`SLURM_JOB_PARTITION`、`SLURM_JOB_QOS` | 作业名称、账户、分区及 QoS |
+| `SLURM_ACCOUNT`、`SLURM_PARTITION` | 分别为 `SLURM_JOB_ACCOUNT` 和 `SLURM_JOB_PARTITION` 的短名 |
 | `SLURM_JOB_UID`、`SLURM_JOB_GID` | 作业用户 UID 和有效 GID |
 | `SLURM_JOB_USER` | 初始化作业步环境时，按执行 UID 查询到的用户名；账户查询成功时生成 |
 | `SLURM_CLUSTER_NAME`、`SLURMD_NODENAME` | 集群名和当前 Craned 节点名 |
@@ -340,6 +341,7 @@ Task prolog 使用准备好的任务环境，并可通过输出 `export name=val
 | `SLURM_STEP_NODELIST`、`SLURM_STEP_NUM_NODES` | 当前作业步的逗号分隔节点列表及节点数；与 `CRANE_STEP_NODELIST` 使用相同的上下文规则 |
 | `SLURM_STEP_NUM_TASKS` | 当前执行单元实际启动的任务数；批处理 PRIMARY 为脚本任务数，不是整份分配可容纳的 MPI rank 数 |
 | `SLURM_STEP_TASKS_PER_NODE` | `crun` 作业步内按节点顺序排列的实际任务数 |
+| `SLURM_MPI_TYPE` | 当前 `crun` 作业步选择的 MPI 协议（`pmix` 或 `pmi2`），仅在启用 MPI 的步骤中生成 |
 | `SLURM_NODEID`、`SLURM_STEP_NODEID` | 从 0 开始的节点序号；`crun` 作业步中相对于该步的节点列表。`SLURM_STEP_NODEID` 仅用于作业步上下文 |
 | `SLURM_PROCID`、`SLURM_LOCALID` | 任务进程及 task epilog 中的全局任务编号、节点内任务编号，从 0 开始 |
 | `SLURM_STEP_PROCID`、`SLURM_STEP_LOCALID` | `crun` 作业步任务进程及 task epilog 中对应的任务编号；PMIx 任务按 rank 设置 |

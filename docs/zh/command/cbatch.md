@@ -119,6 +119,14 @@ JOBID PARTITION NAME     USER     ACCOUNT   STATUS TYPE TIME    TIMELIMIT NODES 
 - **-v, --version**: 显示 cbatch 版本
 - **--signal**: 发送信号给作业
 
+### 作业重新排队
+
+- **--requeue**：允许作业因节点故障、节点通信失败或系统侧启动失败重新排队，也允许通过 `ccontrol requeue` 请求重排。
+- **--no-requeue**：禁止作业重新排队，与 `--requeue` 互斥。
+
+未指定时，采用集群的 `JobRequeue` 配置判断作业是否允许重排。
+`--requeue` 不会让普通非零退出、程序崩溃、超时或 OOM 自动重试。重排保留作业 ID，批处理脚本从头执行。
+
 ## 使用示例
 
 ### 基本作业提交

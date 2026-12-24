@@ -162,7 +162,7 @@ struct Config {
 
   JobLifecycleHookConfig JobLifecycleHook;
 
-  bool EnableSlurmCompatibleEnv{false};
+  bool EnableSlurmCompatibleEnv{kDefaultEnableSlurmCompatibleEnv};
 };
 
 inline Config g_config;

@@ -120,6 +120,14 @@ Container-related options are used to create Pod jobs that support container exe
 - **-v, --version**: Display cbatch version
 - **--signal**: Send signal to job
 
+### Requeuing jobs
+
+- **--requeue**: Allow the job to be requeued after node failure, node communication failure, or a system-level launch failure, or by a `ccontrol requeue` request.
+- **--no-requeue**: Prevent the job from being requeued. Mutually exclusive with `--requeue`.
+
+When neither option is specified, the cluster's `JobRequeue` setting controls requeue eligibility.
+`--requeue` does not automatically retry ordinary nonzero exits, application crashes, timeouts, or out-of-memory failures. A requeued job keeps its job ID and starts the batch script from the beginning.
+
 ## Usage Examples
 
 ### Basic Job Submission

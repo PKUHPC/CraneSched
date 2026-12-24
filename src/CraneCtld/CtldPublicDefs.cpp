@@ -2314,8 +2314,7 @@ bool JobInCtld::ShouldRequeue() const {
        exit_code == ExitCode::EC_CGROUP_ERR))
     return true;
 
-  return requeue_if_failed && status != crane::grpc::Completed &&
-         status != crane::grpc::Cancelled;
+  return false;
 }
 
 void JobInCtld::ResetForRequeue() {
@@ -2414,6 +2413,8 @@ RunPrologEpilogArgs JobInCtld::GetControllerHookArgs(bool is_epilog) const {
   hook_env.emplace("CRANE_WORKING_DIR", cwd);
   if (g_config.EnableSlurmCompatibleEnv) {
     hook_env.emplace("SLURM_JOBID", std::to_string(job_id));
+    hook_env.emplace("SLURM_ACCOUNT", account);
+    hook_env.emplace("SLURM_PARTITION", partition_id);
     hook_env.emplace("SLURM_JOB_NODELIST", absl::StrJoin(craned_ids, ","));
   }
   if (auto identity = GetArrayTaskIdentity()) {

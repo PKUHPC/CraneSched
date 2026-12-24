@@ -684,6 +684,9 @@ EnvMap StepInstance::GetStepProcessEnv() const {
     if (m_step_to_supv_.external_launcher()) {
       env_map.insert_or_assign("SLURM_EXTERNAL_LAUNCHER", "1");
     }
+    const auto& mpi_type = m_step_to_supv_.interactive_meta().mpi();
+    if (IsCrun() && !IsDaemon() && !mpi_type.empty())
+      env_map.insert_or_assign("SLURM_MPI_TYPE", mpi_type);
     env_map.insert_or_assign("SLURM_CPU_BIND_TYPE", "none");
     env_map.insert_or_assign(
         "SLURM_CPUS_ON_NODE",

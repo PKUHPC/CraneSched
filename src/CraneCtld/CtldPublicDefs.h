@@ -251,7 +251,7 @@ struct Config {
   JobLifecycleHookConfig JobLifecycleHook;
 
   bool CompressedRpc{};
-  bool EnableSlurmCompatibleEnv{false};
+  bool EnableSlurmCompatibleEnv{kDefaultEnableSlurmCompatibleEnv};
 
   std::string CraneClusterName;
   uint32_t ConfigCrcVal;
