@@ -375,6 +375,8 @@ EnvMap JobInD::GetJobEnvMap() {
     env_map.insert_or_assign("SLURM_JOB_NAME", daemon_step_to_d.name());
     env_map.insert_or_assign("SLURM_JOB_ACCOUNT", job_to_d.account());
     env_map.insert_or_assign("SLURM_JOB_PARTITION", job_to_d.partition());
+    env_map.insert_or_assign("SLURM_ACCOUNT", job_to_d.account());
+    env_map.insert_or_assign("SLURM_PARTITION", job_to_d.partition());
     env_map.insert_or_assign("SLURM_JOB_QOS", job_to_d.qos());
     env_map.insert_or_assign("SLURM_JOB_UID", std::to_string(job_to_d.uid()));
     env_map.insert_or_assign("SLURM_JOB_GID",

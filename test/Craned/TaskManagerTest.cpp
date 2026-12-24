@@ -1534,6 +1534,32 @@ class StepProcessEnvTest : public ::testing::Test {
   std::string original_node_;
 };
 
+TEST_F(StepProcessEnvTest, SlurmMpiTypeFollowsTheCurrentStep) {
+  StepToSupv spec;
+  spec.set_type(crane::grpc::Interactive);
+  spec.set_step_type(crane::grpc::COMMON);
+  spec.add_nodelist(g_config.CranedIdOfThisNode);
+  spec.add_task_node_list(0);
+  auto* meta = spec.mutable_interactive_meta();
+  meta->set_interactive_type(crane::grpc::Crun);
+  g_config.EnableSlurmCompatibleEnv = true;
+  EXPECT_FALSE(
+      StepInstance(spec).GetStepProcessEnv().contains("SLURM_MPI_TYPE"));
+  (*spec.mutable_env())["SLURM_MPI_TYPE"] = "stale";
+  for (const auto* protocol : {"pmix", "pmi2"}) {
+    meta->set_mpi(protocol);
+    StepInstance step(spec);
+    EXPECT_EQ(step.GetStepProcessEnv().at("SLURM_MPI_TYPE"), protocol);
+    EXPECT_EQ(step.GetTaskEpilogEnv(0).at("SLURM_MPI_TYPE"), protocol);
+  }
+  g_config.EnableSlurmCompatibleEnv = false;
+  EXPECT_EQ(StepInstance(spec).GetStepProcessEnv().at("SLURM_MPI_TYPE"),
+            "stale");
+  spec.mutable_env()->clear();
+  EXPECT_FALSE(
+      StepInstance(spec).GetStepProcessEnv().contains("SLURM_MPI_TYPE"));
+}
+
 TEST_F(StepProcessEnvTest, InjectsSlurmRestartCountWhenSlurmEnvEnabled) {
   StepToSupv spec;
   spec.set_type(crane::grpc::Batch);
