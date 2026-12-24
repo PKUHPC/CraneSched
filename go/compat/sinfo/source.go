@@ -118,7 +118,7 @@ func adaptSnapshot(reply *protos.QueryClusterInfoReply, q query) (*snapshot, err
 			CPUs: cpus, AllocCPUs: uint64(allocated), FractionalAllocation: allocated != math.Trunc(allocated), HasCPUAllocation: allocated > 0,
 			Memory: detail.ResTotal.MemoryBytes / (1024 * 1024), AllocMemory: allocation.MemoryBytes / (1024 * 1024),
 			Port: uint64(detail.Port), Reason: detail.StateReason, ReasonUID: detail.StateReasonUid,
-			TelemetryExpected: detail.HasRegistered,
+			TelemetryExpected: detail.HasRegistered && detail.Responding,
 		}
 		gresIssue := subtractCleanupGRES(allocation.Gres, detail.CleanupResources.Gres)
 		n.Gres, n.GresUsed, n.GresIssue = projectGRES(detail.ResTotal.Gres, allocation.Gres, detail.GresOrder)

@@ -21,6 +21,8 @@
 #include "CtldPublicDefs.h"
 // Precompiled header comes first!
 
+#include <thread>
+
 #include "Node/NodeDefs.h"
 #include "crane/AtomicHashMap.h"
 #include "crane/Lock.h"
@@ -68,9 +70,10 @@ class CranedMetaContainer final {
                                      CranedMetaAtomicMap::CombinedLock>;
 
   CranedMetaContainer() = default;
-  ~CranedMetaContainer() = default;
+  ~CranedMetaContainer();
 
   void InitFromConfig(const Config& config);
+  void ShutdownNodeStatePersistence();
 
   void AddDedicatedResource(const CranedId& node_id,
                             const DedicatedResourceInNode& resource);
@@ -258,6 +261,14 @@ class CranedMetaContainer final {
   bool SaveNodeState_(const crane::grpc::NodeStateSnapshot& snapshot,
                       bool* dir_synced = nullptr);
   void RestoreNodeState_();
+  void StartNodeStateFlushThread_();
+  void NodeStateFlushLoop_();
+  void RebuildRuntimeStateIndexLocked_()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_node_state_mtx_);
+  void CommitPersistedNodesLocked_(
+      crane::grpc::NodeStateSnapshot&& snapshot, uint64_t base_version,
+      bool dir_synced, const HashSet<CranedId>* erased_runtime_ids = nullptr)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_node_state_mtx_);
   // Updates the in-memory persisted runtime state for a single node.
   // Acquires m_node_state_mtx_ as a strict leaf lock (no disk I/O).
   bool SyncNodeRuntimeState_(const CranedMeta& node);
@@ -271,8 +282,12 @@ class CranedMetaContainer final {
   absl::Mutex m_node_state_mtx_;
   crane::grpc::NodeStateSnapshot m_node_state_
       ABSL_GUARDED_BY(m_node_state_mtx_);
+  HashMap<std::string, int> m_runtime_state_index_
+      ABSL_GUARDED_BY(m_node_state_mtx_);
   uint64_t m_node_state_version_ ABSL_GUARDED_BY(m_node_state_mtx_){0};
   uint64_t m_node_state_flushed_version_ ABSL_GUARDED_BY(m_node_state_mtx_){0};
+  bool m_node_state_flush_stop_ ABSL_GUARDED_BY(m_node_state_mtx_){false};
+  std::thread m_node_state_flush_thread_;
 
  private:  // Helper functions
   // Whether node_hostname is already the NodeName or NodeHostname of a node

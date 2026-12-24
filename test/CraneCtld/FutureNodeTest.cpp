@@ -5,8 +5,11 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "CtldPublicDefs.h"
@@ -376,6 +379,14 @@ TEST_F(FutureNodeTest, PowerStateAndAutoDrainSurviveRestart) {
   EXPECT_FALSE(node.has_outage());
   EXPECT_EQ(node.power_state(), crane::grpc::CRANE_POWER_POWEREDOFF);
 
+  // Reconnecting after restart must reconcile persisted POWEREDOFF back to
+  // IDLE so a subsequent unexpected disconnect records an outage.
+  g_meta_container->CranedUp("s1", {});
+  const auto reconnected = ReadNode("s1");
+  EXPECT_EQ(reconnected.power_state(), crane::grpc::CRANE_POWER_IDLE);
+  g_meta_container->CranedDown("s1");
+  EXPECT_TRUE(ReadNode("s1").has_outage());
+
   // Fault drain on an already-down node also persists across restarts.
   ASSERT_TRUE(Match("worker01", "10.0.1.1"));
   ASSERT_TRUE(g_meta_container->DrainNodeForFault(
@@ -425,31 +436,97 @@ TEST_F(FutureNodeTest, ResetAndRemovedNodesClearPersistedRuntimeState) {
   EXPECT_FALSE(std::filesystem::exists(state_file));
 }
 
-TEST_F(FutureNodeTest, DirtySnapshotRetriesPersistenceOnIdempotentUpdate) {
+TEST_F(FutureNodeTest, StaleReportsAfterFutureResetDoNotPolluteRebind) {
+  ASSERT_EQ(Match("worker01", "10.0.1.1"), "f1");
+  g_meta_container->CranedUp("f1", {});
+  ASSERT_TRUE(g_meta_container->UpdateNodePowerState(
+      "f1", crane::grpc::CRANE_POWER_POWEREDOFF));
+  g_meta_container->CranedDown("f1");
+
+  ASSERT_EQ(ResetToFuture({"f1"}).modified_nodes_size(), 1);
+
+  // Late power-state or fault-drain reports for an unmapped FUTURE node must
+  // be rejected and must not pollute a subsequent binding.
+  EXPECT_FALSE(g_meta_container->UpdateNodePowerState(
+      "f1", crane::grpc::CRANE_POWER_POWEREDOFF));
+  EXPECT_FALSE(g_meta_container->DrainNodeForFault("f1", "late fault"));
+  EXPECT_FALSE(g_meta_container->UpdateNodePowerState(
+      "s1", static_cast<crane::grpc::CranedPowerState>(999)));
+
+  ASSERT_EQ(Match("worker02", "10.0.1.2"), "f1");
+  RestartCtld();
+  const auto rebound = ReadNode("f1");
+  EXPECT_EQ(rebound.node_hostname(), "worker02");
+  EXPECT_EQ(rebound.control_state(), crane::grpc::CRANE_NONE);
+  EXPECT_TRUE(rebound.state_reason().empty());
+  EXPECT_EQ(rebound.power_state(), crane::grpc::CRANE_POWER_IDLE);
+  EXPECT_FALSE(rebound.has_outage());
+}
+
+TEST_F(FutureNodeTest, DirtySnapshotReportsCallerErrorAndRecoversInBackground) {
   g_meta_container->CranedUp("s1", {});
-  const auto state_file = g_config.CraneCtldDbPath.string() + ".nodes";
+  const std::filesystem::path state_file =
+      g_config.CraneCtldDbPath.string() + ".nodes";
+  const std::filesystem::path blocking_tmp = state_file.string() + ".tmp";
+
+  // Wait for the async flush triggered by CranedUp to complete before
+  // injecting a storage fault on .nodes.tmp.
+  for (int i = 0; i < 40 && !std::filesystem::exists(state_file); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
   ASSERT_TRUE(std::filesystem::exists(state_file));
 
-  // Inject a transient storage failure by pointing CraneCtldDbPath into a
-  // nonexistent parent directory so SaveNodeState_ fails while in-memory drain
-  // isolation still succeeds.
-  const auto saved_db_path = g_config.CraneCtldDbPath;
-  g_config.CraneCtldDbPath = db_dir_ / "missing_dir" / "cranectld.db";
-  ASSERT_TRUE(
+  // Inject a transient storage failure by creating a directory at .nodes.tmp
+  // so open(O_WRONLY|O_CREAT|O_TRUNC) fails with EISDIR even as root.
+  std::filesystem::create_directory(blocking_tmp);
+  EXPECT_FALSE(
       g_meta_container->UpdateNodeDrainState("s1", true, "transient-disk-err"));
   EXPECT_EQ(ReadNode("s1").control_state(), crane::grpc::CRANE_DRAIN);
   EXPECT_EQ(ReadNode("s1").state_reason(), "transient-disk-err");
 
-  // Restore storage path; an identical idempotent drain call must retry
-  // flushing the dirty snapshot instead of returning early.
-  g_config.CraneCtldDbPath = saved_db_path;
-  ASSERT_TRUE(
-      g_meta_container->UpdateNodeDrainState("s1", true, "transient-disk-err"));
+  // Admin ChangeNodeState also surfaces the persistence error while keeping
+  // the in-memory drain reason updated.
+  {
+    crane::grpc::ModifyCranedStateRequest req;
+    req.set_uid(1000);
+    req.set_new_state(crane::grpc::CRANE_DRAIN);
+    req.set_reason("admin-drain-during-io-err");
+    req.add_craned_ids("s1");
+    const auto reply = g_meta_container->ChangeNodeState(req);
+    EXPECT_EQ(reply.modified_nodes_size(), 0);
+    ASSERT_EQ(reply.not_modified_nodes_size(), 1);
+    EXPECT_EQ(reply.not_modified_nodes(0), "s1");
+    EXPECT_NE(reply.not_modified_reasons(0).find("persist"), std::string::npos);
+  }
+  EXPECT_EQ(ReadNode("s1").state_reason(), "admin-drain-during-io-err");
+
+  // Remove the transient storage fault and verify the background retry loop
+  // persists the dirty snapshot without any follow-up RPC.
+  std::filesystem::remove(blocking_tmp);
+  bool persisted = false;
+  for (int i = 0; i < 40; ++i) {
+    if (std::filesystem::exists(state_file)) {
+      crane::grpc::NodeStateSnapshot snap;
+      std::ifstream ifs(state_file, std::ios::binary);
+      if (ifs && snap.ParseFromIstream(&ifs)) {
+        for (const auto& st : snap.runtime_states()) {
+          if (st.node_name() == "s1" && st.drain() &&
+              st.state_reason() == "admin-drain-during-io-err") {
+            persisted = true;
+            break;
+          }
+        }
+      }
+    }
+    if (persisted) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  ASSERT_TRUE(persisted);
 
   RestartCtld();
   const auto restored = ReadNode("s1");
   EXPECT_EQ(restored.control_state(), crane::grpc::CRANE_DRAIN);
-  EXPECT_EQ(restored.state_reason(), "transient-disk-err");
+  EXPECT_EQ(restored.state_reason(), "admin-drain-during-io-err");
   EXPECT_TRUE(restored.has_registered());
 }
 
