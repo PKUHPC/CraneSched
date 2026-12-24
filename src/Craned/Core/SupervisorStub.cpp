@@ -109,7 +109,8 @@ CraneErrCode SupervisorStub::ExecuteStep() {
   return ExecuteStepWithStatus().code;
 }
 
-ExecuteStepRpcResult SupervisorStub::ExecuteStepWithStatus() {
+ExecuteStepRpcResult SupervisorStub::ExecuteStepWithStatus(
+    std::stop_token stop) {
   ClientContext context;
   context.set_wait_for_ready(true);
   context.set_deadline(std::chrono::system_clock::now() +
@@ -117,10 +118,12 @@ ExecuteStepRpcResult SupervisorStub::ExecuteStepWithStatus() {
   crane::grpc::supervisor::StepExecutionRequest request;
   crane::grpc::supervisor::StepExecutionReply reply;
 
+  std::stop_callback cancel(stop, [&context] { context.TryCancel(); });
   auto ok = m_stub_->ExecuteStep(&context, request, &reply);
   if (!ok.ok()) {
-    CRANE_ERROR("ExecuteStep failed: reply {},{}, code: {}", ok.ok(),
-                ok.error_message(), static_cast<int>(ok.error_code()));
+    if (!stop.stop_requested())
+      CRANE_ERROR("ExecuteStep failed: reply {},{}, code: {}", ok.ok(),
+                  ok.error_message(), static_cast<int>(ok.error_code()));
     return ExecuteStepRpcResult{.code = CraneErrCode::ERR_RPC_FAILURE,
                                 .grpc_status = ok.error_code(),
                                 .error_message = ok.error_message()};
@@ -149,7 +152,7 @@ CraneExpected<EnvMap> SupervisorStub::QueryStepEnv() {
 }
 
 CraneExpected<std::tuple<job_id_t, step_id_t, pid_t, StepStatus, bool>>
-SupervisorStub::CheckStatus() {
+SupervisorStub::CheckStatus(std::stop_token stop) {
   ClientContext context;
   context.set_wait_for_ready(true);
   context.set_deadline(std::chrono::system_clock::now() +
@@ -157,6 +160,7 @@ SupervisorStub::CheckStatus() {
   crane::grpc::supervisor::CheckStatusRequest request;
   crane::grpc::supervisor::CheckStatusReply reply;
 
+  std::stop_callback cancel(stop, [&context] { context.TryCancel(); });
   auto ok = m_stub_->CheckStatus(&context, request, &reply);
   if (ok.ok() && reply.ok()) {
     return std::make_tuple(reply.job_id(), reply.step_id(),
@@ -164,7 +168,9 @@ SupervisorStub::CheckStatus() {
                            reply.termination_started());
   }
 
-  CRANE_WARN("CheckStatus failed: reply {},{}", reply.ok(), ok.error_message());
+  if (!stop.stop_requested())
+    CRANE_WARN("CheckStatus failed: reply {},{}", reply.ok(),
+               ok.error_message());
   return std::unexpected(CraneErrCode::ERR_RPC_FAILURE);
 }
 

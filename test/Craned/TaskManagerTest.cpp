@@ -660,6 +660,15 @@ TEST(StepTermination, CancelBeforeMpiRuntimeIsCreatedHasNoProcessExitCode) {
     EXPECT_EQ(result.max_exit_code,
               meta->mpi().empty() ? 0U : ExitCode::EC_TERMINATED);
   }
+
+  StepToSupv batch_spec;
+  batch_spec.set_type(crane::grpc::Batch);
+  StepInstance batch_step(batch_spec);
+  const auto normal =
+      TerminationBeforeLaunch_(batch_step, TaskFinalizeCause::NORMAL);
+  EXPECT_EQ(normal.final_status_on_termination, StepStatus::Completed);
+  EXPECT_EQ(normal.max_exit_code, 0U);
+  EXPECT_TRUE(normal.final_reason_on_termination.empty());
 }
 
 // Use the real StepInstance termination state with a controllable clock. This

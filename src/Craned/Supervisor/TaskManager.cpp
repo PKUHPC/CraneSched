@@ -143,6 +143,7 @@ bool UsesKillWait_(TaskFinalizeCause cause) {
 
 StepInstance::TerminationStatus TerminationBeforeLaunch_(
     const StepInstance& step, TaskFinalizeCause cause) {
+  if (cause == TaskFinalizeCause::NORMAL) return {0, StepStatus::Completed, {}};
   if (cause == TaskFinalizeCause::MPI_FAILURE)
     return {ExitCode::EC_MPI_ERR, StepStatus::Failed, "MPI runtime failure"};
 
@@ -4635,16 +4636,16 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
       auto& final_status = m_step_.final_termination_status;
       final_status = TerminationBeforeLaunch_(m_step_, elem.cause);
 
-      if (elem.cause != TaskFinalizeCause::NORMAL) {
-        g_craned_client->StepStatusChangeAsync(
-            StepStatus::Completing, final_status.max_exit_code,
-            final_status.final_reason_on_termination,
-            final_status.final_status_on_termination);
-      }
+      // Craned also needs a final result when Free arrives before Execute.
+      // Ordinary supervisors do not report status again during shutdown.
+      g_craned_client->StepStatusChangeAsync(
+          StepStatus::Completing, final_status.max_exit_code,
+          final_status.final_reason_on_termination,
+          final_status.final_status_on_termination);
 
-      g_task_mgr->ShutdownSupervisorAsync(
-          final_status.final_status_on_termination, final_status.max_exit_code,
-          final_status.final_reason_on_termination);
+      ShutdownSupervisorAsync(final_status.final_status_on_termination,
+                              final_status.max_exit_code,
+                              final_status.final_reason_on_termination);
       continue;
     }
 
