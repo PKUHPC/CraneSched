@@ -26,7 +26,9 @@ namespace Ctld {
 JobScheduler::~JobScheduler() = default;
 
 // CranedMetaContainer.cpp is not linked either. GetStepToD() only reads the
-// node map of the container.
+// node map of the container, and g_meta_container remains null.
+CranedMetaContainer::~CranedMetaContainer() = default;
+
 CranedMetaContainer::CranedMetaMapConstPtr
 CranedMetaContainer::GetCranedMetaMapConstPtr() {
   return craned_meta_map_.GetMapConstSharedPtr();
