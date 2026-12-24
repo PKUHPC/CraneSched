@@ -87,7 +87,7 @@ class AllocatorCgroup : public Craned::Common::CgroupInterface {
   bool SetCpuSet(const std::unordered_set<uint32_t>&) override { return true; }
   bool SetCpusetMems(const std::string&) override { return true; }
   bool SetMemoryLimitBytes(uint64_t) override { return true; }
-  bool SetMemorySwLimitBytes(uint64_t) override { return true; }
+  bool SetMemorySwLimitBytes(uint64_t, uint64_t) override { return true; }
   bool SetMemorySoftLimitBytes(uint64_t) override { return true; }
   bool SetBlockioWeight(uint64_t) override { return true; }
   bool KillAllProcesses(int) override { return true; }

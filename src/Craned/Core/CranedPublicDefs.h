@@ -98,6 +98,8 @@ struct Config {
     uint32_t SupervisorCompletionTimeoutSec{30};
     bool CgroupV2FastPath{true};
     std::string CgroupV2CleanupMode{"sync_rmdir"};
+    bool ConstrainSwapSpace{true};
+    double AllowedSwapSpace{0.0};
   };
   CranedConfig CranedConf;
   struct CranedListenConf {

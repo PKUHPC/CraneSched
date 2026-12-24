@@ -74,6 +74,53 @@ TEST_F(CranedCompletionConfigTest, RejectsInvalidKillWaitWithFieldName) {
   }
 }
 
+TEST_F(CranedCompletionConfigTest, SwapPolicyDefaultsAndAcceptsBoundaries) {
+  ParseCranedConfig(YAML::Load("{}"));
+  EXPECT_TRUE(g_config.CranedConf.ConstrainSwapSpace);
+  EXPECT_DOUBLE_EQ(g_config.CranedConf.AllowedSwapSpace, 0.0);
+
+  ParseCranedConfig(YAML::Load(
+      "Craned: {ConstrainSwapSpace: false, AllowedSwapSpace: 25.5}"));
+  EXPECT_FALSE(g_config.CranedConf.ConstrainSwapSpace);
+  EXPECT_DOUBLE_EQ(g_config.CranedConf.AllowedSwapSpace, 25.5);
+
+  for (const char* pct : {"0", "50", "100"}) {
+    ParseCranedConfig(
+        YAML::Load(std::string("Craned: {AllowedSwapSpace: ") + pct + "}"));
+    EXPECT_TRUE(g_config.CranedConf.ConstrainSwapSpace);
+    EXPECT_DOUBLE_EQ(g_config.CranedConf.AllowedSwapSpace, std::stod(pct));
+  }
+}
+
+TEST_F(CranedCompletionConfigTest, RejectsInvalidSwapPolicyWithFieldName) {
+  for (const char* value :
+       {"invalid", "123", "[true]", "null", "\"\"", "{a: 1}"}) {
+    SCOPED_TRACE(value);
+    EXPECT_EXIT(
+        {
+          spdlog::set_default_logger(
+              spdlog::stderr_color_mt("constrain-swap-test"));
+          ParseCranedConfig(YAML::Load(
+              std::string("Craned: {ConstrainSwapSpace: ") + value + "}"));
+        },
+        ::testing::ExitedWithCode(1),
+        "Craned[.]ConstrainSwapSpace must be a boolean");
+  }
+  for (const char* value : {"-1", "100.1", ".nan", ".inf", "-.inf", "invalid",
+                            "[0]", "null", "\"\"", "{a: 1}"}) {
+    SCOPED_TRACE(value);
+    EXPECT_EXIT(
+        {
+          spdlog::set_default_logger(
+              spdlog::stderr_color_mt("allowed-swap-test"));
+          ParseCranedConfig(YAML::Load(
+              std::string("Craned: {AllowedSwapSpace: ") + value + "}"));
+        },
+        ::testing::ExitedWithCode(1),
+        "Craned[.]AllowedSwapSpace must be a number between 0 and 100");
+  }
+}
+
 TEST(CranedStartupTest,
      RelativeLogPathSurvivesDirectorySetupAndWorkingDirectoryChange) {
   std::string pattern = "/tmp/crane-log-startup-XXXXXX";

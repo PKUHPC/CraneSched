@@ -238,6 +238,8 @@ Craned:
   CraneCtldTimeout: 5     # Timeout for cranectld connection
   KillWait: 30
   SupervisorCompletionTimeout: 30
+  ConstrainSwapSpace: true
+  AllowedSwapSpace: 0
 ```
 
 <a id="killwait"></a>
@@ -274,6 +276,17 @@ Supervisor before sending `SIGKILL`. Use a positive integer in seconds (default
 `30`). Craned preserves any reported step result and reports failure if the
 result is missing. With `RunInJob`, allow enough time for the Job Epilog.
 Restart Craned after changing this setting.
+
+`Craned.ConstrainSwapSpace` (boolean, default `true`) controls whether job and
+step cgroups constrain swap space via `memory.swap.max` on cgroup v2 or
+`memory.memsw.limit_in_bytes` on cgroup v1. When `false`, swap is left
+unconstrained. `Craned.AllowedSwapSpace` (number in `0`–`100`, default `0`) sets
+the swap allowance as a percentage of the allocated RAM limit when
+`ConstrainSwapSpace` is `true` (`0` disallows swap beyond the RAM limit,
+matching cgroup v1 `memory.memsw.limit_in_bytes == memory.limit_in_bytes`).
+Restart Craned after changing either setting. The updated policy applies only
+to newly created cgroups and newly started supervisors; existing running jobs
+retain their previous swap limits until they finish.
 
 ## Advanced Options
 

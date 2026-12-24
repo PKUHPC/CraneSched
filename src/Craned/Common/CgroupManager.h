@@ -300,6 +300,18 @@ enum class CgroupV2CleanupMode : uint8_t {
   ASYNC_RMDIR,
 };
 
+struct CgroupSwapPolicy {
+  bool constrain_swap_space{true};
+  double allowed_swap_space_percent{0.0};
+};
+
+// Computes the effective swap allowance in bytes (beyond memory_bytes) for a
+// cgroup. Returns std::nullopt when swap should remain unconstrained or when
+// memory_bytes is 0.
+std::optional<uint64_t> ComputeCgroupSwapLimitBytes(
+    uint64_t memory_bytes, uint64_t memory_sw_bytes,
+    const CgroupSwapPolicy& policy);
+
 class CgroupV2FsBackend;
 
 class Cgroup {
@@ -351,7 +363,11 @@ class CgroupInterface {
   virtual bool SetCpuSet(const std::unordered_set<uint32_t>& cpu_set) = 0;
   virtual bool SetCpusetMems(const std::string& mems) = 0;
   virtual bool SetMemoryLimitBytes(uint64_t memory_bytes) = 0;
-  virtual bool SetMemorySwLimitBytes(uint64_t mem_bytes) = 0;
+  // Sets the swap limit for a cgroup whose RAM limit is memory_bytes.
+  // Cgroup v1 writes memory.memsw.limit_in_bytes = memory_bytes + swap_bytes.
+  // Cgroup v2 writes memory.swap.max = swap_bytes.
+  virtual bool SetMemorySwLimitBytes(uint64_t memory_bytes,
+                                     uint64_t swap_bytes) = 0;
   virtual bool SetMemorySoftLimitBytes(uint64_t memory_bytes) = 0;
   virtual bool SetBlockioWeight(uint64_t weight) = 0;
   virtual bool SetDeviceAccess(const std::unordered_set<SlotId>& devices,
@@ -387,7 +403,8 @@ class CgroupV1 : public CgroupInterface {
   bool SetCpuSet(const std::unordered_set<uint32_t>& cpu_set) override;
   bool SetCpusetMems(const std::string& mems) override;
   bool SetMemoryLimitBytes(uint64_t memory_bytes) override;
-  bool SetMemorySwLimitBytes(uint64_t mem_bytes) override;
+  bool SetMemorySwLimitBytes(uint64_t memory_bytes,
+                             uint64_t swap_bytes) override;
   bool SetMemorySoftLimitBytes(uint64_t memory_bytes) override;
   bool SetBlockioWeight(uint64_t weight) override;
 
@@ -412,7 +429,8 @@ class CgroupV2 : public CgroupInterface {
   bool SetCpuSet(const std::unordered_set<uint32_t>& cpu_set) override;
   bool SetCpusetMems(const std::string& mems) override;
   bool SetMemoryLimitBytes(uint64_t memory_bytes) override;
-  bool SetMemorySwLimitBytes(uint64_t mem_bytes) override;
+  bool SetMemorySwLimitBytes(uint64_t memory_bytes,
+                             uint64_t swap_bytes) override;
   bool SetMemorySoftLimitBytes(uint64_t memory_bytes) override;
   bool SetBlockioWeight(uint64_t weight) override;
 
@@ -570,6 +588,8 @@ class CgroupManager {
   static void ConfigureCgroupOpConcurrency(uint32_t concurrency);
   static void ConfigureCgroupV2FastPath(bool enabled);
   static void ConfigureCgroupV2CleanupMode(std::string_view mode);
+  static void ConfigureSwapPolicy(const CgroupSwapPolicy& policy);
+  static CgroupSwapPolicy SwapPolicy() { return m_swap_policy_; }
   static void ShutdownCgroupV2FastPath();
   static sem_t* CgroupOpSemaphore();
 
@@ -701,6 +721,7 @@ class CgroupManager {
   inline static bool m_cgroup_v2_fast_path_enabled_{true};
   inline static CgroupV2CleanupMode m_cgroup_v2_cleanup_mode_{
       CgroupV2CleanupMode::SYNC_RMDIR};
+  inline static CgroupSwapPolicy m_swap_policy_{};
   inline static std::shared_ptr<CgroupV2FsBackend> m_v2_fs_backend_;
 
   // Overflow pool — modified only from event loop (single-threaded).

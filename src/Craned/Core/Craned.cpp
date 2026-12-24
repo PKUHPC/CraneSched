@@ -26,6 +26,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <array>
+#include <cmath>
 #include <cxxopts.hpp>
 #include <limits>
 
@@ -333,6 +334,37 @@ void ParseCranedConfig(const YAML::Node& config) {
         YamlValueOr<bool>(craned_config["CgroupV2FastPath"], true);
     conf.CgroupV2CleanupMode = YamlValueOr<std::string>(
         craned_config["CgroupV2CleanupMode"], "sync_rmdir");
+    if (const auto constrain_swap = craned_config["ConstrainSwapSpace"]) {
+      if (!constrain_swap.IsScalar()) {
+        CRANE_ERROR("Craned.ConstrainSwapSpace must be a boolean.");
+        std::exit(1);
+      }
+      try {
+        conf.ConstrainSwapSpace = constrain_swap.as<bool>();
+      } catch (const YAML::Exception&) {
+        CRANE_ERROR("Craned.ConstrainSwapSpace must be a boolean.");
+        std::exit(1);
+      }
+    }
+    if (const auto allowed_swap = craned_config["AllowedSwapSpace"]) {
+      double percent = -1.0;
+      try {
+        if (!allowed_swap.IsScalar()) {
+          throw YAML::BadConversion(allowed_swap.Mark());
+        }
+        percent = allowed_swap.as<double>();
+      } catch (const YAML::Exception&) {
+        CRANE_ERROR(
+            "Craned.AllowedSwapSpace must be a number between 0 and 100.");
+        std::exit(1);
+      }
+      if (!std::isfinite(percent) || percent < 0.0 || percent > 100.0) {
+        CRANE_ERROR(
+            "Craned.AllowedSwapSpace must be a number between 0 and 100.");
+        std::exit(1);
+      }
+      conf.AllowedSwapSpace = percent;
+    }
   }
   g_config.CranedConf = std::move(conf);
 }
@@ -1631,6 +1663,10 @@ void GlobalVariableInit() {
       g_config.CranedConf.CgroupV2FastPath);
   CgroupManager::ConfigureCgroupV2CleanupMode(
       g_config.CranedConf.CgroupV2CleanupMode);
+  CgroupManager::ConfigureSwapPolicy({
+      .constrain_swap_space = g_config.CranedConf.ConstrainSwapSpace,
+      .allowed_swap_space_percent = g_config.CranedConf.AllowedSwapSpace,
+  });
   CgroupManager::Init(StrToLogLevel(g_config.CranedDebugLevel).value());
   CgroupManager::ConfigureCgroupOpConcurrency(
       g_config.CranedConf.CgroupOpConcurrency);
