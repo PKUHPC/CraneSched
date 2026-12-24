@@ -2314,8 +2314,7 @@ bool JobInCtld::ShouldRequeue() const {
        exit_code == ExitCode::EC_CGROUP_ERR))
     return true;
 
-  return requeue_if_failed && status != crane::grpc::Completed &&
-         status != crane::grpc::Cancelled;
+  return false;
 }
 
 void JobInCtld::ResetForRequeue() {

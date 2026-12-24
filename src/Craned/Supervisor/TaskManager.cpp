@@ -440,7 +440,10 @@ CraneErrCode StepInstance::Prepare() {
     if (!IsDaemon() && !m_step_to_supv_.interactive_meta().mpi().empty()) {
       auto runtime =
           mpi::CreateRuntime(m_step_to_supv_.interactive_meta().mpi());
-      if (!runtime) return CraneErrCode::ERR_INVALID_PARAM;
+      if (!runtime) {
+        mpi_init_failed = true;
+        return CraneErrCode::ERR_INVALID_PARAM;
+      }
       mpi::Config mpi_config{
           .UseTls = g_config.CforedListenConf.TlsConfig.Enabled,
           .TlsCerts = g_config.CforedListenConf.TlsConfig.TlsCerts,

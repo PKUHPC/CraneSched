@@ -8,13 +8,21 @@ Vendor selectors and SDK library paths remain part of the user's environment.
 
 | Path | Responsibility |
 | --- | --- |
-| `Runtime.*` | Runtime selection, task channel ownership and replacement of inherited protocol identity |
+| `Runtime.*`, `PmixPluginLoader.*`, `PmixPluginApi.h` | Runtime selection, on-demand `dlopen` loading of `libcrane_mpi_pmix.so`, task channel ownership and replacement of inherited protocol identity |
 | `StepControlClient.*`, `EndpointRendezvous.*` | Protocol-independent endpoint exchange and step termination |
 | `PMI/Codec.*` | Shared PMI-1 and PMI-2 wire framing, parsing and integer helpers |
 | `PMI/Server.*`, `PMI/ServerProtocol.cpp`, `PMI/ServerCollective.cpp` | PMI runtime adapter, local channels, step topology, PMI-1/2 dispatch, KVS visibility, distributed fences and Ring scans |
 | `PMI/Client/` | Native C++ `libpmi` / `libpmi2` clients, public C headers and shared FD transport |
-| `Pmix/Server.*`, `Pmix/Namespace.cpp`, `Pmix/ModexManager.*` | PMIx runtime adapter, lifecycle, namespace metadata, host operations and direct-modex completion |
+| `Pmix/Plugin.cpp`, `Pmix/Server.*`, `Pmix/Namespace.cpp`, `Pmix/ModexManager.*` | Dynamically loaded PMIx plugin (`libcrane_mpi_pmix.so`), runtime adapter, lifecycle, namespace metadata, host operations and direct-modex completion |
 | `Pmix/Collective/`, `Pmix/Transport/` | Collective state and gRPC/UCX transport |
+
+The PMIx backend is built as a dynamically loaded plugin (`libcrane_mpi_pmix.so`,
+installed under `${libdir}/crane/mpi`) so `csupervisor` has no `DT_NEEDED`
+dependency on `libpmix.so` or `libucp.so`. Only steps requesting `--mpi=pmix`
+`dlopen` the plugin, keeping non-MPI and `--mpi=pmi2` steps isolated from
+shared-filesystem stalls on PMIx runtime libraries. Set `CRANE_PMIX_PLUGIN_PATH`
+in the `craned` service environment only when overriding the default plugin
+location.
 
 The PMI codecs have one implementation shared by the server and client. The
 installed `libpmi.so.0` and `libpmi2.so.0` ABIs and `crane/pmi1/pmi.h` /
