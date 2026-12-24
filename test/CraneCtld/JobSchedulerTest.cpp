@@ -1171,6 +1171,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
                                         ? ExitCode::EC_REACHED_DEADLINE
                                         : ExitCode::EC_TERMINATED;
     if (status == crane::grpc::Deadline) {
+      parent->deadline_time = absl::Now() - absl::Seconds(1);
       scheduler.m_job_deadline_timer_queue_.enqueue(parent_id);
       scheduler.CancelDeadlineJobCb_();
     } else {
@@ -1250,6 +1251,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
                                          std::move(other_child));
 
     AddParentDependents(parent);
+    parent->deadline_time = absl::Now() - absl::Seconds(1);
     scheduler.m_job_deadline_timer_queue_.enqueue(parent->JobId());
     scheduler.CancelDeadlineJobCb_();
     scheduler.CleanCancelJobQueueCb_();
@@ -2750,6 +2752,10 @@ class PendingDeadlineTest : public ::testing::Test {
     g_job_scheduler->uvw_deadline_loop = uvw::loop::create();
     g_job_scheduler->m_job_deadline_timer_async_handle_ =
         g_job_scheduler->uvw_deadline_loop->resource<uvw::async_handle>();
+    g_job_scheduler->m_job_deadline_timer_create_async_handle_ =
+        g_job_scheduler->uvw_deadline_loop->resource<uvw::async_handle>();
+    g_job_scheduler->m_cancel_job_async_handle_ =
+        g_job_scheduler->uvw_deadline_loop->resource<uvw::async_handle>();
   }
 
   void TearDown() override {
@@ -2764,6 +2770,12 @@ class PendingDeadlineTest : public ::testing::Test {
       }
       if (g_job_scheduler->m_job_deadline_timer_async_handle_) {
         g_job_scheduler->m_job_deadline_timer_async_handle_->close();
+      }
+      if (g_job_scheduler->m_job_deadline_timer_create_async_handle_) {
+        g_job_scheduler->m_job_deadline_timer_create_async_handle_->close();
+      }
+      if (g_job_scheduler->m_cancel_job_async_handle_) {
+        g_job_scheduler->m_cancel_job_async_handle_->close();
       }
       if (g_job_scheduler->uvw_deadline_loop) {
         g_job_scheduler->uvw_deadline_loop->run();
@@ -2916,6 +2928,199 @@ class PendingDeadlineTest : public ::testing::Test {
     }
   }
 
+  static JobInCtld* InstallPendingArrayParent(
+      job_id_t job_id, std::optional<absl::Time> deadline_time) {
+    auto parent = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld submission;
+    submission.set_uid(1001);
+    submission.set_type(crane::grpc::Batch);
+    submission.set_account("acct1");
+    submission.set_qos("normal");
+    submission.set_partition_name("batch");
+    submission.mutable_time_limit()->set_seconds(60);
+    submission.mutable_array_spec()->set_start(1);
+    submission.mutable_array_spec()->set_end(2);
+    submission.mutable_array_spec()->set_max_concurrent(1);
+    if (deadline_time) {
+      submission.mutable_deadline_time()->set_seconds(
+          absl::ToUnixSeconds(*deadline_time));
+    }
+    parent->SetFieldsByJobToCtld(submission);
+    parent->SetJobId(job_id);
+    parent->SetUsername("u1");
+    parent->account = "acct1";
+    parent->account_chain = {"acct1", "root"};
+    parent->qos = "normal";
+    parent->partition_id = "batch";
+    parent->SetStatus(crane::grpc::Pending);
+
+    auto* raw = parent.get();
+    absl::MutexLock lock(&g_job_scheduler->m_pending_job_map_mtx_);
+    g_job_scheduler->m_array_manager_->RegisterParent(raw);
+    g_job_scheduler->m_pending_job_map_.emplace(job_id, std::move(parent));
+    return raw;
+  }
+
+  void ExerciseCancelDeadlineJobCbSkipsNonExpiredJobs() {
+    auto& scheduler = *g_job_scheduler;
+    const absl::Time now =
+        absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+    const int64_t expired_sec = absl::ToUnixSeconds(now - absl::Seconds(10));
+    const int64_t future_sec = absl::ToUnixSeconds(now + absl::Seconds(3600));
+
+    InstallPendingJob(301, now - absl::Seconds(10));
+    InstallPendingJob(302, now + absl::Seconds(3600));
+    InstallPendingJob(303, std::nullopt);
+    InstallPendingArrayParent(304, now + absl::Seconds(3600));
+    InstallPendingArrayParent(305, now - absl::Seconds(10));
+
+    // Simulate an obsolete expired entry for job 302 followed by its extended
+    // replacement in the timer creation batch, plus expired and cleared jobs.
+    const std::vector<JobScheduler::DeadlineTimerQueueElem> batch{
+        {301, expired_sec}, {302, expired_sec}, {302, future_sec},
+        {303, expired_sec}, {304, expired_sec}, {305, expired_sec},
+    };
+    scheduler.m_job_deadline_timer_create_queue_.enqueue_bulk(batch.data(),
+                                                              batch.size());
+    scheduler.CreateDeadlineTimerCb_();
+
+    // Job 302's replacement timer must remain installed after draining the
+    // batch.
+    ASSERT_TRUE(scheduler.m_deadline_timer_map_.contains(302));
+
+    scheduler.CancelDeadlineJobCb_();
+
+    {
+      absl::MutexLock lock(&scheduler.m_pending_job_map_mtx_);
+      EXPECT_FALSE(scheduler.m_pending_job_map_.contains(301));
+      EXPECT_TRUE(scheduler.m_pending_job_map_.contains(302));
+      EXPECT_TRUE(scheduler.m_pending_job_map_.contains(303));
+      EXPECT_TRUE(scheduler.m_pending_job_map_.contains(304));
+      EXPECT_TRUE(scheduler.m_pending_job_map_.contains(305));
+    }
+
+    std::vector<job_id_t> cancelled_pending_ids;
+    std::vector<job_id_t> cancelled_parent_ids;
+    JobScheduler::CancelJobQueueElem queued{
+        JobScheduler::CancelArrayParentQueueElem{}};
+    while (scheduler.m_cancel_job_queue_.try_dequeue(queued)) {
+      if (auto* pending =
+              std::get_if<JobScheduler::CancelPendingJobQueueElem>(&queued)) {
+        ASSERT_NE(pending->job, nullptr);
+        EXPECT_EQ(pending->finish_status, crane::grpc::JobStatus::Deadline);
+        cancelled_pending_ids.push_back(pending->job->JobId());
+      } else if (auto* parent =
+                     std::get_if<JobScheduler::CancelArrayParentQueueElem>(
+                         &queued)) {
+        EXPECT_FALSE(parent->terminate_running_children);
+        cancelled_parent_ids.push_back(parent->parent_job_id);
+      }
+    }
+    EXPECT_EQ(cancelled_pending_ids, (std::vector<job_id_t>{301}));
+    EXPECT_EQ(cancelled_parent_ids, (std::vector<job_id_t>{305}));
+  }
+
+  void ExerciseResetAndRequeueJobsInsertsPendingJobBeforePublishingTimer() {
+    class OrderingStore : public RocksDbEmbeddedStore {
+     public:
+      std::function<void()> on_update_if_exists;
+
+      bool UpdateRuntimeAttrOfJobIfExists(
+          txn_id_t txn, db_id_t id,
+          const crane::grpc::RuntimeAttrOfJob& attr) override {
+        if (auto cb = std::exchange(on_update_if_exists, nullptr)) cb();
+        return RocksDbEmbeddedStore::UpdateRuntimeAttrOfJobIfExists(txn, id,
+                                                                    attr);
+      }
+    };
+
+    char path[] = "/tmp/crane-pending-deadline-requeue-XXXXXX";
+    ASSERT_NE(::mkdtemp(path), nullptr);
+    const std::filesystem::path db_dir(path);
+    auto saved_db = std::move(g_embedded_db_client);
+    struct ScopedCleanup {
+      std::unique_ptr<EmbeddedDbClient>& saved;
+      std::filesystem::path dir;
+      ~ScopedCleanup() {
+        g_embedded_db_client = std::move(saved);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+      }
+    } cleanup{saved_db, db_dir};
+
+    auto store = std::make_unique<OrderingStore>();
+    auto* store_ptr = store.get();
+    ASSERT_TRUE(store->Init((db_dir / "jobs").string()));
+    g_embedded_db_client = std::move(store);
+
+    auto& scheduler = *g_job_scheduler;
+    const absl::Time expired =
+        absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()) - 10);
+
+    auto job = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld submission;
+    submission.set_uid(1001);
+    submission.set_type(crane::grpc::Batch);
+    submission.set_account("acct1");
+    submission.set_qos("normal");
+    submission.set_partition_name("batch");
+    submission.set_reservation("deleted-resv");
+    submission.mutable_time_limit()->set_seconds(60);
+    submission.mutable_deadline_time()->set_seconds(
+        absl::ToUnixSeconds(expired));
+    job->SetFieldsByJobToCtld(submission);
+    job->SetUsername("u1");
+    job->account = "acct1";
+    job->account_chain = {"acct1", "root"};
+    job->qos = "normal";
+    job->partition_id = "batch";
+    job->SetStatus(crane::grpc::Failed);
+    ASSERT_TRUE(
+        g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+    const job_id_t job_id = job->JobId();
+
+    bool observed_before_emplace = false;
+    bool timer_queued_before_emplace = true;
+    store_ptr->on_update_if_exists = [&]() {
+      observed_before_emplace = true;
+      JobScheduler::DeadlineTimerQueueElem elem;
+      timer_queued_before_emplace =
+          scheduler.m_job_deadline_timer_create_queue_.try_dequeue(elem);
+    };
+
+    std::vector<std::unique_ptr<JobInCtld>> jobs;
+    jobs.emplace_back(std::move(job));
+    auto final_parents = scheduler.ResetAndRequeueJobs_(jobs);
+    EXPECT_TRUE(final_parents.empty());
+    EXPECT_TRUE(observed_before_emplace);
+    EXPECT_FALSE(timer_queued_before_emplace);
+
+    {
+      absl::MutexLock lock(&scheduler.m_pending_job_map_mtx_);
+      ASSERT_TRUE(scheduler.m_pending_job_map_.contains(job_id));
+    }
+
+    // Driving the deadline pipeline immediately after requeue must cancel the
+    // expired job rather than stranding it in Pending.
+    scheduler.CreateDeadlineTimerCb_();
+    scheduler.CancelDeadlineJobCb_();
+
+    {
+      absl::MutexLock lock(&scheduler.m_pending_job_map_mtx_);
+      EXPECT_FALSE(scheduler.m_pending_job_map_.contains(job_id));
+    }
+
+    JobScheduler::CancelJobQueueElem queued{
+        JobScheduler::CancelArrayParentQueueElem{}};
+    ASSERT_TRUE(scheduler.m_cancel_job_queue_.try_dequeue(queued));
+    auto* cancelled =
+        std::get_if<JobScheduler::CancelPendingJobQueueElem>(&queued);
+    ASSERT_NE(cancelled, nullptr);
+    ASSERT_NE(cancelled->job, nullptr);
+    EXPECT_EQ(cancelled->job->JobId(), job_id);
+    EXPECT_EQ(cancelled->finish_status, crane::grpc::JobStatus::Deadline);
+  }
+
   Config saved_config_;
   std::unique_ptr<LicenseManager> saved_licenses_;
 };
@@ -2927,5 +3132,14 @@ TEST_F(PendingDeadlineTest, CreateDeadlineTimerCbContinuesPastExpiredEntries) {
 TEST_F(PendingDeadlineTest,
        ExpiredPendingJobsAreSkippedBeforeNodeSelectAndAllocation) {
   ExerciseExpiredPendingJobsAreSkippedBeforeNodeSelectAndAllocation();
+}
+
+TEST_F(PendingDeadlineTest, CancelDeadlineJobCbSkipsNonExpiredJobs) {
+  ExerciseCancelDeadlineJobCbSkipsNonExpiredJobs();
+}
+
+TEST_F(PendingDeadlineTest,
+       ResetAndRequeueJobsInsertsPendingJobBeforePublishingTimer) {
+  ExerciseResetAndRequeueJobsInsertsPendingJobBeforePublishingTimer();
 }
 }  // namespace Ctld

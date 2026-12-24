@@ -2826,25 +2826,30 @@ void JobScheduler::DelDeadlineTimerCb_() {
 
 void JobScheduler::CancelDeadlineJobCb_() {
   job_id_t job_id;
+  bool cancelled_any = false;
   m_pending_job_map_mtx_.Lock();
   while (m_job_deadline_timer_queue_.try_dequeue(job_id)) {
+    auto pd_it = m_pending_job_map_.find(job_id);
+    if (pd_it == m_pending_job_map_.end()) continue;
+    if (!IsPendingJobDeadlineExpired(*pd_it->second, absl::Now())) continue;
+
     if (m_array_manager_->IsRegisteredParent(job_id)) {
       CancelArrayParentNoLock_(job_id, crane::grpc::Deadline,
                                ExitCode::EC_REACHED_DEADLINE, false);
+      cancelled_any = true;
       continue;
     }
 
-    auto pd_it = m_pending_job_map_.find(job_id);
-    if (pd_it != m_pending_job_map_.end()) {
-      auto& job = pd_it->second;
-      m_cancel_job_queue_.enqueue(CancelPendingJobQueueElem{
-          .job = std::move(job),
-          .finish_status = crane::grpc::JobStatus::Deadline});
-      m_pending_job_map_.erase(pd_it);
-    }
+    auto& job = pd_it->second;
+    m_cancel_job_queue_.enqueue(CancelPendingJobQueueElem{
+        .job = std::move(job),
+        .finish_status = crane::grpc::JobStatus::Deadline});
+    m_pending_job_map_.erase(pd_it);
+    cancelled_any = true;
   }
   m_pending_job_map_mtx_.Unlock();
-  m_cancel_job_async_handle_->send();
+  if (cancelled_any && m_cancel_job_async_handle_)
+    m_cancel_job_async_handle_->send();
 }
 
 std::future<CraneErrCode> JobScheduler::HoldReleaseJobAsync(job_id_t job_id,
@@ -9204,47 +9209,50 @@ JobScheduler::ResetAndRequeueJobs_(
 
   if (!requeued.empty()) {
     std::vector<DeadlineTimerQueueElem> deadline_timer_vec;
-    for (auto& job : requeued) {
-      if (job->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec))
-        deadline_timer_vec.emplace_back(
-            job->JobId(), absl::ToUnixSeconds(job->deadline_time));
-    }
-    if (!deadline_timer_vec.empty()) {
-      m_job_deadline_timer_create_queue_.enqueue_bulk(
-          deadline_timer_vec.data(), deadline_timer_vec.size());
-      m_job_deadline_timer_create_async_handle_->send();
-    }
-
-    LockGuard pending_guard(&m_pending_job_map_mtx_);
-    for (auto& job : requeued) {
-      if (auto rq_it = m_requeuing_jobs_.find(job->JobId());
-          rq_it != m_requeuing_jobs_.end()) {
-        if (rq_it->second.committed_extra_attr.has_value()) {
-          job->extra_attr = *rq_it->second.committed_extra_attr;
-          job->MutableJobToCtld()->set_extra_attr(
-              *rq_it->second.committed_extra_attr);
+    {
+      LockGuard pending_guard(&m_pending_job_map_mtx_);
+      for (auto& job : requeued) {
+        if (auto rq_it = m_requeuing_jobs_.find(job->JobId());
+            rq_it != m_requeuing_jobs_.end()) {
+          if (rq_it->second.committed_extra_attr.has_value()) {
+            job->extra_attr = *rq_it->second.committed_extra_attr;
+            job->MutableJobToCtld()->set_extra_attr(
+                *rq_it->second.committed_extra_attr);
+          }
+          m_requeuing_jobs_.erase(rq_it);
         }
-        m_requeuing_jobs_.erase(rq_it);
-      }
-      if (!job->reservation.empty()) {
-        bool reservation_deleted;
-        {
-          auto resv = g_meta_container->GetResvMetaPtr(job->reservation);
-          reservation_deleted =
-              !resv || resv->creation_order != job->ReservationCreationOrder();
-        }
-        if (reservation_deleted) {
-          job->HoldForDeletedReservation();
-          if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-                  0, job->JobDbId(), job->RuntimeAttr())) {
-            CRANE_ERROR(
-                "Failed to persist reservation deletion hold for requeued job "
-                "#{}",
-                job->JobId());
+        if (!job->reservation.empty()) {
+          bool reservation_deleted;
+          {
+            auto resv = g_meta_container->GetResvMetaPtr(job->reservation);
+            reservation_deleted = !resv || resv->creation_order !=
+                                               job->ReservationCreationOrder();
+          }
+          if (reservation_deleted) {
+            job->HoldForDeletedReservation();
+            if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
+                    0, job->JobDbId(), job->RuntimeAttr())) {
+              CRANE_ERROR(
+                  "Failed to persist reservation deletion hold for requeued "
+                  "job #{}",
+                  job->JobId());
+            }
           }
         }
+        if (job->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
+          deadline_timer_vec.emplace_back(
+              job->JobId(), absl::ToUnixSeconds(job->deadline_time));
+        }
+        m_pending_job_map_.emplace(job->JobId(), std::move(job));
       }
-      m_pending_job_map_.emplace(job->JobId(), std::move(job));
+      if (!deadline_timer_vec.empty()) {
+        m_job_deadline_timer_create_queue_.enqueue_bulk(
+            deadline_timer_vec.data(), deadline_timer_vec.size());
+      }
+    }
+    if (!deadline_timer_vec.empty() &&
+        m_job_deadline_timer_create_async_handle_) {
+      m_job_deadline_timer_create_async_handle_->send();
     }
   }
   return final_parents;
