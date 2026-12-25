@@ -959,7 +959,14 @@ bool JobScheduler::Init() {
           job->SetFieldsByJobToCtld(job_in_embedded_db.job_to_ctld());
           job->SetFieldsByRuntimeAttrOfJob(job_in_embedded_db.runtime_attr());
 
-          g_db_client->InsertJob(job.get());
+          const bool archived = g_db_client->InsertJob(job.get());
+          if (job->IsArrayChild() && !archived) {
+            CRANE_ERROR(
+                "[Job #{}] Failed to archive recovered requeued array child "
+                "before requeue; aborting recovery.",
+                job_id);
+            return false;
+          }
           bool requeue_ok = true;
           const auto terminal_attr = job->RuntimeAttr();
           job->ResetForRequeue();

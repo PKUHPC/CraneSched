@@ -3388,6 +3388,102 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
         g_embedded_db_client->FetchJobDataInDb(0, child_db_id, &stored_child));
   }
 
+  void ExerciseFinalQueueRequeuedArrayChildAbortsBeforePurgeOnInsertFailure() {
+    RecoveryTestScope env("array-fq-requeue-insert-fail-cpu",
+                          /*archive_live_inserts=*/true);
+    const absl::Time first_start = absl::FromUnixSeconds(1000);
+    const absl::Time first_end = absl::FromUnixSeconds(1040);
+
+    auto parent = env.MakeHeldParent(1, 3, 1);
+    const job_id_t parent_id = parent->JobId();
+
+    auto sub = env.MakeSubmission();
+    sub.set_requeue_if_failed(true);
+    // Exclude the only node in the partition so CheckJobValidity rejects the
+    // requeued Pending attempt and routes into the drop/purge branch.
+    sub.set_excludes("node0");
+
+    auto child = std::make_unique<JobInCtld>();
+    child->SetFieldsByJobToCtld(sub);
+    child->SetArrayTaskIdentity(parent_id, 1);
+    child->SetArrayChildStarted(true);
+    child->SetRequeueRequested(true);
+    child->SetStatus(crane::grpc::Failed);
+    child->SetExitCode(ExitCode::EC_CRANED_DOWN);
+    child->SetStartTime(first_start);
+    child->SetEndTime(first_end);
+    child->SetCranedIds({"node0"});
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {child.get()}));
+    const job_id_t child_id = child->JobId();
+    const job_db_id_t child_db_id = child->JobDbId();
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, child_db_id, child->RuntimeAttr()));
+
+    const job_id_t dep_child_any_id =
+        env.MakeDependent(child_id, crane::grpc::AFTER_ANY, 30);
+    const job_id_t dep_parent_after_id =
+        env.MakeDependent(parent_id, crane::grpc::AFTER, 60);
+
+    auto* mongo = static_cast<SharedTestMongodbClient*>(g_db_client.get());
+    mongo->FailNextInsertJobFor(child_id);
+
+    ResetSchedulerForFreshInit();
+    EXPECT_FALSE(g_job_scheduler->Init());
+    g_job_scheduler->Shutdown();
+
+    // Terminal record must stay intact in EmbeddedDB so the next Init can
+    // replay archival before dropping/purging the invalid requeue attempt.
+    crane::grpc::JobInEmbeddedDb retained_child;
+    ASSERT_TRUE(g_embedded_db_client->FetchJobDataInDb(0, child_db_id,
+                                                       &retained_child));
+    EXPECT_EQ(retained_child.runtime_attr().status(), crane::grpc::Failed);
+    EXPECT_TRUE(retained_child.runtime_attr().requeue_requested());
+    EXPECT_EQ(retained_child.runtime_attr().end_time().seconds(), 1040);
+    EXPECT_FALSE(mongo->ArchivedJobStatus().contains(child_id));
+
+    ResetSchedulerForFreshInit();
+    ASSERT_TRUE(g_job_scheduler->Init());
+
+    bool child_dep_resolved = false;
+    bool parent_dep_resolved = false;
+    for (int i = 0; i < 200; ++i) {
+      {
+        absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+        auto c_it = g_job_scheduler->m_pending_job_map_.find(dep_child_any_id);
+        ASSERT_NE(c_it, g_job_scheduler->m_pending_job_map_.end());
+        if (!child_dep_resolved && c_it->second->Dependencies().deps.empty()) {
+          child_dep_resolved = true;
+          EXPECT_EQ(c_it->second->Dependencies().ready_time,
+                    first_end + absl::Seconds(30));
+        }
+
+        auto p_it =
+            g_job_scheduler->m_pending_job_map_.find(dep_parent_after_id);
+        ASSERT_NE(p_it, g_job_scheduler->m_pending_job_map_.end());
+        if (!parent_dep_resolved && p_it->second->Dependencies().deps.empty()) {
+          parent_dep_resolved = true;
+          EXPECT_EQ(p_it->second->Dependencies().ready_time,
+                    first_start + absl::Seconds(60));
+        }
+      }
+      if (child_dep_resolved && parent_dep_resolved) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(child_dep_resolved);
+    EXPECT_TRUE(parent_dep_resolved);
+
+    g_job_scheduler->Shutdown();
+
+    EXPECT_FALSE(g_embedded_db_client->FetchJobDataInDb(0, child_db_id,
+                                                        &retained_child));
+    auto archived_it = mongo->ArchivedJobStatus().find(child_id);
+    ASSERT_NE(archived_it, mongo->ArchivedJobStatus().end());
+    EXPECT_EQ(std::get<0>(archived_it->second), crane::grpc::Failed);
+    EXPECT_EQ(std::get<2>(archived_it->second), 1040);
+    EXPECT_EQ(std::get<3>(archived_it->second), 1000);
+  }
+
   void ExerciseFinalQueueRequeuedArrayChildStaysUnfinishedAndEnforcesLimit() {
     RecoveryTestScope env("array-fq-requeue-cpu",
                           /*archive_live_inserts=*/true);
@@ -4861,6 +4957,10 @@ TEST_F(ArrayRequeueCancellationTest,
 TEST_F(ArrayRequeueCancellationTest,
        LastChildFinishRetainsStartWhenParentPersistFails) {
   ExerciseLastChildFinishRetainsStartWhenParentPersistFails();
+}
+TEST_F(ArrayRequeueCancellationTest,
+       FinalQueueRequeuedArrayChildAbortsBeforePurgeOnInsertFailure) {
+  ExerciseFinalQueueRequeuedArrayChildAbortsBeforePurgeOnInsertFailure();
 }
 TEST_F(ArrayRequeueCancellationTest,
        FinalQueueRequeuedArrayChildStaysUnfinishedAndEnforcesRunLimit) {
