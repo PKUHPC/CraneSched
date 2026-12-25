@@ -785,12 +785,14 @@ bool JobScheduler::Init() {
         job->ArrayTaskId().has_value()) {
       {
         LockGuard pending_guard(&m_pending_job_map_mtx_);
-        // A recovered job without a valid daemon step never reached the live
-        // start callback; track materialization without using its pre-RPC
-        // scheduling timestamp as parent start evidence.
+        // Preserve an explicit confirmed start (array_child_started=true) even
+        // when the recovered daemon step fails validation on restart; keep the
+        // epoch for unconfirmed or stepless checkpoints.
+        const absl::Time effective_start =
+            job->IsArrayChildStarted() ? job->StartTime() : absl::UnixEpoch();
         if (auto track = m_array_manager_->TrackRecoveredTerminalChild(
                 job->ArrayJobId().value(), job->ArrayTaskId().value(), job_id,
-                absl::UnixEpoch());
+                effective_start);
             !track.has_value()) {
           CRANE_ERROR(
               "Failed to track invalid recovered array child #{} for parent "
@@ -958,14 +960,34 @@ bool JobScheduler::Init() {
           job->SetFieldsByRuntimeAttrOfJob(job_in_embedded_db.runtime_attr());
 
           g_db_client->InsertJob(job.get());
-          bool requeue_ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
+          bool requeue_ok = true;
+          const auto terminal_attr = job->RuntimeAttr();
+          job->ResetForRequeue();
+          if (job->IsArrayChild()) {
+            // Reload and validate runtime attributes (account_chain, node
+            // filters, resource views) for the requeued Pending attempt before
+            // persisting Pending, marking unfinished, or enqueueing.
+            if (!AcquireJobAttributes(job.get(), true) ||
+                !CheckJobValidity(job.get(), true)) {
+              CRANE_ERROR(
+                  "[Job #{}] Requeued recovered array child failed attribute "
+                  "or validity check; dropping.",
+                  job_id);
+              requeue_ok = false;
+            }
+          }
           if (requeue_ok) {
-            job->ResetForRequeue();
+            requeue_ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
+          }
+          if (requeue_ok) {
             if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount) {
               job->SetHeld(true);
             }
             requeue_ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(
                 0, db_id, job->RuntimeAttr());
+          }
+          if (!requeue_ok) {
+            job->SetFieldsByRuntimeAttrOfJob(terminal_attr);
           }
           if (requeue_ok) {
             if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
@@ -7024,15 +7046,17 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
           context.job_raw_ptrs.insert(job.get());
           if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
             const job_id_t parent_id = job->ArrayJobId().value();
+            // Retry parent start persistence BEFORE OnChildTerminal can
+            // finalize and erase the parent metadata for the last child.
+            if (!m_array_manager_->EnsureParentStartPersisted(parent_id) &&
+                job->IsArrayChildStarted()) {
+              context.retain_in_embedded_db_job_ids.insert(job->JobId());
+            }
             auto parents = m_array_manager_->OnChildTerminal(
                 job.get(), context.job_raw_ptrs);
             final_array_parents.insert(final_array_parents.end(),
                                        std::make_move_iterator(parents.begin()),
                                        std::make_move_iterator(parents.end()));
-            if (!m_array_manager_->EnsureParentStartPersisted(parent_id) &&
-                job->IsArrayChildStarted()) {
-              context.retain_in_embedded_db_job_ids.insert(job->JobId());
-            }
           }
           context.job_ptrs.emplace(std::move(job));
 
@@ -9428,10 +9452,8 @@ JobScheduler::ResetAndRequeueJobs_(
       }
     }
     for (auto* child : dropped_children) {
-      auto parents = m_array_manager_->OnChildTerminal(child, dropped_children);
-      final_parents.insert(final_parents.end(),
-                           std::make_move_iterator(parents.begin()),
-                           std::make_move_iterator(parents.end()));
+      // Check and retry parent start persistence BEFORE OnChildTerminal can
+      // finalize and erase the parent metadata for the last child.
       if (child->ArrayJobId().has_value() &&
           !m_array_manager_->EnsureParentStartPersisted(
               child->ArrayJobId().value()) &&
@@ -9452,6 +9474,10 @@ JobScheduler::ResetAndRequeueJobs_(
           }
         }
       }
+      auto parents = m_array_manager_->OnChildTerminal(child, dropped_children);
+      final_parents.insert(final_parents.end(),
+                           std::make_move_iterator(parents.begin()),
+                           std::make_move_iterator(parents.end()));
     }
     SpliceFinalArrayParentsFromPendingMapNoLock_(final_parents);
   }

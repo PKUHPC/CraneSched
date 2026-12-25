@@ -1452,6 +1452,7 @@ MongodbClient::FetchArrayTaskAggregateInfo(job_id_t array_job_id) {
   ArrayTaskAggregateInfo result;
 
   try {
+    if (!GetClient_()) return std::nullopt;
     document filter;
     filter.append(kvp("is_latest", true), kvp("has_job_info", true),
                   kvp("array_job_id", static_cast<std::int32_t>(array_job_id)));

@@ -979,20 +979,19 @@ void ArrayManager::PersistAndTransferParentsToMongodb_(
   }
   g_embedded_db_client->CommitVariableDbTransaction(txn_id);
 
-  for (const auto& parent : parents) {
-    if (parent.parent_job == nullptr) continue;
-    auto record = BuildFinalParentRecord_(*parent.parent_job);
-    if (!g_db_client->InsertRecoveredJob(record))
-      CRANE_ERROR("Failed to insert array parent #{} into MongoDB",
-                  parent.parent_job->JobId());
-  }
-
   std::unordered_map<job_id_t, job_db_id_t> db_ids;
   for (const auto& parent : parents) {
     if (parent.parent_job == nullptr) continue;
+    auto record = BuildFinalParentRecord_(*parent.parent_job);
+    if (!g_db_client->InsertRecoveredJob(record)) {
+      CRANE_ERROR("Failed to insert array parent #{} into MongoDB",
+                  parent.parent_job->JobId());
+      continue;
+    }
     db_ids[parent.parent_job->JobId()] = parent.parent_job->JobDbId();
   }
-  if (!g_embedded_db_client->PurgeEndedJobs(db_ids))
+
+  if (!db_ids.empty() && !g_embedded_db_client->PurgeEndedJobs(db_ids))
     CRANE_ERROR(
         "Failed to call g_embedded_db_client->PurgeEndedJobs() "
         "for final array parents");
