@@ -157,15 +157,15 @@ ccon [Crane 选项] run [Run 选项] IMAGE [COMMAND] [ARG...]
 
 **-e, --env=&lt;KEY=VALUE&gt;**
 
-:   设置环境变量。可多次使用。
+:   设置环境变量。保留值中的字面逗号（例如 `-e VISIBLE_DEVICES=0,1,2,3`），多个变量请重复指定 `-e`。
 
 **-v, --volume=&lt;host:container&gt;**
 
-:   绑定挂载卷。格式：`宿主机路径:容器路径`。可多次使用。
+:   绑定挂载卷。格式：`宿主机路径:容器路径`。保留路径中的字面逗号，多个挂载请重复指定 `-v`。
 
 **-p, --ports=&lt;host:container&gt;**
 
-:   发布容器端口到宿主机。格式：`宿主机端口:容器端口`。可多次使用。
+:   发布容器端口到宿主机。格式：`宿主机端口:容器端口`。多个端口映射请重复指定 `-p`（例如 `-p 8080:80 -p 8443:443`），不支持逗号拼接。
 
 **-d, --detach**
 
@@ -330,21 +330,33 @@ ccon stop -t 0 123.1
 
 ## wait 命令
 
-等待当前作业的所有容器步骤完成。通常在 cbatch 脚本中使用。
+等待指定容器作业（默认当前作业）的所有容器步骤进入终态，并输出每个容器步骤的状态与退出码。可在 `cbatch --pod` 脚本中无参调用，也可在作业外显式传入 `JOBID` 使用。
 
 ```bash
-ccon wait [选项]
+ccon wait [选项] [JOBID]
 ```
 
 **-t, --interval=&lt;seconds&gt;**
 
 :   轮询间隔时间（秒），最小 10 秒。
 
+说明：
+
+- 省略 `JOBID` 时从 `CRANE_JOB_ID` 读取当前作业，等待其全部容器步骤结束；传入外部 `JOBID` 时等待目标容器作业及其全部容器步骤进入终态。
+- 等待完成后返回退出码 `0`（不代表各容器步骤均成功，语义类似 `docker wait`）；每步状态和退出码可在输出中解析，权威记录见 `cacct`。
+- 文本模式输出每个容器步骤的 `CONTAINER`、`STATUS` 与 `EXITCODE`（`<exit>:<sig>` 格式）；`--json` 模式在 `data.steps` 中输出 `step_id`、`status` 和 `exit_code`。
+
 ### 示例
 
 ```bash
-# 在 cbatch 脚本中等待所有容器完成
+# 在 cbatch --pod 脚本中等待当前作业的所有容器完成并查看各步骤状态与退出码
 ccon wait
+
+# 在作业外等待指定容器作业（如多机 ccon -N 2 run -d）完成
+ccon wait 123
+
+# 以 JSON 格式输出，便于脚本解析判断各步骤是否成功
+ccon --json wait 123
 ```
 
 ## logs 命令

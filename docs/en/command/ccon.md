@@ -157,15 +157,15 @@ These options configure container runtime parameters:
 
 **-e, --env=&lt;KEY=VALUE&gt;**
 
-:   Set environment variable. Can be used multiple times.
+:   Set environment variable. Preserves literal commas in values (for example `-e VISIBLE_DEVICES=0,1,2,3`); repeat `-e` for multiple variables.
 
 **-v, --volume=&lt;host:container&gt;**
 
-:   Bind mount volume. Format: `host_path:container_path`. Can be used multiple times.
+:   Bind mount volume. Format: `host_path:container_path`. Preserves literal commas in paths; repeat `-v` for multiple mounts.
 
 **-p, --ports=&lt;host:container&gt;**
 
-:   Publish container port to host. Format: `host_port:container_port`. Can be used multiple times.
+:   Publish container port to host. Format: `host_port:container_port`. Repeat `-p` for multiple mappings (for example `-p 8080:80 -p 8443:443`); comma-separated lists are not split.
 
 **-d, --detach**
 
@@ -331,21 +331,33 @@ ccon stop -t 0 123.1
 
 ## wait Command
 
-Wait for all container steps in current job to complete. Usually used in cbatch scripts.
+Wait for all container steps in a container job (defaults to the current job) to reach a terminal state and print each step's status and exit code. Works without arguments inside `cbatch --pod` scripts, or with an explicit `JOBID` from outside a job.
 
 ```bash
-ccon wait [options]
+ccon wait [options] [JOBID]
 ```
 
 **-t, --interval=&lt;seconds&gt;**
 
 :   Polling interval (seconds), minimum 10 seconds.
 
+Notes:
+
+- When `JOBID` is omitted, reads `CRANE_JOB_ID` and waits for all container steps in the current job to finish; when an external `JOBID` is given, waits until that container job and all of its container steps reach a terminal state.
+- Exits with status `0` once waiting completes regardless of individual container step failures (similar to `docker wait`); parse the output or query `cacct` for authoritative step outcomes.
+- Text output prints `CONTAINER`, `STATUS`, and `EXITCODE` (`<exit>:<sig>`) for each container step; `--json` emits `step_id`, `status`, and `exit_code` under `data.steps`.
+
 ### Examples
 
 ```bash
-# Wait for all containers to complete in cbatch script
+# Wait for all containers in the current cbatch --pod job
 ccon wait
+
+# Wait from outside a job for a detached or multi-node container job
+ccon wait 123
+
+# Output JSON for script parsing
+ccon --json wait 123
 ```
 
 ## logs Command

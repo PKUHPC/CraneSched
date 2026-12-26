@@ -21,6 +21,7 @@ package ccon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
@@ -406,15 +407,21 @@ func inspectStepExecute(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+var errContainerJobNotFound = errors.New("not found")
+
 // GetContainerJob queries exact 1 specific container job and returns the job info.
 func GetContainerJob(jobId uint32, includeCompleted bool) (*protos.JobInfo, error) {
+	return getContainerJobContext(context.Background(), jobId, includeCompleted)
+}
+
+func getContainerJobContext(ctx context.Context, jobId uint32, includeCompleted bool) (*protos.JobInfo, error) {
 	request := protos.QueryJobsInfoRequest{
 		FilterJobIds:               []*protos.JobIdSelector{{JobId: jobId}},
 		FilterJobTypes:             []protos.JobType{protos.JobType_Container},
 		OptionIncludeCompletedJobs: includeCompleted,
 	}
 
-	reply, err := util.QueryJobsInfo(context.Background(), stub, &request)
+	reply, err := util.QueryJobsInfo(ctx, stub, &request)
 	if err != nil {
 		return nil, util.NewCraneErrFromGrpc(util.ErrorNetwork, err, "Failed to query container job")
 	}
@@ -422,7 +429,7 @@ func GetContainerJob(jobId uint32, includeCompleted bool) (*protos.JobInfo, erro
 		return nil, util.NewCraneErr(util.ErrorBackend, "")
 	}
 	if len(reply.JobInfoList) == 0 {
-		return nil, util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("container job %d not found", jobId))
+		return nil, util.WrapCraneErr(util.ErrorBackend, fmt.Sprintf("container job %d %%v", jobId), errContainerJobNotFound)
 	}
 
 	return reply.JobInfoList[0], nil
