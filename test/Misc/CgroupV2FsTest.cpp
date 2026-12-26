@@ -123,9 +123,9 @@ TEST(CgroupV2FsBackendTest, CreateOrOpenMergesControllerEnableAndUsesCache) {
       backend.CreateOrOpen("crane/job_1", CG_V2_REQUIRED_CONTROLLERS, false);
   ASSERT_TRUE(result.has_value());
   EXPECT_TRUE(std::filesystem::exists(fs.Root() / "crane/job_1"));
-  EXPECT_EQ("+cpu +memory +io +cpuset",
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
             ReadText(fs.Root() / "cgroup.subtree_control"));
-  EXPECT_EQ("+cpu +memory +io +cpuset",
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
             ReadText(fs.Root() / "crane/cgroup.subtree_control"));
 
   std::filesystem::remove(fs.Root() / "crane/cgroup.subtree_control");
@@ -159,7 +159,7 @@ TEST(CgroupV2FsBackendTest, InodeChangeInvalidatesControllerCache) {
   EXPECT_TRUE(
       backend.CreateOrOpen("crane/job_2", CG_V2_REQUIRED_CONTROLLERS, false)
           .has_value());
-  EXPECT_EQ("+cpu +memory +io +cpuset",
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
             ReadText(fs.Root() / "crane/cgroup.subtree_control"));
 }
 
@@ -297,6 +297,120 @@ TEST(CgroupManagerHelperTest,
     auto parsed = CgroupManager::ParseIdsFromProcCgroupLine(non_crane);
     EXPECT_FALSE(std::get<0>(parsed).has_value()) << non_crane;
   }
+}
+
+TEST(CgroupV2FsBackendTest, ProbeEnablesPidsAndWritesPidsMax) {
+  FakeCgroupFs fs;
+  fs.PrepareNode(fs.Root() / "crane");
+
+  CgroupV2FsBackend backend(CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
+  ASSERT_TRUE(backend.Probe(CG_V2_REQUIRED_CONTROLLERS));
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
+            ReadText(fs.Root() / "cgroup.subtree_control"));
+
+  auto result =
+      backend.CreateOrOpen("crane/job_9", CG_V2_REQUIRED_CONTROLLERS, false);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
+            ReadText(fs.Root() / "crane/cgroup.subtree_control"));
+
+  WriteText(fs.Root() / "crane/job_9/pids.max", "max\n");
+  ASSERT_TRUE(backend.WriteControllerFile("crane/job_9",
+                                          ControllerFile::PIDS_MAX_V2, "1024"));
+  EXPECT_EQ("1024", ReadText(fs.Root() / "crane/job_9/pids.max"));
+}
+
+TEST(CgroupV2FsBackendTest, ProbeFailsWhenPidsUnavailable) {
+  using Craned::Common::ControllerFlags;
+  using Craned::Common::CgConstant::Controller;
+  {
+    FakeCgroupFs fs;
+    WriteText(fs.Root() / "cgroup.controllers", "cpu memory io cpuset\n");
+
+    CgroupV2FsBackend backend(CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
+    EXPECT_FALSE(backend.Probe(CG_V2_REQUIRED_CONTROLLERS));
+    EXPECT_EQ("", ReadText(fs.Root() / "cgroup.subtree_control"));
+  }
+  {
+    FakeCgroupFs fs;
+    const auto without_pids = CG_V2_REQUIRED_CONTROLLERS &
+                              ~ControllerFlags{Controller::PIDS_CONTROLLER_V2};
+
+    CgroupV2FsBackend backend(CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
+    EXPECT_FALSE(backend.Probe(without_pids));
+    EXPECT_EQ("", ReadText(fs.Root() / "cgroup.subtree_control"));
+  }
+}
+
+TEST(CgroupPidsPolicyTest, ComputesScaledClampedAndDisabledLimits) {
+  using Craned::Common::CgroupPidsPolicy;
+  using Craned::Common::ComputeCgroupPidsMax;
+
+  // Default policy: 1024 per CPU, floor 512, no upper cap.
+  const CgroupPidsPolicy defaults{};
+  EXPECT_EQ(ComputeCgroupPidsMax(0.02, defaults), 512U);
+  EXPECT_EQ(ComputeCgroupPidsMax(0.5, defaults), 512U);
+  EXPECT_EQ(ComputeCgroupPidsMax(1.0, defaults), 1024U);
+  EXPECT_EQ(ComputeCgroupPidsMax(2.0, defaults), 2048U);
+  EXPECT_EQ(ComputeCgroupPidsMax(1.5, defaults), 1536U);
+  EXPECT_EQ(ComputeCgroupPidsMax(0.0, defaults), 512U);
+
+  // Scaled with upper cap.
+  const CgroupPidsPolicy capped{
+      .constrain_pids = true,
+      .pids_max_per_cpu = 1024,
+      .min_pids_max = 512,
+      .max_pids_max = 4096,
+  };
+  EXPECT_EQ(ComputeCgroupPidsMax(1.0, capped), 1024U);
+  EXPECT_EQ(ComputeCgroupPidsMax(8.0, capped), 4096U);
+
+  // Fixed limit (per_cpu = 0).
+  const CgroupPidsPolicy fixed{
+      .constrain_pids = true,
+      .pids_max_per_cpu = 0,
+      .min_pids_max = 256,
+      .max_pids_max = 0,
+  };
+  EXPECT_EQ(ComputeCgroupPidsMax(4.0, fixed), 256U);
+
+  // Scaled without floor.
+  const CgroupPidsPolicy no_floor{
+      .constrain_pids = true,
+      .pids_max_per_cpu = 64,
+      .min_pids_max = 0,
+      .max_pids_max = 0,
+  };
+  EXPECT_EQ(ComputeCgroupPidsMax(1.0, no_floor), 64U);
+  EXPECT_EQ(ComputeCgroupPidsMax(2.0, no_floor), 128U);
+  EXPECT_FALSE(ComputeCgroupPidsMax(0.0, no_floor).has_value());
+
+  // Disabled policy or all zeros yields std::nullopt.
+  const CgroupPidsPolicy disabled{.constrain_pids = false};
+  EXPECT_FALSE(ComputeCgroupPidsMax(4.0, disabled).has_value());
+  const CgroupPidsPolicy all_zero{
+      .constrain_pids = true,
+      .pids_max_per_cpu = 0,
+      .min_pids_max = 0,
+      .max_pids_max = 0,
+  };
+  EXPECT_FALSE(ComputeCgroupPidsMax(4.0, all_zero).has_value());
+
+  // Large scaled or minimum values clamp to Linux 64-bit PID_MAX_LIMIT.
+  const CgroupPidsPolicy huge{
+      .constrain_pids = true,
+      .pids_max_per_cpu = 100000,
+      .min_pids_max = 512,
+      .max_pids_max = 0,
+  };
+  EXPECT_EQ(ComputeCgroupPidsMax(64.0, huge), 4194304U);
+  const CgroupPidsPolicy huge_min{
+      .constrain_pids = true,
+      .pids_max_per_cpu = 0,
+      .min_pids_max = 5000000,
+      .max_pids_max = 0,
+  };
+  EXPECT_EQ(ComputeCgroupPidsMax(1.0, huge_min), 4194304U);
 }
 
 }  // namespace

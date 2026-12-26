@@ -285,6 +285,7 @@ class NonRecursiveCgroup : public Common::CgroupInterface {
   bool SetMemorySwLimitBytes(uint64_t) override { return false; }
   bool SetMemorySoftLimitBytes(uint64_t) override { return false; }
   bool SetBlockioWeight(uint64_t) override { return false; }
+  bool SetPidsMax(uint64_t) override { return false; }
   bool SetDeviceAccess(const std::unordered_set<SlotId>&, bool, bool,
                        bool) override {
     return false;

@@ -125,6 +125,14 @@ Craned:
   CgroupV2FastPath: true
   # sync_rmdir or async_rmdir. async_rmdir lets a background janitor remove dirs.
   CgroupV2CleanupMode: sync_rmdir
+  # Enable job-level cgroup pids.max limiting (requires kernel cgroup pids controller).
+  ConstrainPids: true
+  # pids.max per allocated CPU on the node (0 = use fixed MinPidsMax/MaxPidsMax).
+  PidsMaxPerCpu: 1024
+  # Minimum job pids.max floor to keep headroom for csupervisor and step processes.
+  MinPidsMax: 512
+  # Maximum job pids.max cap (0 = unlimited; must be >= MinPidsMax when non-zero).
+  MaxPidsMax: 0
 
 # Scheduling settings
 # Current implemented scheduling algorithms are:

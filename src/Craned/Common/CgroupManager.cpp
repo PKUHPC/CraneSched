@@ -363,6 +363,11 @@ CraneErrCode CgroupManager::Init(spdlog::level::level_enum debug_level) {
             (info.hierarchy != 0)
                 ? ControllerFlags{Controller::CPUSET_CONTROLLER}
                 : NO_CONTROLLER_FLAG;
+      } else if (info.name ==
+                 GetControllerStringView(Controller::PIDS_CONTROLLER)) {
+        m_mounted_controllers_ |=
+            (info.hierarchy != 0) ? ControllerFlags{Controller::PIDS_CONTROLLER}
+                                  : NO_CONTROLLER_FLAG;
       }
       ret = cgroup_get_all_controller_next(&handle, &info);
     }
@@ -498,6 +503,43 @@ void CgroupManager::ConfigureCgroupV2CleanupMode(std::string_view mode) {
          std::string(CleanupModeString(m_cgroup_v2_cleanup_mode_)).c_str(), 1);
 }
 
+void CgroupManager::ConfigurePidsPolicy(const CgroupPidsPolicy& policy) {
+  m_pids_policy_ = policy;
+}
+
+std::optional<uint64_t> ComputeCgroupPidsMax(double cpu_count,
+                                             const CgroupPidsPolicy& policy) {
+  // Linux kernel cgroup pids.max rejects values above PID_MAX_LIMIT (2^22 on
+  // 64-bit systems) with -EINVAL.
+  constexpr uint64_t kCgroupPidsMaxKernelLimit = 4194304;
+
+  if (!policy.constrain_pids) return std::nullopt;
+  uint64_t limit = 0;
+  if (policy.pids_max_per_cpu > 0 && std::isfinite(cpu_count) &&
+      cpu_count > 0.0) {
+    const long double scaled =
+        std::ceil(static_cast<long double>(cpu_count) *
+                  static_cast<long double>(policy.pids_max_per_cpu));
+    if (scaled >=
+        static_cast<long double>(std::numeric_limits<uint64_t>::max())) {
+      limit = std::numeric_limits<uint64_t>::max();
+    } else {
+      limit = static_cast<uint64_t>(scaled);
+    }
+  }
+  if (policy.min_pids_max > 0 && limit < policy.min_pids_max) {
+    limit = policy.min_pids_max;
+  }
+  if (policy.max_pids_max > 0 && (limit == 0 || limit > policy.max_pids_max)) {
+    limit = policy.max_pids_max;
+  }
+  if (limit > kCgroupPidsMaxKernelLimit) {
+    limit = kCgroupPidsMaxKernelLimit;
+  }
+  if (limit == 0) return std::nullopt;
+  return limit;
+}
+
 void CgroupManager::ShutdownCgroupV2FastPath() {
   if (!m_v2_fs_backend_) return;
   if (!m_v2_fs_backend_->DrainJanitor(std::chrono::seconds{5})) {
@@ -531,6 +573,9 @@ void CgroupManager::ControllersMounted() {
     }
     if (!IsMounted(Controller::DEVICES_CONTROLLER)) {
       CRANE_WARN("Cgroup controller for DEVICES is not available.");
+    }
+    if (!IsMounted(Controller::PIDS_CONTROLLER)) {
+      CRANE_WARN("Cgroup controller for pids is not available.");
     }
   } else if (m_cg_version_ == CgroupVersion::CGROUP_V2) {
     if (!IsMounted(Controller::CPU_CONTROLLER_V2)) {
@@ -924,6 +969,13 @@ std::unique_ptr<CgroupInterface> CgroupManager::CreateOrOpen_(
             changed_cgroup)) {
       return nullptr;
     }
+    if ((preferred_controllers & Controller::PIDS_CONTROLLER) &&
+        InitializeController_(
+            *native_cgroup, Controller::PIDS_CONTROLLER,
+            required_controllers & Controller::PIDS_CONTROLLER, has_cgroup,
+            changed_cgroup)) {
+      return nullptr;
+    }
   } else if (GetCgroupVersion() == CgConstant::CgroupVersion::CGROUP_V2) {
     if ((preferred_controllers & Controller::CPU_CONTROLLER_V2) &&
         InitializeController_(
@@ -1115,6 +1167,13 @@ CgroupManager::AllocateAndGetCgroup(
   const bool write_cpuset = level != CgroupLevel::TASK || !IsCgV2();
   bool ok = ResourceInNodeV3Allocator::Allocate(
       res_v3, cg_unique_ptr.get(), apply_device_policy, write_cpuset);
+  if (ok && level == CgroupLevel::JOB) {
+    if (auto pids_max = ComputeCgroupPidsMax(
+            static_cast<double>(res_v3.GetCpuSet().cpu_count),
+            m_pids_policy_)) {
+      ok &= cg_unique_ptr->SetPidsMax(*pids_max);
+    }
+  }
   resource_span.SetAttribute("elapsed_ms", MsSince(set_resource_begin));
   if (!ok)
     resource_span.SetStatus(crane::StatusCode::kError, "set_resource_failed");
@@ -1811,6 +1870,12 @@ bool CgroupV1::SetBlockioWeight(uint64_t weight) {
       CgConstant::ControllerFile::BLOCKIO_WEIGHT, weight);
 }
 
+bool CgroupV1::SetPidsMax(uint64_t pids_max) {
+  return m_cgroup_info_.SetControllerValue(
+      CgConstant::Controller::PIDS_CONTROLLER,
+      CgConstant::ControllerFile::PIDS_MAX, pids_max);
+}
+
 bool CgroupV1::SetDeviceAccess(const std::unordered_set<SlotId>& devices,
                                bool set_read, bool set_write, bool set_mknod) {
   std::string op;
@@ -2064,6 +2129,15 @@ bool CgroupV2::SetBlockioWeight(uint64_t weight) {
   return m_cgroup_info_.SetControllerValue(
       CgConstant::Controller::IO_CONTROLLER_V2,
       CgConstant::ControllerFile::IO_WEIGHT_V2, weight);
+}
+
+bool CgroupV2::SetPidsMax(uint64_t pids_max) {
+  if (m_v2_fs_backend_)
+    return WriteControllerFile_(CgConstant::ControllerFile::PIDS_MAX_V2,
+                                std::to_string(pids_max));
+  return m_cgroup_info_.SetControllerValue(
+      CgConstant::Controller::PIDS_CONTROLLER_V2,
+      CgConstant::ControllerFile::PIDS_MAX_V2, pids_max);
 }
 
 bool CgroupV2::SetDeviceAccess(const std::unordered_set<SlotId>& devices,

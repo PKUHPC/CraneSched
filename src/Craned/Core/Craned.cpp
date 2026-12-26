@@ -333,6 +333,53 @@ void ParseCranedConfig(const YAML::Node& config) {
         YamlValueOr<bool>(craned_config["CgroupV2FastPath"], true);
     conf.CgroupV2CleanupMode = YamlValueOr<std::string>(
         craned_config["CgroupV2CleanupMode"], "sync_rmdir");
+    if (const auto constrain_pids = craned_config["ConstrainPids"]) {
+      if (!constrain_pids.IsScalar()) {
+        CRANE_ERROR("Craned.ConstrainPids must be a boolean.");
+        std::exit(1);
+      }
+      try {
+        conf.ConstrainPids = constrain_pids.as<bool>();
+      } catch (const YAML::Exception&) {
+        CRANE_ERROR("Craned.ConstrainPids must be a boolean.");
+        std::exit(1);
+      }
+    }
+    auto parse_non_negative_u64 = [](const YAML::Node& node,
+                                     const char* field_name) -> uint64_t {
+      if (!node.IsScalar()) {
+        CRANE_ERROR("{} must be a non-negative integer.", field_name);
+        std::exit(1);
+      }
+      const std::string raw = node.Scalar();
+      if (raw.empty() || raw.front() == '-' || raw.front() == '+') {
+        CRANE_ERROR("{} must be a non-negative integer.", field_name);
+        std::exit(1);
+      }
+      uint64_t parsed = 0;
+      const auto* begin = raw.data();
+      const auto* end = raw.data() + raw.size();
+      auto [ptr, ec] = std::from_chars(begin, end, parsed);
+      if (ec != std::errc{} || ptr != end) {
+        CRANE_ERROR("{} must be a non-negative integer.", field_name);
+        std::exit(1);
+      }
+      return parsed;
+    };
+    if (const auto pids_per_cpu = craned_config["PidsMaxPerCpu"]) {
+      conf.PidsMaxPerCpu =
+          parse_non_negative_u64(pids_per_cpu, "Craned.PidsMaxPerCpu");
+    }
+    if (const auto min_pids = craned_config["MinPidsMax"]) {
+      conf.MinPidsMax = parse_non_negative_u64(min_pids, "Craned.MinPidsMax");
+    }
+    if (const auto max_pids = craned_config["MaxPidsMax"]) {
+      conf.MaxPidsMax = parse_non_negative_u64(max_pids, "Craned.MaxPidsMax");
+    }
+    if (conf.MaxPidsMax > 0 && conf.MinPidsMax > conf.MaxPidsMax) {
+      CRANE_ERROR("Craned.MinPidsMax cannot exceed Craned.MaxPidsMax.");
+      std::exit(1);
+    }
   }
   g_config.CranedConf = std::move(conf);
 }
@@ -1631,6 +1678,12 @@ void GlobalVariableInit() {
       g_config.CranedConf.CgroupV2FastPath);
   CgroupManager::ConfigureCgroupV2CleanupMode(
       g_config.CranedConf.CgroupV2CleanupMode);
+  CgroupManager::ConfigurePidsPolicy({
+      .constrain_pids = g_config.CranedConf.ConstrainPids,
+      .pids_max_per_cpu = g_config.CranedConf.PidsMaxPerCpu,
+      .min_pids_max = g_config.CranedConf.MinPidsMax,
+      .max_pids_max = g_config.CranedConf.MaxPidsMax,
+  });
   CgroupManager::Init(StrToLogLevel(g_config.CranedDebugLevel).value());
   CgroupManager::ConfigureCgroupOpConcurrency(
       g_config.CranedConf.CgroupOpConcurrency);

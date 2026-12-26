@@ -74,6 +74,68 @@ TEST_F(CranedCompletionConfigTest, RejectsInvalidKillWaitWithFieldName) {
   }
 }
 
+TEST_F(CranedCompletionConfigTest, PidsPolicyDefaultsAndAcceptsValidConfigs) {
+  ParseCranedConfig(YAML::Load("{}"));
+  EXPECT_TRUE(g_config.CranedConf.ConstrainPids);
+  EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 1024U);
+  EXPECT_EQ(g_config.CranedConf.MinPidsMax, 512U);
+  EXPECT_EQ(g_config.CranedConf.MaxPidsMax, 0U);
+
+  ParseCranedConfig(
+      YAML::Load("Craned: {ConstrainPids: false, PidsMaxPerCpu: 256, "
+                 "MinPidsMax: 128, MaxPidsMax: 2048}"));
+  EXPECT_FALSE(g_config.CranedConf.ConstrainPids);
+  EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 256U);
+  EXPECT_EQ(g_config.CranedConf.MinPidsMax, 128U);
+  EXPECT_EQ(g_config.CranedConf.MaxPidsMax, 2048U);
+
+  ParseCranedConfig(
+      YAML::Load("Craned: {PidsMaxPerCpu: 0, MinPidsMax: 64, MaxPidsMax: 64}"));
+  EXPECT_TRUE(g_config.CranedConf.ConstrainPids);
+  EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 0U);
+  EXPECT_EQ(g_config.CranedConf.MinPidsMax, 64U);
+  EXPECT_EQ(g_config.CranedConf.MaxPidsMax, 64U);
+}
+
+TEST_F(CranedCompletionConfigTest, RejectsInvalidPidsPolicyWithFieldName) {
+  for (const char* value :
+       {"invalid", "123", "[true]", "null", "\"\"", "{a: 1}"}) {
+    SCOPED_TRACE(value);
+    EXPECT_EXIT(
+        {
+          spdlog::set_default_logger(
+              spdlog::stderr_color_mt("constrain-pids-test"));
+          ParseCranedConfig(YAML::Load(std::string("Craned: {ConstrainPids: ") +
+                                       value + "}"));
+        },
+        ::testing::ExitedWithCode(1),
+        "Craned[.]ConstrainPids must be a boolean");
+  }
+  for (const char* field : {"PidsMaxPerCpu", "MinPidsMax", "MaxPidsMax"}) {
+    for (const char* value :
+         {"-1", "1.5", "invalid", "[1]", "null", "\"\"", "{a: 1}"}) {
+      SCOPED_TRACE(std::string(field) + "=" + value);
+      EXPECT_EXIT(
+          {
+            spdlog::set_default_logger(
+                spdlog::stderr_color_mt("pids-limit-test"));
+            ParseCranedConfig(YAML::Load(std::string("Craned: {") + field +
+                                         ": " + value + "}"));
+          },
+          ::testing::ExitedWithCode(1),
+          std::string("Craned[.]") + field + " must be a non-negative integer");
+    }
+  }
+  EXPECT_EXIT(
+      {
+        spdlog::set_default_logger(spdlog::stderr_color_mt("pids-range-test"));
+        ParseCranedConfig(
+            YAML::Load("Craned: {MinPidsMax: 512, MaxPidsMax: 256}"));
+      },
+      ::testing::ExitedWithCode(1),
+      "Craned[.]MinPidsMax cannot exceed Craned[.]MaxPidsMax");
+}
+
 TEST(CranedStartupTest,
      RelativeLogPathSurvivesDirectorySetupAndWorkingDirectoryChange) {
   std::string pattern = "/tmp/crane-log-startup-XXXXXX";
