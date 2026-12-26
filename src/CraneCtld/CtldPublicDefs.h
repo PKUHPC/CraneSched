@@ -749,6 +749,11 @@ struct StepInCtld {
   // If this job is RUNNING, start_time is the actual starting time.
   absl::Time m_submit_time_;
   absl::Time m_start_time_;
+  // Sub-second controller wall-clock origin aligned with when Craned starts
+  // tracking this step's monotonic timer. Usually equals SetStartTime's input,
+  // except for a Primary step whose accounting StartTime inherits job.StartTime
+  // while its dispatch happens after DaemonStep finishes Configuring.
+  absl::Time m_monotonic_origin_time_{absl::UnixEpoch()};
   absl::Time m_end_time_;
 
   // Final result received before every node has finished cleanup.
@@ -828,9 +833,10 @@ struct StepInCtld {
   void SetConfiguringNodes(const std::unordered_set<CranedId>& nodes);
   void NodeConfigured(const CranedId& node);
   void NodeConfiguredWithCleanupIntent(const CranedId& node);
-  bool NodeConfiguredWithTerminal(const CranedId& node,
-                                  const google::protobuf::Timestamp& timestamp,
-                                  bool is_synthetic);
+  bool NodeConfiguredWithTerminal(
+      const CranedId& node, const google::protobuf::Timestamp& timestamp,
+      bool is_synthetic,
+      std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
   bool AllNodesConfigured() const { return m_configuring_nodes_.empty(); }
 
   void SetRunningNodes(const std::unordered_set<CranedId>& nodes);
@@ -838,9 +844,10 @@ struct StepInCtld {
     return m_running_nodes_;
   }
   bool StepOnNodeFinish(const CranedId& node);
-  bool StepOnNodeFinish(const CranedId& node,
-                        const google::protobuf::Timestamp& timestamp,
-                        bool is_synthetic);
+  bool StepOnNodeFinish(
+      const CranedId& node, const google::protobuf::Timestamp& timestamp,
+      bool is_synthetic,
+      std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
   bool AllNodesFinished() const { return m_running_nodes_.empty(); }
 
   void StepOnNodeCompleting(const CranedId& node);
@@ -852,6 +859,8 @@ struct StepInCtld {
 
   void SetStartTime(absl::Time start_time);
   absl::Time StartTime() const { return m_start_time_; }
+  void SetMonotonicOriginTime(absl::Time origin);
+  absl::Time MonotonicOriginTime() const { return m_monotonic_origin_time_; }
 
   void SetEndTime(absl::Time end_time);
   absl::Time EndTime() const { return m_end_time_; }
@@ -929,7 +938,8 @@ struct DaemonStepInCtld : StepInCtld {
                    const google::protobuf::Timestamp& timestamp,
                    StepStatusChangeContext* context, bool is_synthetic = false,
                    bool node_launch_fault = false,
-                   const std::string& node_drain_reason = {});
+                   const std::string& node_drain_reason = {},
+                   std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
   void RequestCleanupFromPrimaryFinish(StepStatusChangeContext* context);
 
   void RecoverFromDb(const JobInCtld& job,
@@ -977,8 +987,8 @@ struct CommonStepInCtld : StepInCtld {
       StepStatusChangeContext* context,
       std::optional<crane::grpc::JobStatus> final_status = std::nullopt,
       bool mpi_failure = false, bool is_synthetic = false,
-      bool node_launch_fault = false,
-      const std::string& node_drain_reason = {});
+      bool node_launch_fault = false, const std::string& node_drain_reason = {},
+      std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
   void RecoverFromDb(const JobInCtld& job,
                      const crane::grpc::StepInEmbeddedDb& step_in_db) override;
   void SetFieldsOfStepInfo(

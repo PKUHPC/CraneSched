@@ -5188,16 +5188,22 @@ TEST_F(RunningDeadlineUpdateTest,
   const auto requests = fake_craned_.Requests();
   ASSERT_EQ(requests.size(), 3U);
   EXPECT_FALSE(requests[0].has_time_limit_seconds());
+  EXPECT_FALSE(requests[0].has_time_limit_remaining_ms());
   ASSERT_TRUE(requests[0].has_deadline_time());
   EXPECT_EQ(requests[0].deadline_time(), new_deadline_sec);
+  EXPECT_TRUE(requests[0].has_deadline_remaining_ms());
 
   EXPECT_FALSE(requests[1].has_time_limit_seconds());
+  EXPECT_FALSE(requests[1].has_time_limit_remaining_ms());
   ASSERT_TRUE(requests[1].has_deadline_time());
   EXPECT_EQ(requests[1].deadline_time(), extended_deadline_sec);
+  EXPECT_TRUE(requests[1].has_deadline_remaining_ms());
 
   ASSERT_TRUE(requests[2].has_time_limit_seconds());
   EXPECT_EQ(requests[2].time_limit_seconds(), 60);
+  EXPECT_TRUE(requests[2].has_time_limit_remaining_ms());
   EXPECT_FALSE(requests[2].has_deadline_time());
+  EXPECT_FALSE(requests[2].has_deadline_remaining_ms());
 }
 
 TEST_F(RunningDeadlineUpdateTest,
@@ -5257,6 +5263,12 @@ TEST_F(RunningDeadlineUpdateTest,
   EXPECT_GE(job->AccumulatedSuspendedDuration(), absl::Seconds(8));
   EXPECT_LE(job->AccumulatedSuspendedDuration(), absl::Seconds(10));
   const absl::Duration suspended = job->AccumulatedSuspendedDuration();
+  const auto resume_reqs = fake_craned_.Requests();
+  ASSERT_EQ(resume_reqs.size(), 1U);
+  EXPECT_TRUE(resume_reqs[0].has_time_limit_remaining_ms());
+  EXPECT_GT(resume_reqs[0].time_limit_remaining_ms(), 0);
+  EXPECT_TRUE(resume_reqs[0].has_deadline_remaining_ms());
+  EXPECT_GT(resume_reqs[0].deadline_remaining_ms(), 0);
   fake_craned_.ClearRequests();
 
   // Verify RuntimeAttr round-trip preserves accumulated_suspended_duration and
@@ -5493,6 +5505,90 @@ TEST_F(RunningDeadlineUpdateTest,
   EXPECT_FALSE(requests[1].has_time_limit_seconds());
   ASSERT_TRUE(requests[1].has_deadline_time());
   EXPECT_EQ(requests[1].deadline_time(), absl::ToUnixSeconds(start) + 55);
+  // Resynced update carries both relative remaining durations; subsequent
+  // deadline-only edit omits time_limit_remaining_ms so it cannot overwrite a
+  // concurrent time-limit edit.
+  ASSERT_TRUE(requests[0].has_time_limit_remaining_ms());
+  ASSERT_TRUE(requests[0].has_deadline_remaining_ms());
+  EXPECT_GT(requests[0].time_limit_remaining_ms(),
+            requests[0].deadline_remaining_ms());
+  EXPECT_FALSE(requests[1].has_time_limit_remaining_ms());
+  ASSERT_TRUE(requests[1].has_deadline_remaining_ms());
+  EXPECT_GT(requests[1].deadline_remaining_ms(),
+            requests[0].deadline_remaining_ms());
+}
+
+TEST_F(AccountMetaWallTimeTest, QueryJobsInfoReturnsZeroElapsedForPendingJobs) {
+  auto pending_unset = MakeJob(9001, absl::Minutes(5), cpu_t{1}, 256);
+  pending_unset->SetStatus(crane::grpc::Pending);
+  pending_unset->SetStartTime(absl::UnixEpoch());
+  InsertPendingJob(9001, std::move(pending_unset));
+
+  auto pending_estimated = MakeJob(9002, absl::Minutes(5), cpu_t{1}, 256);
+  pending_estimated->SetStatus(crane::grpc::Pending);
+  // Even if an estimated start_time sits slightly in the past before the next
+  // backfill tick, a Pending job must still report 0 elapsed time.
+  pending_estimated->SetStartTime(absl::Now() - absl::Seconds(30));
+  InsertPendingJob(9002, std::move(pending_estimated));
+
+  auto running = MakeJob(9003, absl::Minutes(5), cpu_t{1}, 256);
+  running->SetStatus(crane::grpc::Running);
+  const absl::Time running_start = absl::Now() - absl::Seconds(12);
+  running->SetStartTime(running_start);
+  running->SetEndTime(running_start + absl::Minutes(5));
+
+  auto primary = std::make_unique<CommonStepInCtld>();
+  primary->job = running.get();
+  primary->job_id = 9003;
+  primary->SetStepId(kPrimaryStepId);
+  primary->SetStepType(crane::grpc::StepType::PRIMARY);
+  primary->SetStatus(crane::grpc::Running);
+  primary->SetStartTime(running_start);
+  running->SetPrimaryStep(std::move(primary));
+
+  auto pending_step = std::make_unique<CommonStepInCtld>();
+  pending_step->job = running.get();
+  pending_step->job_id = 9003;
+  pending_step->SetStepId(2);
+  pending_step->SetStepType(crane::grpc::StepType::COMMON);
+  pending_step->SetStatus(crane::grpc::Pending);
+  pending_step->SetStartTime(absl::UnixEpoch());
+  running->AddStep(std::move(pending_step));
+
+  InsertRunningJob(9003, std::move(running));
+
+  crane::grpc::QueryJobsInfoRequest req;
+  req.set_option_include_completed_jobs(false);
+  std::unordered_map<job_id_t, crane::grpc::JobInfo> results;
+  g_job_scheduler->QueryJobsInRam(&req, &results, 100);
+
+  ASSERT_TRUE(results.contains(9001));
+  EXPECT_EQ(results.at(9001).status(), crane::grpc::Pending);
+  EXPECT_EQ(results.at(9001).elapsed_time().seconds(), 0);
+
+  ASSERT_TRUE(results.contains(9002));
+  EXPECT_EQ(results.at(9002).status(), crane::grpc::Pending);
+  EXPECT_EQ(results.at(9002).elapsed_time().seconds(), 0);
+
+  ASSERT_TRUE(results.contains(9003));
+  EXPECT_EQ(results.at(9003).status(), crane::grpc::Running);
+  EXPECT_GE(results.at(9003).elapsed_time().seconds(), 10);
+  EXPECT_LE(results.at(9003).elapsed_time().seconds(), 30);
+
+  bool saw_primary = false;
+  bool saw_pending_step = false;
+  for (const auto& step : results.at(9003).step_info_list()) {
+    if (step.step_id() == kPrimaryStepId) {
+      saw_primary = true;
+      EXPECT_GE(step.elapsed_time().seconds(), 10);
+      EXPECT_LE(step.elapsed_time().seconds(), 30);
+    } else if (step.step_id() == 2) {
+      saw_pending_step = true;
+      EXPECT_EQ(step.elapsed_time().seconds(), 0);
+    }
+  }
+  EXPECT_TRUE(saw_primary);
+  EXPECT_TRUE(saw_pending_step);
 }
 
 TEST(AccountEntityNameValidationTest, AcceptsAlnumUnderscoreAndRejectsDash) {

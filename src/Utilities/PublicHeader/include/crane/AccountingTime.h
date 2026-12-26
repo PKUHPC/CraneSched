@@ -20,10 +20,62 @@
 
 #include <absl/time/time.h>
 
+#include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <optional>
+#include <string>
+#include <unordered_map>
 
 namespace util::accounting {
+
+constexpr int64_t kNodeClockSkewWarnThresholdSec = 5;
+constexpr int64_t kNodeClockSkewLogIntervalSec = 300;
+
+enum class ClockSkewEvent : uint8_t {
+  kNone = 0,
+  kWarn,
+  kResolved,
+};
+
+struct ClockSkewObservation {
+  ClockSkewEvent event{ClockSkewEvent::kNone};
+  int64_t skew_sec{0};
+};
+
+// Tracks per-node wall-clock offset against CraneCtld and rate-limits repeated
+// warnings during periodic heartbeats.
+class NodeClockSkewTracker {
+ public:
+  explicit NodeClockSkewTracker(
+      int64_t warn_threshold_sec = kNodeClockSkewWarnThresholdSec,
+      std::chrono::seconds warn_interval =
+          std::chrono::seconds(kNodeClockSkewLogIntervalSec));
+
+  ClockSkewObservation Observe(
+      const std::string& node_id, int64_t node_unix_sec, int64_t ctld_unix_sec,
+      bool always_warn_if_skewed,
+      std::chrono::steady_clock::time_point steady_now =
+          std::chrono::steady_clock::now());
+
+  bool IsSkewed(const std::string& node_id) const;
+  void RemoveNode(const std::string& node_id);
+
+  int64_t WarnThresholdSec() const { return warn_threshold_sec_; }
+
+ private:
+  struct NodeState {
+    bool skewed{false};
+    bool has_warned{false};
+    std::chrono::steady_clock::time_point last_warn{};
+    std::chrono::steady_clock::time_point last_seen{};
+  };
+
+  int64_t warn_threshold_sec_;
+  std::chrono::seconds warn_interval_;
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, NodeState> states_;
+};
 
 [[nodiscard]] absl::Time Normalize(absl::Time value);
 [[nodiscard]] absl::Time ClampEnd(absl::Time start, absl::Time end);

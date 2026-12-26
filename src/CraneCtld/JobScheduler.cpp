@@ -3112,6 +3112,8 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
     std::vector<CranedId> craned_ids;
     std::optional<int64_t> node_time_limit_seconds;
     std::optional<int64_t> node_deadline_time;
+    std::optional<absl::Time> time_limit_end_time;
+    std::optional<absl::Time> deadline_end_time;
     absl::Duration committed_time_limit;
     absl::Time committed_deadline;
   };
@@ -3242,11 +3244,27 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
         if (!node_deadline_time && resync) {
           node_deadline_time = absl::ToUnixSeconds(new_deadline);
         }
+        // Only include a relative remaining duration when its corresponding
+        // constraint is actually being updated/resynced, so a time-limit-only
+        // edit cannot overwrite a newer concurrent deadline edit (and vice
+        // versa).
+        std::optional<absl::Time> tl_end;
+        if (node_time_limit_seconds.has_value() &&
+            target->StartTime() > absl::UnixEpoch()) {
+          tl_end = target->StartTime() + new_time_limit + suspended_duration;
+        }
+        std::optional<absl::Time> deadline_end;
+        if (node_deadline_time.has_value() &&
+            *node_deadline_time != kJobMaxTimeStampSec) {
+          deadline_end = absl::FromUnixSeconds(*node_deadline_time);
+        }
         running_jobs_craneds.push_back(
             {.job_id = target->JobId(),
              .craned_ids = target->executing_craned_ids,
              .node_time_limit_seconds = node_time_limit_seconds,
              .node_deadline_time = node_deadline_time,
+             .time_limit_end_time = tl_end,
+             .deadline_end_time = deadline_end,
              .committed_time_limit = new_time_limit,
              .committed_deadline = new_deadline});
       }
@@ -3359,9 +3377,24 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
         return FormatRichErr(CraneErrCode::ERR_RPC_FAILURE, "");
       }
 
+      // Compute fresh relative remaining durations right before each node RPC
+      // so DB persistence and earlier node RPCs do not drift the timer window.
+      const absl::Time sync_now = absl::Now();
+      std::optional<int64_t> tl_remaining_ms;
+      if (sync_target.time_limit_end_time.has_value()) {
+        tl_remaining_ms = absl::ToInt64Milliseconds(
+            *sync_target.time_limit_end_time - sync_now);
+      }
+      std::optional<int64_t> deadline_remaining_ms;
+      if (sync_target.deadline_end_time.has_value()) {
+        deadline_remaining_ms = absl::ToInt64Milliseconds(
+            *sync_target.deadline_end_time - sync_now);
+      }
+
       CraneErrCode err = stub->ChangeJobTimeConstraint(
           sync_target.job_id, sync_target.node_time_limit_seconds,
-          sync_target.node_deadline_time);
+          sync_target.node_deadline_time, tl_remaining_ms,
+          deadline_remaining_ms);
       if (err != CraneErrCode::SUCCESS) {
         CRANE_ERROR(
             "Failed to change time limit or deadline of job #{} on Node {}: {}",
@@ -3656,6 +3689,8 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
     std::vector<CranedId> executing_nodes;
     int64_t new_time_limit_secs = 0;
     std::optional<int64_t> new_deadline_secs;
+    absl::Time resumed_tl_end = absl::UnixEpoch();
+    std::optional<absl::Time> resumed_deadline;
     absl::Time prev_end_time = absl::InfinitePast();
     absl::Time prev_suspend_time = absl::InfinitePast();
     absl::Duration prev_accumulated_suspended = absl::ZeroDuration();
@@ -3822,10 +3857,13 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
       // deadline independent so craned/csupervisor select the true cause.
       new_time_limit_secs =
           absl::ToInt64Seconds(job->time_limit + new_accumulated_suspended);
+      resumed_tl_end =
+          job->StartTime() + job->time_limit + new_accumulated_suspended;
 
       // Also send deadline to craned if it's set
       if (job->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
         new_deadline_secs = absl::ToUnixSeconds(job->deadline_time);
+        resumed_deadline = job->deadline_time;
       }
     }
 
@@ -4019,8 +4057,23 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
     for (const CranedId& craned_id : executing_nodes) {
       auto stub = g_craned_keeper->GetCranedStub(craned_id);
       if (stub && !stub->Invalid()) {
+        // Compute fresh relative remaining durations right before each node
+        // RPC so latency from preceding nodes does not inflate subsequent
+        // nodes' timer budgets.
+        const absl::Time resume_sync_now = absl::Now();
+        const std::optional<int64_t> resumed_tl_remaining_ms =
+            resumed_tl_end > absl::UnixEpoch()
+                ? std::optional<int64_t>(absl::ToInt64Milliseconds(
+                      resumed_tl_end - resume_sync_now))
+                : std::nullopt;
+        const std::optional<int64_t> resumed_deadline_remaining_ms =
+            resumed_deadline.has_value()
+                ? std::optional<int64_t>(absl::ToInt64Milliseconds(
+                      *resumed_deadline - resume_sync_now))
+                : std::nullopt;
         CraneErrCode err = stub->ChangeJobTimeConstraint(
-            job_id, new_time_limit_secs, new_deadline_secs);
+            job_id, new_time_limit_secs, new_deadline_secs,
+            resumed_tl_remaining_ms, resumed_deadline_remaining_ms);
         if (err != CraneErrCode::SUCCESS) {
           // Check if job completed concurrently before treating as failure
           bool job_completed = false;
@@ -6448,7 +6501,8 @@ void JobScheduler::StepStatusChangeAsync(
     google::protobuf::Timestamp timestamp,
     std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure,
     bool clamp_to_expected_end, bool node_launch_fault,
-    std::string node_drain_reason) {
+    std::string node_drain_reason,
+    std::optional<int64_t> monotonic_elapsed_ms) {
   EnqueueStepStatus_({.job_id = job_id,
                       .step_id = step_id,
                       .exit_code = exit_code,
@@ -6460,7 +6514,8 @@ void JobScheduler::StepStatusChangeAsync(
                       .mpi_failure = mpi_failure,
                       .clamp_to_expected_end = clamp_to_expected_end,
                       .node_launch_fault = node_launch_fault,
-                      .node_drain_reason = std::move(node_drain_reason)});
+                      .node_drain_reason = std::move(node_drain_reason),
+                      .monotonic_elapsed_ms = monotonic_elapsed_ms});
 }
 
 void JobScheduler::QueueMpiCancellation_(const CommonStepInCtld& step) {
@@ -6782,7 +6837,7 @@ JobScheduler::JobStatusChangeArg::ApplyTo(
   return step.StepStatusChange(new_status, exit_code, reason, craned_index,
                                timestamp, &context, final_status, mpi_failure,
                                clamp_to_expected_end, node_launch_fault,
-                               node_drain_reason);
+                               node_drain_reason, monotonic_elapsed_ms);
 }
 
 void JobScheduler::CleanJobStatusChangeQueueCb_() {
@@ -6923,7 +6978,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         job_finished_status = step->StepStatusChange(
             new_status, exit_code, reason, craned_index, timestamp, &context,
             arg.clamp_to_expected_end, arg.node_launch_fault,
-            arg.node_drain_reason);
+            arg.node_drain_reason, arg.monotonic_elapsed_ms);
       } else {
         CommonStepInCtld* step = job->GetStep(step_id);
         if (step == nullptr) {
@@ -7927,8 +7982,12 @@ void JobScheduler::QueryJobsInRam(
         req_step_it->second.contains(step->StepId())) {
       auto* step_info = step_info_list->Add();
       step->SetFieldsOfStepInfo(step_info);
-      step_info->mutable_elapsed_time()->set_seconds(
-          ToInt64Seconds(now - step->StartTime()));
+      const int64_t step_elapsed =
+          step->Status() == crane::grpc::Pending
+              ? 0
+              : util::accounting::ElapsedSeconds(step->StartTime(), now)
+                    .value_or(0);
+      step_info->mutable_elapsed_time()->set_seconds(step_elapsed);
       step_info->mutable_req_total_res_view()->set_cpu_count(
           ConvertCpuCountForClient(step->req_total_res_view.GetCpuCount()));
       step_info->mutable_allocated_res_view()->set_cpu_count(
@@ -7963,8 +8022,16 @@ void JobScheduler::QueryJobsInRam(
 
     crane::grpc::JobInfo job_info;
     job.SetFieldsOfJobInfo(&job_info);
-    job_info.mutable_elapsed_time()->set_seconds(
-        ToInt64Seconds(now - job.StartTime()));
+    const absl::Time elapsed_end =
+        (state == crane::grpc::Completing && job.Status() != state)
+            ? job.EndTime()
+            : now;
+    const int64_t job_elapsed =
+        state == crane::grpc::Pending
+            ? 0
+            : util::accounting::ElapsedSeconds(job.StartTime(), elapsed_end)
+                  .value_or(0);
+    job_info.mutable_elapsed_time()->set_seconds(job_elapsed);
     job_info.mutable_req_total_res_view()->set_cpu_count(
         ConvertCpuCountForClient(job.req_total_res_view.GetCpuCount()));
     job_info.mutable_allocated_res_view()->set_cpu_count(
@@ -7973,10 +8040,6 @@ void JobScheduler::QueryJobsInRam(
     if (remaining_array_spec)
       *job_info.mutable_array_spec() = *remaining_array_spec;
     job_info.set_status(state);
-    if (state == crane::grpc::Completing && job.Status() != state) {
-      job_info.mutable_elapsed_time()->set_seconds(
-          ToInt64Seconds(job.EndTime() - job.StartTime()));
-    }
 
     if (request->omit_steps()) return job_info;
     auto* proto_steps = job_info.mutable_step_info_list();

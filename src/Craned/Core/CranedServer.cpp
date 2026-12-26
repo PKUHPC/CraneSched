@@ -442,9 +442,18 @@ grpc::Status CranedServiceImpl::ChangeJobTimeConstraint(
       request->has_deadline_time()
           ? std::optional<int64_t>(request->deadline_time())
           : std::nullopt;
+  std::optional<int64_t> time_limit_remaining_ms =
+      request->has_time_limit_remaining_ms()
+          ? std::optional<int64_t>(request->time_limit_remaining_ms())
+          : std::nullopt;
+  std::optional<int64_t> deadline_remaining_ms =
+      request->has_deadline_remaining_ms()
+          ? std::optional<int64_t>(request->deadline_remaining_ms())
+          : std::nullopt;
 
   auto err = g_job_mgr->ChangeStepTimeConstraint(
-      request->job_id(), kPrimaryStepId, time_limit_seconds, deadline_time);
+      request->job_id(), kPrimaryStepId, time_limit_seconds, deadline_time,
+      time_limit_remaining_ms, deadline_remaining_ms);
   if (!err) {
     CRANE_ERROR("[Step #{}.{}] Failed to change job time constraint",
                 request->job_id(), kPrimaryStepId);
@@ -705,10 +714,15 @@ grpc::Status CranedServiceImpl::StepStatusChange(
   }
   std::optional<crane::grpc::JobStatus> final_status;
   if (request->has_final_status()) final_status = request->final_status();
+  std::optional<int64_t> monotonic_elapsed_ms;
+  if (request->has_monotonic_elapsed_ms() &&
+      request->monotonic_elapsed_ms() >= 0) {
+    monotonic_elapsed_ms = request->monotonic_elapsed_ms();
+  }
   g_job_mgr->StepStatusChangeAsync(
       request->job_id(), request->step_id(), request->new_status(),
       request->exit_code(), request->reason(), final_status,
-      request->timestamp(), request->mpi_failure());
+      request->timestamp(), request->mpi_failure(), monotonic_elapsed_ms);
   response->set_ok(true);
   return Status::OK;
 }

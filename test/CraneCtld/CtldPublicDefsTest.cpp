@@ -29,6 +29,7 @@
 #include "CtldPublicDefs.h"
 #include "Database/EmbeddedDbClient.h"
 #include "Node/CranedMetaContainer.h"
+#include "crane/AccountingTime.h"
 #include "crane/PrologEpilogExecutor.h"
 
 namespace {
@@ -2856,5 +2857,273 @@ TEST(CtldStepStateMachineTest, PrimaryStepStartHookSnapshot) {
                                              0U, "", "node-1", TimestampAt(705),
                                              &ctx);
     EXPECT_TRUE(ctx.started_jobs.empty());
+  }
+}
+
+TEST(CtldStepClockSkewTest,
+     StepOnNodeFinishUsesMonotonicElapsedOverSkewedNodeWallClock) {
+  for (const int64_t skew_sec : {-80LL, +217LL}) {
+    SCOPED_TRACE(skew_sec);
+    Ctld::JobInCtld job;
+    job.SetJobId(88);
+    const absl::Time start = absl::FromUnixSeconds(1700000000);
+    job.SetStartTime(start);
+    auto step = MakePrimaryStep(&job, {"node-a"});
+    step->SetStartTime(start);
+    step->SetStatus(crane::grpc::Running);
+    step->SetConfiguringNodes({});
+    step->SetRunningNodes({"node-a"});
+    Ctld::StepStatusChangeContext ctx;
+
+    // Even if node-a's wall clock is skewed -80s or +217s, monotonic_elapsed_ms
+    // (20050ms) resolves end_time cleanly in CraneCtld's clock domain.
+    const auto skewed_ts = TimestampAt(1700000000 + 20 + skew_sec);
+    step->StepStatusChange(crane::grpc::Completing,
+                           ExitCode::EC_EXCEED_TIME_LIMIT, "time limit",
+                           "node-a", skewed_ts, &ctx,
+                           crane::grpc::ExceedTimeLimit, /*mpi_failure=*/false,
+                           /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                           /*node_drain_reason=*/{},
+                           /*monotonic_elapsed_ms=*/20050);
+    step->StepStatusChange(crane::grpc::ExceedTimeLimit,
+                           ExitCode::EC_EXCEED_TIME_LIMIT, "time limit",
+                           "node-a", skewed_ts, &ctx, std::nullopt,
+                           /*mpi_failure=*/false, /*is_synthetic=*/false,
+                           /*node_launch_fault=*/false,
+                           /*node_drain_reason=*/{},
+                           /*monotonic_elapsed_ms=*/20050);
+
+    EXPECT_EQ(step->EndTime(), absl::FromUnixSeconds(1700000020));
+    EXPECT_EQ(
+        util::accounting::ElapsedSeconds(step->StartTime(), step->EndTime()),
+        20LL);
+  }
+}
+
+TEST(CtldStepClockSkewTest,
+     StepOnNodeFinishFallbacksMultiNodeMaxAndDaemonStep) {
+  const absl::Time start = absl::FromUnixSeconds(1700000000);
+
+  // 1. Missing or negative monotonic_elapsed_ms and synthetic finishes fall
+  // back to the controller-domain timestamp passed in by CtldGrpcServer.
+  for (const auto& [is_synthetic, mono_ms, expected_end_sec] :
+       std::vector<std::tuple<bool, std::optional<int64_t>, int64_t>>{
+           {false, std::nullopt, 1700000035},
+           {false, -500LL, 1700000035},
+           {true, 5000LL, 1700000035},
+       }) {
+    Ctld::JobInCtld job;
+    job.SetJobId(89);
+    job.SetStartTime(start);
+    auto step = MakePrimaryStep(&job, {"node-a"});
+    step->SetStartTime(start);
+    step->SetStatus(crane::grpc::Completing);
+    step->SetConfiguringNodes({});
+    step->SetRunningNodes({"node-a"});
+    Ctld::StepStatusChangeContext ctx;
+
+    const auto ctld_ts = TimestampAt(1700000035);
+    step->StepStatusChange(crane::grpc::Failed, ExitCode::EC_CRANED_DOWN,
+                           "fallback", "node-a", ctld_ts, &ctx, std::nullopt,
+                           /*mpi_failure=*/false, is_synthetic,
+                           /*node_launch_fault=*/false,
+                           /*node_drain_reason=*/{}, mono_ms);
+    EXPECT_EQ(step->EndTime(), absl::FromUnixSeconds(expected_end_sec));
+  }
+
+  // 2. Multi-node max aggregation picks the maximum monotonic elapsed across
+  // nodes regardless of skewed wall-clock timestamps.
+  {
+    Ctld::JobInCtld job;
+    job.SetJobId(90);
+    job.SetStartTime(start);
+    auto step = MakePrimaryStep(&job, {"node-a", "node-b"});
+    step->SetStartTime(start);
+    step->SetStatus(crane::grpc::Completing);
+    step->SetConfiguringNodes({});
+    step->SetRunningNodes({"node-a", "node-b"});
+    Ctld::StepStatusChangeContext ctx;
+
+    step->StepStatusChange(crane::grpc::Completed, 0, "", "node-a",
+                           TimestampAt(1700000500), &ctx, std::nullopt, false,
+                           false, false, {}, /*monotonic_elapsed_ms=*/12000);
+    step->StepStatusChange(crane::grpc::Completed, 0, "", "node-b",
+                           TimestampAt(1699999900), &ctx, std::nullopt, false,
+                           false, false, {}, /*monotonic_elapsed_ms=*/18000);
+    EXPECT_EQ(step->EndTime(), absl::FromUnixSeconds(1700000018));
+  }
+
+  // 3. DaemonStepInCtld also resolves end_time from monotonic_elapsed_ms.
+  {
+    CompletingStep daemon(crane::grpc::DAEMON, {"node-a"});
+    daemon.job.SetStartTime(start);
+    daemon.step->SetStartTime(start);
+    Ctld::StepStatusChangeContext ctx;
+
+    daemon.job.DaemonStep()->StepStatusChange(
+        crane::grpc::Completed, 0, "", "node-a", TimestampAt(1699999920), &ctx,
+        /*is_synthetic=*/false, /*node_launch_fault=*/false,
+        /*node_drain_reason=*/{}, /*monotonic_elapsed_ms=*/25000);
+    EXPECT_EQ(daemon.step->EndTime(), absl::FromUnixSeconds(1700000025));
+  }
+
+  // 4. Live controller timestamp within 2s of exact_start + monotonic_elapsed
+  // preserves the controller completion second (no 1s early truncation on
+  // sub-second start_time / dispatch RTT), while a 40s-delayed report anchors
+  // on exact_start + monotonic_elapsed.
+  {
+    const absl::Time exact_start =
+        absl::FromUnixSeconds(1700000011) + absl::Milliseconds(950);
+    {
+      Ctld::JobInCtld job;
+      job.SetJobId(92);
+      job.SetStartTime(exact_start);
+      auto step = MakePrimaryStep(&job, {"node-a"});
+      step->SetStartTime(exact_start);
+      step->SetStatus(crane::grpc::Completing);
+      step->SetConfiguringNodes({});
+      step->SetRunningNodes({"node-a"});
+      Ctld::StepStatusChangeContext ctx;
+
+      google::protobuf::Timestamp live_ctld_ts;
+      live_ctld_ts.set_seconds(1700000015);
+      live_ctld_ts.set_nanos(50'000'000);
+      step->StepStatusChange(crane::grpc::Deadline,
+                             ExitCode::EC_REACHED_DEADLINE, "deadline",
+                             "node-a", live_ctld_ts, &ctx, std::nullopt, false,
+                             false, false, {}, /*monotonic_elapsed_ms=*/3020);
+      EXPECT_EQ(step->EndTime(), absl::FromUnixSeconds(1700000015));
+    }
+    {
+      Ctld::JobInCtld job;
+      job.SetJobId(93);
+      job.SetStartTime(exact_start);
+      auto step = MakePrimaryStep(&job, {"node-a"});
+      step->SetStartTime(exact_start);
+      step->SetStatus(crane::grpc::Completing);
+      step->SetConfiguringNodes({});
+      step->SetRunningNodes({"node-a"});
+      Ctld::StepStatusChangeContext ctx;
+
+      // 40s delayed report must NOT inflate end_time to 1700000055.
+      step->StepStatusChange(crane::grpc::Deadline,
+                             ExitCode::EC_REACHED_DEADLINE, "deadline",
+                             "node-a", TimestampAt(1700000055), &ctx,
+                             std::nullopt, false, false, false, {},
+                             /*monotonic_elapsed_ms=*/3100);
+      EXPECT_EQ(step->EndTime(), absl::FromUnixSeconds(1700000015));
+    }
+  }
+}
+
+TEST(CtldStepClockSkewTest,
+     NodeClockSkewTrackerWarnsRateLimitedAndLogsRecovery) {
+  using util::accounting::ClockSkewEvent;
+  using util::accounting::NodeClockSkewTracker;
+
+  NodeClockSkewTracker tracker(/*warn_threshold_sec=*/5,
+                               std::chrono::seconds(300));
+  const auto t0 = std::chrono::steady_clock::now();
+
+  // Within threshold (+/- 4s): no warning.
+  auto obs = tracker.Observe("cn01", 1004, 1000, /*always_warn=*/true, t0);
+  EXPECT_EQ(obs.event, ClockSkewEvent::kNone);
+  EXPECT_EQ(obs.skew_sec, 4);
+
+  // Register with +30s skew warns immediately.
+  obs = tracker.Observe("cn01", 1030, 1000, /*always_warn=*/true, t0);
+  EXPECT_EQ(obs.event, ClockSkewEvent::kWarn);
+  EXPECT_EQ(obs.skew_sec, 30);
+
+  // Subsequent ping within warn_interval is rate-limited.
+  obs = tracker.Observe("cn01", 1031, 1000, /*always_warn=*/false,
+                        t0 + std::chrono::seconds(15));
+  EXPECT_EQ(obs.event, ClockSkewEvent::kNone);
+
+  // Ping after warn_interval warns again.
+  obs = tracker.Observe("cn01", 920, 1000, /*always_warn=*/false,
+                        t0 + std::chrono::seconds(300));
+  EXPECT_EQ(obs.event, ClockSkewEvent::kWarn);
+  EXPECT_EQ(obs.skew_sec, -80);
+
+  // Re-register while still skewed always warns.
+  obs = tracker.Observe("cn01", 920, 1000, /*always_warn=*/true,
+                        t0 + std::chrono::seconds(305));
+  EXPECT_EQ(obs.event, ClockSkewEvent::kWarn);
+
+  // Hysteresis around threshold boundary (4s) must not flap kResolved/kWarn.
+  obs = tracker.Observe("cn01", 1004, 1000, /*always_warn=*/false,
+                        t0 + std::chrono::seconds(310));
+  EXPECT_EQ(obs.event, ClockSkewEvent::kNone);
+  obs = tracker.Observe("cn01", 1005, 1000, /*always_warn=*/false,
+                        t0 + std::chrono::seconds(315));
+  EXPECT_EQ(obs.event, ClockSkewEvent::kNone);
+
+  // Returning clearly within threshold emits a single recovery notice.
+  obs = tracker.Observe("cn01", 1002, 1000, /*always_warn=*/false,
+                        t0 + std::chrono::seconds(320));
+  EXPECT_EQ(obs.event, ClockSkewEvent::kResolved);
+  obs = tracker.Observe("cn01", 1001, 1000, /*always_warn=*/false,
+                        t0 + std::chrono::seconds(335));
+  EXPECT_EQ(obs.event, ClockSkewEvent::kNone);
+
+  // Extreme wire timestamps must not trigger signed-overflow UB.
+  obs = tracker.Observe("cn02", std::numeric_limits<int64_t>::max(), -10,
+                        /*always_warn=*/false, t0);
+  EXPECT_EQ(obs.event, ClockSkewEvent::kWarn);
+  EXPECT_EQ(obs.skew_sec, std::numeric_limits<int64_t>::max());
+  EXPECT_TRUE(tracker.IsSkewed("cn02"));
+  tracker.RemoveNode("cn02");
+  EXPECT_FALSE(tracker.IsSkewed("cn02"));
+}
+
+TEST(CtldStepClockSkewTest,
+     PrimaryStepMonotonicOriginIgnoresDaemonConfiguringDelay) {
+  // Simulate a job whose DaemonStep spent 10s in Configuring (e.g. prolog or
+  // container setup) before InitPrimaryStepFromJob created the Primary step.
+  Ctld::JobInCtld job;
+  job.type = crane::grpc::Batch;
+  job.SetJobId(91);
+  job.name = "delayed-primary";
+  job.time_limit = absl::Seconds(60);
+  const absl::Time job_start =
+      util::accounting::Normalize(absl::Now() - absl::Seconds(10));
+  job.SetStartTime(job_start);
+  job.SetEndTime(job_start + absl::Seconds(60));
+  SetupJobAllocation(job, {"node-a"});
+  job.executing_craned_ids = {"node-a"};
+  job.SetStepResAvail(job.AllocatedRes());
+
+  auto primary = std::make_unique<Ctld::CommonStepInCtld>();
+  primary->InitPrimaryStepFromJob(job);
+  EXPECT_EQ(primary->StartTime(), job_start);
+  // Monotonic origin is anchored at Primary dispatch time, ~10s after job_start
+  EXPECT_GE(primary->MonotonicOriginTime(), job_start + absl::Seconds(9));
+
+  // Pin deterministic origin at job_start + 10s and verify both live finish
+  // (ctld_ts = job_start + 15s) and delayed delivery (ctld_ts = job_start +
+  // 25s) resolve to job_start + 15s rather than rewinding to job_start + 5s.
+  const absl::Time dispatch = job_start + absl::Seconds(10);
+  for (const int64_t delivery_delay_sec : {0LL, 10LL}) {
+    SCOPED_TRACE(delivery_delay_sec);
+    Ctld::JobInCtld j;
+    j.SetJobId(92);
+    j.SetStartTime(job_start);
+    auto step = MakePrimaryStep(&j, {"node-a"});
+    step->SetStartTime(job_start);
+    step->SetMonotonicOriginTime(dispatch);
+    step->SetStatus(crane::grpc::Completing);
+    step->SetConfiguringNodes({});
+    step->SetRunningNodes({"node-a"});
+    Ctld::StepStatusChangeContext ctx;
+
+    const auto ctld_ts =
+        TimestampAt(absl::ToUnixSeconds(dispatch) + 5 + delivery_delay_sec);
+    step->StepStatusChange(crane::grpc::Completed, 0U, "", "node-a", ctld_ts,
+                           &ctx, std::nullopt, /*mpi_failure=*/false,
+                           /*is_synthetic=*/false, /*node_launch_fault=*/false,
+                           /*node_drain_reason=*/{},
+                           /*monotonic_elapsed_ms=*/5000);
+    EXPECT_EQ(step->EndTime(), dispatch + absl::Seconds(5));
   }
 }

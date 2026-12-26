@@ -64,7 +64,9 @@ class SupervisorStub {
   CraneErrCode ChangeStepTimeConstraint(
       std::optional<int64_t> time_limit_seconds,
       std::optional<int64_t> deadline_time, bool suspend_timer = false,
-      const std::string& suspend_token = {});
+      const std::string& suspend_token = {},
+      std::optional<int64_t> time_limit_remaining_ms = std::nullopt,
+      std::optional<int64_t> deadline_remaining_ms = std::nullopt);
   CraneErrCode MigrateSshProcToCg(pid_t pid);
   CraneErrCode ShutdownSupervisor();
   CraneErrCode ReceiveMpiEndpoints(

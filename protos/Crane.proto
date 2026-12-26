@@ -49,6 +49,9 @@ message StepStatusChangeRequest {
   bool mpi_failure = 10;
   bool node_launch_fault = 11;
   string node_drain_reason = 12;
+  // Monotonic elapsed milliseconds on the compute node (steady_clock) from step
+  // start to this status event, avoiding cross-node wall-clock skew.
+  optional int64 monotonic_elapsed_ms = 13;
 }
 
 message StepStatusChangeReply {
@@ -169,6 +172,7 @@ message CranedRegisterRequest {
   CranedRemoteMeta remote_meta = 2;
   google.protobuf.Timestamp token = 3;
   bytes session_id = 4;
+  optional google.protobuf.Timestamp node_time = 5;
 }
 
 message CranedRegisterReply {
@@ -180,6 +184,7 @@ message CranedPingRequest {
   optional uint32 cpu_load = 2;  // Five-minute load in hundredths.
   optional uint64 free_memory_mb = 3;
   bytes session_id = 4;
+  optional google.protobuf.Timestamp node_time = 5;
 }
 
 message CranedPingReply {
@@ -313,6 +318,8 @@ message ChangeJobTimeConstraintRequest {
   uint32 job_id = 1;
   optional int64 time_limit_seconds = 2;
   optional int64 deadline_time = 3;
+  optional int64 time_limit_remaining_ms = 4;
+  optional int64 deadline_remaining_ms = 5;
 }
 
 message ChangeJobTimeConstraintReply {

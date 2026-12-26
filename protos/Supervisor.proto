@@ -142,6 +142,8 @@ message InitSupervisorRequest {
   string trace_level = 43;
 
   uint32 cpu_affinity_mask_bytes = 44;  // Zero if the node could not determine the mask size.
+  optional int64 pre_supervisor_elapsed_ms =
+      45;  // Monotonic ms elapsed in Craned before supervisor spawn (includes prolog/prep).
 }
 
 message SupervisorReady {
@@ -177,6 +179,8 @@ message ChangeStepTimeConstraintRequest {
   optional int64 deadline_time = 2;
   bool suspend_timer = 3;
   string suspend_token = 4;
+  optional int64 time_limit_remaining_ms = 5;
+  optional int64 deadline_remaining_ms = 6;
 }
 
 message ChangeStepTimeConstraintReply {

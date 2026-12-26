@@ -45,6 +45,7 @@ StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d,
       supv_pid(supv_pid),
       step_to_d(step_to_d),
       requested_gids(step_to_d.gids().begin(), step_to_d.gids().end()),
+      created_steady_time(std::nullopt),
       status(status),
       supervisor_stub(supervisor_stub) {}
 
@@ -277,6 +278,13 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
     init_req.set_crane_base_dir(g_config.CraneBaseDir);
     init_req.set_crane_script_dir(g_config.CranedScriptDir);
     init_req.mutable_step_spec()->CopyFrom(step_to_d);
+    if (const auto pre_ms = MonotonicElapsedMs(); pre_ms.has_value()) {
+      init_req.set_pre_supervisor_elapsed_ms(*pre_ms);
+      if (init_req.step_spec().has_deadline_remaining_ms()) {
+        init_req.mutable_step_spec()->set_deadline_remaining_ms(
+            init_req.step_spec().deadline_remaining_ms() - *pre_ms);
+      }
+    }
     for (const auto& [craned_id, endpoint] : node_endpoints) {
       (*init_req.mutable_craned_id_to_node_hostname())[craned_id] =
           endpoint.hostname();

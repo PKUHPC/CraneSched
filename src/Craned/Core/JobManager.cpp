@@ -145,7 +145,8 @@ bool CheckSupervisorCompletion_(CompletingStepState& state,
             .final_status = StepStatus::Failed,
             .exit_code = ExitCode::EC_RPC_ERR,
             .reason = "Supervisor not responding during step completion",
-            .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime()};
+            .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime(),
+            .monotonic_elapsed_ms = step->MonotonicElapsedMs()};
       }
       state.sigkill_sent = true;
     }
@@ -166,7 +167,8 @@ bool CheckSupervisorCompletion_(CompletingStepState& state,
           .exit_code = ExitCode::EC_RPC_ERR,
           .reason =
               "Timed out waiting for terminal status after supervisor exit",
-          .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime()};
+          .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime(),
+          .monotonic_elapsed_ms = step->MonotonicElapsedMs()};
     } else {
       CRANE_TRACE(
           "[Step #{}.{}] Supervisor exited but pending_terminal_status "
@@ -1285,7 +1287,8 @@ bool JobManager::EvCheckSupervisorRunning_() {
               .reason = pt.reason,
               .timestamp = pt.timestamp,
               .node_launch_fault = pt.node_launch_fault,
-              .node_drain_reason = pt.node_drain_reason};
+              .node_drain_reason = pt.node_drain_reason,
+              .monotonic_elapsed_ms = pt.monotonic_elapsed_ms};
         }
         daemon_cleanup_requests.emplace_back(
             DaemonCleanupRequest{.job_id = step->job_id,
@@ -1496,7 +1499,9 @@ CraneErrCode JobManager::ExecuteStepAsync(
 CraneExpected<void> JobManager::ChangeStepTimeConstraint(
     job_id_t job_id, step_id_t step_id,
     std::optional<int64_t> time_limit_seconds,
-    std::optional<int64_t> deadline_time) {
+    std::optional<int64_t> deadline_time,
+    std::optional<int64_t> time_limit_remaining_ms,
+    std::optional<int64_t> deadline_remaining_ms) {
   auto is_step_missing_or_finished = [this, job_id, step_id]() {
     auto job = m_job_map_.GetValueExclusivePtr(job_id);
     if (!job) return true;
@@ -1545,7 +1550,9 @@ CraneExpected<void> JobManager::ChangeStepTimeConstraint(
     return std::unexpected{CraneErrCode::ERR_RPC_FAILURE};
   }
 
-  auto err = stub->ChangeStepTimeConstraint(time_limit_seconds, deadline_time);
+  auto err = stub->ChangeStepTimeConstraint(
+      time_limit_seconds, deadline_time, /*suspend_timer=*/false,
+      /*suspend_token=*/{}, time_limit_remaining_ms, deadline_remaining_ms);
   int64_t sec = time_limit_seconds.value_or(deadline_time.value_or(0));
   if (err != CraneErrCode::SUCCESS) {
     if (is_step_missing_or_finished()) return {};
@@ -1843,15 +1850,16 @@ void JobManager::FreeStepAllocation_(
       auto& pt = terminal_status.value();
       CRANE_TRACE("[Step #{}.{}] Sending terminal status {} after cleanup.",
                   job_id, step_id, pt.final_status);
-      g_ctld_client->StepStatusChangeAsync(
-          StepStatusChangeQueueElem{.job_id = job_id,
-                                    .step_id = step_id,
-                                    .new_status = pt.final_status,
-                                    .exit_code = pt.exit_code,
-                                    .reason = pt.reason,
-                                    .timestamp = pt.timestamp,
-                                    .node_launch_fault = pt.node_launch_fault,
-                                    .node_drain_reason = pt.node_drain_reason});
+      g_ctld_client->StepStatusChangeAsync(StepStatusChangeQueueElem{
+          .job_id = job_id,
+          .step_id = step_id,
+          .new_status = pt.final_status,
+          .exit_code = pt.exit_code,
+          .reason = pt.reason,
+          .timestamp = pt.timestamp,
+          .node_launch_fault = pt.node_launch_fault,
+          .node_drain_reason = pt.node_drain_reason,
+          .monotonic_elapsed_ms = pt.monotonic_elapsed_ms});
     }
     ResolveStepCleanupWaiters_(StepKey{job_id, step_id}, CraneErrCode::SUCCESS);
   }
@@ -2119,7 +2127,8 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
           .reason = status_change.reason.value_or(""),
           .timestamp = status_change.timestamp,
           .node_launch_fault = status_change.node_launch_fault,
-          .node_drain_reason = status_change.node_drain_reason};
+          .node_drain_reason = status_change.node_drain_reason,
+          .monotonic_elapsed_ms = status_change.monotonic_elapsed_ms};
     } else if (daemon_terminal) {
       pending_terminal = StepInstance::PendingTerminalStatus{
           .final_status = status_change.new_status,
@@ -2127,7 +2136,8 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
           .reason = status_change.reason.value_or(""),
           .timestamp = status_change.timestamp,
           .node_launch_fault = status_change.node_launch_fault,
-          .node_drain_reason = status_change.node_drain_reason};
+          .node_drain_reason = status_change.node_drain_reason,
+          .monotonic_elapsed_ms = status_change.monotonic_elapsed_ms};
     }
 
     // Lambda to update step fields once we have the pointer.
@@ -2199,7 +2209,8 @@ void JobManager::ActivateStepStatusChangeAsync_(
     uint32_t exit_code, std::optional<std::string> reason,
     std::optional<crane::grpc::JobStatus> final_status,
     const google::protobuf::Timestamp& timestamp, bool mpi_failure,
-    bool node_launch_fault, std::string node_drain_reason) {
+    bool node_launch_fault, std::string node_drain_reason,
+    std::optional<int64_t> monotonic_elapsed_ms) {
   StepStatusChangeQueueElem status_change{
       .job_id = job_id,
       .step_id = step_id,
@@ -2209,7 +2220,8 @@ void JobManager::ActivateStepStatusChangeAsync_(
       .mpi_failure = mpi_failure,
       .timestamp = std::move(timestamp),
       .node_launch_fault = node_launch_fault,
-      .node_drain_reason = std::move(node_drain_reason)};
+      .node_drain_reason = std::move(node_drain_reason),
+      .monotonic_elapsed_ms = monotonic_elapsed_ms};
   if (reason.has_value()) status_change.reason = std::move(reason);
 
   m_step_status_change_queue_.enqueue(std::move(status_change));
@@ -2831,12 +2843,15 @@ void JobManager::StepStatusChangeAsync(
     job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus new_status,
     uint32_t exit_code, std::optional<std::string> reason,
     std::optional<crane::grpc::JobStatus> final_status,
-    const google::protobuf::Timestamp& timestamp, bool mpi_failure) {
+    const google::protobuf::Timestamp& timestamp, bool mpi_failure,
+    std::optional<int64_t> monotonic_elapsed_ms) {
   CRANE_INFO("[Step #{}.{}] is doing StepStatusChange, new status: {}", job_id,
              step_id, new_status);
-  ActivateStepStatusChangeAsync_(job_id, step_id, new_status, exit_code,
-                                 std::move(reason), std::move(final_status),
-                                 timestamp, mpi_failure);
+  ActivateStepStatusChangeAsync_(
+      job_id, step_id, new_status, exit_code, std::move(reason),
+      std::move(final_status), timestamp, mpi_failure,
+      /*node_launch_fault=*/false, /*node_drain_reason=*/{},
+      monotonic_elapsed_ms);
 }
 
 bool JobManager::ReceiveMpiEndpoints(

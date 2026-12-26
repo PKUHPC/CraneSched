@@ -3836,7 +3836,8 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
       g_craned_client->StepStatusChangeAsync(
           StepStatus::Completing, status.max_exit_code,
           status.final_reason_on_termination,
-          status.final_status_on_termination, mpi_failure);
+          status.final_status_on_termination, mpi_failure,
+          m_step_.MonotonicElapsedMs());
     }
 
     CRANE_DEBUG("[Step #{}.{}] Final result: {} (exit code: {}, reason: {}).",
@@ -3894,8 +3895,9 @@ void TaskManager::CompleteStepBeforeTaskStart_(uint32_t exit_code,
     m_step_.ExecuteSpan().End();
   }
 
-  g_craned_client->StepStatusChangeAsync(StepStatus::Completing, exit_code,
-                                         reason, final_status_val);
+  g_craned_client->StepStatusChangeAsync(
+      StepStatus::Completing, exit_code, reason, final_status_val,
+      /*mpi_failure=*/false, m_step_.MonotonicElapsedMs());
   ShutdownSupervisorAsync(final_status_val, exit_code, std::move(reason));
 }
 
@@ -4062,7 +4064,9 @@ std::future<CraneExpected<EnvMap>> TaskManager::QueryStepEnvAsync() {
 
 std::future<CraneErrCode> TaskManager::ChangeStepTimeConstraintAsync(
     std::optional<int64_t> time_limit, std::optional<int64_t> deadline_time,
-    bool suspend_timer, std::string suspend_token) {
+    bool suspend_timer, std::string suspend_token,
+    std::optional<int64_t> time_limit_remaining_ms,
+    std::optional<int64_t> deadline_remaining_ms) {
   std::promise<CraneErrCode> ok_promise;
   auto ok_future = ok_promise.get_future();
 
@@ -4071,7 +4075,9 @@ std::future<CraneErrCode> TaskManager::ChangeStepTimeConstraintAsync(
       .time_limit = time_limit,
       .deadline_time = deadline_time,
       .suspend_timer = suspend_timer,
-      .suspend_token = std::move(suspend_token)};
+      .suspend_token = std::move(suspend_token),
+      .time_limit_remaining_ms = time_limit_remaining_ms,
+      .deadline_remaining_ms = deadline_remaining_ms};
 
   m_step_time_constraint_change_queue_.enqueue(std::move(elem));
   m_change_step_time_constraint_async_handle_->send();
@@ -4173,8 +4179,9 @@ void TaskManager::EvShutdownSupervisorCb_() {
         }
         m_step_.GotNewStatus(StepStatus::Completing);
         CRANE_DEBUG("Sending Completing as daemon step (final: {}).", status);
-        g_craned_client->StepStatusChangeAsync(StepStatus::Completing,
-                                               exit_code, reason, status);
+        g_craned_client->StepStatusChangeAsync(
+            StepStatus::Completing, exit_code, reason, status,
+            /*mpi_failure=*/false, m_step_.MonotonicElapsedMs());
       }
     }
 
@@ -4642,7 +4649,8 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
         g_craned_client->StepStatusChangeAsync(
             StepStatus::Completing, final_status.max_exit_code,
             final_status.final_reason_on_termination,
-            final_status.final_status_on_termination);
+            final_status.final_status_on_termination, /*mpi_failure=*/false,
+            m_step_.MonotonicElapsedMs());
       }
 
       g_task_mgr->ShutdownSupervisorAsync(
@@ -4762,7 +4770,28 @@ void TaskManager::AddSignalTimersForRemaining_(
   }
 }
 
+namespace {
+
+using SteadyMsTimePoint = std::chrono::time_point<std::chrono::steady_clock,
+                                                  std::chrono::milliseconds>;
+
+SteadyMsTimePoint SteadyMsAfter(SteadyMsTimePoint base, int64_t delta_ms) {
+  const __int128 sum = static_cast<__int128>(base.time_since_epoch().count()) +
+                       static_cast<__int128>(delta_ms);
+  const int64_t clamped = sum > std::numeric_limits<int64_t>::max()
+                              ? std::numeric_limits<int64_t>::max()
+                              : (sum < std::numeric_limits<int64_t>::min()
+                                     ? std::numeric_limits<int64_t>::min()
+                                     : static_cast<int64_t>(sum));
+  return SteadyMsTimePoint(std::chrono::milliseconds(clamped));
+}
+
+}  // namespace
+
 void TaskManager::EvCleanChangeStepTimeConstraintQueueCb_() {
+  const auto steady_now = std::chrono::steady_clock::now();
+  const auto steady_now_ms =
+      std::chrono::time_point_cast<std::chrono::milliseconds>(steady_now);
   const absl::Time now = absl::Now();
 
   ChangeStepTimeConstraintQueueElem elem;
@@ -4824,17 +4853,52 @@ void TaskManager::EvCleanChangeStepTimeConstraintQueueCb_() {
     DelSignalTimers_();
     CRANE_TRACE("Delete the old timer.");
 
-    // Use the controller's authoritative start_time + time_limit endpoint so
-    // live constraint updates enforce the exact bound validated against future
-    // reservations on cranectld.
-    const absl::Time start_time =
-        absl::FromUnixSeconds(step.start_time().seconds());
-    const absl::Duration new_time_limit =
-        absl::Seconds(step.time_limit().seconds());
-    const absl::Time time_limit_end_time = start_time + new_time_limit;
+    // Prefer controller-computed relative remaining durations (adjusted for
+    // any time spent queued before Running) and retain monotonic target
+    // endpoints so suspend-rollback and unchanged constraints never fall back
+    // to skewed compute-node wall clocks. Fall back to start_time + time_limit
+    // / absolute deadline_time only when omitted by legacy callers without a
+    // monotonic anchor.
+    const int64_t queue_wait_ms = std::max<int64_t>(
+        0, std::chrono::duration_cast<std::chrono::milliseconds>(
+               steady_now - elem.received_at)
+               .count());
+    absl::Time time_limit_end_time;
+    if (elem.time_limit_remaining_ms.has_value()) {
+      const int64_t remaining_ms =
+          *elem.time_limit_remaining_ms - queue_wait_ms;
+      time_limit_end_time = now + absl::Milliseconds(remaining_ms);
+      m_time_limit_steady_end_ = SteadyMsAfter(steady_now_ms, remaining_ms);
+    } else if (!elem.time_limit.has_value() &&
+               m_time_limit_steady_end_.has_value()) {
+      const int64_t remaining_ms =
+          (*m_time_limit_steady_end_ - steady_now_ms).count();
+      time_limit_end_time = now + absl::Milliseconds(remaining_ms);
+    } else {
+      const absl::Time start_time =
+          absl::FromUnixSeconds(step.start_time().seconds());
+      const absl::Duration new_time_limit =
+          absl::Seconds(step.time_limit().seconds());
+      time_limit_end_time = start_time + new_time_limit;
+      m_time_limit_steady_end_ = SteadyMsAfter(
+          steady_now_ms, absl::ToInt64Milliseconds(time_limit_end_time - now));
+    }
     std::optional<absl::Time> deadline_time;
-    if (effective_deadline_time) {
+    if (!effective_deadline_time) {
+      m_deadline_steady_end_.reset();
+    } else if (elem.deadline_remaining_ms.has_value()) {
+      const int64_t remaining_ms = *elem.deadline_remaining_ms - queue_wait_ms;
+      deadline_time = now + absl::Milliseconds(remaining_ms);
+      m_deadline_steady_end_ = SteadyMsAfter(steady_now_ms, remaining_ms);
+    } else if (!elem.deadline_time.has_value() &&
+               m_deadline_steady_end_.has_value()) {
+      const int64_t remaining_ms =
+          (*m_deadline_steady_end_ - steady_now_ms).count();
+      deadline_time = now + absl::Milliseconds(remaining_ms);
+    } else {
       deadline_time = absl::FromUnixSeconds(*effective_deadline_time);
+      m_deadline_steady_end_ = SteadyMsAfter(
+          steady_now_ms, absl::ToInt64Milliseconds(*deadline_time - now));
     }
 
     const StepTerminationPlan plan =
@@ -4971,14 +5035,29 @@ void TaskManager::EvGrpcExecuteStepCb_() {
     // launch start so preparation latency does not shorten tight time-limit
     // jobs. If an absolute deadline already expired during preparation, finish
     // immediately without launching user tasks.
+    const auto steady_now_ms =
+        std::chrono::time_point_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now());
     const absl::Time now = absl::Now();
     const auto& step = m_step_.GetStep();
-    const absl::Time time_limit_end_time =
-        now + absl::Seconds(step.time_limit().seconds());
+    const absl::Duration initial_tl =
+        absl::Seconds(step.time_limit().seconds());
+    const absl::Time time_limit_end_time = now + initial_tl;
+    m_time_limit_steady_end_ =
+        SteadyMsAfter(steady_now_ms, absl::ToInt64Milliseconds(initial_tl));
     std::optional<absl::Time> deadline_time;
-    if (step.has_deadline_time() &&
-        step.deadline_time().seconds() != kJobMaxTimeStampSec) {
+    if (step.has_deadline_remaining_ms()) {
+      const int64_t remaining_ms =
+          step.deadline_remaining_ms() - m_step_.SupervisorElapsedMs();
+      deadline_time = now + absl::Milliseconds(remaining_ms);
+      m_deadline_steady_end_ = SteadyMsAfter(steady_now_ms, remaining_ms);
+    } else if (step.has_deadline_time() &&
+               step.deadline_time().seconds() != kJobMaxTimeStampSec) {
       deadline_time = absl::FromUnixSeconds(step.deadline_time().seconds());
+      m_deadline_steady_end_ = SteadyMsAfter(
+          steady_now_ms, absl::ToInt64Milliseconds(*deadline_time - now));
+    } else {
+      m_deadline_steady_end_.reset();
     }
     const StepTerminationPlan plan =
         ComputeStepTerminationPlan(now, time_limit_end_time, deadline_time);

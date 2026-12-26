@@ -83,7 +83,8 @@ CraneErrCode CranedClient::PrepareStepTermination() {
 void CranedClient::StepStatusChangeAsync(
     crane::grpc::JobStatus new_status, uint32_t exit_code,
     std::optional<std::string> reason,
-    std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure) {
+    std::optional<crane::grpc::JobStatus> final_status, bool mpi_failure,
+    std::optional<int64_t> monotonic_elapsed_ms) {
   const auto enqueue_steady_time = std::chrono::steady_clock::now();
   const auto enqueue_ts_ms = NowUnixMs();
   StepStatusChangeQueueElem elem{
@@ -92,6 +93,7 @@ void CranedClient::StepStatusChangeAsync(
       .reason = std::move(reason),
       .final_status = final_status,
       .mpi_failure = mpi_failure,
+      .monotonic_elapsed_ms = monotonic_elapsed_ms,
       .timestamp = google::protobuf::util::TimeUtil::GetCurrentTime(),
       .enqueue_steady_time = enqueue_steady_time,
       .enqueue_ts_ms = enqueue_ts_ms};
@@ -194,6 +196,9 @@ void CranedClient::AsyncSendThread_() {
         if (elem.final_status.has_value())
           request.set_final_status(elem.final_status.value());
         request.set_mpi_failure(elem.mpi_failure);
+        if (elem.monotonic_elapsed_ms.has_value()) {
+          request.set_monotonic_elapsed_ms(*elem.monotonic_elapsed_ms);
+        }
 
         const auto rpc_start = std::chrono::steady_clock::now();
         status = m_stub_->StepStatusChange(&context, request, &reply);

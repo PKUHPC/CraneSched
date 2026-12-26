@@ -103,6 +103,10 @@ int InitFromStdin(int argc, char** argv) {
   g_config.JobName = msg.job_name();
   g_config.StepId = msg.step_id();
   g_config.StepSpec = msg.step_spec();
+  g_config.PreSupervisorElapsedMs =
+      msg.has_pre_supervisor_elapsed_ms()
+          ? std::max<int64_t>(0, msg.pre_supervisor_elapsed_ms())
+          : 0;
 #ifdef CRANE_ENABLE_BPF
   for (const auto& [slot, entry] : msg.bpf_device_indices()) {
     g_config.managed_device_indices_by_slot[slot] =
