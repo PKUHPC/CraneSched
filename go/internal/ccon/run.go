@@ -281,7 +281,7 @@ func applyResourceOptions(cmd *cobra.Command, f *Flags, job *protos.JobToCtld) e
 		return fmt.Errorf("--gpus is not supported. Please use --gres instead with format like 'gpu:1' or 'gpu:a100:2'")
 	}
 
-	if gresSpec != "" {
+	if gresSpec != "" || flagChanged(cmd, "gres") {
 		gresMap, err := util.ParseGres(gresSpec)
 		if err != nil {
 			return fmt.Errorf("invalid gres specification '%s': %v", gresSpec, err)
@@ -327,7 +327,7 @@ func applyStepResourceOptions(cmd *cobra.Command, f *Flags, step *protos.StepToC
 		if gresSpec == "" {
 			gresSpec = f.Run.Gpus
 		}
-		if gresSpec != "" {
+		if gresSpec != "" || flagChanged(cmd, "gres") {
 			if f.Run.Gpus != "" && f.Crane.Gres == "" {
 				return fmt.Errorf("--gpus is not supported. Please use --gres instead with format like 'gpu:1' or 'gpu:a100:2'")
 			}

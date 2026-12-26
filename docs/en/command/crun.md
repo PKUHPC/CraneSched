@@ -108,8 +108,7 @@ Set a limit on the total run time of the job allocation. Time format is "[day-]h
 **--gres=&lt;list&gt;**
 
 :   **Applies to:** `job`, `step`  
-Specify generic resources required per task. Format: "gpu:type:number" (e.g., "gpu:a100:1") or "gpu:number" (e.g., "gpu:
-1").
+Specify generic resources required per node, such as `gpu:a100:1` or `gpu:1`; the count defaults to 1 when omitted. A COMMON step not using external-launcher mode inherits the parent job's request only when `--gres` and `--gpus-per-node` are both unset. An explicitly empty request after command-line source selection and resource merging disables inheritance; `--gres=none` does not clear a separate GPU alias option. See [GRES Requests and Inheritance](../reference/job_steps.md#gres-requests-and-inheritance).
 
 **-w, --nodelist=&lt;host1,host2,...&gt;**
 

@@ -4721,9 +4721,13 @@ MongodbClient::document MongodbClient::StepInCtldToDocument_(StepInCtld* step) {
              step->ExecutionNodes()};
 
   auto doc = DocumentConstructor_(fields, values);
-  AppendRequestFields_(doc, step->ntasks,
-                       &step->req_total_res_view.GetGresMap(),
-                       step->req_node_res_view.GetGresMap());
+  const auto& request = step->StepToCtld();
+  const auto& runtime = step->RuntimeAttr();
+  const auto gres = RecoverRequestedGres_(
+      request.gres_per_node(), request.node_num(),
+      runtime.has_requested_gres() ? &runtime.requested_gres() : nullptr);
+  AppendRequestFields_(doc, step->ntasks, gres ? &*gres : nullptr,
+                       FromGrpcGresMap(request.gres_per_node()));
   return doc;
 }
 
