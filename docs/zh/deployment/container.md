@@ -576,6 +576,9 @@ BindFs 用于实现宿主机目录到容器内的用户 ID 映射挂载，解决
 | `FusermountBinary` | string | `fusermount3` | fusermount 可执行文件路径（用于卸载 FUSE 文件系统） |
 | `MountBaseDir` | string | `/mnt/crane` | BindFs 挂载点的基础目录。可以是绝对路径，或相对于 `CraneBaseDir` 的相对路径 |
 
+!!! note "BindFs UID/GID 映射范围限制"
+    `bindfs` 要求提交用户的底层创建属主 UID/GID 以及经偏移转换后的 inode UID/GID（`id + offset`）均位于 `[0, 2147483647]`（`INT32_MAX`）范围内。鹤思会在挂载前校验提交用户的 UID/有效 GID、映射后的容器 ID 以及挂载源目录自身经偏移后的 UID/GID；但对于混合属主卷内部的个别文件或子目录，若其偏移后的 UID/GID 超出 `[0, 2147483647]`（例如负偏移挂载下的 `root` 属主子条目），访问该条目时 `bindfs` 仍会返回 `EIO`。
+
 ### Pod 状态目录与升级说明
 
 - **节点本地私有状态目录**：Pod 内部状态文件（`pod.bin` 与 `pod.lock`）按作业保存在 `<CraneBaseDir>/craned/pod/<job_id>/`（父目录与作业子目录权限均为 `0700`、文件权限 `0600`，归 `craned` 服务账号所有）。`craned` 仅在启动时预创建并加固 `<CraneBaseDir>/craned/pod/` 父目录，各作业 `<job_id>/` 目录的创建、写入与清理均由该作业的 `DAEMON` `csupervisor` 独占管理。`<CraneBaseDir>`（至少 `<CraneBaseDir>/craned/pod`）必须位于各计算节点的**本地可信文件系统**，切勿放在跨节点共享文件系统上——路径仅包含 `job_id`，共享目录会导致多节点容器作业在不同节点间互相冲突。同时须确保其上级路径仅允许服务账号或系统管理员修改。

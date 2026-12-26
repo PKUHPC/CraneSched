@@ -260,6 +260,87 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.first == 0 ? "Root" : "ExplicitUser";
     });
 
+TEST(ContainerBindFsOffsetTest,
+     ComputesPositiveAndNegativeSignedOffsetsAndSelectsCoveringRange) {
+  cri::api::ContainerConfig config;
+  auto* ctx = config.mutable_linux()->mutable_security_context();
+  AddMappings(ctx);
+  ctx->mutable_run_as_user()->set_value(0);
+  ctx->mutable_run_as_group()->set_value(0);
+
+  // Negative offsets when host UID or effective GID exceeds SubID start
+  // (e.g. host UID 200000 with SubUID start 100000, or switched EGID 500000
+  // with SubGID start 200000).
+  auto negative = ComputeBindFsMountOffsets_(200000, 500000, *ctx);
+  ASSERT_TRUE(negative.has_value()) << negative.error();
+  EXPECT_EQ(negative->uid_offset, -100000);
+  EXPECT_EQ(negative->gid_offset, -300000);
+
+  // Select a second UID/GID mapping range with a non-zero container_id base.
+  auto* ns = ctx->mutable_namespace_options()->mutable_userns_options();
+  auto* second_uid = ns->add_uids();
+  second_uid->set_container_id(70000);
+  second_uid->set_host_id(300000);
+  second_uid->set_length(1000);
+  auto* second_gid = ns->add_gids();
+  second_gid->set_container_id(40000);
+  second_gid->set_host_id(400000);
+  second_gid->set_length(1000);
+  ctx->mutable_run_as_user()->set_value(70025);
+  ctx->mutable_run_as_group()->set_value(40050);
+
+  auto second_range = ComputeBindFsMountOffsets_(1000, 2001, *ctx);
+  ASSERT_TRUE(second_range.has_value()) << second_range.error();
+  EXPECT_EQ(second_range->uid_offset, 299025);
+  EXPECT_EQ(second_range->gid_offset, 398049);
+}
+
+TEST(ContainerBindFsOffsetTest, RejectsUnsupportedBindFsIdDomainsAndBadConfig) {
+  cri::api::ContainerConfig config;
+  auto* ctx = config.mutable_linux()->mutable_security_context();
+  AddMappings(ctx);
+  ctx->mutable_run_as_user()->set_value(0);
+  ctx->mutable_run_as_group()->set_value(0);
+
+  EXPECT_FALSE(ComputeBindFsMountOffsets_(3000000000U, 2000, *ctx).has_value());
+  EXPECT_FALSE(ComputeBindFsMountOffsets_(1000, 4294967294U, *ctx).has_value());
+
+  // Mapped SubID exceeding bindfs's INT32_MAX limit must be rejected.
+  ctx->mutable_namespace_options()
+      ->mutable_userns_options()
+      ->mutable_uids(0)
+      ->set_host_id(bindfs::kBindFsMaxMappedId);
+  ctx->mutable_run_as_user()->set_value(1);
+  EXPECT_FALSE(ComputeBindFsMountOffsets_(1000, 2000, *ctx).has_value());
+
+  // Negative run_as_user must be rejected.
+  ctx->mutable_run_as_user()->set_value(-1);
+  EXPECT_FALSE(ComputeBindFsMountOffsets_(1000, 2000, *ctx).has_value());
+
+  // Missing run_as fields must be rejected.
+  cri::api::ContainerConfig no_run_as_config;
+  auto* no_run_as_ctx =
+      no_run_as_config.mutable_linux()->mutable_security_context();
+  AddMappings(no_run_as_ctx);
+  EXPECT_FALSE(
+      ComputeBindFsMountOffsets_(1000, 2000, *no_run_as_ctx).has_value());
+
+  // Both run_as fields present, but GID mapping is missing.
+  cri::api::ContainerConfig missing_gid_map;
+  auto* missing_gid_ctx =
+      missing_gid_map.mutable_linux()->mutable_security_context();
+  missing_gid_ctx->mutable_run_as_user()->set_value(0);
+  missing_gid_ctx->mutable_run_as_group()->set_value(0);
+  auto* uid_only = missing_gid_ctx->mutable_namespace_options()
+                       ->mutable_userns_options()
+                       ->add_uids();
+  uid_only->set_container_id(0);
+  uid_only->set_host_id(100000);
+  uid_only->set_length(65536);
+  EXPECT_FALSE(
+      ComputeBindFsMountOffsets_(1000, 2000, *missing_gid_ctx).has_value());
+}
+
 // A local CRI endpoint verifies the actual request and cleanup lifecycle
 // without requiring a container runtime or spending the configured grace
 // period.

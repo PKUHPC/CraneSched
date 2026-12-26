@@ -1,18 +1,18 @@
 #include "crane/BindFs.h"
 
-#include <grp.h>
 #include <subprocess/subprocess.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <unistd.h>
 
-#include <array>
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -27,14 +27,131 @@
 
 namespace bindfs {
 
+namespace {
+
+std::expected<uint32_t, std::string> ReadUint32Field(const nlohmann::json& json,
+                                                     const char* field) {
+  const auto& value = json.at(field);
+  if (!value.is_number_unsigned()) {
+    return std::unexpected(
+        std::format("Type mismatch: '{}' must be an unsigned integer", field));
+  }
+  const uint64_t raw = value.get<uint64_t>();
+  if (raw > std::numeric_limits<uint32_t>::max()) {
+    return std::unexpected(
+        std::format("Range error: '{}' exceeds uint32_t maximum", field));
+  }
+  return static_cast<uint32_t>(raw);
+}
+
+std::expected<int64_t, std::string> ReadInt64Field(const nlohmann::json& json,
+                                                   const char* field) {
+  const auto& value = json.at(field);
+  if (!value.is_number_integer()) {
+    return std::unexpected(std::format(
+        "Type mismatch: '{}' must be a signed 64-bit integer", field));
+  }
+  if (value.is_number_unsigned() &&
+      value.get<uint64_t>() >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return std::unexpected(
+        std::format("Range error: '{}' exceeds int64_t maximum", field));
+  }
+  return value.get<int64_t>();
+}
+
+std::expected<void, std::string> ValidateTranslatedId(
+    std::string_view label, uint32_t id, int64_t offset,
+    const std::filesystem::path* source = nullptr) {
+  const int64_t base = static_cast<int64_t>(id);
+  const int64_t min_offset = -base;
+  const int64_t max_offset = static_cast<int64_t>(kBindFsMaxMappedId) - base;
+  if (offset < min_offset || offset > max_offset) {
+    if (source != nullptr) {
+      return std::unexpected(std::format(
+          "Bindfs {} {} for '{}' with offset {} translates outside [0, {}]",
+          label, id, source->string(), offset, kBindFsMaxMappedId));
+    }
+    return std::unexpected(
+        std::format("Bindfs {} {} with offset {} translates outside [0, {}]",
+                    label, id, offset, kBindFsMaxMappedId));
+  }
+  return {};
+}
+
+std::expected<void, std::string> ValidateSubmitterMapping(uid_t kuid,
+                                                          gid_t kgid,
+                                                          int64_t uid_offset,
+                                                          int64_t gid_offset) {
+  if (kuid > kBindFsMaxMappedId) {
+    return std::unexpected(std::format(
+        "Bindfs host UID {} exceeds bindfs maximum representable ID {}", kuid,
+        kBindFsMaxMappedId));
+  }
+  if (kgid > kBindFsMaxMappedId) {
+    return std::unexpected(std::format(
+        "Bindfs host GID {} exceeds bindfs maximum representable ID {}", kgid,
+        kBindFsMaxMappedId));
+  }
+  if (auto res = ValidateTranslatedId("host UID", kuid, uid_offset); !res) {
+    return res;
+  }
+  if (auto res = ValidateTranslatedId("host GID", kgid, gid_offset); !res) {
+    return res;
+  }
+  return {};
+}
+
+std::expected<void, std::string> ValidateSourceRootOwnership(
+    const std::filesystem::path& source, int64_t uid_offset,
+    int64_t gid_offset) {
+  struct stat st{};
+  if (stat(source.c_str(), &st) != 0) {
+    return std::unexpected(std::format("Failed to stat bindfs source '{}': {}",
+                                       source.string(), strerror(errno)));
+  }
+  if (auto res = ValidateTranslatedId("source root UID", st.st_uid, uid_offset,
+                                      &source);
+      !res) {
+    return res;
+  }
+  if (auto res = ValidateTranslatedId("source root GID", st.st_gid, gid_offset,
+                                      &source);
+      !res) {
+    return res;
+  }
+  return {};
+}
+
+}  // namespace
+
+bool BindFsMetadata::MatchesIdentity(const BindFsMetadata& other) const {
+  return (policy_version == other.policy_version && source == other.source &&
+          kuid == other.kuid && kgid == other.kgid &&
+          uid_offset == other.uid_offset && gid_offset == other.gid_offset);
+}
+
+std::string BindFsMetadata::ComputeHash() const {
+  std::string p =
+      std::format("v{}\x1fu{}:{}\x1fg{}:{}\x1fs{}", policy_version, kuid,
+                  uid_offset, kgid, gid_offset, source.string());
+
+  uint32_t a = util::Adler32Of(p);
+  uint32_t c = util::Crc32Of(p);
+  uint64_t h = (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(c);
+
+  return std::format("{:016x}", h);  // 16 hex chars, lowercase
+}
+
 // Serialization for BindFsMetadata
 std::string BindFsMetadata::Marshal() const {
   nlohmann::json json;
+  json["policy_version"] = policy_version;
   json["source"] = source.string();
+  json["kuid"] = kuid;
+  json["kgid"] = kgid;
   json["uid_offset"] = uid_offset;
   json["gid_offset"] = gid_offset;
-  json["user"] = user;
-  json["group"] = group;
   json["counter"] = counter;
   return json.dump();
 }
@@ -43,14 +160,40 @@ std::expected<BindFsMetadata, std::string> BindFsMetadata::Unmarshal(
     const std::string& data) noexcept {
   try {
     nlohmann::json json = nlohmann::json::parse(data);
+    if (!json.is_object()) {
+      return std::unexpected("Type mismatch: metadata must be a JSON object");
+    }
 
     BindFsMetadata metadata;
-    metadata.source = json.at("source").get<std::string>();
-    metadata.uid_offset = json.at("uid_offset").get<uint32_t>();
-    metadata.gid_offset = json.at("gid_offset").get<uint32_t>();
-    metadata.user = json.at("user").get<std::string>();
-    metadata.group = json.at("group").get<std::string>();
-    metadata.counter = json.at("counter").get<uint32_t>();
+    auto policy_version = ReadUint32Field(json, "policy_version");
+    if (!policy_version) return std::unexpected(policy_version.error());
+    metadata.policy_version = *policy_version;
+
+    const auto& source_field = json.at("source");
+    if (!source_field.is_string()) {
+      return std::unexpected("Type mismatch: 'source' must be a string");
+    }
+    metadata.source = source_field.get<std::string>();
+
+    auto kuid = ReadUint32Field(json, "kuid");
+    if (!kuid) return std::unexpected(kuid.error());
+    metadata.kuid = static_cast<uid_t>(*kuid);
+
+    auto kgid = ReadUint32Field(json, "kgid");
+    if (!kgid) return std::unexpected(kgid.error());
+    metadata.kgid = static_cast<gid_t>(*kgid);
+
+    auto uid_offset = ReadInt64Field(json, "uid_offset");
+    if (!uid_offset) return std::unexpected(uid_offset.error());
+    metadata.uid_offset = *uid_offset;
+
+    auto gid_offset = ReadInt64Field(json, "gid_offset");
+    if (!gid_offset) return std::unexpected(gid_offset.error());
+    metadata.gid_offset = *gid_offset;
+
+    auto counter = ReadUint32Field(json, "counter");
+    if (!counter) return std::unexpected(counter.error());
+    metadata.counter = *counter;
 
     return metadata;
   } catch (const nlohmann::json::parse_error& e) {
@@ -65,10 +208,35 @@ std::expected<BindFsMetadata, std::string> BindFsMetadata::Unmarshal(
 }
 
 bool IdMappedBindFs::ValidateMetadata(const BindFsMetadata& metadata) const {
-  return (metadata.counter >= 0 && metadata.source == m_source_ &&
-          metadata.uid_offset == m_uid_offset_ &&
-          metadata.gid_offset == m_gid_offset_ && metadata.user == m_user_ &&
-          metadata.group == m_group_);
+  return m_identity_.MatchesIdentity(metadata);
+}
+
+std::expected<int64_t, std::string> IdMappedBindFs::ComputeOffset(
+    uint32_t host_id, uint32_t container_id, uint32_t length,
+    uint32_t run_as_id, uint32_t host_owner_id) {
+  if (length == 0 || run_as_id < container_id ||
+      static_cast<uint64_t>(run_as_id) - static_cast<uint64_t>(container_id) >=
+          static_cast<uint64_t>(length)) {
+    return std::unexpected(std::format(
+        "Container ID {} is outside userns mapping [container_id={}, "
+        "length={}]",
+        run_as_id, container_id, length));
+  }
+  if (host_owner_id > kBindFsMaxMappedId) {
+    return std::unexpected(std::format(
+        "Bindfs host owner ID {} exceeds bindfs maximum representable ID {}",
+        host_owner_id, kBindFsMaxMappedId));
+  }
+  const uint64_t mapped_id =
+      static_cast<uint64_t>(host_id) +
+      (static_cast<uint64_t>(run_as_id) - static_cast<uint64_t>(container_id));
+  if (mapped_id > kBindFsMaxMappedId) {
+    return std::unexpected(std::format(
+        "Bindfs mapped host ID {} (host_id={} + run_as={} - container_id={}) "
+        "exceeds bindfs maximum representable ID {}",
+        mapped_id, host_id, run_as_id, container_id, kBindFsMaxMappedId));
+  }
+  return static_cast<int64_t>(mapped_id) - static_cast<int64_t>(host_owner_id);
 }
 
 bool IdMappedBindFs::CheckMountValid_(const std::filesystem::path& mount_path) {
@@ -92,30 +260,20 @@ bool IdMappedBindFs::CheckMountValid_(const std::filesystem::path& mount_path) {
   return (sfs.f_type == FUSE_SUPER_MAGIC);
 }
 
-std::string IdMappedBindFs::GetHashedMountPoint_() noexcept {
-  std::string p = std::format("u{}-{}\x1fg{}-{}\x1fs{}", m_user_, m_uid_offset_,
-                              m_group_, m_gid_offset_, m_source_.string());
-
-  uint32_t a = util::Adler32Of(p);
-  uint32_t c = util::Crc32Of(p);
-  uint64_t h = (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(c);
-
-  return std::format("{:016x}", h);  // 16 hex chars, lowercase
-}
-
 std::vector<std::string> IdMappedBindFs::BuildMountArgs(
     const std::filesystem::path& bindfs_bin,
     const std::filesystem::path& source, const std::filesystem::path& target,
-    uid_t uid_offset, gid_t gid_offset, const std::string& user, uid_t kuid,
-    const std::string& group, gid_t kgid) {
+    int64_t uid_offset, int64_t gid_offset, uid_t kuid, gid_t kgid) {
+  // Always pass numeric UID/GID to --create-for-user/--create-for-group:
+  // bindfs parses pure-numeric strings with strtol before getpwnam/getgrnam,
+  // so passing a numeric username/groupname would resolve to the wrong
+  // UID/GID instead of kuid/kgid.
   return {
       bindfs_bin.string(),
       std::format("--uid-offset={}", uid_offset),
       std::format("--gid-offset={}", gid_offset),
-      std::format("--create-for-user={}",
-                  user.empty() ? std::to_string(kuid) : user),
-      std::format("--create-for-group={}",
-                  group.empty() ? std::to_string(kgid) : group),
+      std::format("--create-for-user={}", kuid),
+      std::format("--create-for-group={}", kgid),
       "--chown-ignore",
       "--chgrp-ignore",
       "-o",
@@ -130,16 +288,16 @@ std::expected<int, std::string> IdMappedBindFs::Mount_() noexcept {
  bindfs \
    --uid-offset=523288 \
    --gid-offset=523288 \
-   --create-for-user=leo \
-   --create-for-group=leo \
+   --create-for-user=1000 \
+   --create-for-group=1000 \
    --chown-ignore \
    --chgrp-ignore \
    -o allow_other \
    /home/leo/test /mnt/test
  */
-  const auto arg_storage =
-      BuildMountArgs(m_bindfs_bin_, m_source_, m_target_, m_uid_offset_,
-                     m_gid_offset_, m_user_, m_kuid_, m_group_, m_kgid_);
+  const auto arg_storage = BuildMountArgs(
+      m_bindfs_bin_, m_identity_.source, m_target_, m_identity_.uid_offset,
+      m_identity_.gid_offset, m_identity_.kuid, m_identity_.kgid);
   std::vector<const char*> args;
   args.reserve(arg_storage.size() + 1);
   for (const auto& arg : arg_storage) args.push_back(arg.c_str());
@@ -214,7 +372,7 @@ std::expected<void, std::string> IdMappedBindFs::CreateMountPoint_() noexcept {
       return std::unexpected(std::format("Failed to chmod directory {}: {}",
                                          parent_path.string(), ec.message()));
     }
-    if (chown(parent_path.c_str(), m_kuid_, m_kgid_) != 0) {
+    if (chown(parent_path.c_str(), m_identity_.kuid, m_identity_.kgid) != 0) {
       return std::unexpected(std::format("Failed to chown directory {}: {}",
                                          parent_path.string(),
                                          strerror(errno)));
@@ -245,11 +403,8 @@ std::expected<void, std::string> IdMappedBindFs::CreateMountPoint_() noexcept {
   if (!lk_meta_expt) return std::unexpected(lk_meta_expt.error());
 
   if (lk_meta_expt->empty()) {
-    metadata.source = m_source_;
-    metadata.uid_offset = m_uid_offset_;
-    metadata.gid_offset = m_gid_offset_;
-    metadata.user = m_user_;
-    metadata.group = m_group_;
+    metadata = m_identity_;
+    metadata.counter = 0;
   } else {
     auto meta_expt = BindFsMetadata::Unmarshal(lk_meta_expt.value());
     if (!meta_expt) return std::unexpected(meta_expt.error());
@@ -403,31 +558,41 @@ std::expected<void, std::string> IdMappedBindFs::ReleaseMountPoint_() noexcept {
 }
 
 // NOTE: kuid/kgid are the kernel (real, init userns) uid/gid of the user.
-IdMappedBindFs::IdMappedBindFs(std::filesystem::path source,
-                               const PasswordEntry& pwd, uid_t kuid, gid_t kgid,
-                               uid_t uid_offset, gid_t gid_offset,
+IdMappedBindFs::IdMappedBindFs(std::filesystem::path source, uid_t kuid,
+                               gid_t kgid, int64_t uid_offset,
+                               int64_t gid_offset,
                                std::filesystem::path bindfs_bin,
                                std::filesystem::path fusermount_bin,
                                std::filesystem::path mount_base_dir)
-    : m_kuid_(kuid),
-      m_kgid_(kgid),
-      m_uid_offset_(uid_offset),
-      m_gid_offset_(gid_offset),
-      m_user_(pwd.Username()),
+    : m_identity_{.policy_version = kBindFsMountPolicyVersion,
+                  .source = std::move(source),
+                  .kuid = kuid,
+                  .kgid = kgid,
+                  .uid_offset = uid_offset,
+                  .gid_offset = gid_offset,
+                  .counter = 0},
       m_bindfs_bin_(std::move(bindfs_bin)),
       m_fusermount_bin_(std::move(fusermount_bin)),
-      m_mount_base_dir_(std::move(mount_base_dir)),
-      m_source_(std::move(source)) {
+      m_mount_base_dir_(std::move(mount_base_dir)) {
+  if (auto mapping_valid = ValidateSubmitterMapping(
+          m_identity_.kuid, m_identity_.kgid, m_identity_.uid_offset,
+          m_identity_.gid_offset);
+      !mapping_valid) {
+    throw std::runtime_error(mapping_valid.error());
+  }
+
   // bindfs only support directory.
-  if (!std::filesystem::exists(m_source_) ||
-      !std::filesystem::is_directory(m_source_)) {
+  if (!std::filesystem::exists(m_identity_.source) ||
+      !std::filesystem::is_directory(m_identity_.source)) {
     throw std::runtime_error(
         "Source path does not exist or is not a directory");
   }
-  m_source_ = std::filesystem::canonical(m_source_);
+  m_identity_.source = std::filesystem::canonical(m_identity_.source);
 
-  if (!pwd.Valid()) {
-    throw std::runtime_error("Invalid PasswordEntry");
+  if (auto root_valid = ValidateSourceRootOwnership(
+          m_identity_.source, m_identity_.uid_offset, m_identity_.gid_offset);
+      !root_valid) {
+    throw std::runtime_error(root_valid.error());
   }
 
   if (m_mount_base_dir_.empty())
@@ -438,29 +603,19 @@ IdMappedBindFs::IdMappedBindFs(std::filesystem::path source,
                     m_mount_base_dir_.string()));
   }
 
-  struct group grp{};
-  std::array<char, 4096> buf{};
-  struct group* grpp = nullptr;
-  if (getgrgid_r(kgid, &grp, buf.data(), buf.size(), &grpp) != 0 ||
-      grpp == nullptr) {
-    throw std::runtime_error(
-        std::format("Failed to get group name for gid: {}", kgid));
-  }
-  m_group_ = std::string(grp.gr_name);
-
   // e.g., <mount_base_dir>/1000/9f8b7c6d5e4f3a2b
-  m_target_ =
-      m_mount_base_dir_ / std::to_string(m_kuid_) / GetHashedMountPoint_();
+  m_target_ = m_mount_base_dir_ / std::to_string(m_identity_.kuid) /
+              m_identity_.ComputeHash();
   m_target_lock_ = std::filesystem::path(m_target_.string() + ".lock");
 
   auto result = CreateMountPoint_();
   if (!result) {
-    CRANE_ERROR("Failed to create bindfs {} for {}", m_target_, m_source_,
-                result.error());
+    CRANE_ERROR("Failed to create bindfs {} for {}: {}", m_target_,
+                m_identity_.source, result.error());
     throw std::runtime_error(result.error());
   }
 
-  CRANE_INFO("Bindfs {} created for {}", m_target_, m_source_);
+  CRANE_INFO("Bindfs {} created for {}", m_target_, m_identity_.source);
 };
 
 IdMappedBindFs::~IdMappedBindFs() {

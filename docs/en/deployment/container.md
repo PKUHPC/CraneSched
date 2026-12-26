@@ -578,6 +578,9 @@ BindFs implements user ID mapping mounts from host directories to containers, re
 | `FusermountBinary` | string | `fusermount3` | Path to the fusermount executable (used to unmount FUSE filesystems) |
 | `MountBaseDir` | string | `/mnt/crane` | Base directory for BindFs mount points. Can be an absolute path or relative to `CraneBaseDir` |
 
+!!! note "BindFs UID/GID translation range"
+    `bindfs` requires the submitter's backing owner UID/GID and every translated inode UID/GID (`id + offset`) to stay within `[0, 2147483647]` (`INT32_MAX`). CraneSched validates the submitter's UID/effective GID, their mapped container IDs, and the translated UID/GID of the mounted source directory itself before mounting; however, individual files or subdirectories inside a mixed-ownership volume whose translated UID or GID falls outside `[0, 2147483647]` (for example, a `root`-owned child entry under a negative offset) will still return `EIO` from `bindfs` when accessed.
+
 ### Pod State Directory and Upgrade Notes
 
 - **Node-local private state directory**: Internal Pod state files (`pod.bin` and `pod.lock`) are stored in per-job directories under `<CraneBaseDir>/craned/pod/<job_id>/` (`0700` parent and per-job directories, `0600` files, owned by the `craned` service account). `craned` creates and secures the `<CraneBaseDir>/craned/pod/` parent directory on startup, and each job's `DAEMON` `csupervisor` exclusively manages creating, writing, and removing its `<job_id>/` directory. Keep `<CraneBaseDir>` (or at minimum `<CraneBaseDir>/craned/pod`) on a **node-local filesystem**—never on a cluster-shared filesystem—because paths are keyed only by `job_id` and multi-node container jobs would collide across nodes. Ensure every ancestor directory of `<CraneBaseDir>/craned/pod` is writable only by the `craned` service account or system administrators.
