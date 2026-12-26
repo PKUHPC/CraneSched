@@ -1899,26 +1899,7 @@ void JobScheduler::ScheduleThread_() {
       sched_cycle.SetAttribute("running_job_count_begin",
                                static_cast<int64_t>(running_job_count));
 
-      std::vector<DependencyEvent> dep_events;
-      size_t approx_size = m_dependency_event_queue_.size_approx();
-      if (approx_size > 0) {
-        dep_events.resize(approx_size);
-        size_t actual_size = m_dependency_event_queue_.try_dequeue_bulk(
-            dep_events.begin(), approx_size);
-        dep_events.resize(actual_size);
-
-        for (const auto& event : dep_events) {
-          auto it = m_pending_job_map_.find(event.dependent_job_id);
-          if (it != m_pending_job_map_.end()) {
-            it->second->UpdateDependency(event.dependee_job_id,
-                                         event.event_time);
-            continue;
-          }
-
-          // Array parents are represented in m_pending_job_map_; if a dependent
-          // is not pending anymore, there is no array-side owner to update.
-        }
-      }
+      DrainDependencyEventsNoLock_();
 
       // Phase 1: Build pending_jobs list for scheduling.
       std::vector<std::unique_ptr<PdJobInScheduler>> pending_jobs;
@@ -2058,6 +2039,8 @@ void JobScheduler::ScheduleThread_() {
       LockGuard pending_guard(&m_pending_job_map_mtx_);
       LockGuard running_guard(&m_running_job_map_mtx_);
 
+      const absl::Time dep_check_now =
+          absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
       for (auto& job_in_scheduler : pending_jobs) {
         auto it = m_pending_job_map_.find(job_in_scheduler->job_id);
         if (it == m_pending_job_map_.end()) {
@@ -2070,6 +2053,12 @@ void JobScheduler::ScheduleThread_() {
         auto& job = it->second;
         if (job->Held()) {
           job->pending_reason = job->HoldReason();
+          continue;
+        }
+        if (!job->Dependencies().is_met(dep_check_now)) {
+          job->pending_reason = job->Dependencies().is_failed()
+                                    ? "DependencyNeverSatisfied"
+                                    : "Dependency";
           continue;
         }
         if (job->reservation != job_in_scheduler->reservation ||
@@ -4133,6 +4122,24 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
   return results;
 }
 
+void JobScheduler::DrainDependencyEventsNoLock_() {
+  std::vector<DependencyEvent> dep_events;
+  size_t approx_size = m_dependency_event_queue_.size_approx();
+  if (approx_size == 0) return;
+
+  dep_events.resize(approx_size);
+  size_t actual_size = m_dependency_event_queue_.try_dequeue_bulk(
+      dep_events.begin(), approx_size);
+  dep_events.resize(actual_size);
+
+  for (const auto& event : dep_events) {
+    auto it = m_pending_job_map_.find(event.dependent_job_id);
+    if (it == m_pending_job_map_.end()) continue;
+    if (event.generation != it->second->DependencyGeneration()) continue;
+    it->second->UpdateDependency(event.dependee_job_id, event.event_time);
+  }
+}
+
 CraneErrCode JobScheduler::ChangeJobPriority(job_id_t job_id, double priority) {
   m_pending_job_map_mtx_.Lock();
 
@@ -4145,6 +4152,115 @@ CraneErrCode JobScheduler::ChangeJobPriority(job_id_t job_id, double priority) {
 
   pd_iter->second->mandated_priority = priority;
   m_pending_job_map_mtx_.Unlock();
+  return CraneErrCode::SUCCESS;
+}
+
+CraneErrCode JobScheduler::ChangeJobDependency(
+    job_id_t job_id, const crane::grpc::Dependencies& new_deps) {
+  LockGuard pending_guard(&m_pending_job_map_mtx_);
+  LockGuard running_guard(&m_running_job_map_mtx_);
+
+  auto pd_iter = m_pending_job_map_.find(job_id);
+  if (pd_iter == m_pending_job_map_.end()) {
+    CRANE_TRACE("Job #{} not in Pd queue for dependency change", job_id);
+    return CraneErrCode::ERR_NON_EXISTENT;
+  }
+
+  JobInCtld* job = pd_iter->second.get();
+  if (job->CancelRequested() || IsFinishedStepStatus(job->Status()) ||
+      (job->IsArrayParent() &&
+       (job->ArrayMaterializationComplete() || job->IsArrayParentStarted() ||
+        (m_array_manager_ != nullptr &&
+         !m_array_manager_->MaterializedChildren(job_id).empty())))) {
+    return CraneErrCode::ERR_INVALID_PARAM;
+  }
+
+  crane::grpc::Dependencies normalized_deps;
+  std::unordered_set<job_id_t> seen_deps;
+  if (!new_deps.deps().empty()) {
+    normalized_deps.set_is_or(new_deps.is_or());
+    for (const auto& dep : new_deps.deps()) {
+      if (!crane::grpc::DependencyType_IsValid(dep.type()) ||
+          dep.job_id() == 0 || dep.job_id() == job_id ||
+          !seen_deps.insert(dep.job_id()).second) {
+        return CraneErrCode::ERR_INVALID_PARAM;
+      }
+      *normalized_deps.add_deps() = dep;
+    }
+  }
+
+  std::vector<std::tuple<JobInCtld*, crane::grpc::DependencyType, job_id_t>>
+      resolved_dependees;
+  resolved_dependees.reserve(normalized_deps.deps().size());
+  for (const auto& dep : normalized_deps.deps()) {
+    JobInCtld* dependee = nullptr;
+    if (auto it = m_pending_job_map_.find(dep.job_id());
+        it != m_pending_job_map_.end()) {
+      dependee = it->second.get();
+    } else if (auto it = m_running_job_map_.find(dep.job_id());
+               it != m_running_job_map_.end()) {
+      dependee = it->second.get();
+    } else {
+      return CraneErrCode::ERR_MISSING_DEPENDENCY;
+    }
+    resolved_dependees.emplace_back(dependee, dep.type(), dep.job_id());
+  }
+
+  crane::grpc::JobToCtld updated_job_to_ctld = job->JobToCtld();
+  if (normalized_deps.deps().empty()) {
+    updated_job_to_ctld.clear_dependencies();
+  } else {
+    *updated_job_to_ctld.mutable_dependencies() = normalized_deps;
+  }
+
+  if (!g_embedded_db_client->UpdateJobToCtldIfExists(0, job->JobDbId(),
+                                                     updated_job_to_ctld)) {
+    CRANE_ERROR("Failed to persist dependency change for job #{}.", job_id);
+    return CraneErrCode::ERR_UPDATE_DATABASE;
+  }
+
+  for (const auto& old_dep : job->JobToCtld().dependencies().deps()) {
+    if (auto it = m_pending_job_map_.find(old_dep.job_id());
+        it != m_pending_job_map_.end()) {
+      it->second->RemoveDependent(old_dep.type(), job_id);
+    } else if (auto it = m_running_job_map_.find(old_dep.job_id());
+               it != m_running_job_map_.end()) {
+      it->second->RemoveDependent(old_dep.type(), job_id);
+    }
+  }
+
+  if (normalized_deps.deps().empty()) {
+    job->MutableJobToCtld()->clear_dependencies();
+  } else {
+    *job->MutableJobToCtld()->mutable_dependencies() = normalized_deps;
+  }
+
+  job->IncrementDependencyGeneration();
+  job->SetDependency(normalized_deps);
+
+  const uint64_t generation = job->DependencyGeneration();
+  for (auto [dependee, dep_type, dep_id] : resolved_dependees) {
+    if (dep_type == crane::grpc::DependencyType::AFTER &&
+        dependee->IsAfterSatisfied()) {
+      job->UpdateDependency(dep_id, dependee->StartTime());
+    } else {
+      dependee->AddDependent(dep_type, job_id, generation);
+    }
+  }
+
+  const absl::Time now =
+      absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+  if (!job->Held() && job->begin_time <= now) {
+    if (!job->Dependencies().is_met(now)) {
+      job->pending_reason = job->Dependencies().is_failed()
+                                ? "DependencyNeverSatisfied"
+                                : "Dependency";
+    } else if (job->pending_reason == "Dependency" ||
+               job->pending_reason == "DependencyNeverSatisfied") {
+      job->pending_reason.clear();
+    }
+  }
+
   return CraneErrCode::SUCCESS;
 }
 

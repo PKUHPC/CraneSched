@@ -1087,10 +1087,16 @@ struct JobInCtld {
    * Fields that won't change after this job is accepted.
    * Also, these fields are persisted on the disk.
    * ------------------------------- */
+  struct DependentEntry {
+    job_id_t job_id{0};
+    uint64_t generation{0};
+  };
+
   job_id_t job_id{0};
   job_db_id_t job_db_id{0};
   std::string username;
-  std::vector<job_id_t> dependents[crane::grpc::DependencyType_ARRAYSIZE];
+  std::vector<DependentEntry> dependents[crane::grpc::DependencyType_ARRAYSIZE];
+  uint64_t dependency_generation_{0};
 
   /* ----------- [3] ----------------
    * Fields that may change at run time.
@@ -1460,7 +1466,13 @@ struct JobInCtld {
   void SetDependency(const crane::grpc::Dependencies& grpc_deps);
   void UpdateDependency(job_id_t dep_job_id, absl::Time event_time);
   DependenciesInJob const& Dependencies() const { return dependencies; }
-  void AddDependent(crane::grpc::DependencyType dep_type, job_id_t dep_job_id);
+  uint64_t DependencyGeneration() const { return dependency_generation_; }
+  void IncrementDependencyGeneration() { ++dependency_generation_; }
+  bool IsAfterSatisfied() const;
+  void AddDependent(crane::grpc::DependencyType dep_type, job_id_t dep_job_id,
+                    uint64_t dep_generation = 0);
+  void RemoveDependent(crane::grpc::DependencyType dep_type,
+                       job_id_t dep_job_id);
   void TriggerDependencyEvents(const crane::grpc::DependencyType& dep_type,
                                absl::Time event_time);
   void TriggerTerminalDependencyEvents(absl::Time end_time);

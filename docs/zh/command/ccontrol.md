@@ -343,7 +343,7 @@ ERRO[0000] command execution failed
 修改作业属性，包括优先级、时间限制、备注和邮件设置。
 
 ```bash
-ccontrol update jobid=<作业ID> [priority=<优先级>] [timelimit=<时间限制>] [comment=<备注>] [mailuser=<邮箱>] [mailtype=<类型>] [deadline=<截止时间>]
+ccontrol update jobid=<作业ID> [priority=<优先级>] [timelimit=<时间限制>] [comment=<备注>] [mailuser=<邮箱>] [mailtype=<类型>] [deadline=<截止时间>] [dependency=<依赖条件>]
 ```
 
 **参数：**
@@ -355,6 +355,7 @@ ccontrol update jobid=<作业ID> [priority=<优先级>] [timelimit=<时间限制
 - **mailuser**（可选）：接收通知的邮箱地址
 - **mailtype**（可选）：邮件通知类型（NONE, BEGIN, END, FAIL, TIMELIMIT, ALL）
 - **deadline**（可选）：截止时间(多种时间格式)
+- **dependency**（可选）：新的作业依赖表达式（仅限排队中作业，整体替换；留空 `dependency=` 可清空依赖）
 **示例：**
 ```bash
 # 更新作业优先级
@@ -368,6 +369,10 @@ ccontrol update jobid=11 priority=1 timelimit=01:00:00 comment="高优先级作�
 
 # 更新邮件通知
 ccontrol update jobid=11 mailuser=user@example.com mailtype=END
+
+# 更新作业依赖或清空依赖
+ccontrol update jobid=11 dependency=afterok:10
+ccontrol update jobid=11 dependency=
 ```
 
 ```text

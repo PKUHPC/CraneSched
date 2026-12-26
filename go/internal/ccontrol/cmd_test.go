@@ -161,3 +161,86 @@ func TestUpdateJobMailOptions(t *testing.T) {
 		t.Fatalf("getJobExtraAttr duplicate key = %q, want NONE", got)
 	}
 }
+
+type jobDependencyClient struct {
+	protos.CraneCtldClient
+	requests   []*protos.ModifyJobRequest
+	extraAttrs []*protos.ModifyJobsExtraAttrsRequest
+}
+
+func (c *jobDependencyClient) ModifyJob(_ context.Context, req *protos.ModifyJobRequest, _ ...grpc.CallOption) (*protos.ModifyJobReply, error) {
+	c.requests = append(c.requests, req)
+	return &protos.ModifyJobReply{ModifiedJobs: []uint32{42}}, nil
+}
+
+func (c *jobDependencyClient) QueryJobsInfo(_ context.Context, _ *protos.QueryJobsInfoRequest, _ ...grpc.CallOption) (*protos.QueryJobsInfoReply, error) {
+	return &protos.QueryJobsInfoReply{
+		Ok: true,
+		JobInfoList: []*protos.JobInfo{{
+			JobId:           42,
+			QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+		}},
+	}, nil
+}
+
+func (c *jobDependencyClient) ModifyJobsExtraAttrs(_ context.Context, req *protos.ModifyJobsExtraAttrsRequest, _ ...grpc.CallOption) (*protos.ModifyJobsExtraAttrsReply, error) {
+	c.extraAttrs = append(c.extraAttrs, req)
+	return &protos.ModifyJobsExtraAttrsReply{ModifiedJobs: []uint32{42}}, nil
+}
+
+func TestUpdateJobDependency(t *testing.T) {
+	oldStub, oldJSON, oldJobIds := stub, FlagJson, FlagJobIds
+	t.Cleanup(func() {
+		stub, FlagJson, FlagJobIds = oldStub, oldJSON, oldJobIds
+	})
+	client := &jobDependencyClient{}
+	stub, FlagJson, FlagJobIds = client, false, "42"
+
+	runArgs := func(args []string) error {
+		cmdStr := getCmdStringByArgs(preParseGlobalFlags(args))
+		cmd, err := ParseCControlCommand(cmdStr)
+		if err != nil {
+			t.Fatalf("parse %v (%q): %v", args, cmdStr, err)
+		}
+		_, err = testutil.CaptureStdout(t, func() error { return executeUpdateJobCommand(cmd) })
+		return err
+	}
+
+	if err := runArgs([]string{"update", "jobid=42", "dependency=afterok:10?afterany:11+5"}); err != nil && err.Error() != "" {
+		t.Fatalf("OR dependency update failed: %v", err)
+	}
+	if len(client.requests) != 1 {
+		t.Fatalf("got %d requests, want 1", len(client.requests))
+	}
+	req := client.requests[0]
+	deps := req.GetDependencies()
+	if req.Attribute != protos.ModifyJobRequest_Dependency || deps == nil || !deps.IsOr || len(deps.Deps) != 2 ||
+		deps.Deps[0].JobId != 10 || deps.Deps[1].JobId != 11 || deps.Deps[1].DelaySeconds != 300 {
+		t.Fatalf("unexpected modify request: %+v", req)
+	}
+
+	if err := runArgs([]string{"update", "jobid=42", "dependency="}); err != nil && err.Error() != "" {
+		t.Fatalf("clear dependency failed: %v", err)
+	}
+	if len(client.requests) != 2 {
+		t.Fatalf("got %d requests, want 2", len(client.requests))
+	}
+	cleared := client.requests[1].GetDependencies()
+	if cleared == nil || len(cleared.Deps) != 0 || cleared.IsOr {
+		t.Fatalf("cleared deps = %+v, want empty non-OR", cleared)
+	}
+
+	for _, bad := range [][]string{
+		{"update", "jobid=42", "comment=foo", "dependency=afterok:10,afterany:10"},
+		{"update", "jobid=42", "comment=foo", "dependency=afterok:10:10"},
+		{"update", "jobid=42", "comment=foo", "dependency=afterok:0"},
+		{"update", "jobid=42", "comment=foo", "dependency=after:10+307445734561825861"},
+	} {
+		if err := runArgs(bad); err == nil || !strings.Contains(err.Error(), "Invalid dependency") {
+			t.Fatalf("command %v got err=%v, want Invalid dependency error", bad, err)
+		}
+	}
+	if len(client.requests) != 2 || len(client.extraAttrs) != 0 {
+		t.Fatalf("invalid dependency reached server: modify=%d extraAttrs=%d", len(client.requests), len(client.extraAttrs))
+	}
+}

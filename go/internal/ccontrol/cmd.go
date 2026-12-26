@@ -21,6 +21,7 @@ package ccontrol
 import (
 	"errors"
 	"fmt"
+	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"os"
 	"strconv"
@@ -349,6 +350,7 @@ func executeUpdateJobCommand(command *CControlCommand) error {
 	var jobParamFlags UpdateJobParamFlags
 	jobParamValuesMap := make(map[UpdateJobParamFlags]string)
 	var rawMailType string
+	var parsedDeps *protos.Dependencies
 	for key, value := range kvParams {
 		switch strings.ToLower(key) {
 		case "priority":
@@ -379,6 +381,16 @@ func executeUpdateJobCommand(command *CControlCommand) error {
 		case "deadline":
 			jobParamFlags |= DeadlineTypeFlag
 			jobParamValuesMap[DeadlineTypeFlag] = value
+		case "dependency":
+			parsed, err := util.ParseJobDependencies(value)
+			if err != nil {
+				return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid dependency value to modify: %s\n", err.Error()))
+			}
+			if err := validateUpdateDependencies(parsed); err != nil {
+				return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid dependency value to modify: %s\n", err.Error()))
+			}
+			parsedDeps = parsed
+			jobParamFlags |= DependencyTypeFlag
 		case "jobid", "job":
 			continue
 		default:
@@ -428,7 +440,29 @@ func executeUpdateJobCommand(command *CControlCommand) error {
 		}
 	}
 
+	if jobParamFlags&DependencyTypeFlag != 0 {
+		err := ChangeJobDependency(FlagJobIds, parsedDeps)
+		if err != nil {
+			craneError.Message += fmt.Sprintf("change job dependency failed: %s\n", err.Error())
+			craneError.Code = util.ErrorGeneric
+		}
+	}
+
 	return craneError
+}
+
+func validateUpdateDependencies(deps *protos.Dependencies) error {
+	seen := make(map[uint32]bool, len(deps.GetDeps()))
+	for _, dep := range deps.GetDeps() {
+		if dep.JobId == 0 {
+			return fmt.Errorf("invalid job ID '0' in dependency")
+		}
+		if seen[dep.JobId] {
+			return fmt.Errorf("duplicate job %d in dependencies", dep.JobId)
+		}
+		seen[dep.JobId] = true
+	}
+	return nil
 }
 
 func executeUpdateTraceCommand(kvParams map[string]string) error {
