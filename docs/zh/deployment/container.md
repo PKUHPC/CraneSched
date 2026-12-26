@@ -359,7 +359,7 @@ ls /etc/cdi/
 
 鹤思容器功能具备一些高级特性，需要额外配置：
 
-- **Fake Root (User Namespace)**: 通过用户命名空间实现容器内“假 root”权限隔离，需配置 **SubID**。如需挂载目录，且底层文件系统不支持 ID Mapped Mounts，则需安装 **BindFs**。
+- **Fake Root (User Namespace)**: 通过用户命名空间实现容器内“假 root”权限隔离，需配置 **SubID**。若宿主机内核不支持 `overlayfs` ID Mapped Mounts，需在 containerd 中启用 **`slow_chown`**；如需挂载宿主机目录且其底层文件系统不支持 ID Mapped Mounts，则需安装 **BindFs**。
 
 #### SubID
 
@@ -373,6 +373,38 @@ ls /etc/cdi/
 部分系统可通过 sssd 服务从 LDAP 服务器获取 SubID 信息。请参考 FreeIPA、OpenLDAP 等解决方案的文档进行配置。
 
 要切换 SubID 管理模式，或配置 Managed 模式使用的显式映射，请参见下文的[容器配置说明](#容器配置说明)部分。
+
+#### Containerd OverlayFS (slow_chown)
+
+!!! note
+    `slow_chown` 与下文的 `BindFs` 解决的是两类不同层的限制，互不替代：
+
+    - **`slow_chown = true`**：解决**容器镜像 rootfs（`overlayfs`）** 在低版本内核上不支持 ID Mapped Mounts 的问题。
+    - **`BindFs`**：解决**宿主机挂载卷目录**（如 NFS 等底层文件系统）不支持 ID Mapped Mounts 的问题。
+
+!!! warning
+    开启 `slow_chown = true` 后，containerd 会通过对镜像层递归执行 `chown` 来回退实现 UID/GID 映射，会显著增加容器首次启动延迟和磁盘 I/O 与存储开销。**仅在宿主机内核不支持 `overlayfs` ID Mapped Mounts 时启用。**
+
+使用 containerd 且启用 `--userns`（Fake Root）运行容器时，如果宿主机内核不支持 `overlayfs` ID Mapped Mounts（Linux 上游从 5.19 起原生支持；典型如 RHEL/Rocky Linux 9.3 默认 `5.14` 内核，具体以节点内核和 containerd 实际报错为准），containerd 2.x 的 `overlayfs` snapshotter 会拒绝创建容器并报错：
+
+```text
+snapshotter "overlayfs" doesn't support idmap mounts on this host, configure `slow_chown` to allow a slower and expensive fallback
+```
+
+此时可在计算节点的 `/etc/containerd/config.toml`（`version = 3`）中启用 `slow_chown`：
+
+```toml
+version = 3
+
+[plugins.'io.containerd.snapshotter.v1.overlayfs']
+  slow_chown = true
+```
+
+修改后重启 `containerd` 服务使配置生效：
+
+```bash
+systemctl restart containerd
+```
 
 #### BindFs
 

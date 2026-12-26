@@ -20,9 +20,11 @@ package ccon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	"io"
 	"os"
 	"os/signal"
 	"strconv"
@@ -216,11 +218,7 @@ func runExecute(cmd *cobra.Command, args []string) error {
 		return errSubmit
 	}
 
-	if err := attachAfterRun(f, reply); err != nil {
-		return util.WrapCraneErr(util.ErrorBackend, "Stream connection lost. Please check container status with 'ccon ps' or try reattaching: %v", err)
-	}
-
-	return nil
+	return attachAfterRun(f, reply)
 }
 
 // Preserve explicit values for validation, including zero and negative inputs.
@@ -914,6 +912,194 @@ func submitContainerStep(step *protos.StepToCtld) (*protos.SubmitContainerStepRe
 	return reply, util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("Container step submission failed: %s", util.ErrMsg(reply.GetCode())))
 }
 
+type attachPhase int
+
+const (
+	attachPhasePending attachPhase = iota
+	attachPhaseConfiguring
+	attachPhaseStarting
+	attachPhaseCompleting
+)
+
+const attachCompletingMaxWait = 15 * time.Second
+
+type attachBackoff struct {
+	phase   attachPhase
+	hasPrev bool
+	next    time.Duration
+}
+
+func phaseBackoffBounds(phase attachPhase) (initial, limit time.Duration) {
+	switch phase {
+	case attachPhasePending:
+		return 500 * time.Millisecond, 10 * time.Second
+	case attachPhaseConfiguring:
+		return 200 * time.Millisecond, 2 * time.Second
+	case attachPhaseStarting:
+		return 200 * time.Millisecond, 5 * time.Second
+	case attachPhaseCompleting:
+		return 200 * time.Millisecond, 1 * time.Second
+	default:
+		return 200 * time.Millisecond, 5 * time.Second
+	}
+}
+
+func (b *attachBackoff) ResetIfChanged(phase attachPhase) {
+	if !b.hasPrev || b.phase != phase {
+		initial, _ := phaseBackoffBounds(phase)
+		b.phase = phase
+		b.hasPrev = true
+		b.next = initial
+	}
+}
+
+func (b *attachBackoff) Next(phase attachPhase) time.Duration {
+	b.ResetIfChanged(phase)
+	_, limit := phaseBackoffBounds(phase)
+	delay := b.next
+	b.next = min(delay*2, limit)
+	return delay
+}
+
+func isTerminalContainerStatus(status protos.JobStatus) bool {
+	switch status {
+	case protos.JobStatus_Completed,
+		protos.JobStatus_Failed,
+		protos.JobStatus_ExceedTimeLimit,
+		protos.JobStatus_Cancelled,
+		protos.JobStatus_OutOfMemory,
+		protos.JobStatus_Deadline:
+		return true
+	default:
+		return false
+	}
+}
+
+func phaseForNotReadyStatus(status *protos.JobStatus) attachPhase {
+	if status == nil {
+		return attachPhaseStarting
+	}
+	switch *status {
+	case protos.JobStatus_Pending, protos.JobStatus_Suspended:
+		return attachPhasePending
+	case protos.JobStatus_Configuring:
+		return attachPhaseConfiguring
+	default:
+		return attachPhaseStarting
+	}
+}
+
+const (
+	primaryStepID           uint32 = 1
+	craneExitStatusMax      uint32 = 255
+	craneTerminationSigBase uint32 = 256
+	craneTerminationSigMax  uint32 = 319
+)
+
+// decodeContainerProcessExitCode converts Crane's StepInfo/JobInfo ExitCode
+// encoding back to a POSIX exit code (1..255) for user container exits and
+// signal terminations (256+sig -> 128+sig). Zero, signal 0, and Crane-internal
+// error codes (>=320) return ok=false so callers report ErrorBackend instead of
+// truncating internal codes mod 256 via os.Exit.
+func decodeContainerProcessExitCode(raw uint32) (int, bool) {
+	if raw >= 1 && raw <= craneExitStatusMax {
+		return int(raw), true
+	}
+	if raw > craneTerminationSigBase && raw <= craneTerminationSigMax {
+		return 128 + int(raw-craneTerminationSigBase), true
+	}
+	return 0, false
+}
+
+func terminalOutcomeOf(stepID uint32, job *protos.JobInfo, step *protos.StepInfo) (protos.JobStatus, uint32, bool) {
+	if step != nil && isTerminalContainerStatus(step.GetStatus()) {
+		return step.GetStatus(), step.GetExitCode(), true
+	}
+	if stepID == primaryStepID && job != nil && isTerminalContainerStatus(job.GetStatus()) {
+		return job.GetStatus(), job.GetExitCode(), true
+	}
+	return protos.JobStatus_Invalid, 0, false
+}
+
+func finishBeforeAttach(out, errOut io.Writer, jobID, stepID uint32, status protos.JobStatus, rawExitCode uint32) error {
+	if status == protos.JobStatus_Completed && rawExitCode == 0 {
+		fmt.Fprintf(out, "Container %d.%d already completed before attach; use 'ccon logs %d.%d' to view output.\n",
+			jobID, stepID, jobID, stepID)
+		return nil
+	}
+	msg := fmt.Sprintf("Container %d.%d exited before attach (status: %s); use 'ccon logs %d.%d' to inspect output",
+		jobID, stepID, status.String(), jobID, stepID)
+	if code, ok := decodeContainerProcessExitCode(rawExitCode); ok {
+		fmt.Fprintln(errOut, msg)
+		return &util.CommandExitError{Code: code}
+	}
+	return util.NewCraneErr(util.ErrorBackend, msg)
+}
+
+func finishAfterStream(jobID, stepID uint32, status protos.JobStatus, rawExitCode uint32) error {
+	if status == protos.JobStatus_Completed && rawExitCode == 0 {
+		return nil
+	}
+	if code, ok := decodeContainerProcessExitCode(rawExitCode); ok {
+		return &util.CommandExitError{Code: code}
+	}
+	return util.NewCraneErr(util.ErrorBackend,
+		fmt.Sprintf("Container %d.%d ended with status %s; use 'ccon logs %d.%d' to inspect output",
+			jobID, stepID, status.String(), jobID, stepID))
+}
+
+type attachDeps struct {
+	queryStep func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error)
+	attach    func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error)
+	stream    func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error)
+	sleep     func(ctx context.Context, d time.Duration) error
+	now       func() time.Time
+	out       io.Writer
+	errOut    io.Writer
+}
+
+func defaultAttachDeps() attachDeps {
+	return defaultAttachDepsWithClient(stub)
+}
+
+func defaultAttachDepsWithClient(client protos.CraneCtldClient) attachDeps {
+	return attachDeps{
+		queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+			grpcCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+
+			job, step, err := queryContainerStep(grpcCtx, client, jobID, stepID, true)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, nil, ctx.Err()
+				}
+				return nil, nil, util.NewCraneErrFromGrpc(util.ErrorNetwork, err,
+					"Failed to query container status (Job ID: %d, Step ID: %d)", jobID, stepID)
+			}
+			return job, step, nil
+		},
+		attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+			grpcCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+
+			reply, err := client.AttachContainerStep(grpcCtx, req)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, util.NewCraneErrFromGrpc(util.ErrorNetwork, err,
+					"Failed to get attach URL for container (Job ID: %d, Step ID: %d)", req.GetJobId(), req.GetStepId())
+			}
+			return reply, nil
+		},
+		stream: streamWithURL,
+		sleep:  sleepWithContext,
+		now:    time.Now,
+		out:    os.Stdout,
+		errOut: os.Stderr,
+	}
+}
+
 // Handle auto-attaching to container after run command
 // See applyIOOptions for explanation of the behavior matrix
 func attachAfterRun(f *Flags, reply protoreflect.ProtoMessage) error {
@@ -922,18 +1108,51 @@ func attachAfterRun(f *Flags, reply protoreflect.ProtoMessage) error {
 	case *protos.SubmitBatchJobReply:
 		// Primary container step
 		jobId = r.GetJobId()
-		stepId = 1
+		stepId = primaryStepID
 	case *protos.SubmitContainerStepReply:
 		// Specific container step
 		jobId = r.GetJobId()
 		stepId = r.GetStepId()
 	default:
-		return fmt.Errorf("invalid reply type for attachAfterRun")
+		return util.NewCraneErr(util.ErrorBackend, "invalid reply type for attachAfterRun")
 	}
 
 	if f.Run.Detach {
 		fmt.Printf("Container submitted successfully. Job ID: %d, Step ID: %d\n", jobId, stepId)
 		return nil
+	}
+
+	sigchan := make(chan os.Signal, 1)
+	signal.Notify(sigchan, syscall.SIGINT, syscall.SIGHUP, syscall.SIGTERM)
+	defer signal.Stop(sigchan)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		select {
+		case sig := <-sigchan:
+			log.Infof("Received signal %s when attaching to container (Job ID: %d, Step ID: %d), exiting...\n(Note: Step is not cancelled.)", sig, jobId, stepId)
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	return attachAfterRunWithDeps(ctx, f, jobId, stepId, defaultAttachDeps())
+}
+
+func attachAfterRunWithDeps(ctx context.Context, f *Flags, jobId, stepId uint32, deps attachDeps) error {
+	if deps.out == nil {
+		deps.out = os.Stdout
+	}
+	if deps.errOut == nil {
+		deps.errOut = os.Stderr
+	}
+	if deps.now == nil {
+		deps.now = time.Now
+	}
+	if deps.sleep == nil {
+		deps.sleep = sleepWithContext
 	}
 
 	streamOpt := StreamOptions{
@@ -957,63 +1176,235 @@ func attachAfterRun(f *Flags, reply protoreflect.ProtoMessage) error {
 		Tty:    streamOpt.Tty,
 	}
 
-	attach := func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
-		grpcCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
+	var backoff attachBackoff
+	var completingSince time.Time
 
-		reply, err := stub.AttachContainerStep(grpcCtx, req)
-		if err != nil {
-			return nil, util.NewCraneErrFromGrpc(util.ErrorNetwork, err,
-				"Failed to get attach URL for container (Job ID: %d, Step ID: %d)", jobId, stepId)
-		}
-
-		return reply, nil
+	printCompletingTimeout := func() {
+		fmt.Fprintf(deps.out, "Container %d.%d is completing before attach; use 'ccon ps' or 'ccon logs %d.%d' to inspect status and output.\n",
+			jobId, stepId, jobId, stepId)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	completingRemaining := func() time.Duration {
+		return attachCompletingMaxWait - deps.now().Sub(completingSince)
+	}
 
-	sigchan := make(chan os.Signal, 1)
-	signal.Notify(sigchan, syscall.SIGINT, syscall.SIGHUP, syscall.SIGTERM)
-	go func() {
-		sig := <-sigchan
-		log.Infof("Received signal %s when attaching to container (Job ID: %d, Step ID: %d), exiting...\n(Note: Step is not cancelled.)", sig, jobId, stepId)
-		cancel()
-	}()
+	waitForCompleting := func() bool {
+		if completingSince.IsZero() {
+			completingSince = deps.now()
+		}
+		remaining := completingRemaining()
+		if remaining <= 0 {
+			printCompletingTimeout()
+			return true
+		}
+		delay := min(backoff.Next(attachPhaseCompleting), remaining)
+		log.Debugf("Container %d.%d is completing before attach; rechecking in %s...", jobId, stepId, delay)
+		if deps.sleep(ctx, delay) != nil {
+			return true
+		}
+		if completingRemaining() <= 0 {
+			printCompletingTimeout()
+			return true
+		}
+		return false
+	}
+
+	queryTerminalStatus := func(knownTerminal *protos.JobStatus) (handled bool, err error) {
+		if ctx.Err() != nil {
+			return true, nil
+		}
+		queryCtx := ctx
+		var queryCancel context.CancelFunc
+		if !completingSince.IsZero() {
+			remaining := completingRemaining()
+			if remaining <= 0 {
+				if knownTerminal != nil {
+					return true, finishBeforeAttach(deps.out, deps.errOut, jobId, stepId, *knownTerminal, 0)
+				}
+				printCompletingTimeout()
+				return true, nil
+			}
+			queryCtx, queryCancel = context.WithTimeout(ctx, remaining)
+		}
+		job, step, qErr := deps.queryStep(queryCtx, jobId, stepId)
+		queryTimedOut := queryCancel != nil && errors.Is(queryCtx.Err(), context.DeadlineExceeded)
+		if queryCancel != nil {
+			queryCancel()
+		}
+		if ctx.Err() != nil {
+			return true, nil
+		}
+		if qErr != nil {
+			if errors.Is(qErr, context.Canceled) {
+				return true, nil
+			}
+			if knownTerminal != nil {
+				return true, finishBeforeAttach(deps.out, deps.errOut, jobId, stepId, *knownTerminal, 0)
+			}
+			if !completingSince.IsZero() &&
+				(queryTimedOut || errors.Is(qErr, context.DeadlineExceeded) || completingRemaining() <= 0) {
+				printCompletingTimeout()
+				return true, nil
+			}
+			return false, nil
+		}
+		if status, exitCode, ok := terminalOutcomeOf(stepId, job, step); ok {
+			return true, finishBeforeAttach(deps.out, deps.errOut, jobId, stepId, status, exitCode)
+		}
+		if knownTerminal != nil {
+			return true, finishBeforeAttach(deps.out, deps.errOut, jobId, stepId, *knownTerminal, 0)
+		}
+		return false, nil
+	}
+
+	waitForPostStreamOutcome := func() error {
+		startedAt := deps.now()
+		var postBackoff attachBackoff
+		timeoutErr := func() error {
+			return util.NewCraneErr(util.ErrorBackend,
+				fmt.Sprintf("Container %d.%d exited, but final status was not reported within %s; use 'ccon ps' or 'ccon logs %d.%d' to inspect status and output",
+					jobId, stepId, attachCompletingMaxWait, jobId, stepId))
+		}
+		for {
+			if ctx.Err() != nil {
+				return nil
+			}
+			remaining := attachCompletingMaxWait - deps.now().Sub(startedAt)
+			if remaining <= 0 {
+				return timeoutErr()
+			}
+			queryCtx, queryCancel := context.WithTimeout(ctx, remaining)
+			job, step, qErr := deps.queryStep(queryCtx, jobId, stepId)
+			queryTimedOut := errors.Is(queryCtx.Err(), context.DeadlineExceeded)
+			queryCancel()
+			if ctx.Err() != nil {
+				return nil
+			}
+			if qErr != nil {
+				if errors.Is(qErr, context.Canceled) {
+					return nil
+				}
+				if queryTimedOut || errors.Is(qErr, context.DeadlineExceeded) || attachCompletingMaxWait-deps.now().Sub(startedAt) <= 0 {
+					return timeoutErr()
+				}
+				return qErr
+			}
+			if status, exitCode, ok := terminalOutcomeOf(stepId, job, step); ok {
+				return finishAfterStream(jobId, stepId, status, exitCode)
+			}
+			remaining = attachCompletingMaxWait - deps.now().Sub(startedAt)
+			if remaining <= 0 {
+				return timeoutErr()
+			}
+			delay := min(postBackoff.Next(attachPhaseCompleting), remaining)
+			log.Debugf("Container %d.%d stream ended; waiting for terminal status in %s...", jobId, stepId, delay)
+			if deps.sleep(ctx, delay) != nil {
+				return nil
+			}
+		}
+	}
 
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
 
-		reply, err := attach(ctx, req)
+		attachCtx := ctx
+		var attachCancel context.CancelFunc
+		if !completingSince.IsZero() {
+			remaining := completingRemaining()
+			if remaining <= 0 {
+				printCompletingTimeout()
+				return nil
+			}
+			attachCtx, attachCancel = context.WithTimeout(ctx, remaining)
+		}
+
+		reply, err := deps.attach(attachCtx, req)
+		attachTimedOut := attachCancel != nil && errors.Is(attachCtx.Err(), context.DeadlineExceeded)
+		if attachCancel != nil {
+			attachCancel()
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err != nil {
-			// Network or other gRPC errors: exit immediately
+			if errors.Is(err, context.Canceled) {
+				return nil
+			}
+			if !completingSince.IsZero() &&
+				(attachTimedOut || errors.Is(err, context.DeadlineExceeded) || completingRemaining() <= 0) {
+				printCompletingTimeout()
+				return nil
+			}
 			return err
 		}
 
 		if reply.GetOk() {
-			// Case 1: Success - execute expected operation
-			return streamWithURL(ctx, reply.GetUrl(), streamOpt, jobId, stepId)
+			completingSince = time.Time{}
+			detached, streamErr := deps.stream(ctx, reply.GetUrl(), streamOpt, jobId, stepId)
+			if detached || ctx.Err() != nil || errors.Is(streamErr, context.Canceled) {
+				return nil
+			}
+			if streamErr == nil {
+				return waitForPostStreamOutcome()
+			}
+			var cmdExitErr *util.CommandExitError
+			if errors.As(streamErr, &cmdExitErr) {
+				return cmdExitErr
+			}
+			if handled, postErr := queryTerminalStatus(nil); handled {
+				return postErr
+			}
+			return util.WrapCraneErr(util.ErrorBackend,
+				"Stream connection lost. Please check container status with 'ccon ps' or try reattaching: %v", streamErr)
 		}
 
 		switch reply.GetStatus().GetCode() {
 		case protos.ErrCode_ERR_CRI_CONTAINER_NOT_READY:
-			// Case 2: NOT_READY - retry until status changes
-			log.Debugf("Attach not ready yet: %s. Retrying in 10 seconds...", reply.GetStatus().GetDescription())
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-time.After(10 * time.Second):
+			if !completingSince.IsZero() {
+				if waitForCompleting() {
+					return nil
+				}
 				continue
 			}
+			delay := backoff.Next(phaseForNotReadyStatus(reply.CurrentStatus))
+			log.Debugf("Attach not ready yet: %s. Retrying in %s...", reply.GetStatus().GetDescription(), delay)
+			if deps.sleep(ctx, delay) != nil {
+				return nil
+			}
+			continue
 		case protos.ErrCode_ERR_CRI_MULTIPLE_NODES:
-			// Case 3: MULTIPLE_NODES (step is spawned on multiple nodes) - exit with msg
-			fmt.Printf("Container submitted successfully. Job ID: %d, Step ID: %d\nMultiple nodes requested, auto-attach disabled.\n", jobId, stepId)
+			fmt.Fprintf(deps.out, "Container submitted successfully. Job ID: %d, Step ID: %d\nMultiple nodes requested, auto-attach disabled.\n", jobId, stepId)
 			return nil
+		case protos.ErrCode_ERR_CRI_CONTAINER_EXITED:
+			if reply.CurrentStatus != nil {
+				status := *reply.CurrentStatus
+				if status == protos.JobStatus_Completed {
+					return finishBeforeAttach(deps.out, deps.errOut, jobId, stepId, status, 0)
+				}
+				if isTerminalContainerStatus(status) {
+					_, postErr := queryTerminalStatus(&status)
+					return postErr
+				}
+				if status == protos.JobStatus_Completing {
+					if waitForCompleting() {
+						return nil
+					}
+					continue
+				}
+			}
+			if handled, postErr := queryTerminalStatus(nil); handled {
+				return postErr
+			}
+		case protos.ErrCode_ERR_CRI_GENERIC:
+			if handled, postErr := queryTerminalStatus(nil); handled {
+				return postErr
+			}
 		}
 
-		// Case 3: Any other backend error - exit immediately with error
-		return util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("Failed to get attach URL for container (Job ID: %d, Step ID: %d): %s", jobId, stepId, reply.GetStatus().GetDescription()))
+		return util.NewCraneErr(util.ErrorBackend,
+			fmt.Sprintf("Failed to get attach URL for container (Job ID: %d, Step ID: %d): %s",
+				jobId, stepId, reply.GetStatus().GetDescription()))
 	}
 }

@@ -175,6 +175,8 @@ func parseStateFilter() (func(*protos.CranedInfo) bool, error) {
 	}, nil
 }
 
+var newCtldClient = util.GetClosableStubToCtldByConfig
+
 func queryClusterInfo(config *util.Config) (*protos.QueryClusterInfoReply, error) {
 	matches, err := parseStateFilter()
 	if err != nil {
@@ -185,7 +187,12 @@ func queryClusterInfo(config *util.Config) (*protos.QueryClusterInfoReply, error
 		FilterNodes:      BuildFilteredStringList(FlagFilterNodes, "Empty node name is ignored."),
 		FilterPartitions: BuildFilteredStringList(FlagFilterPartitions, "Empty partition name is ignored."),
 	}
-	stub := util.GetStubToCtldByConfig(config)
+	stub, closeClient := newCtldClient(config)
+	if closeClient != nil {
+		defer func() {
+			_ = closeClient()
+		}()
+	}
 	reply, err := stub.QueryClusterInfo(context.Background(), req)
 	if err != nil {
 		return nil, util.NewCraneErrFromGrpc(util.ErrorNetwork, err, "Failed to query cluster information")

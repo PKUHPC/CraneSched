@@ -26,7 +26,9 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
@@ -1092,6 +1094,842 @@ func TestRefreshCertInterceptorRespectsRPCDeadline(t *testing.T) {
 		}
 		if updateCalled {
 			t.Fatal("updateConnFunc must not run after RPC deadline expired")
+		}
+	})
+}
+
+type authEnforcingCertController struct {
+	twoPhaseCertController
+}
+
+func (s *authEnforcingCertController) QueryCranedInfo(ctx context.Context, _ *protos.QueryCranedInfoRequest) (*protos.QueryCranedInfoReply, error) {
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return nil, status.Error(codes.Unauthenticated, "missing peer")
+	}
+	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok || len(tlsInfo.State.PeerCertificates) == 0 {
+		return nil, status.Error(codes.Unauthenticated, "missing client certificate")
+	}
+	peerSerial := tlsInfo.State.PeerCertificates[0].SerialNumber.String()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.confirmed || s.activeSerial == "" || s.activeSerial != peerSerial {
+		return nil, status.Error(codes.Unauthenticated, "certificate not active")
+	}
+	return &protos.QueryCranedInfoReply{
+		CranedInfoList: []*protos.CranedInfo{{Hostname: peerSerial}},
+	}, nil
+}
+
+func newTestDummyClientConn(t *testing.T) *grpc.ClientConn {
+	t.Helper()
+	conn, err := grpc.NewClient("passthrough:///127.0.0.1:1", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("create dummy grpc client conn: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func TestRefreshCertInterceptorReusesRefreshedConnAcrossRPCs(t *testing.T) {
+	tc := newTestCertCA(t)
+	ctrl := &authEnforcingCertController{
+		twoPhaseCertController: twoPhaseCertController{ca: tc.ca, key: tc.key, nextSerial: 100},
+	}
+	config := startCertificateTestServer(t, tc, ctrl, true)
+	dir := config.TlsConfig.UserTlsCertPath
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a stale certificate pair (CA serial 1) that the server rejects so
+	// the initial client connection loads it and triggers RefreshCertInterceptor
+	// on the first RPC.
+	if err := os.WriteFile(filepath.Join(dir, "user.key"), tc.keyPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "user.pem"), tc.caPEM, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	serverAddr := net.JoinHostPort(config.ControlMachineConnectAddr(), config.CraneCtldListenPort)
+	var (
+		connsMu sync.Mutex
+		conns   []*grpc.ClientConn
+	)
+	trackConn := func(c *grpc.ClientConn) {
+		connsMu.Lock()
+		conns = append(conns, c)
+		connsMu.Unlock()
+		t.Cleanup(func() { _ = c.Close() })
+	}
+
+	refreshCertificateFunc := func(ctx context.Context) error {
+		if err := DoSignAndSaveUserCertificateContext(ctx, config); err != nil && !IsConfirmUncertainError(err) {
+			return err
+		}
+		return nil
+	}
+	updateConnFunc := func(ctx context.Context) (*grpc.ClientConn, error) {
+		tlsConfig, err := UpdateTLSConfigContext(ctx, config)
+		if err != nil {
+			return nil, err
+		}
+		c, err := newCtldTLSClientConn(serverAddr, tlsConfig)
+		if err != nil {
+			return nil, err
+		}
+		trackConn(c)
+		return c, nil
+	}
+
+	tlsConfig, err := UpdateTLSConfig(config)
+	if err != nil {
+		t.Fatalf("UpdateTLSConfig: %v", err)
+	}
+	initialConn, err := newCtldTLSClientConn(serverAddr, tlsConfig,
+		grpc.WithUnaryInterceptor(RefreshCertInterceptor(refreshCertificateFunc, updateConnFunc)),
+	)
+	if err != nil {
+		t.Fatalf("newCtldTLSClientConn: %v", err)
+	}
+	trackConn(initialConn)
+
+	stub := protos.NewCraneCtldClient(initialConn)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	// RPC #1 triggers certificate refresh, swaps to conn1, closes conn0, and retries.
+	reply, err := stub.QueryCranedInfo(ctx, &protos.QueryCranedInfoRequest{})
+	if err != nil || len(reply.GetCranedInfoList()) != 1 || reply.GetCranedInfoList()[0].GetHostname() != "101" {
+		t.Fatalf("RPC #1 failed after cert refresh: reply=%v err=%v", reply, err)
+	}
+	if initialConn.GetState() != connectivity.Shutdown {
+		t.Fatalf("initial conn should be closed after refresh, got state=%v", initialConn.GetState())
+	}
+
+	// RPC #2 on the same stub must reuse conn1 instead of calling the closed conn0.
+	reply, err = stub.QueryCranedInfo(ctx, &protos.QueryCranedInfoRequest{})
+	if err != nil || len(reply.GetCranedInfoList()) != 1 || reply.GetCranedInfoList()[0].GetHostname() != "101" {
+		t.Fatalf("RPC #2 failed on refreshed stub: reply=%v err=%v", reply, err)
+	}
+
+	ctrl.mu.Lock()
+	signCallsAfterFirst := ctrl.signCalls
+	ctrl.mu.Unlock()
+	connsMu.Lock()
+	connCountAfterFirst := len(conns)
+	conn1 := conns[1]
+	connsMu.Unlock()
+	if signCallsAfterFirst != 1 || connCountAfterFirst != 2 {
+		t.Fatalf("expected 1 sign and 2 conns after RPC #1-#2, got signs=%d conns=%d", signCallsAfterFirst, connCountAfterFirst)
+	}
+	if conn1.GetState() == connectivity.Shutdown {
+		t.Fatalf("refreshed conn1 must remain open across RPC #2")
+	}
+
+	// Revoke serial 101 on the server and verify a second refresh closes conn1
+	// and keeps serving subsequent RPCs on conn2.
+	ctrl.mu.Lock()
+	ctrl.confirmed = false
+	ctrl.activeSerial = ""
+	ctrl.mu.Unlock()
+
+	reply, err = stub.QueryCranedInfo(ctx, &protos.QueryCranedInfoRequest{})
+	if err != nil || len(reply.GetCranedInfoList()) != 1 || reply.GetCranedInfoList()[0].GetHostname() != "102" {
+		t.Fatalf("RPC #3 failed after second cert refresh: reply=%v err=%v", reply, err)
+	}
+	if conn1.GetState() != connectivity.Shutdown {
+		t.Fatalf("conn1 should be closed after second refresh, got state=%v", conn1.GetState())
+	}
+
+	reply, err = stub.QueryCranedInfo(ctx, &protos.QueryCranedInfoRequest{})
+	if err != nil || len(reply.GetCranedInfoList()) != 1 || reply.GetCranedInfoList()[0].GetHostname() != "102" {
+		t.Fatalf("RPC #4 failed on second refreshed conn: reply=%v err=%v", reply, err)
+	}
+
+	ctrl.mu.Lock()
+	signCallsAfterSecond := ctrl.signCalls
+	ctrl.mu.Unlock()
+	connsMu.Lock()
+	connCountAfterSecond := len(conns)
+	conn2 := conns[2]
+	connsMu.Unlock()
+	if signCallsAfterSecond != 2 || connCountAfterSecond != 3 {
+		t.Fatalf("expected 2 signs and 3 conns after RPC #3-#4, got signs=%d conns=%d", signCallsAfterSecond, connCountAfterSecond)
+	}
+	if conn2.GetState() == connectivity.Shutdown {
+		t.Fatalf("refreshed conn2 must remain open across RPC #4")
+	}
+}
+
+type doneNotifyingContext struct {
+	context.Context
+	once   sync.Once
+	onDone func()
+}
+
+func newDoneNotifyingContext(parent context.Context) (context.Context, <-chan struct{}) {
+	ch := make(chan struct{})
+	return &doneNotifyingContext{
+		Context: parent,
+		onDone:  func() { close(ch) },
+	}, ch
+}
+
+func (c *doneNotifyingContext) Done() <-chan struct{} {
+	c.once.Do(c.onDone)
+	return c.Context.Done()
+}
+
+func newTestGate(t *testing.T) (<-chan struct{}, func()) {
+	t.Helper()
+	ch := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(ch) }) }
+	t.Cleanup(release)
+	return ch, release
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
+func waitErr(t *testing.T, ch <-chan error, desc string) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+		return nil
+	}
+}
+
+func TestGetClosableStubToCtldByConfigDisposesRefreshedTransport(t *testing.T) {
+	tc := newTestCertCA(t)
+	ctrl := &authEnforcingCertController{
+		twoPhaseCertController: twoPhaseCertController{ca: tc.ca, key: tc.key, nextSerial: 100},
+	}
+	config := startCertificateTestServer(t, tc, ctrl, true)
+	config.TlsConfig.Enabled = true
+	dir := config.TlsConfig.UserTlsCertPath
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "user.key"), tc.keyPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "user.pem"), tc.caPEM, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	stub, closeClient := GetClosableStubToCtldByConfig(config)
+	t.Cleanup(func() { _ = closeClient() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	reply, err := stub.QueryCranedInfo(ctx, &protos.QueryCranedInfoRequest{})
+	if err != nil || len(reply.GetCranedInfoList()) != 1 || reply.GetCranedInfoList()[0].GetHostname() != "101" {
+		t.Fatalf("RPC #1 failed after cert refresh: reply=%v err=%v", reply, err)
+	}
+	reply, err = stub.QueryCranedInfo(ctx, &protos.QueryCranedInfoRequest{})
+	if err != nil || len(reply.GetCranedInfoList()) != 1 || reply.GetCranedInfoList()[0].GetHostname() != "101" {
+		t.Fatalf("RPC #2 failed on refreshed stub: reply=%v err=%v", reply, err)
+	}
+
+	if err := closeClient(); err != nil {
+		t.Fatalf("closeClient failed: %v", err)
+	}
+	if err := closeClient(); err != nil {
+		t.Fatalf("second closeClient must be idempotent, got: %v", err)
+	}
+
+	_, err = stub.QueryCranedInfo(ctx, &protos.QueryCranedInfoRequest{})
+	if status.Code(err) != codes.Canceled {
+		t.Fatalf("RPC after closeClient got %v (code=%v), want Canceled", err, status.Code(err))
+	}
+}
+
+func TestRefreshCertInterceptorConcurrencyAndLifecycle(t *testing.T) {
+	t.Run("deduplicates concurrent refresh and waits for in-flight RPC before closing old conn", func(t *testing.T) {
+		conn0 := newTestDummyClientConn(t)
+		conn1 := newTestDummyClientConn(t)
+
+		var (
+			refreshCalls atomic.Int32
+			updateCalls  atomic.Int32
+		)
+		refreshEntered := make(chan struct{})
+		releaseRefresh, openRefresh := newTestGate(t)
+
+		interceptor := RefreshCertInterceptor(
+			func(context.Context) error {
+				if refreshCalls.Add(1) == 1 {
+					close(refreshEntered)
+					<-releaseRefresh
+				}
+				return nil
+			},
+			func(context.Context) (*grpc.ClientConn, error) {
+				updateCalls.Add(1)
+				return conn1, nil
+			},
+		)
+
+		slowStarted := make(chan struct{})
+		releaseSlow, openSlow := newTestGate(t)
+		slowDone := make(chan error, 1)
+		go func() {
+			slowDone <- interceptor(t.Context(), "/crane.CraneCtld/Slow", nil, nil, conn0,
+				func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+					if cc != conn0 {
+						return status.Errorf(codes.Internal, "slow RPC got unexpected conn %p", cc)
+					}
+					close(slowStarted)
+					<-releaseSlow
+					return nil
+				})
+		}()
+		waitSignal(t, slowStarted, "slow RPC to enter invoker")
+
+		invoker := func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+			if cc == conn0 {
+				return status.Error(codes.Unauthenticated, "expired cert")
+			}
+			if cc == conn1 {
+				return nil
+			}
+			return status.Errorf(codes.Internal, "unexpected conn %p", cc)
+		}
+
+		leaderDone := make(chan error, 1)
+		go func() {
+			leaderDone <- interceptor(t.Context(), "/crane.CraneCtld/Leader", nil, nil, conn0, invoker)
+		}()
+		waitSignal(t, refreshEntered, "leader to enter refresh")
+
+		const waiters = 2
+		waiterDone := make([]chan error, waiters)
+		waiterInSelect := make([]<-chan struct{}, waiters)
+		for i := range waiters {
+			waiterCtx, inSelect := newDoneNotifyingContext(t.Context())
+			waiterInSelect[i] = inSelect
+			doneCh := make(chan error, 1)
+			waiterDone[i] = doneCh
+			go func() {
+				doneCh <- interceptor(waiterCtx, "/crane.CraneCtld/Waiter", nil, nil, conn0, invoker)
+			}()
+		}
+		for i := range waiters {
+			waitSignal(t, waiterInSelect[i], "waiter to enter refresh select")
+		}
+
+		openRefresh()
+		if err := waitErr(t, leaderDone, "leader completion"); err != nil {
+			t.Fatalf("leader failed: %v", err)
+		}
+		for i := range waiters {
+			if err := waitErr(t, waiterDone[i], "waiter completion"); err != nil {
+				t.Fatalf("waiter %d failed: %v", i, err)
+			}
+		}
+
+		if got := refreshCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 deduplicated refresh call, got %d", got)
+		}
+		if got := updateCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 deduplicated updateConn call, got %d", got)
+		}
+		if conn0.GetState() == connectivity.Shutdown {
+			t.Fatal("conn0 was closed while slow RPC was still in flight")
+		}
+
+		openSlow()
+		if err := waitErr(t, slowDone, "slow RPC completion"); err != nil {
+			t.Fatalf("slow RPC failed: %v", err)
+		}
+		if conn0.GetState() != connectivity.Shutdown {
+			t.Fatalf("conn0 should be closed once last in-flight RPC finished, got state=%v", conn0.GetState())
+		}
+	})
+
+	t.Run("shares failed renewal error across overlapping waiters and allows later recovery", func(t *testing.T) {
+		for _, failStage := range []string{"refresh", "updateConn"} {
+			t.Run(failStage, func(t *testing.T) {
+				conn0 := newTestDummyClientConn(t)
+				conn1 := newTestDummyClientConn(t)
+				sentinelErr := errors.New("persistent " + failStage + " failure")
+
+				var (
+					refreshCalls atomic.Int32
+					updateCalls  atomic.Int32
+				)
+				leaderBlocked := make(chan struct{})
+				releaseLeader, openLeader := newTestGate(t)
+
+				interceptor := RefreshCertInterceptor(
+					func(context.Context) error {
+						n := refreshCalls.Add(1)
+						if failStage == "refresh" && n == 1 {
+							close(leaderBlocked)
+							<-releaseLeader
+							return sentinelErr
+						}
+						return nil
+					},
+					func(context.Context) (*grpc.ClientConn, error) {
+						n := updateCalls.Add(1)
+						if failStage == "updateConn" && n == 1 {
+							close(leaderBlocked)
+							<-releaseLeader
+							return nil, sentinelErr
+						}
+						return conn1, nil
+					},
+				)
+
+				invoker := func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+					if cc == conn0 {
+						return status.Error(codes.Unauthenticated, "expired cert")
+					}
+					if cc == conn1 {
+						return nil
+					}
+					return status.Errorf(codes.Internal, "unexpected conn %p", cc)
+				}
+
+				leaderDone := make(chan error, 1)
+				go func() {
+					leaderDone <- interceptor(t.Context(), "/crane.CraneCtld/Leader", nil, nil, conn0, invoker)
+				}()
+				waitSignal(t, leaderBlocked, "leader to reach failing stage")
+
+				const waiters = 2
+				waiterDone := make([]chan error, waiters)
+				waiterInSelect := make([]<-chan struct{}, waiters)
+				for i := range waiters {
+					waiterCtx, inSelect := newDoneNotifyingContext(t.Context())
+					waiterInSelect[i] = inSelect
+					doneCh := make(chan error, 1)
+					waiterDone[i] = doneCh
+					go func() {
+						doneCh <- interceptor(waiterCtx, "/crane.CraneCtld/Waiter", nil, nil, conn0, invoker)
+					}()
+				}
+				for i := range waiters {
+					waitSignal(t, waiterInSelect[i], "waiter to block in refresh select")
+				}
+
+				openLeader()
+				if err := waitErr(t, leaderDone, "leader failure"); !errors.Is(err, sentinelErr) {
+					t.Fatalf("leader got %v, want %v", err, sentinelErr)
+				}
+				for i := range waiters {
+					if err := waitErr(t, waiterDone[i], "waiter failure"); !errors.Is(err, sentinelErr) {
+						t.Fatalf("waiter %d got %v, want %v", i, err, sentinelErr)
+					}
+				}
+
+				if got := refreshCalls.Load(); got != 1 {
+					t.Fatalf("expected exactly 1 renewal attempt across overlapping callers, got refreshCalls=%d", got)
+				}
+				wantUpdates := int32(0)
+				if failStage == "updateConn" {
+					wantUpdates = 1
+				}
+				if got := updateCalls.Load(); got != wantUpdates {
+					t.Fatalf("expected updateCalls=%d during failed attempt, got %d", wantUpdates, got)
+				}
+				if conn0.GetState() == connectivity.Shutdown {
+					t.Fatal("conn0 must remain open after failed renewal attempt")
+				}
+
+				// A subsequent independent RPC must start a fresh attempt and recover.
+				if err := interceptor(t.Context(), "/crane.CraneCtld/Recover", nil, nil, conn0, invoker); err != nil {
+					t.Fatalf("subsequent RPC failed to recover: %v", err)
+				}
+				if got := refreshCalls.Load(); got != 2 {
+					t.Fatalf("expected 2 total refresh calls after recovery, got %d", got)
+				}
+				if conn0.GetState() != connectivity.Shutdown {
+					t.Fatalf("conn0 should be closed after recovery, got state=%v", conn0.GetState())
+				}
+			})
+		}
+	})
+
+	t.Run("delayed caller joins in-progress renewal of newer generation instead of retrying stale intermediate conn", func(t *testing.T) {
+		for _, cancelGen1Leader := range []bool{false, true} {
+			name := "leader completes gen2"
+			if cancelGen1Leader {
+				name = "cancelled gen1 leader hands off gen2"
+			}
+			t.Run(name, func(t *testing.T) {
+				conn0 := newTestDummyClientConn(t)
+				conn1 := newTestDummyClientConn(t)
+				conn2 := newTestDummyClientConn(t)
+
+				var refreshCalls atomic.Int32
+				cInRefresh2 := make(chan struct{})
+				releaseC, openC := newTestGate(t)
+
+				interceptor := RefreshCertInterceptor(
+					func(ctx context.Context) error {
+						switch refreshCalls.Add(1) {
+						case 1:
+							return nil
+						case 2:
+							close(cInRefresh2)
+							if cancelGen1Leader {
+								<-ctx.Done()
+								return ctx.Err()
+							}
+							<-releaseC
+							return nil
+						default:
+							return nil
+						}
+					},
+					func(context.Context) (*grpc.ClientConn, error) {
+						if refreshCalls.Load() == 1 {
+							return conn1, nil
+						}
+						return conn2, nil
+					},
+				)
+
+				// 1. RPC A acquires conn0 (gen 0) and pauses inside invoker before returning Unauthenticated.
+				aInInvoker := make(chan struct{})
+				releaseA, openA := newTestGate(t)
+				var aRetryConns []*grpc.ClientConn
+				var aRetryMu sync.Mutex
+				aCtx, aInSelect := newDoneNotifyingContext(t.Context())
+				aDone := make(chan error, 1)
+				go func() {
+					aDone <- interceptor(aCtx, "/crane.CraneCtld/DelayedA", nil, nil, conn0,
+						func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+							if cc == conn0 {
+								close(aInInvoker)
+								<-releaseA
+								return status.Error(codes.Unauthenticated, "gen0 expired")
+							}
+							aRetryMu.Lock()
+							aRetryConns = append(aRetryConns, cc)
+							aRetryMu.Unlock()
+							if cc == conn2 {
+								return nil
+							}
+							return status.Error(codes.Unauthenticated, "gen1 already revoked")
+						})
+				}()
+				waitSignal(t, aInInvoker, "RPC A to enter invoker on conn0")
+
+				// 2. RPC B fails on conn0 and installs conn1 (gen 1).
+				if err := interceptor(t.Context(), "/crane.CraneCtld/CallerB", nil, nil, conn0,
+					func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+						if cc == conn0 {
+							return status.Error(codes.Unauthenticated, "gen0 expired")
+						}
+						if cc == conn1 {
+							return nil
+						}
+						return status.Errorf(codes.Internal, "caller B got unexpected conn %p", cc)
+					}); err != nil {
+					t.Fatalf("caller B failed: %v", err)
+				}
+
+				// 3. Cert 1 is revoked; RPC C fails on conn1 and holds refresh #2 open.
+				cCtx, cCancel := context.WithCancel(t.Context())
+				defer cCancel()
+				cDone := make(chan error, 1)
+				go func() {
+					cDone <- interceptor(cCtx, "/crane.CraneCtld/CallerC", nil, nil, conn0,
+						func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+							if cc == conn1 {
+								return status.Error(codes.Unauthenticated, "gen1 revoked")
+							}
+							if cc == conn2 {
+								return nil
+							}
+							return status.Errorf(codes.Internal, "caller C got unexpected conn %p", cc)
+						})
+				}()
+				waitSignal(t, cInRefresh2, "caller C to enter refresh #2 for gen 1")
+
+				// 4. Release RPC A so it fails on gen 0 and must join C's in-progress renewal.
+				openA()
+				waitSignal(t, aInSelect, "RPC A to block in select on C's in-progress renewal")
+
+				if cancelGen1Leader {
+					cCancel()
+					if err := waitErr(t, cDone, "cancelled caller C"); !errors.Is(err, context.Canceled) {
+						t.Fatalf("caller C got %v, want context.Canceled", err)
+					}
+				} else {
+					openC()
+					if err := waitErr(t, cDone, "caller C completion"); err != nil {
+						t.Fatalf("caller C failed: %v", err)
+					}
+				}
+
+				if err := waitErr(t, aDone, "delayed RPC A completion"); err != nil {
+					t.Fatalf("delayed RPC A should succeed on conn2, got: %v", err)
+				}
+				aRetryMu.Lock()
+				retries := append([]*grpc.ClientConn(nil), aRetryConns...)
+				aRetryMu.Unlock()
+				if len(retries) != 1 || retries[0] != conn2 {
+					t.Fatalf("delayed RPC A must retry directly on conn2 (%p), saw %v", conn2, retries)
+				}
+				if conn0.GetState() != connectivity.Shutdown || conn1.GetState() != connectivity.Shutdown {
+					t.Fatalf("expected conn0 and conn1 closed, got conn0=%v conn1=%v", conn0.GetState(), conn1.GetState())
+				}
+			})
+		}
+	})
+
+	t.Run("cancelled leader hands off refresh to waiting caller", func(t *testing.T) {
+		conn0 := newTestDummyClientConn(t)
+		conn1 := newTestDummyClientConn(t)
+
+		leaderEntered := make(chan struct{})
+		var refreshAttempts atomic.Int32
+
+		interceptor := RefreshCertInterceptor(
+			func(ctx context.Context) error {
+				if refreshAttempts.Add(1) == 1 {
+					close(leaderEntered)
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			},
+			func(context.Context) (*grpc.ClientConn, error) {
+				return conn1, nil
+			},
+		)
+
+		leaderCtx, leaderCancel := context.WithCancel(t.Context())
+		defer leaderCancel()
+
+		invoker := func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+			if cc == conn0 {
+				return status.Error(codes.Unauthenticated, "expired cert")
+			}
+			if cc == conn1 {
+				return nil
+			}
+			return status.Errorf(codes.Internal, "unexpected conn %p", cc)
+		}
+
+		leaderDone := make(chan error, 1)
+		go func() {
+			leaderDone <- interceptor(leaderCtx, "/crane.CraneCtld/Leader", nil, nil, conn0, invoker)
+		}()
+		waitSignal(t, leaderEntered, "leader to enter refresh")
+
+		waiterCtx, waiterInSelect := newDoneNotifyingContext(t.Context())
+		waiterDone := make(chan error, 1)
+		go func() {
+			waiterDone <- interceptor(waiterCtx, "/crane.CraneCtld/Waiter", nil, nil, conn0, invoker)
+		}()
+		waitSignal(t, waiterInSelect, "waiter to enter refresh select")
+
+		// Cancel leader so waiter wakes up and completes refresh on its own context.
+		leaderCancel()
+		if err := waitErr(t, leaderDone, "cancelled leader"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("leader got %v, want context.Canceled", err)
+		}
+		if err := waitErr(t, waiterDone, "recovered waiter"); err != nil {
+			t.Fatalf("waiter should recover after leader cancellation, got: %v", err)
+		}
+		if got := refreshAttempts.Load(); got != 2 {
+			t.Fatalf("expected 2 refresh attempts (cancelled leader + recovered waiter), got %d", got)
+		}
+		if conn0.GetState() != connectivity.Shutdown {
+			t.Fatalf("conn0 should be closed after waiter completed refresh, got state=%v", conn0.GetState())
+		}
+	})
+
+	t.Run("waiter cancellation returns promptly while leader refresh continues", func(t *testing.T) {
+		conn0 := newTestDummyClientConn(t)
+		conn1 := newTestDummyClientConn(t)
+
+		leaderEntered := make(chan struct{})
+		releaseLeader, openLeader := newTestGate(t)
+
+		interceptor := RefreshCertInterceptor(
+			func(context.Context) error {
+				close(leaderEntered)
+				<-releaseLeader
+				return nil
+			},
+			func(context.Context) (*grpc.ClientConn, error) {
+				return conn1, nil
+			},
+		)
+
+		invoker := func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+			if cc == conn0 {
+				return status.Error(codes.Unauthenticated, "expired cert")
+			}
+			return nil
+		}
+
+		leaderDone := make(chan error, 1)
+		go func() {
+			leaderDone <- interceptor(t.Context(), "/crane.CraneCtld/Leader", nil, nil, conn0, invoker)
+		}()
+		waitSignal(t, leaderEntered, "leader to enter refresh")
+
+		baseWaiterCtx, waiterCancel := context.WithCancel(t.Context())
+		defer waiterCancel()
+		waiterCtx, waiterInSelect := newDoneNotifyingContext(baseWaiterCtx)
+		waiterDone := make(chan error, 1)
+		go func() {
+			waiterDone <- interceptor(waiterCtx, "/crane.CraneCtld/Waiter", nil, nil, conn0, invoker)
+		}()
+		waitSignal(t, waiterInSelect, "waiter to enter refresh select")
+		waiterCancel()
+
+		if err := waitErr(t, waiterDone, "cancelled waiter"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter got %v, want context.Canceled", err)
+		}
+
+		openLeader()
+		if err := waitErr(t, leaderDone, "leader completion"); err != nil {
+			t.Fatalf("leader failed: %v", err)
+		}
+	})
+
+	t.Run("closing state disposes active refreshed conn and closes racing replacement", func(t *testing.T) {
+		t.Run("after renewal", func(t *testing.T) {
+			conn0 := newTestDummyClientConn(t)
+			conn1 := newTestDummyClientConn(t)
+			state := &refreshConnState{}
+			state.setInitialConn(conn0)
+
+			interceptor := newRefreshCertInterceptor(
+				state,
+				func(context.Context) error { return nil },
+				func(context.Context) (*grpc.ClientConn, error) { return conn1, nil },
+			)
+			invoker := func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+				if cc == conn0 {
+					return status.Error(codes.Unauthenticated, "expired cert")
+				}
+				return nil
+			}
+			if err := interceptor(t.Context(), "/crane.CraneCtld/First", nil, nil, conn0, invoker); err != nil {
+				t.Fatalf("first call failed: %v", err)
+			}
+			if conn0.GetState() != connectivity.Shutdown || conn1.GetState() == connectivity.Shutdown {
+				t.Fatalf("expected conn0 closed and conn1 open, got conn0=%v conn1=%v", conn0.GetState(), conn1.GetState())
+			}
+
+			if err := state.close(); err != nil {
+				t.Fatalf("state.close failed: %v", err)
+			}
+			if conn1.GetState() != connectivity.Shutdown {
+				t.Fatalf("conn1 must be closed when state closes, got state=%v", conn1.GetState())
+			}
+			if err := interceptor(t.Context(), "/crane.CraneCtld/AfterClose", nil, nil, conn0, invoker); status.Code(err) != codes.Canceled {
+				t.Fatalf("call after close got %v (code=%v), want Canceled", err, status.Code(err))
+			}
+		})
+
+		t.Run("during in-flight renewal", func(t *testing.T) {
+			conn0 := newTestDummyClientConn(t)
+			conn1 := newTestDummyClientConn(t)
+			state := &refreshConnState{}
+			state.setInitialConn(conn0)
+
+			updateEntered := make(chan struct{})
+			releaseUpdate, openUpdate := newTestGate(t)
+			interceptor := newRefreshCertInterceptor(
+				state,
+				func(context.Context) error { return nil },
+				func(context.Context) (*grpc.ClientConn, error) {
+					close(updateEntered)
+					<-releaseUpdate
+					return conn1, nil
+				},
+			)
+
+			done := make(chan error, 1)
+			go func() {
+				done <- interceptor(t.Context(), "/crane.CraneCtld/First", nil, nil, conn0,
+					func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+						if cc == conn0 {
+							return status.Error(codes.Unauthenticated, "expired cert")
+						}
+						return status.Errorf(codes.Internal, "should not invoke retry after close, got conn %p", cc)
+					})
+			}()
+			waitSignal(t, updateEntered, "updateConnFunc to start")
+
+			if err := state.close(); err != nil {
+				t.Fatalf("state.close during renewal failed: %v", err)
+			}
+			openUpdate()
+
+			if err := waitErr(t, done, "call racing with close"); status.Code(err) != codes.Canceled {
+				t.Fatalf("call racing with close got %v (code=%v), want Canceled", err, status.Code(err))
+			}
+			if conn0.GetState() != connectivity.Shutdown || conn1.GetState() != connectivity.Shutdown {
+				t.Fatalf("both conn0 and racing conn1 must be closed, got conn0=%v conn1=%v", conn0.GetState(), conn1.GetState())
+			}
+		})
+	})
+
+	t.Run("context cancelled during updateConnFunc installs new conn without invoking retry", func(t *testing.T) {
+		conn0 := newTestDummyClientConn(t)
+		conn1 := newTestDummyClientConn(t)
+
+		rpcCtx, rpcCancel := context.WithCancel(t.Context())
+		interceptor := RefreshCertInterceptor(
+			func(context.Context) error { return nil },
+			func(context.Context) (*grpc.ClientConn, error) {
+				rpcCancel()
+				return conn1, nil
+			},
+		)
+
+		var seenOnCall1 []*grpc.ClientConn
+		err := interceptor(rpcCtx, "/crane.CraneCtld/First", nil, nil, conn0,
+			func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+				seenOnCall1 = append(seenOnCall1, cc)
+				return status.Error(codes.Unauthenticated, "expired cert")
+			})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("first call got %v, want context.Canceled", err)
+		}
+		if len(seenOnCall1) != 1 || seenOnCall1[0] != conn0 {
+			t.Fatalf("retry invoker must not run after cancellation, saw conns=%v", seenOnCall1)
+		}
+		if conn0.GetState() != connectivity.Shutdown {
+			t.Fatalf("conn0 should be closed after swapping in conn1, got state=%v", conn0.GetState())
+		}
+
+		var gotConn *grpc.ClientConn
+		err = interceptor(t.Context(), "/crane.CraneCtld/Second", nil, nil, conn0,
+			func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+				gotConn = cc
+				return nil
+			})
+		if err != nil {
+			t.Fatalf("second call failed: %v", err)
+		}
+		if gotConn != conn1 {
+			t.Fatalf("second call got conn=%p, want conn1=%p", gotConn, conn1)
 		}
 	})
 }

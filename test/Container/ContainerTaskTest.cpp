@@ -663,6 +663,37 @@ TEST_F(ContainerTerminationTest,
   EXPECT_EQ(task.GetFinalInfo()->raw_exit->value, SIGKILL);
 }
 
+TEST_F(ContainerTerminationTest,
+       HandleContainerExitedPreservesHighExitCodesAndSignalRange) {
+  struct Case {
+    int32_t cri_exit_code;
+    bool want_signaled;
+    int32_t want_value;
+  };
+  for (const Case& tc : {
+           Case{137, true, SIGKILL},
+           Case{191, true, 63},
+           Case{192, false, 192},
+           Case{196, false, 196},
+           Case{255, false, 255},
+       }) {
+    auto container = MakeContainer(TaskFinalizeCause::NORMAL);
+    const auto exec_id = container->GetExecId();
+    ASSERT_TRUE(exec_id.has_value());
+    const auto* container_id = std::get_if<std::string>(&*exec_id);
+    ASSERT_NE(container_id, nullptr);
+    cri::api::ContainerStatus status;
+    status.set_id(*container_id);
+    status.set_state(cri::api::ContainerState::CONTAINER_EXITED);
+    status.set_exit_code(tc.cri_exit_code);
+    const auto& exit_info = container->HandleContainerExited(status);
+    EXPECT_EQ(exit_info.is_terminated_by_signal, tc.want_signaled)
+        << "cri_exit_code=" << tc.cri_exit_code;
+    EXPECT_EQ(exit_info.value, tc.want_value)
+        << "cri_exit_code=" << tc.cri_exit_code;
+  }
+}
+
 TEST_F(ContainerTerminationTest, RejectsHostNetworkWithUserNamespace) {
   const auto cwd = directory_ / "host_net_userns_cwd";
   ASSERT_TRUE(std::filesystem::create_directories(cwd));

@@ -31,9 +31,7 @@ import (
 	grpcstatus "google.golang.org/grpc/status"
 )
 
-var (
-	stub protos.CraneCtldClient
-)
+var newCtldClient = util.GetClosableStubToCtldByConfig
 
 func FillReqByCobraFlags() (*protos.QueryJobsInfoRequest, error) {
 	req := protos.QueryJobsInfoRequest{
@@ -72,19 +70,27 @@ func FillReqByCobraFlags() (*protos.QueryJobsInfoRequest, error) {
 }
 
 func QueryJobsInfo() (*protos.QueryJobsInfoReply, error) {
-	config := util.ParseConfig(FlagConfigFilePath)
-	stub = util.GetStubToCtldByConfig(config)
+	return queryJobsInfoWithConfig(util.ParseConfig(FlagConfigFilePath))
+}
 
+func queryJobsInfoWithConfig(config *util.Config) (*protos.QueryJobsInfoReply, error) {
 	req, err := FillReqByCobraFlags()
 	if err != nil {
 		return &protos.QueryJobsInfoReply{}, err
+	}
+
+	client, closeClient := newCtldClient(config)
+	if closeClient != nil {
+		defer func() {
+			_ = closeClient()
+		}()
 	}
 
 	// set 10 seconds limit
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	reply, err := util.QueryJobsInfo(ctx, stub, req)
+	reply, err := util.QueryJobsInfo(ctx, client, req)
 	if err != nil {
 		if rpcErr, ok := grpcstatus.FromError(err); ok {
 			switch rpcErr.Code() {
@@ -114,18 +120,26 @@ func FillJobStatesReqByCobraFlags() (*protos.QueryJobStatesRequest, error) {
 }
 
 func QueryJobStates() (*protos.QueryJobStatesReply, error) {
-	config := util.ParseConfig(FlagConfigFilePath)
-	stub = util.GetStubToCtldByConfig(config)
+	return queryJobStatesWithConfig(util.ParseConfig(FlagConfigFilePath))
+}
 
+func queryJobStatesWithConfig(config *util.Config) (*protos.QueryJobStatesReply, error) {
 	req, err := FillJobStatesReqByCobraFlags()
 	if err != nil {
 		return &protos.QueryJobStatesReply{}, err
 	}
 
+	client, closeClient := newCtldClient(config)
+	if closeClient != nil {
+		defer func() {
+			_ = closeClient()
+		}()
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	reply, err := stub.QueryJobStates(ctx, req)
+	reply, err := client.QueryJobStates(ctx, req)
 	if err != nil {
 		return nil, util.NewCraneErrFromGrpc(util.ErrorNetwork, err, "Failed to query queue state summary")
 	}
