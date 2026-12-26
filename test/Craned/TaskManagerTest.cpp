@@ -5,7 +5,9 @@
 #include "cri/api.pb.h"
 // CRI signal enums must be included before system signal macros.
 
+#include <absl/cleanup/cleanup.h>
 #include <grp.h>
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
@@ -1315,20 +1317,34 @@ TEST(CranedTerminationRegistration,
 }
 
 namespace {
+class OnceSignal {
+ public:
+  std::shared_future<void> Future() { return future_; }
+  void Signal() noexcept {
+    std::call_once(flag_, [this] { promise_.set_value(); });
+  }
+
+ private:
+  std::promise<void> promise_;
+  std::shared_future<void> future_{promise_.get_future().share()};
+  std::once_flag flag_;
+};
+
 class BlockingMpiRuntime final : public mpi::Runtime {
  public:
-  BlockingMpiRuntime(std::promise<void>& entered,
-                     std::shared_future<void> release,
+  BlockingMpiRuntime(OnceSignal& entered, std::shared_future<void> release,
                      std::atomic<bool>& delivery_finished,
                      std::atomic<bool>& destroyed,
                      std::atomic<bool>& destroyed_while_in_flight,
-                     std::function<bool()> on_init = {})
+                     std::function<bool()> on_init = {},
+                     bool signal_entered = true)
       : m_entered_(entered),
         m_release_(std::move(release)),
         m_delivery_finished_(delivery_finished),
         m_destroyed_(destroyed),
         m_destroyed_while_in_flight_(destroyed_while_in_flight),
-        m_on_init_(std::move(on_init)) {}
+        m_on_init_(std::move(on_init)),
+        m_signal_entered_(signal_entered) {}
 
   ~BlockingMpiRuntime() override {
     if (!m_delivery_finished_.load(std::memory_order_acquire))
@@ -1347,7 +1363,7 @@ class BlockingMpiRuntime final : public mpi::Runtime {
   bool ReceivePeers(
       const std::vector<std::pair<CranedId, std::string>>&) override {
     if (!m_entered_signaled_.exchange(true, std::memory_order_acq_rel)) {
-      m_entered_.set_value();
+      if (m_signal_entered_) m_entered_.Signal();
       m_release_.wait();
       m_delivery_finished_.store(true, std::memory_order_release);
     }
@@ -1358,18 +1374,18 @@ class BlockingMpiRuntime final : public mpi::Runtime {
   bool Failed() const override { return false; }
 
  private:
-  std::promise<void>& m_entered_;
+  OnceSignal& m_entered_;
   std::shared_future<void> m_release_;
   std::atomic<bool>& m_delivery_finished_;
   std::atomic<bool>& m_destroyed_;
   std::atomic<bool>& m_destroyed_while_in_flight_;
   std::function<bool()> m_on_init_;
+  bool m_signal_entered_{true};
   std::atomic<bool> m_entered_signaled_{false};
 };
-}  // namespace
 
-TEST(MpiEndpointDeliveryTeardownTest,
-     WaitsForInFlightDeliveryAndRejectsNewDeliveriesDuringCleanUp) {
+void RunEndpointCleanupTeardownScenario(std::chrono::milliseconds wait_timeout,
+                                        bool signal_entered) {
   crane::grpc::StepToD step_proto;
   step_proto.set_job_id(77);
   step_proto.set_step_id(1);
@@ -1377,39 +1393,45 @@ TEST(MpiEndpointDeliveryTeardownTest,
   step_proto.mutable_interactive_meta()->set_mpi("pmix");
   StepInstance step(step_proto);
 
-  std::promise<void> entered;
-  auto entered_future = entered.get_future();
-  std::promise<void> release;
-  auto release_future = release.get_future().share();
+  OnceSignal entered;
+  OnceSignal release;
   std::atomic<bool> delivery_finished{false};
   std::atomic<bool> destroyed{false};
   std::atomic<bool> destroyed_while_in_flight{false};
 
   mpi::Config mpi_config;
   ASSERT_TRUE(step.InitMpiRuntime(
-      std::make_unique<BlockingMpiRuntime>(entered, release_future,
-                                           delivery_finished, destroyed,
-                                           destroyed_while_in_flight),
+      std::make_unique<BlockingMpiRuntime>(
+          entered, release.Future(), delivery_finished, destroyed,
+          destroyed_while_in_flight, std::function<bool()>{}, signal_entered),
       mpi_config));
 
   const std::vector<std::pair<CranedId, std::string>> peers{
       {"node1", "127.0.0.1:41001"}};
   std::atomic<bool> first_ok{false};
-  std::thread delivery_thread(
-      [&] { first_ok.store(step.DeliverMpiEndpoints(peers)); });
-
-  ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)),
-            std::future_status::ready);
-
   std::atomic<bool> cleanup_done{false};
-  std::thread cleanup_thread([&] {
+  std::thread delivery_thread;
+  std::thread cleanup_thread;
+  absl::Cleanup join_workers = [&] {
+    release.Signal();
+    if (delivery_thread.joinable()) delivery_thread.join();
+    if (cleanup_thread.joinable()) cleanup_thread.join();
+    step.CleanUp();
+  };
+
+  delivery_thread =
+      std::thread([&] { first_ok.store(step.DeliverMpiEndpoints(peers)); });
+
+  ASSERT_EQ(entered.Future().wait_for(wait_timeout), std::future_status::ready);
+
+  cleanup_thread = std::thread([&] {
     step.CleanUp();
     cleanup_done.store(true, std::memory_order_release);
   });
 
   // Once teardown starts, new deliveries must be rejected immediately while
   // the in-flight call keeps the runtime alive.
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  auto deadline = std::chrono::steady_clock::now() + wait_timeout;
   bool rejected_during_teardown = false;
   while (std::chrono::steady_clock::now() < deadline) {
     if (!step.DeliverMpiEndpoints(peers)) {
@@ -1422,7 +1444,7 @@ TEST(MpiEndpointDeliveryTeardownTest,
   EXPECT_FALSE(destroyed.load(std::memory_order_acquire));
   EXPECT_FALSE(cleanup_done.load(std::memory_order_acquire));
 
-  release.set_value();
+  release.Signal();
   delivery_thread.join();
   cleanup_thread.join();
 
@@ -1434,8 +1456,10 @@ TEST(MpiEndpointDeliveryTeardownTest,
   EXPECT_EQ(step.mpi_runtime, nullptr);
 }
 
-TEST(MpiEndpointDeliveryTeardownTest,
-     WaitsForInFlightDeliveryAndRejectsNewDeliveriesWhenInitFails) {
+void RunEndpointInitFailureTeardownScenario(
+    std::chrono::milliseconds init_wait_timeout,
+    std::chrono::milliseconds delivery_wait_timeout, bool signal_init_entered,
+    bool signal_delivery_entered) {
   crane::grpc::StepToD step_proto;
   step_proto.set_job_id(78);
   step_proto.set_step_id(1);
@@ -1443,15 +1467,10 @@ TEST(MpiEndpointDeliveryTeardownTest,
   step_proto.mutable_interactive_meta()->set_mpi("pmix");
   StepInstance step(step_proto);
 
-  std::promise<void> init_entered;
-  auto init_entered_future = init_entered.get_future();
-  std::promise<void> fail_init;
-  auto fail_init_future = fail_init.get_future();
-
-  std::promise<void> delivery_entered;
-  auto delivery_entered_future = delivery_entered.get_future();
-  std::promise<void> release_delivery;
-  auto release_delivery_future = release_delivery.get_future().share();
+  OnceSignal init_entered;
+  OnceSignal fail_init;
+  OnceSignal delivery_entered;
+  OnceSignal release_delivery;
   std::atomic<bool> delivery_finished{false};
   std::atomic<bool> destroyed{false};
   std::atomic<bool> destroyed_while_in_flight{false};
@@ -1461,32 +1480,43 @@ TEST(MpiEndpointDeliveryTeardownTest,
   mpi::Config mpi_config;
   std::atomic<bool> init_result{true};
   std::atomic<bool> init_done{false};
-  std::thread init_thread([&] {
+  std::atomic<bool> first_ok{false};
+  std::thread init_thread;
+  std::thread delivery_thread;
+  absl::Cleanup join_workers = [&] {
+    fail_init.Signal();
+    release_delivery.Signal();
+    if (delivery_thread.joinable()) delivery_thread.join();
+    if (init_thread.joinable()) init_thread.join();
+    step.CleanUp();
+  };
+
+  init_thread = std::thread([&] {
     init_result.store(step.InitMpiRuntime(
         std::make_unique<BlockingMpiRuntime>(
-            delivery_entered, release_delivery_future, delivery_finished,
+            delivery_entered, release_delivery.Future(), delivery_finished,
             destroyed, destroyed_while_in_flight,
             [&] {
-              init_entered.set_value();
-              fail_init_future.wait();
+              if (signal_init_entered) init_entered.Signal();
+              fail_init.Future().wait();
               return false;
-            }),
+            },
+            signal_delivery_entered),
         mpi_config));
     init_done.store(true, std::memory_order_release);
   });
 
   // Endpoints must still be deliverable while Init() is running.
-  ASSERT_EQ(init_entered_future.wait_for(std::chrono::seconds(5)),
+  ASSERT_EQ(init_entered.Future().wait_for(init_wait_timeout),
             std::future_status::ready);
-  std::atomic<bool> first_ok{false};
-  std::thread delivery_thread(
-      [&] { first_ok.store(step.DeliverMpiEndpoints(peers)); });
-  ASSERT_EQ(delivery_entered_future.wait_for(std::chrono::seconds(5)),
+  delivery_thread =
+      std::thread([&] { first_ok.store(step.DeliverMpiEndpoints(peers)); });
+  ASSERT_EQ(delivery_entered.Future().wait_for(delivery_wait_timeout),
             std::future_status::ready);
 
   // Fail Init() while the endpoint delivery is still in flight.
-  fail_init.set_value();
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  fail_init.Signal();
+  auto deadline = std::chrono::steady_clock::now() + delivery_wait_timeout;
   bool rejected_during_teardown = false;
   while (std::chrono::steady_clock::now() < deadline) {
     if (!step.DeliverMpiEndpoints(peers)) {
@@ -1499,7 +1529,7 @@ TEST(MpiEndpointDeliveryTeardownTest,
   EXPECT_FALSE(destroyed.load(std::memory_order_acquire));
   EXPECT_FALSE(init_done.load(std::memory_order_acquire));
 
-  release_delivery.set_value();
+  release_delivery.Signal();
   delivery_thread.join();
   init_thread.join();
 
@@ -1511,6 +1541,173 @@ TEST(MpiEndpointDeliveryTeardownTest,
   EXPECT_FALSE(destroyed_while_in_flight.load());
   EXPECT_FALSE(step.DeliverMpiEndpoints(peers));
   EXPECT_EQ(step.mpi_runtime, nullptr);
+}
+}  // namespace
+
+TEST(MpiEndpointDeliveryTeardownTest,
+     WaitsForInFlightDeliveryAndRejectsNewDeliveriesDuringCleanUp) {
+  RunEndpointCleanupTeardownScenario(std::chrono::seconds(5),
+                                     /*signal_entered=*/true);
+}
+
+TEST(MpiEndpointDeliveryTeardownTest,
+     WaitsForInFlightDeliveryAndRejectsNewDeliveriesWhenInitFails) {
+  RunEndpointInitFailureTeardownScenario(std::chrono::seconds(5),
+                                         std::chrono::seconds(5),
+                                         /*signal_init_entered=*/true,
+                                         /*signal_delivery_entered=*/true);
+}
+
+TEST(MpiEndpointDeliveryTeardownTest,
+     ForcedTimeoutUnblocksWorkersWithoutTerminatingProcess) {
+  using ::testing::ScopedFakeTestPartResultReporter;
+  using ::testing::TestPartResultArray;
+  constexpr auto kShortTimeout = std::chrono::milliseconds(50);
+  constexpr auto kNormalTimeout = std::chrono::seconds(5);
+
+  {
+    TestPartResultArray results;
+    {
+      ScopedFakeTestPartResultReporter reporter(
+          ScopedFakeTestPartResultReporter::INTERCEPT_ONLY_CURRENT_THREAD,
+          &results);
+      RunEndpointCleanupTeardownScenario(kShortTimeout,
+                                         /*signal_entered=*/false);
+    }
+    ASSERT_EQ(results.size(), 1);
+    EXPECT_TRUE(results.GetTestPartResult(0).fatally_failed());
+  }
+  {
+    TestPartResultArray results;
+    {
+      ScopedFakeTestPartResultReporter reporter(
+          ScopedFakeTestPartResultReporter::INTERCEPT_ONLY_CURRENT_THREAD,
+          &results);
+      RunEndpointInitFailureTeardownScenario(kShortTimeout, kNormalTimeout,
+                                             /*signal_init_entered=*/false,
+                                             /*signal_delivery_entered=*/true);
+    }
+    ASSERT_EQ(results.size(), 1);
+    EXPECT_TRUE(results.GetTestPartResult(0).fatally_failed());
+  }
+  {
+    TestPartResultArray results;
+    {
+      ScopedFakeTestPartResultReporter reporter(
+          ScopedFakeTestPartResultReporter::INTERCEPT_ONLY_CURRENT_THREAD,
+          &results);
+      RunEndpointInitFailureTeardownScenario(kNormalTimeout, kShortTimeout,
+                                             /*signal_init_entered=*/true,
+                                             /*signal_delivery_entered=*/false);
+    }
+    ASSERT_EQ(results.size(), 1);
+    EXPECT_TRUE(results.GetTestPartResult(0).fatally_failed());
+  }
+}
+
+TEST(MpiFailureExitAccountingTest,
+     RetainsNaturalNonzeroExitAndUsesMpiErrForZeroOrCleanupSignals) {
+  TaskFinalInfo natural_nonzero{
+      .cause = TaskFinalizeCause::MPI_FAILURE,
+      .raw_exit = TaskExitInfo{.is_terminated_by_signal = false, .value = 7},
+  };
+  EXPECT_EQ(MpiFailureExitCode(natural_nonzero), 7U);
+
+  TaskFinalInfo natural_zero{
+      .cause = TaskFinalizeCause::MPI_FAILURE,
+      .raw_exit = TaskExitInfo{.is_terminated_by_signal = false, .value = 0},
+  };
+  EXPECT_EQ(MpiFailureExitCode(natural_zero), ExitCode::EC_MPI_ERR);
+
+  for (int sig : {SIGTERM, SIGKILL}) {
+    TaskFinalInfo signaled{
+        .cause = TaskFinalizeCause::MPI_FAILURE,
+        .raw_exit = TaskExitInfo{.is_terminated_by_signal = true, .value = sig},
+    };
+    EXPECT_EQ(MpiFailureExitCode(signaled), ExitCode::EC_MPI_ERR);
+  }
+
+  TaskFinalInfo pre_launch{.cause = TaskFinalizeCause::MPI_FAILURE};
+  EXPECT_EQ(MpiFailureExitCode(pre_launch), ExitCode::EC_MPI_ERR);
+}
+
+TEST(MpiFailureExitAccountingTest,
+     StepAggregationRetainsNaturalNonzeroOverSiblingMpiErrInEitherOrder) {
+  StepToSupv spec;
+  spec.set_type(crane::grpc::Interactive);
+  spec.mutable_interactive_meta()->set_mpi("pmi2");
+
+  TaskFinalInfo rank0_exit7{
+      .cause = TaskFinalizeCause::MPI_FAILURE,
+      .raw_exit = TaskExitInfo{.is_terminated_by_signal = false, .value = 7},
+  };
+  TaskFinalInfo rank1_sigterm{
+      .cause = TaskFinalizeCause::MPI_FAILURE,
+      .raw_exit =
+          TaskExitInfo{.is_terminated_by_signal = true, .value = SIGTERM},
+  };
+  TaskFinalInfo rank0_exit0{
+      .cause = TaskFinalizeCause::MPI_FAILURE,
+      .raw_exit = TaskExitInfo{.is_terminated_by_signal = false, .value = 0},
+  };
+
+  for (bool natural_first : {true, false}) {
+    StepInstance step(spec);
+    if (natural_first) {
+      step.RecordTaskResult(StepStatus::Failed, MpiFailureExitCode(rank0_exit7),
+                            "MPI runtime failure", rank0_exit7);
+      step.RecordTaskResult(StepStatus::Failed,
+                            MpiFailureExitCode(rank1_sigterm),
+                            "MPI runtime failure", rank1_sigterm);
+    } else {
+      step.RecordTaskResult(StepStatus::Failed,
+                            MpiFailureExitCode(rank1_sigterm),
+                            "MPI runtime failure", rank1_sigterm);
+      step.RecordTaskResult(StepStatus::Failed, MpiFailureExitCode(rank0_exit7),
+                            "MPI runtime failure", rank0_exit7);
+    }
+    EXPECT_EQ(step.final_termination_status.final_status_on_termination,
+              StepStatus::Failed);
+    EXPECT_EQ(step.final_termination_status.max_exit_code, 7U);
+  }
+
+  StepInstance zero_step(spec);
+  zero_step.RecordTaskResult(StepStatus::Failed,
+                             MpiFailureExitCode(rank0_exit0),
+                             "MPI runtime failure", rank0_exit0);
+  zero_step.RecordTaskResult(StepStatus::Failed,
+                             MpiFailureExitCode(rank1_sigterm),
+                             "MPI runtime failure", rank1_sigterm);
+  EXPECT_EQ(zero_step.final_termination_status.final_status_on_termination,
+            StepStatus::Failed);
+  EXPECT_EQ(zero_step.final_termination_status.max_exit_code,
+            ExitCode::EC_MPI_ERR);
+
+  // Aggregation across (EC_SPAWN_FAILED, EC_MPI_ERR, natural exit 7) must be
+  // commutative and always keep the concrete non-EC_MPI_ERR max
+  // (EC_SPAWN_FAILED).
+  TaskFinalInfo spawn_fail{.cause = TaskFinalizeCause::TASK_SPAWN_FAILED};
+  struct Entry {
+    uint32_t code;
+    TaskFinalInfo info;
+  };
+  const std::array<Entry, 3> entries = {{
+      {ExitCode::EC_SPAWN_FAILED, spawn_fail},
+      {ExitCode::EC_MPI_ERR, rank1_sigterm},
+      {7U, rank0_exit7},
+  }};
+  std::array<int, 3> order = {0, 1, 2};
+  do {
+    StepInstance perm_step(spec);
+    for (int idx : order) {
+      perm_step.RecordTaskResult(StepStatus::Failed, entries[idx].code,
+                                 "failure", entries[idx].info);
+    }
+    EXPECT_EQ(perm_step.final_termination_status.final_status_on_termination,
+              StepStatus::Failed);
+    EXPECT_EQ(perm_step.final_termination_status.max_exit_code,
+              ExitCode::EC_SPAWN_FAILED);
+  } while (std::next_permutation(order.begin(), order.end()));
 }
 
 class StepProcessEnvTest : public ::testing::Test {
