@@ -106,16 +106,17 @@ std::string IdMappedBindFs::GetHashedMountPoint_() noexcept {
 std::vector<std::string> IdMappedBindFs::BuildMountArgs(
     const std::filesystem::path& bindfs_bin,
     const std::filesystem::path& source, const std::filesystem::path& target,
-    uid_t uid_offset, gid_t gid_offset, const std::string& user, uid_t kuid,
-    const std::string& group, gid_t kgid) {
+    uid_t uid_offset, gid_t gid_offset, uid_t kuid, gid_t kgid) {
+  // Always pass numeric UID/GID to --create-for-user/--create-for-group:
+  // bindfs parses pure-numeric strings with strtol before getpwnam/getgrnam,
+  // so passing a numeric username/groupname would resolve to the wrong
+  // UID/GID instead of kuid/kgid.
   return {
       bindfs_bin.string(),
       std::format("--uid-offset={}", uid_offset),
       std::format("--gid-offset={}", gid_offset),
-      std::format("--create-for-user={}",
-                  user.empty() ? std::to_string(kuid) : user),
-      std::format("--create-for-group={}",
-                  group.empty() ? std::to_string(kgid) : group),
+      std::format("--create-for-user={}", kuid),
+      std::format("--create-for-group={}", kgid),
       "--chown-ignore",
       "--chgrp-ignore",
       "-o",
@@ -130,8 +131,8 @@ std::expected<int, std::string> IdMappedBindFs::Mount_() noexcept {
  bindfs \
    --uid-offset=523288 \
    --gid-offset=523288 \
-   --create-for-user=leo \
-   --create-for-group=leo \
+   --create-for-user=1000 \
+   --create-for-group=1000 \
    --chown-ignore \
    --chgrp-ignore \
    -o allow_other \
@@ -139,7 +140,7 @@ std::expected<int, std::string> IdMappedBindFs::Mount_() noexcept {
  */
   const auto arg_storage =
       BuildMountArgs(m_bindfs_bin_, m_source_, m_target_, m_uid_offset_,
-                     m_gid_offset_, m_user_, m_kuid_, m_group_, m_kgid_);
+                     m_gid_offset_, m_kuid_, m_kgid_);
   std::vector<const char*> args;
   args.reserve(arg_storage.size() + 1);
   for (const auto& arg : arg_storage) args.push_back(arg.c_str());

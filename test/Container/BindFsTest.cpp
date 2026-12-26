@@ -12,17 +12,17 @@
 namespace bindfs {
 namespace {
 
-TEST(BindFsMountArgsTest, IncludesChownAndChgrpIgnoreForNamedIdentity) {
+TEST(BindFsMountArgsTest, UsesNumericKuidAndKgidAndIncludesIgnoreFlags) {
   const auto args = IdMappedBindFs::BuildMountArgs(
       "/usr/bin/bindfs", "/home/alice/work", "/mnt/crane/1000/deadbeef", 100000,
-      200000, "alice", 1000, "research", 2000);
+      200000, 1000, 2000);
 
   const std::vector<std::string> expected{
       "/usr/bin/bindfs",
       "--uid-offset=100000",
       "--gid-offset=200000",
-      "--create-for-user=alice",
-      "--create-for-group=research",
+      "--create-for-user=1000",
+      "--create-for-group=2000",
       "--chown-ignore",
       "--chgrp-ignore",
       "-o",
@@ -33,23 +33,23 @@ TEST(BindFsMountArgsTest, IncludesChownAndChgrpIgnoreForNamedIdentity) {
   EXPECT_EQ(args, expected);
 }
 
-TEST(BindFsMountArgsTest, FallsBackToNumericKuidAndKgidWhenNamesEmpty) {
+TEST(BindFsMountArgsTest, FormatsHighUnsignedNumericIdsWithoutSignOverflow) {
   const auto args = IdMappedBindFs::BuildMountArgs(
-      "/usr/local/bin/bindfs", "/data/src", "/mnt/crane/1042/01234567", 523288,
-      523288, "", 1042, "", 1099);
+      "/usr/local/bin/bindfs", "/data/src", "/mnt/crane/3000000000/01234567",
+      523288, 523288, 3000000000U, 3000000001U);
 
   const std::vector<std::string> expected{
       "/usr/local/bin/bindfs",
       "--uid-offset=523288",
       "--gid-offset=523288",
-      "--create-for-user=1042",
-      "--create-for-group=1099",
+      "--create-for-user=3000000000",
+      "--create-for-group=3000000001",
       "--chown-ignore",
       "--chgrp-ignore",
       "-o",
       "allow_other",
       "/data/src",
-      "/mnt/crane/1042/01234567",
+      "/mnt/crane/3000000000/01234567",
   };
   EXPECT_EQ(args, expected);
 }
