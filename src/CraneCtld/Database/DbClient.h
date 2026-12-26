@@ -153,7 +153,7 @@ class MongodbClient {
   };
 
   MongodbClient();  // Mongodb-c++ don't need to close the connection
-  ~MongodbClient();
+  virtual ~MongodbClient();
   bool Init();
   bool Connect();
 
@@ -169,10 +169,10 @@ class MongodbClient {
   }
 
   /* ----- Method of operating the job table ----------- */
-  bool InsertRecoveredJob(
+  virtual bool InsertRecoveredJob(
       crane::grpc::JobInEmbeddedDb const& job_in_embedded_db);
-  bool InsertJob(JobInCtld* job);
-  bool InsertJobs(const std::unordered_set<JobInCtld*>& jobs);
+  virtual bool InsertJob(JobInCtld* job);
+  virtual bool InsertJobs(const std::unordered_set<JobInCtld*>& jobs);
 
   bool FetchJobRecords(
       const crane::grpc::QueryJobsInfoRequest* request,
@@ -183,10 +183,10 @@ class MongodbClient {
       const crane::grpc::QueryJobsInfoRequest* request,
       std::unordered_map<job_id_t, crane::grpc::JobInfo>* job_info_map);
 
-  bool CheckJobDbIdExisted(int64_t job_db_id, int32_t requeue_count);
+  virtual bool CheckJobDbIdExisted(int64_t job_db_id, int32_t requeue_count);
 
   // Fetch job status (state, exit_code, time_end, time_start)
-  std::unordered_map<
+  virtual std::unordered_map<
       job_id_t, std::tuple<crane::grpc::JobStatus, uint32_t, int64_t, int64_t>>
   FetchJobStatus(const std::unordered_set<job_id_t>& job_ids);
 
@@ -196,7 +196,7 @@ class MongodbClient {
   /* ----- Method of operating the step table ----------- */
   bool InsertRecoveredStep(
       crane::grpc::StepInEmbeddedDb const& step_in_embedded_db);
-  bool InsertSteps(const std::unordered_set<StepInCtld*>& steps);
+  virtual bool InsertSteps(const std::unordered_set<StepInCtld*>& steps);
 
   bool QueryJobSizeSummary(
       const crane::grpc::QueryJobSizeSummaryRequest* request,
@@ -302,10 +302,10 @@ class MongodbClient {
     return false;
   };
 
-  void SelectAllUser(std::list<User>* user_list);
-  void SelectAllWckey(std::list<Ctld::Wckey>* wckey_list);
-  void SelectAllAccount(std::list<Account>* account_list);
-  void SelectAllQos(std::list<Qos>* qos_list);
+  virtual void SelectAllUser(std::list<User>* user_list);
+  virtual void SelectAllWckey(std::list<Ctld::Wckey>* wckey_list);
+  virtual void SelectAllAccount(std::list<Account>* account_list);
+  virtual void SelectAllQos(std::list<Qos>* qos_list);
 
   template <typename T>
   void SubDocumentAppendItem_(sub_document& doc, const std::string& key,

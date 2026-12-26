@@ -674,6 +674,10 @@ struct StepStatusChangeContext {
 
   // Snapshot of jobs that just entered Running and started step execution.
   std::vector<crane::grpc::JobInfo> started_jobs;
+
+  // Finished array children whose EmbeddedDB records must be retained when
+  // retrying parent-start persistence failed before cleanup.
+  std::unordered_set<job_id_t> retain_in_embedded_db_job_ids;
 };
 
 // Abstract interface of all the steps in Ctld.
@@ -1197,8 +1201,6 @@ struct JobInCtld {
   // next edit to resend both authoritative constraints until acknowledged.
   bool legacy_time_constraints_need_resync{false};
 
-  bool array_parent_started{false};
-
   // Helper function
  public:
   // =================== Get Attr ==================
@@ -1346,8 +1348,11 @@ struct JobInCtld {
   // Array job tracking accessors
   bool ArrayMaterializationComplete() const;
   void SetArrayMaterializationComplete(bool complete);
-  void SetArrayParentStarted(bool started) { array_parent_started = started; }
-  bool IsArrayParentStarted() const { return array_parent_started; }
+  bool IsArrayParentStarted() const;
+  void SetArrayParentStarted(bool started);
+  bool HasArrayChildStartedFlag() const;
+  bool IsArrayChildStarted() const;
+  void SetArrayChildStarted(bool started);
 
   void SetArrayTaskIdentity(job_id_t array_job_id, array_task_id_t task_id);
   [[nodiscard]] std::optional<job_id_t> ArrayJobId() const {

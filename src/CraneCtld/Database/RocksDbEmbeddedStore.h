@@ -180,7 +180,6 @@ class RocksDbEmbeddedStore : public EmbeddedDbClient {
   bool GetScalar_(Cf cf, std::string const& key, T* value) const {
     return GetScalar_(cf, key, value, sizeof(T));
   }
-  bool KeyExists_(Cf cf, std::string const& key) const;
 
   bool StoreProto_(rocks_txn_id_t txn_id, RocksStoreKind kind,
                    std::string const& key,
