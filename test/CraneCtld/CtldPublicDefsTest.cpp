@@ -776,7 +776,7 @@ TEST(CtldTerminalDependencyTest, SuccessRequiresCompletedStatusAndZeroExit) {
 
 TEST(CtldTerminalDependencyTest,
      SetDependencyClearsPreviousAndNormalizesEmpty) {
-  Ctld::JobInCtld job;
+  Ctld::JobInCtld job{};
   crane::grpc::Dependencies first;
   auto* c1 = first.add_deps();
   c1->set_job_id(10);

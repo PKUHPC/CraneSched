@@ -201,6 +201,8 @@ func TestParseJobDependencies(t *testing.T) {
 		{"after:10+-10", "invalid job list format in '10+-10': should only contain job_id[+delay] separated by ':'"},
 		{"afterok:", "unrecognized dependency string"},
 		{"afterok:1+", "invalid delay format"},
+		{"after:10+307445734561825861", "duration overflow"},
+		{"after:10+153722867280912930m10s", "duration overflow"},
 		{"AFTEROK:1", "unrecognized dependency string"},
 		{"unknown:1", "unrecognized dependency string"},
 	} {

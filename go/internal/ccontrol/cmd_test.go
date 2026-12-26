@@ -234,6 +234,7 @@ func TestUpdateJobDependency(t *testing.T) {
 		{"update", "jobid=42", "comment=foo", "dependency=afterok:10,afterany:10"},
 		{"update", "jobid=42", "comment=foo", "dependency=afterok:10:10"},
 		{"update", "jobid=42", "comment=foo", "dependency=afterok:0"},
+		{"update", "jobid=42", "comment=foo", "dependency=after:10+307445734561825861"},
 	} {
 		if err := runArgs(bad); err == nil || !strings.Contains(err.Error(), "Invalid dependency") {
 			t.Fatalf("command %v got err=%v, want Invalid dependency error", bad, err)

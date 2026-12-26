@@ -432,20 +432,25 @@ func ParseRelativeTime(ts string) (int64, error) {
 					return 0, fmt.Errorf("invalid duration: %v", ts)
 				}
 				unit := strings.ToLower(match[2])
+				var multiplier int64
 				switch unit {
 				case "", "s", "sec", "second", "seconds":
-					totalSeconds += value
+					multiplier = 1
 				case "m", "min", "minute", "minutes":
-					totalSeconds += value * 60
+					multiplier = 60
 				case "h", "hour", "hours":
-					totalSeconds += value * 3600
+					multiplier = 3600
 				case "d", "day", "days":
-					totalSeconds += value * 24 * 3600
+					multiplier = 24 * 3600
 				case "w", "week", "weeks":
-					totalSeconds += value * 7 * 24 * 3600
+					multiplier = 7 * 24 * 3600
 				default:
 					return 0, fmt.Errorf("invalid duration unit '%s' in: %v", unit, ts)
 				}
+				if value > (math.MaxInt64-totalSeconds)/multiplier {
+					return 0, fmt.Errorf("duration overflow: %v", ts)
+				}
+				totalSeconds += value * multiplier
 			}
 			return totalSeconds, nil
 		}
