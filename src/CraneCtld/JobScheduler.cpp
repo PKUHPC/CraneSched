@@ -1979,8 +1979,12 @@ void JobScheduler::ScheduleThread_() {
             g_config.Preempt.PreemptType == crane::grpc::PREEMPT_QOS);
         SnapshotPreemptionRules(pending.qos_preempt_map);
         m_node_selection_algo_->NodeSelect(
-            now, running_jobs, pending, [](const PdJobInScheduler& job) {
+            now, running_jobs, pending,
+            [](const PdJobInScheduler& job) {
               return g_account_meta_container->CheckMetaResource(job);
+            },
+            [this](std::vector<job_id_t> ids) {
+              EnqueuePreemptCancel(std::move(ids));
             });
       }
 
@@ -2038,14 +2042,95 @@ void JobScheduler::ScheduleThread_() {
       const absl::Time dep_check_now =
           absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
       for (auto& job_in_scheduler : pending_jobs) {
-        if (!ValidateScheduledPendingJobNoLock_(
-                job_in_scheduler.get(), dep_check_now,
-                craned_id_change_time_map, affected_resv_set)) {
+        auto it = m_pending_job_map_.find(job_in_scheduler->job_id);
+        if (it == m_pending_job_map_.end()) {
+          CRANE_TRACE(
+              "Pending job #{} not found in pending map, may has been "
+              "canceled",
+              job_in_scheduler->job_id);
           continue;
         }
-        auto it = m_pending_job_map_.find(job_in_scheduler->job_id);
         auto& job = it->second;
+        if (job->Held()) {
+          job->pending_reason = job->HoldReason();
+          continue;
+        }
+        if (!job->Dependencies().is_met(dep_check_now)) {
+          job->pending_reason = job->Dependencies().is_failed()
+                                    ? "DependencyNeverSatisfied"
+                                    : "Dependency";
+          continue;
+        }
+        if (job->reservation != job_in_scheduler->reservation ||
+            job->ReservationCreationOrder() !=
+                job_in_scheduler->reservation_creation_order ||
+            job->time_limit != job_in_scheduler->time_limit)
+          continue;
+        job->SetCachedPriority(job_in_scheduler->priority);
+        if (!job_in_scheduler->materializes_array_child ||
+            !job->IsArrayParentStarted()) {
+          job->SetStartTime(job_in_scheduler->start_time);
+          job->scheduled_nodes.assign(job_in_scheduler->craned_ids.begin(),
+                                      job_in_scheduler->craned_ids.end());
+        }
+        if (!job_in_scheduler->reason.empty()) {
+          job->pending_reason = job_in_scheduler->reason;
+          continue;
+        }
         absl::Time end_time = job_in_scheduler->end_time;
+        bool check_node_changes = job_in_scheduler->reservation.empty();
+        if (!job_in_scheduler->reservation.empty()) {
+          auto resv_meta =
+              g_meta_container->GetResvMetaPtr(job_in_scheduler->reservation);
+          if (!resv_meta || resv_meta->creation_order !=
+                                job_in_scheduler->reservation_creation_order) {
+            job_in_scheduler->reason = "Reservation deleted";
+          } else if (absl::Now() >= resv_meta->end_time) {
+            job_in_scheduler->reason = "Reservation Expired";
+          } else if (resv_meta->flex) {
+            check_node_changes = true;
+          } else if (affected_resv_set.contains(
+                         job_in_scheduler->reservation)) {
+            if (resv_meta->end_time < end_time) {
+              job_in_scheduler->reason = "Resource";
+            } else {
+              for (const CranedId& craned_id : job_in_scheduler->craned_ids) {
+                if (!resv_meta->craned_ids.contains(craned_id)) {
+                  job_in_scheduler->reason = "Reservation changed";
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (check_node_changes) {
+          for (const CranedId& craned_id : job_in_scheduler->craned_ids) {
+            auto it = craned_id_change_time_map.find(craned_id);
+            if (it != craned_id_change_time_map.end() &&
+                it->second < end_time) {
+              job_in_scheduler->reason = "Resource changed";
+            }
+          }
+        }
+        if (!job_in_scheduler->reason.empty()) {
+          job->pending_reason = job_in_scheduler->reason;
+          continue;
+        }
+
+        bool preempted_still_alive = false;
+        for (const auto& preempted : job_in_scheduler->preempted_jobs) {
+          auto* rn_ptr = std::get_if<RnJobInScheduler*>(&preempted);
+          if (!rn_ptr) continue;
+          if (m_running_job_map_.contains((*rn_ptr)->job_id)) {
+            preempted_still_alive = true;
+            break;
+          }
+        }
+        if (preempted_still_alive) {
+          job_in_scheduler->reason = "Waiting for Preemption";
+          job->pending_reason = job_in_scheduler->reason;
+          continue;
+        }
 
         if (!job_in_scheduler->actual_licenses.empty()) {
           if (!g_license_manager->MallocLicense(
@@ -8891,7 +8976,8 @@ void SchedulerAlgo::NodeSelect(
     const std::vector<std::unique_ptr<RnJobInScheduler>>& running_jobs,
     const PendingJobGroups& pending,
     absl::FunctionRef<std::expected<void, std::string>(const PdJobInScheduler&)>
-        check_resources) {
+        check_resources,
+    absl::FunctionRef<void(std::vector<job_id_t>)> cancel_preempted) {
   // FIXME: Model active suspension explicitly in scheduler predictions instead
   // of treating the stored end_time as a deterministic release time.
   for (const auto& rn : running_jobs)
@@ -9158,136 +9244,27 @@ void SchedulerAlgo::NodeSelect(
 
       if (job->reservation.empty() ||
           job->start_time < resv_node_state_map.at(job->reservation).end_time) {
+        std::vector<job_id_t> preempted_rn_jobs;
         for (const auto& preempted : job->preempted_jobs) {
           scheduler->UpdateNodeSelectorWithPreemptedJob(now, preempted);
           if (std::holds_alternative<PdJobInScheduler*>(preempted)) {
             std::get<PdJobInScheduler*>(preempted)->reason = "Preempted";
+            continue;
           }
+          auto* rn = std::get<RnJobInScheduler*>(preempted);
+          if (!m_preempting_set_.insert(rn->job_id).second) continue;
+          CRANE_INFO("Preempting running job #{} for job #{}", rn->job_id,
+                     job->job_id);
+          preempted_rn_jobs.push_back(rn->job_id);
         }
+        // TODO(preempt): dispatch to REQUEUE / SUSPEND queue when supported.
+        if (!preempted_rn_jobs.empty())
+          cancel_preempted(std::move(preempted_rn_jobs));
 
         scheduler->UpdateNodeSelectorWithScheduledJob(now, job);
-      } else {
-        job->preempted_jobs.clear();
       }
     }
   }
-}
-
-std::vector<job_id_t> SchedulerAlgo::CommitPreemptedRunningJobs(
-    job_id_t preemptor_job_id,
-    const std::vector<job_id_t>& running_victim_ids) {
-  std::vector<job_id_t> newly_preempted;
-  newly_preempted.reserve(running_victim_ids.size());
-  for (job_id_t victim_id : running_victim_ids) {
-    if (!m_preempting_set_.insert(victim_id).second) continue;
-    CRANE_INFO("Preempting running job #{} for job #{}", victim_id,
-               preemptor_job_id);
-    newly_preempted.push_back(victim_id);
-  }
-  return newly_preempted;
-}
-
-bool JobScheduler::ValidateScheduledPendingJobNoLock_(
-    PdJobInScheduler* job_in_scheduler, absl::Time dep_check_now,
-    const absl::flat_hash_map<CranedId, absl::Time>& craned_id_change_time_map,
-    const absl::flat_hash_set<ResvId>& affected_resv_set) {
-  auto it = m_pending_job_map_.find(job_in_scheduler->job_id);
-  if (it == m_pending_job_map_.end()) {
-    CRANE_TRACE(
-        "Pending job #{} not found in pending map, may has been "
-        "canceled",
-        job_in_scheduler->job_id);
-    return false;
-  }
-  auto& job = it->second;
-  if (job->Held()) {
-    job->pending_reason = job->HoldReason();
-    return false;
-  }
-  if (job->CancelRequested()) {
-    return false;
-  }
-  if (!job->Dependencies().is_met(dep_check_now)) {
-    job->pending_reason = job->Dependencies().is_failed()
-                              ? "DependencyNeverSatisfied"
-                              : "Dependency";
-    return false;
-  }
-  if (job->reservation != job_in_scheduler->reservation ||
-      job->ReservationCreationOrder() !=
-          job_in_scheduler->reservation_creation_order ||
-      job->time_limit != job_in_scheduler->time_limit)
-    return false;
-  job->SetCachedPriority(job_in_scheduler->priority);
-  if (!job_in_scheduler->materializes_array_child ||
-      !job->IsArrayParentStarted()) {
-    job->SetStartTime(job_in_scheduler->start_time);
-    job->scheduled_nodes.assign(job_in_scheduler->craned_ids.begin(),
-                                job_in_scheduler->craned_ids.end());
-  }
-  if (!job_in_scheduler->reason.empty()) {
-    job->pending_reason = job_in_scheduler->reason;
-    return false;
-  }
-  absl::Time end_time = job_in_scheduler->end_time;
-  bool check_node_changes = job_in_scheduler->reservation.empty();
-  if (!job_in_scheduler->reservation.empty()) {
-    auto resv_meta =
-        g_meta_container->GetResvMetaPtr(job_in_scheduler->reservation);
-    if (!resv_meta || resv_meta->creation_order !=
-                          job_in_scheduler->reservation_creation_order) {
-      job_in_scheduler->reason = "Reservation deleted";
-    } else if (absl::Now() >= resv_meta->end_time) {
-      job_in_scheduler->reason = "Reservation Expired";
-    } else if (resv_meta->flex) {
-      check_node_changes = true;
-    } else if (affected_resv_set.contains(job_in_scheduler->reservation)) {
-      if (resv_meta->end_time < end_time) {
-        job_in_scheduler->reason = "Resource";
-      } else {
-        for (const CranedId& craned_id : job_in_scheduler->craned_ids) {
-          if (!resv_meta->craned_ids.contains(craned_id)) {
-            job_in_scheduler->reason = "Reservation changed";
-            break;
-          }
-        }
-      }
-    }
-  }
-  if (check_node_changes) {
-    for (const CranedId& craned_id : job_in_scheduler->craned_ids) {
-      auto node_it = craned_id_change_time_map.find(craned_id);
-      if (node_it != craned_id_change_time_map.end() &&
-          node_it->second < end_time) {
-        job_in_scheduler->reason = "Resource changed";
-      }
-    }
-  }
-  if (!job_in_scheduler->reason.empty()) {
-    job->pending_reason = job_in_scheduler->reason;
-    return false;
-  }
-
-  std::vector<job_id_t> alive_victims;
-  for (const auto& preempted : job_in_scheduler->preempted_jobs) {
-    auto* rn_ptr = std::get_if<RnJobInScheduler*>(&preempted);
-    if (!rn_ptr) continue;
-    if (m_running_job_map_.contains((*rn_ptr)->job_id)) {
-      alive_victims.push_back((*rn_ptr)->job_id);
-    }
-  }
-  if (!alive_victims.empty()) {
-    auto to_cancel = m_node_selection_algo_->CommitPreemptedRunningJobs(
-        job_in_scheduler->job_id, alive_victims);
-    if (!to_cancel.empty()) {
-      // TODO(preempt): dispatch to REQUEUE / SUSPEND queue when supported.
-      EnqueuePreemptCancel(std::move(to_cancel));
-    }
-    job_in_scheduler->reason = "Waiting for Preemption";
-    job->pending_reason = job_in_scheduler->reason;
-    return false;
-  }
-  return true;
 }
 
 JobScheduler::FinalTransferResult JobScheduler::ArchiveFinalSteps_(
