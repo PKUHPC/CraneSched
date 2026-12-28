@@ -68,6 +68,7 @@ nav:
       - Plugins: deployment/frontend/plugins.md
     - Backend:
       - Rocky Linux 9: deployment/backend/Rocky9.md
+      - openEuler 24.03 LTS SP3: deployment/backend/openEuler.md
       - Debian/Ubuntu: deployment/backend/Ubuntu.md
       - CentOS 7: deployment/backend/CentOS7.md
       - eBPF Support: deployment/backend/eBPF.md

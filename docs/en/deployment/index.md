@@ -105,6 +105,12 @@ Choose your operating system and follow the corresponding guide:
     
     Recommended for production. Includes environment setup, toolchain installation, and building from source.
 
+- :material-flag-outline: **[openEuler 24.03 LTS SP3](./backend/openEuler.md)**
+
+    ---
+
+    Build RPMs on x86_64 or aarch64, deploy with cgroup v2 and verify optional eBPF device isolation.
+
 - :material-flag-outline: **[Debian 11+ / Ubuntu 20.04+](./backend/Ubuntu.md)**
 
     ---

@@ -105,6 +105,12 @@ graph TB
     
     生产环境推荐。包括环境设置、工具链安装和从源码构建。
 
+- :material-flag-outline: **[openEuler 24.03 LTS SP3](./backend/openEuler.md)**
+
+    ---
+
+    在 x86_64 或 aarch64 上构建 RPM，部署 cgroup v2 并验证可选的 eBPF 设备隔离。
+
 - :material-flag-outline: **[Debian 11+ / Ubuntu 20.04+](./backend/Ubuntu.md)**
 
     ---
