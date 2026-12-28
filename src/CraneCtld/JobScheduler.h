@@ -248,13 +248,26 @@ struct PdJobInScheduler : PdJobRequestInScheduler {
   std::string reason;
 
   // True iff this candidate represents an array parent template. On successful
-  // allocation the scheduler asks ArrayManager to materialize a child
-  // inheriting this allocation, rather than running the parent itself.
+  // allocation the scheduler asks ArrayManager to materialize child(ren)
+  // inheriting the expanded allocations, rather than running the parent itself.
   bool materializes_array_child{false};
+  uint32_t array_expand_count{1};
   uint32_t prior_scheduled_jobs{0};
   ResourceView prior_scheduled_res_view;
+  std::vector<std::unique_ptr<PdJobInScheduler>> expanded_array_tasks;
 
   PdJobInScheduler() = default;
+
+  std::unique_ptr<PdJobInScheduler> CreateArrayTaskCandidate(
+      uint32_t prior_jobs, const ResourceView& prior_res) const {
+    auto candidate = std::make_unique<PdJobInScheduler>();
+    static_cast<PdJobRequestInScheduler&>(*candidate) = *this;
+    candidate->materializes_array_child = true;
+    candidate->array_expand_count = 1;
+    candidate->prior_scheduled_jobs = prior_jobs;
+    candidate->prior_scheduled_res_view = prior_res;
+    return candidate;
+  }
 
   explicit PdJobInScheduler(JobInCtld* job)
       : PdJobRequestInScheduler{
