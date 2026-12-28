@@ -60,7 +60,11 @@ class LicenseManager {
           lic_id_to_count,
       bool is_license_or);
 
-  void CheckLicenseCountSufficient(std::vector<PdJobInScheduler*>* job_ptr_vec);
+  using LicenseSnapshotMap = std::unordered_map<LicenseId, License>;
+
+  LicenseSnapshotMap SnapshotAvailableLicenses();
+  static bool TryAllocateFromSnapshot(LicenseSnapshotMap* avail_license_map,
+                                      PdJobInScheduler* job_ptr);
 
   void FreeReserved(
       const std::unordered_map<LicenseId, uint32_t>& actual_license);

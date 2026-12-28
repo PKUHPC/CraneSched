@@ -195,34 +195,44 @@ struct RnJobInScheduler {
 
 using NodeResourceViewMap = absl::flat_hash_map<CranedId, ResourceView>;
 
-struct PdJobInScheduler {
-  job_id_t job_id;
+struct PdJobRequestInScheduler {
+  job_id_t job_id{0};
   absl::Duration time_limit;
 
   PartitionId partition_id;
   std::string reservation;
-  uint64_t reservation_creation_order;
+  uint64_t reservation_creation_order{0};
 
   ResourceView req_node_res_view;
   ResourceView req_task_res_view;
   ResourceView req_total_res_view;
 
-  uint32_t node_num;
-  uint32_t ntasks_per_node_min;
-  uint32_t ntasks_per_node_max;
-  uint32_t ntasks;
-  bool exclusive;
+  uint32_t node_num{0};
+  uint32_t ntasks_per_node_min{0};
+  uint32_t ntasks_per_node_max{0};
+  uint32_t ntasks{0};
+  bool exclusive{false};
 
   std::unordered_set<std::string> included_nodes;
   std::unordered_set<std::string> excluded_nodes;
 
   absl::Time submit_time;
-  uint32_t partition_priority;
-  uint32_t qos_priority;
+  uint32_t partition_priority{0};
+  uint32_t qos_priority{0};
   std::string account;
 
-  double priority;
+  double priority{0.0};
 
+  google::protobuf::RepeatedPtrField<crane::grpc::JobToCtld::License>
+      req_licenses;
+  bool is_license_or{false};
+
+  std::string qos;
+  std::string username;
+  std::list<std::string> account_chain;
+};
+
+struct PdJobInScheduler : PdJobRequestInScheduler {
   std::unordered_map<CranedId, uint32_t> craned_id_to_task_num;
 
   absl::Time start_time;
@@ -234,48 +244,46 @@ struct PdJobInScheduler {
   std::vector<CranedId> craned_ids;
   std::vector<std::variant<PdJobInScheduler*, RnJobInScheduler*>>
       preempted_jobs;
-
-  google::protobuf::RepeatedPtrField<crane::grpc::JobToCtld::License>
-      req_licenses;
-  bool is_license_or;
   std::unordered_map<LicenseId, uint32_t> actual_licenses;
-
   std::string reason;
-  std::string qos;
-  std::string username;
-  std::list<std::string> account_chain;
 
   // True iff this candidate represents an array parent template. On successful
   // allocation the scheduler asks ArrayManager to materialize a child
   // inheriting this allocation, rather than running the parent itself.
   bool materializes_array_child{false};
+  uint32_t prior_scheduled_jobs{0};
+  ResourceView prior_scheduled_res_view;
 
-  PdJobInScheduler(JobInCtld* job)
-      : job_id(job->JobId()),
-        time_limit(job->time_limit),
-        partition_id(job->partition_id),
-        reservation(job->reservation),
-        reservation_creation_order(job->ReservationCreationOrder()),
-        req_node_res_view(job->req_node_res_view),
-        req_task_res_view(job->req_task_res_view),
-        req_total_res_view(job->req_total_res_view),
-        node_num(job->node_num),
-        ntasks_per_node_min(job->ntasks_per_node_min),
-        ntasks_per_node_max(job->ntasks_per_node_max),
-        ntasks(job->ntasks),
-        exclusive(job->exclusive),
-        included_nodes(job->included_nodes),
-        excluded_nodes(job->excluded_nodes),
-        submit_time(job->SubmitTime()),
-        partition_priority(job->partition_priority),
-        qos_priority(job->qos_priority),
-        account(job->account),
-        priority(job->mandated_priority),
-        req_licenses(job->JobToCtld().licenses_count()),
-        is_license_or(job->JobToCtld().is_licenses_or()),
-        qos(job->qos),
-        username(job->Username()),
-        account_chain(job->account_chain) {}
+  PdJobInScheduler() = default;
+
+  explicit PdJobInScheduler(JobInCtld* job)
+      : PdJobRequestInScheduler{
+            .job_id = job->JobId(),
+            .time_limit = job->time_limit,
+            .partition_id = job->partition_id,
+            .reservation = job->reservation,
+            .reservation_creation_order = job->ReservationCreationOrder(),
+            .req_node_res_view = job->req_node_res_view,
+            .req_task_res_view = job->req_task_res_view,
+            .req_total_res_view = job->req_total_res_view,
+            .node_num = job->node_num,
+            .ntasks_per_node_min = job->ntasks_per_node_min,
+            .ntasks_per_node_max = job->ntasks_per_node_max,
+            .ntasks = job->ntasks,
+            .exclusive = job->exclusive,
+            .included_nodes = job->included_nodes,
+            .excluded_nodes = job->excluded_nodes,
+            .submit_time = job->SubmitTime(),
+            .partition_priority = job->partition_priority,
+            .qos_priority = job->qos_priority,
+            .account = job->account,
+            .priority = job->mandated_priority,
+            .req_licenses = job->JobToCtld().licenses_count(),
+            .is_license_or = job->JobToCtld().is_licenses_or(),
+            .qos = job->qos,
+            .username = job->Username(),
+            .account_chain = job->account_chain,
+        } {}
 };
 
 class IPrioritySorter {

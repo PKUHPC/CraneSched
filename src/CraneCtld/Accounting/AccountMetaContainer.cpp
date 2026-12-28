@@ -236,17 +236,23 @@ void AccountMetaContainer::MallocMetaResourceToRecoveredRunningJob(
 
 std::expected<void, std::string>
 AccountMetaContainer::CheckAndMallocMetaResource(const PdJobInScheduler& job) {
-  return CheckMetaResource_(job, job.allocated_res.View(), true);
+  return CheckMetaResource_(job, job.allocated_res.View(), true, 1);
 }
 
 std::expected<void, std::string> AccountMetaContainer::CheckMetaResource(
     const PdJobInScheduler& job) {
-  return CheckMetaResource_(job, job.req_total_res_view, false);
+  if (job.prior_scheduled_jobs == 0) {
+    return CheckMetaResource_(job, job.req_total_res_view, false, 1);
+  }
+  ResourceView total_req =
+      job.prior_scheduled_res_view + job.req_total_res_view;
+  return CheckMetaResource_(job, total_req, false,
+                            job.prior_scheduled_jobs + 1);
 }
 
 std::expected<void, std::string> AccountMetaContainer::CheckMetaResource_(
     const PdJobInScheduler& job, const ResourceView& resource,
-    bool should_malloc) {
+    bool should_malloc, uint32_t count) {
   CRANE_TRACE("Check meta resource for job {} of user {} and account {}.",
               job.job_id, job.username, job.account);
 
@@ -274,7 +280,8 @@ std::expected<void, std::string> AccountMetaContainer::CheckMetaResource_(
   auto account_locks = LockAccountStripes_(job.account_chain);
   std::scoped_lock qos_lock(m_qos_stripes_[StripeForKey_(job.qos)]);
 
-  auto result = CheckRunLimits_(job, *user, *account_map, *qos, resource);
+  auto result =
+      CheckRunLimits_(job, *user, *account_map, *qos, resource, count);
   if (!result || !should_malloc) return result;
 
   CRANE_DEBUG("Malloc meta resource for job {} of user {} and account {}.",
@@ -624,8 +631,8 @@ CraneExpectedRich<void> AccountMetaContainer::CheckEntitySubmitLimits_(
 std::expected<void, std::string>
 AccountMetaContainer::CheckQosRunLimitsForEntity_(
     const MetaResourceStat& stat, const std::string& qos_name, const Qos& qos,
-    bool is_user, const ResourceView& allocated_res,
-    absl::Duration time_limit) const {
+    bool is_user, const ResourceView& allocated_res, absl::Duration time_limit,
+    uint32_t count) const {
   auto it = stat.qos_to_resource_map.find(qos_name);
   if (it == stat.qos_to_resource_map.end()) {
     // Entry must exist at schedule time (created at submit time).
@@ -635,21 +642,23 @@ AccountMetaContainer::CheckQosRunLimitsForEntity_(
 
   ResourceView resource_use{allocated_res};
   resource_use += val.resource;
+  const absl::Duration total_wall = time_limit * count;
 
   if (is_user) {
     if (resource_use.GetCpuCount() > qos.max_cpus_per_user)
       return std::unexpected("QosCpuResourceLimit");
-    if (val.jobs_count + 1 > qos.max_jobs_per_user)
+    if (static_cast<uint64_t>(val.jobs_count) + count > qos.max_jobs_per_user)
       return std::unexpected("QosJobsResourceLimit");
     if (qos.max_wall > absl::ZeroDuration() &&
-        val.wall_time + time_limit > qos.max_wall)
+        val.wall_time + total_wall > qos.max_wall)
       return std::unexpected("QosWallTimeLimit");
     return CheckTres_(resource_use, qos.max_tres_per_user);
   } else {
-    if (val.jobs_count + 1 > qos.max_jobs_per_account)
+    if (static_cast<uint64_t>(val.jobs_count) + count >
+        qos.max_jobs_per_account)
       return std::unexpected("QosJobsResourceLimit");
     if (qos.max_wall > absl::ZeroDuration() &&
-        val.wall_time + time_limit > qos.max_wall)
+        val.wall_time + total_wall > qos.max_wall)
       return std::unexpected("QosWallTimeLimit");
     return CheckTres_(resource_use, qos.max_tres_per_account);
   }
@@ -661,8 +670,9 @@ AccountMetaContainer::CheckPartitionRunLimitsForEntity_(
     const std::string& partition_id,
     const PartitionResourceLimit* partition_limit,
     const ResourceView& allocated_res, absl::Duration time_limit,
-    const Qos& qos, bool is_user) const {
+    const Qos& qos, bool is_user, uint32_t count) const {
   if (!partition_limit) return {};
+  const absl::Duration total_wall = time_limit * count;
 
   if (is_user) {
     auto account_it = stat.account_to_partition_to_resource_map.find(account);
@@ -688,11 +698,13 @@ AccountMetaContainer::CheckPartitionRunLimitsForEntity_(
 
     // max_jobs: only enforced when QoS does not already cap running jobs.
     if (qos.max_jobs_per_user == std::numeric_limits<uint32_t>::max()) {
-      if (val.jobs_count + 1 > partition_limit->max_jobs) {
+      if (static_cast<uint64_t>(val.jobs_count) + count >
+          partition_limit->max_jobs) {
         CRANE_TRACE(
             "User-account-partition running job limit exceeded: account='{}', "
-            "partition='{}', current_jobs={}, request_jobs=1, limit={}.",
-            account, partition_id, val.jobs_count, partition_limit->max_jobs);
+            "partition='{}', current_jobs={}, request_jobs={}, limit={}.",
+            account, partition_id, val.jobs_count, count,
+            partition_limit->max_jobs);
         return std::unexpected("UserPartitionJobsLimit");
       }
     }
@@ -700,12 +712,12 @@ AccountMetaContainer::CheckPartitionRunLimitsForEntity_(
     // max_wall: only enforced when QoS does not already cap wall time.
     if (qos.max_wall == absl::ZeroDuration() &&
         partition_limit->max_wall > absl::ZeroDuration()) {
-      if (val.wall_time + time_limit > partition_limit->max_wall) {
+      if (val.wall_time + total_wall > partition_limit->max_wall) {
         CRANE_TRACE(
             "User-account-partition wall limit exceeded: account='{}', "
             "partition='{}', current_wall={}s, request_wall={}s, limit={}s.",
             account, partition_id, absl::ToInt64Seconds(val.wall_time),
-            absl::ToInt64Seconds(time_limit),
+            absl::ToInt64Seconds(total_wall),
             absl::ToInt64Seconds(partition_limit->max_wall));
         return std::unexpected("UserPartitionWallTimeLimit");
       }
@@ -741,11 +753,13 @@ AccountMetaContainer::CheckPartitionRunLimitsForEntity_(
 
     // max_jobs: only enforced when QoS does not already cap running jobs.
     if (qos.max_jobs_per_account == std::numeric_limits<uint32_t>::max()) {
-      if (val.jobs_count + 1 > partition_limit->max_jobs) {
+      if (static_cast<uint64_t>(val.jobs_count) + count >
+          partition_limit->max_jobs) {
         CRANE_TRACE(
             "Account partition running job limit exceeded: account='{}', "
-            "partition='{}', current_jobs={}, request_jobs=1, limit={}.",
-            account, partition_id, val.jobs_count, partition_limit->max_jobs);
+            "partition='{}', current_jobs={}, request_jobs={}, limit={}.",
+            account, partition_id, val.jobs_count, count,
+            partition_limit->max_jobs);
         return std::unexpected("AccPartitionJobsLimit");
       }
     }
@@ -753,12 +767,12 @@ AccountMetaContainer::CheckPartitionRunLimitsForEntity_(
     // max_wall: only enforced when QoS does not already cap wall time.
     if (qos.max_wall == absl::ZeroDuration() &&
         partition_limit->max_wall > absl::ZeroDuration()) {
-      if (val.wall_time + time_limit > partition_limit->max_wall) {
+      if (val.wall_time + total_wall > partition_limit->max_wall) {
         CRANE_TRACE(
             "Account partition wall limit exceeded: account='{}', "
             "partition='{}', current_wall={}s, request_wall={}s, limit={}s.",
             account, partition_id, absl::ToInt64Seconds(val.wall_time),
-            absl::ToInt64Seconds(time_limit),
+            absl::ToInt64Seconds(total_wall),
             absl::ToInt64Seconds(partition_limit->max_wall));
         return std::unexpected("AccPartitionWallTimeLimit");
       }
@@ -790,16 +804,17 @@ std::expected<void, std::string> AccountMetaContainer::CheckEntityRunLimits_(
     const std::string& qos_name, const Qos& qos,
     const std::string& partition_id,
     const PartitionResourceLimit* partition_limit, bool is_user,
-    const ResourceView& allocated_res, absl::Duration time_limit) const {
+    const ResourceView& allocated_res, absl::Duration time_limit,
+    uint32_t count) const {
   // QoS dimension (peer-level with Partition).
   auto result = CheckQosRunLimitsForEntity_(stat, qos_name, qos, is_user,
-                                            allocated_res, time_limit);
+                                            allocated_res, time_limit, count);
   if (!result) return result;
 
   // Partition dimension (peer-level with QoS).
   return CheckPartitionRunLimitsForEntity_(stat, account, partition_id,
                                            partition_limit, allocated_res,
-                                           time_limit, qos, is_user);
+                                           time_limit, qos, is_user, count);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1009,7 +1024,7 @@ CraneExpectedRich<void> AccountMetaContainer::CheckSubmitLimits_(
 std::expected<void, std::string> AccountMetaContainer::CheckRunLimits_(
     const PdJobInScheduler& job, const User& user,
     const AccountRawMap& account_map, const Qos& qos,
-    const ResourceView& resource) {
+    const ResourceView& resource, uint32_t count) {
   // Verify that all required entries exist before checking limits.
   if (!m_user_meta_map_.contains(job.username)) {
     CRANE_ERROR("[job #{}]: User '{}' not found in m_user_meta_map_.",
@@ -1052,9 +1067,10 @@ std::expected<void, std::string> AccountMetaContainer::CheckRunLimits_(
     m_user_meta_map_.if_contains(
         job.username,
         [&](std::pair<const std::string, MetaResourceStat>& pair) {
-          result = CheckEntityRunLimits_(
-              pair.second, job.account, job.qos, qos, job.partition_id,
-              user_part_limit, /*is_user=*/true, resource, job.time_limit);
+          result = CheckEntityRunLimits_(pair.second, job.account, job.qos, qos,
+                                         job.partition_id, user_part_limit,
+                                         /*is_user=*/true, resource,
+                                         job.time_limit, count);
         });
     if (!result) {
       CRANE_TRACE(
@@ -1090,7 +1106,7 @@ std::expected<void, std::string> AccountMetaContainer::CheckRunLimits_(
           result = CheckEntityRunLimits_(pair.second, job.account, job.qos, qos,
                                          job.partition_id, acct_part_limit,
                                          /*is_user=*/false, resource,
-                                         job.time_limit);
+                                         job.time_limit, count);
         });
     if (!result) {
       CRANE_TRACE(
@@ -1111,21 +1127,22 @@ std::expected<void, std::string> AccountMetaContainer::CheckRunLimits_(
         ResourceView resource_use{resource};
         resource_use += val.resource;
 
-        if (val.jobs_count + 1 > qos.max_jobs) {
+        if (static_cast<uint64_t>(val.jobs_count) + count > qos.max_jobs) {
           CRANE_TRACE(
               "[job #{}]: global QoS running job limit exceeded during run "
-              "check: qos='{}', current_jobs={}, request_jobs=1, limit={}.",
-              job.job_id, job.qos, val.jobs_count, qos.max_jobs);
+              "check: qos='{}', current_jobs={}, request_jobs={}, limit={}.",
+              job.job_id, job.qos, val.jobs_count, count, qos.max_jobs);
           result = std::unexpected("QosJobsResourceLimit");
           return;
         }
+        const absl::Duration total_wall = job.time_limit * count;
         if (qos.max_wall > absl::ZeroDuration() &&
-            val.wall_time + job.time_limit > qos.max_wall) {
+            val.wall_time + total_wall > qos.max_wall) {
           CRANE_TRACE(
               "[job #{}]: global QoS wall limit exceeded during run check: "
               "qos='{}', current_wall={}s, request_wall={}s, limit={}s.",
               job.job_id, job.qos, absl::ToInt64Seconds(val.wall_time),
-              absl::ToInt64Seconds(job.time_limit),
+              absl::ToInt64Seconds(total_wall),
               absl::ToInt64Seconds(qos.max_wall));
           result = std::unexpected("QosWallTimeLimit");
           return;

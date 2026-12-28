@@ -9293,86 +9293,108 @@ void SchedulerAlgo::NodeSelect(
                                           g_config.ScheduledBatchSize,
                                           job_ptr_vec);
 
-  g_license_manager->CheckLicenseCountSufficient(&job_ptr_vec);
+  auto avail_license_map = g_license_manager->SnapshotAvailableLicenses();
 
-  // Schedule pending jobs
-  // TODO: do it in parallel
-  for (const auto& job : job_ptr_vec) {
-    if (!job->reason.empty()) continue;
-
-    LocalScheduler* scheduler;
-    if (job->reservation.empty()) {
-      auto it = part_scheduler_map.find(job->partition_id);
+  auto resolve_scheduler = [&](PdJobInScheduler* candidate) -> LocalScheduler* {
+    if (candidate->reservation.empty()) {
+      auto it = part_scheduler_map.find(candidate->partition_id);
       if (it == part_scheduler_map.end()) {
-        job->reason = "Partition Not Found";
-        continue;
+        candidate->reason = "Partition Not Found";
+        return nullptr;
       }
-      scheduler = &part_scheduler_map[job->partition_id];
-    } else {
-      auto resv_it = resv_node_state_map.find(job->reservation);
-      if (resv_it == resv_node_state_map.end() ||
-          resv_it->second.creation_order != job->reservation_creation_order) {
-        job->reason = "Reservation Not Found";
-        continue;
-      }
-      auto it = resv_scheduler_map.find(
-          std::make_pair(job->partition_id, job->reservation));
-      if (it == resv_scheduler_map.end()) {
-        job->reason = "Reservation Expired";
-        continue;
-      }
-      scheduler = &it->second;
+      return &it->second;
+    }
+    auto resv_it = resv_node_state_map.find(candidate->reservation);
+    if (resv_it == resv_node_state_map.end() ||
+        resv_it->second.creation_order !=
+            candidate->reservation_creation_order) {
+      candidate->reason = "Reservation Not Found";
+      return nullptr;
+    }
+    auto it = resv_scheduler_map.find(
+        std::make_pair(candidate->partition_id, candidate->reservation));
+    if (it == resv_scheduler_map.end()) {
+      candidate->reason = "Reservation Expired";
+      return nullptr;
+    }
+    return &it->second;
+  };
+
+  auto schedule_candidate = [&](PdJobInScheduler* candidate) -> bool {
+    if (!LicenseManager::TryAllocateFromSnapshot(&avail_license_map,
+                                                 candidate)) {
+      return false;
     }
 
-    if (auto result = check_resources(*job); !result) {
-      job->reason = result.error();
-      continue;
+    LocalScheduler* scheduler = resolve_scheduler(candidate);
+    if (scheduler == nullptr) {
+      return false;
+    }
+
+    if (auto result = check_resources(*candidate); !result) {
+      candidate->reason = result.error();
+      return false;
     }
 
     bool ok = scheduler->CalculateRunningNodesAndStartTime_(
-        now, job, pending.qos_preempt_map, m_preempting_set_);
+        now, candidate, pending.qos_preempt_map, m_preempting_set_);
 
-    if (job->start_time == now) {
-      job->reason.clear();
+    if (ok && candidate->start_time == now) {
+      candidate->reason.clear();
     } else {
-      if (job->reason.empty()) {
-        job->reason = scheduler->has_blocked_job ? "Priority" : "Resource";
+      if (candidate->reason.empty()) {
+        candidate->reason =
+            scheduler->has_blocked_job ? "Priority" : "Resource";
       }
       scheduler->has_blocked_job = true;
     }
 
-    if (ok) {
-      // FIXME: Keep this consistent with deadline-aware placement once the
-      // scheduler uses effective job end time.
-      job->end_time = job->start_time + job->time_limit;
-      if constexpr (kAlgoTraceOutput) {
-        CRANE_TRACE("\t job #{} ExpectedStartTime=now+{}s, EndTime=now+{}s",
-                    job->job_id, absl::ToInt64Seconds(job->start_time - now),
-                    absl::ToInt64Seconds(job->end_time - now));
-      }
-
-      if (job->reservation.empty() ||
-          job->start_time < resv_node_state_map.at(job->reservation).end_time) {
-        std::vector<job_id_t> preempted_rn_jobs;
-        for (const auto& preempted : job->preempted_jobs) {
-          scheduler->UpdateNodeSelectorWithPreemptedJob(now, preempted);
-          if (std::holds_alternative<PdJobInScheduler*>(preempted)) {
-            std::get<PdJobInScheduler*>(preempted)->reason = "Preempted";
-            continue;
-          }
-          auto* rn = std::get<RnJobInScheduler*>(preempted);
-          if (!m_preempting_set_.insert(rn->job_id).second) continue;
-          CRANE_INFO("Preempting running job #{} for job #{}", rn->job_id,
-                     job->job_id);
-          preempted_rn_jobs.push_back(rn->job_id);
-        }
-        // TODO(preempt): dispatch to REQUEUE / SUSPEND queue when supported.
-        if (!preempted_rn_jobs.empty())
-          cancel_preempted(std::move(preempted_rn_jobs));
-
-        scheduler->UpdateNodeSelectorWithScheduledJob(now, job);
-      }
+    if (!ok) {
+      return false;
     }
+
+    // FIXME: Keep this consistent with deadline-aware placement once the
+    // scheduler uses effective job end time.
+    candidate->end_time = candidate->start_time + candidate->time_limit;
+    if constexpr (kAlgoTraceOutput) {
+      CRANE_TRACE("\t job #{} ExpectedStartTime=now+{}s, EndTime=now+{}s",
+                  candidate->job_id,
+                  absl::ToInt64Seconds(candidate->start_time - now),
+                  absl::ToInt64Seconds(candidate->end_time - now));
+    }
+
+    if (!candidate->reservation.empty() &&
+        candidate->start_time >=
+            resv_node_state_map.at(candidate->reservation).end_time) {
+      return false;
+    }
+
+    std::vector<job_id_t> preempted_rn_jobs;
+    for (const auto& preempted : candidate->preempted_jobs) {
+      scheduler->UpdateNodeSelectorWithPreemptedJob(now, preempted);
+      if (std::holds_alternative<PdJobInScheduler*>(preempted)) {
+        std::get<PdJobInScheduler*>(preempted)->reason = "Preempted";
+        continue;
+      }
+      auto* rn = std::get<RnJobInScheduler*>(preempted);
+      if (!m_preempting_set_.insert(rn->job_id).second) continue;
+      CRANE_INFO("Preempting running job #{} for job #{}", rn->job_id,
+                 candidate->job_id);
+      preempted_rn_jobs.push_back(rn->job_id);
+    }
+    // TODO(preempt): dispatch to REQUEUE / SUSPEND queue when supported.
+    if (!preempted_rn_jobs.empty())
+      cancel_preempted(std::move(preempted_rn_jobs));
+
+    scheduler->UpdateNodeSelectorWithScheduledJob(now, candidate);
+    return candidate->start_time == now;
+  };
+
+  // Schedule pending jobs
+  // TODO: do it in parallel
+  for (auto* job : job_ptr_vec) {
+    if (!job->reason.empty()) continue;
+    schedule_candidate(job);
   }
 }
 
