@@ -1667,7 +1667,8 @@ class JobScheduler {
                                FinalTransferResult* result);
 
   static FinalTransferResult ProcessFinalJobs_(
-      const std::unordered_set<JobInCtld*>& jobs);
+      const std::unordered_set<JobInCtld*>& jobs,
+      const std::unordered_set<job_id_t>& retain_in_embedded_db_job_ids = {});
 
   // Move the parent unique_ptr out of m_pending_job_map_ into each
   // bundle.parent_job. Must be called with m_pending_job_map_mtx_ held.
@@ -1682,7 +1683,8 @@ class JobScheduler {
       std::unordered_set<JobInCtld*> const& jobs);
 
   static FinalTransferResult PersistAndTransferJobsToMongodb_(
-      std::unordered_set<JobInCtld*> const& jobs);
+      std::unordered_set<JobInCtld*> const& jobs,
+      const std::unordered_set<job_id_t>& retain_in_embedded_db_job_ids = {});
 
   // Called after archiving the terminal attempts, outside scheduler map locks.
   std::vector<ArrayManager::FinalizedArrayParent> ResetAndRequeueJobs_(

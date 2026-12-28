@@ -2357,6 +2357,9 @@ void JobInCtld::ResetForRequeue() {
   runtime_attr.clear_accumulated_suspended_duration();
   accumulated_suspended_duration = absl::ZeroDuration();
   legacy_time_constraints_need_resync = false;
+  if (IsArrayChild()) {
+    SetArrayChildStarted(false);
+  }
 }
 
 bool JobInCtld::ArrayMaterializationComplete() const {
@@ -2372,10 +2375,35 @@ void JobInCtld::SetArrayMaterializationComplete(bool complete) {
   }
 }
 
+bool JobInCtld::IsArrayParentStarted() const {
+  return runtime_attr.has_array_parent_started() &&
+         runtime_attr.array_parent_started();
+}
+
+void JobInCtld::SetArrayParentStarted(bool started) {
+  runtime_attr.set_array_parent_started(started);
+}
+
+bool JobInCtld::HasArrayChildStartedFlag() const {
+  return runtime_attr.has_array_child_started();
+}
+
+bool JobInCtld::IsArrayChildStarted() const {
+  return runtime_attr.has_array_child_started() &&
+         runtime_attr.array_child_started();
+}
+
+void JobInCtld::SetArrayChildStarted(bool started) {
+  runtime_attr.set_array_child_started(started);
+}
+
 void JobInCtld::SetArrayTaskIdentity(job_id_t val, array_task_id_t task_id) {
   auto* array_task = runtime_attr.mutable_array_task();
   array_task->set_array_job_id(val);
   array_task->set_task_id(task_id);
+  if (!runtime_attr.has_array_child_started()) {
+    runtime_attr.set_array_child_started(false);
+  }
 }
 
 std::optional<JobInCtld::ArrayTaskIdentity> JobInCtld::GetArrayTaskIdentity()
@@ -2467,8 +2495,8 @@ void JobInCtld::UpdateDependency(job_id_t dep_job_id, absl::Time event_time) {
 void JobInCtld::AddDependent(crane::grpc::DependencyType dep_type,
                              job_id_t dep_job_id) {
   if (dep_type == crane::grpc::DependencyType::AFTER &&
-      status != crane::grpc::JobStatus::Pending) {
-    // already satisfied
+      (status != crane::grpc::JobStatus::Pending ||
+       (IsArrayParent() && IsArrayParentStarted()))) {
     g_job_scheduler->AddDependencyEvent(dep_job_id, job_id, start_time);
   } else {
     dependents[dep_type].push_back(dep_job_id);
@@ -2518,6 +2546,9 @@ void JobInCtld::SetMemoryPerCpu(uint64_t bytes, uint64_t partition_max) {
 void JobInCtld::SetFieldsByJobToCtld(crane::grpc::JobToCtld const& val) {
   job_to_ctld = val;
   runtime_attr.set_max_step_wait_status(0);
+  if (val.has_array_spec()) {
+    runtime_attr.set_array_parent_started(false);
+  }
 
   partition_id = (val.partition_name().empty()) ? g_config.DefaultPartition
                                                 : val.partition_name();
