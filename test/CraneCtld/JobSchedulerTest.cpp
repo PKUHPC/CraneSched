@@ -5831,4 +5831,121 @@ TEST_F(AccountMetaWallTimeTest,
   EXPECT_EQ(configuring_container->PrimaryStep()->Status(),
             crane::grpc::Configuring);
 }
+
+class ArrayBatchMaterializationTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    char path[] = "/tmp/crane-array-batch-mat-XXXXXX";
+    ASSERT_NE(::mkdtemp(path), nullptr);
+    m_db_dir_ = path;
+    m_saved_db_ = std::move(g_embedded_db_client);
+    m_saved_account_meta_ = std::move(g_account_meta_container);
+    g_embedded_db_client = std::make_unique<RocksDbEmbeddedStore>();
+    ASSERT_TRUE(g_embedded_db_client->Init((m_db_dir_ / "jobs").string()));
+    g_account_meta_container = std::make_unique<AccountMetaContainer>();
+  }
+
+  void TearDown() override {
+    g_account_meta_container = std::move(m_saved_account_meta_);
+    g_embedded_db_client = std::move(m_saved_db_);
+    if (!m_db_dir_.empty()) std::filesystem::remove_all(m_db_dir_);
+  }
+
+  static std::unique_ptr<JobInCtld> MakeParent(
+      uint32_t start, uint32_t end, uint32_t stride, uint32_t max_concurrent,
+      std::optional<int64_t> deadline_sec = std::nullopt) {
+    auto parent = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld submission;
+    submission.set_uid(::getuid());
+    submission.set_type(crane::grpc::Batch);
+    submission.mutable_time_limit()->set_seconds(300);
+    if (deadline_sec.has_value()) {
+      submission.mutable_deadline_time()->set_seconds(*deadline_sec);
+    }
+    submission.mutable_array_spec()->set_start(start);
+    submission.mutable_array_spec()->set_end(end);
+    submission.mutable_array_spec()->set_stride(stride);
+    submission.mutable_array_spec()->set_max_concurrent(max_concurrent);
+    parent->SetFieldsByJobToCtld(submission);
+    parent->account_chain.emplace_back("test-account");
+    parent->SetStatus(crane::grpc::Pending);
+    EXPECT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {parent.get()}));
+    return parent;
+  }
+
+  std::filesystem::path m_db_dir_;
+  std::unique_ptr<EmbeddedDbClient> m_saved_db_;
+  std::unique_ptr<AccountMetaContainer> m_saved_account_meta_;
+};
+
+TEST_F(ArrayBatchMaterializationTest,
+       StrideHeadroomAtomicCompletionAndLiveBlockReasons) {
+  const absl::Time now = absl::FromUnixSeconds(1000);
+  ArrayManager arrays;
+
+  auto strided = MakeParent(2, 10, 2, 3);
+  arrays.RegisterParent(strided.get());
+  auto decision = arrays.PrepareParentForMaterialization(*strided, now);
+  EXPECT_TRUE(decision.can_materialize);
+  EXPECT_EQ(decision.max_materialize_count, 3U);
+
+  auto first = arrays.MaterializeChildrenForAllocation(strided.get(), 5, now);
+  ASSERT_EQ(first.size(), 3U);
+  EXPECT_EQ(first[0]->ArrayTaskId(), 2U);
+  EXPECT_EQ(first[1]->ArrayTaskId(), 4U);
+  EXPECT_EQ(first[2]->ArrayTaskId(), 6U);
+  EXPECT_LT(first[0]->JobId(), first[1]->JobId());
+  EXPECT_LT(first[1]->JobId(), first[2]->JobId());
+  EXPECT_FALSE(strided->ArrayMaterializationComplete());
+  EXPECT_EQ(
+      arrays.PrepareParentForMaterialization(*strided, now).pending_reason,
+      "ArrayTaskLimit");
+
+  for (int i = 0; i < 2; ++i) {
+    first[i]->SetStatus(crane::grpc::Completed);
+    EXPECT_TRUE(
+        arrays.OnChildTerminal(first[i].get(), {first[i].get()}).empty());
+  }
+  auto second = arrays.MaterializeChildrenForAllocation(strided.get(), 2, now);
+  ASSERT_EQ(second.size(), 2U);
+  EXPECT_EQ(second[0]->ArrayTaskId(), 8U);
+  EXPECT_EQ(second[1]->ArrayTaskId(), 10U);
+  EXPECT_TRUE(strided->ArrayMaterializationComplete());
+
+  crane::grpc::JobInEmbeddedDb stored;
+  ASSERT_TRUE(
+      g_embedded_db_client->FetchJobDataInDb(0, strided->JobDbId(), &stored));
+  EXPECT_TRUE(stored.runtime_attr().array_children_expanded());
+  EXPECT_EQ(
+      arrays.PrepareParentForMaterialization(*strided, now).pending_reason,
+      "ArrayMaterializationComplete");
+
+  auto shrunk = MakeParent(0, 4, 1, 2);
+  arrays.RegisterParent(shrunk.get());
+  ASSERT_EQ(
+      arrays.MaterializeChildrenForAllocation(shrunk.get(), 1, now).size(), 1U);
+  auto clamped = arrays.MaterializeChildrenForAllocation(shrunk.get(), 2, now);
+  ASSERT_EQ(clamped.size(), 1U);
+  EXPECT_EQ(clamped[0]->ArrayTaskId(), 1U);
+  EXPECT_EQ(arrays.PrepareParentForMaterialization(*shrunk, now).pending_reason,
+            "ArrayTaskLimit");
+
+  auto expired = MakeParent(0, 4, 1, 2, absl::ToUnixSeconds(now));
+  arrays.RegisterParent(expired.get());
+  EXPECT_TRUE(
+      arrays.MaterializeChildrenForAllocation(expired.get(), 2, now).empty());
+  EXPECT_EQ(
+      arrays.PrepareParentForMaterialization(*expired, now).pending_reason,
+      "Deadline");
+
+  auto cancelled = MakeParent(0, 4, 1, 2);
+  arrays.RegisterParent(cancelled.get());
+  arrays.RecordParentTerminalResult(cancelled->JobId(), crane::grpc::Cancelled,
+                                    0);
+  EXPECT_TRUE(
+      arrays.MaterializeChildrenForAllocation(cancelled.get(), 2, now).empty());
+  EXPECT_FALSE(
+      arrays.PrepareParentForMaterialization(*cancelled, now).can_materialize);
+}
 }  // namespace Ctld

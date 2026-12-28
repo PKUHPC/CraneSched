@@ -71,6 +71,7 @@ class ArrayMeta {
       const;
 
   std::optional<array_task_id_t> NextMaterializableTaskId() const;
+  uint32_t AvailableMaterializeCount() const;
   bool WillCompleteMaterializationAfter(array_task_id_t task_id) const;
   std::unique_ptr<JobInCtld> BuildChild(array_task_id_t task_id) const;
 
@@ -171,6 +172,7 @@ class ArrayManager {
 
   struct ParentMaterializationDecision {
     bool can_materialize{false};
+    uint32_t max_materialize_count{0};
     std::string pending_reason;
   };
 
@@ -213,14 +215,17 @@ class ArrayManager {
   // OnChildTerminal events).
   std::vector<FinalizedArrayParent> FinalizeAllCompletedParents();
 
-  // Returns whether the parent can enter normal node selection to materialize
-  // one child in this tick.
+  // Returns whether the parent can enter normal node selection and how many
+  // children may be materialized in this tick.
   ParentMaterializationDecision PrepareParentForMaterialization(
       const JobInCtld& parent, absl::Time now);
 
-  // Builds and persists the next real child for an already allocated parent.
+  // Builds and persists the next real child(ren) for an already allocated
+  // parent.
   std::unique_ptr<JobInCtld> MaterializeChildForAllocation(JobInCtld* parent,
                                                            absl::Time now);
+  std::vector<std::unique_ptr<JobInCtld>> MaterializeChildrenForAllocation(
+      JobInCtld* parent, size_t max_count, absl::Time now);
 
   // Called after a materialized child has successfully started.
   bool OnChildStarted(JobInCtld* child);
@@ -268,7 +273,8 @@ class ArrayManager {
 
   static bool ArrayMaterializationComplete_(const JobInCtld& parent);
 
-  CraneExpected<void> AdmitChildNoLock_(ArrayMeta& meta, JobInCtld& child);
+  static CraneExpected<void> AdmitChildrenNoLock_(
+      ArrayMeta* meta, const std::vector<std::unique_ptr<JobInCtld>>& children);
 
   void TryFinalizeParentNoLock_(
       ArrayMeta* meta, std::vector<FinalizedArrayParent>* final_parents,
