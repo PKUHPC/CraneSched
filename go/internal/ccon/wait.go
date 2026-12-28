@@ -123,17 +123,10 @@ func waitForContainerSteps(jobId uint32, waitForJobTerminal bool, interval, quer
 		if archiveDeadline.IsZero() {
 			archiveDeadline = now.Add(archiveGrace)
 		}
-		remaining := archiveDeadline.Sub(now)
-		sleepDuration := archiveRetry
-		if interval < sleepDuration {
-			sleepDuration = interval
-		}
-		if remaining <= sleepDuration {
+		if archiveDeadline.Sub(now) <= archiveRetry {
 			return archiveTimeoutErr()
 		}
-		if sleepDuration > 0 {
-			time.Sleep(sleepDuration)
-		}
+		time.Sleep(archiveRetry)
 		return nil
 	}
 
@@ -142,23 +135,11 @@ func waitForContainerSteps(jobId uint32, waitForJobTerminal bool, interval, quer
 			return waitResult{}, archiveTimeoutErr()
 		}
 
-		var (
-			ctx    context.Context
-			cancel context.CancelFunc
-		)
-		if !archiveDeadline.IsZero() {
-			deadline := archiveDeadline
-			if queryTimeout > 0 {
-				if capped := time.Now().Add(queryTimeout); capped.Before(deadline) {
-					deadline = capped
-				}
-			}
-			ctx, cancel = context.WithDeadline(context.Background(), deadline)
-		} else if queryTimeout > 0 {
-			ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-		} else {
-			ctx, cancel = context.Background(), func() {}
+		deadline := time.Now().Add(queryTimeout)
+		if !archiveDeadline.IsZero() && archiveDeadline.Before(deadline) {
+			deadline = archiveDeadline
 		}
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
 
 		done, requeueCount, result, err := checkContainerStepsDoneContext(ctx, jobId, waitForJobTerminal)
 		ctxErr := ctx.Err()
@@ -277,13 +258,8 @@ func finishWait(f *Flags, result waitResult) error {
 	return nil
 }
 
-func checkContainerStepsDone(jobId uint32) (bool, waitResult, error) {
-	done, _, result, err := checkContainerStepsDoneContext(context.Background(), jobId, false)
-	return done, result, err
-}
-
 func checkContainerStepsDoneContext(ctx context.Context, jobId uint32, waitForJobTerminal bool) (bool, int32, waitResult, error) {
-	job, err := getContainerJobContext(ctx, jobId, true)
+	job, err := getContainerJobContext(ctx, jobId)
 	if err != nil {
 		return false, 0, waitResult{}, err
 	}
@@ -293,17 +269,12 @@ func checkContainerStepsDoneContext(ctx context.Context, jobId uint32, waitForJo
 		Steps: make([]waitStepStatus, 0, len(job.StepInfoList)),
 	}
 
-	var containerSteps []*protos.StepInfo
+	allDone := !waitForJobTerminal || isTerminalStatus(job.Status)
 	for _, step := range job.StepInfoList {
 		// Skip daemon and non-container steps
 		if step.StepId == 0 || step.ContainerMeta == nil {
 			continue
 		}
-		containerSteps = append(containerSteps, step)
-	}
-
-	allDone := !waitForJobTerminal || isTerminalStatus(job.Status)
-	for _, step := range containerSteps {
 		result.Steps = append(result.Steps, waitStepStatus{
 			StepId:   step.StepId,
 			Status:   step.Status.String(),

@@ -345,7 +345,7 @@ Notes:
 
 - When `JOBID` is omitted, reads `CRANE_JOB_ID` and waits for all container steps in the current job to finish; when an external `JOBID` is given, waits until that container job and all of its container steps reach a terminal state.
 - Exits with status `0` once waiting completes regardless of individual container step failures (similar to `docker wait`); parse the output or query `cacct` for authoritative step outcomes.
-- Text output prints `CONTAINER`, `STATUS`, and `EXITCODE` (`<exit>:<sig>`, see [Exit Code Reference](../reference/exit_code.md)) for each container step; `--json` emits `step_id`, `status`, and `exit_code` under `data.steps`.
+- Text output prints `CONTAINER`, `STATUS`, and `EXITCODE` (`<exit>:<sig>`, see [Exit Code Reference](../reference/exit_code.md)) for each container step; `--json` emits `step_id`, `status` (status string such as `"Completed"`, `"Failed"`, or `"OutOfMemory"`, replacing the former numeric enum), and `exit_code` under `data.steps`.
 
 ### Examples
 

@@ -1532,11 +1532,21 @@ TEST(ShouldRequeueTest, ContainerJobNeverRequeues) {
     g_config.CtldConf.JobRequeue = policy;
     Ctld::JobInCtld job;
     job.type = crane::grpc::Container;
+    for (bool enabled : {false, true}) {
+      job.requeue_if_failed = enabled;
+      EXPECT_FALSE(job.RequeueEligible());
+    }
+
+    // Explicit requeue request is still rejected for Container jobs.
     job.requeue_if_failed = true;
     job.SetRequeueRequested(true);
+    job.SetStatus(crane::grpc::Completed);
+    EXPECT_FALSE(job.ShouldRequeue());
+
+    // Unrequested system and Step 0 launch failures also never auto-requeue.
+    job.SetRequeueRequested(false);
     job.SetStatus(crane::grpc::Failed);
     job.SetExitCode(ExitCode::EC_CRANED_DOWN);
-    EXPECT_FALSE(job.RequeueEligible());
     EXPECT_FALSE(job.ShouldRequeue());
 
     job.SetPrimaryStepStatus(crane::grpc::Pending);

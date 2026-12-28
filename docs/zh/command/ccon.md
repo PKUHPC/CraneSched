@@ -344,7 +344,7 @@ ccon wait [选项] [JOBID]
 
 - 省略 `JOBID` 时从 `CRANE_JOB_ID` 读取当前作业，等待其全部容器步骤结束；传入外部 `JOBID` 时等待目标容器作业及其全部容器步骤进入终态。
 - 等待完成后返回退出码 `0`（不代表各容器步骤均成功，语义类似 `docker wait`）；每步状态和退出码可在输出中解析，权威记录见 `cacct`。
-- 文本模式输出每个容器步骤的 `CONTAINER`、`STATUS` 与 `EXITCODE`（`<exit>:<sig>` 格式，见[退出码参考](../reference/exit_code.md)）；`--json` 模式在 `data.steps` 中输出 `step_id`、`status` 和 `exit_code`。
+- 文本模式输出每个容器步骤的 `CONTAINER`、`STATUS` 与 `EXITCODE`（`<exit>:<sig>` 格式，见[退出码参考](../reference/exit_code.md)）；`--json` 模式在 `data.steps` 中输出 `step_id`、`status`（状态字符串，如 `"Completed"`、`"Failed"`、`"OutOfMemory"`，取代旧版数字枚举）和 `exit_code`。
 
 ### 示例
 

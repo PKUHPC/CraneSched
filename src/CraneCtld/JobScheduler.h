@@ -1633,7 +1633,6 @@ class JobScheduler {
   friend class ArrayRequeueCancellationTest;
   friend class AccountMetaWallTimeTest;
   friend class RunningDeadlineUpdateTest;
-  friend class ContainerRequeueTest;
 
   struct ContainerStepTargetQuery {
     job_id_t job_id{0};
