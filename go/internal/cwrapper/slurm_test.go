@@ -289,3 +289,23 @@ func (s *sacctQueryServer) lastRequest() *protos.QueryJobsInfoRequest {
 	defer s.mu.Unlock()
 	return s.req
 }
+
+func TestNormalizeScontrolUpdateDependency(t *testing.T) {
+	for _, tt := range []struct {
+		args []string
+		want []string
+	}{
+		{
+			args: []string{"update", "JobId=42", "Dependency=afterok:10?afterany:11"},
+			want: []string{"ccontrol", "update", "job=42", "dependency=afterok:10?afterany:11"},
+		},
+		{
+			args: []string{"update", "JobId=42", "Dependency="},
+			want: []string{"ccontrol", "update", "job=42", "dependency="},
+		},
+	} {
+		if got := normalizeScontrolArgs(tt.args); !slices.Equal(got, tt.want) {
+			t.Errorf("normalizeScontrolArgs(%q) = %q, want %q", tt.args, got, tt.want)
+		}
+	}
+}

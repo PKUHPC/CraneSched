@@ -1170,7 +1170,8 @@ grpc::Status CraneCtldServiceImpl::ModifyJob(
   auto res = g_account_manager->CheckUidIsAdmin(request->uid());
   std::optional<uid_t> required_owner_uid;
   if (!res && res.error() == CraneErrCode::ERR_USER_NO_PRIVILEGE &&
-      request->attribute() == ModifyJobRequest::Hold) {
+      (request->attribute() == ModifyJobRequest::Hold ||
+       request->attribute() == ModifyJobRequest::Dependency)) {
     required_owner_uid = request->uid();
   } else if (!res) {
     for (const auto& selector : request->job_ids()) {
@@ -1330,6 +1331,39 @@ grpc::Status CraneCtldServiceImpl::ModifyJob(
         response->add_not_modified_jobs(vec_ids[i]);
         response->add_not_modified_reasons(
             fmt::format("Job #{}: {}.", vec_ids[i], CraneErrStr(err)));
+      }
+    }
+  } else if (request->attribute() == ModifyJobRequest::Dependency) {
+    if (!request->has_dependencies()) {
+      for (auto job_id : job_ids) {
+        response->add_not_modified_jobs(job_id);
+        response->add_not_modified_reasons("Missing dependency value.");
+      }
+    } else {
+      for (auto job_id : job_ids) {
+        err = g_job_scheduler->ChangeJobDependency(job_id,
+                                                   request->dependencies());
+        if (err == CraneErrCode::SUCCESS) {
+          response->add_modified_jobs(job_id);
+        } else if (err == CraneErrCode::ERR_NON_EXISTENT) {
+          response->add_not_modified_jobs(job_id);
+          response->add_not_modified_reasons(
+              fmt::format("Job #{} was not found in pending queue.", job_id));
+        } else if (err == CraneErrCode::ERR_MISSING_DEPENDENCY) {
+          response->add_not_modified_jobs(job_id);
+          response->add_not_modified_reasons(fmt::format(
+              "Job #{}: dependency target job was not found in pending or "
+              "running queue.",
+              job_id));
+        } else if (err == CraneErrCode::ERR_INVALID_PARAM) {
+          response->add_not_modified_jobs(job_id);
+          response->add_not_modified_reasons(
+              fmt::format("Job #{}: invalid dependency or job state.", job_id));
+        } else {
+          response->add_not_modified_jobs(job_id);
+          response->add_not_modified_reasons(fmt::format(
+              "Failed to change dependency: {}.", CraneErrStr(err)));
+        }
       }
     }
   } else {

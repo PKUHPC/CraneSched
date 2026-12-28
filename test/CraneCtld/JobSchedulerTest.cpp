@@ -4554,6 +4554,177 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_EQ(ended.at(job_b_id).extra_attr(), updated_b_extra);
   }
 
+  JobInCtld* AddDependencyTestJob(crane::grpc::JobStatus status,
+                                  absl::Time start_time = absl::UnixEpoch(),
+                                  bool is_array_parent = false) {
+    auto job = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld submission;
+    submission.set_uid(::getuid());
+    submission.set_type(crane::grpc::Batch);
+    submission.mutable_time_limit()->set_seconds(300);
+    if (is_array_parent) {
+      submission.mutable_array_spec()->set_start(1);
+      submission.mutable_array_spec()->set_end(2);
+    }
+    job->SetFieldsByJobToCtld(submission);
+    job->SetStatus(status);
+    job->SetStartTime(start_time);
+    job->SetEndTime(absl::UnixEpoch());
+    EXPECT_TRUE(
+        g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+    auto* raw = job.get();
+    if (status == crane::grpc::Pending) {
+      if (is_array_parent) {
+        g_job_scheduler->m_array_manager_->RegisterParent(raw);
+      }
+      g_job_scheduler->m_pending_job_map_.emplace(raw->JobId(), std::move(job));
+    } else {
+      g_job_scheduler->m_running_job_map_.emplace(raw->JobId(), std::move(job));
+    }
+    return raw;
+  }
+
+  static crane::grpc::Dependencies MakeDeps(
+      std::initializer_list<
+          std::tuple<job_id_t, crane::grpc::DependencyType, uint64_t>>
+          items) {
+    crane::grpc::Dependencies deps;
+    for (auto [id, type, delay] : items) {
+      auto* c = deps.add_deps();
+      c->set_job_id(id);
+      c->set_type(type);
+      c->set_delay_seconds(delay);
+    }
+    return deps;
+  }
+
+  void ExerciseChangeJobDependencyStaleEventsAndStartedAfter() {
+    const absl::Time now =
+        absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+    auto* dep_a = AddDependencyTestJob(crane::grpc::Pending);
+    auto* target = AddDependencyTestJob(crane::grpc::Pending);
+    ASSERT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{dep_a->JobId(), crane::grpc::AFTER, 0}})),
+              CraneErrCode::SUCCESS);
+
+    dep_a->TriggerDependencyEvents(crane::grpc::AFTER, now);
+    ASSERT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{dep_a->JobId(), crane::grpc::AFTER_OK, 0}})),
+              CraneErrCode::SUCCESS);
+    {
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      g_job_scheduler->DrainDependencyEventsNoLock_();
+    }
+    EXPECT_FALSE(target->Dependencies().is_met(now));
+    EXPECT_TRUE(target->Dependencies().deps.contains(dep_a->JobId()));
+
+    dep_a->SetStatus(crane::grpc::Completed);
+    dep_a->SetExitCode(0);
+    dep_a->TriggerTerminalDependencyEvents(now);
+    {
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      g_job_scheduler->DrainDependencyEventsNoLock_();
+    }
+    EXPECT_TRUE(target->Dependencies().is_met(now));
+
+    auto* running =
+        AddDependencyTestJob(crane::grpc::Running, now - absl::Seconds(10));
+    auto* started_parent = AddDependencyTestJob(
+        crane::grpc::Pending, now - absl::Seconds(5), /*is_array_parent=*/true);
+    started_parent->SetArrayParentStarted(true);
+    target->pending_reason = "Dependency";
+
+    ASSERT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{running->JobId(), crane::grpc::AFTER, 0}})),
+              CraneErrCode::SUCCESS);
+    EXPECT_TRUE(target->Dependencies().is_met(now));
+    EXPECT_TRUE(target->pending_reason.empty());
+
+    ASSERT_EQ(
+        g_job_scheduler->ChangeJobDependency(
+            target->JobId(),
+            MakeDeps({{started_parent->JobId(), crane::grpc::AFTER, 60}})),
+        CraneErrCode::SUCCESS);
+    EXPECT_FALSE(target->Dependencies().is_met(now));
+    EXPECT_TRUE(target->Dependencies().is_met(now + absl::Seconds(60)));
+    EXPECT_EQ(target->pending_reason, "Dependency");
+  }
+
+  void ExerciseChangeJobDependencyGuardsAndDbAtomicity() {
+    auto* dep_a = AddDependencyTestJob(crane::grpc::Pending);
+    auto* dep_b = AddDependencyTestJob(crane::grpc::Pending);
+    auto* running = AddDependencyTestJob(crane::grpc::Running, absl::Now());
+    auto* target = AddDependencyTestJob(crane::grpc::Pending);
+    const auto dep_a_ok =
+        MakeDeps({{dep_a->JobId(), crane::grpc::AFTER_OK, 0}});
+    ASSERT_EQ(g_job_scheduler->ChangeJobDependency(target->JobId(), dep_a_ok),
+              CraneErrCode::SUCCESS);
+
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(running->JobId(), dep_a_ok),
+              CraneErrCode::ERR_NON_EXISTENT);
+    EXPECT_EQ(
+        g_job_scheduler->ChangeJobDependency(
+            target->JobId(), MakeDeps({{999999U, crane::grpc::AFTER_OK, 0}})),
+        CraneErrCode::ERR_MISSING_DEPENDENCY);
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{target->JobId(), crane::grpc::AFTER_OK, 0}})),
+              CraneErrCode::ERR_INVALID_PARAM);
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{dep_a->JobId(), crane::grpc::AFTER_OK, 0},
+                            {dep_a->JobId(), crane::grpc::AFTER_ANY, 0}})),
+              CraneErrCode::ERR_INVALID_PARAM);
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{dep_b->JobId(), crane::grpc::AFTER_OK, 0},
+                            {dep_b->JobId(), crane::grpc::AFTER_OK, 0}})),
+              CraneErrCode::ERR_INVALID_PARAM);
+
+    auto* fresh_parent = AddDependencyTestJob(
+        crane::grpc::Pending, absl::UnixEpoch(), /*is_array_parent=*/true);
+    EXPECT_EQ(
+        g_job_scheduler->ChangeJobDependency(fresh_parent->JobId(), dep_a_ok),
+        CraneErrCode::SUCCESS);
+
+    auto* started_parent = AddDependencyTestJob(
+        crane::grpc::Pending, absl::UnixEpoch(), /*is_array_parent=*/true);
+    started_parent->SetArrayParentStarted(true);
+    EXPECT_EQ(
+        g_job_scheduler->ChangeJobDependency(started_parent->JobId(), dep_a_ok),
+        CraneErrCode::ERR_INVALID_PARAM);
+
+    auto* partial_parent = AddDependencyTestJob(
+        crane::grpc::Pending, absl::UnixEpoch(), /*is_array_parent=*/true);
+    ASSERT_NE(g_job_scheduler->m_array_manager_->MaterializeChildForAllocation(
+                  partial_parent, absl::Now()),
+              nullptr);
+    EXPECT_EQ(
+        g_job_scheduler->ChangeJobDependency(partial_parent->JobId(), dep_a_ok),
+        CraneErrCode::ERR_INVALID_PARAM);
+
+    auto* expanded_parent = AddDependencyTestJob(
+        crane::grpc::Pending, absl::UnixEpoch(), /*is_array_parent=*/true);
+    expanded_parent->SetArrayMaterializationComplete(true);
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(expanded_parent->JobId(),
+                                                   dep_a_ok),
+              CraneErrCode::ERR_INVALID_PARAM);
+
+    auto* fault = static_cast<FailingStore*>(g_embedded_db_client.get());
+    fault->fail_fixed_update = true;
+    const uint64_t gen_before = target->DependencyGeneration();
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{dep_b->JobId(), crane::grpc::AFTER_OK, 0}})),
+              CraneErrCode::ERR_UPDATE_DATABASE);
+    EXPECT_EQ(target->DependencyGeneration(), gen_before);
+    EXPECT_TRUE(target->Dependencies().deps.contains(dep_a->JobId()));
+    EXPECT_FALSE(target->Dependencies().deps.contains(dep_b->JobId()));
+  }
+
   void SetUp() override {
     char path[] = "/tmp/crane-array-requeue-XXXXXX";
     ASSERT_NE(::mkdtemp(path), nullptr);
@@ -4987,6 +5158,16 @@ TEST_F(ArrayRequeueCancellationTest,
 TEST_F(ArrayRequeueCancellationTest,
        EndHookSentOnArchiveFailureAndRequeueDrop) {
   ExerciseEndHookSentOnArchiveFailureAndRequeueDrop();
+}
+
+TEST_F(ArrayRequeueCancellationTest,
+       ChangeJobDependencyFiltersStaleEventsAndSettlesStartedAfter) {
+  ExerciseChangeJobDependencyStaleEventsAndStartedAfter();
+}
+
+TEST_F(ArrayRequeueCancellationTest,
+       ChangeJobDependencyEnforcesGuardsAndDbAtomicity) {
+  ExerciseChangeJobDependencyGuardsAndDbAtomicity();
 }
 
 class RunningDeadlineUpdateTest : public ::testing::Test {

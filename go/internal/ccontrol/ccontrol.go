@@ -47,6 +47,7 @@ const (
 	PriorityTypeFlag
 	TimelimitTypeFlag
 	DeadlineTypeFlag
+	DependencyTypeFlag
 )
 
 func SummarizeReply(proto interface{}) error {
@@ -409,6 +410,37 @@ func ChangeJobPriority(jobStr string, priority float64) error {
 		} else {
 			return &util.CraneError{Code: util.ErrorBackend}
 		}
+	}
+
+	return SummarizeReply(reply)
+}
+
+func ChangeJobDependency(jobStr string, deps *protos.Dependencies) error {
+	jobIds, err := util.ParseJobIdSelectorList(jobStr, ",")
+	if err != nil {
+		return util.NewCraneErr(util.ErrorCmdArg, err.Error())
+	}
+
+	req := &protos.ModifyJobRequest{
+		Uid:       uint32(os.Getuid()),
+		JobIds:    jobIds,
+		Attribute: protos.ModifyJobRequest_Dependency,
+		Value: &protos.ModifyJobRequest_Dependencies{
+			Dependencies: deps,
+		},
+	}
+
+	reply, err := stub.ModifyJob(context.Background(), req)
+	if err != nil {
+		return util.NewCraneErrFromGrpc(util.ErrorNetwork, err, "Failed to change job dependency")
+	}
+
+	if FlagJson {
+		fmt.Println(util.FmtJson.FormatReply(reply))
+		if len(reply.NotModifiedJobs) == 0 {
+			return nil
+		}
+		return &util.CraneError{Code: util.ErrorBackend}
 	}
 
 	return SummarizeReply(reply)
