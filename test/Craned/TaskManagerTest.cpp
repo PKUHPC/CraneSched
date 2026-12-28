@@ -2209,4 +2209,86 @@ TEST_F(StepProcessEnvTest, InjectsSlurmRestartCountWhenSlurmEnvEnabled) {
   }
 }
 
+TEST(StepTermination, ExplicitTerminationOverridesCforedDisconnect) {
+  StepToSupv spec;
+  spec.set_type(crane::grpc::Interactive);
+  spec.mutable_interactive_meta()->set_interactive_type(crane::grpc::Crun);
+
+  {
+    StepInstance step(spec);
+    auto task = std::make_unique<ResidualTask>(&step, 0);
+    auto& proc = *task;
+    proc.GetFinalInfo()->cause = TaskFinalizeCause::CFORED_DISCONNECTED;
+    proc.GetFinalInfo()->reason = "Cfored connection failure";
+    step.AddTaskInstance(0, std::move(task));
+
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(
+        step.BeginTermination(TaskFinalizeCause::CANCELLED_BY_USER, 30, start));
+    EXPECT_EQ(proc.GetFinalInfo()->cause, TaskFinalizeCause::CANCELLED_BY_USER);
+    EXPECT_FALSE(proc.GetFinalInfo()->reason.has_value());
+  }
+
+  // RecordTaskResult: explicit controller termination overrides prior
+  // CFORED_DISCONNECTED failure, and vice versa CFORED_DISCONNECTED does not
+  // overwrite an explicit controller termination.
+  {
+    StepInstance step(spec);
+    TaskFinalInfo disconnect_info;
+    disconnect_info.cause = TaskFinalizeCause::CFORED_DISCONNECTED;
+    step.RecordTaskResult(StepStatus::Failed,
+                          ExitCode::kTerminationSignalBase + SIGHUP,
+                          "Cfored connection failure", disconnect_info);
+    EXPECT_EQ(step.final_termination_status.final_status_on_termination,
+              StepStatus::Failed);
+
+    TaskFinalInfo cancel_info;
+    cancel_info.cause = TaskFinalizeCause::CANCELLED_BY_USER;
+    step.RecordTaskResult(StepStatus::Cancelled,
+                          ExitCode::kTerminationSignalBase + SIGTERM,
+                          std::nullopt, cancel_info);
+    EXPECT_EQ(step.final_termination_status.final_status_on_termination,
+              StepStatus::Cancelled);
+    EXPECT_EQ(step.final_termination_status.max_exit_code,
+              ExitCode::kTerminationSignalBase + SIGTERM);
+    EXPECT_TRUE(
+        step.final_termination_status.final_reason_on_termination.empty());
+  }
+  {
+    StepInstance step(spec);
+    TaskFinalInfo cancel_info;
+    cancel_info.cause = TaskFinalizeCause::CANCELLED_BY_USER;
+    step.RecordTaskResult(StepStatus::Cancelled, 0, std::nullopt, cancel_info);
+
+    TaskFinalInfo disconnect_info;
+    disconnect_info.cause = TaskFinalizeCause::CFORED_DISCONNECTED;
+    step.RecordTaskResult(StepStatus::Failed,
+                          ExitCode::kTerminationSignalBase + SIGHUP,
+                          "Cfored connection failure", disconnect_info);
+    EXPECT_EQ(step.final_termination_status.final_status_on_termination,
+              StepStatus::Cancelled);
+    EXPECT_EQ(step.final_termination_status.max_exit_code, 0U);
+  }
+}
+
+TEST(StepTermination, AllTasksNaturallyExitedTracksNaturalCompletion) {
+  StepToSupv spec;
+  spec.set_type(crane::grpc::Interactive);
+  spec.mutable_interactive_meta()->set_interactive_type(crane::grpc::Crun);
+  StepInstance step(spec);
+  EXPECT_FALSE(step.AllTasksNaturallyExited());
+
+  auto task = std::make_unique<ResidualTask>(&step, 0);
+  auto& proc = *task;
+  step.AddTaskInstance(0, std::move(task));
+  EXPECT_FALSE(step.AllTasksNaturallyExited());
+
+  proc.GetFinalInfo()->raw_exit =
+      TaskExitInfo{.is_terminated_by_signal = false, .value = 0};
+  EXPECT_TRUE(step.AllTasksNaturallyExited());
+
+  proc.GetFinalInfo()->cause = TaskFinalizeCause::CFORED_DISCONNECTED;
+  EXPECT_FALSE(step.AllTasksNaturallyExited());
+}
+
 }  // namespace Craned::Supervisor

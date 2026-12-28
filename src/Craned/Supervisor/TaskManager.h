@@ -266,6 +266,7 @@ class StepInstance {
 
   bool AllTaskFinished() const;
   bool AllTaskMainProcessesExited() const;
+  bool AllTasksNaturallyExited() const;
   void CleanResidualProcesses();
 
   // Event-loop owned. Keep the termination cause and deadline across retries.
@@ -311,6 +312,8 @@ class StepInstance {
   std::unordered_set<task_id_t> m_termination_killed_tasks_;
   bool m_has_natural_task_exit_{false};
   bool m_has_explicit_termination_{false};
+  bool m_has_explicit_controller_termination_{false};
+  bool m_has_only_cfored_disconnect_failure_{false};
   std::string m_task_oom_reason_;
   std::atomic<StepStatus> m_status_{StepStatus::Configuring};
   crane::grpc::StepToD m_step_to_supv_;

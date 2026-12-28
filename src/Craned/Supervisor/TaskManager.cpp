@@ -144,6 +144,12 @@ bool UsesKillWait_(TaskFinalizeCause cause) {
          cause == TaskFinalizeCause::CFORED_DISCONNECTED;
 }
 
+bool IsExplicitTermination_(TaskFinalizeCause cause) {
+  return cause == TaskFinalizeCause::CANCELLED_BY_USER ||
+         cause == TaskFinalizeCause::TIMEOUT ||
+         cause == TaskFinalizeCause::DEADLINE;
+}
+
 StepInstance::TerminationStatus TerminationBeforeLaunch_(
     const StepInstance& step, TaskFinalizeCause cause) {
   if (cause == TaskFinalizeCause::MPI_FAILURE)
@@ -952,6 +958,18 @@ bool StepInstance::AllTaskMainProcessesExited() const {
   return true;
 }
 
+bool StepInstance::AllTasksNaturallyExited() const {
+  if (m_task_map_.empty() || m_has_explicit_termination_) return false;
+  for (const auto& [task_id, task] : m_task_map_) {
+    const auto* fi = task->GetFinalInfo();
+    if (!task->GetExecId().has_value() || task->HasLiveProcesses() ||
+        fi->cause != TaskFinalizeCause::NORMAL || !fi->raw_exit.has_value()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void StepInstance::CleanResidualProcesses() {
   if ((IsTerminating() && !HasStartedTermination()) ||
       IsWaitingForTermination() || !IsCrun() || m_residual_processes_cleaned_ ||
@@ -1000,11 +1018,16 @@ TaskFinalizeCause StepInstance::RequestTermination(TaskFinalizeCause cause) {
     if (mpi_runtime && cause != TaskFinalizeCause::MPI_FAILURE)
       mpi_runtime->BeginTermination();
     for (const auto& [task_id, task] : m_task_map_) {
+      auto* fi = task->GetFinalInfo();
       if (!task->GetExecId().has_value() &&
-          IsPreSpawnFailureCause_(task->GetFinalInfo()->cause)) {
+          IsPreSpawnFailureCause_(fi->cause)) {
         continue;
       }
-      task->GetFinalInfo()->cause = cause;
+      if (fi->cause == TaskFinalizeCause::CFORED_DISCONNECTED &&
+          IsExplicitTermination_(cause)) {
+        fi->reason.reset();
+      }
+      fi->cause = cause;
     }
   }
   return *m_termination_cause_;
@@ -1019,11 +1042,15 @@ bool StepInstance::BeginTermination(TaskFinalizeCause cause,
   m_termination_started_ = true;
 
   for (const auto& [task_id, task] : m_task_map_) {
-    if (!task->GetExecId().has_value() &&
-        IsPreSpawnFailureCause_(task->GetFinalInfo()->cause)) {
+    auto* fi = task->GetFinalInfo();
+    if (!task->GetExecId().has_value() && IsPreSpawnFailureCause_(fi->cause)) {
       continue;
     }
-    task->GetFinalInfo()->cause = cause;
+    if (fi->cause == TaskFinalizeCause::CFORED_DISCONNECTED &&
+        IsExplicitTermination_(cause)) {
+      fi->reason.reset();
+    }
+    fi->cause = cause;
     auto exec_id = task->GetExecId();
     if (!exec_id || !task->HasLiveProcesses()) continue;
     // CRI owns its graceful stop. While the task remains live, failures are
@@ -1129,13 +1156,32 @@ void StepInstance::RecordTaskResult(StepStatus new_status, uint32_t exit_code,
                                     const TaskFinalInfo& final_info) {
   // Preserve task-result aggregation independently of OOM detection.
   auto& result = final_termination_status;
-  if (result.max_exit_code < exit_code) {
+  const bool is_explicit_controller = IsExplicitTermination_(final_info.cause);
+  const bool is_cfored_disconnect =
+      final_info.cause == TaskFinalizeCause::CFORED_DISCONNECTED;
+
+  if (is_explicit_controller && m_has_only_cfored_disconnect_failure_) {
     result.max_exit_code = exit_code;
     result.final_status_on_termination = new_status;
     result.final_reason_on_termination = reason.value_or("");
+    m_has_only_cfored_disconnect_failure_ = false;
+  } else if (!(is_cfored_disconnect &&
+               m_has_explicit_controller_termination_)) {
+    const bool was_completed =
+        result.final_status_on_termination == StepStatus::Completed;
+    if (result.max_exit_code < exit_code) {
+      result.max_exit_code = exit_code;
+      result.final_status_on_termination = new_status;
+      result.final_reason_on_termination = reason.value_or("");
+    }
+    if (new_status != StepStatus::Completed)
+      result.final_status_on_termination = new_status;
+    if (is_cfored_disconnect && was_completed) {
+      m_has_only_cfored_disconnect_failure_ = true;
+    } else if (new_status != StepStatus::Completed && !is_cfored_disconnect) {
+      m_has_only_cfored_disconnect_failure_ = false;
+    }
   }
-  if (new_status != StepStatus::Completed)
-    result.final_status_on_termination = new_status;
 
   if (final_info.oom_reason.has_value() && !final_info.oom_reason->empty() &&
       m_task_oom_reason_.empty()) {
@@ -1149,6 +1195,9 @@ void StepInstance::RecordTaskResult(StepStatus new_status, uint32_t exit_code,
   case TaskFinalizeCause::CANCELLED_BY_USER:
   case TaskFinalizeCause::TIMEOUT:
   case TaskFinalizeCause::DEADLINE:
+    m_has_explicit_controller_termination_ = true;
+    m_has_explicit_termination_ = true;
+    break;
   case TaskFinalizeCause::CFORED_DISCONNECTED:
     m_has_explicit_termination_ = true;
     break;
@@ -4901,6 +4950,13 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
     CRANE_ASSERT(!m_step_.AllTaskFinished());
 
     if (m_step_.HasStartedTermination()) continue;
+    if (!m_step_.IsTerminating() && m_step_.AllTasksNaturallyExited()) {
+      CRANE_DEBUG(
+          "[Step #{}.{}] All tasks already exited naturally; ignoring late "
+          "termination request (cause: {}).",
+          g_config.JobId, g_config.StepId, static_cast<int>(elem.cause));
+      continue;
+    }
     m_control_.termination_requested.store(true, std::memory_order_release);
     m_step_.MarkTerminationIntent();
     const bool graceful = m_step_.IsTerminating() || UsesKillWait_(elem.cause);
@@ -4932,6 +4988,11 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
       if (elem.cause == TaskFinalizeCause::MPI_FAILURE &&
           task->GetFinalInfo()->cause != TaskFinalizeCause::NORMAL)
         continue;
+      if (task->GetFinalInfo()->cause ==
+              TaskFinalizeCause::CFORED_DISCONNECTED &&
+          IsExplicitTermination_(elem.cause)) {
+        task->GetFinalInfo()->reason.reset();
+      }
       task->GetFinalInfo()->cause = elem.cause;
 
       if (auto exec_id = task->GetExecId(); exec_id.has_value()) {

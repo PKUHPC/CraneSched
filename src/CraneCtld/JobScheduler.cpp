@@ -4377,14 +4377,12 @@ CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
   auto* common_step = static_cast<CommonStepInCtld*>(step);
   if (step->Status() == crane::grpc::JobStatus::Pending) {
     if (step->type == crane::grpc::Interactive &&
-        common_step->ia_meta.has_value()) {
+        common_step->ia_meta.has_value() &&
+        terminate_source == crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT) {
+      // cfored has already cleaned up this session in kCleanData.
       common_step->ia_meta->has_been_cancelled_on_front_end = true;
-      if (terminate_source ==
-          crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT) {
-        // cfored has already cleaned up this session in kCleanData.
-        common_step->ia_meta->cb_step_cancel = nullptr;
-        common_step->ia_meta->cb_step_completed = nullptr;
-      }
+      common_step->ia_meta->cb_step_cancel = nullptr;
+      common_step->ia_meta->cb_step_completed = nullptr;
     }
     if (step->job != nullptr) {
       if (auto erased = step->job->EraseStep(step->StepId())) {
@@ -4438,6 +4436,7 @@ void JobScheduler::CancelRunningJobNoLock_(
     return;
   }
 
+  job->SetCancelRequested(true);
   auto primary_step = job->PrimaryStep();
   if (!primary_step) {
     CRANE_DEBUG(
@@ -4445,6 +4444,37 @@ void JobScheduler::CancelRunningJobNoLock_(
         "completing.",
         job_id);
     return;
+  }
+
+  // Cancel active non-primary steps in parallel with the primary step so
+  // remote execution nodes receive explicit termination before the primary
+  // step's SIGTERM tears down any local launcher (such as crun).
+  std::vector<CommonStepInCtld*> child_steps;
+  for (const auto& comm_step : job->Steps() | std::views::values) {
+    if (comm_step.get() == primary_step) continue;
+    if (IsFinishedStepStatus(comm_step->Status()) ||
+        comm_step->Status() == crane::grpc::JobStatus::Completing) {
+      continue;
+    }
+    child_steps.push_back(comm_step.get());
+  }
+  for (CommonStepInCtld* child_step : child_steps) {
+    if (child_step->Status() == crane::grpc::JobStatus::Configuring) {
+      // job->CancelRequested() is already true; CommonStepInCtld will cancel
+      // the step once all nodes report configured without launching tasks.
+      continue;
+    }
+    if (child_step->type == crane::grpc::Interactive &&
+        child_step->ia_meta.has_value() &&
+        child_step->Status() == crane::grpc::JobStatus::Running) {
+      auto& meta = child_step->ia_meta.value();
+      if (!meta.has_been_cancelled_on_front_end) {
+        meta.has_been_cancelled_on_front_end = true;
+        if (meta.cb_step_cancel)
+          meta.cb_step_cancel({child_step->job_id, child_step->StepId()});
+      }
+    }
+    TerminateRunningStepNoLock_(child_step, terminate_source);
   }
 
   if (primary_step->type == crane::grpc::Interactive &&

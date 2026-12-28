@@ -1023,3 +1023,55 @@ func TestCrunCompletionAckForwardsStepStatusAndExitCode(t *testing.T) {
 	}
 	assertNoSessionsTest(t)
 }
+
+func TestCrunForwardCancelledStatusAndDeadCrunSendsCancelled(t *testing.T) {
+	t.Run("forwards explicit Cancelled completion status", func(t *testing.T) {
+		f := startCforedTest(t)
+		c := registerTest(t, f.ctld)
+		crun, _ := startCrunTest(t, f, c, 9102)
+		if err := crun.Send(&protos.StreamCrunRequest{
+			Type: protos.StreamCrunRequest_STEP_COMPLETION_REQUEST,
+			Payload: &protos.StreamCrunRequest_PayloadStepCompleteReq{
+				PayloadStepCompleteReq: &protos.StreamCrunRequest_StepCompleteReq{
+					Status: protos.JobStatus_Cancelled,
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r := receiveTest(t, c.requests)
+		p := r.GetPayloadJobCompleteReq()
+		if r.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST ||
+			p.GetJobId() != 9102 || p.GetStatus() != protos.JobStatus_Cancelled {
+			t.Fatalf("forwarded completion = %+v, want JOB_COMPLETION_REQUEST(Cancelled)", r)
+		}
+		c.replies <- completionAckTest(9102)
+		if ack, err := crun.Recv(); err != nil || !ack.GetPayloadStepCompletionAckReply().GetOk() {
+			t.Fatalf("crun completion ack: %v, %v", ack, err)
+		}
+		if _, err := crun.Recv(); err != io.EOF {
+			t.Fatalf("crun did not exit: %v", err)
+		}
+		assertNoSessionsTest(t)
+	})
+
+	t.Run("unexpected crun disconnect sends Cancelled status", func(t *testing.T) {
+		f := startCforedTest(t)
+		c := registerTest(t, f.ctld)
+		crun, _ := startCrunTest(t, f, c, 9103)
+		if err := crun.CloseSend(); err != nil {
+			t.Fatal(err)
+		}
+		r := receiveTest(t, c.requests)
+		p := r.GetPayloadJobCompleteReq()
+		if r.Type != protos.StreamCforedRequest_JOB_COMPLETION_REQUEST ||
+			p.GetJobId() != 9103 || p.GetStatus() != protos.JobStatus_Cancelled {
+			t.Fatalf("dead crun completion = %+v, want JOB_COMPLETION_REQUEST(Cancelled)", r)
+		}
+		c.replies <- completionAckTest(9103)
+		if _, err := crun.Recv(); err != io.EOF {
+			t.Fatalf("crun stream did not close: %v", err)
+		}
+		assertNoSessionsTest(t)
+	})
+}

@@ -1458,8 +1458,9 @@ class JobScheduler {
   crane::grpc::ExecInContainerStepReply ExecInContainerStep(
       const crane::grpc::ExecInContainerStepRequest& request);
 
-  CraneErrCode TerminatePendingOrRunningIaStep(job_id_t job_id,
-                                               step_id_t step_id) {
+  CraneErrCode TerminatePendingOrRunningIaStep(
+      job_id_t job_id, step_id_t step_id,
+      crane::grpc::JobStatus req_status = crane::grpc::JobStatus::Pending) {
     std::lock_guard persistence_guard(m_step_runtime_mtx_);
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
@@ -1500,10 +1501,13 @@ class JobScheduler {
           m_cancel_job_async_handle_->send();
           return CraneErrCode::SUCCESS;
         }
+        const bool cancelled_request =
+            cancelled_on_front_end ||
+            req_status == crane::grpc::JobStatus::Cancelled ||
+            job->CancelRequested();
         terminate_source =
-            cancelled_on_front_end
-                ? crane::grpc::TERMINATE_SOURCE_USER_CANCEL
-                : crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
+            cancelled_request ? crane::grpc::TERMINATE_SOURCE_USER_CANCEL
+                              : crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
 
         if (step->Status() == crane::grpc::JobStatus::Configuring) {
           // Resource allocation is reported before supervisors are ready.
@@ -1571,7 +1575,15 @@ class JobScheduler {
     }
 
     for (auto* step : steps) {
-      auto err = TerminateRunningStepNoLock_(step, terminate_source);
+      auto effective_source = terminate_source;
+      if (effective_source ==
+              crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT &&
+          step->job != nullptr &&
+          (step->job->CancelRequested() ||
+           step->job->IsAllocationCleaningUp())) {
+        effective_source = crane::grpc::TERMINATE_SOURCE_USER_CANCEL;
+      }
+      auto err = TerminateRunningStepNoLock_(step, effective_source);
       if (err != CraneErrCode::SUCCESS) return err;
     }
     return CraneErrCode::SUCCESS;

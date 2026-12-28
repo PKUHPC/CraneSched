@@ -439,6 +439,7 @@ CforedCrunStateMachineLoop:
 									CforedName:      gVars.hostName,
 									JobId:           jobId,
 									StepId:          stepId,
+									Status:          crunRequest.GetPayloadStepCompleteReq().GetStatus(),
 									InteractiveType: protos.InteractiveJobType_Crun,
 								},
 							},
@@ -555,6 +556,7 @@ CforedCrunStateMachineLoop:
 							CforedName:      gVars.hostName,
 							JobId:           jobId,
 							StepId:          stepId,
+							Status:          crunRequest.GetPayloadStepCompleteReq().GetStatus(),
 							InteractiveType: protos.InteractiveJobType_Crun,
 						},
 					},
@@ -669,6 +671,7 @@ CforedCrunStateMachineLoop:
 										CforedName:      gVars.hostName,
 										JobId:           jobId,
 										StepId:          stepId,
+										Status:          crunRequest.GetPayloadStepCompleteReq().GetStatus(),
 										InteractiveType: protos.InteractiveJobType_Crun,
 									},
 								},
@@ -727,6 +730,7 @@ CforedCrunStateMachineLoop:
 			}
 
 			crunErr := false
+			var cancelCompletionStatus protos.JobStatus
 		waitingCompleteReq:
 			for {
 				select {
@@ -751,6 +755,7 @@ CforedCrunStateMachineLoop:
 						log.Debugf("[Cfored->Crun][Step #%d.%d] Failed to send %s to crun: %s. "+
 							"The connection to crun was broken.", jobId, stepId, jobMsg.Type.String(), err.Error())
 						state = CancelJobOfDeadCrun
+						crunErr = true
 						break waitingCompleteReq
 					}
 				case item := <-crunRequestChannel:
@@ -772,6 +777,7 @@ CforedCrunStateMachineLoop:
 					} else {
 						log.Tracef("[Crun->Cfored][Step #%d.%d] JOB_COMPLETION_REQUEST received",
 							jobId, stepId)
+						cancelCompletionStatus = crunRequest.GetPayloadStepCompleteReq().GetStatus()
 						break waitingCompleteReq
 					}
 				}
@@ -789,6 +795,7 @@ CforedCrunStateMachineLoop:
 						CforedName:      gVars.hostName,
 						JobId:           jobId,
 						StepId:          stepId,
+						Status:          cancelCompletionStatus,
 						InteractiveType: protos.InteractiveJobType_Crun,
 					},
 				},
@@ -941,6 +948,7 @@ CforedCrunStateMachineLoop:
 						CforedName:      gVars.hostName,
 						JobId:           jobId,
 						StepId:          stepId,
+						Status:          protos.JobStatus_Cancelled,
 						InteractiveType: protos.InteractiveJobType_Crun,
 					},
 				},
