@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 type memoryRequestRecorder struct {
@@ -67,12 +68,17 @@ func TestCrunMemoryCommandProcess(t *testing.T) {
 }
 
 func TestCrunMemorySubmission(t *testing.T) {
+	explicitEmptyGres := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{}}
+	typedGres := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"gpu": {Total: 2, Specified: map[string]uint64{"a100": 2}},
+	}}
 	for _, test := range []struct {
 		name      string
 		env       []string
 		flags     []string
 		wantNode  uint64
 		wantCPU   uint64
+		wantGres  *protos.GresMap
 		wantError string
 		wantCode  int
 	}{
@@ -80,6 +86,8 @@ func TestCrunMemorySubmission(t *testing.T) {
 		{name: "explicit_mem_overrides_env", env: []string{"CRANE_MEM_PER_NODE=512M"}, flags: []string{"--mem=100M"}, wantNode: 104857600},
 		{name: "explicit_mem_per_cpu_overrides_env", env: []string{"CRANE_MEM_PER_NODE=512M"}, flags: []string{"--mem-per-cpu=64M"}, wantCPU: 67108864},
 		{name: "unset_memory_stays_unspecified"},
+		{name: "gres_none_explicit_empty", flags: []string{"--gres=none"}, wantGres: explicitEmptyGres},
+		{name: "gres_typed_count", flags: []string{"--gres=gpu:a100:2"}, wantGres: typedGres},
 		{name: "invalid_memory_rejected", env: []string{"CRANE_MEM_PER_NODE=invalid"}, wantError: "invalid CRANE_MEM_PER_NODE from env", wantCode: util.ErrorInvalidFormat},
 		{name: "invalid_memory_rejected_with_mem", env: []string{"CRANE_MEM_PER_NODE=invalid"}, flags: []string{"--mem=100M"}, wantError: "invalid CRANE_MEM_PER_NODE from env", wantCode: util.ErrorInvalidFormat},
 		{name: "invalid_memory_rejected_with_mem_per_cpu", env: []string{"CRANE_MEM_PER_NODE=invalid"}, flags: []string{"--mem-per-cpu=64M"}, wantError: "invalid CRANE_MEM_PER_NODE from env", wantCode: util.ErrorInvalidFormat},
@@ -162,6 +170,11 @@ func TestCrunMemorySubmission(t *testing.T) {
 			}
 			if step.GetMemPerCpu() != test.wantCPU || (step.MemPerCpu != nil) != (test.wantCPU != 0) {
 				t.Errorf("MemPerCpu=%v (%d), want %d with presence=%t", step.MemPerCpu, step.GetMemPerCpu(), test.wantCPU, test.wantCPU != 0)
+			}
+			if (step.GresPerNode == nil) != (test.wantGres == nil) {
+				t.Errorf("GresPerNode present=%t, want %t: %v", step.GresPerNode != nil, test.wantGres != nil, step.GresPerNode)
+			} else if test.wantGres != nil && !proto.Equal(step.GresPerNode, test.wantGres) {
+				t.Errorf("GresPerNode=%v, want %v", step.GresPerNode, test.wantGres)
 			}
 		})
 	}

@@ -1235,6 +1235,12 @@ struct JobInCtld {
     }
   }
 
+  void UpdateReqTotalResView(bool is_recovery) {
+    SetReqTotalResView(
+        req_node_res_view * node_num + req_task_res_view * ntasks,
+        !is_recovery);
+  }
+
   crane::grpc::RuntimeAttrOfJob const& RuntimeAttr() const {
     return runtime_attr;
   }

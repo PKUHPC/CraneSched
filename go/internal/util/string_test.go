@@ -68,7 +68,37 @@ func TestGresReferenceRequests(t *testing.T) {
 			if got == nil || entry.GetTotal() != tc.count || (tc.kind != "" && entry.GetSpecified()[tc.kind] != tc.count) {
 				t.Fatalf("got %v, want count=%d kind=%s", got, tc.count, tc.kind)
 			}
-			wire, err := proto.Marshal(&protos.StepToCtld{GresPerNode: got})
+		})
+	}
+	for _, input := range []string{"", ":2", "shard:", "shard::2", "shard:a100:", "shard:a100:abc", "shard:-1", "shard:1.5", "shard:+1", "shard:a100:1XB", "shard:18446744073709551616", "shard:18014398509481984K", "shard:2,shard:a100:4", "shard:a100:4,shard:2", "shard:a100:1,shard:1", "shard:1,shard:a100:1", "none,shard:1", "gpu:1,shard:1", "shard:a:18446744073709551615,shard:b:1"} {
+		t.Run("invalid/"+input, func(t *testing.T) {
+			if got, err := ParseGres(input); err == nil {
+				t.Fatalf("accepted %q: %v", input, got)
+			}
+		})
+	}
+}
+
+func TestGresRequestWirePresence(t *testing.T) {
+	explicitEmpty, err := ParseGres("gpu:a100:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonempty, err := ParseGres("gpu:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		request     *protos.StepToCtld
+		wantPresent bool
+	}{
+		{"omitted", &protos.StepToCtld{}, false},
+		{"explicit empty", &protos.StepToCtld{GresPerNode: explicitEmpty}, true},
+		{"nonempty", &protos.StepToCtld{GresPerNode: nonempty}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, err := proto.Marshal(tc.request)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -76,15 +106,8 @@ func TestGresReferenceRequests(t *testing.T) {
 			if err := proto.Unmarshal(wire, decoded); err != nil {
 				t.Fatal(err)
 			}
-			if decoded.GresPerNode == nil {
-				t.Fatal("explicit request lost presence on wire")
-			}
-		})
-	}
-	for _, input := range []string{"", ":2", "shard:", "shard::2", "shard:a100:", "shard:a100:abc", "shard:-1", "shard:1.5", "shard:+1", "shard:a100:1XB", "shard:18446744073709551616", "shard:18014398509481984K", "shard:2,shard:a100:4", "shard:a100:4,shard:2", "shard:a100:1,shard:1", "shard:1,shard:a100:1", "none,shard:1", "gpu:1,shard:1", "shard:a:18446744073709551615,shard:b:1"} {
-		t.Run("invalid/"+input, func(t *testing.T) {
-			if got, err := ParseGres(input); err == nil {
-				t.Fatalf("accepted %q: %v", input, got)
+			if (decoded.GresPerNode != nil) != tc.wantPresent {
+				t.Fatalf("GresPerNode presence=%t, want %t", decoded.GresPerNode != nil, tc.wantPresent)
 			}
 		})
 	}
@@ -122,17 +145,6 @@ func TestGresZeroCountsDoNotDetermineTypedForm(t *testing.T) {
 	zero, err := ParseGres("gpu:a100:0")
 	if err != nil || zero == nil || len(zero.NameGresMap) != 0 {
 		t.Fatalf("zero request: got (%v, %v), want explicit empty map", zero, err)
-	}
-	wire, err := proto.Marshal(&protos.StepToCtld{GresPerNode: zero})
-	if err != nil {
-		t.Fatal(err)
-	}
-	decoded := new(protos.StepToCtld)
-	if err := proto.Unmarshal(wire, decoded); err != nil {
-		t.Fatal(err)
-	}
-	if decoded.GresPerNode == nil {
-		t.Fatal("explicit empty zero request lost presence on wire")
 	}
 	for _, input := range []string{"gpu:1,gpu:a100:1", "gpu:a100:1,gpu:1"} {
 		t.Run("invalid/"+input, func(t *testing.T) {
@@ -208,7 +220,7 @@ func TestBuildGresRequest(t *testing.T) {
 	}}
 	combined := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
 		"fpga": {Total: 2},
-		"gpu":  {Total: 3, Specified: map[string]uint64{"2080ti": 3}},
+		"gpu":  {Total: 2, Specified: map[string]uint64{"a100": 2}},
 	}}
 	for _, tc := range []struct {
 		name      string
@@ -220,11 +232,14 @@ func TestBuildGresRequest(t *testing.T) {
 		{name: "explicit empty", gres: ptr(""), wantErr: "invalid --gres value"},
 		{name: "gres", gres: ptr("fpga:2"), want: gres},
 		{name: "none", gres: ptr("none"), want: empty},
+		{name: "zero", gres: ptr("gpu:0"), want: empty},
+		{name: "zero with gpu", gres: ptr("gpu:0"), gpu: ptr("2080ti:3"), want: gpu},
+		{name: "none with gpu", gres: ptr("none"), gpu: ptr("2080ti:3"), want: gpu},
 		{name: "gpu", gpu: ptr("2080ti:3"), want: gpu},
-		{name: "combined", gres: ptr("fpga:2"), gpu: ptr("2080ti:3"), want: combined},
+		{name: "combined", gres: ptr("fpga:2"), gpu: ptr("a100:2"), want: combined},
 		{name: "empty gpu", gpu: ptr(""), wantErr: "invalid --gpus-per-node value"},
-		{name: "duplicate gpu", gres: ptr("gpu:1"), gpu: ptr("2080ti:3"), wantErr: "GPU requested both"},
-		{name: "shard conflict", gres: ptr("shard:1"), gpu: ptr("2080ti:3"), wantErr: "gpu and shard"},
+		{name: "duplicate gpu", gres: ptr("gpu:2"), gpu: ptr("a100:2"), wantErr: "GPU requested both"},
+		{name: "shard conflict", gres: ptr("shard:2"), gpu: ptr("a100:2"), wantErr: "gpu and shard"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := BuildGresRequest(tc.gres, tc.gpu)
@@ -242,29 +257,6 @@ func TestBuildGresRequest(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
-
-func TestMergeGPURequest(t *testing.T) {
-	for _, spec := range []string{"fpga:2", "shard:2", "gpu:2"} {
-		gres, err := ParseGres(spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		gpu, err := ParseGpusPerNodeStr("a100:2")
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := MergeGPURequest(gres, gpu)
-		if spec != "fpga:2" {
-			if err == nil {
-				t.Fatalf("accepted conflicting %s", spec)
-			}
-			continue
-		}
-		if err != nil || got.NameGresMap["fpga"].Total != 2 || got.NameGresMap["gpu"].Total != 2 {
-			t.Fatalf("lost non-GPU resource: %v %v", got, err)
-		}
-	}
-}
 
 func TestParseSignalParamString(t *testing.T) {
 	signals, err := ParseSignalParamString(" sigusr1 , B:17@0, R:34@65535, 64 ")

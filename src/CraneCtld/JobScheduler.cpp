@@ -9487,9 +9487,7 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
         util::ReadableResourceView(job->req_task_res_view),
         job->ntasks_per_node_min, job->ntasks_per_node_max);
 
-    job->SetReqTotalResView(job->req_node_res_view * job->node_num +
-                                job->req_task_res_view * job->ntasks,
-                            !is_recovery);
+    job->UpdateReqTotalResView(is_recovery);
     CRANE_TRACE("Job #{} total res:{}", job->JobId(),
                 util::ReadableResourceView(job->req_total_res_view));
   }
@@ -9974,9 +9972,7 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
             {ntasks_per_node_max, job->ntasks - job->node_num + 1,
              job->ntasks - (job->node_num - 1) * job->ntasks_per_node_min});
 
-        job->SetReqTotalResView(job->req_node_res_view * job->node_num +
-                                    job->req_task_res_view * job->ntasks,
-                                !recovering);
+        job->UpdateReqTotalResView(recovering);
         CRANE_TRACE("Job #{} total res:{}", job->JobId(),
                     util::ReadableResourceView(job->req_total_res_view));
       }

@@ -838,9 +838,7 @@ TEST_F(JobSchedulerTest, GresRecoveryPreservesPersistedRequestsAndAllocations) {
     EXPECT_EQ(FromGrpcGresMap(pending.JobToCtld().gres_per_node()),
               persisted_gres);
     pending.partition_id = kPartition;
-    pending.SetReqTotalResView(
-        pending.req_node_res_view + pending.req_task_res_view * pending.ntasks,
-        false);
+    pending.UpdateReqTotalResView(true);
     const auto& parent_node = job_.AllocatedRes().At("node0");
     g_meta_container->GetCranedMetaPtr("node0")->res_total = parent_node;
     g_meta_container->GetPartitionMetasPtr(kPartition)
@@ -848,6 +846,7 @@ TEST_F(JobSchedulerTest, GresRecoveryPreservesPersistedRequestsAndAllocations) {
         parent_node.ToResourceView();
     EXPECT_TRUE(
         Ctld::JobScheduler::CheckJobValidity(&pending, true).has_value());
+    EXPECT_EQ(pending.req_total_res_view.GetGresMap(), expected_gres);
     EXPECT_EQ(FromGrpcGresMap(pending.RuntimeAttr().requested_gres()),
               historical_pending_requested);
     crane::grpc::JobInfo job_info;

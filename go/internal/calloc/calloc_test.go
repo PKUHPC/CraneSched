@@ -192,13 +192,8 @@ func TestCallocGresSources(t *testing.T) {
 		{name: "combined", args: []string{"--gres=fpga:2", "--gpus-per-node=2080ti:3"}, want: fpgaGPU},
 		{name: "last-cli-gres", args: []string{"--gres=shard:9", "--gres", "none"}, want: &protos.GresMap{}},
 		{name: "last-cli-gpu", args: []string{"--gpus-per-node=invalid", "--gpus-per-node=2080ti:3"}, want: gpu},
-		{name: "none-does-not-clear-other-option", args: []string{"--gres=none", "--gpus-per-node=2080ti:3"}, want: gpu},
-		{name: "zero-does-not-conflict-with-alias", args: []string{"--gres=gpu:0", "--gpus-per-node=2080ti:3"}, want: gpu},
-		{name: "cli-zero", args: []string{"--gres=gpu:0"}, want: &protos.GresMap{}},
 		{name: "empty-cli-gres", args: []string{"--gres="}, err: "invalid --gres value \"\""},
 		{name: "empty-cli-gpu", args: []string{"--gpus-per-node="}, err: "invalid --gpus-per-node value \"\""},
-		{name: "duplicate-gpu", args: []string{"--gres=gpu:1", "--gpus-per-node=2080ti:3"}, err: "GPU requested both through --gres and a GPU option"},
-		{name: "shard-conflict", args: []string{"--gres=shard:1", "--gpus-per-node=2080ti:3"}, err: "gpu and shard cannot be requested together"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := &cobra.Command{}

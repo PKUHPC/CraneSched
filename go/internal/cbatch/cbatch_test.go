@@ -32,7 +32,7 @@ func TestBatchGresSourcesAndScanning(t *testing.T) {
 		{"native-comments-and-blanks", "# comment\n\n#CBATCH --gres=shard:3\n# another comment\n\n#CBATCH --gres=shard:4\ntrue", nil, 4, false},
 		{"sbatch-line-is-comment", "#SBATCH --gres=shard:7\ntrue", nil, 0, false},
 		{"sbatch-invalid-line-is-comment", "#SBATCH --gres='unterminated\ntrue", nil, 0, false},
-		{"native-column-zero", "#CBATCH --gres=shard:2\ntrue\n  #CBATCH --gres=shard:9", nil, 2, false},
+		{"native-column-zero", "#CBATCH --gres=shard:2\n  #CBATCH --gres=shard:9\ntrue", nil, 2, false},
 		{"adjacent-marker", "#CBATCH--gres=shard:3\ntrue", nil, 3, false},
 		{"adjacent-marker-multiple", "#CBATCH--gres=shard:8 --gres=shard:2\ntrue", nil, 2, false},
 		{"adjacent-marker-invalid", "#CBATCH--gres=shard:-1\ntrue", nil, 0, true},
