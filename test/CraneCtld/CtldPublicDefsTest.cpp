@@ -1562,6 +1562,36 @@ TEST(ShouldRequeueTest, InteractiveJobNeverRequeues) {
   EXPECT_FALSE(job.ShouldRequeue());
 }
 
+TEST(ShouldRequeueTest, ContainerJobNeverRequeues) {
+  const bool old_default = g_config.CtldConf.JobRequeue;
+  for (bool policy : {false, true}) {
+    g_config.CtldConf.JobRequeue = policy;
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Container;
+    for (bool enabled : {false, true}) {
+      job.requeue_if_failed = enabled;
+      EXPECT_FALSE(job.RequeueEligible());
+    }
+
+    // Explicit requeue request is still rejected for Container jobs.
+    job.requeue_if_failed = true;
+    job.SetRequeueRequested(true);
+    job.SetStatus(crane::grpc::Completed);
+    EXPECT_FALSE(job.ShouldRequeue());
+
+    // Unrequested system and Step 0 launch failures also never auto-requeue.
+    job.SetRequeueRequested(false);
+    job.SetStatus(crane::grpc::Failed);
+    job.SetExitCode(ExitCode::EC_CRANED_DOWN);
+    EXPECT_FALSE(job.ShouldRequeue());
+
+    job.SetPrimaryStepStatus(crane::grpc::Pending);
+    job.SetExitCode(ExitCode::EC_SPAWN_FAILED);
+    EXPECT_FALSE(job.ShouldRequeue());
+  }
+  g_config.CtldConf.JobRequeue = old_default;
+}
+
 TEST(ShouldRequeueTest, BatchRequeueRequestedAlwaysRequeues) {
   Ctld::JobInCtld job;
   job.type = crane::grpc::Batch;

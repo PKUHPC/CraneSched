@@ -215,3 +215,119 @@ func TestBuildPodMetaAndCbatchJobRejectHostNetworkWithUserns(t *testing.T) {
 		t.Fatalf("PodMeta = %+v, want Userns=false and Network=NODE", job.PodMeta)
 	}
 }
+
+func TestBuildCbatchJobRejectsPodWithRequeue(t *testing.T) {
+	oldPod, oldUserns, oldWrap := FlagPod, FlagPodUserns, FlagWrappedScript
+	oldRequeue, oldNoRequeue := FlagRequeue, FlagNoRequeue
+	t.Cleanup(func() {
+		FlagPod, FlagPodUserns, FlagWrappedScript = oldPod, oldUserns, oldWrap
+		FlagRequeue, FlagNoRequeue = oldRequeue, oldNoRequeue
+	})
+
+	tests := []struct {
+		name        string
+		script      string
+		wrap        string
+		args        []string
+		wantErr     string
+		wantType    protos.JobType
+		wantRequeue bool
+		wantNoReq   bool
+	}{
+		{
+			name:    "CLI pod and requeue rejected",
+			wrap:    "true",
+			args:    []string{"--pod", "--requeue"},
+			wantErr: "--requeue is not supported with --pod",
+		},
+		{
+			name:    "script pod and requeue rejected",
+			script:  "#CBATCH --pod\n#CBATCH --requeue\ntrue\n",
+			wantErr: "--requeue is not supported with --pod",
+		},
+		{
+			name:    "script pod with CLI requeue rejected",
+			script:  "#CBATCH --pod\ntrue\n",
+			args:    []string{"--requeue"},
+			wantErr: "--requeue is not supported with --pod",
+		},
+		{
+			name:    "script requeue with CLI pod rejected",
+			script:  "#CBATCH --requeue\ntrue\n",
+			args:    []string{"--pod"},
+			wantErr: "--requeue is not supported with --pod",
+		},
+		{
+			name:        "CLI pod with no-requeue allowed",
+			wrap:        "true",
+			args:        []string{"--pod", "--no-requeue"},
+			wantType:    protos.JobType_Container,
+			wantRequeue: false,
+			wantNoReq:   true,
+		},
+		{
+			name:        "CLI no-requeue overrides script requeue on pod",
+			script:      "#CBATCH --pod\n#CBATCH --requeue\ntrue\n",
+			args:        []string{"--no-requeue"},
+			wantType:    protos.JobType_Container,
+			wantRequeue: false,
+			wantNoReq:   true,
+		},
+		{
+			name:        "CLI requeue=false overrides script requeue on pod",
+			script:      "#CBATCH --pod\n#CBATCH --requeue\ntrue\n",
+			args:        []string{"--requeue=false"},
+			wantType:    protos.JobType_Container,
+			wantRequeue: false,
+			wantNoReq:   false,
+		},
+		{
+			name:        "ordinary batch requeue remains allowed",
+			wrap:        "true",
+			args:        []string{"--requeue"},
+			wantType:    protos.JobType_Batch,
+			wantRequeue: true,
+			wantNoReq:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			FlagPod, FlagPodUserns, FlagWrappedScript = false, false, tt.wrap
+			FlagRequeue, FlagNoRequeue = false, false
+			cmd := &cobra.Command{}
+			cmd.Flags().BoolVar(&FlagPod, "pod", false, "")
+			cmd.Flags().BoolVar(&FlagPodUserns, "pod-userns", false, "")
+			cmd.Flags().BoolVar(&FlagRequeue, "requeue", false, "")
+			cmd.Flags().BoolVar(&FlagNoRequeue, "no-requeue", false, "")
+			cmd.MarkFlagsMutuallyExclusive("requeue", "no-requeue")
+			if err := cmd.ParseFlags(tt.args); err != nil {
+				t.Fatal(err)
+			}
+
+			var posArgs []string
+			if tt.wrap == "" {
+				scriptPath := filepath.Join(t.TempDir(), "job.sh")
+				if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\n"+tt.script), 0600); err != nil {
+					t.Fatal(err)
+				}
+				posArgs = []string{scriptPath}
+			}
+
+			job, err := BuildCbatchJob(cmd, posArgs, &util.Config{})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("BuildCbatchJob error = %v, want error containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("BuildCbatchJob unexpected error: %v", err)
+			}
+			if job.Type != tt.wantType || job.RequeueIfFailed != tt.wantRequeue || job.NoRequeue != tt.wantNoReq {
+				t.Fatalf("job = (type=%v requeue=%v no_requeue=%v), want (%v %v %v)",
+					job.Type, job.RequeueIfFailed, job.NoRequeue, tt.wantType, tt.wantRequeue, tt.wantNoReq)
+			}
+		})
+	}
+}

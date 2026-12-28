@@ -1054,35 +1054,50 @@ TEST_F(JobSchedulerTest, MinimumCpusPerTaskUsesSubmittedValue) {
   }
 }
 
+namespace {
+crane::grpc::JobToCtld MakeValidContainerJobRequest(
+    bool batch_pod, bool userns,
+    crane::grpc::PodJobAdditionalMeta::NamespaceMode net_mode,
+    uint32_t nodes = 1, uint32_t ntasks = 1, uint32_t ntasks_per_node = 1) {
+  crane::grpc::JobToCtld req;
+  req.set_type(crane::grpc::JobType::Container);
+  req.set_uid(1000);
+  req.add_gids(1000);
+  req.set_node_num_min(nodes);
+  req.set_node_num_max(nodes);
+  req.set_ntasks(ntasks);
+  req.set_ntasks_per_node(ntasks_per_node);
+  req.mutable_time_limit()->set_seconds(60);
+  auto* pod = req.mutable_pod_meta();
+  pod->set_userns(userns);
+  pod->set_run_as_user(userns ? 0 : 1000);
+  pod->set_run_as_group(userns ? 0 : 1000);
+  pod->mutable_namespace_()->set_network(net_mode);
+  if (batch_pod) {
+    req.mutable_batch_meta();
+  } else {
+    req.mutable_container_meta()->mutable_image()->set_image(
+        "example.invalid/test:1");
+  }
+  return req;
+}
+
+std::unique_ptr<Ctld::JobInCtld> MakeContainerJobFromRequest(
+    const crane::grpc::JobToCtld& req) {
+  auto job = std::make_unique<Ctld::JobInCtld>();
+  job->SetFieldsByJobToCtld(req);
+  return job;
+}
+}  // namespace
+
 TEST(ContainerSubmitCheckTest,
      PreJobSubmitCheckRejectsHostNetworkWithUsernsAndMultiTaskContainers) {
   auto make_container_job =
       [](bool batch_pod, bool userns,
          crane::grpc::PodJobAdditionalMeta::NamespaceMode net_mode,
          uint32_t nodes, uint32_t ntasks, uint32_t ntasks_per_node) {
-        crane::grpc::JobToCtld req;
-        req.set_type(crane::grpc::JobType::Container);
-        req.set_uid(1000);
-        req.add_gids(1000);
-        req.set_node_num_min(nodes);
-        req.set_node_num_max(nodes);
-        req.set_ntasks(ntasks);
-        req.set_ntasks_per_node(ntasks_per_node);
-        req.mutable_time_limit()->set_seconds(60);
-        auto* pod = req.mutable_pod_meta();
-        pod->set_userns(userns);
-        pod->set_run_as_user(userns ? 0 : 1000);
-        pod->set_run_as_group(userns ? 0 : 1000);
-        pod->mutable_namespace_()->set_network(net_mode);
-        if (batch_pod) {
-          req.mutable_batch_meta();
-        } else {
-          req.mutable_container_meta()->mutable_image()->set_image(
-              "example.invalid/test:1");
-        }
-        auto job = std::make_unique<Ctld::JobInCtld>();
-        job->SetFieldsByJobToCtld(req);
-        return job;
+        return MakeContainerJobFromRequest(MakeValidContainerJobRequest(
+            batch_pod, userns, net_mode, nodes, ntasks, ntasks_per_node));
       };
 
   // Host network + userns is rejected for both standalone and batch Pod jobs.
@@ -1129,6 +1144,43 @@ TEST(ContainerSubmitCheckTest,
   ASSERT_FALSE(hybrid_res.has_value());
   EXPECT_NE(hybrid_res.error().find("both batch metadata and container"),
             std::string::npos);
+}
+
+TEST(ContainerSubmitCheckTest,
+     PreJobSubmitCheckRejectsContainerRequeueAndAllowsRecovery) {
+  for (bool batch_pod : {false, true}) {
+    auto bad_req = MakeValidContainerJobRequest(
+        batch_pod, /*userns=*/false, crane::grpc::PodJobAdditionalMeta::POD);
+    bad_req.set_requeue_if_failed(true);
+    auto bad = MakeContainerJobFromRequest(bad_req);
+    auto res = Ctld::JobScheduler::PreJobSubmitCheck(bad.get());
+    ASSERT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("container jobs cannot be requeued"),
+              std::string::npos);
+
+    // Recovery of a legacy persisted container job must stay compatible.
+    EXPECT_TRUE(
+        Ctld::JobScheduler::PreJobSubmitCheck(bad.get(), /*recovering=*/true)
+            .has_value());
+
+    // Lua submit hooks may toggle job->requeue_if_failed without mutating the
+    // original JobToCtld proto; pre-submit validation must reject that too.
+    auto lua_set = MakeContainerJobFromRequest(MakeValidContainerJobRequest(
+        batch_pod, /*userns=*/false, crane::grpc::PodJobAdditionalMeta::POD));
+    lua_set->requeue_if_failed = true;
+    auto lua_res = Ctld::JobScheduler::PreJobSubmitCheck(lua_set.get());
+    ASSERT_FALSE(lua_res.has_value());
+    EXPECT_NE(lua_res.error().find("container jobs cannot be requeued"),
+              std::string::npos);
+
+    // Explicit --no-requeue remains harmless and allowed on container jobs.
+    auto no_requeue_req = MakeValidContainerJobRequest(
+        batch_pod, /*userns=*/false, crane::grpc::PodJobAdditionalMeta::POD);
+    no_requeue_req.set_no_requeue(true);
+    auto no_requeue_ok = MakeContainerJobFromRequest(no_requeue_req);
+    EXPECT_TRUE(
+        Ctld::JobScheduler::PreJobSubmitCheck(no_requeue_ok.get()).has_value());
+  }
 }
 
 TEST_F(JobSchedulerTest, CheckStepValidityEnforcesSingleContainerPerNode) {
@@ -5704,5 +5756,79 @@ TEST(ResourceViewParseTest, RejectsNegativeAndNonFiniteCpuValues) {
   EXPECT_DOUBLE_EQ(view.CpuCountDouble(), 0.0);
   EXPECT_TRUE(util::ConvertStringToResourceView("cpu:2", &view));
   EXPECT_DOUBLE_EQ(view.CpuCountDouble(), 2.0);
+}
+
+TEST_F(AccountMetaWallTimeTest,
+       RequeueJobRejectsContainerAndNonBatchWithoutMutating) {
+  const bool old_default = g_config.CtldConf.JobRequeue;
+  g_config.CtldConf.JobRequeue = true;
+  auto restore =
+      absl::MakeCleanup([&] { g_config.CtldConf.JobRequeue = old_default; });
+
+  auto make_running = [&](job_id_t id, crane::grpc::JobType type,
+                          crane::grpc::JobStatus status, bool requeue_if_failed,
+                          bool no_requeue) {
+    crane::grpc::JobToCtld req;
+    req.set_type(type);
+    req.set_uid(1001);
+    req.set_requeue_if_failed(requeue_if_failed);
+    req.set_no_requeue(no_requeue);
+    auto job = std::make_unique<JobInCtld>();
+    job->SetFieldsByJobToCtld(req);
+    job->SetJobId(id);
+    job->SetStatus(status);
+    auto primary = std::make_unique<CommonStepInCtld>();
+    primary->job = job.get();
+    primary->job_id = id;
+    primary->type = type;
+    primary->SetStepType(crane::grpc::PRIMARY);
+    primary->SetStepId(kPrimaryStepId);
+    primary->SetStatus(status);
+    job->SetPrimaryStep(std::move(primary));
+    JobInCtld* raw = job.get();
+    InsertRunningJob(id, std::move(job));
+    return raw;
+  };
+
+  JobInCtld* running_container = make_running(
+      101, crane::grpc::Container, crane::grpc::Running, false, false);
+  JobInCtld* configuring_container = make_running(
+      102, crane::grpc::Container, crane::grpc::Configuring, true, true);
+  JobInCtld* interactive_job = make_running(103, crane::grpc::Interactive,
+                                            crane::grpc::Running, true, false);
+  JobInCtld* invalid_type_job =
+      make_running(104, static_cast<crane::grpc::JobType>(99),
+                   crane::grpc::Running, true, false);
+
+  crane::grpc::RequeueJobRequest request;
+  request.set_operator_uid(1001);
+  request.add_job_ids(101);
+  request.add_job_ids(102);
+  request.add_job_ids(103);
+  request.add_job_ids(104);
+
+  auto reply = g_job_scheduler->RequeueJob(request);
+  EXPECT_TRUE(reply.requeued_jobs().empty());
+  ASSERT_EQ(reply.not_requeued_jobs_size(), 4);
+  EXPECT_EQ(reply.not_requeued_jobs().at(101),
+            "Container jobs cannot be requeued");
+  EXPECT_EQ(reply.not_requeued_jobs().at(102),
+            "Container jobs cannot be requeued");
+  EXPECT_EQ(reply.not_requeued_jobs().at(103),
+            "Interactive jobs cannot be requeued");
+  EXPECT_EQ(reply.not_requeued_jobs().at(104),
+            "Only batch jobs can be requeued");
+
+  for (JobInCtld* job : {running_container, configuring_container,
+                         interactive_job, invalid_type_job}) {
+    EXPECT_FALSE(job->RequeueRequested());
+    EXPECT_FALSE(job->CancelRequested());
+    ASSERT_NE(job->PrimaryStep(), nullptr);
+  }
+  EXPECT_EQ(running_container->Status(), crane::grpc::Running);
+  EXPECT_EQ(running_container->PrimaryStep()->Status(), crane::grpc::Running);
+  EXPECT_EQ(configuring_container->Status(), crane::grpc::Configuring);
+  EXPECT_EQ(configuring_container->PrimaryStep()->Status(),
+            crane::grpc::Configuring);
 }
 }  // namespace Ctld

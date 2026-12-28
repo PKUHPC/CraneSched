@@ -127,6 +127,7 @@ Container-related options are used to create Pod jobs that support container exe
 
 When neither option is specified, the cluster's `JobRequeue` setting controls requeue eligibility.
 `--requeue` does not automatically retry ordinary nonzero exits, application crashes, timeouts, or out-of-memory failures. A requeued job keeps its job ID and starts the batch script from the beginning.
+Container jobs (`--pod`) do not support requeuing; passing `--requeue` with `--pod` or running `ccontrol requeue` on a container job is rejected.
 
 ## Usage Examples
 
