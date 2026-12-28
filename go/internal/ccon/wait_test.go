@@ -25,6 +25,7 @@ import (
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/testutil"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	"math"
 	"os"
 	"reflect"
 	"strings"
@@ -36,7 +37,7 @@ import (
 )
 
 func checkContainerStepsDone(jobId uint32) (bool, waitResult, error) {
-	done, _, result, err := checkContainerStepsDoneContext(context.Background(), jobId, false)
+	done, _, result, err := checkContainerStepsDoneContext(context.Background(), jobId, false, 0)
 	return done, result, err
 }
 
@@ -256,7 +257,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 			),
 		}, 0)
 
-		result, err := waitForContainerSteps(42, false, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
+		result, err := waitForContainerSteps(42, false, 0, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
 		if err != nil {
 			t.Fatalf("waitForContainerSteps error: %v", err)
 		}
@@ -309,7 +310,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client := installWaitTestClient(t, tc.replies, 0)
 
-			_, err := waitForContainerSteps(42, false, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
+			_, err := waitForContainerSteps(42, false, 0, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
 			var craneErr *util.CraneError
 			if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
 				t.Fatalf("err = %v, want *util.CraneError(ErrorBackend)", err)
@@ -330,7 +331,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		}, 3)
 
 		start := time.Now()
-		_, err := waitForContainerSteps(42, false, 5*time.Millisecond, 5*time.Second, 5*time.Millisecond, 150*time.Millisecond)
+		_, err := waitForContainerSteps(42, false, 0, 5*time.Millisecond, 5*time.Second, 5*time.Millisecond, 150*time.Millisecond)
 		elapsed := time.Since(start)
 
 		var craneErr *util.CraneError
@@ -353,7 +354,7 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		client := installWaitTestClient(t, nil, 1)
 
 		start := time.Now()
-		_, err := waitForContainerSteps(42, false, 5*time.Millisecond, 30*time.Millisecond, 5*time.Millisecond, 200*time.Millisecond)
+		_, err := waitForContainerSteps(42, false, 0, 5*time.Millisecond, 30*time.Millisecond, 5*time.Millisecond, 200*time.Millisecond)
 		elapsed := time.Since(start)
 
 		var craneErr *util.CraneError
@@ -393,7 +394,7 @@ func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
 			),
 		}, 0)
 
-		result, err := waitForContainerSteps(55, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
+		result, err := waitForContainerSteps(55, true, 0, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
 		if err != nil {
 			t.Fatalf("waitForContainerSteps error: %v", err)
 		}
@@ -415,7 +416,7 @@ func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
 	t.Run("fails immediately when external job was never found", func(t *testing.T) {
 		client := installWaitTestClient(t, []*protos.QueryJobsInfoReply{makeEmptyWaitJobReply()}, 0)
 
-		_, err := waitForContainerSteps(999, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
+		_, err := waitForContainerSteps(999, true, 0, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
 		var craneErr *util.CraneError
 		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend || !strings.Contains(err.Error(), "container job 999 not found") {
 			t.Fatalf("err = %v, want ErrorBackend container job 999 not found", err)
@@ -435,7 +436,7 @@ func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
 	t.Run("returns backend timeout error when observed external job stays missing during archival", func(t *testing.T) {
 		installWaitTestClient(t, missingJobReplies, 0)
 
-		_, err := waitForContainerSteps(55, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
+		_, err := waitForContainerSteps(55, true, 0, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
 		var craneErr *util.CraneError
 		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend || !strings.Contains(err.Error(), "container job 55") {
 			t.Fatalf("err = %v, want ErrorBackend mentioning container job 55", err)
@@ -446,7 +447,7 @@ func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
 		client := installWaitTestClient(t, missingJobReplies, 3)
 
 		start := time.Now()
-		_, err := waitForContainerSteps(55, true, 5*time.Millisecond, 5*time.Second, 5*time.Millisecond, 150*time.Millisecond)
+		_, err := waitForContainerSteps(55, true, 0, 5*time.Millisecond, 5*time.Second, 5*time.Millisecond, 150*time.Millisecond)
 		elapsed := time.Since(start)
 
 		var craneErr *util.CraneError
@@ -474,7 +475,7 @@ func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
 			),
 		}, 0)
 
-		result, err := waitForContainerSteps(55, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 50*time.Millisecond)
+		result, err := waitForContainerSteps(55, true, 0, 5*time.Millisecond, time.Second, 5*time.Millisecond, 50*time.Millisecond)
 		if err != nil {
 			t.Fatalf("waitForContainerSteps error: %v", err)
 		}
@@ -510,7 +511,7 @@ func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
 		)
 		client := installWaitTestClient(t, replies, 0)
 
-		result, err := waitForContainerSteps(55, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
+		result, err := waitForContainerSteps(55, true, 0, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
 		if err != nil {
 			t.Fatalf("waitForContainerSteps error: %v", err)
 		}
@@ -531,7 +532,7 @@ func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
 	t.Run("times out with backend error if stale lower requeue_count persists past archival grace", func(t *testing.T) {
 		installWaitTestClient(t, staleAttemptPrefix, 0)
 
-		_, err := waitForContainerSteps(55, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
+		_, err := waitForContainerSteps(55, true, 0, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
 		var craneErr *util.CraneError
 		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend || !strings.Contains(err.Error(), "container job 55") {
 			t.Fatalf("err = %v, want ErrorBackend mentioning container job 55", err)
@@ -545,6 +546,7 @@ func TestWaitExecutePrintsStatusesAndExitCodesAndExitsZero(t *testing.T) {
 		oldFlags := flags
 		t.Cleanup(func() { flags = oldFlags })
 		flags = &Flags{Wait: WaitFlags{Interval: minWaitIntervalSeconds}}
+		unsetEnvForTest(t, "CRANE_STEP_ID")
 		if craneJobIDEnv == "" {
 			unsetEnvForTest(t, "CRANE_JOB_ID")
 		} else {
@@ -659,6 +661,140 @@ func TestWaitExecutePrintsStatusesAndExitCodesAndExitsZero(t *testing.T) {
 		}
 		if got := strings.TrimSpace(out); got != "All container steps in job 42 have finished." {
 			t.Fatalf("output = %q, want summary line", got)
+		}
+	})
+}
+
+func TestParseWaitIntervalBounds(t *testing.T) {
+	for _, seconds := range []int{-1, 0, minWaitIntervalSeconds - 1} {
+		if _, err := parseWaitInterval(seconds); err == nil {
+			t.Fatalf("parseWaitInterval(%d) succeeded, want lower-bound error", seconds)
+		} else {
+			var craneErr *util.CraneError
+			if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorCmdArg || !strings.Contains(err.Error(), "at least") {
+				t.Fatalf("parseWaitInterval(%d) err = %v, want ErrorCmdArg mentioning at least", seconds, err)
+			}
+		}
+	}
+
+	for _, seconds := range []int{minWaitIntervalSeconds, defaultWaitIntervalSeconds} {
+		got, err := parseWaitInterval(seconds)
+		if err != nil || got != time.Duration(seconds)*time.Second {
+			t.Fatalf("parseWaitInterval(%d) = (%v, %v), want (%v, nil)", seconds, got, err, time.Duration(seconds)*time.Second)
+		}
+	}
+
+	if int64(math.MaxInt) > maxWaitIntervalSeconds {
+		maxAllowed := int(maxWaitIntervalSeconds)
+		got, err := parseWaitInterval(maxAllowed)
+		if err != nil || got <= 0 || got != time.Duration(maxAllowed)*time.Second {
+			t.Fatalf("parseWaitInterval(%d) = (%v, %v), want positive duration", maxAllowed, got, err)
+		}
+
+		for _, seconds := range []int{maxAllowed + 1, math.MaxInt} {
+			_, err := parseWaitInterval(seconds)
+			var craneErr *util.CraneError
+			if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorCmdArg || !strings.Contains(err.Error(), "at most") {
+				t.Fatalf("parseWaitInterval(%d) err = %v, want ErrorCmdArg mentioning at most", seconds, err)
+			}
+		}
+	}
+}
+
+func TestWaitRejectsSelfContainerStepAndAllowsHostBatchOrExternalWait(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "explicit current JOBID from inside container step", args: []string{"42"}},
+		{name: "no-arg wait from inside container step", args: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldFlags := flags
+			t.Cleanup(func() { flags = oldFlags })
+			flags = &Flags{Wait: WaitFlags{Interval: minWaitIntervalSeconds}}
+			t.Setenv("CRANE_JOB_ID", "42")
+			t.Setenv("CRANE_STEP_ID", "2")
+
+			client := installWaitTestClient(t, []*protos.QueryJobsInfoReply{
+				makeWaitJobReply(42,
+					makeContainerStepInfo(42, 2, protos.JobStatus_Running, 0),
+					makeContainerStepInfo(42, 3, protos.JobStatus_Running, 0),
+				),
+			}, 0)
+
+			err := waitExecute(&cobra.Command{}, tc.args)
+			var craneErr *util.CraneError
+			if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorCmdArg || !strings.Contains(err.Error(), "42.2") {
+				t.Fatalf("waitExecute(%v) err = %v, want ErrorCmdArg mentioning 42.2", tc.args, err)
+			}
+			if len(client.requests) != 1 {
+				t.Fatalf("query count = %d, want 1 (must fail immediately without self-deadlock)", len(client.requests))
+			}
+		})
+	}
+
+	t.Run("host batch script step (no ContainerMeta) continues waiting for sibling container step", func(t *testing.T) {
+		client := installWaitTestClient(t, []*protos.QueryJobsInfoReply{
+			makeWaitJobReply(42,
+				&protos.StepInfo{
+					JobId:           42,
+					StepId:          1,
+					Type:            protos.JobType_Container,
+					Status:          protos.JobStatus_Running,
+					QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+				},
+				makeContainerStepInfo(42, 2, protos.JobStatus_Running, 0),
+			),
+			makeWaitJobReply(42,
+				&protos.StepInfo{
+					JobId:           42,
+					StepId:          1,
+					Type:            protos.JobType_Container,
+					Status:          protos.JobStatus_Running,
+					QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
+				},
+				makeContainerStepInfo(42, 2, protos.JobStatus_Completed, 0),
+			),
+		}, 0)
+
+		result, err := waitForContainerSteps(42, false, 1, 5*time.Millisecond, time.Second, 5*time.Millisecond, 50*time.Millisecond)
+		if err != nil {
+			t.Fatalf("waitForContainerSteps error: %v", err)
+		}
+		if len(client.requests) != 2 {
+			t.Fatalf("query count = %d, want 2", len(client.requests))
+		}
+		want := waitResult{
+			JobId: 42,
+			Steps: []waitStepStatus{{StepId: 2, Status: "Completed", ExitCode: 0}},
+		}
+		if !reflect.DeepEqual(result, want) {
+			t.Fatalf("result = %+v, want %+v", result, want)
+		}
+	})
+
+	t.Run("external JOBID wait from inside container step is allowed even with matching step number", func(t *testing.T) {
+		oldFlags := flags
+		t.Cleanup(func() { flags = oldFlags })
+		flags = &Flags{Wait: WaitFlags{Interval: minWaitIntervalSeconds}}
+		t.Setenv("CRANE_JOB_ID", "42")
+		t.Setenv("CRANE_STEP_ID", "2")
+
+		installWaitTestClient(t, []*protos.QueryJobsInfoReply{
+			makeWaitJobReplyWithStatus(99, protos.JobStatus_Completed,
+				makeContainerStepInfo(99, 2, protos.JobStatus_Completed, 0),
+			),
+		}, 0)
+
+		out, err := testutil.CaptureStdout(t, func() error {
+			return waitExecute(&cobra.Command{}, []string{"99"})
+		})
+		if err != nil {
+			t.Fatalf("waitExecute(99) error: %v", err)
+		}
+		if !strings.Contains(out, "99.2") {
+			t.Fatalf("output = %q, want 99.2", out)
 		}
 	})
 }

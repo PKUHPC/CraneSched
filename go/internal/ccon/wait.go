@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -37,6 +38,7 @@ import (
 const (
 	defaultWaitIntervalSeconds        = 30
 	minWaitIntervalSeconds            = 10
+	maxWaitIntervalSeconds     int64  = math.MaxInt64 / int64(time.Second)
 	waitTerminationSignalBase  uint32 = 256
 	waitQueryTimeout                  = 30 * time.Second
 	waitArchiveRetryInterval          = 250 * time.Millisecond
@@ -82,6 +84,28 @@ func resolveWaitTarget(args []string) (uint32, bool, error) {
 	return targetJobId, !waitingOnCurrentJob, nil
 }
 
+func parseCurrentStepID() uint32 {
+	stepStr, ok := os.LookupEnv("CRANE_STEP_ID")
+	if !ok || stepStr == "" {
+		return 0
+	}
+	parsed, err := strconv.ParseUint(stepStr, 10, 32)
+	if err != nil || parsed == 0 {
+		return 0
+	}
+	return uint32(parsed)
+}
+
+func parseWaitInterval(seconds int) (time.Duration, error) {
+	if seconds < minWaitIntervalSeconds {
+		return 0, util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("poll interval must be at least %d seconds", minWaitIntervalSeconds))
+	}
+	if int64(seconds) > maxWaitIntervalSeconds {
+		return 0, util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("poll interval must be at most %d seconds", maxWaitIntervalSeconds))
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
 func waitExecute(cmd *cobra.Command, args []string) error {
 	jobId, waitForJobTerminal, err := resolveWaitTarget(args)
 	if err != nil {
@@ -89,19 +113,24 @@ func waitExecute(cmd *cobra.Command, args []string) error {
 	}
 
 	f := GetFlags()
-	if f.Wait.Interval < minWaitIntervalSeconds {
-		return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("poll interval must be at least %d seconds", minWaitIntervalSeconds))
+	interval, err := parseWaitInterval(f.Wait.Interval)
+	if err != nil {
+		return err
 	}
 
-	interval := time.Duration(f.Wait.Interval) * time.Second
-	result, err := waitForContainerSteps(jobId, waitForJobTerminal, interval, waitQueryTimeout, waitArchiveRetryInterval, waitArchiveGraceTimeout)
+	var callerStepId uint32
+	if !waitForJobTerminal {
+		callerStepId = parseCurrentStepID()
+	}
+
+	result, err := waitForContainerSteps(jobId, waitForJobTerminal, callerStepId, interval, waitQueryTimeout, waitArchiveRetryInterval, waitArchiveGraceTimeout)
 	if err != nil {
 		return err
 	}
 	return finishWait(f, result)
 }
 
-func waitForContainerSteps(jobId uint32, waitForJobTerminal bool, interval, queryTimeout, archiveRetry, archiveGrace time.Duration) (waitResult, error) {
+func waitForContainerSteps(jobId uint32, waitForJobTerminal bool, callerStepId uint32, interval, queryTimeout, archiveRetry, archiveGrace time.Duration) (waitResult, error) {
 	seenJob := false
 	seenRequeueCount := int32(0)
 	missingJob := false
@@ -141,7 +170,7 @@ func waitForContainerSteps(jobId uint32, waitForJobTerminal bool, interval, quer
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), deadline)
 
-		done, requeueCount, result, err := checkContainerStepsDoneContext(ctx, jobId, waitForJobTerminal)
+		done, requeueCount, result, err := checkContainerStepsDoneContext(ctx, jobId, waitForJobTerminal, callerStepId)
 		ctxErr := ctx.Err()
 		cancel()
 		if err != nil {
@@ -258,7 +287,7 @@ func finishWait(f *Flags, result waitResult) error {
 	return nil
 }
 
-func checkContainerStepsDoneContext(ctx context.Context, jobId uint32, waitForJobTerminal bool) (bool, int32, waitResult, error) {
+func checkContainerStepsDoneContext(ctx context.Context, jobId uint32, waitForJobTerminal bool, callerStepId uint32) (bool, int32, waitResult, error) {
 	job, err := getContainerJobContext(ctx, jobId)
 	if err != nil {
 		return false, 0, waitResult{}, err
@@ -274,6 +303,10 @@ func checkContainerStepsDoneContext(ctx context.Context, jobId uint32, waitForJo
 		// Skip daemon and non-container steps
 		if step.StepId == 0 || step.ContainerMeta == nil {
 			continue
+		}
+		if !waitForJobTerminal && callerStepId > 0 && step.StepId == callerStepId {
+			return false, 0, waitResult{}, util.NewCraneErr(util.ErrorCmdArg,
+				fmt.Sprintf("cannot wait on current job %d from inside container step %d.%d", jobId, jobId, callerStepId))
 		}
 		result.Steps = append(result.Steps, waitStepStatus{
 			StepId:   step.StepId,
