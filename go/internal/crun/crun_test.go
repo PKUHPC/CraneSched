@@ -603,31 +603,98 @@ func TestMainCrunPreservesNativeValidationOrder(t *testing.T) {
 	}
 }
 
+func TestLoadCrunConfigErrors(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := loadCrunConfig(filepath.Join(dir, "missing.yaml")); err == nil {
+		t.Error("loadCrunConfig(missing.yaml) = nil, want error")
+	}
+	badPath := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(badPath, []byte(":\n\t[broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadCrunConfig(badPath); err == nil {
+		t.Error("loadCrunConfig(bad.yaml) = nil, want error")
+	}
+}
+
 func TestHandleTaskExitStatusSlurmAggregation(t *testing.T) {
-	run := func(slurmMode bool, events ...*protos.StreamCrunReply_TaskExitStatusReply) util.ExitCode {
-		m := &StateMachineOfCrun{exec: ExecutionSettings{SlurmExitAggregation: slurmMode}}
-		for _, ev := range events {
+	for _, tc := range []struct {
+		name      string
+		slurmMode bool
+		events    []*protos.StreamCrunReply_TaskExitStatusReply
+		want      util.ExitCode
+	}{
+		{
+			name:      "Slurm ordinary 17->3",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 17},
+				{TaskId: 1, ExitCode: 3},
+			},
+			want: 17,
+		},
+		{
+			name:      "Slurm ordinary 3->17",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 3},
+				{TaskId: 1, ExitCode: 17},
+			},
+			want: 17,
+		},
+		{
+			name:      "Slurm ordinary 200->raw sig 9",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 200},
+				{TaskId: 1, ExitCode: 9, Signaled: true},
+			},
+			want: 137,
+		},
+		{
+			name:      "Slurm sig 137->ordinary 200",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 137, Signaled: true},
+				{TaskId: 1, ExitCode: 200},
+			},
+			want: 137,
+		},
+		{
+			name:      "Slurm sig 143->sig 137",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 143, Signaled: true},
+				{TaskId: 1, ExitCode: 137, Signaled: true},
+			},
+			want: 143,
+		},
+		{
+			name:      "Slurm sig 9->sig 15",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 9, Signaled: true},
+				{TaskId: 1, ExitCode: 15, Signaled: true},
+			},
+			want: 143,
+		},
+		{
+			name:      "native crun 17->3 preserves last nonzero",
+			slurmMode: false,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 17},
+				{TaskId: 1, ExitCode: 3},
+			},
+			want: 3,
+		},
+	} {
+		m := &StateMachineOfCrun{exec: ExecutionSettings{SlurmExitAggregation: tc.slurmMode}}
+		for _, ev := range tc.events {
 			m.handleTaskExitStatus(ev)
 		}
-		return m.taskExitCode
-	}
-	if got := run(true,
-		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 0, ExitCode: 17},
-		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 1, ExitCode: 3},
-	); got != 17 {
-		t.Errorf("Slurm ordinary 17->3 = %d, want 17", got)
-	}
-	if got := run(true,
-		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 0, ExitCode: 200},
-		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 1, ExitCode: 9, Signaled: true},
-	); got != 137 {
-		t.Errorf("Slurm ordinary 200->sig 9 = %d, want 137", got)
-	}
-	if got := run(false,
-		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 0, ExitCode: 17},
-		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 1, ExitCode: 3},
-	); got != 3 {
-		t.Errorf("native crun 17->3 = %d, want 3", got)
+		if m.taskExitCode != tc.want {
+			t.Errorf("%s = %d, want %d", tc.name, m.taskExitCode, tc.want)
+		}
 	}
 }
 

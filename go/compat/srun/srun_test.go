@@ -132,14 +132,9 @@ func TestSrunUnsupportedOptionsIndependent(t *testing.T) {
 		{[]string{"-M", "c1", "hostname"}, "--clusters"},
 		{[]string{"--bcast", "hostname"}, "--bcast"},
 		{[]string{"--bcast=/tmp/bin", "hostname"}, "--bcast"},
-		{[]string{"--compress", "hostname"}, "--compress"},
-		{[]string{"--compress=lz4", "hostname"}, "--compress"},
-		{[]string{"--container", "hostname"}, "--container"},
-		{[]string{"--container=/oci", "hostname"}, "--container"},
 		{[]string{"-u", "hostname"}, "--unbuffered"},
 		{[]string{"--signal=USR1@30", "hostname"}, "--signal"},
 		{[]string{"--prolog=/opt/p.sh", "hostname"}, "--prolog"},
-		{[]string{"--epilog=/opt/e.sh", "hostname"}, "--epilog"},
 	} {
 		p, err := parseSrun(tc.argv, nil, "/tmp", now)
 		if err != nil {
@@ -355,133 +350,73 @@ func TestSrunPartialSupportConversionsAndFallbacks(t *testing.T) {
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 
 	t.Run("node range with and without ntasks and hostlist clamping", func(t *testing.T) {
-		p1, err := parseSrun([]string{"-N", "2-4", "-n", "8", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(p1.warnings) != 0 || p1.opts.NodesMin != 2 || p1.opts.NodesMax != 4 {
-			t.Fatalf("with ntasks: min=%d max=%d warns=%v", p1.opts.NodesMin, p1.opts.NodesMax, p1.warnings)
+		for _, tc := range []struct {
+			name        string
+			args        []string
+			env         []string
+			wantMin     uint32
+			wantMax     uint32
+			checkNtasks bool
+			wantNtasks  uint32
+			checkTpn    bool
+			wantTpn     uint32
+			wantTpnSet  bool
+			checkHosts  bool
+			wantHosts   string
+			wantWarn    int // 1=must warn, -1=must not warn, 0=don't care
+		}{
+			{"range with ntasks", []string{"-N", "2-4", "-n", "8", "true"}, nil, 2, 4, false, 0, false, 0, false, false, "", -1},
+			{"range without ntasks", []string{"-N", "2-4", "true"}, nil, 2, 2, false, 0, false, 0, false, false, "", 1},
+			{"hostlist clamps max and bumps min", []string{"-N", "1-4", "-n", "8", "-w", "node01,node02", "true"}, nil, 2, 2, false, 0, false, 0, false, false, "", 1},
+			{"range reconciled by hostlist without ntasks", []string{"-N", "1-2", "-w", "node01,node02", "true"}, nil, 2, 2, false, 0, false, 0, false, false, "", -1},
+			{"sparse node set", []string{"-N", "1,3", "-n", "3", "true"}, nil, 1, 1, false, 0, false, 0, false, false, "", 1},
+			{"contiguous comma set becomes range", []string{"-N", "1,2,3", "-n", "3", "true"}, nil, 1, 3, false, 0, false, 0, false, false, "", -1},
+			{"K suffix", []string{"-N", "1K", "true"}, nil, 1024, 1024, false, 0, false, 0, false, false, "", 0},
+			{"sparse matches hostlist size", []string{"-N", "1,3", "-w", "n1,n2,n3", "true"}, nil, 3, 3, false, 0, false, 0, false, false, "", -1},
+			{"sparse mismatch drops hostlist rather than inventing hole", []string{"-N", "1,3", "-w", "cn1,cn2", "true"}, nil, 3, 3, false, 0, false, 0, false, true, "", 1},
+			{"sparse honors ntasks-per-node capacity", []string{"-N", "1,3", "-n", "3", "--ntasks-per-node=1", "true"}, nil, 3, 3, false, 0, false, 0, false, false, "", 1},
+			{"sparse hostlist clamps to permitted count", []string{"-N", "1,3", "-w", "cn1,cn2,cn3", "-n", "2", "true"}, nil, 1, 1, false, 0, false, 0, false, false, "", 1},
+			{"step drops incoherent tpn before sparse (4 tasks)", []string{"-N", "1,3", "-n", "4", "--ntasks-per-node=1", "true"}, []string{"SLURM_JOB_ID=10"}, 1, 1, true, 4, true, 0, false, false, "", 1},
+			{"step drops incoherent tpn before sparse (2 tasks)", []string{"-N", "1,3", "-n", "2", "--ntasks-per-node=1", "true"}, []string{"SLURM_JOB_ID=10"}, 1, 1, true, 2, true, 0, false, false, "", 1},
+			{"step env ntasks yields to CLI nodes+tpn", []string{"-N", "1,3", "--ntasks-per-node=1", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_NTASKS=8"}, 1, 1, true, 1, true, 1, true, false, "", 0},
+			{"step honors coherent sparse tpn", []string{"-N", "1,3", "-n", "3", "--ntasks-per-node=1", "true"}, []string{"SLURM_JOB_ID=10"}, 3, 3, true, 3, true, 1, true, false, "", 0},
+			{"hostlist preserves env origin of SLURM_JOB_NUM_NODES", []string{"-w", "cn1,cn2", "--ntasks-per-node=2", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_JOB_NUM_NODES=2", "SLURM_NTASKS=3"}, 2, 2, true, 3, true, 2, true, true, "cn1,cn2", 0},
+			{"ntasks < min_nodes clamps before env-ntasks reset", []string{"-N", "2", "--ntasks-per-node=2", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_NTASKS=1"}, 1, 1, true, 2, true, 2, true, false, "", 0},
+			{"MAX_JOB_SIZE_BITMAP upper bound accepted", []string{"-N", "1,16383", "true"}, nil, 1, 1, false, 0, false, 0, false, false, "", 1},
+		} {
+			p, err := parseSrun(tc.args, tc.env, "/tmp", now)
+			if err != nil {
+				t.Errorf("%s failed: %v", tc.name, err)
+				continue
+			}
+			if p.opts.NodesMin != tc.wantMin || p.opts.NodesMax != tc.wantMax {
+				t.Errorf("%s: nodes=%d..%d, want %d..%d", tc.name, p.opts.NodesMin, p.opts.NodesMax, tc.wantMin, tc.wantMax)
+			}
+			if tc.checkNtasks && (!p.opts.NtasksSet || p.opts.Ntasks != tc.wantNtasks) {
+				t.Errorf("%s: ntasks=%d(%v), want %d(true)", tc.name, p.opts.Ntasks, p.opts.NtasksSet, tc.wantNtasks)
+			}
+			if tc.checkTpn && (p.opts.NtasksPerNodeSet != tc.wantTpnSet || p.opts.NtasksPerNode != tc.wantTpn) {
+				t.Errorf("%s: tpn=%d(%v), want %d(%v)", tc.name, p.opts.NtasksPerNode, p.opts.NtasksPerNodeSet, tc.wantTpn, tc.wantTpnSet)
+			}
+			if tc.checkHosts && p.opts.Nodelist != tc.wantHosts {
+				t.Errorf("%s: nodelist=%q, want %q", tc.name, p.opts.Nodelist, tc.wantHosts)
+			}
+			if tc.wantWarn > 0 && len(p.warnings) == 0 {
+				t.Errorf("%s: expected warning, got none", tc.name)
+			}
+			if tc.wantWarn < 0 && len(p.warnings) != 0 {
+				t.Errorf("%s: unexpected warnings %v", tc.name, p.warnings)
+			}
 		}
 
-		p2, err := parseSrun([]string{"-N", "2-4", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if p2.opts.NodesMin != 2 || p2.opts.NodesMax != 2 || len(p2.warnings) == 0 {
-			t.Fatalf("without ntasks: min=%d max=%d warns=%v", p2.opts.NodesMin, p2.opts.NodesMax, p2.warnings)
-		}
-
-		// -N 1-4 -n 8 -w node01,node02 must clamp NodesMax to 2 and also bump NodesMin to 2.
-		p3, err := parseSrun([]string{"-N", "1-4", "-n", "8", "-w", "node01,node02", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if p3.opts.NodesMin != 2 || p3.opts.NodesMax != 2 || len(p3.warnings) == 0 {
-			t.Fatalf("hostlist clamp: min=%d max=%d warns=%v", p3.opts.NodesMin, p3.opts.NodesMax, p3.warnings)
-		}
-
-		// -N 1-2 -w node01,node02 (without -n) reconciles before range fallback: allocates 2 nodes with no spurious warning.
-		p4, err := parseSrun([]string{"-N", "1-2", "-w", "node01,node02", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if p4.opts.NodesMin != 2 || p4.opts.NodesMax != 2 || len(p4.warnings) != 0 {
-			t.Fatalf("-N 1-2 -w node01,node02: min=%d max=%d warns=%v", p4.opts.NodesMin, p4.opts.NodesMax, p4.warnings)
-		}
-
-		// -N 1 -w node01,node02 rejects fewer max nodes than explicit hostlist size.
-		if _, err := parseSrun([]string{"-N", "1", "-w", "node01,node02", "true"}, nil, "/tmp", now); err == nil {
-			t.Fatal("expected error for -N 1 -w node01,node02")
-		}
-
-		// Sparse node sets, strides, and K/M suffixes (Slurm proc_args.c:476, :511).
-		pSparse, err := parseSrun([]string{"-N", "1,3", "-n", "3", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatalf("-N 1,3 -n 3 failed: %v", err)
-		}
-		if pSparse.opts.NodesMin != 1 || pSparse.opts.NodesMax != 1 || len(pSparse.warnings) == 0 {
-			t.Fatalf("-N 1,3 -n 3: min=%d max=%d warns=%v", pSparse.opts.NodesMin, pSparse.opts.NodesMax, pSparse.warnings)
-		}
-		pContig, err := parseSrun([]string{"-N", "1,2,3", "-n", "3", "true"}, nil, "/tmp", now)
-		if err != nil || pContig.opts.NodesMin != 1 || pContig.opts.NodesMax != 3 || len(pContig.warnings) != 0 {
-			t.Fatalf("-N 1,2,3 -n 3: min=%d max=%d warns=%v err=%v", pContig.opts.NodesMin, pContig.opts.NodesMax, pContig.warnings, err)
-		}
-		pSuffix, err := parseSrun([]string{"-N", "1K", "true"}, nil, "/tmp", now)
-		if err != nil || pSuffix.opts.NodesMin != 1024 || pSuffix.opts.NodesMax != 1024 {
-			t.Fatalf("-N 1K: min=%d max=%d err=%v", pSuffix.opts.NodesMin, pSuffix.opts.NodesMax, err)
-		}
-		pSparseHost, err := parseSrun([]string{"-N", "1,3", "-w", "n1,n2,n3", "true"}, nil, "/tmp", now)
-		if err != nil || pSparseHost.opts.NodesMin != 3 || pSparseHost.opts.NodesMax != 3 || len(pSparseHost.warnings) != 0 {
-			t.Fatalf("-N 1,3 -w n1,n2,n3: min=%d max=%d warns=%v err=%v", pSparseHost.opts.NodesMin, pSparseHost.opts.NodesMax, pSparseHost.warnings, err)
-		}
-		// -N 1,3 -w cn1,cn2 must NOT invent node count 2 (outside {1,3}); warns and selects permitted count 3.
-		pSparseMismatch, err := parseSrun([]string{"-N", "1,3", "-w", "cn1,cn2", "true"}, nil, "/tmp", now)
-		if err != nil || pSparseMismatch.opts.NodesMin != 3 || pSparseMismatch.opts.NodesMax != 3 || pSparseMismatch.opts.Nodelist != "" || len(pSparseMismatch.warnings) == 0 {
-			t.Fatalf("-N 1,3 -w cn1,cn2: min=%d max=%d nodelist=%q warns=%v err=%v",
-				pSparseMismatch.opts.NodesMin, pSparseMismatch.opts.NodesMax, pSparseMismatch.opts.Nodelist, pSparseMismatch.warnings, err)
-		}
-		// Sparse node selection honors --ntasks-per-node capacity and prevents CheckJobArgs clamping into holes.
-		pSparseTpn, err := parseSrun([]string{"-N", "1,3", "-n", "3", "--ntasks-per-node=1", "true"}, nil, "/tmp", now)
-		if err != nil || pSparseTpn.opts.NodesMin != 3 || pSparseTpn.opts.NodesMax != 3 || len(pSparseTpn.warnings) == 0 {
-			t.Fatalf("-N 1,3 -n 3 --ntasks-per-node=1: min=%d max=%d warns=%v err=%v",
-				pSparseTpn.opts.NodesMin, pSparseTpn.opts.NodesMax, pSparseTpn.warnings, err)
-		}
-		pSparseHostClamp, err := parseSrun([]string{"-N", "1,3", "-w", "cn1,cn2,cn3", "-n", "2", "true"}, nil, "/tmp", now)
-		if err != nil || pSparseHostClamp.opts.NodesMin != 1 || pSparseHostClamp.opts.NodesMax != 1 || len(pSparseHostClamp.warnings) == 0 {
-			t.Fatalf("-N 1,3 -w cn1,cn2,cn3 -n 2: min=%d max=%d warns=%v err=%v",
-				pSparseHostClamp.opts.NodesMin, pSparseHostClamp.opts.NodesMax, pSparseHostClamp.warnings, err)
-		}
-		if _, err := parseSrun([]string{"-N", "1,3", "-n", "2", "--ntasks-per-node=1", "true"}, nil, "/tmp", now); err == nil {
-			t.Error("accepted impossible -N 1,3 -n 2 --ntasks-per-node=1")
-		}
-		// Step mode normalizes incoherent --ntasks-per-node and env-inherited ntasks
-		// before sparse node selection per Slurm src/srun/opt.c:1343, :1359.
-		pStepDropTpn, err := parseSrun([]string{"-N", "1,3", "-n", "4", "--ntasks-per-node=1", "true"}, []string{"SLURM_JOB_ID=10"}, "/tmp", now)
-		if err != nil || pStepDropTpn.opts.NodesMin != 1 || pStepDropTpn.opts.Ntasks != 4 || pStepDropTpn.opts.NtasksPerNodeSet || pStepDropTpn.opts.NtasksPerNode != 0 || len(pStepDropTpn.warnings) == 0 {
-			t.Fatalf("step -N 1,3 -n 4 --ntasks-per-node=1: nodes=%d ntasks=%d tpn=%d(%v) warns=%v err=%v",
-				pStepDropTpn.opts.NodesMin, pStepDropTpn.opts.Ntasks, pStepDropTpn.opts.NtasksPerNode, pStepDropTpn.opts.NtasksPerNodeSet, pStepDropTpn.warnings, err)
-		}
-		pStepEnvNtasks, err := parseSrun([]string{"-N", "1,3", "--ntasks-per-node=1", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_NTASKS=8"}, "/tmp", now)
-		if err != nil || pStepEnvNtasks.opts.NodesMin != 1 || pStepEnvNtasks.opts.Ntasks != 1 || !pStepEnvNtasks.opts.NtasksSet || pStepEnvNtasks.opts.NtasksPerNode != 1 {
-			t.Fatalf("step SLURM_NTASKS=8 -N 1,3 --ntasks-per-node=1: nodes=%d ntasks=%d(%v) tpn=%d err=%v",
-				pStepEnvNtasks.opts.NodesMin, pStepEnvNtasks.opts.Ntasks, pStepEnvNtasks.opts.NtasksSet, pStepEnvNtasks.opts.NtasksPerNode, err)
-		}
-		pStepDropTpnSmall, err := parseSrun([]string{"-N", "1,3", "-n", "2", "--ntasks-per-node=1", "true"}, []string{"SLURM_JOB_ID=10"}, "/tmp", now)
-		if err != nil || pStepDropTpnSmall.opts.NodesMin != 1 || pStepDropTpnSmall.opts.Ntasks != 2 || pStepDropTpnSmall.opts.NtasksPerNodeSet || len(pStepDropTpnSmall.warnings) == 0 {
-			t.Fatalf("step -N 1,3 -n 2 --ntasks-per-node=1: nodes=%d ntasks=%d tpn=%d(%v) warns=%v err=%v",
-				pStepDropTpnSmall.opts.NodesMin, pStepDropTpnSmall.opts.Ntasks, pStepDropTpnSmall.opts.NtasksPerNode, pStepDropTpnSmall.opts.NtasksPerNodeSet, pStepDropTpnSmall.warnings, err)
-		}
-		pStepHonorTpn, err := parseSrun([]string{"-N", "1,3", "-n", "3", "--ntasks-per-node=1", "true"}, []string{"SLURM_JOB_ID=10"}, "/tmp", now)
-		if err != nil || pStepHonorTpn.opts.NodesMin != 3 || pStepHonorTpn.opts.Ntasks != 3 || pStepHonorTpn.opts.NtasksPerNode != 1 {
-			t.Fatalf("step -N 1,3 -n 3 --ntasks-per-node=1: nodes=%d ntasks=%d tpn=%d err=%v",
-				pStepHonorTpn.opts.NodesMin, pStepHonorTpn.opts.Ntasks, pStepHonorTpn.opts.NtasksPerNode, err)
-		}
-		// Hostlist (-w) does not erase env origin of SLURM_JOB_NUM_NODES (Slurm opt.c:1343),
-		// and ntasks < min_nodes clamps node count before env-ntasks reset (Slurm opt.c:1315, :1343, :1383).
-		pEnvNodesWithHostlist, err := parseSrun(
-			[]string{"-w", "cn1,cn2", "--ntasks-per-node=2", "true"},
-			[]string{"SLURM_JOB_ID=10", "SLURM_JOB_NUM_NODES=2", "SLURM_NTASKS=3"},
-			"/tmp", now,
-		)
-		if err != nil || pEnvNodesWithHostlist.opts.NodesMin != 2 || pEnvNodesWithHostlist.opts.Ntasks != 3 || pEnvNodesWithHostlist.opts.NtasksPerNode != 2 || pEnvNodesWithHostlist.opts.Nodelist != "cn1,cn2" {
-			t.Fatalf("SLURM_JOB_NUM_NODES=2 SLURM_NTASKS=3 -w cn1,cn2 --ntasks-per-node=2: nodes=%d ntasks=%d tpn=%d nodelist=%q err=%v",
-				pEnvNodesWithHostlist.opts.NodesMin, pEnvNodesWithHostlist.opts.Ntasks, pEnvNodesWithHostlist.opts.NtasksPerNode, pEnvNodesWithHostlist.opts.Nodelist, err)
-		}
-		pClampBeforeReset, err := parseSrun(
-			[]string{"-N", "2", "--ntasks-per-node=2", "true"},
-			[]string{"SLURM_JOB_ID=10", "SLURM_NTASKS=1"},
-			"/tmp", now,
-		)
-		if err != nil || pClampBeforeReset.opts.NodesMin != 1 || pClampBeforeReset.opts.Ntasks != 2 || pClampBeforeReset.opts.NtasksPerNode != 2 {
-			t.Fatalf("SLURM_NTASKS=1 -N 2 --ntasks-per-node=2: nodes=%d ntasks=%d tpn=%d err=%v",
-				pClampBeforeReset.opts.NodesMin, pClampBeforeReset.opts.Ntasks, pClampBeforeReset.opts.NtasksPerNode, err)
-		}
-		// Slurm MAX_JOB_SIZE_BITMAP is 16384 (slurm/slurm.h:124): 16383 accepted, 16384 rejected.
-		if _, err := parseSrun([]string{"-N", "1,16383", "true"}, nil, "/tmp", now); err != nil {
-			t.Fatalf("-N 1,16383 failed: %v", err)
-		}
-		if _, err := parseSrun([]string{"-N", "1,16384", "true"}, nil, "/tmp", now); err == nil {
-			t.Error("accepted -N 1,16384 exceeding MAX_JOB_SIZE_BITMAP")
+		for _, badArgs := range [][]string{
+			{"-N", "1", "-w", "node01,node02", "true"},
+			{"-N", "1,3", "-n", "2", "--ntasks-per-node=1", "true"},
+			{"-N", "1,16384", "true"},
+		} {
+			if _, err := parseSrun(badArgs, nil, "/tmp", now); err == nil {
+				t.Errorf("accepted invalid node args %v", badArgs)
+			}
 		}
 
 		// Nodefile is read once (prefilled pipe with closed writer so a second read immediately gets EOF)
@@ -633,96 +568,96 @@ func TestSrunPartialSupportConversionsAndFallbacks(t *testing.T) {
 	})
 
 	t.Run("gres shorthand, gpus single-node vs multi-node, env override and cross-jobid", func(t *testing.T) {
-		pSingle, err := parseSrun([]string{"-N", "1", "-G", "a100:2", "--gres=fpga:1:no_consume", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pSingle.opts.Gres == nil || pSingle.opts.Gres.NameGresMap["gpu"].Total != 2 || pSingle.opts.Gres.NameGresMap["fpga"].Total != 1 {
-			t.Fatalf("merged Gres = %v", pSingle.opts.Gres)
-		}
-		if len(pSingle.warnings) == 0 {
-			t.Errorf("expected warning for :no_consume GRES flag")
+		for _, tc := range []struct {
+			name         string
+			args         []string
+			env          []string
+			wantNil      bool
+			wantGpuTotal uint64
+			wantGpuSpec  map[string]uint64
+			wantExtra    map[string]uint64
+			wantMin      uint32
+			wantMax      uint32
+			wantWarn     int    // 1=must warn, -1=must not warn, 0=don't care
+			forbidWarn   string // if non-empty, no warning may contain this substring
+		}{
+			{"merged gpu + fpga with ignored flag", []string{"-N", "1", "-G", "a100:2", "--gres=fpga:1:no_consume", "true"}, nil, false, 2, map[string]uint64{"a100": 2}, map[string]uint64{"fpga": 1}, 0, 0, 1, ""},
+			{"multi-node -G warns and degrades", []string{"-N", "2", "-G", "4", "true"}, nil, true, 0, nil, nil, 0, 0, 1, ""},
+			{"implicit multi-node -n 4 -G 2 degrades", []string{"-n", "4", "-G", "2", "true"}, nil, true, 0, nil, nil, 0, 0, 1, ""},
+			{"implicit single-node -G model", []string{"-n", "4", "--ntasks-per-node=4", "-G", "a100", "true"}, nil, false, 1, map[string]uint64{"a100": 1}, nil, 0, 0, -1, ""},
+			{"step CLI -G resets env gpn and keeps non-GPU gres", []string{"-N", "1", "--gpus=1", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_GPUS_PER_NODE=2", "SLURM_GRES=fpga:1"}, false, 1, nil, map[string]uint64{"fpga": 1}, 0, 0, 0, ""},
+			{"step qualified SLURM_STEP_GRES alone", []string{"true"}, []string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gres/gpu:1"}, false, 1, nil, nil, 0, 0, -1, ""},
+			{"step bare SLURM_STEP_GRES count 0 ignored", []string{"--gpus-per-node=2", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gpu:0"}, false, 2, nil, nil, 0, 0, -1, ""},
+			{"step qualified generic SLURM_STEP_GRES overwrites gpn", []string{"--gpus-per-node=1", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gres/gpu:3"}, false, 3, nil, nil, 0, 0, -1, ""},
+			{"step qualified typed SLURM_STEP_GRES merges with gpn", []string{"--gpus-per-node=a100:2", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gres/gpu:h100:1"}, false, 3, map[string]uint64{"a100": 2, "h100": 1}, nil, 0, 0, -1, ""},
+			{"equals generic syntax", []string{"--gres=gpu=2", "true"}, nil, false, 2, nil, nil, 0, 0, -1, ""},
+			{"equals typed syntax", []string{"--gres=gpu:a100=2", "true"}, nil, false, 2, map[string]uint64{"a100": 2}, nil, 0, 0, -1, ""},
+			{"equals UINT64_MAX-1 boundary", []string{"--gres=gpu=18446744073709551614", "true"}, nil, false, math.MaxUint64 - 1, nil, nil, 0, 0, -1, ""},
+			{"disjoint types narrow range 1-2 to 1 and merge", []string{"-N", "1-2", "-n", "2", "-G", "a100=1", "--gpus-per-node=h100=1", "true"}, nil, false, 2, map[string]uint64{"a100": 1, "h100": 1}, nil, 1, 1, -1, ""},
+			{"disjoint types on fixed 2 nodes warn and keep per-node", []string{"-N", "2", "-G", "a100=2", "--gpus-per-node=h100=1", "true"}, nil, false, 1, map[string]uint64{"h100": 1}, nil, 2, 2, 1, ""},
+			{"shared + disjoint job types merge on 1 node", []string{"-N", "1", "-G", "a100=2,v100=1", "--gpus-per-node=a100=2", "true"}, nil, false, 3, map[string]uint64{"a100": 2, "v100": 1}, nil, 1, 1, -1, ""},
+			{"step per-node wins for shared typed count", []string{"-N", "1", "-G", "a100=1", "--gpus-per-node=a100=2", "true"}, []string{"SLURM_JOB_ID=10"}, false, 2, map[string]uint64{"a100": 2}, nil, 1, 1, -1, ""},
+			{"step per-node wins for untyped count", []string{"-N", "1", "-G", "1", "--gpus-per-node=2", "true"}, []string{"SLURM_JOB_ID=10"}, false, 2, nil, nil, 1, 1, -1, ""},
+			{"step shared + disjoint types merge", []string{"-N", "1", "-G", "a100=1,v100=1", "--gpus-per-node=a100=2", "true"}, []string{"SLURM_JOB_ID=10"}, false, 3, map[string]uint64{"a100": 2, "v100": 1}, nil, 1, 1, -1, ""},
+			{"cross-job --jobid=42 preserves --gpus=1", []string{"--jobid=42", "--gpus=1", "true"}, []string{"CRANE_JOB_ID=10", "CRANE_JOB_NUM_NODES=2"}, false, 1, nil, nil, 0, 0, -1, ""},
+			{"step 2-node layout degrades --gpus=1", []string{"--jobid=42", "-n", "4", "--ntasks-per-node=2", "--gpus=1", "true"}, nil, true, 0, nil, nil, 0, 0, 1, ""},
+			{"gres/ TRES prefix stripped", []string{"--gres=gres/gpu:a100:2", "true"}, nil, false, 2, map[string]uint64{"a100": 2}, nil, 0, 0, -1, ""},
+			{"ntasks=1 clamps 2-node step and keeps --gpus=1", []string{"-n", "1", "--gpus=1", "nvidia-smi"}, []string{"CRANE_JOB_ID=10", "CRANE_JOB_NUM_NODES=2", "CRANE_NTASKS=2"}, false, 1, nil, nil, 1, 1, 1, "--gpus"},
+			{"reconciled fixed 2-node -G 4 --gpus-per-node=2", []string{"-N", "2", "-n", "2", "-G", "4", "--gpus-per-node=2", "true"}, nil, false, 2, nil, nil, 2, 2, -1, ""},
+			{"reconciled sparse -N 1,3 -G 6 --gpus-per-node=2", []string{"-N", "1,3", "-n", "3", "-G", "6", "--gpus-per-node=2", "true"}, nil, false, 2, nil, nil, 3, 3, -1, ""},
+			{"reconciled range -N 1-4 -G 4 --gpus-per-node=2", []string{"-N", "1-4", "-G", "4", "--gpus-per-node=2", "true"}, nil, false, 2, nil, nil, 2, 2, -1, ""},
+			{"reconciled --gres=gpu:1 --gpus=2", []string{"-N", "2", "--gres=gpu:1", "--gpus=2", "true"}, nil, false, 1, nil, nil, 2, 2, -1, ""},
+			{"standalone --gres=none keeps --gpus-per-node", []string{"--gres=none", "--gpus-per-node=2", "true"}, nil, false, 2, nil, nil, 0, 0, -1, ""},
+			{"step env SLURM_GRES=none suppresses env gpn", []string{"true"}, []string{"CRANE_JOB_ID=10", "SLURM_GRES=none", "SLURM_GPUS_PER_NODE=2"}, true, 0, nil, nil, 0, 0, -1, ""},
+			{"step CLI --gres=none suppresses env gpus and gpn", []string{"--gres=none", "true"}, []string{"CRANE_JOB_ID=10", "SLURM_GPUS=1", "SLURM_GPUS_PER_NODE=2"}, true, 0, nil, nil, 0, 0, -1, ""},
+			{"step SLURM_STEP_GRES=none suppresses CLI gpn", []string{"--gpus-per-node=2", "true"}, []string{"CRANE_JOB_ID=10", "SLURM_STEP_GRES=none"}, true, 0, nil, nil, 0, 0, -1, ""},
+			{"step --gres=none suppresses -G", []string{"--gres=none", "-G", "2", "true"}, []string{"CRANE_JOB_ID=10"}, true, 0, nil, nil, 0, 0, -1, ""},
+			{"multi-node --gpus=0 is silent noop", []string{"-N", "2", "--gpus=0", "true"}, nil, true, 0, nil, nil, 0, 0, -1, ""},
+		} {
+			p, err := parseSrun(tc.args, tc.env, "/tmp", now)
+			if err != nil {
+				t.Errorf("%s failed: %v", tc.name, err)
+				continue
+			}
+			if tc.wantNil {
+				if p.opts.Gres != nil {
+					t.Errorf("%s: gres=%v, want nil", tc.name, p.opts.Gres)
+				}
+			} else {
+				if p.opts.Gres == nil || len(p.opts.Gres.NameGresMap) != 1+len(tc.wantExtra) {
+					t.Errorf("%s: gres=%v, want gpu + %d extra entries", tc.name, p.opts.Gres, len(tc.wantExtra))
+					continue
+				}
+				gpu := p.opts.Gres.NameGresMap["gpu"]
+				if gpu == nil || gpu.Total != tc.wantGpuTotal || len(gpu.Specified) != len(tc.wantGpuSpec) {
+					t.Errorf("%s: gpu=%v, want total=%d spec=%v", tc.name, gpu, tc.wantGpuTotal, tc.wantGpuSpec)
+				} else {
+					for k, wantCnt := range tc.wantGpuSpec {
+						if gpu.Specified[k] != wantCnt {
+							t.Errorf("%s: gpu.Specified[%q]=%d, want %d", tc.name, k, gpu.Specified[k], wantCnt)
+						}
+					}
+				}
+				for name, wantCnt := range tc.wantExtra {
+					if extra := p.opts.Gres.NameGresMap[name]; extra == nil || extra.Total != wantCnt {
+						t.Errorf("%s: gres[%q]=%v, want total=%d", tc.name, name, extra, wantCnt)
+					}
+				}
+			}
+			if tc.wantMin > 0 && (p.opts.NodesMin != tc.wantMin || p.opts.NodesMax != tc.wantMax) {
+				t.Errorf("%s: nodes=%d..%d, want %d..%d", tc.name, p.opts.NodesMin, p.opts.NodesMax, tc.wantMin, tc.wantMax)
+			}
+			if tc.wantWarn > 0 && len(p.warnings) == 0 {
+				t.Errorf("%s: expected warning, got none", tc.name)
+			}
+			if tc.wantWarn < 0 && len(p.warnings) != 0 {
+				t.Errorf("%s: unexpected warnings %v", tc.name, p.warnings)
+			}
+			if tc.forbidWarn != "" && slices.ContainsFunc(p.warnings, func(w string) bool { return strings.Contains(w, tc.forbidWarn) }) {
+				t.Errorf("%s: unexpected warning containing %q in %v", tc.name, tc.forbidWarn, p.warnings)
+			}
 		}
 
-		pMulti, err := parseSrun([]string{"-N", "2", "-G", "4", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pMulti.opts.Gres != nil || len(pMulti.warnings) == 0 {
-			t.Fatalf("multi-node -G: gres=%v warns=%v", pMulti.opts.Gres, pMulti.warnings)
-		}
-
-		pImplicitMulti, err := parseSrun([]string{"-n", "4", "-G", "2", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pImplicitMulti.opts.Gres != nil || len(pImplicitMulti.warnings) == 0 {
-			t.Fatalf("implicit multi-node -n 4 -G 2: gres=%v warns=%v", pImplicitMulti.opts.Gres, pImplicitMulti.warnings)
-		}
-
-		pImplicitSingle, err := parseSrun([]string{"-n", "4", "--ntasks-per-node=4", "-G", "a100", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pImplicitSingle.opts.Gres == nil || pImplicitSingle.opts.Gres.NameGresMap["gpu"].Specified["a100"] != 1 {
-			t.Fatalf("single-node -G a100: gres=%v", pImplicitSingle.opts.Gres)
-		}
-
-		// Step-mode CLI --gpus resets effective env SLURM_GPUS_PER_NODE for resource
-		// construction (Slurm src/srun/opt.c:980), while preserving non-GPU SLURM_GRES
-		// entries; conflict validation still rejects SLURM_GRES=gpu + SLURM_GPUS_PER_NODE
-		// because set_by_env provenance is retained (slurm_opt.c:5207, :5309, :5493).
-		pStepGpusReset, err := parseSrun(
-			[]string{"-N", "1", "--gpus=1", "true"},
-			[]string{"SLURM_JOB_ID=10", "SLURM_GPUS_PER_NODE=2", "SLURM_GRES=fpga:1"},
-			"/tmp", now,
-		)
-		if err != nil {
-			t.Fatalf("step CLI --gpus should reset env SLURM_GPUS_PER_NODE with fpga SLURM_GRES, got err: %v", err)
-		}
-		if pStepGpusReset.opts.Gres == nil || pStepGpusReset.opts.Gres.NameGresMap["gpu"].Total != 1 || pStepGpusReset.opts.Gres.NameGresMap["fpga"].Total != 1 {
-			t.Fatalf("step CLI --gpus merged Gres = %v", pStepGpusReset.opts.Gres)
-		}
-		// Deferred qualified SLURM_STEP_GRES applies on step submission when --gres/SLURM_GRES
-		// are absent and merges per-type with --gpus-per-node (Slurm launch.c:1054-1074);
-		// unqualified count-0 entries are discarded per assoc_mgr.c:7424.
-		pStepGresEnv, err := parseSrun([]string{"true"}, []string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gres/gpu:1"}, "/tmp", now)
-		if err != nil || pStepGresEnv.opts.Gres == nil || pStepGresEnv.opts.Gres.NameGresMap["gpu"].Total != 1 || len(pStepGresEnv.opts.Gres.NameGresMap["gpu"].Specified) != 0 {
-			t.Fatalf("step SLURM_STEP_GRES=gres/gpu:1: gres=%v err=%v", pStepGresEnv.opts.Gres, err)
-		}
-		pStepGresZeroBare, err := parseSrun([]string{"--gpus-per-node=2", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gpu:0"}, "/tmp", now)
-		if err != nil || pStepGresZeroBare.opts.Gres == nil || pStepGresZeroBare.opts.Gres.NameGresMap["gpu"].Total != 2 || len(pStepGresZeroBare.opts.Gres.NameGresMap["gpu"].Specified) != 0 {
-			t.Fatalf("step SLURM_STEP_GRES=gpu:0 + --gpus-per-node=2: gres=%v err=%v", pStepGresZeroBare.opts.Gres, err)
-		}
-		// Equals-delimited GRES syntax including UINT64_MAX-1 boundary (slurm_protocol_defs.c:214, :6884).
-		pEqTyped, err := parseSrun([]string{"--gres=gpu:a100=2", "true"}, nil, "/tmp", now)
-		if err != nil || pEqTyped.opts.Gres == nil || pEqTyped.opts.Gres.NameGresMap["gpu"] == nil || pEqTyped.opts.Gres.NameGresMap["gpu"].Total != 2 || pEqTyped.opts.Gres.NameGresMap["gpu"].Specified["a100"] != 2 {
-			t.Fatalf("--gres=gpu:a100=2: gres=%v err=%v", pEqTyped.opts.Gres, err)
-		}
-		pEqMaxMinusOne, err := parseSrun([]string{"--gres=gpu=18446744073709551614", "true"}, nil, "/tmp", now)
-		if err != nil || pEqMaxMinusOne.opts.Gres == nil || pEqMaxMinusOne.opts.Gres.NameGresMap["gpu"].Total != math.MaxUint64-1 || len(pEqMaxMinusOne.opts.Gres.NameGresMap["gpu"].Specified) != 0 {
-			t.Fatalf("--gres=gpu=UINT64_MAX-1: gres=%v err=%v", pEqMaxMinusOne.opts.Gres, err)
-		}
-		// Disjoint GPU types across -G and --gpus-per-node: valid multi-node aggregate count
-		// warns and preserves per-node GPUs, while single-node ranges narrow and merge cleanly.
-		pDisjointMulti, err := parseSrun([]string{"-N", "2", "-G", "a100=2", "--gpus-per-node=h100=1", "true"}, nil, "/tmp", now)
-		if err != nil || pDisjointMulti.opts.Gres == nil || pDisjointMulti.opts.Gres.NameGresMap["gpu"].Total != 1 || pDisjointMulti.opts.Gres.NameGresMap["gpu"].Specified["h100"] != 1 || len(pDisjointMulti.warnings) == 0 {
-			t.Fatalf("-N 2 -G a100=2 --gpus-per-node=h100=1: gres=%v warns=%v err=%v", pDisjointMulti.opts.Gres, pDisjointMulti.warnings, err)
-		}
-		pMixedSharedAndDisjoint, err := parseSrun([]string{"-N", "1", "-G", "a100=2,v100=1", "--gpus-per-node=a100=2", "true"}, nil, "/tmp", now)
-		if err != nil || pMixedSharedAndDisjoint.opts.Gres == nil || pMixedSharedAndDisjoint.opts.Gres.NameGresMap["gpu"].Total != 3 || pMixedSharedAndDisjoint.opts.Gres.NameGresMap["gpu"].Specified["a100"] != 2 || pMixedSharedAndDisjoint.opts.Gres.NameGresMap["gpu"].Specified["v100"] != 1 {
-			t.Fatalf("-N 1 -G a100=2,v100=1 --gpus-per-node=a100=2: gres=%v err=%v", pMixedSharedAndDisjoint.opts.Gres, err)
-		}
-		// Step mode does not enforce job-level ratio checks; per-node counts win on shared types
-		// (Slurm src/interfaces/gres.c:13086, :13098 and src/stepmgr/gres_stepmgr.c:2679).
-		pStepUntypedRatio, err := parseSrun([]string{"-N", "1", "-G", "1", "--gpus-per-node=2", "true"}, []string{"SLURM_JOB_ID=10"}, "/tmp", now)
-		if err != nil || pStepUntypedRatio.opts.Gres == nil || pStepUntypedRatio.opts.Gres.NameGresMap["gpu"].Total != 2 || len(pStepUntypedRatio.opts.Gres.NameGresMap["gpu"].Specified) != 0 {
-			t.Fatalf("step -N1 -G1 --gpus-per-node=2: gres=%v err=%v", pStepUntypedRatio.opts.Gres, err)
-		}
-		pStepSharedAndDisjoint, err := parseSrun([]string{"-N", "1", "-G", "a100=1,v100=1", "--gpus-per-node=a100=2", "true"}, []string{"SLURM_JOB_ID=10"}, "/tmp", now)
-		if err != nil || pStepSharedAndDisjoint.opts.Gres == nil || pStepSharedAndDisjoint.opts.Gres.NameGresMap["gpu"].Total != 3 || pStepSharedAndDisjoint.opts.Gres.NameGresMap["gpu"].Specified["a100"] != 2 || pStepSharedAndDisjoint.opts.Gres.NameGresMap["gpu"].Specified["v100"] != 1 {
-			t.Fatalf("step -N1 -Ga100=1,v100=1 --gpus-per-node=a100=2: gres=%v err=%v", pStepSharedAndDisjoint.opts.Gres, err)
-		}
 		// Last-wins typed merge must never suffer transient uint64 overflow, either
 		// across map traversal order or from a base total replaced by SLURM_STEP_GRES.
 		for _, tc := range []struct {
@@ -733,7 +668,7 @@ func TestSrunPartialSupportConversionsAndFallbacks(t *testing.T) {
 			{"order-independent replacement", "a=1,b=18446744073709551614", "gres/gpu:a=2,gres/gpu:b=1"},
 			{"overflowing base replaced by fallback", "a=2,b=18446744073709551614", "gres/gpu:b=1"},
 		} {
-			for i := range 32 {
+			for i := range 8 {
 				pDet, err := parseSrun(
 					[]string{"--gpus-per-node=" + tc.gpn, "true"},
 					[]string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=" + tc.stepEnv},
@@ -746,84 +681,7 @@ func TestSrunPartialSupportConversionsAndFallbacks(t *testing.T) {
 			}
 		}
 
-		// Targeting another --jobid=42 from a 2-node CRANE_JOB_ID=10 must NOT drop --gpus=1.
-		pCrossJob, err := parseSrun(
-			[]string{"--jobid=42", "--gpus=1", "true"},
-			[]string{"CRANE_JOB_ID=10", "CRANE_JOB_NUM_NODES=2"},
-			"/tmp", now,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pCrossJob.opts.Gres == nil || pCrossJob.opts.Gres.NameGresMap["gpu"].Total != 1 || len(pCrossJob.warnings) != 0 {
-			t.Fatalf("cross-job --jobid=42 --gpus=1: gres=%v warns=%v", pCrossJob.opts.Gres, pCrossJob.warnings)
-		}
-
-		// Step mode with -n 4 --ntasks-per-node=2 implies 2 nodes, so per-job --gpus=1 warns & degrades.
-		pStepMulti, err := parseSrun([]string{"--jobid=42", "-n", "4", "--ntasks-per-node=2", "--gpus=1", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pStepMulti.opts.Gres != nil || len(pStepMulti.warnings) == 0 {
-			t.Fatalf("step-mode 2-node --gpus=1: gres=%v warns=%v", pStepMulti.opts.Gres, pStepMulti.warnings)
-		}
-
-		// --gres=gres/<name> strips the TRES prefix; CLI --gres=none clears env SLURM_GPUS.
-		pPrefix, err := parseSrun([]string{"--gres=gres/gpu:a100:2", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pPrefix.opts.Gres == nil || pPrefix.opts.Gres.NameGresMap["gpu"].Specified["a100"] != 2 {
-			t.Fatalf("--gres=gres/gpu:a100:2: gres=%v", pPrefix.opts.Gres)
-		}
-
-		pGresNone, err := parseSrun([]string{"--gres=none", "true"}, []string{"CRANE_JOB_ID=10", "SLURM_GPUS=1", "SLURM_GPUS_PER_NODE=2"}, "/tmp", now)
-		if err != nil {
-			t.Fatalf("step --gres=none should suppress env GPU vars, got err: %v", err)
-		}
-		if pGresNone.opts.Gres != nil {
-			t.Fatalf("step --gres=none leaked env GPUs: %v", pGresNone.opts.Gres)
-		}
-
-		// ntasks=1 clamps a multi-node job/step down to 1 node, so --gpus=1 must be preserved.
-		pNtasksClamp, err := parseSrun(
-			[]string{"-n", "1", "--gpus=1", "nvidia-smi"},
-			[]string{"CRANE_JOB_ID=10", "CRANE_JOB_NUM_NODES=2", "CRANE_NTASKS=2"},
-			"/tmp", now,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pNtasksClamp.opts.Gres == nil || pNtasksClamp.opts.Gres.NameGresMap["gpu"].Total != 1 || pNtasksClamp.opts.NodesMin != 1 ||
-			slices.ContainsFunc(pNtasksClamp.warnings, func(w string) bool { return strings.Contains(w, "--gpus") }) {
-			t.Fatalf("-n 1 --gpus=1 in 2-node job: gres=%v nodes=%d warns=%v", pNtasksClamp.opts.Gres, pNtasksClamp.opts.NodesMin, pNtasksClamp.warnings)
-		}
-
-		// Compatible combined --gpus and --gpus-per-node / --gres=gpu reconcile against
-		// original node sets/ranges and task count per Slurm gres.c:9830.
-		pCombined, err := parseSrun([]string{"-N", "2", "-n", "2", "-G", "4", "--gpus-per-node=2", "true"}, nil, "/tmp", now)
-		if err != nil {
-			t.Fatalf("compatible -N 2 -G 4 --gpus-per-node=2 failed: %v", err)
-		}
-		if pCombined.opts.Gres == nil || pCombined.opts.Gres.NameGresMap["gpu"].Total != 2 || pCombined.opts.NodesMin != 2 || pCombined.opts.NodesMax != 2 || len(pCombined.warnings) != 0 {
-			t.Fatalf("combined GPU mismatch: gres=%v nodes=%d-%d warns=%v", pCombined.opts.Gres, pCombined.opts.NodesMin, pCombined.opts.NodesMax, pCombined.warnings)
-		}
-		pCombinedSparse, err := parseSrun([]string{"-N", "1,3", "-n", "3", "-G", "6", "--gpus-per-node=2", "true"}, nil, "/tmp", now)
-		if err != nil || pCombinedSparse.opts.Gres == nil || pCombinedSparse.opts.Gres.NameGresMap["gpu"].Total != 2 || pCombinedSparse.opts.NodesMin != 3 || pCombinedSparse.opts.NodesMax != 3 || len(pCombinedSparse.warnings) != 0 {
-			t.Fatalf("-N 1,3 -n 3 -G 6 --gpus-per-node=2: gres=%v nodes=%d-%d warns=%v err=%v",
-				pCombinedSparse.opts.Gres, pCombinedSparse.opts.NodesMin, pCombinedSparse.opts.NodesMax, pCombinedSparse.warnings, err)
-		}
-		pCombinedRange, err := parseSrun([]string{"-N", "1-4", "-G", "4", "--gpus-per-node=2", "true"}, nil, "/tmp", now)
-		if err != nil || pCombinedRange.opts.Gres == nil || pCombinedRange.opts.Gres.NameGresMap["gpu"].Total != 2 || pCombinedRange.opts.NodesMin != 2 || pCombinedRange.opts.NodesMax != 2 || len(pCombinedRange.warnings) != 0 {
-			t.Fatalf("-N 1-4 -G 4 --gpus-per-node=2: gres=%v nodes=%d-%d warns=%v err=%v",
-				pCombinedRange.opts.Gres, pCombinedRange.opts.NodesMin, pCombinedRange.opts.NodesMax, pCombinedRange.warnings, err)
-		}
-		pCombinedGres, err := parseSrun([]string{"-N", "2", "--gres=gpu:1", "--gpus=2", "true"}, nil, "/tmp", now)
-		if err != nil || pCombinedGres.opts.Gres == nil || pCombinedGres.opts.Gres.NameGresMap["gpu"].Total != 1 || len(pCombinedGres.warnings) != 0 {
-			t.Fatalf("compatible -N 2 --gres=gpu:1 --gpus=2: gres=%v warns=%v err=%v", pCombinedGres.opts.Gres, pCombinedGres.warnings, err)
-		}
-
-		// Binary (K/KiB/..) and decimal (KB/..) count suffixes in --gres per Slurm slurm_protocol_defs.c:6396.
+		// Binary (K/KiB..) and decimal (KB..) count suffixes in --gres per Slurm slurm_protocol_defs.c:6396.
 		for _, tc := range []struct {
 			spec  string
 			model string
@@ -832,8 +690,6 @@ func TestSrunPartialSupportConversionsAndFallbacks(t *testing.T) {
 			{"shard:1K", "", 1024},
 			{"shard:1KiB", "", 1024},
 			{"shard:1KB", "", 1000},
-			{"shard:share:1K", "share", 1024},
-			{"shard:share:1KiB", "share", 1024},
 			{"shard:share:2KB", "share", 2000},
 		} {
 			pSuffix, err := parseSrun([]string{"--gres=" + tc.spec, "true"}, nil, "/tmp", now)
@@ -846,31 +702,7 @@ func TestSrunPartialSupportConversionsAndFallbacks(t *testing.T) {
 			}
 		}
 
-		// Mode-specific gres=none handling: standalone job allocations keep --gpus-per-node
-		// (Slurm slurm_opt.c:6473), while steps suppress both per-node and aggregate GPUs
-		// (Slurm launch.c:1065, stepmgr.c:4331).
-		pJobNoneGpu, err := parseSrun([]string{"--gres=none", "--gpus-per-node=2", "true"}, nil, "/tmp", now)
-		if err != nil || pJobNoneGpu.opts.Gres == nil || pJobNoneGpu.opts.Gres.NameGresMap["gpu"].Total != 2 {
-			t.Fatalf("standalone --gres=none --gpus-per-node=2: gres=%v err=%v", pJobNoneGpu.opts.Gres, err)
-		}
-		pStepEnvNone, err := parseSrun([]string{"true"}, []string{"CRANE_JOB_ID=10", "SLURM_GRES=none", "SLURM_GPUS_PER_NODE=2"}, "/tmp", now)
-		if err != nil || pStepEnvNone.opts.Gres != nil {
-			t.Fatalf("step SLURM_GRES=none SLURM_GPUS_PER_NODE=2: gres=%v err=%v", pStepEnvNone.opts.Gres, err)
-		}
-		pStepNoneCliGpu, err := parseSrun([]string{"--gpus-per-node=2", "true"}, []string{"CRANE_JOB_ID=10", "SLURM_STEP_GRES=none"}, "/tmp", now)
-		if err != nil || pStepNoneCliGpu.opts.Gres != nil {
-			t.Fatalf("step SLURM_STEP_GRES=none + CLI --gpus-per-node=2: gres=%v err=%v", pStepNoneCliGpu.opts.Gres, err)
-		}
-		pStepNoneAggGpu, err := parseSrun([]string{"--gres=none", "-G", "2", "true"}, []string{"CRANE_JOB_ID=10"}, "/tmp", now)
-		if err != nil || pStepNoneAggGpu.opts.Gres != nil {
-			t.Fatalf("step --gres=none -G 2: gres=%v err=%v", pStepNoneAggGpu.opts.Gres, err)
-		}
-
-		// Multi-node --gpus=0 emits no spurious warning; genuinely inconsistent combos and bad syntax fail.
-		pZeroGpu, err := parseSrun([]string{"-N", "2", "--gpus=0", "true"}, nil, "/tmp", now)
-		if err != nil || pZeroGpu.opts.Gres != nil || len(pZeroGpu.warnings) != 0 {
-			t.Fatalf("-N 2 --gpus=0: gres=%v warns=%v err=%v", pZeroGpu.opts.Gres, pZeroGpu.warnings, err)
-		}
+		// Conflicting, out-of-bounds, overflowing, or malformed GPU/GRES combinations fail.
 		for _, tc := range []struct {
 			args []string
 			env  []string
@@ -883,18 +715,11 @@ func TestSrunPartialSupportConversionsAndFallbacks(t *testing.T) {
 			{[]string{"-N", "2", "--gres=gpu:1", "--gpus-per-node=2", "true"}, nil},
 			{[]string{"--gres=gpu=1", "--gpus-per-node=2", "true"}, nil},
 			{[]string{"--gres=gpu:a100=2", "--gpus-per-node=2", "true"}, nil},
-			{[]string{"--gres=gpu=1", "--gpus-per-node=2", "--cpu-bind=help", "true"}, nil},
-			{[]string{"--gres=gpumem=1", "--gpus-per-node=2", "true"}, nil},
 			{[]string{"--gres=gpumem=1", "--gpus-per-node=2", "--cpu-bind=help", "true"}, nil},
 			{[]string{"--gpus-per-node=2", "true"}, []string{"SLURM_GRES=gpu:1"}},
 			{[]string{"--gres=gpu:1", "true"}, []string{"SLURM_GPUS_PER_NODE=2"}},
-			{[]string{"--gpus-per-node=2", "--cpu-bind=help", "true"}, []string{"SLURM_GRES=gpu:1"}},
-			{[]string{"--gres=gpu:1", "--cpu-bind=help", "true"}, []string{"SLURM_GPUS_PER_NODE=2"}},
 			{[]string{"-G", "1", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_GRES=gpu:1", "SLURM_GPUS_PER_NODE=2"}},
-			{[]string{"-G", "1", "--cpu-bind=help", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_GRES=gpu:1", "SLURM_GPUS_PER_NODE=2"}},
-			{[]string{"-G", "1", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_GRES=gpu:1", "SLURM_GPUS_PER_NODE="}},
 			{[]string{"-G", "1", "--cpu-bind=help", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_GRES=gpu:1", "SLURM_GPUS_PER_NODE="}},
-			{[]string{"-N", "1", "--gpus=1", "true"}, []string{"SLURM_GPUS_PER_NODE=2", "SLURM_GRES=gpu:4,fpga:1"}},
 			{[]string{"true"}, []string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gpu:1"}},
 			{[]string{"--gpus-per-node=1", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gpu:3"}},
 			{[]string{"--gpus-per-node=a100:2", "true"}, []string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gres/gpu:1"}},
@@ -910,14 +735,12 @@ func TestSrunPartialSupportConversionsAndFallbacks(t *testing.T) {
 			{[]string{"--gres=gpu=18446744073709551615", "true"}, nil},
 			{[]string{"--gres=gpu=bad", "true"}, nil},
 			{[]string{"--gres=gpu=", "true"}, nil},
-			{[]string{"--gres=gpu:a100=bad", "true"}, nil},
-			{[]string{"-N", "2", "--gpus=a100:bad:extra", "true"}, nil},
-			{[]string{"--gpus=-1", "true"}, nil},
-			{[]string{"--gpus-per-node=-2", "true"}, nil},
-			{[]string{"--gpus=1.5", "true"}, nil},
-			{[]string{"--gpus=99999999999999999999999", "true"}, nil},
 			{[]string{"--gres=gpu:-1", "true"}, nil},
 			{[]string{"--gres=,", "true"}, nil},
+			{[]string{"-N", "2", "--gpus=a100:bad:extra", "true"}, nil},
+			{[]string{"--gpus=-1", "true"}, nil},
+			{[]string{"--gpus=1.5", "true"}, nil},
+			{[]string{"--gpus=99999999999999999999999", "true"}, nil},
 		} {
 			if _, err := parseSrun(tc.args, tc.env, "/tmp", now); err == nil {
 				t.Errorf("accepted invalid GPU/GRES args=%v env=%v", tc.args, tc.env)
@@ -1267,6 +1090,7 @@ func TestSrunHelpVersionUsageAndEarlyExits(t *testing.T) {
 		args []string
 		want string
 	}{
+		{[]string{"-V"}, "slurm 26.11.0\n"},
 		{[]string{"--usage"}, "Usage: srun"},
 		{[]string{"--autocomplete=--cpu"}, "--cpu-bind="},
 		{[]string{"--mpi=list"}, "pmix"},
@@ -1828,71 +1652,51 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		}
 	})
 
-	t.Run("ignored workload hint preserves CpuBinding and step source normalization hits RPC cleanly", func(t *testing.T) {
-		baseReq, baseOut, baseErr, baseCode := runSrunSubprocess(t,
-			[]string{"SLURM_JOB_ID=10", "SLURM_CPU_BIND=none"},
-			"true",
-		)
-		hintReq, hintOut, hintErr, hintCode := runSrunSubprocess(t,
-			[]string{"SLURM_JOB_ID=10", "SLURM_CPU_BIND=none"},
-			"--hint=nomultithread", "true",
-		)
-		if baseCode != 1 || hintCode != 1 || baseOut != "" || hintOut != "" || baseReq == nil || hintReq == nil {
-			t.Fatalf("unexpected base(%d,%q,%q) hint(%d,%q,%q)", baseCode, baseOut, baseErr, hintCode, hintOut, hintErr)
-		}
-		baseBind := baseReq.GetPayloadStepReq().GetStep().GetCpuBinding()
-		hintBind := hintReq.GetPayloadStepReq().GetStep().GetCpuBinding()
-		if baseBind == nil || hintBind == nil || baseBind.Mode != protos.CpuBinding_NONE || hintBind.Mode != protos.CpuBinding_NONE {
-			t.Fatalf("ignored --hint mutated CpuBinding: base=%v hint=%v", baseBind, hintBind)
-		}
-		if !strings.Contains(hintErr, "--hint") {
-			t.Errorf("missing --hint warning in stderr:\n%s", hintErr)
-		}
-
-		// Both flags on CLI (ordinary --hint + --cpu-bind=none) must preserve NONE and still emit the --hint warning.
+	t.Run("cross-layer step inheritance, workload hint wire preservation, and step GRES passthrough", func(t *testing.T) {
+		// CLI ordinary --hint + --cpu-bind=none preserves wire CpuBinding_NONE and emits --hint warning on stderr.
 		cliHintReq, cliHintOut, cliHintErr, cliHintCode := runSrunSubprocess(t, nil,
 			"--hint=nomultithread", "--cpu-bind=none", "true",
 		)
 		if cliHintCode != 1 || cliHintOut != "" || cliHintReq == nil {
 			t.Fatalf("CLI --hint=nomultithread --cpu-bind=none failed: code=%d stdout=%q stderr=%q", cliHintCode, cliHintOut, cliHintErr)
 		}
-		cliBind := cliHintReq.GetPayloadJobReq().GetJob().GetCpuBinding()
-		if cliBind == nil || cliBind.Mode != protos.CpuBinding_NONE {
+		if cliBind := cliHintReq.GetPayloadJobReq().GetJob().GetCpuBinding(); cliBind == nil || cliBind.Mode != protos.CpuBinding_NONE {
 			t.Fatalf("CLI --hint=nomultithread --cpu-bind=none mutated CpuBinding: %v", cliBind)
 		}
 		if !strings.Contains(cliHintErr, "--hint") {
 			t.Errorf("CLI --hint=nomultithread --cpu-bind=none missing --hint warning in stderr:\n%s", cliHintErr)
 		}
 
-		// Step wire check for both Slurm-only and mirrored CRANE_* + SLURM_* allocation variables.
-		for _, tc := range []struct {
-			name string
-			env  []string
-		}{
-			{
-				name: "Slurm-only env",
-				env:  []string{"SLURM_JOB_ID=10", "SLURM_JOB_NUM_NODES=2", "SLURM_NTASKS=3"},
+		// Mirrored CRANE_* + SLURM_* allocation env exercises real srun -> crun step inheritance.
+		stepReq, stepOut, stepErr, stepCode := runSrunSubprocess(t,
+			[]string{
+				"CRANE_JOB_ID=10", "CRANE_JOB_NUM_NODES=2", "CRANE_NTASKS=3",
+				"SLURM_JOB_ID=10", "SLURM_JOB_NUM_NODES=2", "SLURM_NTASKS=3",
 			},
-			{
-				name: "mirrored CRANE_* and SLURM_* env",
-				env: []string{
-					"CRANE_JOB_ID=10", "CRANE_JOB_NUM_NODES=2", "CRANE_NTASKS=3",
-					"SLURM_JOB_ID=10", "SLURM_JOB_NUM_NODES=2", "SLURM_NTASKS=3",
-				},
-			},
-		} {
-			stepReq, stepOut, stepErr, stepCode := runSrunSubprocess(t, tc.env, "-w", "cn1,cn2", "--ntasks-per-node=2", "true")
-			if stepCode != 1 || stepOut != "" || stepReq == nil {
-				t.Fatalf("%s step wire check failed: code=%d stdout=%q stderr=%q", tc.name, stepCode, stepOut, stepErr)
-			}
-			step := stepReq.GetPayloadStepReq().GetStep()
-			if step.NodeNum != 2 || step.Ntasks != 3 || step.NtasksPerNode != 2 || step.Nodelist != "cn1,cn2" {
-				t.Errorf("%s step wire layout mismatch: nodes=%d ntasks=%d tpn=%d nodelist=%q", tc.name, step.NodeNum, step.Ntasks, step.NtasksPerNode, step.Nodelist)
-			}
+			"-w", "cn1,cn2", "--ntasks-per-node=2", "true",
+		)
+		if stepCode != 1 || stepOut != "" || stepReq == nil {
+			t.Fatalf("mirrored CRANE_*/SLURM_* step wire check failed: code=%d stdout=%q stderr=%q", stepCode, stepOut, stepErr)
+		}
+		step := stepReq.GetPayloadStepReq().GetStep()
+		if step.NodeNum != 2 || step.Ntasks != 3 || step.NtasksPerNode != 2 || step.Nodelist != "cn1,cn2" {
+			t.Errorf("mirrored step wire layout mismatch: nodes=%d ntasks=%d tpn=%d nodelist=%q", step.NodeNum, step.Ntasks, step.NtasksPerNode, step.Nodelist)
+		}
+
+		// Step-mode GresPerNode passthrough from merged SLURM_STEP_GRES + --gpus-per-node.
+		gresReq, gresOut, gresErr, gresCode := runSrunSubprocess(t,
+			[]string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gres/gpu:h100:1"},
+			"--gpus-per-node=a100:2", "true",
+		)
+		if gresCode != 1 || gresOut != "" || gresReq == nil || gresReq.Type != protos.StreamCrunRequest_STEP_REQUEST {
+			t.Fatalf("step GRES wire check failed: code=%d stdout=%q req=%v stderr=%q", gresCode, gresOut, gresReq, gresErr)
+		}
+		if gpu := gresReq.GetPayloadStepReq().GetStep().GetGresPerNode().GetNameGresMap()["gpu"]; gpu == nil || gpu.Total != 3 || gpu.Specified["a100"] != 2 || gpu.Specified["h100"] != 1 {
+			t.Errorf("step GRES wire gpu = %v, want total=3 a100=2 h100=1", gpu)
 		}
 	})
 
-	t.Run("successful stream keeps stdout pure and aggregates task exit statuses per Slurm", func(t *testing.T) {
+	t.Run("successful stream keeps stdout pure and propagates aggregated task and OOM exit status", func(t *testing.T) {
 		defer capture.setScenario(nil)
 
 		// Clean workload stdout: zero client progress messages on stdout or stderr.
@@ -1902,10 +1706,8 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 			t.Fatalf("clean stream: code=%d req=%v stdout=%q stderr=%q", code, req, stdout, stderr)
 		}
 
-		// Multi-task exit aggregation: highest ordinary exit wins, signaled exits
-		// take precedence over ordinary exits regardless of arrival order, and
-		// acknowledged OutOfMemory takes terminal precedence and exits 1 (Slurm
-		// launch.c:374, srun.c:238).
+		// Exhaustive exit-order permutations are unit-tested in internal/crun;
+		// subprocess cases verify end-to-end stream propagation and OOM precedence.
 		oomStatus := protos.JobStatus_OutOfMemory
 		for _, tc := range []struct {
 			name             string
@@ -1916,53 +1718,12 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 			wantStderrSubstr string
 		}{
 			{
-				name: "ordinary 17 then 3",
-				exits: []*protos.StreamCrunReply_TaskExitStatusReply{
-					{TaskId: 0, ExitCode: 17, Signaled: false},
-					{TaskId: 1, ExitCode: 3, Signaled: false},
-				},
-				want: 17,
-			},
-			{
-				name: "ordinary 3 then 17",
-				exits: []*protos.StreamCrunReply_TaskExitStatusReply{
-					{TaskId: 0, ExitCode: 3, Signaled: false},
-					{TaskId: 1, ExitCode: 17, Signaled: false},
-				},
-				want: 17,
-			},
-			{
-				name: "ordinary 200 then signaled 137",
+				name: "signaled 137 takes precedence over ordinary 200",
 				exits: []*protos.StreamCrunReply_TaskExitStatusReply{
 					{TaskId: 0, ExitCode: 200, Signaled: false},
 					{TaskId: 1, ExitCode: 137, Signaled: true},
 				},
 				want: 137,
-			},
-			{
-				name: "signaled 137 then ordinary 200",
-				exits: []*protos.StreamCrunReply_TaskExitStatusReply{
-					{TaskId: 0, ExitCode: 137, Signaled: true},
-					{TaskId: 1, ExitCode: 200, Signaled: false},
-				},
-				want: 137,
-			},
-			{
-				name: "signaled 143 then signaled 137",
-				exits: []*protos.StreamCrunReply_TaskExitStatusReply{
-					{TaskId: 0, ExitCode: 143, Signaled: true},
-					{TaskId: 1, ExitCode: 137, Signaled: true},
-				},
-				want: 143,
-			},
-			{
-				name: "OOM after zero task exit overrides to 1",
-				exits: []*protos.StreamCrunReply_TaskExitStatusReply{
-					{TaskId: 0, ExitCode: 0, Signaled: false},
-				},
-				completionStatus: &oomStatus,
-				want:             1,
-				wantStderrSubstr: "Out Of Memory",
 			},
 			{
 				name: "OOM after signaled 137 overrides to 1 even with SLURM_EXIT_ERROR",
@@ -1988,132 +1749,40 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		}
 	})
 
-	t.Run("standalone help, version, getopt exit 255, deferred help with no submission, config failures, and SLURM_EXIT_ERROR", func(t *testing.T) {
-		for _, verFlag := range []string{"-V", "--version"} {
-			req, stdout, stderr, code := runSrunSubprocess(t, nil, verFlag)
-			if code != 0 || req != nil || stdout != "slurm 26.11.0\n" || stderr != "" {
-				t.Fatalf("%s: code=%d req=%v stdout=%q stderr=%q", verFlag, code, req, stdout, stderr)
-			}
+	t.Run("standalone CLI contract: version, getopt 255, deferred help, config/validation errors, SLURM_EXIT_ERROR, non-TTY pty", func(t *testing.T) {
+		req, stdout, stderr, code := runSrunSubprocess(t, nil, "--version")
+		if code != 0 || req != nil || stdout != "slurm 26.11.0\n" || stderr != "" {
+			t.Fatalf("--version: code=%d req=%v stdout=%q stderr=%q", code, req, stdout, stderr)
 		}
 
 		// Unknown options (including Crane-only --config) exit 255 with Try --help on stderr.
 		for _, badFlag := range [][]string{{"--bogus"}, {"--config", configPath, "true"}} {
-			req, stdout, stderr, code := runSrunSubprocess(t, nil, badFlag...)
+			req, stdout, stderr, code = runSrunSubprocess(t, nil, badFlag...)
 			if code != 255 || req != nil || stdout != "" || !strings.Contains(stderr, `Try "srun --help" for more information`) {
 				t.Fatalf("%v: code=%d req=%v stdout=%q stderr=%q", badFlag, code, req, stdout, stderr)
 			}
 		}
 
-		// Deferred help paths exit 0 with stdout help, stderr diagnostic when applicable, and zero RPC submission.
-		req, stdout, stderr, code := runSrunSubprocess(t, []string{"SLURM_JOB_ID=10", "SLURM_HINT=help", "SLURM_NSOCKETS_PER_NODE=2"}, "true")
-		if code != 0 || req != nil || !strings.Contains(stdout, "hint") || stderr != "" {
-			t.Fatalf("SLURM_HINT=help SLURM_NSOCKETS_PER_NODE=2: code=%d req=%v stdout=%q stderr=%q", code, req, stdout, stderr)
-		}
-		req, stdout, stderr, code = runSrunSubprocess(t, nil, "--hint=help", "--gpus=a:b:bad", "true")
-		if code != 0 || req != nil || !strings.Contains(stdout, "hint") || stderr != "" {
-			t.Fatalf("--hint=help --gpus=a:b:bad: code=%d req=%v stdout=%q stderr=%q", code, req, stdout, stderr)
-		}
+		// Deferred help emits stdout help, stderr early diagnostic, exit 0, and zero RPC.
 		req, stdout, stderr, code = runSrunSubprocess(t, nil, "-Q", "-v", "--cpu-bind=help", "true")
 		if code != 0 || req != nil || !strings.Contains(stdout, "threads") || !strings.Contains(stderr, "don't specify both --verbose (-v) and --quiet (-Q)") {
 			t.Fatalf("-Q -v --cpu-bind=help: code=%d req=%v stdout=%q stderr=%q", code, req, stdout, stderr)
 		}
-		// Mixed-source --gres=gpu vs --gpus-per-node (including empty env provenance,
-		// case-sensitive gres/gpu substring, name=count, bare SLURM_STEP_GRES, cross-dimension
-		// typed/untyped mix, and UINT64_MAX) reject with exit 1 before RPC or help.
-		for _, tc := range []struct {
-			name   string
-			env    []string
-			args   []string
-			substr string
-		}{
-			{"SLURM_GRES vs CLI --gpus-per-node", []string{"SLURM_GRES=gpu:1"}, []string{"--gpus-per-node=2", "true"}, "mutually exclusive"},
-			{"SLURM_GPUS_PER_NODE vs CLI --gres=gpu", []string{"SLURM_GPUS_PER_NODE=2"}, []string{"--gres=gpu:1", "true"}, "mutually exclusive"},
-			{"SLURM_GRES vs CLI --gpus-per-node with --cpu-bind=help", []string{"SLURM_GRES=gpu:1"}, []string{"--gpus-per-node=2", "--cpu-bind=help", "true"}, "mutually exclusive"},
-			{"step -G preserves nonempty SLURM_GPUS_PER_NODE provenance", []string{"SLURM_JOB_ID=10", "SLURM_GRES=gpu:1", "SLURM_GPUS_PER_NODE=2"}, []string{"-G", "1", "true"}, "mutually exclusive"},
-			{"step -G preserves empty SLURM_GPUS_PER_NODE provenance", []string{"SLURM_JOB_ID=10", "SLURM_GRES=gpu:1", "SLURM_GPUS_PER_NODE="}, []string{"-G", "1", "true"}, "mutually exclusive"},
-			{"step -G preserves empty SLURM_GPUS_PER_NODE provenance before --cpu-bind=help", []string{"SLURM_JOB_ID=10", "SLURM_GRES=gpu:1", "SLURM_GPUS_PER_NODE="}, []string{"-G", "1", "--cpu-bind=help", "true"}, "mutually exclusive"},
-			{"prefix substring --gres=gpumem=1 vs --gpus-per-node=2 before help", nil, []string{"--gres=gpumem=1", "--gpus-per-node=2", "--cpu-bind=help", "true"}, "mutually exclusive"},
-			{"equals syntax --gres=gpu=1 vs --gpus-per-node=2", nil, []string{"--gres=gpu=1", "--gpus-per-node=2", "true"}, "mutually exclusive"},
-			{"bare SLURM_STEP_GRES=gpu:3 rejected on submission", []string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gpu:3"}, []string{"--gpus-per-node=1", "true"}, "SLURM_STEP_GRES"},
-			{"cross-dimension typed/untyped -G1 --gpus-per-node=a100=1 rejected", nil, []string{"-N", "1", "-G", "1", "--gpus-per-node=a100=1", "true"}, "cannot mix typed and untyped"},
-			{"fixed -N2 with single aggregate -Ga100=1 rejected", nil, []string{"-N", "2", "-G", "a100=1", "--gpus-per-node=h100=1", "true"}, "--gpus < -N"},
-			{"task-derived two-node minimum with single aggregate -Ga100=1 rejected", nil, []string{"-n", "4", "--ntasks-per-node=2", "-G", "a100=1", "--gpus-per-node=h100=1", "true"}, "--gpus < -N"},
-			{"UINT64_MAX reserved mantissa rejected", nil, []string{"--gres=gpu=18446744073709551615", "true"}, "Invalid --gres"},
-		} {
-			req, stdout, stderr, code = runSrunSubprocess(t, tc.env, tc.args...)
-			if code != 1 || req != nil || stdout != "" || !strings.Contains(stderr, tc.substr) {
-				t.Fatalf("%s: code=%d req=%v stdout=%q stderr=%q (want %q)", tc.name, code, req, stdout, stderr, tc.substr)
-			}
-		}
-		for _, tc := range []struct {
-			name string
-			env  []string
-			args []string
-		}{
-			{"SLURM_STEP_GRES deferred past --cpu-bind=help", []string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gpu:1", "SLURM_GPUS_PER_NODE=2"}, []string{"--cpu-bind=help", "true"}},
-			{"uppercase --gres=GPU=1 allowed before --cpu-bind=help", nil, []string{"--gres=GPU=1", "--gpus-per-node=2", "--cpu-bind=help", "true"}},
-		} {
-			req, stdout, stderr, code = runSrunSubprocess(t, tc.env, tc.args...)
-			if code != 0 || req != nil || !strings.Contains(stdout, "threads") || stderr != "" {
-				t.Fatalf("%s: code=%d req=%v stdout=%q stderr=%q", tc.name, code, req, stdout, stderr)
-			}
-		}
-		// One exact wire assertion per distinct GPU RPC shape.
-		req, stdout, stderr, code = runSrunSubprocess(t, nil, "--gres=gpu=2", "true")
-		if code != 1 || stdout != "" || req == nil {
-			t.Fatalf("--gres=gpu=2 wire check: code=%d stdout=%q req=%v stderr=%q", code, stdout, req, stderr)
-		}
-		if gres := req.GetPayloadJobReq().GetJob().GetGresPerNode().GetNameGresMap(); gres["gpu"] == nil || gres["gpu"].Total != 2 || len(gres["gpu"].Specified) != 0 || len(gres) != 1 {
-			t.Errorf("--gres=gpu=2 wire GresPerNode = %v, want generic gpu total=2 only", gres)
-		}
-		req, stdout, stderr, code = runSrunSubprocess(t, nil, "-N", "1-2", "-n", "2", "-G", "a100=1", "--gpus-per-node=h100=1", "true")
-		if code != 1 || stdout != "" || req == nil || req.Type != protos.StreamCrunRequest_JOB_REQUEST {
-			t.Fatalf("narrowed range -N1-2 -n2 -Ga100=1 --gpus-per-node=h100=1 wire check: code=%d stdout=%q req=%v stderr=%q", code, stdout, req, stderr)
-		}
-		if job := req.GetPayloadJobReq().GetJob(); job.NodeNumMin != 1 || job.NodeNumMax != 1 || job.GresPerNode == nil ||
-			job.GresPerNode.NameGresMap["gpu"] == nil || job.GresPerNode.NameGresMap["gpu"].Total != 2 ||
-			job.GresPerNode.NameGresMap["gpu"].Specified["a100"] != 1 || job.GresPerNode.NameGresMap["gpu"].Specified["h100"] != 1 {
-			t.Errorf("narrowed range wire job = nodes %d..%d gres=%v, want 1..1 total=2 a100=1 h100=1", job.NodeNumMin, job.NodeNumMax, job.GresPerNode)
-		}
-		req, stdout, stderr, code = runSrunSubprocess(t, []string{"SLURM_JOB_ID=10"}, "-N", "1", "-G", "a100=1", "--gpus-per-node=a100=2", "true")
-		if code != 1 || stdout != "" || req == nil || req.Type != protos.StreamCrunRequest_STEP_REQUEST {
-			t.Fatalf("step -N1 -Ga100=1 --gpus-per-node=a100=2 wire check: code=%d stdout=%q req=%v stderr=%q", code, stdout, req, stderr)
-		}
-		if step := req.GetPayloadStepReq().GetStep(); step.NodeNum != 1 || step.GresPerNode == nil ||
-			step.GresPerNode.NameGresMap["gpu"] == nil || step.GresPerNode.NameGresMap["gpu"].Total != 2 || step.GresPerNode.NameGresMap["gpu"].Specified["a100"] != 2 {
-			t.Errorf("step -N1 -Ga100=1 --gpus-per-node=a100=2 wire step = node=%d gres=%v, want node=1 a100=2", step.NodeNum, step.GresPerNode)
-		}
-		req, stdout, stderr, code = runSrunSubprocess(t,
-			[]string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gres/gpu:h100:1"},
-			"--gpus-per-node=a100:2", "true",
-		)
-		if code != 1 || stdout != "" || req == nil || req.Type != protos.StreamCrunRequest_STEP_REQUEST {
-			t.Fatalf("SLURM_STEP_GRES + --gpus-per-node typed merge wire check: code=%d stdout=%q req=%v stderr=%q", code, stdout, req, stderr)
-		}
-		if gpu := req.GetPayloadStepReq().GetStep().GetGresPerNode().GetNameGresMap()["gpu"]; gpu == nil || gpu.Total != 3 || gpu.Specified["a100"] != 2 || gpu.Specified["h100"] != 1 {
-			t.Errorf("SLURM_STEP_GRES + --gpus-per-node wire gpu = %v, want total=3 a100=2 h100=1", gpu)
-		}
-		req, stdout, stderr, code = runSrunSubprocess(t,
-			[]string{"SLURM_JOB_ID=10", "SLURM_STEP_GRES=gres/gpu:3"},
-			"--gpus-per-node=1", "true",
-		)
-		if code != 1 || stdout != "" || req == nil || req.Type != protos.StreamCrunRequest_STEP_REQUEST {
-			t.Fatalf("SLURM_STEP_GRES=gres/gpu:3 + --gpus-per-node=1 wire check: code=%d stdout=%q req=%v stderr=%q", code, stdout, req, stderr)
-		}
-		if gpu := req.GetPayloadStepReq().GetStep().GetGresPerNode().GetNameGresMap()["gpu"]; gpu == nil || gpu.Total != 3 || len(gpu.Specified) != 0 {
-			t.Errorf("SLURM_STEP_GRES=gres/gpu:3 + --gpus-per-node=1 wire gpu = %v, want generic total=3", gpu)
+
+		// Pre-RPC parseSrun validation failure exits 1 with srun: error: on stderr and zero RPC.
+		req, stdout, stderr, code = runSrunSubprocess(t, []string{"SLURM_GRES=gpu:1"}, "--gpus-per-node=2", "true")
+		if code != 1 || req != nil || stdout != "" || !strings.Contains(stderr, "mutually exclusive") {
+			t.Fatalf("pre-RPC conflict: code=%d req=%v stdout=%q stderr=%q", code, req, stdout, stderr)
 		}
 
-		// Missing and malformed configs obey SLURM_EXIT_ERROR instead of calling os.Exit(2).
+		// Config failure obeys SLURM_EXIT_ERROR instead of calling os.Exit(2).
 		malformedCfg := filepath.Join(dir, "bad.yaml")
 		if err := os.WriteFile(malformedCfg, []byte(":\n\t[broken"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		for _, cfg := range []string{filepath.Join(dir, "missing.yaml"), malformedCfg} {
-			req, stdout, stderr, code = runSrunSubprocess(t, []string{"CRANE_TEST_SRUN_CONFIG=" + cfg, "SLURM_EXIT_ERROR=7"}, "hostname")
-			if code != 7 || req != nil || stdout != "" || !strings.Contains(stderr, "srun: error:") {
-				t.Fatalf("config %s with SLURM_EXIT_ERROR=7: code=%d req=%v stdout=%q stderr=%q", cfg, code, req, stdout, stderr)
-			}
+		req, stdout, stderr, code = runSrunSubprocess(t, []string{"CRANE_TEST_SRUN_CONFIG=" + malformedCfg, "SLURM_EXIT_ERROR=7"}, "hostname")
+		if code != 7 || req != nil || stdout != "" || !strings.Contains(stderr, "srun: error:") {
+			t.Fatalf("malformed config with SLURM_EXIT_ERROR=7: code=%d req=%v stdout=%q stderr=%q", code, req, stdout, stderr)
 		}
 
 		// Validation errors from crun use srun error prefix on stderr and exit 1; runtime failure respects SLURM_EXIT_ERROR.

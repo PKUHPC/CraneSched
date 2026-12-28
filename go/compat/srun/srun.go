@@ -668,7 +668,7 @@ func parseSrun(args []string, environ []string, cwd string, now time.Time) (srun
 		return srunPlan{}, err
 	}
 
-	applySrunEnvironment(env, inCraneJob, inheritCurrentCraneJob, stepMode, crossJobTarget, chosen, recordOpt)
+	applySrunEnvironment(env, inCraneJob, inheritCurrentCraneJob, crossJobTarget, recordOpt)
 
 	cliVerboseSeen := false
 	for _, opt := range cliFlags {
@@ -893,16 +893,12 @@ func validateSrunCLIOccurrence(opt utils.Option, now time.Time) error {
 			return srunArgErr("Invalid --mail-type value %q: %v", opt.Value, err)
 		}
 	case "exclusive":
-		switch strings.ToLower(strings.TrimSpace(opt.Value)) {
-		case "", "exclusive", "allocation", "user", "mcs", "topo", "oversubscribe":
-		default:
-			return srunArgErr("Invalid --exclusive value %q.", opt.Value)
+		if _, _, err := parseSrunExclusiveMode(opt.Value); err != nil {
+			return err
 		}
 	case "x11":
-		switch strings.ToLower(strings.TrimSpace(opt.Value)) {
-		case "", "all", "first", "last", "batch":
-		default:
-			return srunArgErr("Invalid --x11 value %q.", opt.Value)
+		if _, err := parseSrunX11Mode(opt.Value); err != nil {
+			return err
 		}
 	case "pty":
 		if opt.Attached && opt.Value != "" {
@@ -1163,6 +1159,28 @@ func resolveSrunMemory(
 	return nil
 }
 
+func parseSrunExclusiveMode(raw string) (enable bool, unsupported bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "exclusive", "allocation":
+		return true, false, nil
+	case "user", "mcs", "topo", "oversubscribe":
+		return false, true, nil
+	default:
+		return false, false, srunArgErr("Invalid --exclusive value %q.", raw)
+	}
+}
+
+func parseSrunX11Mode(raw string) (warnNodeMode bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "all":
+		return false, nil
+	case "first", "last", "batch":
+		return true, nil
+	default:
+		return false, srunArgErr("Invalid --x11 value %q.", raw)
+	}
+}
+
 func applySrunJobOnlyOptions(
 	chosen map[string]srunOptionValue,
 	opts *crun.RunOptions,
@@ -1170,138 +1188,98 @@ func applySrunJobOnlyOptions(
 	now time.Time,
 	warn func(string),
 ) error {
-	if v, ok := chosen["partition"]; ok {
-		if stepMode {
-			warn("The option --partition/-p is ignored in step mode because nodes are already allocated.")
-		} else {
-			part, multi, err := parseSrunFirstCSV(v.value, "partition")
-			if err != nil {
-				return err
-			}
-			if multi {
-				warn(fmt.Sprintf("Multiple partitions in --partition=%s are not supported by Crane; using first partition %q.", v.value, part))
-			}
-			opts.Partition = part
+	skipInStep := func(flag string) bool {
+		if !stepMode {
+			return false
 		}
+		warn(fmt.Sprintf("The option %s is ignored in step mode because nodes are already allocated.", flag))
+		return true
 	}
-	if v, ok := chosen["account"]; ok && v.value != "" {
-		if stepMode {
-			warn("The option --account/-A is ignored in step mode because nodes are already allocated.")
-		} else {
-			opts.Account = v.value
+
+	if v, ok := chosen["partition"]; ok && !skipInStep("--partition/-p") {
+		part, multi, err := parseSrunFirstCSV(v.value, "partition")
+		if err != nil {
+			return err
 		}
+		if multi {
+			warn(fmt.Sprintf("Multiple partitions in --partition=%s are not supported by Crane; using first partition %q.", v.value, part))
+		}
+		opts.Partition = part
 	}
-	if v, ok := chosen["qos"]; ok && v.value != "" {
-		if stepMode {
-			warn("The option --qos/-q is ignored in step mode because nodes are already allocated.")
-		} else {
-			opts.Qos = v.value
-		}
+	if v, ok := chosen["account"]; ok && v.value != "" && !skipInStep("--account/-A") {
+		opts.Account = v.value
 	}
-	if v, ok := chosen["reservation"]; ok {
-		if stepMode {
-			warn("The option --reservation is ignored in step mode because nodes are already allocated.")
-		} else {
-			resv, multi, err := parseSrunFirstCSV(v.value, "reservation")
-			if err != nil {
-				return err
-			}
-			if multi {
-				warn(fmt.Sprintf("Multiple reservations in --reservation=%s are not supported by Crane; using first reservation %q.", v.value, resv))
-			}
-			opts.Reservation = resv
-		}
+	if v, ok := chosen["qos"]; ok && v.value != "" && !skipInStep("--qos/-q") {
+		opts.Qos = v.value
 	}
-	if _, ok := chosen["hold"]; ok {
-		if stepMode {
-			warn("The option --hold/-H is ignored in step mode because nodes are already allocated.")
-		} else {
-			opts.Hold = true
+	if v, ok := chosen["reservation"]; ok && !skipInStep("--reservation") {
+		resv, multi, err := parseSrunFirstCSV(v.value, "reservation")
+		if err != nil {
+			return err
 		}
+		if multi {
+			warn(fmt.Sprintf("Multiple reservations in --reservation=%s are not supported by Crane; using first reservation %q.", v.value, resv))
+		}
+		opts.Reservation = resv
 	}
-	if v, ok := chosen["wckey"]; ok {
-		if stepMode {
-			warn("The option --wckey is ignored in step mode because nodes are already allocated.")
-		} else {
-			w := v.value
-			opts.Wckey = &w
-		}
+	if _, ok := chosen["hold"]; ok && !skipInStep("--hold/-H") {
+		opts.Hold = true
 	}
-	if v, ok := chosen["begin"]; ok {
-		if stepMode {
-			warn("The option --begin/-b is ignored in step mode because nodes are already allocated.")
-		} else {
-			t, _, err := utils.ParseSlurmDate(strings.TrimSpace(v.value), now)
-			if err != nil {
-				return srunArgErr("Invalid --begin specification %q.", v.value)
-			}
-			opts.BeginTime = timestamppb.New(t)
-		}
+	if v, ok := chosen["wckey"]; ok && !skipInStep("--wckey") {
+		w := v.value
+		opts.Wckey = &w
 	}
-	if v, ok := chosen["deadline"]; ok {
-		if stepMode {
-			warn("The option --deadline is ignored in step mode because nodes are already allocated.")
-		} else {
-			t, _, err := utils.ParseSlurmDate(strings.TrimSpace(v.value), now)
-			if err != nil {
-				return srunArgErr("Invalid --deadline specification %q.", v.value)
-			}
-			opts.DeadlineTime = timestamppb.New(t)
+	if v, ok := chosen["begin"]; ok && !skipInStep("--begin/-b") {
+		t, _, err := utils.ParseSlurmDate(strings.TrimSpace(v.value), now)
+		if err != nil {
+			return srunArgErr("Invalid --begin specification %q.", v.value)
 		}
+		opts.BeginTime = timestamppb.New(t)
+	}
+	if v, ok := chosen["deadline"]; ok && !skipInStep("--deadline") {
+		t, _, err := utils.ParseSlurmDate(strings.TrimSpace(v.value), now)
+		if err != nil {
+			return srunArgErr("Invalid --deadline specification %q.", v.value)
+		}
+		opts.DeadlineTime = timestamppb.New(t)
 	}
 	if opts.BeginTime != nil && opts.DeadlineTime != nil && opts.DeadlineTime.AsTime().Before(opts.BeginTime.AsTime()) {
 		return srunArgErr("Incompatible --begin and --deadline time specification.")
 	}
-	if v, ok := chosen["licenses"]; ok {
-		if stepMode {
-			warn("The option --licenses/-L is ignored in step mode because nodes are already allocated.")
-		} else {
-			lics, isOr, err := parseSrunLicenses(v.value, warn)
-			if err != nil {
-				return srunArgErr("Invalid --licenses value %q: %v", v.value, err)
-			}
-			opts.Licenses = lics
-			opts.IsLicensesOr = isOr
+	if v, ok := chosen["licenses"]; ok && !skipInStep("--licenses/-L") {
+		lics, isOr, err := parseSrunLicenses(v.value, warn)
+		if err != nil {
+			return srunArgErr("Invalid --licenses value %q: %v", v.value, err)
+		}
+		opts.Licenses = lics
+		opts.IsLicensesOr = isOr
+	}
+	if v, ok := chosen["dependency"]; ok && v.value != "" && !skipInStep("--dependency/-d") {
+		deps, err := parseSrunDependencies(v.value, warn)
+		if err != nil {
+			return srunArgErr("Invalid --dependency value %q: %v", v.value, err)
+		}
+		opts.Dependencies = deps
+	}
+	if v, ok := chosen["mail-type"]; ok && !skipInStep("--mail-type") {
+		normalized, mailWarns, err := util.ParseSlurmMailType(v.value)
+		if err != nil {
+			return srunArgErr("Invalid --mail-type value %q: %v", v.value, err)
+		}
+		for _, mw := range mailWarns {
+			warn(mw)
+		}
+		if kept := filterSupportedMailTypes(normalized); kept != "" {
+			opts.MailType = kept
+			opts.MailTypeSet = true
 		}
 	}
-	if v, ok := chosen["dependency"]; ok && v.value != "" {
-		if stepMode {
-			warn("The option --dependency/-d is ignored in step mode because nodes are already allocated.")
-		} else {
-			deps, err := parseSrunDependencies(v.value, warn)
-			if err != nil {
-				return srunArgErr("Invalid --dependency value %q: %v", v.value, err)
-			}
-			opts.Dependencies = deps
+	if v, ok := chosen["mail-user"]; ok && !skipInStep("--mail-user") {
+		if _, err := util.ParseMailUser(v.value); err != nil {
+			return srunArgErr("Invalid --mail-user value %q: %v", v.value, err)
 		}
-	}
-	if v, ok := chosen["mail-type"]; ok {
-		if stepMode {
-			warn("The option --mail-type is ignored in step mode because nodes are already allocated.")
-		} else {
-			normalized, mailWarns, err := util.ParseSlurmMailType(v.value)
-			if err != nil {
-				return srunArgErr("Invalid --mail-type value %q: %v", v.value, err)
-			}
-			for _, mw := range mailWarns {
-				warn(mw)
-			}
-			if kept := filterSupportedMailTypes(normalized); kept != "" {
-				opts.MailType = kept
-				opts.MailTypeSet = true
-			}
-		}
-	}
-	if v, ok := chosen["mail-user"]; ok {
-		if stepMode {
-			warn("The option --mail-user is ignored in step mode because nodes are already allocated.")
-		} else {
-			if _, err := util.ParseMailUser(v.value); err != nil {
-				return srunArgErr("Invalid --mail-user value %q: %v", v.value, err)
-			}
-			opts.MailUser = v.value
-			opts.MailUserSet = true
-		}
+		opts.MailUser = v.value
+		opts.MailUserSet = true
 	}
 	return nil
 }
@@ -1351,17 +1329,18 @@ func applySrunExecutionOptions(
 	}
 
 	if v, ok := chosen["exclusive"]; ok {
-		switch strings.ToLower(strings.TrimSpace(v.value)) {
-		case "", "exclusive", "allocation":
+		enable, unsupported, err := parseSrunExclusiveMode(v.value)
+		if err != nil {
+			return err
+		}
+		if unsupported {
+			warn(fmt.Sprintf("The feature --exclusive=%s is not yet supported by Crane, the use is ignored.", v.value))
+		} else if enable {
 			if stepMode {
 				warn("The option --exclusive is ignored in step mode because nodes are already allocated.")
 			} else {
 				opts.Exclusive = true
 			}
-		case "user", "mcs", "topo", "oversubscribe":
-			warn(fmt.Sprintf("The feature --exclusive=%s is not yet supported by Crane, the use is ignored.", v.value))
-		default:
-			return srunArgErr("Invalid --exclusive value %q.", v.value)
 		}
 	}
 
@@ -1387,17 +1366,15 @@ func applySrunExecutionOptions(
 	}
 
 	if v, ok := chosen["x11"]; ok {
-		switch strings.ToLower(strings.TrimSpace(v.value)) {
-		case "", "all":
-			opts.X11 = true
-			opts.X11Fwd = true
-		case "first", "last", "batch":
-			warn(fmt.Sprintf("The node-selection mode --x11=%s is not natively supported by Crane; enabling X11 forwarding.", v.value))
-			opts.X11 = true
-			opts.X11Fwd = true
-		default:
-			return srunArgErr("Invalid --x11 value %q.", v.value)
+		warnNodeMode, err := parseSrunX11Mode(v.value)
+		if err != nil {
+			return err
 		}
+		if warnNodeMode {
+			warn(fmt.Sprintf("The node-selection mode --x11=%s is not natively supported by Crane; enabling X11 forwarding.", v.value))
+		}
+		opts.X11 = true
+		opts.X11Fwd = true
 	}
 
 	if v, ok := chosen["pty"]; ok {
@@ -1467,9 +1444,7 @@ func applySrunEnvironment(
 	env map[string]string,
 	inCraneJob bool,
 	inheritCurrentCraneJob bool,
-	stepMode bool,
 	crossJobTarget bool,
-	chosen map[string]srunOptionValue,
 	record func(name, val string, attached, fromCLI bool),
 ) {
 	truthy := func(key string) bool {
@@ -2241,17 +2216,25 @@ func addSrunGresEntry(m *protos.GresMap, name, typ string, count uint64) error {
 	return nil
 }
 
+func sumGresSpecified(spec map[string]uint64, name string) (uint64, error) {
+	var total uint64
+	for _, cnt := range spec {
+		if total > math.MaxUint64-cnt {
+			return 0, fmt.Errorf("gres count overflow for %s", name)
+		}
+		total += cnt
+	}
+	return total, nil
+}
+
 func finalizeGresMapTotals(m *protos.GresMap) error {
 	for name, gc := range m.NameGresMap {
 		if len(gc.Specified) == 0 {
 			continue
 		}
-		var total uint64
-		for _, cnt := range gc.Specified {
-			if total > math.MaxUint64-cnt {
-				return fmt.Errorf("gres count overflow for %s", name)
-			}
-			total += cnt
+		total, err := sumGresSpecified(gc.Specified, name)
+		if err != nil {
+			return err
 		}
 		gc.Total = total
 	}
@@ -2273,12 +2256,9 @@ func mergeSrunGresCount(base, overlay *protos.GresCount, name string) (*protos.G
 			mergedSpec[typ] = cnt
 		}
 	}
-	var total uint64
-	for _, cnt := range mergedSpec {
-		if total > math.MaxUint64-cnt {
-			return nil, fmt.Errorf("gres count overflow for %s", name)
-		}
-		total += cnt
+	total, err := sumGresSpecified(mergedSpec, name)
+	if err != nil {
+		return nil, err
 	}
 	return &protos.GresCount{
 		Total:     total,
@@ -2732,31 +2712,13 @@ func parseSrunLicenses(v string, warn func(string)) ([]*protos.JobToCtld_License
 	return entries, hasPipe, nil
 }
 
-func hasTopLevel(s string, target byte) bool {
-	depth := 0
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '[':
-			depth++
-		case ']':
-			if depth > 0 {
-				depth--
-			}
-		default:
-			if depth == 0 && s[i] == target {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func splitTopLevel(s string, sep byte) []string {
+func splitTopLevelBracketed(s string, sepA, sepB byte) ([]string, byte, error) {
 	var parts []string
+	var used byte
 	depth := 0
 	start := 0
 	for i := 0; i < len(s); i++ {
-		switch s[i] {
+		switch c := s[i]; c {
 		case '[':
 			depth++
 		case ']':
@@ -2764,14 +2726,18 @@ func splitTopLevel(s string, sep byte) []string {
 				depth--
 			}
 		default:
-			if depth == 0 && s[i] == sep {
+			if depth == 0 && (c == sepA || (sepB != 0 && c == sepB)) {
+				if used != 0 && used != c {
+					return nil, 0, fmt.Errorf("cannot mix %q and %q in dependency specification", sepA, sepB)
+				}
+				used = c
 				parts = append(parts, s[start:i])
 				start = i + 1
 			}
 		}
 	}
 	parts = append(parts, s[start:])
-	return parts
+	return parts, used, nil
 }
 
 func isValidSlurmArrayTaskSelector(inner string) bool {
@@ -2812,16 +2778,13 @@ func parseSrunDependencies(value string, warn func(string)) (*protos.Dependencie
 	if value == "" || value == "0" {
 		return nil, nil
 	}
-	sep := byte(',')
-	if hasTopLevel(value, '?') {
-		if hasTopLevel(value, ',') {
-			return nil, fmt.Errorf("cannot mix ',' and '?' in dependency specification")
-		}
-		sep = '?'
+	clauses, usedSep, err := splitTopLevelBracketed(strings.ToLower(value), ',', '?')
+	if err != nil {
+		return nil, err
 	}
-	result := &protos.Dependencies{IsOr: sep == '?'}
+	result := &protos.Dependencies{IsOr: usedSep == '?'}
 	seen := make(map[uint32]*protos.DependencyCondition)
-	for _, clause := range splitTopLevel(strings.ToLower(value), sep) {
+	for _, clause := range clauses {
 		clause = strings.TrimSpace(clause)
 		if clause == "" {
 			return nil, fmt.Errorf("empty dependency clause")
@@ -2850,7 +2813,8 @@ func parseSrunDependencies(value string, warn func(string)) (*protos.Dependencie
 		default:
 			return nil, fmt.Errorf("unknown dependency type %q", kind)
 		}
-		for _, target := range splitTopLevel(ids, ':') {
+		targets, _, _ := splitTopLevelBracketed(ids, ':', 0)
+		for _, target := range targets {
 			identifier, delay, delayed := strings.Cut(target, "+")
 			base, task, hasTask := strings.Cut(identifier, "_")
 			id, err := strconv.ParseUint(base, 10, 32)
