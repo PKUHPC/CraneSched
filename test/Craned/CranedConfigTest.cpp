@@ -95,6 +95,21 @@ TEST_F(CranedCompletionConfigTest, PidsPolicyDefaultsAndAcceptsValidConfigs) {
   EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 0U);
   EXPECT_EQ(g_config.CranedConf.MinPidsMax, 64U);
   EXPECT_EQ(g_config.CranedConf.MaxPidsMax, 64U);
+
+  ParseCranedConfig(
+      YAML::Load("Craned: {PidsMaxPerCpu: 0, MinPidsMax: 0, MaxPidsMax: 256}"));
+  EXPECT_TRUE(g_config.CranedConf.ConstrainPids);
+  EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 0U);
+  EXPECT_EQ(g_config.CranedConf.MinPidsMax, 0U);
+  EXPECT_EQ(g_config.CranedConf.MaxPidsMax, 256U);
+
+  ParseCranedConfig(YAML::Load(
+      "Craned: {ConstrainPids: false, PidsMaxPerCpu: 0, MinPidsMax: 0, "
+      "MaxPidsMax: 0}"));
+  EXPECT_FALSE(g_config.CranedConf.ConstrainPids);
+  EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 0U);
+  EXPECT_EQ(g_config.CranedConf.MinPidsMax, 0U);
+  EXPECT_EQ(g_config.CranedConf.MaxPidsMax, 0U);
 }
 
 TEST_F(CranedCompletionConfigTest, RejectsInvalidPidsPolicyWithFieldName) {
@@ -134,6 +149,22 @@ TEST_F(CranedCompletionConfigTest, RejectsInvalidPidsPolicyWithFieldName) {
       },
       ::testing::ExitedWithCode(1),
       "Craned[.]MinPidsMax cannot exceed Craned[.]MaxPidsMax");
+  for (const char* cfg :
+       {"Craned: {ConstrainPids: true, PidsMaxPerCpu: 0, MinPidsMax: 0, "
+        "MaxPidsMax: 0}",
+        "Craned: {PidsMaxPerCpu: 0, MinPidsMax: 0}"}) {
+    SCOPED_TRACE(cfg);
+    EXPECT_EXIT(
+        {
+          spdlog::set_default_logger(
+              spdlog::stderr_color_mt("pids-all-zero-test"));
+          ParseCranedConfig(YAML::Load(cfg));
+        },
+        ::testing::ExitedWithCode(1),
+        "When Craned[.]ConstrainPids is true, at least one of "
+        "Craned[.]PidsMaxPerCpu, Craned[.]MinPidsMax, or Craned[.]MaxPidsMax "
+        "must be greater than 0");
+  }
 }
 
 TEST(CranedStartupTest,

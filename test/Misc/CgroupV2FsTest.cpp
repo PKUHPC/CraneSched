@@ -365,7 +365,7 @@ TEST(CgroupPidsPolicyTest, ComputesScaledClampedAndDisabledLimits) {
   EXPECT_EQ(ComputeCgroupPidsMax(1.0, capped), 1024U);
   EXPECT_EQ(ComputeCgroupPidsMax(8.0, capped), 4096U);
 
-  // Fixed limit (per_cpu = 0).
+  // Fixed limit (per_cpu = 0) via MinPidsMax or MaxPidsMax.
   const CgroupPidsPolicy fixed{
       .constrain_pids = true,
       .pids_max_per_cpu = 0,
@@ -373,6 +373,13 @@ TEST(CgroupPidsPolicyTest, ComputesScaledClampedAndDisabledLimits) {
       .max_pids_max = 0,
   };
   EXPECT_EQ(ComputeCgroupPidsMax(4.0, fixed), 256U);
+  const CgroupPidsPolicy fixed_max{
+      .constrain_pids = true,
+      .pids_max_per_cpu = 0,
+      .min_pids_max = 0,
+      .max_pids_max = 256,
+  };
+  EXPECT_EQ(ComputeCgroupPidsMax(4.0, fixed_max), 256U);
 
   // Scaled without floor.
   const CgroupPidsPolicy no_floor{
@@ -385,7 +392,9 @@ TEST(CgroupPidsPolicyTest, ComputesScaledClampedAndDisabledLimits) {
   EXPECT_EQ(ComputeCgroupPidsMax(2.0, no_floor), 128U);
   EXPECT_FALSE(ComputeCgroupPidsMax(0.0, no_floor).has_value());
 
-  // Disabled policy or all zeros yields std::nullopt.
+  // Disabled policy yields std::nullopt. ParseCranedConfig rejects
+  // constrain_pids=true with all three limits equal to 0, while
+  // ComputeCgroupPidsMax defensively returns std::nullopt for direct callers.
   const CgroupPidsPolicy disabled{.constrain_pids = false};
   EXPECT_FALSE(ComputeCgroupPidsMax(4.0, disabled).has_value());
   const CgroupPidsPolicy all_zero{

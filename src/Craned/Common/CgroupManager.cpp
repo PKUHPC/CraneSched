@@ -1200,6 +1200,9 @@ CgroupManager::CreateOrOpenCgroup(const std::string& cgroup_str,
   } else {
     CRANE_WARN("cgroup version is not supported.");
   }
+  if (cg_unique_ptr == nullptr) {
+    return std::unexpected(CraneErrCode::ERR_CGROUP);
+  }
   return cg_unique_ptr;
 }
 

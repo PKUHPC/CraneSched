@@ -380,6 +380,14 @@ void ParseCranedConfig(const YAML::Node& config) {
       CRANE_ERROR("Craned.MinPidsMax cannot exceed Craned.MaxPidsMax.");
       std::exit(1);
     }
+    if (conf.ConstrainPids && conf.PidsMaxPerCpu == 0 && conf.MinPidsMax == 0 &&
+        conf.MaxPidsMax == 0) {
+      CRANE_ERROR(
+          "When Craned.ConstrainPids is true, at least one of "
+          "Craned.PidsMaxPerCpu, Craned.MinPidsMax, or Craned.MaxPidsMax "
+          "must be greater than 0.");
+      std::exit(1);
+    }
   }
   g_config.CranedConf = std::move(conf);
 }
