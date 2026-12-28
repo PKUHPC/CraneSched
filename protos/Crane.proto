@@ -138,8 +138,20 @@ message NodeState {
   string node_addr = 4;
 }
 
+message NodeRuntimeState {
+  string node_name = 1;
+  bool drain = 2;
+  string state_reason = 3;
+  optional uint32 state_reason_uid = 4;
+  google.protobuf.Timestamp state_reason_time = 5;
+  bool has_registered = 6;
+  NodeOutage outage = 7;
+  CranedPowerState power_state = 8;
+}
+
 message NodeStateSnapshot {
   repeated NodeState nodes = 1;
+  repeated NodeRuntimeState runtime_states = 2;
 }
 
 message CreateNodesRequest {

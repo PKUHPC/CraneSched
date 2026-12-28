@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	maxRetries    = 3
-	retryInterval = 5 * time.Second
+	maxRetries = 3
 )
+
+var retryInterval = 5 * time.Second
 
 type PowerManager struct {
 	config    *Config
@@ -65,8 +66,21 @@ func NewPowerManager(config *Config) *PowerManager {
 }
 
 func (c *PowerManager) RegisterNode(nodeID string) {
-	if _, exists := c.nodesInfo.Load(nodeID); exists {
-		log.Debugf("Node %s already registered, skip registration", nodeID)
+	if value, exists := c.nodesInfo.Load(nodeID); exists {
+		info := value.(*NodeInfo)
+		targetState := info.State
+		if targetState != Active && targetState != Idle {
+			if len(info.Jobs) > 0 {
+				targetState = Active
+			} else {
+				targetState = Idle
+			}
+			log.Infof("Node %s re-registered while tracked as %s; reconciling to %s", nodeID, info.State, targetState)
+			c.updateNodeState(nodeID, targetState)
+			return
+		}
+		log.Debugf("Node %s already registered (state=%s), replaying power state to CraneCtld", nodeID, targetState)
+		c.notifyCtldPowerStateChange(nodeID, targetState)
 		return
 	}
 
@@ -276,6 +290,7 @@ func (c *PowerManager) updateNodeState(nodeID string, newState NodeState) {
 		}
 		oldState := info.State
 		newInfo := &NodeInfo{
+			Exclude:             info.Exclude,
 			State:               newState,
 			LastStateChangeTime: currentTime,
 			Jobs:                info.Jobs,
@@ -327,7 +342,6 @@ func (c *PowerManager) notifyCtldPowerStateChange(nodeID string, state NodeState
 		if attempt > 1 {
 			log.Warnf("Retrying PowerStateChange for node %s, attempt %d/%d", nodeID, attempt, maxRetries)
 			time.Sleep(retryInterval)
-			c.initCtldClient()
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -338,22 +352,28 @@ func (c *PowerManager) notifyCtldPowerStateChange(nodeID string, state NodeState
 		if err != nil {
 			log.Warnf("Attempt %d/%d: Failed to call PowerStateChange RPC for node %s: %v",
 				attempt, maxRetries, nodeID, err)
-
-			if attempt == maxRetries {
+			if attempt < maxRetries {
+				c.initCtldClient()
+			} else {
 				log.Errorf("All retry attempts failed for PowerStateChange RPC for node %s", nodeID)
 			}
 			continue
 		}
 
 		if !reply.Ok {
-			log.Errorf("Failed to update node %s power state in CraneCtld", nodeID)
-		} else {
-			// Log at Debug level for routine Idle <-> Active transitions, Info for power state changes
-			if state == Idle || state == Active {
-				log.Debugf("Successfully updated node %s power state to %s in CraneCtld", nodeID, powerType)
-			} else {
-				log.Infof("Successfully updated node %s power state to %s in CraneCtld", nodeID, powerType)
+			log.Warnf("Attempt %d/%d: CraneCtld rejected PowerStateChange for node %s",
+				attempt, maxRetries, nodeID)
+			if attempt == maxRetries {
+				log.Errorf("All retry attempts rejected for PowerStateChange RPC for node %s", nodeID)
 			}
+			continue
+		}
+
+		// Log at Debug level for routine Idle <-> Active transitions, Info for power state changes
+		if state == Idle || state == Active {
+			log.Debugf("Successfully updated node %s power state to %s in CraneCtld", nodeID, powerType)
+		} else {
+			log.Infof("Successfully updated node %s power state to %s in CraneCtld", nodeID, powerType)
 		}
 
 		return
