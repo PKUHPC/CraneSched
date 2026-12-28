@@ -1353,6 +1353,10 @@ func attachAfterRunWithDeps(ctx context.Context, f *Flags, jobId, stepId uint32,
 			if errors.As(streamErr, &cmdExitErr) {
 				return cmdExitErr
 			}
+			var craneErr *util.CraneError
+			if errors.As(streamErr, &craneErr) {
+				return craneErr
+			}
 			if handled, postErr := queryTerminalStatus(nil); handled {
 				return postErr
 			}

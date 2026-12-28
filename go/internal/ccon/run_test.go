@@ -923,6 +923,27 @@ func TestAttachAfterRunStateMachine(t *testing.T) {
 			}
 		})
 
+		t.Run("structured CraneError passes through without Stream connection lost", func(t *testing.T) {
+			deps := attachDeps{
+				attach: func(ctx context.Context, req *protos.AttachContainerStepRequest) (*protos.AttachContainerStepReply, error) {
+					return &protos.AttachContainerStepReply{Ok: true, Url: "http://node01/attach/1"}, nil
+				},
+				stream: func(ctx context.Context, url string, opts StreamOptions, jobID, stepID uint32) (bool, error) {
+					return false, util.NewCraneErr(util.ErrorBackend, "Command exited with invalid status: 999")
+				},
+				queryStep: func(ctx context.Context, jobID, stepID uint32) (*protos.JobInfo, *protos.StepInfo, error) {
+					t.Fatal("queryStep must not run for structured stream CraneError")
+					return nil, nil, nil
+				},
+				out: &bytes.Buffer{},
+			}
+			err := attachAfterRunWithDeps(t.Context(), &Flags{}, 100, 1, deps)
+			var craneErr *util.CraneError
+			if !errors.As(err, &craneErr) || !strings.Contains(craneErr.Error(), "invalid status: 999") || strings.Contains(craneErr.Error(), "Stream connection lost") {
+				t.Fatalf("err = (%T, %v), want direct CraneError without Stream connection lost", err, err)
+			}
+		})
+
 		t.Run("completed before attach returns nil", func(t *testing.T) {
 			var out bytes.Buffer
 			deps := attachDeps{

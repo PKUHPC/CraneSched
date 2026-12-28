@@ -752,11 +752,16 @@ TEST_F(ContainerTerminationTest,
     int32_t want_value;
   };
   for (const Case& tc : {
+           Case{-1, false, 255},
+           Case{128, false, 128},
+           Case{129, true, SIGHUP},
            Case{137, true, SIGKILL},
            Case{191, true, 63},
            Case{192, false, 192},
            Case{196, false, 196},
            Case{255, false, 255},
+           Case{324, false, 255},
+           Case{1000, false, 255},
        }) {
     auto container = MakeContainer(TaskFinalizeCause::NORMAL);
     const auto exec_id = container->GetExecId();

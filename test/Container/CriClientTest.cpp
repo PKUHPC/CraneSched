@@ -261,6 +261,14 @@ TEST(CriClientTest, EnforcesRuntimeCompatibilityAndTrustedLabels) {
   EXPECT_NE(exited_ctr.error().description().find("ctr-{1}"),
             std::string::npos);
 
+  ctr.set_state(cri::api::CONTAINER_UNKNOWN);
+  service.containers = {ctr};
+  auto unknown_ctr = client.GetContainerId({{"job_id", "42"}});
+  ASSERT_FALSE(unknown_ctr.has_value());
+  EXPECT_EQ(unknown_ctr.error().code(), CraneErrCode::ERR_CRI_GENERIC);
+  EXPECT_NE(unknown_ctr.error().description().find("ctr-{1}"),
+            std::string::npos);
+
   ctr.set_state(cri::api::CONTAINER_RUNNING);
   cri::api::Container ctr2 = ctr;
   ctr2.set_id("ctr-2");

@@ -358,10 +358,10 @@ func streamWithRunner(
 		if err == nil {
 			return false, nil
 		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
 		if errors.Is(err, context.Canceled) {
-			if ctx.Err() != nil {
-				return false, ctx.Err()
-			}
 			return false, nil
 		}
 		var exitErr k8sexec.ExitError

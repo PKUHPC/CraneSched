@@ -848,7 +848,7 @@ CraneExpectedRich<std::string> CriClient::Attach(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   return response.url();
@@ -883,7 +883,7 @@ CraneExpectedRich<std::string> CriClient::Exec(
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   return response.url();
@@ -1046,7 +1046,7 @@ CraneExpectedRich<std::vector<api::Container>> CriClient::ListContainers()
         static_cast<int>(status.error_code()), status.error_message());
     CRANE_ERROR("{}", error_msg);
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, error_msg));
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC, "{}", error_msg));
   }
 
   std::vector<api::Container> containers;
@@ -1128,10 +1128,15 @@ CraneExpectedRich<std::string> CriClient::GetContainerId(
         CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
         "Container '{}' is created but not running yet", container.id()));
   }
+  if (container.state() == api::CONTAINER_EXITED) {
+    return std::unexpected(FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_EXITED,
+                                         "Container '{}' has exited",
+                                         container.id()));
+  }
   if (container.state() != api::CONTAINER_RUNNING) {
     return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_EXITED,
-                      "Container '{}' is no longer running (state: {})",
+        FormatRichErr(CraneErrCode::ERR_CRI_GENERIC,
+                      "Container '{}' is in unexpected state (state: {})",
                       container.id(), static_cast<int>(container.state())));
   }
 

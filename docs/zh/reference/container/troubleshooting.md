@@ -291,6 +291,7 @@ ccon -p CPU run -p 8081:80 nginx:latest
 | `ERR_CRI_GENERIC` | CRI 运行时返回错误 | CRI 运行时（containerd/CRI-O）内部错误 | 查看容器运行时日志，检查镜像是否存在、容器配置是否正确 |
 | `ERR_CRI_DISABLED` | 容器功能未启用 | 集群未配置容器支持 | 联系管理员启用容器功能（参见 [容器功能部署](../../deployment/container.md)）|
 | `ERR_CRI_CONTAINER_NOT_READY` | 容器未就绪 | 作业处于 Pending 状态或容器尚未启动完成 | 请等待作业进入 Running 状态，使用 `ccon ps` 检查容器状态 |
+| `ERR_CRI_CONTAINER_EXITED` | 容器已退出 | attach/exec 前容器已经结束运行 | 使用 `ccon ps -a` / `cacct` 查看终态，并通过 `ccon logs` 查看日志 |
 | `ERR_CRI_MULTIPLE_NODES` | 多节点操作不支持 | 在多节点作业步上执行了不支持的容器操作 | 某些容器操作仅支持单节点作业步 |
 
 ## 获取帮助

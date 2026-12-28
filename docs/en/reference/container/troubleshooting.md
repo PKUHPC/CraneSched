@@ -291,6 +291,7 @@ Container operations may return these error codes. See [Error Code Reference](..
 | `ERR_CRI_GENERIC` | CRI runtime error | Internal error from CRI runtime (containerd/CRI-O) | Check container runtime logs, verify image exists and container config is correct |
 | `ERR_CRI_DISABLED` | Container support disabled | Cluster has not configured container support | Contact administrator to enable container support (see [Container Deployment](../../deployment/container.md)) |
 | `ERR_CRI_CONTAINER_NOT_READY` | Container not ready | Job is pending or container has not finished starting | Please wait for job to enter Running state, check container status with `ccon ps` |
+| `ERR_CRI_CONTAINER_EXITED` | Container has exited | Container already finished before attach/exec | Check final job/step status with `ccon ps -a` / `cacct` and view output with `ccon logs` |
 | `ERR_CRI_MULTIPLE_NODES` | Multi-node operation unsupported | Attempted unsupported container operation on multi-node step | Some container operations only support single-node steps |
 
 ## Getting Help

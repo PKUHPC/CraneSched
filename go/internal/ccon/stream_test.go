@@ -393,6 +393,36 @@ func TestStreamWithRunnerExitErrorAndRetry(t *testing.T) {
 			t.Fatalf("detachOut = %q, want detach notice", detachOut.String())
 		}
 	})
+
+	t.Run("parent context cancellation stops immediately without retry even on raw transport error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		attempts := 0
+		detached, err := streamWithRunner(
+			ctx,
+			"http://node01/attach/2",
+			StreamOptions{Stdout: true, Transport: "spdy"},
+			100, 1,
+			nil, false, &bytes.Buffer{},
+			func(runCtx context.Context, streamURL string, opts StreamOptions, stdin io.Reader) error {
+				attempts++
+				cancel()
+				return errors.New("use of closed network connection")
+			},
+			func(ctx context.Context, d time.Duration) error {
+				t.Fatal("must not sleep or retry after parent cancellation")
+				return nil
+			},
+		)
+		if detached {
+			t.Fatal("detached = true, want false")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts)
+		}
+	})
 }
 
 // stepReader hands out its chunks one at a time, simulating a TTY that

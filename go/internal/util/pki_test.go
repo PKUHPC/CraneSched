@@ -1888,6 +1888,49 @@ func TestRefreshCertInterceptorConcurrencyAndLifecycle(t *testing.T) {
 				t.Fatalf("both conn0 and racing conn1 must be closed, got conn0=%v conn1=%v", conn0.GetState(), conn1.GetState())
 			}
 		})
+
+		t.Run("during cert refresh skips dialing replacement conn", func(t *testing.T) {
+			conn0 := newTestDummyClientConn(t)
+			state := &refreshConnState{}
+			state.setInitialConn(conn0)
+
+			refreshEntered := make(chan struct{})
+			releaseRefresh, openRefresh := newTestGate(t)
+			var dialCalls atomic.Int32
+			interceptor := newRefreshCertInterceptor(
+				state,
+				func(context.Context) error {
+					close(refreshEntered)
+					<-releaseRefresh
+					return nil
+				},
+				func(context.Context) (*grpc.ClientConn, error) {
+					dialCalls.Add(1)
+					return newTestDummyClientConn(t), nil
+				},
+			)
+
+			done := make(chan error, 1)
+			go func() {
+				done <- interceptor(t.Context(), "/crane.CraneCtld/First", nil, nil, conn0,
+					func(_ context.Context, _ string, _, _ any, cc *grpc.ClientConn, _ ...grpc.CallOption) error {
+						return status.Error(codes.Unauthenticated, "expired cert")
+					})
+			}()
+			waitSignal(t, refreshEntered, "refreshCertificateFunc to start")
+
+			if err := state.close(); err != nil {
+				t.Fatalf("state.close during cert refresh failed: %v", err)
+			}
+			openRefresh()
+
+			if err := waitErr(t, done, "call racing with close during cert refresh"); status.Code(err) != codes.Canceled {
+				t.Fatalf("got %v (code=%v), want Canceled", err, status.Code(err))
+			}
+			if got := dialCalls.Load(); got != 0 {
+				t.Fatalf("updateConnFunc dial calls = %d, want 0 after close", got)
+			}
+		})
 	})
 
 	t.Run("context cancelled during updateConnFunc installs new conn without invoking retry", func(t *testing.T) {

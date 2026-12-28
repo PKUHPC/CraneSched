@@ -607,6 +607,19 @@ func (s *refreshConnState) doRefresh(
 		return nil, nil, ctxErr
 	}
 
+	s.mu.Lock()
+	if s.closed {
+		closeErr := clientConnClosingError()
+		attempt.err = closeErr
+		attempt.handOff = false
+		s.refresh = nil
+		close(attempt.done)
+		finished = true
+		s.mu.Unlock()
+		return nil, nil, closeErr
+	}
+	s.mu.Unlock()
+
 	newConn, dialErr := updateConnFunc(ctx)
 	if dialErr != nil {
 		finishAttempt(dialErr, ctx.Err() != nil)

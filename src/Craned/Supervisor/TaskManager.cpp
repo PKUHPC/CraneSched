@@ -2709,7 +2709,14 @@ const TaskExitInfo& ContainerInstance::HandleContainerExited(
   if (is_exited) {
     m_has_cri_exit_status_ = true;
   }
-  const int32_t exit_code = status.exit_code();
+  int32_t exit_code = status.exit_code();
+  if (exit_code < 0 || exit_code > 255) {
+    CRANE_WARN(
+        "CRI reported out-of-range container exit_code {} for container {}; "
+        "clamping to 255",
+        exit_code, m_container_id_);
+    exit_code = 255;
+  }
   constexpr int32_t kSignalExitMin =
       static_cast<int32_t>(ExitCode::KCrunExitCodeStatusNum) + 1;
   constexpr int32_t kSignalExitMax =
