@@ -349,6 +349,14 @@ message RuntimeAttrOfJob {
   google.protobuf.Timestamp last_step_end_time = 36;
   // Total duration the job spent suspended across prior suspend/resume cycles.
   google.protobuf.Duration accumulated_suspended_duration = 37;
+  // For array parents: whether at least one child has actually started,
+  // distinguishing persisted actual start_time from pending scheduler
+  // estimates.
+  optional bool array_parent_started = 38;
+  // For array children: whether this child attempt passed the live start
+  // callback (AllocSteps succeeded), distinguishing genuine starts from
+  // pre-RPC scheduling timestamps during recovery.
+  optional bool array_child_started = 39;
 }
 
 message StepToCtld {
@@ -1100,6 +1108,7 @@ enum ErrCode {
   ERR_PARTITION_MAX_SUBMIT_JOBS_PER_USER = 109;     // Partition max_submit_jobs exceeded (user dimension)
   ERR_PARTITION_MAX_SUBMIT_JOBS_PER_ACCOUNT = 110;  // Partition max_submit_jobs exceeded (account dimension)
   ERR_REQUESTED_NODES_NOT_IN_PARTITION = 111;       // Requested nodes are not in the partition
+  ERR_CRI_CONTAINER_EXITED = 112;  // Container job/step is completing, already exited, or no longer running.
 }
 
 enum EntityType {

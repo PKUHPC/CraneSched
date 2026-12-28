@@ -332,6 +332,71 @@ CraneErrCode ApplyUserNsMountMappings_(const PasswordEntry& pwd, gid_t egid,
   return CraneErrCode::SUCCESS;
 }
 
+struct BindFsMountOffsets {
+  int64_t uid_offset{0};
+  int64_t gid_offset{0};
+};
+
+std::expected<BindFsMountOffsets, std::string> ComputeBindFsMountOffsets_(
+    uid_t kuid, gid_t kgid,
+    const runtime::v1::LinuxContainerSecurityContext& sec_ctx) {
+  if (!sec_ctx.has_run_as_user() || !sec_ctx.has_run_as_group()) {
+    return std::unexpected(
+        "missing run_as_user/run_as_group in container config");
+  }
+  const int64_t raw_run_as_user = sec_ctx.run_as_user().value();
+  const int64_t raw_run_as_group = sec_ctx.run_as_group().value();
+  if (raw_run_as_user < 0 ||
+      raw_run_as_user > std::numeric_limits<uint32_t>::max() ||
+      raw_run_as_group < 0 ||
+      raw_run_as_group > std::numeric_limits<uint32_t>::max()) {
+    return std::unexpected(
+        std::format("invalid run_as identity: uid={}, gid={}", raw_run_as_user,
+                    raw_run_as_group));
+  }
+  const uint32_t run_as_user = static_cast<uint32_t>(raw_run_as_user);
+  const uint32_t run_as_group = static_cast<uint32_t>(raw_run_as_group);
+
+  const auto& userns_opts = sec_ctx.namespace_options().userns_options();
+  auto find_mapping = [](uint32_t id,
+                         const auto& ranges) -> const runtime::v1::IDMapping* {
+    for (const auto& range : ranges) {
+      if (id >= range.container_id() &&
+          static_cast<uint64_t>(id) -
+                  static_cast<uint64_t>(range.container_id()) <
+              static_cast<uint64_t>(range.length())) {
+        return &range;
+      }
+    }
+    return nullptr;
+  };
+
+  const auto* uid_mapping = find_mapping(run_as_user, userns_opts.uids());
+  if (uid_mapping == nullptr) {
+    return std::unexpected(std::format(
+        "no userns UID mapping covers run_as_user {}", run_as_user));
+  }
+  const auto* gid_mapping = find_mapping(run_as_group, userns_opts.gids());
+  if (gid_mapping == nullptr) {
+    return std::unexpected(std::format(
+        "no userns GID mapping covers run_as_group {}", run_as_group));
+  }
+
+  auto uid_offset = bindfs::IdMappedBindFs::ComputeOffset(
+      uid_mapping->host_id(), uid_mapping->container_id(),
+      uid_mapping->length(), run_as_user, kuid);
+  if (!uid_offset) {
+    return std::unexpected(std::format("UID mapping: {}", uid_offset.error()));
+  }
+  auto gid_offset = bindfs::IdMappedBindFs::ComputeOffset(
+      gid_mapping->host_id(), gid_mapping->container_id(),
+      gid_mapping->length(), run_as_group, kgid);
+  if (!gid_offset) {
+    return std::unexpected(std::format("GID mapping: {}", gid_offset.error()));
+  }
+  return BindFsMountOffsets{*uid_offset, *gid_offset};
+}
+
 std::expected<std::filesystem::path, std::string> ResolveContainerLogFile_(
     const cri::api::PodSandboxConfig& pod_config, step_id_t step_id,
     std::string_view craned_id) {
@@ -2644,10 +2709,27 @@ const TaskExitInfo& ContainerInstance::HandleContainerExited(
   if (is_exited) {
     m_has_cri_exit_status_ = true;
   }
-  bool signaled = status.exit_code() > 128;
+  int32_t exit_code = status.exit_code();
+  if (exit_code < 0 || exit_code > 255) {
+    CRANE_WARN(
+        "CRI reported out-of-range container exit_code {} for container {}; "
+        "clamping to 255",
+        exit_code, m_container_id_);
+    exit_code = 255;
+  }
+  constexpr int32_t kSignalExitMin =
+      static_cast<int32_t>(ExitCode::KCrunExitCodeStatusNum) + 1;
+  constexpr int32_t kSignalExitMax =
+      static_cast<int32_t>(ExitCode::KCrunExitCodeStatusNum +
+                           ExitCode::kTerminationSignalNum) -
+      1;
+  const bool signaled =
+      exit_code >= kSignalExitMin && exit_code <= kSignalExitMax;
   m_final_info_.raw_exit = TaskExitInfo{
       .is_terminated_by_signal = signaled,
-      .value = signaled ? status.exit_code() - 128 : status.exit_code(),
+      .value = signaled ? exit_code - static_cast<int32_t>(
+                                          ExitCode::KCrunExitCodeStatusNum)
+                        : exit_code,
   };
   if (status.reason() == "OOMKilled") {
     m_final_info_.oom_reason =
@@ -2957,45 +3039,54 @@ CraneErrCode ContainerInstance::ApplyIdMappedMounts_(
 
 CraneErrCode ContainerInstance::SetupIdMappedBindFs_(
     const PasswordEntry& pwd, gid_t egid, cri::api::ContainerConfig* config) {
-  const auto& sec_ctx = config->mutable_linux()->mutable_security_context();
-  uid_t run_as_user = sec_ctx->run_as_user().value();
-  gid_t run_as_group = sec_ctx->run_as_group().value();
-
-  const auto& uid_mapping =
-      sec_ctx->mutable_namespace_options()->mutable_userns_options()->uids(0);
-  const auto& gid_mapping =
-      sec_ctx->mutable_namespace_options()->mutable_userns_options()->gids(0);
+  if (!pwd.Valid()) {
+    CRANE_ERROR("Invalid PasswordEntry for bindfs setup");
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+  if (!config->has_linux() ||
+      !config->mutable_linux()->has_security_context()) {
+    CRANE_ERROR("Missing container security context for bindfs setup");
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
 
   // For example, leo has UID 1000 on the host and SubUID range
   // [101000, 102000). To run as UID 10 inside the container:
-  //   uid_offset = 101000 - 1000 + 10 = 100010
+  //   uid_offset = 101000 + (10 - 0) - 1000 = +100010
   // The user namespace maps container UID 10 to kernel UID 101010.
   // bindfs presents a source file owned by UID 1000 as UID 101010:
   //   1000(source) + 100010(offset) = 101010(bindfs)
-  // That ownership is shown as UID 10 inside the container; the source
-  // file remains owned by UID 1000.
-  // GIDs use the same calculation with the submitter's effective GID.
-  uid_t uid_offset = uid_mapping.host_id() - pwd.Uid() + run_as_user;
-  gid_t gid_offset = gid_mapping.host_id() - egid + run_as_group;
+  // If the host owner ID exceeds the mapped SubID (for example host UID 200000
+  // with SubUID start 100000 and run_as_user 0), the offset is negative
+  // (-100000) and is carried in signed 64-bit arithmetic. Both host owner IDs
+  // and mapped IDs must stay within bindfs's [0, INT32_MAX] domain.
+  const auto& sec_ctx = config->mutable_linux()->security_context();
+  auto offsets = ComputeBindFsMountOffsets_(pwd.Uid(), egid, sec_ctx);
+  if (!offsets) {
+    CRANE_ERROR("Failed to compute bindfs offsets: {}", offsets.error());
+    return CraneErrCode::ERR_SYSTEM_ERR;
+  }
 
   std::vector<std::unique_ptr<bindfs::IdMappedBindFs>> bindfs_mounts;
   bindfs_mounts.reserve(config->mounts().size());
   m_bindfs_mounts_.clear();
 
   try {
-    for (auto& m : *config->mutable_mounts()) {
+    for (const auto& m : config->mounts()) {
       auto mount = std::make_unique<bindfs::IdMappedBindFs>(
-          m.host_path(), pwd, pwd.Uid(), egid, uid_offset, gid_offset,
-          g_config.Container.BindFs.BindfsBinary,
+          m.host_path(), pwd.Uid(), egid, offsets->uid_offset,
+          offsets->gid_offset, g_config.Container.BindFs.BindfsBinary,
           g_config.Container.BindFs.FusermountBinary,
           g_config.Container.BindFs.MountBaseDir);
-
-      m.set_host_path(mount->GetMountedPath());
       bindfs_mounts.emplace_back(std::move(mount));
     }
   } catch (const std::exception& e) {
     CRANE_ERROR("Failed to setup bindfs: {}", e.what());
     return CraneErrCode::ERR_SYSTEM_ERR;
+  }
+
+  for (int i = 0; i < config->mounts_size(); ++i) {
+    config->mutable_mounts(i)->set_host_path(
+        bindfs_mounts[static_cast<size_t>(i)]->GetMountedPath());
   }
 
   m_bindfs_mounts_ = std::move(bindfs_mounts);

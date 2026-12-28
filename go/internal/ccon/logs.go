@@ -30,6 +30,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -57,35 +58,11 @@ func logExecute(cmd *cobra.Command, args []string) error {
 		return util.NewCraneErr(util.ErrorCmdArg, "step 0 is reserved for pods, please specify a valid container step ID")
 	}
 
-	request := protos.QueryJobsInfoRequest{
-		FilterJobIds:               []*protos.JobIdSelector{{JobId: jobID, Steps: []uint32{stepID}}},
-		FilterJobTypes:             []protos.JobType{protos.JobType_Container},
-		OptionIncludeCompletedJobs: true,
-	}
-
-	reply, err := util.QueryJobsInfo(context.Background(), stub, &request)
+	job, targetStep, err := queryContainerStep(context.Background(), stub, jobID, stepID, true)
 	if err != nil {
 		return util.NewCraneErrFromGrpc(util.ErrorNetwork, err, "Failed to query container job")
 	}
-
-	if !reply.GetOk() {
-		return util.NewCraneErr(util.ErrorBackend, "")
-	}
-
-	if len(reply.JobInfoList) == 0 {
-		return util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("container %d.%d not found", jobID, stepID))
-	}
-
-	job := reply.JobInfoList[0]
-
-	var targetStep *protos.StepInfo
-	for _, step := range job.StepInfoList {
-		if step.StepId == stepID {
-			targetStep = step
-			break
-		}
-	}
-	if targetStep == nil {
+	if job == nil || targetStep == nil {
 		return util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("container %d.%d not found", jobID, stepID))
 	}
 	if err := util.RequireJobDetails(targetStep.QueryVisibility); err != nil {
@@ -95,20 +72,9 @@ func logExecute(cmd *cobra.Command, args []string) error {
 		return util.NewCraneErr(util.ErrorBackend, fmt.Sprintf("step %d.%d is not a container", jobID, stepID))
 	}
 
-	var nodeName string
-	if targetStep.Status == protos.JobStatus_Running {
-		nodeName, err = resolveTargetNode(targetStep, f.Log.TargetNode)
-		if err != nil {
-			return err
-		}
-	} else {
-		if f.Log.TargetNode == "" {
-			return util.NewCraneErr(util.ErrorCmdArg, "Target node must be specified for non-running containers")
-		}
-		nodeName, err = resolveNodeAlias(f.Log.TargetNode)
-		if err != nil {
-			return err
-		}
+	nodeName, err := resolveLogTargetNode(job, targetStep, f.Log.TargetNode)
+	if err != nil {
+		return err
 	}
 
 	// CRI resolves ContainerConfig.log_path relative to PodSandboxConfig.log_directory
@@ -161,6 +127,112 @@ func logExecute(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+func dedupeNonEmptyNodes(nodes []string) []string {
+	if len(nodes) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(nodes))
+	seen := make(map[string]struct{}, len(nodes))
+	for _, raw := range nodes {
+		node := strings.TrimSpace(raw)
+		if node == "" {
+			continue
+		}
+		if _, dup := seen[node]; dup {
+			continue
+		}
+		seen[node] = struct{}{}
+		out = append(out, node)
+	}
+	return out
+}
+
+func parseCranedListNodes(hostList string) []string {
+	trimmed := strings.TrimSpace(hostList)
+	if trimmed == "" {
+		return nil
+	}
+	parsed, ok := util.ParseHostList(trimmed)
+	if !ok {
+		return nil
+	}
+	return dedupeNonEmptyNodes(parsed)
+}
+
+func isActiveContainerStatus(status protos.JobStatus) bool {
+	switch status {
+	case protos.JobStatus_Pending,
+		protos.JobStatus_Running,
+		protos.JobStatus_Configuring,
+		protos.JobStatus_Starting,
+		protos.JobStatus_Completing,
+		protos.JobStatus_Suspended:
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveLogTargetNode(job *protos.JobInfo, step *protos.StepInfo, targetNode string) (string, error) {
+	nodes := dedupeNonEmptyNodes(step.GetExecutionNode())
+	displayList := strings.TrimSpace(step.GetCranedList())
+	if len(nodes) == 0 {
+		nodes = parseCranedListNodes(step.GetCranedList())
+	}
+	if len(nodes) == 0 &&
+		step.GetStepType() == protos.StepType_PRIMARY &&
+		step.GetStatus() != protos.JobStatus_Pending {
+		nodes = parseCranedListNodes(job.GetCranedList())
+		displayList = strings.TrimSpace(job.GetCranedList())
+	}
+	if displayList == "" {
+		displayList = strings.Join(nodes, ",")
+	}
+
+	active := isActiveContainerStatus(step.GetStatus())
+	jobID := cmp.Or(step.GetJobId(), job.GetJobId())
+
+	if targetNode == "" {
+		switch len(nodes) {
+		case 0:
+			if step.GetStatus() == protos.JobStatus_Pending {
+				return "", util.NewCraneErr(util.ErrorCmdArg,
+					fmt.Sprintf("container %d.%d has not been assigned to any node yet; please wait or specify --target-node",
+						jobID, step.GetStepId()))
+			}
+			return "", util.NewCraneErr(util.ErrorCmdArg,
+				fmt.Sprintf("no execution node recorded for container %d.%d; please specify --target-node",
+					jobID, step.GetStepId()))
+		case 1:
+			return nodes[0], nil
+		default:
+			verb := "ran"
+			if active {
+				verb = "is running"
+			}
+			return "", util.NewCraneErr(util.ErrorCmdArg,
+				fmt.Sprintf("container %s on multiple nodes: %s; please specify --target-node to select one",
+					verb, displayList))
+		}
+	}
+
+	canonicalTarget, err := resolveNodeAlias(targetNode)
+	if err != nil {
+		return "", err
+	}
+
+	if len(nodes) > 0 && !slices.Contains(nodes, canonicalTarget) {
+		verb := "did not run"
+		if active {
+			verb = "is not running"
+		}
+		return "", util.NewCraneErr(util.ErrorCmdArg,
+			fmt.Sprintf("container %s on the target node %q: %s", verb, targetNode, displayList))
+	}
+
+	return canonicalTarget, nil
 }
 
 func buildLogPath(jobCwd, stepCwd, nodeName string, jobID, stepID uint32) string {

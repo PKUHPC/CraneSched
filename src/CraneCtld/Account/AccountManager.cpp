@@ -43,7 +43,7 @@ CraneExpected<void> AccountManager::AddUser(uint32_t uid,
   result = CheckIfUserHasHigherPrivThan_(*op_user, new_user.admin_level);
   if (!result) return std::unexpected{result.error().code()};
 
-  if (new_user.name == "ALL")
+  if (!IsValidEntityName(new_user.name))
     return std::unexpected(CraneErrCode::ERR_INVALID_USERNAME);
 
   // User must specify an account
@@ -106,6 +106,8 @@ CraneExpected<void> AccountManager::AddAccount(uint32_t uid,
   util::write_lock_guard qos_guard(m_rw_qos_mutex_);
 
   const std::string& name = new_account.name;
+  if (!IsValidEntityName(name))
+    return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
   // Avoid duplicate insertion
   const Account* stale_account = GetAccountInfoNoLock_(name);
   if (stale_account && !stale_account->deleted)
@@ -169,6 +171,9 @@ CraneExpected<void> AccountManager::AddQos(uint32_t uid, const Qos& new_qos) {
 
   util::write_lock_guard qos_guard(m_rw_qos_mutex_);
 
+  if (!IsValidEntityName(new_qos.name))
+    return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
+
   const Qos* find_qos = GetQosInfoNoLock_(new_qos.name);
 
   // Avoid duplicate insertion
@@ -197,6 +202,8 @@ CraneExpected<void> AccountManager::AddUserWckey(uint32_t uid,
                                                  const Wckey& new_wckey) {
   if (new_wckey.name.empty())
     return std::unexpected(CraneErrCode::ERR_INVALID_WCKEY);
+  if (!IsValidEntityName(new_wckey.name))
+    return std::unexpected(CraneErrCode::ERR_INVALID_PARAM);
   util::write_lock_guard user_guard(m_rw_user_mutex_);
   auto user_result = GetUserInfoByUidNoLock_(uid);
   if (!user_result) return std::unexpected(user_result.error().code());

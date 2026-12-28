@@ -23,9 +23,17 @@ import (
 )
 
 const (
-	maxRetries    = 3
-	retryInterval = 5 * time.Second
+	maxRetries = 3
 )
+
+var retryInterval = 5 * time.Second
+
+type managedCtldClient struct {
+	client   protos.CraneCtldClient
+	closeFn  func() error
+	inFlight int
+	retired  bool
+}
 
 type PowerManager struct {
 	config    *Config
@@ -34,8 +42,13 @@ type PowerManager struct {
 	nodesInfo      sync.Map
 	nodesInfoMutex sync.Mutex
 
-	ctldClient protos.CraneCtldClient
+	ctldClientMu  sync.Mutex
+	ctldClient    *managedCtldClient
+	ctldStopped   bool
+	newCtldClient func() (protos.CraneCtldClient, func() error)
+	retryWait     func(time.Duration) <-chan time.Time
 
+	stopOnce sync.Once
 	stopChan chan struct{}
 }
 
@@ -65,8 +78,21 @@ func NewPowerManager(config *Config) *PowerManager {
 }
 
 func (c *PowerManager) RegisterNode(nodeID string) {
-	if _, exists := c.nodesInfo.Load(nodeID); exists {
-		log.Debugf("Node %s already registered, skip registration", nodeID)
+	if value, exists := c.nodesInfo.Load(nodeID); exists {
+		info := value.(*NodeInfo)
+		targetState := info.State
+		if targetState != Active && targetState != Idle {
+			if len(info.Jobs) > 0 {
+				targetState = Active
+			} else {
+				targetState = Idle
+			}
+			log.Infof("Node %s re-registered while tracked as %s; reconciling to %s", nodeID, info.State, targetState)
+			c.updateNodeState(nodeID, targetState)
+			return
+		}
+		log.Debugf("Node %s already registered (state=%s), replaying power state to CraneCtld", nodeID, targetState)
+		c.notifyCtldPowerStateChange(nodeID, targetState)
 		return
 	}
 
@@ -132,7 +158,12 @@ func (c *PowerManager) StartAutoPowerManager() {
 }
 
 func (c *PowerManager) StopAutoPowerManager() {
-	close(c.stopChan)
+	c.stopCtldClient()
+	c.stopOnce.Do(func() {
+		if c.stopChan != nil {
+			close(c.stopChan)
+		}
+	})
 }
 
 func (c *PowerManager) AddJobToNode(nodeID string, jobID string) bool {
@@ -159,10 +190,153 @@ func (c *PowerManager) GetNodesByState(states ...NodeState) []string {
 	return nodes
 }
 
-func (c *PowerManager) initCtldClient() {
+func (c *PowerManager) dialCtldClient() (protos.CraneCtldClient, func() error) {
+	if c.newCtldClient != nil {
+		return c.newCtldClient()
+	}
 	configPath := util.DefaultConfigPath
 	config := util.ParseConfig(configPath)
-	c.ctldClient = util.GetStubToCtldByConfig(config)
+	return util.GetClosableStubToCtldByConfig(config)
+}
+
+func (c *PowerManager) stopCtldClient() {
+	var closeFn func() error
+	c.ctldClientMu.Lock()
+	c.ctldStopped = true
+	old := c.ctldClient
+	c.ctldClient = nil
+	if old != nil {
+		old.retired = true
+		if old.inFlight == 0 {
+			closeFn = old.closeFn
+			old.closeFn = nil
+		}
+	}
+	c.ctldClientMu.Unlock()
+	if closeFn != nil {
+		_ = closeFn()
+	}
+}
+
+func (c *PowerManager) releaseCtldClient(handle *managedCtldClient) {
+	if handle == nil {
+		return
+	}
+	var closeFn func() error
+	c.ctldClientMu.Lock()
+	handle.inFlight--
+	if handle.retired && handle.inFlight == 0 {
+		closeFn = handle.closeFn
+		handle.closeFn = nil
+	}
+	c.ctldClientMu.Unlock()
+	if closeFn != nil {
+		_ = closeFn()
+	}
+}
+
+func (c *PowerManager) borrowCtldClient() (*managedCtldClient, bool) {
+	c.ctldClientMu.Lock()
+	if c.ctldStopped {
+		c.ctldClientMu.Unlock()
+		return nil, false
+	}
+	if c.ctldClient != nil {
+		handle := c.ctldClient
+		handle.inFlight++
+		c.ctldClientMu.Unlock()
+		return handle, true
+	}
+	c.ctldClientMu.Unlock()
+
+	client, closeFn := c.dialCtldClient()
+
+	c.ctldClientMu.Lock()
+	if c.ctldStopped {
+		c.ctldClientMu.Unlock()
+		if closeFn != nil {
+			_ = closeFn()
+		}
+		return nil, false
+	}
+	if c.ctldClient != nil {
+		handle := c.ctldClient
+		handle.inFlight++
+		c.ctldClientMu.Unlock()
+		if closeFn != nil {
+			_ = closeFn()
+		}
+		return handle, true
+	}
+	handle := &managedCtldClient{
+		client:   client,
+		closeFn:  closeFn,
+		inFlight: 1,
+	}
+	c.ctldClient = handle
+	c.ctldClientMu.Unlock()
+	return handle, true
+}
+
+func (c *PowerManager) replaceCtldClient(failed *managedCtldClient) (*managedCtldClient, bool) {
+	c.ctldClientMu.Lock()
+	if c.ctldStopped {
+		c.ctldClientMu.Unlock()
+		return nil, false
+	}
+	if c.ctldClient != nil && c.ctldClient != failed {
+		handle := c.ctldClient
+		handle.inFlight++
+		c.ctldClientMu.Unlock()
+		return handle, true
+	}
+	c.ctldClientMu.Unlock()
+
+	client, closeFn := c.dialCtldClient()
+
+	var oldClose func() error
+	c.ctldClientMu.Lock()
+	if c.ctldStopped {
+		c.ctldClientMu.Unlock()
+		if closeFn != nil {
+			_ = closeFn()
+		}
+		return nil, false
+	}
+	if c.ctldClient != nil && c.ctldClient != failed {
+		handle := c.ctldClient
+		handle.inFlight++
+		c.ctldClientMu.Unlock()
+		if closeFn != nil {
+			_ = closeFn()
+		}
+		return handle, true
+	}
+	old := c.ctldClient
+	handle := &managedCtldClient{
+		client:   client,
+		closeFn:  closeFn,
+		inFlight: 1,
+	}
+	c.ctldClient = handle
+	if old != nil {
+		old.retired = true
+		if old.inFlight == 0 {
+			oldClose = old.closeFn
+			old.closeFn = nil
+		}
+	}
+	c.ctldClientMu.Unlock()
+	if oldClose != nil {
+		_ = oldClose()
+	}
+	return handle, true
+}
+
+func (c *PowerManager) initCtldClient() {
+	if handle, ok := c.borrowCtldClient(); ok {
+		c.releaseCtldClient(handle)
+	}
 }
 
 func (c *PowerManager) start() (int, int, int, int) {
@@ -276,6 +450,7 @@ func (c *PowerManager) updateNodeState(nodeID string, newState NodeState) {
 		}
 		oldState := info.State
 		newInfo := &NodeInfo{
+			Exclude:             info.Exclude,
 			State:               newState,
 			LastStateChangeTime: currentTime,
 			Jobs:                info.Jobs,
@@ -290,10 +465,6 @@ func (c *PowerManager) updateNodeState(nodeID string, newState NodeState) {
 }
 
 func (c *PowerManager) notifyCtldPowerStateChange(nodeID string, state NodeState) {
-	if c.ctldClient == nil {
-		c.initCtldClient()
-	}
-
 	var powerType protos.CranedPowerState
 	switch state {
 	case Active:
@@ -323,22 +494,57 @@ func (c *PowerManager) notifyCtldPowerStateChange(nodeID string, state NodeState
 		Reason:   fmt.Sprintf("Node %s power state changed to %s by power manager(plugin/powerControl)", nodeID, state),
 	}
 
+	var lastHandle *managedCtldClient
+	needReplace := false
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		if attempt > 1 {
+		var (
+			handle *managedCtldClient
+			ok     bool
+		)
+		if attempt == 1 {
+			handle, ok = c.borrowCtldClient()
+		} else {
 			log.Warnf("Retrying PowerStateChange for node %s, attempt %d/%d", nodeID, attempt, maxRetries)
-			time.Sleep(retryInterval)
-			c.initCtldClient()
+			var (
+				timer  *time.Timer
+				waitCh <-chan time.Time
+			)
+			if c.retryWait != nil {
+				waitCh = c.retryWait(retryInterval)
+			} else {
+				timer = time.NewTimer(retryInterval)
+				waitCh = timer.C
+			}
+			select {
+			case <-c.stopChan:
+				if timer != nil {
+					timer.Stop()
+				}
+				return
+			case <-waitCh:
+			}
+			if needReplace {
+				handle, ok = c.replaceCtldClient(lastHandle)
+			} else {
+				handle, ok = c.borrowCtldClient()
+			}
 		}
+		if !ok {
+			return
+		}
+		lastHandle = handle
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-
-		reply, err := c.ctldClient.PowerStateChange(ctx, req)
-		cancel()
+		reply, err := func() (*protos.PowerStateChangeReply, error) {
+			defer c.releaseCtldClient(handle)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return handle.client.PowerStateChange(ctx, req)
+		}()
 
 		if err != nil {
 			log.Warnf("Attempt %d/%d: Failed to call PowerStateChange RPC for node %s: %v",
 				attempt, maxRetries, nodeID, err)
-
+			needReplace = true
 			if attempt == maxRetries {
 				log.Errorf("All retry attempts failed for PowerStateChange RPC for node %s", nodeID)
 			}
@@ -346,14 +552,20 @@ func (c *PowerManager) notifyCtldPowerStateChange(nodeID string, state NodeState
 		}
 
 		if !reply.Ok {
-			log.Errorf("Failed to update node %s power state in CraneCtld", nodeID)
-		} else {
-			// Log at Debug level for routine Idle <-> Active transitions, Info for power state changes
-			if state == Idle || state == Active {
-				log.Debugf("Successfully updated node %s power state to %s in CraneCtld", nodeID, powerType)
-			} else {
-				log.Infof("Successfully updated node %s power state to %s in CraneCtld", nodeID, powerType)
+			log.Warnf("Attempt %d/%d: CraneCtld rejected PowerStateChange for node %s",
+				attempt, maxRetries, nodeID)
+			needReplace = false
+			if attempt == maxRetries {
+				log.Errorf("All retry attempts rejected for PowerStateChange RPC for node %s", nodeID)
 			}
+			continue
+		}
+
+		// Log at Debug level for routine Idle <-> Active transitions, Info for power state changes
+		if state == Idle || state == Active {
+			log.Debugf("Successfully updated node %s power state to %s in CraneCtld", nodeID, powerType)
+		} else {
+			log.Infof("Successfully updated node %s power state to %s in CraneCtld", nodeID, powerType)
 		}
 
 		return

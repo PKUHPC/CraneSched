@@ -121,8 +121,8 @@ func attachExecute(cmd *cobra.Command, args []string) error {
 
 		// Start streaming
 		ctx := context.Background()
-		if err := streamWithURL(ctx, reply.Url, streamOpts, jobID, stepID); err != nil {
-			return util.WrapCraneErr(util.ErrorBackend, "Stream connection lost. Please check container status with 'ccon ps' or reattach with 'ccon attach': %v", err)
+		if _, err := streamWithURL(ctx, reply.Url, streamOpts, jobID, stepID); err != nil {
+			return wrapStreamError(err)
 		}
 	}
 

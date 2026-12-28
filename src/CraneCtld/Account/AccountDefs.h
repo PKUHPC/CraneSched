@@ -352,4 +352,25 @@ struct Txn {
   std::string info;
 };
 
+inline constexpr size_t kMaxEntityNameLength = 30;
+
+inline bool IsValidEntityName(std::string_view name) {
+  if (name.empty() || name == "ALL" || name.size() > kMaxEntityNameLength) {
+    return false;
+  }
+  const auto is_ascii_alnum = [](unsigned char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9');
+  };
+  if (!is_ascii_alnum(static_cast<unsigned char>(name.front()))) {
+    return false;
+  }
+  for (unsigned char ch : name) {
+    if (!is_ascii_alnum(ch) && ch != '_') {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace Ctld

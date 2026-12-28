@@ -562,3 +562,59 @@ func TestStateReasonTimestampValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestRegisteredOfflineNodeWithoutTelemetryRendersNA(t *testing.T) {
+	t.Run("offline_registered_node_omits_telemetry_requirement", func(t *testing.T) {
+		reply := adapterFixture()
+		reply.Nodes[0].ResourceState = protos.CranedResourceState_CRANE_DOWN
+		reply.Nodes[0].ControlState = protos.CranedControlState_CRANE_DRAIN
+		reply.Nodes[0].ResAlloc.CpuCount = 0
+		reply.Nodes[0].Responding = false
+		reply.Nodes[0].HasRegistered = true
+		reply.Nodes[0].FreeMemoryMb = nil
+		reply.Nodes[0].CpuLoad = nil
+
+		o, err := parseCommand([]string{"sinfo", "-h", "-p", "batch", "-o", "%N|%t|%e"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := adaptSnapshot(reply, o.Query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Nodes[0].TelemetryExpected {
+			t.Fatalf("expected TelemetryExpected=false for non-responding registered node")
+		}
+		var out bytes.Buffer
+		if err := newTextRenderer().table(&out, buildRows(s, o), o); err != nil {
+			t.Fatalf("unexpected render error for offline registered node: %v", err)
+		}
+		if got, want := out.String(), "n1|drain*|N/A\n"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("responding_registered_node_still_requires_free_memory", func(t *testing.T) {
+		reply := adapterFixture()
+		reply.Nodes[0].Responding = true
+		reply.Nodes[0].HasRegistered = true
+		reply.Nodes[0].FreeMemoryMb = nil
+
+		o, err := parseCommand([]string{"sinfo", "-h", "-p", "batch", "-o", "%N|%t|%e"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := adaptSnapshot(reply, o.Query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !s.Nodes[0].TelemetryExpected {
+			t.Fatalf("expected TelemetryExpected=true for responding registered node")
+		}
+		var out bytes.Buffer
+		err = newTextRenderer().table(&out, buildRows(s, o), o)
+		if err == nil || !strings.Contains(err.Error(), "free-memory observation") {
+			t.Fatalf("expected free-memory error for responding node, got %v", err)
+		}
+	})
+}
