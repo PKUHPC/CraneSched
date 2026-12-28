@@ -71,12 +71,17 @@ func makeWaitJobReply(jobID uint32, steps ...*protos.StepInfo) *protos.QueryJobs
 }
 
 func makeWaitJobReplyWithStatus(jobID uint32, jobStatus protos.JobStatus, steps ...*protos.StepInfo) *protos.QueryJobsInfoReply {
+	return makeWaitJobReplyWithRequeue(jobID, jobStatus, 0, steps...)
+}
+
+func makeWaitJobReplyWithRequeue(jobID uint32, jobStatus protos.JobStatus, requeueCount int32, steps ...*protos.StepInfo) *protos.QueryJobsInfoReply {
 	return &protos.QueryJobsInfoReply{
 		Ok: true,
 		JobInfoList: []*protos.JobInfo{{
 			JobId:           jobID,
 			Type:            protos.JobType_Container,
 			Status:          jobStatus,
+			RequeueCount:    requeueCount,
 			QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_DETAILS,
 			StepInfoList:    steps,
 		}},
@@ -296,8 +301,8 @@ func TestWaitForContainerStepsHandlesArchivalGap(t *testing.T) {
 		if !strings.Contains(err.Error(), "42.2") {
 			t.Fatalf("err = %q, want unresolved step 42.2", err.Error())
 		}
-		if len(client.requests) < 3 {
-			t.Fatalf("expected archival grace retries before failing, got %d requests", len(client.requests))
+		if len(client.requests) < 2 {
+			t.Fatalf("expected initial observation and missing-step query before failing, got %d requests", len(client.requests))
 		}
 	})
 
@@ -500,6 +505,107 @@ func TestWaitForContainerStepsExternalJobLifecycle(t *testing.T) {
 		}
 		if elapsed > 500*time.Millisecond {
 			t.Fatalf("stalled job archival retry took %v, expected cancellation near 40ms grace deadline", elapsed)
+		}
+	})
+
+	t.Run("resets observed steps when external container job requeues to a newer attempt", func(t *testing.T) {
+		oldStub, oldFlags := stub, flags
+		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
+		flags = &Flags{}
+
+		client := &waitQuerySequenceClient{
+			replies: []*protos.QueryJobsInfoReply{
+				makeWaitJobReplyWithRequeue(55, protos.JobStatus_Running, 0,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Completed, 0),
+					makeContainerStepInfo(55, 2, protos.JobStatus_Running, 0),
+				),
+				// Requeued attempt 1 resets step IDs and completes with only step 1.
+				makeWaitJobReplyWithRequeue(55, protos.JobStatus_Completed, 1,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Completed, 0),
+				),
+			},
+		}
+		stub = client
+
+		result, err := waitForContainerSteps(55, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 50*time.Millisecond)
+		if err != nil {
+			t.Fatalf("waitForContainerSteps error: %v", err)
+		}
+		if len(client.requests) != 2 {
+			t.Fatalf("query count = %d, want 2", len(client.requests))
+		}
+		want := waitResult{
+			JobId: 55,
+			Steps: []waitStepStatus{
+				{StepId: 1, Status: "Completed", ExitCode: 0},
+			},
+		}
+		if !reflect.DeepEqual(result, want) {
+			t.Fatalf("result = %+v, want %+v", result, want)
+		}
+	})
+
+	t.Run("retries through stale archived lower requeue_count until newer attempt is archived", func(t *testing.T) {
+		oldStub, oldFlags := stub, flags
+		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
+		flags = &Flags{}
+
+		client := &waitQuerySequenceClient{
+			replies: []*protos.QueryJobsInfoReply{
+				makeWaitJobReplyWithRequeue(55, protos.JobStatus_Running, 1,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Running, 0),
+				),
+				// Simulate attempt 1 leaving RAM before archival commits: MongoDB fallback returns stale attempt 0.
+				makeWaitJobReplyWithRequeue(55, protos.JobStatus_Failed, 0,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Failed, 99),
+				),
+				// Next retry observes archived attempt 1.
+				makeWaitJobReplyWithRequeue(55, protos.JobStatus_Completed, 1,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Completed, 0),
+				),
+			},
+		}
+		stub = client
+
+		result, err := waitForContainerSteps(55, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 200*time.Millisecond)
+		if err != nil {
+			t.Fatalf("waitForContainerSteps error: %v", err)
+		}
+		if len(client.requests) != 3 {
+			t.Fatalf("query count = %d, want 3", len(client.requests))
+		}
+		want := waitResult{
+			JobId: 55,
+			Steps: []waitStepStatus{
+				{StepId: 1, Status: "Completed", ExitCode: 0},
+			},
+		}
+		if !reflect.DeepEqual(result, want) {
+			t.Fatalf("result = %+v, want %+v", result, want)
+		}
+	})
+
+	t.Run("times out with backend error if stale lower requeue_count persists past archival grace", func(t *testing.T) {
+		oldStub, oldFlags := stub, flags
+		t.Cleanup(func() { stub, flags = oldStub, oldFlags })
+		flags = &Flags{}
+
+		client := &waitQuerySequenceClient{
+			replies: []*protos.QueryJobsInfoReply{
+				makeWaitJobReplyWithRequeue(55, protos.JobStatus_Running, 1,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Running, 0),
+				),
+				makeWaitJobReplyWithRequeue(55, protos.JobStatus_Failed, 0,
+					makeContainerStepInfo(55, 1, protos.JobStatus_Failed, 99),
+				),
+			},
+		}
+		stub = client
+
+		_, err := waitForContainerSteps(55, true, 5*time.Millisecond, time.Second, 5*time.Millisecond, 25*time.Millisecond)
+		var craneErr *util.CraneError
+		if !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend || !strings.Contains(err.Error(), "container job 55") {
+			t.Fatalf("err = %v, want ErrorBackend mentioning container job 55", err)
 		}
 	})
 }

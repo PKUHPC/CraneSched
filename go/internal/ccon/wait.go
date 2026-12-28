@@ -103,6 +103,7 @@ func waitExecute(cmd *cobra.Command, args []string) error {
 
 func waitForContainerSteps(jobId uint32, waitForJobTerminal bool, interval, queryTimeout, archiveRetry, archiveGrace time.Duration) (waitResult, error) {
 	seenJob := false
+	seenRequeueCount := int32(0)
 	missingJob := false
 	seenSteps := make(map[uint32]struct{})
 	var (
@@ -123,15 +124,12 @@ func waitForContainerSteps(jobId uint32, waitForJobTerminal bool, interval, quer
 			archiveDeadline = now.Add(archiveGrace)
 		}
 		remaining := archiveDeadline.Sub(now)
-		if remaining <= 0 {
-			return archiveTimeoutErr()
-		}
 		sleepDuration := archiveRetry
 		if interval < sleepDuration {
 			sleepDuration = interval
 		}
-		if remaining < sleepDuration {
-			sleepDuration = remaining
+		if remaining <= sleepDuration {
+			return archiveTimeoutErr()
 		}
 		if sleepDuration > 0 {
 			time.Sleep(sleepDuration)
@@ -162,7 +160,7 @@ func waitForContainerSteps(jobId uint32, waitForJobTerminal bool, interval, quer
 			ctx, cancel = context.Background(), func() {}
 		}
 
-		done, result, err := checkContainerStepsDoneContext(ctx, jobId, waitForJobTerminal)
+		done, requeueCount, result, err := checkContainerStepsDoneContext(ctx, jobId, waitForJobTerminal)
 		ctxErr := ctx.Err()
 		cancel()
 		if err != nil {
@@ -179,7 +177,23 @@ func waitForContainerSteps(jobId uint32, waitForJobTerminal bool, interval, quer
 			return waitResult{}, err
 		}
 
-		seenJob = true
+		if waitForJobTerminal && seenJob && requeueCount < seenRequeueCount {
+			missingJob = true
+			if timeoutErr := retryArchive(); timeoutErr != nil {
+				return waitResult{}, timeoutErr
+			}
+			continue
+		}
+
+		if !seenJob {
+			seenJob = true
+			seenRequeueCount = requeueCount
+		} else if requeueCount > seenRequeueCount {
+			seenRequeueCount = requeueCount
+			clear(seenSteps)
+			archiveDeadline = time.Time{}
+			lastMissing = nil
+		}
 		missingJob = false
 		for _, step := range result.Steps {
 			seenSteps[step.StepId] = struct{}{}
@@ -264,13 +278,14 @@ func finishWait(f *Flags, result waitResult) error {
 }
 
 func checkContainerStepsDone(jobId uint32) (bool, waitResult, error) {
-	return checkContainerStepsDoneContext(context.Background(), jobId, false)
+	done, _, result, err := checkContainerStepsDoneContext(context.Background(), jobId, false)
+	return done, result, err
 }
 
-func checkContainerStepsDoneContext(ctx context.Context, jobId uint32, waitForJobTerminal bool) (bool, waitResult, error) {
+func checkContainerStepsDoneContext(ctx context.Context, jobId uint32, waitForJobTerminal bool) (bool, int32, waitResult, error) {
 	job, err := getContainerJobContext(ctx, jobId, true)
 	if err != nil {
-		return false, waitResult{}, err
+		return false, 0, waitResult{}, err
 	}
 
 	result := waitResult{
@@ -303,7 +318,7 @@ func checkContainerStepsDoneContext(ctx context.Context, jobId uint32, waitForJo
 		return result.Steps[i].StepId < result.Steps[j].StepId
 	})
 
-	return allDone, result, nil
+	return allDone, job.GetRequeueCount(), result, nil
 }
 
 func isTerminalStatus(status protos.JobStatus) bool {
