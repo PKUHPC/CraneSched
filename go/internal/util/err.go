@@ -282,6 +282,7 @@ var errMsgMap = map[protos.ErrCode]string{
 	protos.ErrCode_ERR_CRI_GENERIC:               "CRI runtime returns error. Check logs for details.",
 	protos.ErrCode_ERR_CRI_DISABLED:              "CRI support is disabled in the cluster.",
 	protos.ErrCode_ERR_CRI_CONTAINER_NOT_READY:   "Job is pending or container is not ready.",
+	protos.ErrCode_ERR_CRI_CONTAINER_EXITED:      "Container is completing, already exited, or no longer running.",
 	protos.ErrCode_ERR_INVALID_MEM_FORMAT:        "Invalid memory format",
 	protos.ErrCode_ERR_INVALID_WCKEY:             "The specified wckey does not exist",
 	protos.ErrCode_ERR_WCKEY_ALREADY_EXISTS:      "The wckey already exists in crane",

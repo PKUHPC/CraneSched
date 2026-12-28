@@ -5111,11 +5111,30 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
 }
 
 CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
-    const ContainerStepTargetQuery& query) {
+    const ContainerStepTargetQuery& query,
+    std::optional<crane::grpc::JobStatus>* current_status) {
+  auto set_status = [current_status](crane::grpc::JobStatus status) {
+    if (current_status != nullptr) *current_status = status;
+  };
+  const auto exited_code = query.is_exec
+                               ? CraneErrCode::ERR_INVALID_PARAM
+                               : CraneErrCode::ERR_CRI_CONTAINER_EXITED;
+  auto deny_err = [&query]() {
+    return FormatRichErr(CraneErrCode::ERR_PERMISSION_USER,
+                         query.is_exec ? "Insufficient permission to exec."
+                                       : "Insufficient permission to attach.");
+  };
+
   LockGuard pending_guard(&m_pending_job_map_mtx_);
   LockGuard running_guard(&m_running_job_map_mtx_);
 
-  if (m_pending_job_map_.contains(query.job_id)) {
+  if (auto pend_it = m_pending_job_map_.find(query.job_id);
+      pend_it != m_pending_job_map_.end()) {
+    if (!g_account_manager->CheckIfUidHasPermOnUser(
+            query.uid, pend_it->second->Username(), false)) {
+      return std::unexpected(deny_err());
+    }
+    set_status(pend_it->second->Status());
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
                       "Job is still pending. Try again later."));
@@ -5123,22 +5142,58 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
 
   auto rn_it = m_running_job_map_.find(query.job_id);
   if (rn_it == m_running_job_map_.end()) {
-    return std::unexpected(FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
-                                         "Requested job is not running."));
+    return std::unexpected(
+        FormatRichErr(exited_code, "Requested job is not running."));
   }
 
   JobInCtld* job = rn_it->second.get();
+  if (!g_account_manager->CheckIfUidHasPermOnUser(query.uid, job->Username(),
+                                                  false)) {
+    return std::unexpected(deny_err());
+  }
   if (!job->IsContainer()) {
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
                       "Requested job is not a container job."));
   }
 
+  if (IsFinishedStepStatus(job->Status())) {
+    if (query.step_id == kPrimaryStepId) {
+      set_status(job->Status());
+    }
+    return std::unexpected(
+        FormatRichErr(exited_code, "Requested job has already finished."));
+  }
+
   auto* step = job->GetStep(query.step_id);
   if (step == nullptr) {
-    return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
-                      "Requested step not running, already done?"));
+    if (!query.is_exec && query.step_id == kPrimaryStepId) {
+      if (IsFinishedStepStatus(job->PrimaryStepStatus())) {
+        set_status(job->PrimaryStepStatus());
+        return std::unexpected(FormatRichErr(
+            exited_code, "Requested primary step has already finished."));
+      }
+      if (job->IsAllocationCleaningUp() ||
+          job->Status() == crane::grpc::JobStatus::Completing) {
+        set_status(crane::grpc::JobStatus::Completing);
+        return std::unexpected(
+            FormatRichErr(exited_code, "Requested job is completing."));
+      }
+      if (job->Status() == crane::grpc::JobStatus::Suspended) {
+        set_status(crane::grpc::JobStatus::Suspended);
+        return std::unexpected(
+            FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
+                          "Job is currently suspended."));
+      }
+      if (job->Status() == crane::grpc::JobStatus::Configuring) {
+        set_status(crane::grpc::JobStatus::Configuring);
+        return std::unexpected(
+            FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
+                          "Job is still configuring. Try again later."));
+      }
+    }
+    return std::unexpected(FormatRichErr(
+        exited_code, "Requested step not running, already done?"));
   }
 
   if (step->type != crane::grpc::JobType::Container ||
@@ -5154,8 +5209,27 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
                                          "Command cannot be empty."));
   }
 
-  if (step->Status() != crane::grpc::JobStatus::Running &&
-      step->Status() != crane::grpc::JobStatus::Starting) {
+  const auto step_status = step->Status();
+  if (IsFinishedStepStatus(step_status)) {
+    set_status(step_status);
+    return std::unexpected(
+        FormatRichErr(exited_code, "Requested step has already finished."));
+  }
+  if (step_status == crane::grpc::JobStatus::Completing) {
+    set_status(crane::grpc::JobStatus::Completing);
+    return std::unexpected(FormatRichErr(
+        query.is_exec ? CraneErrCode::ERR_CRI_CONTAINER_NOT_READY : exited_code,
+        "Step is completing."));
+  }
+  if (!query.is_exec && job->Status() == crane::grpc::JobStatus::Suspended) {
+    set_status(crane::grpc::JobStatus::Suspended);
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
+                      "Job is currently suspended."));
+  }
+  if (step_status != crane::grpc::JobStatus::Running &&
+      step_status != crane::grpc::JobStatus::Starting) {
+    set_status(step_status);
     return std::unexpected(FormatRichErr(
         CraneErrCode::ERR_CRI_CONTAINER_NOT_READY, "Step is not running."));
   }
@@ -5174,19 +5248,12 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
     }
   }
 
-  if (!g_account_manager->CheckIfUidHasPermOnUser(query.uid, job->Username(),
-                                                  false)) {
-    return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_PERMISSION_USER,
-                      query.is_exec ? "Insufficient permission to exec."
-                                    : "Insufficient permission to attach."));
-  }
-
   auto exec_nodes = step->ExecutionNodes();
   const auto requested_node =
       ResolveCranedIdAlias(std::string(query.node_name));
   if (query.node_name.empty()) {
     if (exec_nodes.size() > 1) {
+      set_status(step_status);
       return std::unexpected(FormatRichErr(
           CraneErrCode::ERR_CRI_MULTIPLE_NODES,
           query.is_exec
@@ -5195,9 +5262,11 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
               : "Cannot attach to container running on multiple nodes without "
                 "target node name."));
     }
+    set_status(step_status);
     return *exec_nodes.begin();
   }
   if (exec_nodes.contains(requested_node)) {
+    set_status(step_status);
     return requested_node;
   }
   return std::unexpected(
@@ -5208,6 +5277,7 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
 crane::grpc::AttachContainerStepReply JobScheduler::AttachContainerStep(
     const crane::grpc::AttachContainerStepRequest& request) {
   crane::grpc::AttachContainerStepReply response;
+  std::optional<crane::grpc::JobStatus> current_status;
 
   auto target = ResolveContainerStepTarget_({.job_id = request.job_id(),
                                              .step_id = request.step_id(),
@@ -5215,9 +5285,13 @@ crane::grpc::AttachContainerStepReply JobScheduler::AttachContainerStep(
                                              .node_name = request.node_name(),
                                              .is_exec = false,
                                              .req_tty = request.tty(),
-                                             .req_stdin = request.stdin()});
+                                             .req_stdin = request.stdin()},
+                                            &current_status);
   if (!target.has_value()) {
     *response.mutable_status() = std::move(target.error());
+    if (current_status.has_value()) {
+      response.set_current_status(*current_status);
+    }
     response.set_ok(false);
     return response;
   }
@@ -5232,7 +5306,12 @@ crane::grpc::AttachContainerStepReply JobScheduler::AttachContainerStep(
 
   auto normalized_request = request;
   normalized_request.set_node_name(*target);
-  return stub->AttachContainerStep(normalized_request);
+  auto reply = stub->AttachContainerStep(normalized_request);
+  if (!reply.ok() && !reply.has_current_status() &&
+      current_status.has_value()) {
+    reply.set_current_status(*current_status);
+  }
+  return reply;
 }
 
 crane::grpc::ExecInContainerStepReply JobScheduler::ExecInContainerStep(

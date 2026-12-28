@@ -2,6 +2,7 @@ include(GoogleTest)
 
 # Container unit tests spanning CriClient and supervisor Pod/container logic.
 add_executable(container_test
+        BindFsTest.cpp
         ContainerTaskTest.cpp
         CriClientTest.cpp
         ${CRANE_SUPERVISOR_TEST_SUPPORT})

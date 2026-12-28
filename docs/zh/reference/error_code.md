@@ -113,3 +113,4 @@
 | 109 | `ERR_PARTITION_MAX_SUBMIT_JOBS_PER_USER` | 用户在该 Partition 的提交作业数超过 `max_submit_jobs` 限制 | 等待部分作业完成或联系管理员提升 Partition 提交作业数限制 | Partition max submit jobs per user exceeded |
 | 110 | `ERR_PARTITION_MAX_SUBMIT_JOBS_PER_ACCOUNT` | 账号在该 Partition 的提交作业数超过 `max_submit_jobs` 限制 | 等待部分作业完成或联系管理员提升 Partition 提交作业数限制 | Partition max submit jobs per account exceeded |
 | 111 | `ERR_REQUESTED_NODES_NOT_IN_PARTITION` | 请求的节点不属于所选 Partition | 修改 `--nodelist` 或选择包含所请求节点的 Partition | Requested nodes are not in the partition |
+| 112 | `ERR_CRI_CONTAINER_EXITED` | 容器作业或步骤正在完成、已退出或不再运行 | 使用 `ccon ps -a` 查看容器状态，或使用 `ccon logs` 查看输出 | Container is completing, already exited, or no longer running. |

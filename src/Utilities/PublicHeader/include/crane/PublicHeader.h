@@ -383,9 +383,10 @@ constexpr std::array<std::string_view, crane::grpc::ErrCode_ARRAYSIZE>
         "Time limit exceeds the partition's per-job wall time limit",
         "Partition max submit jobs per user exceeded",
 
-        // 110 - 111
+        // 110 - 112
         "Partition max submit jobs per account exceeded",
-        "Requested nodes are not in the partition"
+        "Requested nodes are not in the partition",
+        "Container is completing, already exited, or no longer running."
     };
 // clang-format on
 
