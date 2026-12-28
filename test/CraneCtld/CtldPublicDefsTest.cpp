@@ -1526,6 +1526,26 @@ TEST(ShouldRequeueTest, InteractiveJobNeverRequeues) {
   EXPECT_FALSE(job.ShouldRequeue());
 }
 
+TEST(ShouldRequeueTest, ContainerJobNeverRequeues) {
+  const bool old_default = g_config.CtldConf.JobRequeue;
+  for (bool policy : {false, true}) {
+    g_config.CtldConf.JobRequeue = policy;
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Container;
+    job.requeue_if_failed = true;
+    job.SetRequeueRequested(true);
+    job.SetStatus(crane::grpc::Failed);
+    job.SetExitCode(ExitCode::EC_CRANED_DOWN);
+    EXPECT_FALSE(job.RequeueEligible());
+    EXPECT_FALSE(job.ShouldRequeue());
+
+    job.SetPrimaryStepStatus(crane::grpc::Pending);
+    job.SetExitCode(ExitCode::EC_SPAWN_FAILED);
+    EXPECT_FALSE(job.ShouldRequeue());
+  }
+  g_config.CtldConf.JobRequeue = old_default;
+}
+
 TEST(ShouldRequeueTest, BatchRequeueRequestedAlwaysRequeues) {
   Ctld::JobInCtld job;
   job.type = crane::grpc::Batch;

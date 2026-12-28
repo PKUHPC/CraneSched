@@ -312,6 +312,9 @@ func BuildCbatchJob(cmd *cobra.Command, args []string, config *util.Config) (*pr
 		job.NoRequeue = FlagNoRequeue
 		job.RequeueIfFailed = FlagRequeue
 	}
+	if job.Type == protos.JobType_Container && job.RequeueIfFailed {
+		return nil, fmt.Errorf("invalid argument: --requeue is not supported with --pod (container jobs cannot be requeued)")
+	}
 	if cmd.Flags().Changed("reservation") {
 		job.Reservation = FlagReservation
 	}

@@ -1131,6 +1131,70 @@ TEST(ContainerSubmitCheckTest,
             std::string::npos);
 }
 
+TEST(ContainerSubmitCheckTest,
+     PreJobSubmitCheckRejectsContainerRequeueAndAllowsRecovery) {
+  auto make_container_job = [](bool batch_pod, bool requeue_if_failed,
+                               bool no_requeue) {
+    crane::grpc::JobToCtld req;
+    req.set_type(crane::grpc::JobType::Container);
+    req.set_uid(1000);
+    req.add_gids(1000);
+    req.set_node_num_min(1);
+    req.set_node_num_max(1);
+    req.set_ntasks(1);
+    req.set_ntasks_per_node(1);
+    req.mutable_time_limit()->set_seconds(60);
+    req.set_requeue_if_failed(requeue_if_failed);
+    req.set_no_requeue(no_requeue);
+    auto* pod = req.mutable_pod_meta();
+    pod->set_userns(false);
+    pod->set_run_as_user(1000);
+    pod->set_run_as_group(1000);
+    pod->mutable_namespace_()->set_network(
+        crane::grpc::PodJobAdditionalMeta::POD);
+    if (batch_pod) {
+      req.mutable_batch_meta();
+    } else {
+      req.mutable_container_meta()->mutable_image()->set_image(
+          "example.invalid/test:1");
+    }
+    auto job = std::make_unique<Ctld::JobInCtld>();
+    job->SetFieldsByJobToCtld(req);
+    return job;
+  };
+
+  for (bool batch_pod : {false, true}) {
+    auto bad = make_container_job(batch_pod, /*requeue_if_failed=*/true,
+                                  /*no_requeue=*/false);
+    auto res = Ctld::JobScheduler::PreJobSubmitCheck(bad.get());
+    ASSERT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("container jobs cannot be requeued"),
+              std::string::npos);
+
+    // Recovery of a legacy persisted container job must stay compatible.
+    EXPECT_TRUE(
+        Ctld::JobScheduler::PreJobSubmitCheck(bad.get(), /*recovering=*/true)
+            .has_value());
+
+    // Lua submit hooks may toggle job->requeue_if_failed without mutating the
+    // original JobToCtld proto; pre-submit validation must reject that too.
+    auto lua_set = make_container_job(batch_pod, /*requeue_if_failed=*/false,
+                                      /*no_requeue=*/false);
+    lua_set->requeue_if_failed = true;
+    auto lua_res = Ctld::JobScheduler::PreJobSubmitCheck(lua_set.get());
+    ASSERT_FALSE(lua_res.has_value());
+    EXPECT_NE(lua_res.error().find("container jobs cannot be requeued"),
+              std::string::npos);
+
+    // Explicit --no-requeue remains harmless and allowed on container jobs.
+    auto no_requeue_ok =
+        make_container_job(batch_pod, /*requeue_if_failed=*/false,
+                           /*no_requeue=*/true);
+    EXPECT_TRUE(
+        Ctld::JobScheduler::PreJobSubmitCheck(no_requeue_ok.get()).has_value());
+  }
+}
+
 TEST_F(JobSchedulerTest, CheckStepValidityEnforcesSingleContainerPerNode) {
   SetJobAllocation(3);
   job_.type = crane::grpc::JobType::Container;
@@ -5523,5 +5587,86 @@ TEST(ResourceViewParseTest, RejectsNegativeAndNonFiniteCpuValues) {
   EXPECT_DOUBLE_EQ(view.CpuCountDouble(), 0.0);
   EXPECT_TRUE(util::ConvertStringToResourceView("cpu:2", &view));
   EXPECT_DOUBLE_EQ(view.CpuCountDouble(), 2.0);
+}
+
+class ContainerRequeueTest : public ::testing::Test {
+ protected:
+  static void InsertRunningJob(JobScheduler& scheduler, job_id_t id,
+                               std::unique_ptr<JobInCtld> job) {
+    scheduler.m_running_job_map_.emplace(id, std::move(job));
+  }
+};
+
+TEST_F(ContainerRequeueTest,
+       RequeueJobRejectsContainerAndNonBatchWithoutMutating) {
+  const bool old_default = g_config.CtldConf.JobRequeue;
+  g_config.CtldConf.JobRequeue = true;
+  auto restore =
+      absl::MakeCleanup([&] { g_config.CtldConf.JobRequeue = old_default; });
+
+  JobScheduler scheduler;
+  auto make_running = [&](job_id_t id, crane::grpc::JobType type,
+                          crane::grpc::JobStatus status, bool no_requeue) {
+    crane::grpc::JobToCtld req;
+    req.set_type(type);
+    req.set_uid(1001);
+    req.set_requeue_if_failed(true);
+    req.set_no_requeue(no_requeue);
+    auto job = std::make_unique<JobInCtld>();
+    job->SetFieldsByJobToCtld(req);
+    job->SetJobId(id);
+    job->SetStatus(status);
+    auto primary = std::make_unique<CommonStepInCtld>();
+    primary->job = job.get();
+    primary->job_id = id;
+    primary->type = type;
+    primary->SetStepType(crane::grpc::PRIMARY);
+    primary->SetStepId(kPrimaryStepId);
+    primary->SetStatus(status);
+    job->SetPrimaryStep(std::move(primary));
+    JobInCtld* raw = job.get();
+    InsertRunningJob(scheduler, id, std::move(job));
+    return raw;
+  };
+
+  JobInCtld* running_container =
+      make_running(101, crane::grpc::Container, crane::grpc::Running, false);
+  JobInCtld* configuring_container =
+      make_running(102, crane::grpc::Container, crane::grpc::Configuring, true);
+  JobInCtld* interactive_job =
+      make_running(103, crane::grpc::Interactive, crane::grpc::Running, false);
+  JobInCtld* invalid_type_job = make_running(
+      104, static_cast<crane::grpc::JobType>(99), crane::grpc::Running, false);
+
+  crane::grpc::RequeueJobRequest request;
+  request.set_operator_uid(1001);
+  request.add_job_ids(101);
+  request.add_job_ids(102);
+  request.add_job_ids(103);
+  request.add_job_ids(104);
+
+  auto reply = scheduler.RequeueJob(request);
+  EXPECT_TRUE(reply.requeued_jobs().empty());
+  ASSERT_EQ(reply.not_requeued_jobs_size(), 4);
+  EXPECT_EQ(reply.not_requeued_jobs().at(101),
+            "Container jobs cannot be requeued");
+  EXPECT_EQ(reply.not_requeued_jobs().at(102),
+            "Container jobs cannot be requeued");
+  EXPECT_EQ(reply.not_requeued_jobs().at(103),
+            "Interactive jobs cannot be requeued");
+  EXPECT_EQ(reply.not_requeued_jobs().at(104),
+            "Only batch jobs can be requeued");
+
+  for (JobInCtld* job : {running_container, configuring_container,
+                         interactive_job, invalid_type_job}) {
+    EXPECT_FALSE(job->RequeueRequested());
+    EXPECT_FALSE(job->CancelRequested());
+    ASSERT_NE(job->PrimaryStep(), nullptr);
+  }
+  EXPECT_EQ(running_container->Status(), crane::grpc::Running);
+  EXPECT_EQ(running_container->PrimaryStep()->Status(), crane::grpc::Running);
+  EXPECT_EQ(configuring_container->Status(), crane::grpc::Configuring);
+  EXPECT_EQ(configuring_container->PrimaryStep()->Status(),
+            crane::grpc::Configuring);
 }
 }  // namespace Ctld

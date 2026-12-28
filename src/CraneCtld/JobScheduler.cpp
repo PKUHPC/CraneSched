@@ -909,6 +909,20 @@ bool JobScheduler::Init() {
     for (auto& [db_id, job_in_embedded_db] : snapshot.final_queue) {
       job_id_t job_id = job_in_embedded_db.runtime_attr().job_id();
       if (job_in_embedded_db.runtime_attr().requeue_requested() &&
+          job_in_embedded_db.job_to_ctld().type() != crane::grpc::Batch) {
+        CRANE_WARN(
+            "Ignoring requeue request for recovered non-batch job #{} "
+            "(type={})",
+            job_id, static_cast<int>(job_in_embedded_db.job_to_ctld().type()));
+        job_in_embedded_db.mutable_runtime_attr()->set_requeue_requested(false);
+        if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(
+                0, db_id, job_in_embedded_db.runtime_attr())) {
+          CRANE_ERROR("Failed to clear requeue request for recovered job #{}",
+                      job_id);
+          return false;
+        }
+      }
+      if (job_in_embedded_db.runtime_attr().requeue_requested() &&
           failed_reservations.contains(
               {job_in_embedded_db.job_to_ctld().reservation(),
                job_in_embedded_db.runtime_attr()
@@ -1533,7 +1547,7 @@ bool JobScheduler::Init() {
 
 // Compile-time and feature-gate pre-submit checks
 std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
-    const JobInCtld* job) {
+    const JobInCtld* job, bool recovering) {
   if (job == nullptr) return std::unexpected("null job pointer");
   if (auto valid = CheckCpusPerTask(job->JobToCtld()); !valid) return valid;
   if (job->gids.empty()) return std::unexpected("GID list must not be empty");
@@ -1541,6 +1555,12 @@ std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
     return std::unexpected("GID list exceeds maximum size");
 
   if (job->IsContainer()) {
+    if (!recovering &&
+        (job->requeue_if_failed || job->JobToCtld().requeue_if_failed())) {
+      return std::unexpected(
+          "container jobs cannot be requeued; --requeue is not supported with "
+          "--pod");
+    }
     if (!job->pod_meta)
       return std::unexpected("container job requires Pod metadata");
     const auto& pod = *job->pod_meta;
@@ -5052,10 +5072,20 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
       }
     }
 
-    // Interactive jobs cannot be requeued
+    // Only batch jobs can be requeued
     if (job->type == crane::grpc::Interactive) {
       (*reply.mutable_not_requeued_jobs())[job_id] =
           "Interactive jobs cannot be requeued";
+      continue;
+    }
+    if (job->type == crane::grpc::Container) {
+      (*reply.mutable_not_requeued_jobs())[job_id] =
+          "Container jobs cannot be requeued";
+      continue;
+    }
+    if (job->type != crane::grpc::Batch) {
+      (*reply.mutable_not_requeued_jobs())[job_id] =
+          "Only batch jobs can be requeued";
       continue;
     }
 
@@ -9950,7 +9980,7 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
 
 CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
                                                        bool recovering) {
-  if (auto valid = PreJobSubmitCheck(job); !valid) {
+  if (auto valid = PreJobSubmitCheck(job, recovering); !valid) {
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_INVALID_PARAM, "{}", valid.error()));
   }

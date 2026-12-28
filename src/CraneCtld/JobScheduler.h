@@ -1591,7 +1591,7 @@ class JobScheduler {
   // Pre-submit checks (compile-time capability, feature flags, etc.).
   // Return ok when allowed; otherwise return human-readable reason.
   static std::expected<void, std::string> PreJobSubmitCheck(
-      const JobInCtld* job);
+      const JobInCtld* job, bool recovering = false);
   static std::expected<void, std::string> PreStepSubmitCheck(
       const CommonStepInCtld* step);
 
@@ -1633,6 +1633,7 @@ class JobScheduler {
   friend class ArrayRequeueCancellationTest;
   friend class AccountMetaWallTimeTest;
   friend class RunningDeadlineUpdateTest;
+  friend class ContainerRequeueTest;
 
   struct ContainerStepTargetQuery {
     job_id_t job_id{0};
