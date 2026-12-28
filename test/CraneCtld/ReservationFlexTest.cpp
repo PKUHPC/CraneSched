@@ -151,14 +151,20 @@ class ReservationFlexTest : public ::testing::Test {
   void Schedule(const SchedulerAlgo::PendingJobGroups& groups) {
     BasicPriority priority;
     SchedulerAlgo algo(&priority);
-    algo.NodeSelect(
-        At(100), running_, groups,
-        [](const PdJobInScheduler&) {
-          return std::expected<void, std::string>{};
-        },
-        [this](std::vector<job_id_t> ids) {
-          cancelled_.insert(cancelled_.end(), ids.begin(), ids.end());
-        });
+    algo.NodeSelect(At(100), running_, groups, [](const PdJobInScheduler&) {
+      return std::expected<void, std::string>{};
+    });
+    for (const auto& pd : pending_) {
+      if (!pd->reason.empty()) continue;
+      std::vector<job_id_t> victim_ids;
+      for (const auto& preempted : pd->preempted_jobs) {
+        if (auto* rn = std::get_if<RnJobInScheduler*>(&preempted)) {
+          victim_ids.push_back((*rn)->job_id);
+        }
+      }
+      auto ids = algo.CommitPreemptedRunningJobs(pd->job_id, victim_ids);
+      cancelled_.insert(cancelled_.end(), ids.begin(), ids.end());
+    }
   }
 
   std::vector<job_id_t> cancelled_;
@@ -197,9 +203,10 @@ TEST_F(ReservationFlexTest, RejectedJobDoesNotReserveCpusOrPreempt) {
       [&](const PdJobInScheduler& job) -> std::expected<void, std::string> {
         if (job.job_id == denied.job_id) return std::unexpected("QosLimit");
         return {};
-      },
-      [](std::vector<job_id_t>) { FAIL() << "unexpected preemption"; });
+      });
   EXPECT_EQ(denied.reason, "QosLimit");
+  EXPECT_TRUE(denied.preempted_jobs.empty());
+  EXPECT_TRUE(eligible.preempted_jobs.empty());
   EXPECT_TRUE(denied.craned_ids.empty());
   EXPECT_EQ(eligible.start_time, At(200));
 }

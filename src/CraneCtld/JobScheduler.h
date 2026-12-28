@@ -377,8 +377,15 @@ class SchedulerAlgo {
       const PendingJobGroups& pending,
       absl::FunctionRef<
           std::expected<void, std::string>(const PdJobInScheduler&)>
-          check_resources,
-      absl::FunctionRef<void(std::vector<job_id_t>)> cancel_preempted);
+          check_resources);
+
+  std::vector<job_id_t> CommitPreemptedRunningJobs(
+      job_id_t preemptor_job_id,
+      const std::vector<job_id_t>& running_victim_ids);
+
+  bool IsPreempting(job_id_t job_id) const {
+    return m_preempting_set_.contains(job_id);
+  }
 
  private:
   static constexpr bool kAlgoTraceOutput =
@@ -1989,6 +1996,11 @@ class JobScheduler {
   };
 
   void DrainDependencyEventsNoLock_();
+  bool ValidateScheduledPendingJobNoLock_(
+      PdJobInScheduler* job_in_scheduler, absl::Time dep_check_now,
+      const absl::flat_hash_map<CranedId, absl::Time>&
+          craned_id_change_time_map,
+      const absl::flat_hash_set<ResvId>& affected_resv_set);
 
   ConcurrentQueue<DependencyEvent> m_dependency_event_queue_;
 
