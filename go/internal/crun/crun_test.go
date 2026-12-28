@@ -23,6 +23,7 @@ import (
 
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/proto"
 )
@@ -733,4 +734,98 @@ func TestApplyStepCompletionAckOutOfMemory(t *testing.T) {
 			t.Fatalf("native crun OOM after signal 137: err=%v, want CommandExitError(137)", mSig.resultError())
 		}
 	})
+}
+
+func TestMainCrunInvalidDebugLevelLogsOnce(t *testing.T) {
+	oldDebug, oldMem, oldMemPerCpu := FlagDebugLevel, FlagMem, FlagMemPerCpu
+	oldOut := log.StandardLogger().Out
+	oldFmt := log.StandardLogger().Formatter
+	oldLevel := log.GetLevel()
+	oldCaller := log.StandardLogger().ReportCaller
+	t.Cleanup(func() {
+		FlagDebugLevel = oldDebug
+		FlagMem = oldMem
+		FlagMemPerCpu = oldMemPerCpu
+		log.SetOutput(oldOut)
+		log.SetFormatter(oldFmt)
+		log.SetLevel(oldLevel)
+		log.SetReportCaller(oldCaller)
+	})
+
+	t.Setenv("CRANE_JOB_ID", "")
+	if err := os.Unsetenv("CRANE_JOB_ID"); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	log.SetFormatter(&log.TextFormatter{})
+
+	cmd := &cobra.Command{}
+	cmd.Flags().StringVar(&FlagDebugLevel, "debug-level", "info", "")
+	cmd.Flags().StringVar(&FlagMem, "mem", "", "")
+	cmd.Flags().StringVar(&FlagMemPerCpu, "mem-per-cpu", "", "")
+	if err := cmd.ParseFlags([]string{"--debug-level=中文", "--mem=1G", "--mem-per-cpu=1G"}); err != nil {
+		t.Fatal(err)
+	}
+	err := MainCrun(cmd, []string{"true"})
+	if argErr, ok := errors.AsType[*util.CraneError](err); !ok || argErr.Code != util.ErrorCmdArg || !strings.Contains(argErr.Message, "mutually exclusive") {
+		t.Fatalf("MainCrun(--debug-level=中文 --mem=1G --mem-per-cpu=1G) = %v, want mutual-exclusion ErrorCmdArg after reaching runPreparedOptions", err)
+	}
+	if count := strings.Count(buf.String(), "Invalid log level 中文"); count != 1 {
+		t.Fatalf("logged %d invalid debug-level warnings, want 1:\n%s", count, buf.String())
+	}
+}
+
+func TestCombinedFileWriterRoutineErrorDrainsAndReportsSystemError(t *testing.T) {
+	unwritableDir := t.TempDir()
+	stepCtx, stepCancel := context.WithCancel(context.Background())
+	writeCtx, writeCancel := context.WithCancel(context.Background())
+
+	stdoutCh := make(chan []byte, 1)
+	stderrCh := make(chan []byte, 1)
+	m := &StateMachineOfCrun{
+		stopStepCtx:  stepCtx,
+		stopStepCb:   stepCancel,
+		stopWriteCtx: writeCtx,
+		stopWriteCb:  writeCancel,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.CombinedFileWriterRoutine(unwritableDir, stdoutCh, stderrCh)
+	}()
+
+	select {
+	case <-stepCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("open error did not cancel step context")
+	}
+
+	// Send well past channel capacity on both streams to prove the failed writer drains without deadlocking.
+	for i := range 32 {
+		select {
+		case stdoutCh <- []byte("stdout-chunk\n"):
+		case <-time.After(time.Second):
+			t.Fatalf("deadlocked sending stdout chunk %d after open error", i)
+		}
+		select {
+		case stderrCh <- []byte("stderr-chunk\n"):
+		case <-time.After(time.Second):
+			t.Fatalf("deadlocked sending stderr chunk %d after open error", i)
+		}
+	}
+
+	writeCancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("CombinedFileWriterRoutine did not exit after stopWriteCtx cancellation")
+	}
+
+	var craneErr *util.CraneError
+	if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != util.ErrorSystem {
+		t.Fatalf("resultError() = %v, want CraneError(%d)", err, util.ErrorSystem)
+	}
 }

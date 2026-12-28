@@ -276,7 +276,6 @@ var srunUnsupportedOptions = map[string]struct{}{
 	"step-dependency":      {},
 	"stepmgr":              {},
 	"switches":             {},
-	"test-only":            {},
 	"thread-spec":          {},
 	"threads":              {},
 	"threads-per-core":     {},
@@ -781,7 +780,7 @@ func parseSrun(args []string, environ []string, cwd string, now time.Time) (srun
 		}
 	}
 
-	if err := applySrunResourceOptions(chosen, &opts, stepMode, inheritCurrentCraneJob, hostCount, env, cwd, warn); err != nil {
+	if err := applySrunResourceOptions(chosen, &opts, stepMode, inheritCurrentCraneJob, crossJobTarget, hostCount, env, cwd, warn); err != nil {
 		return srunPlan{}, err
 	}
 	if err := applySrunJobOnlyOptions(chosen, &opts, stepMode, now, warn); err != nil {
@@ -790,8 +789,9 @@ func parseSrun(args []string, environ []string, cwd string, now time.Time) (srun
 	if err := applySrunExecutionOptions(chosen, &opts, stepMode, inputCLI, outputCLI, env, cwd, warn); err != nil {
 		return srunPlan{}, err
 	}
-	if len(operands) == 0 {
-		// --test-only without an executable: warn and exit without launching work.
+	if hasTestOnly {
+		// --test-only must never submit or execute work even when a command is provided.
+		warn("The feature --test-only is not yet supported by Crane; skipping submission without executing the command.")
 		return srunPlan{
 			earlyExit: true,
 			warnings:  warnings,
@@ -1028,6 +1028,7 @@ func applySrunResourceOptions(
 	opts *crun.RunOptions,
 	stepMode bool,
 	inheritCurrentCraneJob bool,
+	crossJobTarget bool,
 	hostCount uint32,
 	env map[string]string,
 	cwd string,
@@ -1085,7 +1086,7 @@ func applySrunResourceOptions(
 		opts.TimeLimit = dur
 	}
 
-	gresInputs, err := parseSrunGresInputs(chosen, stepMode, env, warn)
+	gresInputs, err := parseSrunGresInputs(chosen, stepMode, crossJobTarget, env, warn)
 	if err != nil {
 		return err
 	}
@@ -1346,7 +1347,12 @@ func applySrunExecutionOptions(
 
 	if v, ok := chosen["external-launcher"]; ok {
 		lower := strings.ToLower(strings.TrimSpace(v.value))
-		if lower != "0" && lower != "false" && lower != "no" {
+		if lower == "0" || lower == "false" || lower == "no" {
+			if stepMode {
+				opts.ExternalLauncher = false
+				opts.ExternalLauncherSet = true
+			}
+		} else {
 			if !stepMode {
 				warn("The option --external-launcher only applies to step mode; ignored in standalone job mode.")
 			} else {
@@ -1354,6 +1360,7 @@ func applySrunExecutionOptions(
 					warn(fmt.Sprintf("Custom value --external-launcher=%s is not supported by Crane; enabling standard external launcher.", v.value))
 				}
 				opts.ExternalLauncher = true
+				opts.ExternalLauncherSet = true
 			}
 		}
 	}
@@ -1743,6 +1750,7 @@ type srunGresInputs struct {
 func parseSrunGresInputs(
 	chosen map[string]srunOptionValue,
 	stepMode bool,
+	crossJobTarget bool,
 	env map[string]string,
 	warn func(string),
 ) (srunGresInputs, error) {
@@ -1751,9 +1759,10 @@ func parseSrunGresInputs(
 	// after option verification / deferred help (Slurm src/srun/launch.c:1054),
 	// and remains distinct from explicit --gres / SLURM_GRES so representable
 	// per-node GPU records merge with --gpus-per-node per gres_step_state_validate.
+	// Do not inherit the parent job's SLURM_STEP_GRES when targeting another job via --jobid.
 	var stepGresVal string
 	hasStepGres := false
-	if stepMode && !hasExplicitGres {
+	if stepMode && !hasExplicitGres && !crossJobTarget {
 		if v, ok := env["SLURM_STEP_GRES"]; ok && v != "" {
 			stepGresVal = v
 			hasStepGres = true

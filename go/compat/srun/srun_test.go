@@ -152,10 +152,12 @@ func TestSrunUnsupportedOptionsIndependent(t *testing.T) {
 		}
 	}
 
-	// --test-only without an executable warns and exits early without launching work.
-	pTestOnly, err := parseSrun([]string{"--test-only"}, nil, "/tmp", now)
-	if err != nil || !pTestOnly.earlyExit || !slices.ContainsFunc(pTestOnly.warnings, func(w string) bool { return strings.Contains(w, "--test-only") }) {
-		t.Fatalf("--test-only without command: early=%v warns=%v err=%v", pTestOnly.earlyExit, pTestOnly.warnings, err)
+	// --test-only warns and exits early without launching work, both with and without an executable.
+	for _, argv := range [][]string{{"--test-only"}, {"--test-only", "echo", "hi"}} {
+		pTestOnly, err := parseSrun(argv, nil, "/tmp", now)
+		if err != nil || !pTestOnly.earlyExit || !slices.ContainsFunc(pTestOnly.warnings, func(w string) bool { return strings.Contains(w, "--test-only") }) {
+			t.Fatalf("%v: early=%v warns=%v err=%v", argv, pTestOnly.earlyExit, pTestOnly.warnings, err)
+		}
 	}
 }
 
@@ -1330,16 +1332,25 @@ func TestSrunEnvironmentVariables(t *testing.T) {
 				pAlloc.opts.Ntasks, pAlloc.opts.NtasksSet, pAlloc.opts.CpusPerTask, pAlloc.opts.CpusPerTaskSet, pAlloc.opts.JobName, pAlloc.opts.Cwd)
 		}
 
-		// Cross-job --jobid=99 inside CRANE_JOB_ID=42 or SLURM_JOB_ID=42 must not inherit job 42's allocation vars.
+		// Explicit --external-launcher=0 disables inherited SLURM_EXTERNAL_LAUNCHER=1.
+		pDisableExt, err := parseSrun([]string{"--external-launcher=0", "hostname"}, batchEnv, "/child/dir", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !pDisableExt.opts.ExternalLauncherSet || pDisableExt.opts.ExternalLauncher {
+			t.Fatalf("--external-launcher=0 failed to record explicit disable: set=%v val=%v", pDisableExt.opts.ExternalLauncherSet, pDisableExt.opts.ExternalLauncher)
+		}
+
+		// Cross-job --jobid=99 inside CRANE_JOB_ID=42 or SLURM_JOB_ID=42 must not inherit job 42's allocation or step GRES vars.
 		crossEnv := append(slices.Clone(batchEnv), "SLURM_MEM_PER_CPU=256", "SLURM_GPUS_PER_NODE=2")
 		pCross, err := parseSrun([]string{"--jobid=99", "hostname"}, crossEnv, "/child/dir", now)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pCross.opts.CpusPerTaskSet || pCross.opts.ExternalLauncher || pCross.opts.Cwd != "" || pCross.opts.JobName != "" || pCross.opts.MemPerCpu != nil {
+		if pCross.opts.CpusPerTaskSet || pCross.opts.ExternalLauncher || pCross.opts.Cwd != "" || pCross.opts.JobName != "" || pCross.opts.MemPerCpu != nil || pCross.opts.Gres != nil {
 			t.Fatalf("cross-job --jobid=99 leaked parent job 42 env: %+v", pCross.opts)
 		}
-		pSlurmCross, err := parseSrun([]string{"--jobid=99", "hostname"}, []string{"SLURM_JOB_ID=42", "SLURM_MEM_PER_CPU=256", "SLURM_GPUS_PER_NODE=2"}, "/child/dir", now)
+		pSlurmCross, err := parseSrun([]string{"--jobid=99", "hostname"}, []string{"SLURM_JOB_ID=42", "SLURM_MEM_PER_CPU=256", "SLURM_GPUS_PER_NODE=2", "SLURM_STEP_GRES=gres/gpu:2"}, "/child/dir", now)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1543,9 +1554,13 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		args := append([]string{"-test.run=^TestSrunCommandProcess$", "--", "srun"}, srunArgs...)
 		cmd := exec.CommandContext(ctx, executable, args...)
 		for _, kv := range os.Environ() {
-			if !strings.HasPrefix(kv, "CRANE_") && !strings.HasPrefix(kv, "SLURM_") && !strings.HasPrefix(kv, "SRUN_") {
-				cmd.Env = append(cmd.Env, kv)
+			key, _, _ := strings.Cut(kv, "=")
+			lowerKey := strings.ToLower(key)
+			if strings.HasPrefix(key, "CRANE_") || strings.HasPrefix(key, "SLURM_") || strings.HasPrefix(key, "SRUN_") ||
+				lowerKey == "http_proxy" || lowerKey == "https_proxy" || lowerKey == "all_proxy" {
+				continue
 			}
+			cmd.Env = append(cmd.Env, kv)
 		}
 		hasCfgOverride := slices.ContainsFunc(extraEnv, func(kv string) bool {
 			return strings.HasPrefix(kv, "CRANE_TEST_SRUN_CONFIG=")
@@ -1694,6 +1709,18 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		if gpu := gresReq.GetPayloadStepReq().GetStep().GetGresPerNode().GetNameGresMap()["gpu"]; gpu == nil || gpu.Total != 3 || gpu.Specified["a100"] != 2 || gpu.Specified["h100"] != 1 {
 			t.Errorf("step GRES wire gpu = %v, want total=3 a100=2 h100=1", gpu)
 		}
+
+		// Explicit --external-launcher=0 overrides inherited SLURM_EXTERNAL_LAUNCHER=1 on the wire.
+		extOffReq, extOffOut, extOffErr, extOffCode := runSrunSubprocess(t,
+			[]string{"CRANE_JOB_ID=10", "SLURM_JOB_ID=10", "SLURM_EXTERNAL_LAUNCHER=1"},
+			"--external-launcher=0", "true",
+		)
+		if extOffCode != 1 || extOffOut != "" || extOffReq == nil || extOffReq.Type != protos.StreamCrunRequest_STEP_REQUEST {
+			t.Fatalf("--external-launcher=0 wire check failed: code=%d stdout=%q req=%v stderr=%q", extOffCode, extOffOut, extOffReq, extOffErr)
+		}
+		if extOffReq.GetPayloadStepReq().GetStep().GetExternalLauncher() {
+			t.Errorf("--external-launcher=0 leaked ExternalLauncher=true on wire")
+		}
 	})
 
 	t.Run("successful stream keeps stdout pure and propagates aggregated task and OOM exit status", func(t *testing.T) {
@@ -1704,6 +1731,14 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		req, stdout, stderr, code := runSrunSubprocess(t, nil, "printf", "PAYLOAD\\n")
 		if code != 0 || req == nil || stdout != "PAYLOAD\n" || stderr != "" {
 			t.Fatalf("clean stream: code=%d req=%v stdout=%q stderr=%q", code, req, stdout, stderr)
+		}
+
+		// Local output open failure (directory path) cancels cleanly without deadlock and maps to SLURM_EXIT_ERROR.
+		unwritableDir := t.TempDir()
+		capture.setScenario(&srunStreamScenario{stdout: strings.Repeat("PAYLOAD\n", 4)})
+		_, ioOut, ioErr, ioCode := runSrunSubprocess(t, []string{"SLURM_EXIT_ERROR=7"}, "-o", unwritableDir, "true")
+		if ioCode != 7 || ioOut != "" || !strings.Contains(ioErr, "Failed to open file") {
+			t.Fatalf("unwritable -o dir with SLURM_EXIT_ERROR=7: code=%d stdout=%q stderr=%q", ioCode, ioOut, ioErr)
 		}
 
 		// Exhaustive exit-order permutations are unit-tested in internal/crun;
@@ -1767,6 +1802,12 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		req, stdout, stderr, code = runSrunSubprocess(t, nil, "-Q", "-v", "--cpu-bind=help", "true")
 		if code != 0 || req != nil || !strings.Contains(stdout, "threads") || !strings.Contains(stderr, "don't specify both --verbose (-v) and --quiet (-Q)") {
 			t.Fatalf("-Q -v --cpu-bind=help: code=%d req=%v stdout=%q stderr=%q", code, req, stdout, stderr)
+		}
+
+		// --test-only with an executable warns on stderr, exits 0, and sends zero RPC.
+		req, stdout, stderr, code = runSrunSubprocess(t, nil, "--test-only", "echo", "hi")
+		if code != 0 || req != nil || stdout != "" || !strings.Contains(stderr, "--test-only") {
+			t.Fatalf("--test-only echo hi: code=%d req=%v stdout=%q stderr=%q", code, req, stdout, stderr)
 		}
 
 		// Pre-RPC parseSrun validation failure exits 1 with srun: error: on stderr and zero RPC.

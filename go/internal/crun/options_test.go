@@ -124,6 +124,19 @@ func TestBuildSubmissionStepIsolationAndRejections(t *testing.T) {
 		t.Errorf("same-job step did not inherit CRANE_* / launcher env: %+v", sameSub.step)
 	}
 
+	// Explicitly disabling external launcher overrides inherited SLURM_EXTERNAL_LAUNCHER=1.
+	disabledSub, err := buildSubmission(RunOptions{
+		JobID:               &sameID,
+		ExternalLauncher:    false,
+		ExternalLauncherSet: true,
+	}, []string{"hostname"})
+	if err != nil {
+		t.Fatalf("same-job explicit disable buildSubmission failed: %v", err)
+	}
+	if disabledSub.step == nil || disabledSub.step.ExternalLauncher {
+		t.Errorf("explicit ExternalLauncher=false did not override inherited env: %+v", disabledSub.step)
+	}
+
 	// Targeting another job ID must not inherit job 10's CRANE_* env vars or SLURM_EXTERNAL_LAUNCHER.
 	otherID := uint32(42)
 	sub, err := buildSubmission(RunOptions{

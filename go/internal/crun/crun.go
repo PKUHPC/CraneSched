@@ -103,8 +103,10 @@ type StateMachineOfCrun struct {
 	state            StateOfCrun
 	err              util.ExitCode // Hold the final Crane error of the state machine if any
 	errMsg           string        // Optional diagnostic for non-exiting callers
+	localIOErr       atomic.Bool   // Whether a local output writer failed to open/write/flush/close
 	taskExitCode     util.ExitCode // Hold the exit status reported by the user task
 	taskExitSignaled bool          // Whether taskExitCode came from a signal termination
+	closed           bool
 
 	// Hold grpc resources and will be freed in Close.
 	conn   *grpc.ClientConn
@@ -206,6 +208,10 @@ func (m *StateMachineOfCrun) Init(job *protos.JobToCtld, step *protos.StepToCtld
 }
 
 func (m *StateMachineOfCrun) Close() {
+	if m.closed {
+		return
+	}
+	m.closed = true
 	if m.stopReadCb != nil {
 		m.stopReadCb()
 	}
@@ -920,6 +926,9 @@ func (m *StateMachineOfCrun) resultError() error {
 	if m.err != util.ErrorSuccess {
 		return &util.CraneError{Code: m.err, Message: m.errMsg}
 	}
+	if m.localIOErr.Load() {
+		return &util.CraneError{Code: util.ErrorSystem}
+	}
 	if m.taskExitCode != 0 {
 		return &util.CommandExitError{Code: m.taskExitCode}
 	}
@@ -1214,6 +1223,33 @@ func (m *StateMachineOfCrun) FileWriterRoutine(filePath string, src <-chan []byt
 	m.CombinedFileWriterRoutine(filePath, src, nil)
 }
 
+// failLocalOutputWriter records a local output failure, cancels the step, and
+// drains the output channels until stopWriteCtx is cancelled so forwarding in
+// StateForwarding / StateWaitAck cannot deadlock on full channels.
+func (m *StateMachineOfCrun) failLocalOutputWriter(stdoutSrc, stderrSrc <-chan []byte) {
+	m.localIOErr.Store(true)
+	if m.stopStepCb != nil {
+		m.stopStepCb()
+	}
+	if m.stopWriteCtx == nil {
+		return
+	}
+	for stdoutSrc != nil || stderrSrc != nil {
+		select {
+		case _, ok := <-stdoutSrc:
+			if !ok {
+				stdoutSrc = nil
+			}
+		case _, ok := <-stderrSrc:
+			if !ok {
+				stderrSrc = nil
+			}
+		case <-m.stopWriteCtx.Done():
+			return
+		}
+	}
+}
+
 // CombinedFileWriterRoutine writes both stdout and stderr to a single open file
 // handle so shared output/error paths do not race on O_TRUNC or file offsets.
 func (m *StateMachineOfCrun) CombinedFileWriterRoutine(filePath string, stdoutSrc, stderrSrc <-chan []byte) {
@@ -1223,12 +1259,13 @@ func (m *StateMachineOfCrun) CombinedFileWriterRoutine(filePath string, stdoutSr
 	file, err := m.openLocalOutputFile(filePath)
 	if err != nil {
 		log.Errorf("Failed to open file %s: %s", filePath, err)
-		m.stopStepCb()
+		m.failLocalOutputWriter(stdoutSrc, stderrSrc)
 		return
 	}
 	defer func() {
 		if err := file.Close(); err != nil {
 			log.Errorf("Failed to close file %s: %s", filePath, err)
+			m.localIOErr.Store(true)
 		}
 	}()
 
@@ -1236,12 +1273,10 @@ func (m *StateMachineOfCrun) CombinedFileWriterRoutine(filePath string, stdoutSr
 	writeMessage := func(msg []byte) bool {
 		if _, err := writer.Write(msg); err != nil {
 			log.Errorf("Failed to write to file %s: %s", filePath, err)
-			m.stopStepCb()
 			return false
 		}
 		if err := writer.Flush(); err != nil {
 			log.Errorf("Failed to flush file %s: %s", filePath, err)
-			m.stopStepCb()
 			return false
 		}
 		return true
@@ -1251,10 +1286,12 @@ func (m *StateMachineOfCrun) CombinedFileWriterRoutine(filePath string, stdoutSr
 		select {
 		case msg := <-stdoutSrc:
 			if !writeMessage(msg) {
+				m.failLocalOutputWriter(stdoutSrc, stderrSrc)
 				return
 			}
 		case msg := <-stderrSrc:
 			if !writeMessage(msg) {
+				m.failLocalOutputWriter(stdoutSrc, stderrSrc)
 				return
 			}
 		case <-m.stopWriteCtx.Done():
@@ -1262,10 +1299,12 @@ func (m *StateMachineOfCrun) CombinedFileWriterRoutine(filePath string, stdoutSr
 				select {
 				case msg := <-stdoutSrc:
 					if !writeMessage(msg) {
+						m.localIOErr.Store(true)
 						return
 					}
 				case msg := <-stderrSrc:
 					if !writeMessage(msg) {
+						m.localIOErr.Store(true)
 						return
 					}
 				default:
@@ -1280,7 +1319,7 @@ func (m *StateMachineOfCrun) StdoutFileWriterRoutine(filePattern string) {
 	parsedFilePath, isLocalFile, err := m.ParseFilePattern(filePattern)
 	if err != nil {
 		log.Errorf("Failed to parse file pattern %s: %s", filePattern, err)
-		m.stopStepCb()
+		m.failLocalOutputWriter(m.chanOutputFromRemote, nil)
 		return
 	}
 	if !isLocalFile {
@@ -1295,7 +1334,7 @@ func (m *StateMachineOfCrun) StderrFileWriterRoutine(filePattern string) {
 	parsedFilePath, isLocalFile, err := m.ParseFilePattern(filePattern)
 	if err != nil {
 		log.Errorf("Failed to parse file pattern %s: %s", filePattern, err)
-		m.stopStepCb()
+		m.failLocalOutputWriter(nil, m.chanErrOutputFromRemote)
 		return
 	}
 	if !isLocalFile {
@@ -1812,44 +1851,45 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 			Epilog:            FlagEpilog,
 			Quiet:             FlagQuiet,
 		},
-		DebugLevel:       FlagDebugLevel,
-		NodesMin:         FlagNodes,
-		NodesMax:         FlagNodes,
-		NodesSet:         cmd.Flags().Changed(NodesOptionStr),
-		CpusPerTask:      FlagCpuPerTask,
-		CpusPerTaskSet:   cmd.Flags().Changed(CpuPerTaskOptionStr),
-		Ntasks:           FlagNtasks,
-		NtasksSet:        cmd.Flags().Changed(NtasksOptionStr),
-		NtasksPerNode:    FlagNtasksPerNode,
-		NtasksPerNodeSet: cmd.Flags().Changed(NtasksPerNodeOptionStr),
-		Partition:        FlagPartition,
-		JobName:          FlagJob,
-		Account:          FlagAccount,
-		Qos:              FlagQos,
-		Cwd:              FlagCwd,
-		Nodelist:         FlagNodelist,
-		Excludes:         FlagExcludes,
-		Reservation:      FlagReservation,
-		GetUserEnv:       FlagGetUserEnv,
-		Export:           FlagExport,
-		ExternalLauncher: FlagExternalLauncher,
-		InputSet:         cmd.Flags().Changed("input"),
-		OutputSet:        cmd.Flags().Changed("output"),
-		ErrSet:           cmd.Flags().Changed("err"),
-		IoOpenModeAppend: &defaultRemoteAppend,
-		X11:              FlagX11,
-		X11Fwd:           FlagX11Fwd,
-		ExtraAttr:        FlagExtraAttr,
-		MailType:         FlagMailType,
-		MailTypeSet:      cmd.Flags().Changed("mail-type") || FlagMailType != "",
-		MailUser:         FlagMailUser,
-		MailUserSet:      cmd.Flags().Changed("mail-user") || FlagMailUser != "",
-		Comment:          FlagComment,
-		Exclusive:        FlagExclusive,
-		Hold:             FlagHold,
-		Mpi:              FlagMpi,
-		TaskProlog:       FlagTaskProlog,
-		TaskEpilog:       FlagTaskEpilog,
+		DebugLevel:          FlagDebugLevel,
+		NodesMin:            FlagNodes,
+		NodesMax:            FlagNodes,
+		NodesSet:            cmd.Flags().Changed(NodesOptionStr),
+		CpusPerTask:         FlagCpuPerTask,
+		CpusPerTaskSet:      cmd.Flags().Changed(CpuPerTaskOptionStr),
+		Ntasks:              FlagNtasks,
+		NtasksSet:           cmd.Flags().Changed(NtasksOptionStr),
+		NtasksPerNode:       FlagNtasksPerNode,
+		NtasksPerNodeSet:    cmd.Flags().Changed(NtasksPerNodeOptionStr),
+		Partition:           FlagPartition,
+		JobName:             FlagJob,
+		Account:             FlagAccount,
+		Qos:                 FlagQos,
+		Cwd:                 FlagCwd,
+		Nodelist:            FlagNodelist,
+		Excludes:            FlagExcludes,
+		Reservation:         FlagReservation,
+		GetUserEnv:          FlagGetUserEnv,
+		Export:              FlagExport,
+		ExternalLauncher:    FlagExternalLauncher,
+		ExternalLauncherSet: cmd.Flags().Changed("external-launcher"),
+		InputSet:            cmd.Flags().Changed("input"),
+		OutputSet:           cmd.Flags().Changed("output"),
+		ErrSet:              cmd.Flags().Changed("err"),
+		IoOpenModeAppend:    &defaultRemoteAppend,
+		X11:                 FlagX11,
+		X11Fwd:              FlagX11Fwd,
+		ExtraAttr:           FlagExtraAttr,
+		MailType:            FlagMailType,
+		MailTypeSet:         cmd.Flags().Changed("mail-type") || FlagMailType != "",
+		MailUser:            FlagMailUser,
+		MailUserSet:         cmd.Flags().Changed("mail-user") || FlagMailUser != "",
+		Comment:             FlagComment,
+		Exclusive:           FlagExclusive,
+		Hold:                FlagHold,
+		Mpi:                 FlagMpi,
+		TaskProlog:          FlagTaskProlog,
+		TaskEpilog:          FlagTaskEpilog,
 	}
 
 	if cmd.Flags().Changed("cpu-bind") {

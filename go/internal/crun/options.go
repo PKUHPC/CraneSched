@@ -93,8 +93,9 @@ type RunOptions struct {
 	Export      string
 	PrebuiltEnv map[string]string
 
-	ExternalLauncher bool
-	CpuBinding       *protos.CpuBinding
+	ExternalLauncher    bool
+	ExternalLauncherSet bool
+	CpuBinding          *protos.CpuBinding
 
 	InputSet         bool
 	OutputSet        bool
@@ -232,6 +233,10 @@ func buildSubmissionWithPrepared(opts RunOptions, args []string, prep *preparedS
 			TaskEpilog: opts.TaskEpilog,
 		}
 	} else {
+		externalLauncher := opts.ExternalLauncher || prep.inheritedStep.ExternalLauncher
+		if opts.ExternalLauncherSet {
+			externalLauncher = opts.ExternalLauncher
+		}
 		step = &protos.StepToCtld{
 			Name:            "InteractiveStep",
 			TimeLimit:       util.InvalidDuration(),
@@ -247,7 +252,7 @@ func buildSubmissionWithPrepared(opts RunOptions, args []string, prep *preparedS
 			IoMeta:           &protos.IoMeta{},
 			CmdLine:          strings.Join(args, " "),
 			Cwd:              cwd,
-			ExternalLauncher: opts.ExternalLauncher || prep.inheritedStep.ExternalLauncher,
+			ExternalLauncher: externalLauncher,
 			CpuBinding:       opts.CpuBinding,
 
 			Ntasks:        prep.inheritedStep.Ntasks,
@@ -612,11 +617,13 @@ func RunWithOptions(opts RunOptions, args []string) error {
 }
 
 func runPreparedOptions(opts RunOptions, args []string, prep *preparedSubmissionEnv) error {
-	debugLevel := opts.DebugLevel
-	if debugLevel == "" {
-		debugLevel = "info"
+	if prep == nil {
+		debugLevel := opts.DebugLevel
+		if debugLevel == "" {
+			debugLevel = "info"
+		}
+		util.InitDiagLogger(debugLevel)
 	}
-	util.InitDiagLogger(debugLevel)
 
 	var (
 		sub *submission
@@ -644,6 +651,7 @@ func runPreparedOptions(opts RunOptions, args []string, prep *preparedSubmission
 	m.Init(sub.job, sub.step)
 	defer m.Close()
 	m.Run()
+	m.Close()
 
 	return m.resultError()
 }

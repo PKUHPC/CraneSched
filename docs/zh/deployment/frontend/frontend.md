@@ -88,21 +88,35 @@ systemctl status cplugind
 
 ## 可选：Slurm 命令兼容
 
-!!! tip
-    为了方便熟悉 Slurm 的用户迁移到鹤思（CraneSched），我们实现了 cwrapper 工具，管理员可以通过以下教程提供 Slurm 命令的别名。
+为了方便熟悉 Slurm 的用户迁移到鹤思（CraneSched），我们提供两类 Slurm 兼容入口：
 
-```bash
-cat > /etc/profile.d/cwrapper.sh << 'EOCWRAPPER'
-alias sacct='cwrapper sacct'
-alias sacctmgr='cwrapper sacctmgr'
-alias scancel='cwrapper scancel'
-alias scontrol='cwrapper scontrol'
-alias salloc='cwrapper salloc'
-EOCWRAPPER
+1. **独立兼容命令（`sinfo`、`squeue`、`sbatch`、`srun`）**：这四个命令已提供独立二进制，通过可选软件包 `cranesched-slurm-compat` 安装到 `/usr/bin/`（软件包构建与详情参见[打包指南](../packaging.md#cranesched-slurm-compat-软件包)）：
 
-pdcp -w login01,crane[01-04] /etc/profile.d/cwrapper.sh /etc/profile.d/cwrapper.sh
-pdsh -w login01,crane[01-04] chmod 644 /etc/profile.d/cwrapper.sh
-```
+    ```bash
+    # RPM 系统
+    sudo dnf install /tmp/cranesched-slurm-compat-*.rpm
+
+    # DEB 系统
+    sudo apt install ./cranesched-slurm-compat_*.deb
+    ```
+
+    !!! warning "不要为独立兼容命令配置 cwrapper 别名"
+        `sinfo`、`squeue`、`sbatch`、`srun` 已下线 `cwrapper` 子命令并改为独立二进制，请勿在 `/etc/profile.d/cwrapper.sh` 中为它们配置 `alias`。如果升级的节点曾配置旧别名，请删除对应行并重新登录（或在现有 shell 中执行 `unalias sinfo squeue sbatch srun`）。
+
+2. **其余命令的 `cwrapper` 别名（`sacct`、`sacctmgr`、`scancel`、`scontrol`、`salloc`）**：对尚未提供独立二进制的 Slurm 命令，可以通过以下方式配置 `cwrapper` 别名：
+
+    ```bash
+    cat > /etc/profile.d/cwrapper.sh << 'EOCWRAPPER'
+    alias sacct='cwrapper sacct'
+    alias sacctmgr='cwrapper sacctmgr'
+    alias scancel='cwrapper scancel'
+    alias scontrol='cwrapper scontrol'
+    alias salloc='cwrapper salloc'
+    EOCWRAPPER
+
+    pdcp -w login01,crane[01-04] /etc/profile.d/cwrapper.sh /etc/profile.d/cwrapper.sh
+    pdsh -w login01,crane[01-04] chmod 644 /etc/profile.d/cwrapper.sh
+    ```
 
 请注意，cwrapper 别名仅提供**基本的兼容性**，如需体验高级特性，请使用鹤思的命令行工具。
 
