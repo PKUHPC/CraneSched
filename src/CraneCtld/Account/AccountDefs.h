@@ -352,7 +352,9 @@ struct Txn {
   std::string info;
 };
 
-inline constexpr size_t kMaxEntityNameLength = 30;
+// Keep in sync with frontend MaxEntityNameLength (aligned with Slurm
+// tinytext(255)).
+inline constexpr size_t kMaxEntityNameLength = 255;
 
 inline bool IsValidEntityName(std::string_view name) {
   if (name.empty() || name == "ALL" || name.size() > kMaxEntityNameLength) {

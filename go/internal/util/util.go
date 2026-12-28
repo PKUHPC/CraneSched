@@ -133,7 +133,8 @@ const (
 	MaxJobTimeLimit = 315576000000 // 10000 years
 	MaxJobTimeStamp = 253402300799 // 9999-12-31 23:59:59
 
-	MaxEntityNameLength = 30
+	// Keep in sync with backend kMaxEntityNameLength (aligned with Slurm tinytext(255)).
+	MaxEntityNameLength = 255
 
 	MaxJobMemoryBytes = 10737418240000 // 10000GB
 	MaxArrayTaskCount = 10000          // Keep in sync with backend kMaxArrayTaskCount.

@@ -322,7 +322,11 @@ func TestParseSignalParamStringRejectsInvalidInput(t *testing.T) {
 }
 
 func TestCheckEntityName(t *testing.T) {
-	for _, valid := range []string{"teama", "team_a_1", "0team", strings.Repeat("a", MaxEntityNameLength)} {
+	if MaxEntityNameLength != 255 {
+		t.Fatalf("MaxEntityNameLength = %d, want 255", MaxEntityNameLength)
+	}
+	longMigrated := "xscow_" + strings.Repeat("a", 32) // 38 chars
+	for _, valid := range []string{"teama", "team_a_1", "0team", longMigrated, strings.Repeat("a", MaxEntityNameLength)} {
 		if err := CheckEntityName(valid); err != nil {
 			t.Errorf("CheckEntityName(%q) unexpected error: %v", valid, err)
 		}
@@ -335,7 +339,7 @@ func TestCheckEntityName(t *testing.T) {
 		{"", "name empty"},
 		{"=", "name empty"},
 		{"ALL", `name cannot be "ALL"`},
-		{strings.Repeat("a", MaxEntityNameLength+1), "name is too long"},
+		{strings.Repeat("a", MaxEntityNameLength+1), "name is too long (up to 255)"},
 		{"teama-a", "unsupported character '-'"},
 		{"zzdash1-zzz", "name can only contain letters, numbers or underscores"},
 		{"_leading", "unsupported leading character '_'"},

@@ -6968,9 +6968,11 @@ TEST_F(RunningDeadlineUpdateTest,
 }
 
 TEST(AccountEntityNameValidationTest, AcceptsAlnumUnderscoreAndRejectsDash) {
+  EXPECT_EQ(kMaxEntityNameLength, 255U);
   EXPECT_TRUE(IsValidEntityName("teama"));
   EXPECT_TRUE(IsValidEntityName("team_a_1"));
   EXPECT_TRUE(IsValidEntityName("0team"));
+  EXPECT_TRUE(IsValidEntityName("xscow_" + std::string(32, 'a')));
   EXPECT_TRUE(IsValidEntityName(std::string(kMaxEntityNameLength, 'a')));
 
   EXPECT_FALSE(IsValidEntityName(""));
