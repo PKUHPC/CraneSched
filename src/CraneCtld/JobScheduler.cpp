@@ -374,13 +374,27 @@ bool JobScheduler::Init() {
       recovered_running_jobs;
   std::unordered_map<job_id_t, std::vector<job_id_t>>
       recovered_array_child_ids_by_parent;
-  std::vector<std::tuple<job_id_t, array_task_id_t, job_id_t>>
+  struct RecoveredTerminalArrayChild {
+    job_id_t parent_id{0};
+    array_task_id_t task_id{0};
+    job_id_t child_id{0};
+    absl::Time start_time{absl::UnixEpoch()};
+  };
+  struct RecoveredRequeuedArrayChild {
+    job_id_t parent_id{0};
+    array_task_id_t task_id{0};
+    std::unique_ptr<JobInCtld> job;
+  };
+  std::vector<RecoveredTerminalArrayChild>
       recovered_terminal_array_children_to_track;
+  std::vector<RecoveredRequeuedArrayChild>
+      recovered_requeued_pending_array_children;
+  std::unordered_map<job_id_t, job_db_id_t> deferred_ended_job_db_ids_to_purge;
   std::vector<job_id_t> failed_recovered_running_job_ids;
   auto fail_recovered_running_job = [this, &recovered_running_jobs](
                                         job_id_t job_id, const char* reason) {
     auto job_it = recovered_running_jobs.find(job_id);
-    if (job_it == recovered_running_jobs.end()) return;
+    if (job_it == recovered_running_jobs.end()) return true;
     JobInCtld* job = job_it->second.get();
     job->SetStatus(crane::grpc::Failed);
     job->SetEndTime(absl::Now());
@@ -391,6 +405,9 @@ bool JobScheduler::Init() {
             "Failed to track recovered terminal array child #{} for parent "
             "#{}: {}.",
             job_id, job->ArrayJobId().value(), CraneErrStr(track.error()));
+        if (track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+          return false;
+        }
       }
     }
     if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job->JobDbId(),
@@ -411,6 +428,7 @@ bool JobScheduler::Init() {
           job_id);
     }
     recovered_running_jobs.erase(job_it);
+    return true;
   };
   if (!running_queue.empty()) {
     CRANE_INFO("{} running job(s) recovered.", running_queue.size());
@@ -469,6 +487,9 @@ bool JobScheduler::Init() {
         job->SetEndTime(end_time);
         const bool should_requeue = job->ShouldRequeue();
         if (!result && !should_requeue) job->SetRequeueRequested(false);
+        if (should_requeue && job->IsArrayChild()) {
+          job->SetRequeueRequested(true);
+        }
         ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
                                                           job->RuntimeAttr());
         if (!ok) {
@@ -479,17 +500,28 @@ bool JobScheduler::Init() {
           return false;
         }
 
+        if (should_requeue && job->IsArrayChild()) {
+          // Defer array-child requeue until pending_queue recovery has
+          // registered array parents, so parent start evidence is persisted
+          // before ResetForRequeue overwrites or purges this child record.
+          *job_in_embedded_db.mutable_runtime_attr() = job->RuntimeAttr();
+          snapshot.final_queue.emplace(job_db_id,
+                                       std::move(job_in_embedded_db));
+          continue;
+        }
+
         if (should_requeue) {
           g_db_client->InsertJob(job.get());
           bool requeue_ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
           if (requeue_ok) {
             job->ResetForRequeue();
+            if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount) {
+              job->SetHeld(true);
+            }
             requeue_ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(
                 0, job_db_id, job->RuntimeAttr());
           }
           if (requeue_ok) {
-            if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount)
-              job->SetHeld(true);
             if (job->deadline_time != infiniteFuture)
               deadline_timer_vec.emplace_back(
                   job_id, absl::ToUnixSeconds(job->deadline_time));
@@ -545,11 +577,11 @@ bool JobScheduler::Init() {
   }
   //  Process the pending jobs in the embedded pending queue.
   auto& pending_queue = snapshot.pending_queue;
+  const uint64_t recovery_time_sec =
+      static_cast<uint64_t>(absl::ToUnixSeconds(absl::Now()));
   if (!pending_queue.empty()) {
     CRANE_INFO("{} pending job(s) recovered.", pending_queue.size());
 
-    uint64_t recovery_time_sec =
-        static_cast<uint64_t>(absl::ToUnixSeconds(absl::Now()));
     for (auto&& [job_db_id, job_in_embedded_db] : pending_queue) {
       auto job = std::make_unique<JobInCtld>();
       job->SetFieldsByJobToCtld(job_in_embedded_db.job_to_ctld());
@@ -587,14 +619,16 @@ bool JobScheduler::Init() {
         mark_job_as_failed = true;
       }
 
-      if (!mark_job_as_failed && job->IsArrayChild()) {
-        CRANE_ERROR(
-            "Recovered array child #{} from pending queue, but array children "
-            "must never be pending in the direct-to-running design.",
-            job_id);
-        if (job->ArrayJobId().has_value() && job->ArrayTaskId().has_value()) {
-          recovered_terminal_array_children_to_track.emplace_back(
-              job->ArrayJobId().value(), job->ArrayTaskId().value(), job_id);
+      bool defer_purge_for_array_tracking = false;
+      const bool is_legitimate_requeued_array_child =
+          job->IsArrayChild() && job->RequeueCount() > 0 &&
+          job->ArrayJobId().has_value() && job->ArrayTaskId().has_value();
+      if (job->IsArrayChild() && !is_legitimate_requeued_array_child) {
+        if (!mark_job_as_failed) {
+          CRANE_ERROR(
+              "Recovered array child #{} from pending queue, but array "
+              "children must never be pending in the direct-to-running design.",
+              job_id);
         }
         mark_job_as_failed = true;
       }
@@ -608,17 +642,38 @@ bool JobScheduler::Init() {
               "job",
               job->Username());
           mark_job_as_failed = true;
-        } else
+        } else if (!job->IsArrayChild()) {
+          // Array parents own submit-slot accounting via
+          // RecoverAccountingForRegisteredParents().
           g_account_meta_container->UserAddJob(job->Username());
+        }
       }
 
-      if (!mark_job_as_failed && job->deadline_time != infiniteFuture) {
-        deadline_timer_vec.emplace_back(
-            job_id, absl::ToUnixSeconds(job->deadline_time));
+      if (mark_job_as_failed && job->IsArrayChild() &&
+          job->ArrayJobId().has_value() && job->ArrayTaskId().has_value()) {
+        recovered_terminal_array_children_to_track.push_back(
+            {.parent_id = job->ArrayJobId().value(),
+             .task_id = job->ArrayTaskId().value(),
+             .child_id = job_id,
+             .start_time = absl::UnixEpoch()});
+        defer_purge_for_array_tracking = true;
       }
 
       if (!mark_job_as_failed) {
-        RequeueRecoveredJobIntoPendingQueueLock_(std::move(job));
+        if (is_legitimate_requeued_array_child) {
+          // Defer enqueueing requeued pending array children until all array
+          // parents are registered and parent/task validation succeeds.
+          recovered_requeued_pending_array_children.push_back(
+              {.parent_id = job->ArrayJobId().value(),
+               .task_id = job->ArrayTaskId().value(),
+               .job = std::move(job)});
+        } else {
+          if (job->deadline_time != infiniteFuture) {
+            deadline_timer_vec.emplace_back(
+                job_id, absl::ToUnixSeconds(job->deadline_time));
+          }
+          RequeueRecoveredJobIntoPendingQueueLock_(std::move(job));
+        }
       } else {
         // If a batch job failed to requeue the job into pending queue due to
         // insufficient resource or other reasons or the job is an interactive
@@ -628,7 +683,13 @@ bool JobScheduler::Init() {
             "move it to the ended queue.",
             job_id);
         job->SetStatus(crane::grpc::Failed);
-        job->SetStartTimeByUnixSecond(recovery_time_sec);
+        // Set start_time before end_time so SetEndTime's ClampEnd cannot clamp
+        // recovery_time_sec forward to a stale future pending estimate. Keep
+        // start_time unset in EmbeddedDB for deferred pending array children so
+        // replaying final_queue after an aborted Init() does not mistake the
+        // synthetic archival timestamp for an actual child start.
+        job->SetStartTimeByUnixSecond(
+            defer_purge_for_array_tracking ? 0 : recovery_time_sec);
         job->SetEndTimeByUnixSecond(recovery_time_sec);
         ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
                                                           job->RuntimeAttr());
@@ -637,6 +698,9 @@ bool JobScheduler::Init() {
               "UpdateRuntimeAttrOfJob failed for job #{} when "
               "mark the job as FAILED.",
               job_id);
+        }
+        if (defer_purge_for_array_tracking) {
+          job->SetStartTimeByUnixSecond(recovery_time_sec);
         }
 
         ok = g_db_client->InsertJob(job.get());
@@ -647,13 +711,17 @@ bool JobScheduler::Init() {
               job->JobId());
         }
 
-        ok = g_embedded_db_client->PurgeEndedJobs(
-            {{job->JobId(), job->JobDbId()}});
-        if (!ok) {
-          CRANE_ERROR(
-              "PurgeEndedJobs failed for job #{} when recovering "
-              "pending queue.",
-              job->JobId());
+        if (defer_purge_for_array_tracking) {
+          deferred_ended_job_db_ids_to_purge[job->JobId()] = job->JobDbId();
+        } else {
+          ok = g_embedded_db_client->PurgeEndedJobs(
+              {{job->JobId(), job->JobDbId()}});
+          if (!ok) {
+            CRANE_ERROR(
+                "PurgeEndedJobs failed for job #{} when recovering "
+                "pending queue.",
+                job->JobId());
+          }
         }
       }
     }
@@ -664,9 +732,12 @@ bool JobScheduler::Init() {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     m_array_manager_->RecoverAccountingForRegisteredParents();
 
-    for (job_id_t job_id : failed_recovered_running_job_ids)
-      fail_recovered_running_job(job_id,
-                                 "reservation or allocated node missing");
+    for (job_id_t job_id : failed_recovered_running_job_ids) {
+      if (!fail_recovered_running_job(
+              job_id, "reservation or allocated node missing")) {
+        return false;
+      }
+    }
 
     std::unordered_set<job_id_t> failed_recovered_array_child_ids;
     for (const auto& [parent_id, child_ids] :
@@ -682,7 +753,9 @@ bool JobScheduler::Init() {
       }
     }
     for (job_id_t child_id : failed_recovered_array_child_ids) {
-      fail_recovered_running_job(child_id, "missing array parent");
+      if (!fail_recovered_running_job(child_id, "missing array parent")) {
+        return false;
+      }
     }
   }
 
@@ -698,7 +771,9 @@ bool JobScheduler::Init() {
   std::unordered_map<job_id_t, std::vector<step_db_id_t>>
       nonterminal_step_db_ids_by_job;
   std::vector<step_db_id_t> orphaned_recovered_step_db_ids;
-  auto mark_job_invalid = [this, &recovered_running_jobs](JobInCtld* job) {
+  bool mark_job_invalid_db_failed = false;
+  auto mark_job_invalid = [this, &recovered_running_jobs,
+                           &mark_job_invalid_db_failed](JobInCtld* job) {
     job_id_t job_id = job->JobId();
     CRANE_ERROR(
         "[Job #{}] Running job without a valid daemon step, mark the job as "
@@ -706,15 +781,27 @@ bool JobScheduler::Init() {
         job_id);
     job->SetStatus(crane::grpc::Failed);
     job->SetEndTime(absl::Now());
-    if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
+    if (job->IsArrayChild() && job->ArrayJobId().has_value() &&
+        job->ArrayTaskId().has_value()) {
       {
         LockGuard pending_guard(&m_pending_job_map_mtx_);
-        if (auto track = m_array_manager_->TrackRecoveredTerminalChild(job);
+        // Preserve an explicit confirmed start (array_child_started=true) even
+        // when the recovered daemon step fails validation on restart; keep the
+        // epoch for unconfirmed or stepless checkpoints.
+        const absl::Time effective_start =
+            job->IsArrayChildStarted() ? job->StartTime() : absl::UnixEpoch();
+        if (auto track = m_array_manager_->TrackRecoveredTerminalChild(
+                job->ArrayJobId().value(), job->ArrayTaskId().value(), job_id,
+                effective_start);
             !track.has_value()) {
           CRANE_ERROR(
               "Failed to track invalid recovered array child #{} for parent "
               "#{}: {}.",
               job_id, job->ArrayJobId().value(), CraneErrStr(track.error()));
+          if (track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+            mark_job_invalid_db_failed = true;
+            return recovered_running_jobs.end();
+          }
         }
       }
     }
@@ -752,6 +839,7 @@ bool JobScheduler::Init() {
     auto it = step_snapshot.steps.find(job_id);
     if (it == step_snapshot.steps.end()) {
       job_it = mark_job_invalid(job.get());
+      if (mark_job_invalid_db_failed) return false;
       continue;
     }
     auto& records = it->second;
@@ -794,6 +882,7 @@ bool JobScheduler::Init() {
             orphaned_recovered_step_db_ids.end(), orphaned_it->second.begin(),
             orphaned_it->second.end());
       job_it = mark_job_invalid(job.get());
+      if (mark_job_invalid_db_failed) return false;
     } else {
       ++job_it;
     }
@@ -817,7 +906,6 @@ bool JobScheduler::Init() {
     CRANE_INFO("{} final job(s) might not have been put to mongodb.",
                snapshot.final_queue.size());
 
-    std::unordered_map<job_id_t, job_db_id_t> db_ids;
     for (auto& [db_id, job_in_embedded_db] : snapshot.final_queue) {
       job_id_t job_id = job_in_embedded_db.runtime_attr().job_id();
       if (job_in_embedded_db.runtime_attr().requeue_requested() &&
@@ -836,56 +924,135 @@ bool JobScheduler::Init() {
           return false;
         }
       }
-      if (job_in_embedded_db.runtime_attr().requeue_requested()) {
-        auto job = std::make_unique<JobInCtld>();
-        job->SetFieldsByJobToCtld(job_in_embedded_db.job_to_ctld());
-        job->SetFieldsByRuntimeAttrOfJob(job_in_embedded_db.runtime_attr());
+      const auto& attr = job_in_embedded_db.runtime_attr();
+      if (attr.requeue_requested()) {
+        bool requeue_array_child_valid = true;
+        if (attr.has_array_task()) {
+          const bool child_unstarted =
+              attr.has_array_child_started() && !attr.array_child_started();
+          const absl::Time start_time =
+              (!child_unstarted && attr.start_time().seconds() > 0)
+                  ? absl::FromUnixSeconds(attr.start_time().seconds())
+                  : absl::UnixEpoch();
+          // Persist parent start evidence and task materialization BEFORE
+          // ResetForRequeue overwrites this child's record in EmbeddedDB.
+          LockGuard pending_guard(&m_pending_job_map_mtx_);
+          if (auto track = m_array_manager_->RecordRecoveredParentStartForChild(
+                  attr.array_task().array_job_id(), attr.array_task().task_id(),
+                  job_id, start_time);
+              !track.has_value()) {
+            CRANE_ERROR(
+                "Failed to record recovered requeued array child #{} for "
+                "parent #{}: {}.",
+                job_id, attr.array_task().array_job_id(),
+                CraneErrStr(track.error()));
+            if (track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+              return false;
+            }
+            // Parent is missing or task_id is out of range: refuse to requeue
+            // an orphan/invalid array child into pending map.
+            requeue_array_child_valid = false;
+          }
+        }
+        if (requeue_array_child_valid) {
+          auto job = std::make_unique<JobInCtld>();
+          job->SetFieldsByJobToCtld(job_in_embedded_db.job_to_ctld());
+          job->SetFieldsByRuntimeAttrOfJob(job_in_embedded_db.runtime_attr());
 
-        g_db_client->InsertJob(job.get());
-        bool requeue_ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
-        if (requeue_ok) {
+          const bool archived = g_db_client->InsertJob(job.get());
+          if (job->IsArrayChild() && !archived) {
+            CRANE_ERROR(
+                "[Job #{}] Failed to archive recovered requeued array child "
+                "before requeue; aborting recovery.",
+                job_id);
+            return false;
+          }
+          bool requeue_ok = true;
+          const auto terminal_attr = job->RuntimeAttr();
           job->ResetForRequeue();
-          requeue_ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(
-              0, db_id, job->RuntimeAttr());
+          if (job->IsArrayChild()) {
+            // Reload and validate runtime attributes (account_chain, node
+            // filters, resource views) for the requeued Pending attempt before
+            // persisting Pending, marking unfinished, or enqueueing.
+            if (!AcquireJobAttributes(job.get(), true) ||
+                !CheckJobValidity(job.get(), true)) {
+              CRANE_ERROR(
+                  "[Job #{}] Requeued recovered array child failed attribute "
+                  "or validity check; dropping.",
+                  job_id);
+              requeue_ok = false;
+            }
+          }
+          if (requeue_ok) {
+            requeue_ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
+          }
+          if (requeue_ok) {
+            if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount) {
+              job->SetHeld(true);
+            }
+            requeue_ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(
+                0, db_id, job->RuntimeAttr());
+          }
+          if (!requeue_ok) {
+            job->SetFieldsByRuntimeAttrOfJob(terminal_attr);
+          }
+          if (requeue_ok) {
+            if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
+              LockGuard pending_guard(&m_pending_job_map_mtx_);
+              m_array_manager_->TrackRecoveredUnfinishedChild(
+                  job->ArrayJobId().value(), job_id);
+            }
+            if (job->deadline_time != infiniteFuture)
+              deadline_timer_vec.emplace_back(
+                  job_id, absl::ToUnixSeconds(job->deadline_time));
+            RequeueRecoveredJobIntoPendingQueueLock_(std::move(job));
+          } else {
+            CRANE_ERROR("[Job #{}] Requeue DB ops failed, dropping.", job_id);
+            deferred_ended_job_db_ids_to_purge[job_id] = db_id;
+          }
+          continue;
         }
-        if (requeue_ok) {
-          if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount)
-            job->SetHeld(true);
-          if (job->deadline_time != infiniteFuture)
-            deadline_timer_vec.emplace_back(
-                job_id, absl::ToUnixSeconds(job->deadline_time));
-          RequeueRecoveredJobIntoPendingQueueLock_(std::move(job));
-        } else {
-          CRANE_ERROR("[Job #{}] Requeue DB ops failed, dropping.", job_id);
-          db_ids[job_id] = db_id;
-        }
-        continue;
       }
 
-      const auto& attr = job_in_embedded_db.runtime_attr();
-      if (!g_db_client->CheckJobDbIdExisted(db_id, attr.requeue_count()) &&
-          !g_db_client->InsertRecoveredJob(job_in_embedded_db)) {
-        CRANE_ERROR("Failed to archive recovered job #{}", job_id);
-        return false;
+      if (!g_db_client->CheckJobDbIdExisted(db_id, attr.requeue_count())) {
+        bool archived = false;
+        if (attr.has_array_task() && attr.status() == crane::grpc::Failed &&
+            attr.start_time().seconds() == 0 && attr.end_time().seconds() > 0) {
+          crane::grpc::JobInEmbeddedDb archive_copy = job_in_embedded_db;
+          archive_copy.mutable_runtime_attr()
+              ->mutable_start_time()
+              ->set_seconds(attr.end_time().seconds());
+          archived = g_db_client->InsertRecoveredJob(archive_copy);
+        } else {
+          archived = g_db_client->InsertRecoveredJob(job_in_embedded_db);
+        }
+        if (!archived) {
+          CRANE_ERROR("Failed to archive recovered job #{}", job_id);
+          return false;
+        }
       }
       if (attr.has_array_task()) {
-        recovered_terminal_array_children_to_track.emplace_back(
-            attr.array_task().array_job_id(), attr.array_task().task_id(),
-            job_id);
+        const bool child_unstarted =
+            attr.has_array_child_started() && !attr.array_child_started();
+        const absl::Time start_time =
+            (!child_unstarted && attr.start_time().seconds() > 0)
+                ? absl::FromUnixSeconds(attr.start_time().seconds())
+                : absl::UnixEpoch();
+        recovered_terminal_array_children_to_track.push_back(
+            {.parent_id = attr.array_task().array_job_id(),
+             .task_id = attr.array_task().task_id(),
+             .child_id = job_id,
+             .start_time = start_time});
       }
 
-      db_ids[job_id] = db_id;
-    }
-
-    if (!db_ids.empty()) {
-      ok = g_embedded_db_client->PurgeEndedJobs(db_ids);
-      if (!ok) {
-        CRANE_ERROR("Failed to call g_embedded_db_client->PurgeEndedJobs()");
-      }
+      deferred_ended_job_db_ids_to_purge[job_id] = db_id;
     }
   }
 
   std::vector<ArrayManager::FinalizedArrayParent> recovered_final_array_parents;
+  std::vector<std::unique_ptr<JobInCtld>> valid_requeued_pending_array_children;
+  std::vector<std::unique_ptr<JobInCtld>>
+      invalid_requeued_pending_array_children;
   {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     std::vector<job_id_t> failed_recovered_array_child_ids;
@@ -908,6 +1075,9 @@ bool JobScheduler::Init() {
           !bind.has_value()) {
         CRANE_ERROR("Failed to bind recovered array children to parent #{}",
                     parent_id);
+        if (bind.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+          return false;
+        }
         failed_recovered_array_child_ids.insert(
             failed_recovered_array_child_ids.end(), child_ids.begin(),
             child_ids.end());
@@ -915,25 +1085,57 @@ bool JobScheduler::Init() {
     }
 
     for (job_id_t child_id : failed_recovered_array_child_ids) {
-      fail_recovered_running_job(child_id, "array parent bind failed");
+      if (!fail_recovered_running_job(child_id, "array parent bind failed")) {
+        return false;
+      }
     }
 
-    for (auto [parent_id, task_id, child_id] :
-         recovered_terminal_array_children_to_track) {
-      if (!m_array_manager_->IsRegisteredParent(parent_id)) {
+    for (auto& entry : recovered_requeued_pending_array_children) {
+      const job_id_t child_id = entry.job->JobId();
+      if (!m_array_manager_->IsRegisteredParent(entry.parent_id)) {
+        CRANE_ERROR(
+            "Recovered requeued pending array child #{} for missing parent "
+            "#{}.",
+            child_id, entry.parent_id);
+        invalid_requeued_pending_array_children.push_back(std::move(entry.job));
+        continue;
+      }
+      if (auto track = m_array_manager_->RecordRecoveredParentStartForChild(
+              entry.parent_id, entry.task_id, child_id, absl::UnixEpoch());
+          !track.has_value()) {
+        CRANE_ERROR(
+            "Failed to track recovered requeued pending array child #{} for "
+            "parent #{}: {}.",
+            child_id, entry.parent_id, CraneErrStr(track.error()));
+        if (track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+          return false;
+        }
+        invalid_requeued_pending_array_children.push_back(std::move(entry.job));
+        continue;
+      }
+      m_array_manager_->TrackRecoveredUnfinishedChild(entry.parent_id,
+                                                      child_id);
+      valid_requeued_pending_array_children.push_back(std::move(entry.job));
+    }
+
+    for (const auto& entry : recovered_terminal_array_children_to_track) {
+      if (!m_array_manager_->IsRegisteredParent(entry.parent_id)) {
         CRANE_ERROR(
             "Recovered terminal array child #{} for missing parent "
             "#{}.",
-            child_id, parent_id);
+            entry.child_id, entry.parent_id);
         continue;
       }
       if (auto track = m_array_manager_->TrackRecoveredTerminalChild(
-              parent_id, task_id, child_id);
+              entry.parent_id, entry.task_id, entry.child_id, entry.start_time);
           !track.has_value()) {
         CRANE_ERROR(
             "Failed to track recovered terminal pending array child #{} for "
             "parent #{}: {}.",
-            child_id, parent_id, CraneErrStr(track.error()));
+            entry.child_id, entry.parent_id, CraneErrStr(track.error()));
+        if (track.error() == CraneErrCode::ERR_DB_INSERT_FAILED) {
+          return false;
+        }
       }
     }
 
@@ -945,6 +1147,47 @@ bool JobScheduler::Init() {
     if (!recovered_final_array_parents.empty()) {
       SpliceFinalArrayParentsFromPendingMapNoLock_(
           recovered_final_array_parents);
+    }
+  }
+
+  for (auto& job : valid_requeued_pending_array_children) {
+    if (job->deadline_time != infiniteFuture) {
+      deadline_timer_vec.emplace_back(job->JobId(),
+                                      absl::ToUnixSeconds(job->deadline_time));
+    }
+    RequeueRecoveredJobIntoPendingQueueLock_(std::move(job));
+  }
+  for (auto& job : invalid_requeued_pending_array_children) {
+    const job_id_t job_id = job->JobId();
+    const job_db_id_t job_db_id = job->JobDbId();
+    job->SetStatus(crane::grpc::Failed);
+    job->SetStartTimeByUnixSecond(recovery_time_sec);
+    job->SetEndTimeByUnixSecond(recovery_time_sec);
+    if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
+                                                      job->RuntimeAttr())) {
+      CRANE_ERROR(
+          "UpdateRuntimeAttrOfJob failed for invalid requeued array child #{}.",
+          job_id);
+      return false;
+    }
+    if (!g_db_client->InsertJob(job.get())) {
+      CRANE_ERROR("InsertJob failed for invalid requeued array child #{}.",
+                  job_id);
+      return false;
+    }
+    if (!g_embedded_db_client->PurgeEndedJobs({{job_id, job_db_id}})) {
+      CRANE_ERROR("PurgeEndedJobs failed for invalid requeued array child #{}.",
+                  job_id);
+    }
+  }
+
+  // Purge archived final-queue/terminal child records only after parent
+  // recovery metadata (including started state and start_time) has persisted.
+  if (!deferred_ended_job_db_ids_to_purge.empty()) {
+    ok = g_embedded_db_client->PurgeEndedJobs(
+        deferred_ended_job_db_ids_to_purge);
+    if (!ok) {
+      CRANE_ERROR("Failed to call g_embedded_db_client->PurgeEndedJobs()");
     }
   }
 
@@ -2386,10 +2629,9 @@ void JobScheduler::ScheduleThread_() {
         if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
           // Keep the parent deadline timer until the array finalizes.
           m_array_manager_->OnChildStarted(job);
-        } else {
-          job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER,
-                                       job->StartTime());
         }
+        job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER,
+                                     job->StartTime());
         // Start CraneCtld prolog after daemon allocation succeeded.
         // Sets m_ctld_prolog_pending_ on DaemonStep if prolog is configured.
         StartCraneCtldPrologThread(job);
@@ -2466,7 +2708,14 @@ void JobScheduler::ScheduleThread_() {
         for (auto& job : jobs_failed) {
           job->SetStatus(crane::grpc::Failed);
           job->SetExitCode(ExitCode::EC_CGROUP_ERR);
-          job->SetEndTime(absl::Now());
+          const absl::Time end_time = absl::Now();
+          if (job->IsArrayChild()) {
+            // Allocation failed before the child ever started; keep start_time
+            // unset in EmbeddedDB so recovery replay does not treat the
+            // pre-RPC scheduling timestamp as a parent start.
+            job->SetStartTimeByUnixSecond(0);
+          }
+          job->SetEndTime(end_time);
           if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
             auto parents = m_array_manager_->OnChildTerminal(
                 job.get(), failed_job_raw_ptrs);
@@ -2483,6 +2732,11 @@ void JobScheduler::ScheduleThread_() {
             std::make_move_iterator(failed_final_array_parents.begin()),
             std::make_move_iterator(failed_final_array_parents.end()));
         ProcessFinalJobs_(failed_job_raw_ptrs);
+        for (auto& job : jobs_failed) {
+          job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER,
+                                       job->EndTime());
+          job->TriggerTerminalDependencyEvents(job->EndTime());
+        }
 
         // No daemon/primary step will report completion for these jobs. Close
         // the existing frontend cancellation handshake and release its tracking
@@ -6771,9 +7025,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
           m_running_job_map_.erase(iter);
         } else {
           // Normal completion path
-          if (!job->IsArrayChild()) {
-            job->TriggerTerminalDependencyEvents(job->EndTime());
-          }
+          job->TriggerTerminalDependencyEvents(job->EndTime());
 
           g_account_meta_container->FreeMetaResource(*job);
           if (!job->licenses_count.empty())
@@ -6800,6 +7052,13 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
 
           context.job_raw_ptrs.insert(job.get());
           if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
+            const job_id_t parent_id = job->ArrayJobId().value();
+            // Retry parent start persistence BEFORE OnChildTerminal can
+            // finalize and erase the parent metadata for the last child.
+            if (!m_array_manager_->EnsureParentStartPersisted(parent_id) &&
+                job->IsArrayChildStarted()) {
+              context.retain_in_embedded_db_job_ids.insert(job->JobId());
+            }
             auto parents = m_array_manager_->OnChildTerminal(
                 job.get(), context.job_raw_ptrs);
             final_array_parents.insert(final_array_parents.end(),
@@ -6837,6 +7096,12 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       if (!context.step_raw_ptrs.contains(step))
         rn_steps.push_back({step->job_id, step->StepId(), step->StepDbId(),
                             step->RuntimeAttr()});
+    }
+    for (auto* job : context.pending_append_steps_jobs) {
+      if (job->IsArrayChild() && job->ArrayJobId().has_value() &&
+          !job->IsArrayChildStarted()) {
+        m_array_manager_->OnChildStarted(job);
+      }
     }
     SpliceFinalArrayParentsFromPendingMapNoLock_(final_array_parents);
   }  // Release m_pending_job_map_mtx_, m_running_job_map_mtx_ and
@@ -7288,7 +7553,8 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
                             "status_change/mongo_insert_jobs");
     mongo_insert_span.SetAttribute(
         "job_count", static_cast<int64_t>(context.job_raw_ptrs.size()));
-    final_job_result = ProcessFinalJobs_(context.job_raw_ptrs);
+    final_job_result = ProcessFinalJobs_(context.job_raw_ptrs,
+                                         context.retain_in_embedded_db_job_ids);
     mongo_insert_span.SetAttribute("ok", final_job_result.ok);
     mongo_insert_span.SetAttribute("persist_ms", final_job_result.persist_ms);
     mongo_insert_span.SetAttribute("mongo_insert_ms",
@@ -8967,8 +9233,10 @@ void JobScheduler::PurgeFinalSteps_(const std::vector<step_db_id_t>& db_ids,
 }
 
 JobScheduler::FinalTransferResult JobScheduler::ProcessFinalJobs_(
-    const std::unordered_set<JobInCtld*>& jobs) {
-  FinalTransferResult result = PersistAndTransferJobsToMongodb_(jobs);
+    const std::unordered_set<JobInCtld*>& jobs,
+    const std::unordered_set<job_id_t>& retain_in_embedded_db_job_ids) {
+  FinalTransferResult result =
+      PersistAndTransferJobsToMongodb_(jobs, retain_in_embedded_db_job_ids);
   result.plugin_hook_enqueue_ms = CallPluginHookForFinalJobs_(jobs);
   return result;
 }
@@ -9024,7 +9292,8 @@ int64_t JobScheduler::CallPluginHookForFinalJobs_(
 
 JobScheduler::FinalTransferResult
 JobScheduler::PersistAndTransferJobsToMongodb_(
-    std::unordered_set<JobInCtld*> const& jobs) {
+    std::unordered_set<JobInCtld*> const& jobs,
+    const std::unordered_set<job_id_t>& retain_in_embedded_db_job_ids) {
   FinalTransferResult result;
   if (jobs.empty()) return result;
 
@@ -9069,6 +9338,14 @@ JobScheduler::PersistAndTransferJobsToMongodb_(
                           .count();
   if (!result.ok) return result;
 
+  for (JobInCtld* job : job_vec) {
+    if (job->IsArrayChild() && job->Status() == crane::grpc::Failed &&
+        job->StartTimeInUnixSecond() == 0 &&
+        job->EndTime() > absl::UnixEpoch()) {
+      job->SetStartTime(job->EndTime());
+    }
+  }
+
   auto mongo_insert_begin = std::chrono::steady_clock::now();
   if (!g_db_client->InsertJobs(jobs)) {
     result.ok = false;
@@ -9087,19 +9364,24 @@ JobScheduler::PersistAndTransferJobsToMongodb_(
   result.mongo_inserted = true;
 
   std::unordered_map<job_id_t, job_db_id_t> db_ids;
-  for (JobInCtld* job : jobs) db_ids[job->JobId()] = job->JobDbId();
-
-  auto purge_begin = std::chrono::steady_clock::now();
-  if (!g_embedded_db_client->PurgeEndedJobs(db_ids)) {
-    result.ok = false;
-    result.failed_stage = "job_final_embedded_purge_failed";
-    CRANE_ERROR(
-        "Failed to call g_embedded_db_client->PurgeEndedJobs() "
-        "for final jobs");
+  for (JobInCtld* job : jobs) {
+    if (retain_in_embedded_db_job_ids.contains(job->JobId())) continue;
+    db_ids[job->JobId()] = job->JobDbId();
   }
-  result.purge_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - purge_begin)
-                        .count();
+
+  if (!db_ids.empty()) {
+    auto purge_begin = std::chrono::steady_clock::now();
+    if (!g_embedded_db_client->PurgeEndedJobs(db_ids)) {
+      result.ok = false;
+      result.failed_stage = "job_final_embedded_purge_failed";
+      CRANE_ERROR(
+          "Failed to call g_embedded_db_client->PurgeEndedJobs() "
+          "for final jobs");
+    }
+    result.purge_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - purge_begin)
+                          .count();
+  }
 
   return result;
 }
@@ -9119,18 +9401,34 @@ JobScheduler::ResetAndRequeueJobs_(
     job_id_t job_id = job->JobId();
     job_db_id_t job_db_id = job->JobDbId();
 
-    bool ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
+    bool ok = true;
+    if (job->IsArrayChild() && job->ArrayJobId().has_value()) {
+      LockGuard pending_guard(&m_pending_job_map_mtx_);
+      // Never let ResetForRequeue overwrite the child's fallback start evidence
+      // (start_time + array_child_started=true) while the array parent's start
+      // checkpoint is still unpersisted.
+      if (!m_array_manager_->EnsureParentStartPersisted(
+              job->ArrayJobId().value()) &&
+          job->IsArrayChildStarted()) {
+        ok = false;
+      }
+    }
+    if (ok) ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
     if (ok) {
       const auto terminal_attr = job->RuntimeAttr();
       job->ResetForRequeue();
+      if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount) {
+        job->SetHeld(true);
+      }
       ok = g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job_db_id,
                                                         job->RuntimeAttr());
-      // No new attempt was admitted; restore terminal fields before dropping.
+      // No new attempt was admitted. Restore the terminal record before
+      // notifying dependents, firing hooks, or aggregating an array child's
+      // result.
       if (!ok) job->SetFieldsByRuntimeAttrOfJob(terminal_attr);
     }
     if (ok) {
       if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount) {
-        job->SetHeld(true);
         CRANE_INFO("[Job #{}] Requeued (count: {}), held (limit reached).",
                    job_id, job->RequeueCount());
       } else {
@@ -9140,6 +9438,7 @@ JobScheduler::ResetAndRequeueJobs_(
       requeued.emplace_back(std::move(job));
     } else {
       CRANE_ERROR("[Job #{}] Requeue DB ops failed, dropping.", job_id);
+      job->TriggerTerminalDependencyEvents(job->EndTime());
       if (job->IsArrayChild()) dropped_children.insert(job.get());
       dropped_jobs.insert(job.get());
       drop_ids[job_id] = job_db_id;
@@ -9160,6 +9459,28 @@ JobScheduler::ResetAndRequeueJobs_(
       }
     }
     for (auto* child : dropped_children) {
+      // Check and retry parent start persistence BEFORE OnChildTerminal can
+      // finalize and erase the parent metadata for the last child.
+      if (child->ArrayJobId().has_value() &&
+          !m_array_manager_->EnsureParentStartPersisted(
+              child->ArrayJobId().value()) &&
+          child->IsArrayChildStarted()) {
+        drop_ids.erase(child->JobId());
+        if (child->RequeueRequested()) {
+          // This child was already dropped (dependents notified and parent
+          // aggregated); clear requeue_requested in EmbeddedDB while keeping
+          // start_time and array_child_started intact so restart replays it as
+          // a terminal record instead of re-attempting requeue.
+          child->SetRequeueRequested(false);
+          if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(
+                  0, child->JobDbId(), child->RuntimeAttr())) {
+            CRANE_ERROR(
+                "[Job #{}] Failed to clear requeue_requested on retained "
+                "dropped array child.",
+                child->JobId());
+          }
+        }
+      }
       auto parents = m_array_manager_->OnChildTerminal(child, dropped_children);
       final_parents.insert(final_parents.end(),
                            std::make_move_iterator(parents.begin()),

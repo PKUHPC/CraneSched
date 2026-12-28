@@ -96,6 +96,12 @@ class ArrayMeta {
   void OnChildTerminal(job_id_t child_job_id);
   // Returns true if the parent start event is triggered by this call.
   bool MarkParentStarted(absl::Time start_time);
+  bool ParentStartPersisted() const { return parent_start_persisted_; }
+  void SetParentStartPersisted(bool persisted) {
+    parent_start_persisted_ = persisted;
+  }
+  // Returns true if parent runtime_attr changed and should be persisted.
+  bool RecordRecoveredParentStart(absl::Time start_time);
   void RecordTerminalResult(crane::grpc::JobStatus status, uint32_t exit_code);
   void ApplyTerminalResult(absl::Time end_time);
   // Returns nullopt if another child can spawn; otherwise returns the pending
@@ -112,6 +118,7 @@ class ArrayMeta {
   absl::flat_hash_map<array_task_id_t, job_id_t> child_job_id_by_task_id_;
   absl::flat_hash_set<job_id_t> unfinished_child_job_ids_;
   bool parent_start_event_triggered_{false};
+  bool parent_start_persisted_{false};
   std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
       terminal_status_override_;
 };
@@ -179,9 +186,17 @@ class ArrayManager {
   CraneExpected<void> BindRecoveredRunningChildrenForParent(
       job_id_t array_job_id, const std::vector<JobInCtld*>& children);
   CraneExpected<void> TrackRecoveredTerminalChild(JobInCtld* child);
-  CraneExpected<void> TrackRecoveredTerminalChild(job_id_t array_job_id,
-                                                  array_task_id_t task_id,
-                                                  job_id_t child_job_id);
+  CraneExpected<void> TrackRecoveredTerminalChild(
+      job_id_t array_job_id, array_task_id_t task_id, job_id_t child_job_id,
+      absl::Time start_time = absl::UnixEpoch());
+  // Persists recovered parent start evidence and task materialization before a
+  // recovery requeue overwrites the child's record. Unlike terminal tracking,
+  // callers follow up with TrackRecoveredUnfinishedChild once requeue succeeds.
+  CraneExpected<void> RecordRecoveredParentStartForChild(
+      job_id_t array_job_id, array_task_id_t task_id, job_id_t child_job_id,
+      absl::Time start_time = absl::UnixEpoch());
+  void TrackRecoveredUnfinishedChild(job_id_t array_job_id,
+                                     job_id_t child_job_id);
   void RecoverAccountingForRegisteredParents();
 
   bool IsRegisteredParent(job_id_t array_job_id) const;
@@ -209,6 +224,11 @@ class ArrayManager {
 
   // Called after a materialized child has successfully started.
   bool OnChildStarted(JobInCtld* child);
+  // Retries persisting an already-started pending array parent before its
+  // finishing child is purged from EmbeddedDB. Returns true when no retry is
+  // needed or persistence succeeded; false when the caller should retain the
+  // child record in EmbeddedDB for recovery replay.
+  bool EnsureParentStartPersisted(job_id_t array_job_id);
 
   // Called when a materialized child reaches a terminal status.
   std::vector<FinalizedArrayParent> OnChildTerminal(
