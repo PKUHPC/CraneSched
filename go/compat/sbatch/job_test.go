@@ -278,9 +278,6 @@ func TestCompatOptionsAndMappings(t *testing.T) {
 		if jOverrideFile, err := buildJob(s, options{"nodefile": hostFile}, map[string]string{"SLURM_HOSTFILE": hostFile}, dir, nil); err != nil || jOverrideFile.Nodelist != "h1,h2,h3" {
 			t.Fatalf("explicit --nodefile should override SLURM_HOSTFILE: nodelist=%q err=%v", jOverrideFile.GetNodelist(), err)
 		}
-		if got := stripHostfileComment(`h1\#a # trailing`); got != "h1#a " {
-			t.Fatalf("stripHostfileComment escaped hash = %q, want %q", got, "h1#a ")
-		}
 		for _, tc := range []struct {
 			name, content string
 		}{

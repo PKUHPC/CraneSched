@@ -97,7 +97,6 @@ alias sacct='cwrapper sacct'
 alias sacctmgr='cwrapper sacctmgr'
 alias scancel='cwrapper scancel'
 alias scontrol='cwrapper scontrol'
-alias srun='cwrapper srun'
 alias salloc='cwrapper salloc'
 EOCWRAPPER
 

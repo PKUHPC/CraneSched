@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -449,6 +450,220 @@ func TestApplyStepCompletionAckPropagatesRuntimeFailure(t *testing.T) {
 		var craneErr *util.CraneError
 		if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
 			t.Fatalf("resultError() = %v, want CraneError(%d)", err, util.ErrorBackend)
+		}
+	})
+}
+
+func TestFileWriterRoutineHonorsLocalFileAppend(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "out.log")
+	if err := os.WriteFile(path, []byte("initial\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeOnce := func(appendMode bool, payload string) string {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		src := make(chan []byte, 1)
+		m := &StateMachineOfCrun{
+			stopWriteCtx: ctx,
+			exec:         ExecutionSettings{LocalFileAppend: appendMode},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.FileWriterRoutine(path, src)
+		}()
+		src <- []byte(payload)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("FileWriterRoutine did not exit")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	if got := writeOnce(true, "appended\n"); got != "initial\nappended\n" {
+		t.Fatalf("append mode content = %q, want %q", got, "initial\nappended\n")
+	}
+	if got := writeOnce(false, "truncated\n"); got != "truncated\n" {
+		t.Fatalf("truncate mode content = %q, want %q", got, "truncated\n")
+	}
+}
+
+func TestForwardingSigHandlerQuitOnInterrupt(t *testing.T) {
+	stepCtx, stepCancel := context.WithCancel(context.Background())
+	readCtx, readCancel := context.WithCancel(stepCtx)
+	defer readCancel()
+
+	m := &StateMachineOfCrun{
+		stopStepCtx: stepCtx,
+		stopStepCb:  stepCancel,
+		stopReadCtx: readCtx,
+		sigs:        make(chan os.Signal, 1),
+		exec:        ExecutionSettings{QuitOnInterrupt: true},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.forwardingSigHandlerRoutine()
+	}()
+
+	m.sigs <- syscall.SIGINT
+	select {
+	case <-stepCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("single SIGINT did not cancel step with quitOnInterrupt=true")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("signal handler did not exit")
+	}
+}
+
+func TestStartOutputForwardingSharedLocalFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "combined.log")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	m := &StateMachineOfCrun{
+		job:                     &protos.JobToCtld{Name: "test"},
+		stopWriteCtx:            ctx,
+		chanOutputFromRemote:    make(chan []byte, 4),
+		chanErrOutputFromRemote: make(chan []byte, 4),
+		exec: ExecutionSettings{
+			Output: path,
+			Err:    path,
+		},
+	}
+	m.startOutputForwarding()
+	m.chanOutputFromRemote <- []byte("stdout-line\n")
+	m.chanErrOutputFromRemote <- []byte("stderr-line\n")
+	cancel()
+	m.writerWg.Wait()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if !strings.Contains(got, "stdout-line\n") || !strings.Contains(got, "stderr-line\n") {
+		t.Fatalf("combined local output lost data: %q", got)
+	}
+}
+
+func TestMainCrunPreservesNativeValidationOrder(t *testing.T) {
+	oldTime, oldNodes := FlagTime, FlagNodes
+	t.Cleanup(func() {
+		FlagTime = oldTime
+		FlagNodes = oldNodes
+	})
+
+	cmd := &cobra.Command{}
+	cmd.Flags().StringVar(&FlagTime, "time", "", "")
+	cmd.Flags().Uint32VarP(&FlagNodes, NodesOptionStr, "N", 0, "")
+	if err := cmd.ParseFlags([]string{"--time=bad"}); err != nil {
+		t.Fatal(err)
+	}
+	err := MainCrun(cmd, nil)
+	argErr, ok := errors.AsType[*util.CraneError](err)
+	if !ok || argErr.Code != util.ErrorCmdArg || argErr.Message != "Please specify program to run" {
+		t.Fatalf("MainCrun(--time=bad, no args) = %v, want missing-program error", err)
+	}
+
+	// Native step env validation (exit 5) runs before --time parsing (exit 2).
+	t.Setenv("CRANE_JOB_ID", "10")
+	t.Setenv("CRANE_NTASKS", "bad")
+	err = MainCrun(cmd, []string{"true"})
+	fmtErr, ok := errors.AsType[*util.CraneError](err)
+	if !ok || fmtErr.Code != util.ErrorInvalidFormat || !strings.Contains(fmtErr.Message, "CRANE_NTASKS") {
+		t.Fatalf("MainCrun(CRANE_NTASKS=bad --time=bad) = %v, want ErrorInvalidFormat for CRANE_NTASKS", err)
+	}
+
+	// Native -N0 validation runs before --time parsing.
+	if err := os.Unsetenv("CRANE_JOB_ID"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Unsetenv("CRANE_NTASKS"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.ParseFlags([]string{"-N", "0", "--time=bad"}); err != nil {
+		t.Fatal(err)
+	}
+	err = MainCrun(cmd, []string{"true"})
+	nodeErr, ok := errors.AsType[*util.CraneError](err)
+	if !ok || nodeErr.Code != util.ErrorCmdArg || !strings.Contains(nodeErr.Message, "--nodes must be > 0") {
+		t.Fatalf("MainCrun(-N0 --time=bad) = %v, want --nodes must be > 0", err)
+	}
+}
+
+func TestHandleTaskExitStatusSlurmAggregation(t *testing.T) {
+	run := func(slurmMode bool, events ...*protos.StreamCrunReply_TaskExitStatusReply) util.ExitCode {
+		m := &StateMachineOfCrun{exec: ExecutionSettings{SlurmExitAggregation: slurmMode}}
+		for _, ev := range events {
+			m.handleTaskExitStatus(ev)
+		}
+		return m.taskExitCode
+	}
+	if got := run(true,
+		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 0, ExitCode: 17},
+		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 1, ExitCode: 3},
+	); got != 17 {
+		t.Errorf("Slurm ordinary 17->3 = %d, want 17", got)
+	}
+	if got := run(true,
+		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 0, ExitCode: 200},
+		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 1, ExitCode: 9, Signaled: true},
+	); got != 137 {
+		t.Errorf("Slurm ordinary 200->sig 9 = %d, want 137", got)
+	}
+	if got := run(false,
+		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 0, ExitCode: 17},
+		&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 1, ExitCode: 3},
+	); got != 3 {
+		t.Errorf("native crun 17->3 = %d, want 3", got)
+	}
+}
+
+func TestApplyStepCompletionAckOutOfMemory(t *testing.T) {
+	oom := protos.JobStatus_OutOfMemory
+	ack := &protos.StreamCrunReply_StepCompletionAckReply{Ok: true, Status: &oom}
+
+	t.Run("standalone srun OOM overrides zero and signaled exits with exit 1", func(t *testing.T) {
+		mZero := &StateMachineOfCrun{exec: ExecutionSettings{SlurmExitAggregation: true}}
+		mZero.applyStepCompletionAck(ack)
+		var cmdErr *util.CommandExitError
+		if !errors.As(mZero.resultError(), &cmdErr) || cmdErr.Code != 1 {
+			t.Fatalf("OOM after zero exit: err=%v, want CommandExitError(1)", mZero.resultError())
+		}
+
+		mSig := &StateMachineOfCrun{exec: ExecutionSettings{SlurmExitAggregation: true}}
+		mSig.handleTaskExitStatus(&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 0, ExitCode: 137, Signaled: true})
+		mSig.applyStepCompletionAck(ack)
+		if !errors.As(mSig.resultError(), &cmdErr) || cmdErr.Code != 1 {
+			t.Fatalf("OOM after signal 137: err=%v, want CommandExitError(1)", mSig.resultError())
+		}
+	})
+
+	t.Run("native crun preserves existing behavior on OOM completion", func(t *testing.T) {
+		mZero := &StateMachineOfCrun{}
+		mZero.applyStepCompletionAck(ack)
+		if err := mZero.resultError(); err != nil {
+			t.Fatalf("native crun OOM after zero exit: err=%v, want nil", err)
+		}
+
+		mSig := &StateMachineOfCrun{}
+		mSig.handleTaskExitStatus(&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 0, ExitCode: 137, Signaled: true})
+		mSig.applyStepCompletionAck(ack)
+		var cmdErr *util.CommandExitError
+		if !errors.As(mSig.resultError(), &cmdErr) || cmdErr.Code != 137 {
+			t.Fatalf("native crun OOM after signal 137: err=%v, want CommandExitError(137)", mSig.resultError())
 		}
 	})
 }

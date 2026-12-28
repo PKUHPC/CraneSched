@@ -10,7 +10,6 @@ import (
 	"maps"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,10 +23,7 @@ import (
 )
 
 func joinRawPath(dir, path string) string {
-	if filepath.IsAbs(path) || dir == "" {
-		return path
-	}
-	return strings.TrimRight(dir, "/") + "/" + path
+	return utils.JoinSlurmPath(dir, path)
 }
 
 func parseNodesRange(v string) (uint32, uint32, error) {
@@ -47,17 +43,11 @@ func parseNodesRange(v string) (uint32, uint32, error) {
 }
 
 func parseOpenMode(v string) (bool, error) {
-	if len(v) == 0 {
+	appendMode, err := utils.ParseSlurmOpenMode(v)
+	if err != nil {
 		return false, invalidOption("Invalid --open-mode specification")
 	}
-	switch strings.ToLower(v[:1]) {
-	case "a":
-		return true, nil
-	case "t":
-		return false, nil
-	default:
-		return false, invalidOption("Invalid --open-mode specification")
-	}
+	return appendMode, nil
 }
 
 func parseExclusiveMode(v string) (bool, error) {
@@ -438,47 +428,13 @@ func buildJobAt(s script, o options, env map[string]string, cwd string, argv []s
 	return j, nil
 }
 func count(s string) (uint32, error) {
-	v, e := strconv.ParseUint(s, 10, 32)
-	if e != nil || v == 0 {
-		return 0, fmt.Errorf("expected positive integer, got %q", s)
-	}
-	return uint32(v), nil
+	return utils.ParseSlurmPositiveUint32(s)
 }
 func memory(s string) (uint64, error) {
-	if s == "" {
-		return 0, fmt.Errorf("empty memory size")
-	}
-	s = strings.ToUpper(s)
-	if len(s) >= 2 && s[len(s)-1] == 'B' && strings.ContainsRune("KMGT", rune(s[len(s)-2])) {
-		s = s[:len(s)-1]
-	}
-	shift := 20
-	if i := strings.IndexByte("KMGT", s[len(s)-1]); i >= 0 {
-		shift = 10 * (i + 1)
-		s = s[:len(s)-1]
-	}
-	n, e := strconv.ParseUint(s, 10, 64)
-	if e != nil || n > math.MaxUint64>>shift {
-		return 0, fmt.Errorf("invalid memory size")
-	}
-	b := n << shift
-	if b > math.MaxUint64-((1<<20)-1) {
-		return 0, fmt.Errorf("memory size overflow")
-	}
-	return (b + ((1 << 20) - 1)) >> 20 << 20, nil
+	return utils.ParseSlurmMemory(s)
 }
 func batchTime(s string) (*durationpb.Duration, error) {
-	sec, infinite, err := utils.ParseSlurmDuration(s)
-	if err != nil {
-		return nil, err
-	}
-	if infinite || sec == 0 {
-		return util.InvalidDuration(), nil
-	}
-	if sec > util.MaxJobTimeLimit-60 {
-		return nil, fmt.Errorf("time limit exceeds maximum supported duration")
-	}
-	return &durationpb.Duration{Seconds: (sec + 59) / 60 * 60}, nil
+	return utils.ParseSlurmTimeLimit(s)
 }
 func licenses(v string) ([]*pb.JobToCtld_License, bool, error) {
 	sep := ","
@@ -704,90 +660,6 @@ func (o options) dependencies(value string) (*pb.Dependencies, error) {
 	return result, nil
 }
 
-func stripHostfileComment(line string) string {
-	line = strings.TrimSuffix(line, "\r")
-	if !strings.ContainsRune(line, '#') {
-		return line
-	}
-	out := make([]byte, 0, len(line))
-	for i := 0; i < len(line); i++ {
-		if line[i] == '#' {
-			if i > 0 && line[i-1] == '\\' {
-				out[len(out)-1] = '#'
-				continue
-			}
-			break
-		}
-		out = append(out, line[i])
-	}
-	return string(out)
-}
-
-func splitHostfileTokens(line string) []string {
-	var tokens []string
-	depth := 0
-	start := -1
-	for i := 0; i < len(line); i++ {
-		switch line[i] {
-		case '[':
-			if start < 0 {
-				start = i
-			}
-			depth++
-		case ']':
-			if start < 0 {
-				start = i
-			}
-			if depth > 0 {
-				depth--
-			}
-		case ',', ' ', '\t', '\v', '\f':
-			if depth == 0 && start >= 0 {
-				tokens = append(tokens, line[start:i])
-				start = -1
-			}
-		default:
-			if start < 0 {
-				start = i
-			}
-		}
-	}
-	if start >= 0 {
-		tokens = append(tokens, line[start:])
-	}
-	return tokens
-}
-
-func isASCIIAlnum(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-}
-
 func parseHostfile(data []byte, flagName string) (string, error) {
-	var hosts []string
-	for raw := range strings.SplitSeq(string(data), "\n") {
-		line := strings.TrimSpace(stripHostfileComment(raw))
-		if line == "" {
-			continue
-		}
-		if !isASCIIAlnum(line[0]) {
-			return "", fmt.Errorf("Invalid --%s node file: invalid hostlist entry %q", flagName, line)
-		}
-		for _, tok := range splitHostfileTokens(line) {
-			if base, countStr, hasStar := strings.Cut(tok, "*"); hasStar {
-				n, err := strconv.Atoi(countStr)
-				if base == "" || err != nil || n <= 0 {
-					return "", fmt.Errorf("Invalid --%s node file: invalid hostlist entry %q", flagName, tok)
-				}
-				tok = base
-			}
-			if !isASCIIAlnum(tok[0]) {
-				return "", fmt.Errorf("Invalid --%s node file: invalid hostlist entry %q", flagName, tok)
-			}
-			hosts = append(hosts, tok)
-		}
-	}
-	if len(hosts) == 0 {
-		return "", fmt.Errorf("Invalid --%s node file: empty hostlist", flagName)
-	}
-	return strings.Join(hosts, ","), nil
+	return utils.ParseSlurmHostfile(data, flagName)
 }

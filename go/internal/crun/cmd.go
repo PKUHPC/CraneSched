@@ -77,10 +77,8 @@ var (
 
 	FlagLicenses string
 	// not implement feature:
-	FlagNTasks        string
 	FlagMultiProg     string
 	FlagOversubscribe string
-	FlagDeadline      string
 	FlagWait          string
 	FlagMpi           string
 	FlagVerbose       bool

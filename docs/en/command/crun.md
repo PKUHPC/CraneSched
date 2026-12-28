@@ -245,7 +245,7 @@ Use a signal name or number. The optional `@seconds` sets the lead time as an in
 :   **Applies to:** `step`
 Create a step for an external MPI launcher such as Hydra. Use this within an existing allocation (`CRANE_JOB_ID` is set). One launcher task runs on each allocated node with access to the parent's full allocation on that node; the launcher creates the actual MPI ranks. This step does not deduct resources from the pool available to ordinary steps, so avoid resource contention with other steps. This option does not specify the MPI rank count.
 
-    In step mode, `SLURM_EXTERNAL_LAUNCHER` also enables this behavior. After trimming whitespace and ignoring case, an empty value, `0`, `false`, or `no` does not enable it; any other value does. An explicit `--external-launcher` still enables it. The Slurm compatibility entry point `cwrapper srun --external-launcher ...` forwards the option. See [Job Steps](../reference/job_steps.md).
+    In step mode, `SLURM_EXTERNAL_LAUNCHER` also enables this behavior. After trimming whitespace and ignoring case, an empty value, `0`, `false`, or `no` does not enable it; any other value does. An explicit `--external-launcher` still enables it. The standalone Slurm-compatible `srun --external-launcher ...` command forwards the option. See [Job Steps](../reference/job_steps.md).
 
 ## Job Mode vs Step Mode
 
