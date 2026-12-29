@@ -1542,7 +1542,7 @@ bool JobScheduler::Init() {
         uvw_job_status_change_loop->resource<uvw::timer_handle>();
     m_completing_step_retry_timer_handle_->on<uvw::timer_event>(
         [this](const uvw::timer_event&, uvw::timer_handle&) {
-          RetryCompletingSteps_();
+          RetryTerminatingSteps_();
         });
     const auto retry_interval =
         std::chrono::seconds(g_config.CtldConf.CompletingStepRetryIntervalSec);
@@ -1778,16 +1778,64 @@ void JobScheduler::PutRecoveredJobIntoRunningQueueLock_(
     m_node_to_jobs_map_[craned_id].emplace(job->JobId());
 
   const job_id_t job_id = job->JobId();
-  auto index_completing_step = [this, job_id](const StepInCtld* step) {
-    if (step != nullptr &&
-        step->Status() == crane::grpc::JobStatus::Completing) {
-      m_completing_step_ids_[job_id].insert(step->StepId());
+  std::vector<StepInCtld*> newly_marked_steps;
+  auto mark_terminate_source = [&](StepInCtld* step,
+                                   crane::grpc::TerminateSource source) {
+    if (step != nullptr && !IsFinishedStepStatus(step->Status()) &&
+        step->SetTerminateSourceIfUnset(source)) {
+      newly_marked_steps.push_back(step);
     }
   };
-  index_completing_step(job->DaemonStep());
-  index_completing_step(job->PrimaryStep());
+
+  // Close recovery boundary cases where the daemon/primary transition was
+  // interrupted before cascading or setting cleanup intent:
+  // 1. All non-daemon steps already finished, but daemon lacks TerminateSource.
+  if (auto* daemon = job->DaemonStep();
+      daemon != nullptr && !IsFinishedStepStatus(daemon->Status()) &&
+      job->AllNonDaemonStepsFinished()) {
+    mark_terminate_source(daemon,
+                          crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION);
+  }
+  // 2. Primary already finished -> cascade USER_CANCEL to surviving
+  // CommonSteps.
+  if (IsFinishedStepStatus(job->PrimaryStepStatus())) {
+    for (const auto& step : job->Steps() | std::views::values) {
+      mark_terminate_source(step.get(),
+                            crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+    }
+  }
+  // 3. Daemon already terminal with surviving non-daemon peers -> cascade
+  // USER_CANCEL to surviving Primary/CommonSteps.
+  if (auto* daemon = job->DaemonStep();
+      daemon != nullptr && IsFinishedStepStatus(daemon->Status())) {
+    mark_terminate_source(job->PrimaryStep(),
+                          crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+    for (const auto& step : job->Steps() | std::views::values) {
+      if (step != nullptr && step->Status() != crane::grpc::JobStatus::Pending)
+        mark_terminate_source(step.get(),
+                              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+    }
+  }
+  for (auto* step : newly_marked_steps) {
+    if (!g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+            0, step->StepDbId(), step->RuntimeAttr())) {
+      CRANE_ERROR("[Step #{}.{}] Failed to persist recovered terminate_source.",
+                  job_id, step->StepId());
+    }
+  }
+
+  auto index_terminating_step = [this, job_id](const StepInCtld* step) {
+    if (step != nullptr && !IsFinishedStepStatus(step->Status()) &&
+        !step->RunningNodes().empty() &&
+        (step->TerminateSource().has_value() ||
+         step->Status() == crane::grpc::JobStatus::Completing)) {
+      m_terminating_step_ids_[job_id].insert(step->StepId());
+    }
+  };
+  index_terminating_step(job->DaemonStep());
+  index_terminating_step(job->PrimaryStep());
   for (const auto& step : job->Steps() | std::views::values)
-    index_completing_step(step.get());
+    index_terminating_step(step.get());
 
   m_running_job_map_.emplace(job->JobId(), std::move(job));
 }
@@ -2371,7 +2419,7 @@ void JobScheduler::ScheduleThread_() {
 
       Mutex thread_pool_mtx;
       HashSet<job_id_t> alloc_job_failed_job_id_set;
-      HashSet<job_id_t> alloc_step_failed_job_id_set;
+      HashMap<job_id_t, uint32_t> alloc_step_failed_exit_codes;
 
       // RPC is time-consuming. Clustering rpc to one craned for performance.
 
@@ -2595,7 +2643,7 @@ void JobScheduler::ScheduleThread_() {
         });
         if (!filtered_steps.empty()) {
           CRANE_ERROR(
-              "Filtered AllocSteps [{}] to {} because AllocJobs failed.",
+              "Filtered AllocateStep [{}] to {} because AllocJobs failed.",
               util::StepToDRangeIdString(filtered_steps), it->first);
         }
         if (steps.empty())
@@ -2616,27 +2664,40 @@ void JobScheduler::ScheduleThread_() {
           continue;
         }
 
+        if (!g_config.JobLifecycleHook.CranectldPrologs.empty() &&
+            job->DaemonStep() != nullptr) {
+          job->DaemonStep()->SetCtldPrologPending(true);
+        }
         jobs_created.emplace_back(job.get());
         m_running_job_map_.emplace(job->JobId(), std::move(job));
       }
       jobs_to_run.clear();
+
+      std::unordered_map<job_id_t, std::string> daemon_traceparents;
+      for (auto* job : jobs_created) {
+        if (!job->Traceparent().empty()) {
+          daemon_traceparents[job->JobId()] = job->Traceparent();
+        }
+      }
 
       std::latch alloc_step_latch(craned_alloc_steps.size());
       for (const auto& craned_id : craned_alloc_steps | std::views::keys) {
         m_rpc_worker_pool_->detach_task([&, craned_id] {
           auto stub = g_craned_keeper->GetCranedStub(craned_id);
           auto& steps = craned_alloc_steps[craned_id];
-          CRANE_TRACE("Send AllocSteps for [{}] steps to {}",
+          CRANE_TRACE("Send AllocateStep for [{}] steps to {}",
                       util::StepToDRangeIdString(steps), craned_id);
 
           if (stub == nullptr || stub->Invalid()) {
             thread_pool_mtx.Lock();
             for (const auto& step_to_d : steps)
-              alloc_step_failed_job_id_set.emplace(step_to_d.job_id());
+              alloc_step_failed_exit_codes.try_emplace(
+                  step_to_d.job_id(), ExitCode::EC_CRANED_DOWN);
             thread_pool_mtx.Unlock();
 
-            CRANE_DEBUG("AllocSteps for steps [{}] to {} failed: Craned down.",
-                        util::StepToDRangeIdString(steps), craned_id);
+            CRANE_DEBUG(
+                "AllocateStep for steps [{}] to {} failed: Craned down.",
+                util::StepToDRangeIdString(steps), craned_id);
             auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
             for (const auto& step_to_d : steps) {
               StepCompletingAndStatusChangeAsync(
@@ -2648,48 +2709,49 @@ void JobScheduler::ScheduleThread_() {
             return;
           }
 
-          auto err = stub->AllocSteps(steps);
-          if (err.has_value() && err->failed_job_step_ids_map().empty()) {
+          auto err = stub->AllocateStep(steps, daemon_traceparents);
+          if (err.has_value() && err->step_failures().empty()) {
             alloc_step_latch.count_down();
             return;
           }
           if (!err.has_value()) {
-            CRANE_DEBUG("AllocSteps for steps [{}] to {} failed: {}.",
+            CRANE_DEBUG("AllocateStep for steps [{}] to {} failed: {}.",
                         util::StepToDRangeIdString(steps), craned_id,
                         CraneErrStr(err.error()));
 
+            const uint32_t fail_code =
+                g_meta_container->CheckCranedOnline(craned_id)
+                    ? ExitCode::EC_RPC_ERR
+                    : ExitCode::EC_CRANED_DOWN;
             thread_pool_mtx.Lock();
             for (const auto& step_to_d : steps)
-              alloc_step_failed_job_id_set.emplace(step_to_d.job_id());
+              alloc_step_failed_exit_codes.try_emplace(step_to_d.job_id(),
+                                                       fail_code);
             thread_pool_mtx.Unlock();
             auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-            for (const auto& step_to_d : steps) {
-              StepCompletingAndStatusChangeAsync(
-                  step_to_d.job_id(), step_to_d.step_id(), craned_id,
-                  crane::grpc::JobStatus::Failed, ExitCode::EC_RPC_ERR,
-                  "AllocStepsRpcError", now);
-            }
+            EnqueueAllocateStepRpcFailure_(craned_id, steps, now);
           } else {
             std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
                 failed_steps;
             auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
             thread_pool_mtx.Lock();
-            for (const auto& [job_id, step_ids] :
-                 err->failed_job_step_ids_map()) {
-              alloc_step_failed_job_id_set.emplace(job_id);
-              failed_steps[job_id].insert(step_ids.steps().begin(),
-                                          step_ids.steps().end());
+            for (const auto& failure : err->step_failures()) {
+              const uint32_t code = failure.exit_code() != 0
+                                        ? failure.exit_code()
+                                        : ExitCode::EC_RPC_ERR;
+              alloc_step_failed_exit_codes.try_emplace(failure.job_id(), code);
+              failed_steps[failure.job_id()].insert(failure.step_id());
             }
             thread_pool_mtx.Unlock();
-            ReportAllocStepsRejected_(craned_id, *err, ExitCode::EC_RPC_ERR,
-                                      "AllocStepsRejected", now);
-            CRANE_ERROR("AllocSteps for steps [{}] to {} failed by Craned.",
+            ReportAllocateStepRejected_(craned_id, *err, ExitCode::EC_RPC_ERR,
+                                        "AllocateStepRejected", now);
+            CRANE_ERROR("AllocateStep for steps [{}] to {} failed by Craned.",
                         util::JobStepsToString(failed_steps), craned_id);
           }
 
-          // Daemon AllocSteps failures are fed back into StepStatusChange.
+          // Daemon AllocateStep failures are fed back into StepStatusChange.
           // The state machine owns step cleanup, job finalization and FreeJobs.
-          CRANE_ERROR("Craned #{} failed when AllocSteps.", craned_id);
+          CRANE_ERROR("Craned #{} failed when AllocateStep.", craned_id);
 
           alloc_step_latch.count_down();
         });
@@ -2704,14 +2766,21 @@ void JobScheduler::ScheduleThread_() {
 
       begin = std::chrono::steady_clock::now();
 
-      // Jobs that passed AllocJobs were moved to running map before AllocSteps
-      // so synthetic AllocSteps failures can be handled by StepStatusChange.
-      // Keep the original success side effects here and only run them for jobs
-      // whose daemon AllocSteps completed on all requested nodes.
+      // Jobs that passed AllocJobs were moved to running map before
+      // AllocateStep so synthetic AllocateStep failures can be handled by
+      // StepStatusChange. Keep the original success side effects here and only
+      // run them for jobs whose daemon AllocateStep completed on all requested
+      // nodes.
       for (auto* job : jobs_created) {
-        if (alloc_step_failed_job_id_set.contains(job->JobId())) {
+        if (auto fail_it = alloc_step_failed_exit_codes.find(job->JobId());
+            fail_it != alloc_step_failed_exit_codes.end()) {
+          if (auto* daemon = job->DaemonStep(); daemon != nullptr) {
+            daemon->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,
+                                                 fail_it->second);
+            daemon->SetCtldPrologPending(false);
+          }
           CRANE_ERROR(
-              "[Job #{}] daemon AllocSteps failed; skip job-start callbacks "
+              "[Job #{}] daemon AllocateStep failed; skip job-start callbacks "
               "and let StepStatusChange finish cleanup.",
               job->JobId());
           continue;
@@ -3005,50 +3074,46 @@ void JobScheduler::StepScheduleThread_() {
 
             if (stub == nullptr || stub->Invalid()) {
               thread_pool_mtx.Lock();
-              for (const auto& step : steps)
-                StepCompletingAndStatusChangeAsync(
-                    step.job_id(), step.step_id(), craned_id,
-                    crane::grpc::JobStatus::Failed, 0, "CranedDown", now);
-
+              for (const auto& step : steps) {
+                StepStatusChangeAsync(step.job_id(), step.step_id(), craned_id,
+                                      crane::grpc::JobStatus::Failed,
+                                      ExitCode::EC_CRANED_DOWN, "CranedDown",
+                                      now, std::nullopt, false,
+                                      /*clamp_to_expected_end=*/true);
+              }
               thread_pool_mtx.Unlock();
 
               CRANE_DEBUG(
-                  "AllocSteps for steps [{}] to {} failed: Craned down.",
+                  "AllocateStep for steps [{}] to {} failed: Craned down.",
                   util::StepToDRangeIdString(steps), craned_id);
               alloc_step_latch.count_down();
               return;
             }
 
-            auto err = stub->AllocSteps(steps);
-            if (err.has_value() && err->failed_job_step_ids_map().empty()) {
+            auto err = stub->AllocateStep(steps, step_traceparents);
+            if (err.has_value() && err->step_failures().empty()) {
               alloc_step_latch.count_down();
               return;
             }
             thread_pool_mtx.Lock();
             if (!err.has_value()) {
-              CRANE_DEBUG("AllocSteps for steps [{}] to {} failed: {}.",
+              CRANE_DEBUG("AllocateStep for steps [{}] to {} failed: {}.",
                           util::StepToDRangeIdString(steps), craned_id,
                           CraneErrStr(err.error()));
-
-              for (const auto& step : steps)
-                StepCompletingAndStatusChangeAsync(
-                    step.job_id(), step.step_id(), craned_id,
-                    crane::grpc::JobStatus::Failed, 0, "AllocRpcError", now);
+              EnqueueAllocateStepRpcFailure_(craned_id, steps, now);
             } else {
               std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
                   failed_steps;
-              for (const auto& [job_id, step_ids] :
-                   err->failed_job_step_ids_map()) {
-                failed_steps[job_id].insert(step_ids.steps().begin(),
-                                            step_ids.steps().end());
+              for (const auto& failure : err->step_failures()) {
+                failed_steps[failure.job_id()].insert(failure.step_id());
               }
-              ReportAllocStepsRejected_(craned_id, *err, 0, "AllocRejected",
-                                        now);
-              CRANE_ERROR("AllocSteps for steps [{}] to {} failed by Craned.",
+              ReportAllocateStepRejected_(craned_id, *err, ExitCode::EC_RPC_ERR,
+                                          "AllocRejected", now);
+              CRANE_ERROR("AllocateStep for steps [{}] to {} failed by Craned.",
                           util::JobStepsToString(failed_steps), craned_id);
             }
             thread_pool_mtx.Unlock();
-            CRANE_ERROR("Craned #{} failed when AllocSteps.", craned_id);
+            CRANE_ERROR("Craned #{} failed when AllocateStep.", craned_id);
 
             alloc_step_latch.count_down();
           });
@@ -3348,9 +3413,14 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
         if (!node_deadline_time && resync) {
           node_deadline_time = absl::ToUnixSeconds(new_deadline);
         }
+        std::vector<CranedId> target_craneds;
+        if (auto* primary = target->PrimaryStep(); primary != nullptr) {
+          target_craneds.assign(primary->RunningNodes().begin(),
+                                primary->RunningNodes().end());
+        }
         running_jobs_craneds.push_back(
             {.job_id = target->JobId(),
-             .craned_ids = target->executing_craned_ids,
+             .craned_ids = std::move(target_craneds),
              .node_time_limit_seconds = node_time_limit_seconds,
              .node_deadline_time = node_deadline_time,
              .committed_time_limit = new_time_limit,
@@ -4338,7 +4408,8 @@ CraneErrCode JobScheduler::SetHoldForJobInRamAndDb_(job_id_t job_id, bool hold,
 }
 
 CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
-    CommonStepInCtld* step, crane::grpc::TerminateSource terminate_source) {
+    CommonStepInCtld* step, crane::grpc::TerminateSource terminate_source,
+    bool persist_async) {
   auto* common_step = static_cast<CommonStepInCtld*>(step);
   if (step->Status() == crane::grpc::JobStatus::Pending) {
     if (step->type == crane::grpc::Interactive &&
@@ -4375,13 +4446,23 @@ CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
   if (need_to_be_terminated) {
     if (terminate_source == crane::grpc::TERMINATE_SOURCE_USER_CANCEL)
       QueueMpiCancellation_(*step);
-    for (CranedId const& craned_id : step->ExecutionNodes()) {
+    const bool source_updated =
+        step->SetTerminateSourceIfUnset(terminate_source);
+    if (!IsFinishedStepStatus(step->Status()) &&
+        !step->RunningNodes().empty()) {
+      m_terminating_step_ids_[step->job_id].insert(step->StepId());
+    }
+    const auto effective_source = *step->TerminateSource();
+    bool need_persist = persist_async && source_updated;
+    for (CranedId const& craned_id : step->RunningNodes()) {
       m_cancel_job_queue_.enqueue(
           CancelRunningJobQueueElem{.job_id = step->job_id,
                                     .step_id = step->StepId(),
                                     .craned_id = craned_id,
-                                    .terminate_source = terminate_source});
-      m_cancel_job_async_handle_->send();
+                                    .terminate_source = effective_source,
+                                    .persist_terminate_source = need_persist});
+      need_persist = false;
+      if (m_cancel_job_async_handle_) m_cancel_job_async_handle_->send();
     }
   }
 
@@ -4391,7 +4472,9 @@ CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
 void JobScheduler::CancelRunningJobNoLock_(
     JobInCtld* job, crane::grpc::TerminateSource terminate_source) {
   job_id_t job_id = job->JobId();
-  if (job->Status() == crane::grpc::JobStatus::Configuring) {
+  auto primary_step = job->PrimaryStep();
+  if (job->Status() == crane::grpc::JobStatus::Configuring &&
+      primary_step == nullptr) {
     // Daemon step is still being configured on Craned nodes.
     // Record the cancel intent; DaemonStepInCtld::StepStatusChange will
     // act on it once all nodes have reported their configuring status.
@@ -4403,7 +4486,6 @@ void JobScheduler::CancelRunningJobNoLock_(
     return;
   }
 
-  auto primary_step = job->PrimaryStep();
   if (!primary_step) {
     CRANE_DEBUG(
         "[Job #{}] Primary step not found when cancelling running job, maybe "
@@ -4816,23 +4898,25 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
     }
 
     // Mark for requeue and persist to EmbeddedDB before terminating.
-    bool is_configuring = job->Status() == crane::grpc::JobStatus::Configuring;
+    bool defer_in_configuring =
+        job->Status() == crane::grpc::JobStatus::Configuring &&
+        job->PrimaryStep() == nullptr;
     bool was_requeue_requested = job->RequeueRequested();
     bool was_cancel_requested = job->CancelRequested();
     job->SetRequeueRequested(true);
-    if (is_configuring) job->SetCancelRequested(true);
+    if (defer_in_configuring) job->SetCancelRequested(true);
 
     if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job->JobDbId(),
                                                       job->RuntimeAttr())) {
       job->SetRequeueRequested(was_requeue_requested);
-      if (is_configuring) job->SetCancelRequested(was_cancel_requested);
+      if (defer_in_configuring) job->SetCancelRequested(was_cancel_requested);
       (*reply.mutable_not_requeued_jobs())[job_id] =
           "Failed to persist requeue request";
       CRANE_ERROR("[Job #{}] Failed to persist requeue request.", job_id);
       continue;
     }
 
-    if (is_configuring) {
+    if (defer_in_configuring) {
       reply.add_requeued_jobs(job_id);
       CRANE_INFO("[Job #{}] Requeue requested by uid {} during Configuring.",
                  job_id, operator_uid);
@@ -4841,7 +4925,19 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
 
     auto primary_step = job->PrimaryStep();
     if (primary_step) {
-      TerminateRunningStepNoLock_(primary_step);
+      const bool had_source = primary_step->TerminateSource().has_value();
+      TerminateRunningStepNoLock_(primary_step,
+                                  crane::grpc::TERMINATE_SOURCE_USER_CANCEL,
+                                  /*persist_async=*/false);
+      if (!had_source && primary_step->TerminateSource().has_value()) {
+        if (!g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
+                0, primary_step->StepDbId(), primary_step->RuntimeAttr())) {
+          CRANE_ERROR(
+              "[Step #{}.{}] Failed to persist terminate_source during "
+              "requeue.",
+              job_id, primary_step->StepId());
+        }
+      }
     } else {
       CRANE_DEBUG(
           "[Job #{}] No primary step when requeueing, may be completing.",
@@ -4972,8 +5068,7 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
         FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
                       "Job is currently suspended."));
   }
-  if (step_status != crane::grpc::JobStatus::Running &&
-      step_status != crane::grpc::JobStatus::Starting) {
+  if (step_status != crane::grpc::JobStatus::Running) {
     set_status(step_status);
     return std::unexpected(FormatRichErr(
         CraneErrCode::ERR_CRI_CONTAINER_NOT_READY, "Step is not running."));
@@ -4993,11 +5088,17 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
     }
   }
 
-  auto exec_nodes = step->ExecutionNodes();
+  std::unordered_set<CranedId> active_nodes;
+  for (const auto& node : step->RunningNodes()) {
+    if (!step->ConfiguringNodes().contains(node) &&
+        !step->CompletingNodes().contains(node)) {
+      active_nodes.insert(node);
+    }
+  }
   const auto requested_node =
       ResolveCranedIdAlias(std::string(query.node_name));
   if (query.node_name.empty()) {
-    if (exec_nodes.size() > 1) {
+    if (step->ExecutionNodes().size() > 1) {
       set_status(step_status);
       return std::unexpected(FormatRichErr(
           CraneErrCode::ERR_CRI_MULTIPLE_NODES,
@@ -5007,16 +5108,40 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
               : "Cannot attach to container running on multiple nodes without "
                 "target node name."));
     }
+    if (active_nodes.empty()) {
+      if (!step->ConfiguringNodes().empty()) {
+        set_status(crane::grpc::JobStatus::Configuring);
+        return std::unexpected(FormatRichErr(
+            CraneErrCode::ERR_CRI_CONTAINER_NOT_READY, "Step is not running."));
+      }
+      set_status(crane::grpc::JobStatus::Completing);
+      return std::unexpected(FormatRichErr(
+          query.is_exec ? CraneErrCode::ERR_CRI_CONTAINER_NOT_READY
+                        : exited_code,
+          "Step is completing."));
+    }
     set_status(step_status);
-    return *exec_nodes.begin();
+    return *active_nodes.begin();
   }
-  if (exec_nodes.contains(requested_node)) {
-    set_status(step_status);
-    return requested_node;
+  if (!step->ExecutionNodes().contains(requested_node)) {
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                      "Requested node is not executing this step."));
   }
-  return std::unexpected(
-      FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
-                    "Requested node is not executing this step."));
+  if (step->ConfiguringNodes().contains(requested_node)) {
+    set_status(crane::grpc::JobStatus::Configuring);
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
+                      "Requested node is still configuring."));
+  }
+  if (!active_nodes.contains(requested_node)) {
+    set_status(crane::grpc::JobStatus::Completing);
+    return std::unexpected(FormatRichErr(
+        query.is_exec ? CraneErrCode::ERR_CRI_CONTAINER_NOT_READY : exited_code,
+        "Requested node is completing or has exited."));
+  }
+  set_status(step_status);
+  return requested_node;
 }
 
 crane::grpc::AttachContainerStepReply JobScheduler::AttachContainerStep(
@@ -5727,12 +5852,14 @@ void JobScheduler::CleanCancelJobQueueCb_() {
                              absl::Hash<crane::grpc::TerminateSource>>>
       running_job_craned_id_map;
 
+  std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
+      steps_to_persist_ids;
   size_t actual_size = m_cancel_job_queue_.try_dequeue_bulk(
       std::back_inserter(jobs_to_cancel), approximate_size);
   if (actual_size == 0) return;
 
   // For pending jobs and array parents, finish scheduler-side metadata. For
-  // running jobs, batch TerminateSteps RPCs by Craned.
+  // running jobs, batch TerminateStep RPCs by Craned.
   for (auto& elem : jobs_to_cancel) {
     std::visit(  //
         VariantVisitor{
@@ -5741,6 +5868,9 @@ void JobScheduler::CleanCancelJobQueueCb_() {
               pending_job_ptr_vec.emplace_back(std::move(pd_elem.job));
             },
             [&](CancelRunningJobQueueElem& rn_elem) {
+              if (rn_elem.persist_terminate_source) {
+                steps_to_persist_ids[rn_elem.job_id].insert(rn_elem.step_id);
+              }
               running_job_craned_id_map[rn_elem.craned_id]
                                        [rn_elem.terminate_source]
                                        [rn_elem.job_id]
@@ -5756,10 +5886,18 @@ void JobScheduler::CleanCancelJobQueueCb_() {
                 if (job_it == m_running_job_map_.end()) continue;
                 auto& job = job_it->second;
                 auto process_step = [&](CommonStepInCtld* step) {
-                  for (const CranedId& craned_id : step->ExecutionNodes()) {
-                    running_job_craned_id_map[craned_id]
-                                             [id_elem.terminate_source][jid]
-                                                 .insert(step->StepId());
+                  if (step->SetTerminateSourceIfUnset(
+                          id_elem.terminate_source)) {
+                    steps_to_persist_ids[jid].insert(step->StepId());
+                  }
+                  if (!IsFinishedStepStatus(step->Status()) &&
+                      !step->RunningNodes().empty()) {
+                    m_terminating_step_ids_[jid].insert(step->StepId());
+                  }
+                  const auto effective_source = *step->TerminateSource();
+                  for (const CranedId& craned_id : step->RunningNodes()) {
+                    running_job_craned_id_map[craned_id][effective_source][jid]
+                        .insert(step->StepId());
                   }
                 };
                 if (job->PrimaryStep()) process_step(job->PrimaryStep());
@@ -5771,6 +5909,37 @@ void JobScheduler::CleanCancelJobQueueCb_() {
             },
         },
         elem);
+  }
+
+  if (!steps_to_persist_ids.empty()) {
+    std::lock_guard<std::mutex> step_runtime_guard(m_step_runtime_mtx_);
+    std::vector<std::pair<step_db_id_t, crane::grpc::RuntimeAttrOfStep>>
+        step_snapshots;
+    {
+      LockGuard running_guard(&m_running_job_map_mtx_);
+      for (const auto& [jid, step_ids] : steps_to_persist_ids) {
+        auto job_it = m_running_job_map_.find(jid);
+        if (job_it == m_running_job_map_.end()) continue;
+        auto* job = job_it->second.get();
+        for (step_id_t sid : step_ids) {
+          StepInCtld* step = (sid == kDaemonStepId)
+                                 ? static_cast<StepInCtld*>(job->DaemonStep())
+                                 : static_cast<StepInCtld*>(job->GetStep(sid));
+          if (step != nullptr && !IsFinishedStepStatus(step->Status())) {
+            step_snapshots.emplace_back(step->StepDbId(), step->RuntimeAttr());
+          }
+        }
+      }
+    }
+    for (const auto& [step_db_id, attr] : step_snapshots) {
+      if (!g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(0, step_db_id,
+                                                                 attr)) {
+        CRANE_ERROR(
+            "Failed to persist terminate_source in CleanCancelJobQueueCb_ for "
+            "step_db_id={}.",
+            step_db_id);
+      }
+    }
   }
 
   std::vector<ArrayManager::FinalizedArrayParent> final_array_parents;
@@ -5808,12 +5977,23 @@ void JobScheduler::CleanCancelJobQueueCb_() {
   for (auto&& [craned_id, terminate_batches] : running_job_craned_id_map) {
     if (!g_meta_container->CheckCranedOnline(craned_id)) {
       for (auto&& [terminate_source, steps] : terminate_batches) {
-        (void)terminate_source;
+        const bool is_normal =
+            terminate_source == crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
+        const auto synth_status = is_normal ? crane::grpc::JobStatus::Completed
+                                            : crane::grpc::JobStatus::Cancelled;
+        const uint32_t synth_exit = is_normal ? 0U : ExitCode::EC_TERMINATED;
         for (auto [job_id, step_ids] : steps) {
-          for (auto step_id : step_ids)
-            StepCompletingAndStatusChangeAsync(
-                job_id, step_id, craned_id, crane::grpc::JobStatus::Cancelled,
-                ExitCode::EC_TERMINATED, "", now);
+          for (auto step_id : step_ids) {
+            if (step_id == kDaemonStepId) {
+              StepCompletingAndStatusChangeAsync(job_id, step_id, craned_id,
+                                                 synth_status, synth_exit, "",
+                                                 now);
+            } else {
+              StepStatusChangeAsync(job_id, step_id, craned_id, synth_status,
+                                    synth_exit, "", now, std::nullopt, false,
+                                    /*clamp_to_expected_end=*/true);
+            }
+          }
         }
       }
       continue;
@@ -5827,7 +6007,7 @@ void JobScheduler::CleanCancelJobQueueCb_() {
             auto stub = g_craned_keeper->GetCranedStub(id);
 
             if (stub && !stub->Invalid()) {
-              stub->TerminateSteps(steps_to_cancel, terminate_source);
+              stub->TerminateStep(steps_to_cancel, terminate_source);
             }
           });
     }
@@ -6290,7 +6470,9 @@ void JobScheduler::StepStatusChangeAsync(
 void JobScheduler::QueueMpiCancellation_(const CommonStepInCtld& step) {
   // Keep the cancellation ordered with reports already accepted from nodes.
   // It records intent only and must not count as a node finishing.
-  if (step.Status() == crane::grpc::Running &&
+  const auto st = step.Status();
+  if ((st == crane::grpc::Configuring || st == crane::grpc::Running ||
+       st == crane::grpc::Completing) &&
       (step.IsPmi2() || step.IsPmix()) && !step.PendingFinalStatus())
     EnqueueStepStatus_({.job_id = step.job_id,
                         .step_id = step.StepId(),
@@ -6347,38 +6529,62 @@ void JobScheduler::StepCompletingAndStatusChangeAsync(
     m_job_status_change_async_handle_->send();
 }
 
-void JobScheduler::ReportAllocStepsRejected_(
-    const CranedId& craned_id, const crane::grpc::AllocStepsReply& reply,
+void JobScheduler::ReportAllocateStepRejected_(
+    const CranedId& craned_id, const crane::grpc::AllocateStepReply& reply,
     uint32_t default_exit_code, const char* default_reason,
     const google::protobuf::Timestamp& timestamp) {
-  absl::flat_hash_map<std::pair<job_id_t, step_id_t>,
-                      const crane::grpc::AllocStepFailure*>
-      failure_details;
-  failure_details.reserve(reply.step_failures_size());
   for (const auto& failure : reply.step_failures()) {
-    failure_details.try_emplace({failure.job_id(), failure.step_id()},
-                                &failure);
-  }
-
-  for (const auto& [job_id, step_ids] : reply.failed_job_step_ids_map()) {
-    for (const auto step_id : step_ids.steps()) {
-      uint32_t exit_code = default_exit_code;
-      std::string reason = default_reason;
-      bool node_launch_fault = false;
-      std::string node_drain_reason;
-      if (auto it = failure_details.find({job_id, step_id});
-          it != failure_details.end()) {
-        const auto* failure = it->second;
-        if (failure->exit_code() != 0) exit_code = failure->exit_code();
-        if (!failure->reason().empty()) reason = failure->reason();
-        node_launch_fault = failure->node_launch_fault();
-        node_drain_reason = failure->node_drain_reason();
-      }
+    const job_id_t job_id = failure.job_id();
+    const step_id_t step_id = failure.step_id();
+    const uint32_t exit_code =
+        failure.exit_code() != 0 ? failure.exit_code() : default_exit_code;
+    std::string reason =
+        !failure.reason().empty() ? failure.reason() : default_reason;
+    const bool node_launch_fault = failure.node_launch_fault();
+    std::string node_drain_reason = failure.node_drain_reason();
+    if (step_id == kDaemonStepId) {
       StepCompletingAndStatusChangeAsync(
           job_id, step_id, craned_id, crane::grpc::JobStatus::Failed, exit_code,
           std::move(reason), timestamp, node_launch_fault,
           std::move(node_drain_reason));
+    } else {
+      StepStatusChangeAsync(job_id, step_id, craned_id,
+                            crane::grpc::JobStatus::Failed, exit_code,
+                            std::move(reason), timestamp, std::nullopt, false,
+                            /*clamp_to_expected_end=*/true, node_launch_fault,
+                            std::move(node_drain_reason));
     }
+  }
+}
+
+void JobScheduler::EnqueueAllocateStepRpcFailure_(
+    const CranedId& craned_id, const std::vector<crane::grpc::StepToD>& steps,
+    const google::protobuf::Timestamp& timestamp) {
+  const bool online = g_meta_container->CheckCranedOnline(craned_id);
+  for (const auto& step : steps) {
+    if (!online) {
+      if (step.step_id() == kDaemonStepId) {
+        StepCompletingAndStatusChangeAsync(
+            step.job_id(), step.step_id(), craned_id,
+            crane::grpc::JobStatus::Failed, ExitCode::EC_CRANED_DOWN,
+            "CranedDown", timestamp);
+      } else {
+        StepStatusChangeAsync(step.job_id(), step.step_id(), craned_id,
+                              crane::grpc::JobStatus::Failed,
+                              ExitCode::EC_CRANED_DOWN, "CranedDown", timestamp,
+                              std::nullopt, false,
+                              /*clamp_to_expected_end=*/true);
+      }
+      continue;
+    }
+    EnqueueStepStatus_({.job_id = step.job_id(),
+                        .step_id = step.step_id(),
+                        .exit_code = ExitCode::EC_RPC_ERR,
+                        .new_status = crane::grpc::JobStatus::Failed,
+                        .craned_index = craned_id,
+                        .reason = "AllocateStepRpcError",
+                        .timestamp = timestamp,
+                        .alloc_rpc_failed = true});
   }
 }
 
@@ -6388,9 +6594,6 @@ bool JobScheduler::SynthesizeStepStatusIfCranedDown_(
     crane::grpc::JobStatus new_status, uint32_t exit_code, const char* reason) {
   if (g_meta_container->CheckCranedOnline(craned_id)) return false;
 
-  CRANE_ASSERT(new_status == crane::grpc::JobStatus::Completing ||
-               new_status == crane::grpc::JobStatus::Completed);
-
   CRANE_INFO(
       "Craned {} is down; synthesizing {} for [{}] instead of waiting for "
       "the node.",
@@ -6399,154 +6602,80 @@ bool JobScheduler::SynthesizeStepStatusIfCranedDown_(
   auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
   for (const auto& [job_id, step_ids] : steps) {
     for (step_id_t step_id : step_ids) {
-      StepStatusChangeAsync(job_id, step_id, craned_id, new_status, exit_code,
-                            reason, now, std::nullopt, false,
-                            /*clamp_to_expected_end=*/true);
+      if (step_id == kDaemonStepId) {
+        StepCompletingAndStatusChangeAsync(job_id, step_id, craned_id,
+                                           new_status, exit_code, reason, now);
+      } else {
+        StepStatusChangeAsync(job_id, step_id, craned_id, new_status, exit_code,
+                              reason, now, std::nullopt, false,
+                              /*clamp_to_expected_end=*/true);
+      }
     }
   }
 
   return true;
 }
 
-void JobScheduler::DispatchFreeSteps_(
-    CranedId craned_id,
-    std::unordered_map<job_id_t, std::set<step_id_t>> steps) {
-  if (steps.empty()) return;
-
-  m_rpc_worker_pool_->detach_task(
-      [this, craned_id = std::move(craned_id), steps = std::move(steps)] {
-        auto synthesize_cleanup_if_down = [this, &craned_id, &steps] {
-          return SynthesizeStepStatusIfCranedDown_(
-              craned_id, steps, crane::grpc::JobStatus::Completed, 0,
-              "CranedDownDuringFreeSteps");
-        };
-        if (synthesize_cleanup_if_down()) return;
-
-        auto stub = g_craned_keeper->GetCranedStub(craned_id);
-        const bool stub_valid = stub && !stub->Invalid();
-        if (stub_valid) {
-          auto err = stub->FreeSteps(steps);
-          if (err == CraneErrCode::SUCCESS) return;
-        }
-
-        if (synthesize_cleanup_if_down()) return;
-
-        if (stub_valid) {
-          CRANE_ERROR(
-              "Failed to FreeSteps for [{}] steps on Node {}. Rpc failure; "
-              "keep steps in Completing for periodic retry.",
-              util::JobStepsToString(steps), craned_id);
-        } else {
-          CRANE_ERROR(
-              "Failed to FreeSteps for [{}] steps on Node {}, stub invalid; "
-              "keep steps in Completing for periodic retry.",
-              util::JobStepsToString(steps), craned_id);
-        }
-      });
-}
-
-void JobScheduler::DispatchTerminateSteps_(
+void JobScheduler::DispatchTerminateStep_(
     CranedId craned_id, std::unordered_map<job_id_t, std::set<step_id_t>> steps,
     crane::grpc::TerminateSource terminate_source) {
   if (steps.empty()) return;
 
   m_rpc_worker_pool_->detach_task([this, craned_id = std::move(craned_id),
                                    steps = std::move(steps), terminate_source] {
-    auto synthesize_completing_if_down = [this, &craned_id, &steps] {
-      return SynthesizeStepStatusIfCranedDown_(
-          craned_id, steps, crane::grpc::JobStatus::Completing, 0,
-          "CranedDownDuringTerminateSteps");
+    const bool normal =
+        terminate_source == crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
+    const auto down_status = normal ? crane::grpc::JobStatus::Completed
+                                    : crane::grpc::JobStatus::Cancelled;
+    const uint32_t down_exit_code = normal ? 0U : ExitCode::EC_TERMINATED;
+    auto synthesize_if_down = [this, &craned_id, &steps, down_status,
+                               down_exit_code] {
+      return SynthesizeStepStatusIfCranedDown_(craned_id, steps, down_status,
+                                               down_exit_code,
+                                               "CranedDownDuringTerminateStep");
     };
-    if (synthesize_completing_if_down()) return;
+    if (synthesize_if_down()) return;
 
     auto stub = g_craned_keeper->GetCranedStub(craned_id);
     const bool stub_valid = stub && !stub->Invalid();
     if (stub_valid) {
-      auto err = stub->TerminateSteps(steps, terminate_source);
+      auto err = stub->TerminateStep(steps, terminate_source);
       if (err == CraneErrCode::SUCCESS) return;
     }
 
-    if (synthesize_completing_if_down()) return;
+    if (synthesize_if_down()) return;
 
     if (stub_valid) {
       CRANE_ERROR(
-          "Failed to TerminateSteps for [{}] steps on Node {}; waiting "
-          "for reconnect/lost-step recovery.",
+          "Failed to TerminateStep for [{}] steps on Node {}; keeping in "
+          "terminating index for periodic retry.",
           util::JobStepsToString(steps), craned_id);
     } else {
       CRANE_ERROR(
-          "Failed to TerminateSteps for [{}] steps on Node {}; stub invalid "
-          "while Craned is still online.",
+          "Failed to TerminateStep for [{}] steps on Node {}; stub invalid "
+          "while Craned is still online; keeping for periodic retry.",
           util::JobStepsToString(steps), craned_id);
     }
   });
 }
 
-void JobScheduler::HandleExecuteStepsFailure_(
-    const CranedId& failed_craned_id,
-    const std::unordered_map<job_id_t, std::set<step_id_t>>& steps) {
-  std::unordered_map<CranedId,
-                     std::unordered_map<job_id_t, std::set<step_id_t>>>
-      steps_to_terminate;
-  std::unordered_map<job_id_t, std::set<step_id_t>> steps_to_complete;
-
-  {
-    LockGuard running_guard(&m_running_job_map_mtx_);
-    for (const auto& [job_id, step_ids] : steps) {
-      auto job_it = m_running_job_map_.find(job_id);
-      if (job_it == m_running_job_map_.end()) continue;
-
-      JobInCtld* job = job_it->second.get();
-      for (step_id_t step_id : step_ids) {
-        StepInCtld* step = nullptr;
-        if (step_id == kDaemonStepId)
-          step = job->DaemonStep();
-        else
-          step = job->GetStep(step_id);
-        if (step == nullptr ||
-            !step->ExecutionNodes().contains(failed_craned_id) ||
-            (step->Status() != crane::grpc::JobStatus::Running &&
-             step->Status() != crane::grpc::JobStatus::Completing)) {
-          continue;
-        }
-
-        steps_to_complete[job_id].insert(step_id);
-        step->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,
-                                           ExitCode::EC_RPC_ERR);
-
-        for (const auto& craned_id : step->ExecutionNodes()) {
-          steps_to_terminate[craned_id][job_id].insert(step_id);
-        }
-      }
-    }
-  }
-
-  for (auto& [craned_id, node_steps] : steps_to_terminate) {
-    DispatchTerminateSteps_(std::move(craned_id), std::move(node_steps));
-  }
-
-  auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-  for (const auto& [job_id, step_ids] : steps_to_complete) {
-    for (step_id_t step_id : step_ids) {
-      StepStatusChangeAsync(job_id, step_id, failed_craned_id,
-                            crane::grpc::JobStatus::Completing,
-                            ExitCode::EC_RPC_ERR, "ExecRpcError", now);
-    }
-  }
-}
-
-void JobScheduler::RetryCompletingSteps_() {
-  std::unordered_map<CranedId,
-                     std::unordered_map<job_id_t, std::set<step_id_t>>>
+void JobScheduler::RetryTerminatingSteps_() {
+  std::unordered_map<
+      CranedId,
+      std::unordered_map<crane::grpc::TerminateSource,
+                         std::unordered_map<job_id_t, std::set<step_id_t>>>>
       steps_by_craned;
+  std::unordered_map<CranedId,
+                     std::unordered_map<job_id_t, std::set<step_id_t>>>
+      completing_only_by_craned;
 
   {
     LockGuard running_guard(&m_running_job_map_mtx_);
-    for (auto job_it = m_completing_step_ids_.begin();
-         job_it != m_completing_step_ids_.end();) {
+    for (auto job_it = m_terminating_step_ids_.begin();
+         job_it != m_terminating_step_ids_.end();) {
       auto running_job_it = m_running_job_map_.find(job_it->first);
       if (running_job_it == m_running_job_map_.end()) {
-        job_it = m_completing_step_ids_.erase(job_it);
+        job_it = m_terminating_step_ids_.erase(job_it);
         continue;
       }
 
@@ -6559,30 +6688,87 @@ void JobScheduler::RetryCompletingSteps_() {
         else
           step = job->GetStep(*step_it);
 
-        if (step == nullptr ||
-            step->Status() != crane::grpc::JobStatus::Completing) {
+        const bool has_source =
+            step != nullptr && step->TerminateSource().has_value();
+        const bool is_completing =
+            step != nullptr &&
+            step->Status() == crane::grpc::JobStatus::Completing;
+        if (step == nullptr || (!has_source && !is_completing) ||
+            IsFinishedStepStatus(step->Status()) ||
+            step->RunningNodes().empty()) {
           step_it = step_ids.erase(step_it);
           continue;
         }
 
-        for (const CranedId& craned_id : step->RunningNodes())
-          steps_by_craned[craned_id][job_it->first].insert(*step_it);
+        if (has_source) {
+          const auto source = *step->TerminateSource();
+          for (const CranedId& craned_id : step->RunningNodes()) {
+            steps_by_craned[craned_id][source][job_it->first].insert(*step_it);
+          }
+        } else {
+          // Natural Completing step without termination intent: never resend
+          // TerminateStep RPC, only synthesize terminal status if Craned went
+          // offline.
+          for (const CranedId& craned_id : step->RunningNodes()) {
+            completing_only_by_craned[craned_id][job_it->first].insert(
+                *step_it);
+          }
+        }
         ++step_it;
       }
 
       if (step_ids.empty())
-        job_it = m_completing_step_ids_.erase(job_it);
+        job_it = m_terminating_step_ids_.erase(job_it);
       else
         ++job_it;
     }
   }
 
+  for (const auto& [craned_id, steps] : completing_only_by_craned) {
+    SynthesizeStepStatusIfCranedDown_(
+        craned_id, steps, crane::grpc::JobStatus::Failed,
+        ExitCode::EC_CRANED_DOWN, "CranedDownDuringStepCompletion");
+  }
+
   if (steps_by_craned.empty()) return;
 
-  CRANE_DEBUG("Retrying FreeSteps for Completing steps on {} Craned nodes.",
-              steps_by_craned.size());
-  for (auto& [craned_id, steps] : steps_by_craned)
-    DispatchFreeSteps_(std::move(craned_id), std::move(steps));
+  CRANE_DEBUG(
+      "Retrying TerminateStep for terminating steps on {} Craned nodes.",
+      steps_by_craned.size());
+  for (auto& [craned_id, by_source] : steps_by_craned) {
+    for (auto& [source, steps] : by_source) {
+      DispatchTerminateStep_(craned_id, std::move(steps), source);
+    }
+  }
+}
+
+void JobScheduler::ReplayTerminatingStepsForNode(const CranedId& craned_id) {
+  std::unordered_map<crane::grpc::TerminateSource,
+                     std::unordered_map<job_id_t, std::set<step_id_t>>>
+      steps_by_source;
+  {
+    LockGuard running_guard(&m_running_job_map_mtx_);
+    for (const auto& [job_id, step_ids] : m_terminating_step_ids_) {
+      auto running_job_it = m_running_job_map_.find(job_id);
+      if (running_job_it == m_running_job_map_.end()) continue;
+      JobInCtld* job = running_job_it->second.get();
+      for (step_id_t step_id : step_ids) {
+        StepInCtld* step =
+            (step_id == kDaemonStepId)
+                ? static_cast<StepInCtld*>(job->DaemonStep())
+                : static_cast<StepInCtld*>(job->GetStep(step_id));
+        if (step == nullptr || IsFinishedStepStatus(step->Status()) ||
+            !step->TerminateSource().has_value() ||
+            !step->RunningNodes().contains(craned_id)) {
+          continue;
+        }
+        steps_by_source[*step->TerminateSource()][job_id].insert(step_id);
+      }
+    }
+  }
+  for (auto& [source, steps] : steps_by_source) {
+    DispatchTerminateStep_(craned_id, std::move(steps), source);
+  }
 }
 
 void JobScheduler::JobStatusChangeTimerCb_() {
@@ -6707,6 +6893,30 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       }
 
       std::unique_ptr<JobInCtld>& job = iter->second;
+
+      if (arg.alloc_rpc_failed) {
+        // Online AllocateStep RPC timed out or failed: keep craned_index in
+        // RunningNodes(), lock Failed/EC_RPC_ERR + USER_CANCEL, and dispatch
+        // TerminateStep to all RunningNodes() (including craned_index) for
+        // periodic retry until the node confirms termination or disconnects.
+        StepInCtld* step =
+            (step_id == kDaemonStepId)
+                ? static_cast<StepInCtld*>(job->DaemonStep())
+                : static_cast<StepInCtld*>(job->GetStep(step_id));
+        if (step != nullptr && !IsFinishedStepStatus(step->Status()) &&
+            step->RunningNodes().contains(craned_index)) {
+          step->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,
+                                             ExitCode::EC_RPC_ERR);
+          step->SetTerminateSourceIfUnset(
+              crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+          context.rn_step_raw_ptrs.insert(step);
+          for (const auto& node : step->RunningNodes()) {
+            context.AddTerminateStep(node, *step->TerminateSource(), job_id,
+                                     step_id);
+          }
+        }
+        continue;
+      }
 
       if (arg.clamp_to_expected_end) {
         const absl::Time event_time =
@@ -6903,23 +7113,110 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       }
     }
 
-    // Keep a compact retry index instead of periodically scanning every running
-    // job. Both sets keep their pointed-to steps alive until this callback
-    // ends.
+    // Stage, persist via batch AppendSteps, and only then publish newly
+    // created PrimarySteps while still holding m_step_runtime_mtx_ and
+    // m_running_job_map_mtx_. Revalidate each job to skip any whose DaemonStep
+    // began teardown or exited later in the same status batch.
+    if (!context.jobs_needing_primary_step.empty()) {
+      std::unordered_set<job_id_t> seen_job_ids;
+      std::vector<std::pair<JobInCtld*, std::unique_ptr<CommonStepInCtld>>>
+          staged_primaries;
+      std::vector<StepInCtld*> ptrs;
+      staged_primaries.reserve(context.jobs_needing_primary_step.size());
+      ptrs.reserve(context.jobs_needing_primary_step.size());
+
+      for (job_id_t jid : context.jobs_needing_primary_step) {
+        if (!seen_job_ids.insert(jid).second) continue;
+        auto it = m_running_job_map_.find(jid);
+        if (it == m_running_job_map_.end()) continue;
+        JobInCtld* job = it->second.get();
+        auto* daemon = job->DaemonStep();
+        if (daemon == nullptr ||
+            daemon->Status() != crane::grpc::JobStatus::Running ||
+            daemon->TerminateSource().has_value() ||
+            job->PrimaryStep() != nullptr ||
+            IsFinishedStepStatus(job->PrimaryStepStatus())) {
+          continue;
+        }
+        auto primary_step = std::make_unique<CommonStepInCtld>();
+        primary_step->InitPrimaryStepFromJob(*job);
+        primary_step->SetStepId(kPrimaryStepId);
+        ptrs.push_back(primary_step.get());
+        staged_primaries.emplace_back(job, std::move(primary_step));
+      }
+
+      if (!staged_primaries.empty()) {
+        if (!g_embedded_db_client->AppendSteps(ptrs)) {
+          CRANE_ERROR("Batch AppendSteps failed for {} primary steps.",
+                      ptrs.size());
+          for (auto& [job, primary_step] : staged_primaries) {
+            if (job->IsInteractive() && primary_step->ia_meta.has_value()) {
+              job->meta = std::move(*primary_step->ia_meta);
+            }
+            if (auto* daemon = job->DaemonStep(); daemon != nullptr) {
+              daemon->SetPendingFinalResultIfUnset(
+                  crane::grpc::JobStatus::Failed, ExitCode::EC_RPC_ERR);
+              daemon->SetTerminateSourceIfUnset(
+                  crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+              context.rn_step_raw_ptrs.insert(daemon);
+              for (const auto& node_id : daemon->RunningNodes()) {
+                context.AddTerminateStep(node_id, *daemon->TerminateSource(),
+                                         job->JobId(), kDaemonStepId);
+              }
+            }
+          }
+        } else {
+          for (auto& [job, primary_step] : staged_primaries) {
+            if (primary_step->type == crane::grpc::Interactive) {
+              const auto& meta = primary_step->ia_meta.value();
+              auto arg = StepInteractiveMeta::StepResAllocArgs{
+                  .job_id = primary_step->job_id,
+                  .step_id = primary_step->StepId(),
+                  .res_allocate_expt{
+                      StepInteractiveMeta::StepResAllocArgs::ResAllocInfo{
+                          .allocated_craned_regex =
+                              job->allocated_craneds_regex,
+                          .allocated_craned_ids = job->CranedIds(),
+                          .craned_task_map = primary_step->craned_task_map,
+                          .ntasks_total = static_cast<uint32_t>(
+                              primary_step->task_res_map.size())}}};
+              meta.cb_step_res_allocated(arg);
+            }
+            job->SetPrimaryStep(std::move(primary_step));
+            RegisterMpiEndpoints_(*job->PrimaryStep());
+            for (const auto& node_id : job->PrimaryStep()->ExecutionNodes()) {
+              context.craned_step_alloc_map[node_id].emplace_back(
+                  job->PrimaryStep()->GetStepToD(node_id));
+            }
+            context.job_traceparents[job->JobId()] = job->Traceparent();
+            if (job->IsArrayChild() && job->ArrayJobId().has_value() &&
+                !job->IsArrayChildStarted()) {
+              m_array_manager_->OnChildStarted(job);
+            }
+          }
+        }
+      }
+    }
+
+    // Keep a compact retry/offline-check index instead of periodically
+    // scanning every running job.
     for (const StepInCtld* step : context.rn_step_raw_ptrs) {
-      if (step->Status() == crane::grpc::JobStatus::Completing) {
-        m_completing_step_ids_[step->job_id].insert(step->StepId());
-      } else if (auto it = m_completing_step_ids_.find(step->job_id);
-                 it != m_completing_step_ids_.end()) {
+      if (!IsFinishedStepStatus(step->Status()) &&
+          !step->RunningNodes().empty() &&
+          (step->TerminateSource().has_value() ||
+           step->Status() == crane::grpc::JobStatus::Completing)) {
+        m_terminating_step_ids_[step->job_id].insert(step->StepId());
+      } else if (auto it = m_terminating_step_ids_.find(step->job_id);
+                 it != m_terminating_step_ids_.end()) {
         it->second.erase(step->StepId());
-        if (it->second.empty()) m_completing_step_ids_.erase(it);
+        if (it->second.empty()) m_terminating_step_ids_.erase(it);
       }
     }
     for (const StepInCtld* step : context.step_raw_ptrs) {
-      auto it = m_completing_step_ids_.find(step->job_id);
-      if (it == m_completing_step_ids_.end()) continue;
+      auto it = m_terminating_step_ids_.find(step->job_id);
+      if (it == m_terminating_step_ids_.end()) continue;
       it->second.erase(step->StepId());
-      if (it->second.empty()) m_completing_step_ids_.erase(it);
+      if (it->second.empty()) m_terminating_step_ids_.erase(it);
     }
 
     rn_steps.reserve(context.rn_step_raw_ptrs.size());
@@ -6927,12 +7224,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       if (!context.step_raw_ptrs.contains(step))
         rn_steps.push_back({step->job_id, step->StepId(), step->StepDbId(),
                             step->RuntimeAttr()});
-    }
-    for (auto* job : context.pending_append_steps_jobs) {
-      if (job->IsArrayChild() && job->ArrayJobId().has_value() &&
-          !job->IsArrayChildStarted()) {
-        m_array_manager_->OnChildStarted(job);
-      }
     }
     rn_jobs.reserve(context.rn_job_raw_ptrs.size());
     for (auto* job : context.rn_job_raw_ptrs) {
@@ -6977,177 +7268,73 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   sc_span.SetAttribute("resource_released_job_count",
                        static_cast<int64_t>(resource_released_job_count));
 
-  // Populate remaining traceparent lookup entries for RPC worker threads
-  {
-    LockGuard running_guard(&m_running_job_map_mtx_);
-    for (const auto& [craned_id, job_steps] : context.craned_step_exec_map) {
-      for (const auto& [job_id, step_ids] : job_steps) {
-        if (!context.job_traceparents.contains(job_id)) {
-          auto it = m_running_job_map_.find(job_id);
-          if (it != m_running_job_map_.end())
-            context.job_traceparents[job_id] = it->second->Traceparent();
-        }
-      }
-    }
-  }
-
   auto rpc_fanout_begin = std::chrono::steady_clock::now();
   CRANE_TRACE_CHILD_NAMED(rpc_fanout_span, sc_span, "status_change/rpc_fanout");
 
-  // Batch AppendSteps for primary steps created during the loop.
-  if (!context.pending_append_steps_jobs.empty()) {
-    std::vector<StepInCtld*> ptrs;
-    ptrs.reserve(context.pending_append_steps_jobs.size());
-    for (auto* job : context.pending_append_steps_jobs) {
-      ptrs.push_back(job->PrimaryStep());
-    }
-
-    if (!g_embedded_db_client->AppendSteps(ptrs)) {
-      CRANE_ERROR("Batch AppendSteps failed for {} primary steps.",
-                  ptrs.size());
-      google::protobuf::Timestamp now_ts;
-      now_ts.set_seconds(absl::ToUnixSeconds(absl::Now()));
-      for (auto* job : context.pending_append_steps_jobs) {
-        auto* daemon_step = job->DaemonStep();
-        for (const auto& node_id : job->CranedIds()) {
-          StepCompletingAndStatusChangeAsync(
-              job->JobId(), daemon_step->StepId(), node_id,
-              crane::grpc::JobStatus::Failed, ExitCode::EC_RPC_ERR,
-              "Batch AppendSteps failed", now_ts);
-        }
-
-        auto* primary = job->PrimaryStep();
-        for (const auto& node_id : primary->ExecutionNodes()) {
-          auto it = context.craned_step_alloc_map.find(node_id);
-          if (it == context.craned_step_alloc_map.end()) continue;
-          std::erase_if(it->second, [job_id = job->JobId()](const auto& s) {
-            return s.job_id() == job_id;
-          });
-          if (it->second.empty()) context.craned_step_alloc_map.erase(it);
-        }
-      }
-    } else {
-      // Standalone crun creates its primary step here, bypassing the pending
-      // common-step scheduler. Both paths must register before AllocSteps so
-      // endpoint announcements can only update a live rendezvous.
-      for (const auto* step : ptrs) RegisterMpiEndpoints_(*step);
-    }
-  }
-
-  // Fire-and-forget RPCs to craned nodes. Errors are handled via
-  // StepCompletingAndStatusChangeAsync which feeds back into the status
-  // change queue. No need to block the status change processing thread.
+  // Fire-and-forget AllocateStep RPCs to craned nodes.
   for (auto& [craned_id, steps] : context.craned_step_alloc_map) {
-    m_rpc_worker_pool_->detach_task(
-        [this, craned_id, steps = std::move(steps)] {
-          auto stub = g_craned_keeper->GetCranedStub(craned_id);
-          if (stub && !stub->Invalid()) {
-            auto err = stub->AllocSteps(steps);
-            if (!err.has_value()) {
-              CRANE_ERROR(
-                  "Failed to AllocSteps for [{}] steps on Node {}: Rpc failure",
-                  util::StepToDRangeIdString(steps), craned_id);
-              auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-              for (const auto& step : steps) {
-                StepCompletingAndStatusChangeAsync(
-                    step.job_id(), step.step_id(), craned_id,
-                    crane::grpc::JobStatus::Failed, ExitCode::EC_RPC_ERR,
-                    "AllocStepsRpcError", now);
-              }
-            } else if (!err->failed_job_step_ids_map().empty()) {
-              std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
-                  failed_steps;
-              auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-              for (const auto& [job_id, step_ids] :
-                   err->failed_job_step_ids_map()) {
-                failed_steps[job_id].insert(step_ids.steps().begin(),
-                                            step_ids.steps().end());
-              }
-              ReportAllocStepsRejected_(craned_id, *err, ExitCode::EC_RPC_ERR,
-                                        "AllocRejected", now);
-              CRANE_ERROR(
-                  "Failed to AllocSteps for [{}] steps on Node {}: rejected "
-                  "by Craned",
-                  util::JobStepsToString(failed_steps), craned_id);
-            }
-          } else {
-            CRANE_ERROR(
-                "Failed to AllocSteps for [{}] steps on Node {}: Craned down",
-                util::StepToDRangeIdString(steps), craned_id);
-            auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-            for (const auto& step : steps) {
-              StepCompletingAndStatusChangeAsync(
-                  step.job_id(), step.step_id(), craned_id,
-                  crane::grpc::JobStatus::Failed, ExitCode::EC_CRANED_DOWN,
-                  "CranedDown", now);
-            }
-          }
-        });
-  }
-
-  for (auto& [craned_id, steps] : context.craned_step_free_map) {
-    DispatchFreeSteps_(std::move(craned_id), std::move(steps));
-  }
-
-  CallPluginHookForStartedJobs_(std::move(context.started_jobs));
-
-  for (auto& [craned_id, steps] : context.craned_step_exec_map) {
-    // Collect traceparents before moving steps into lambda
     std::unordered_map<job_id_t, std::string> tp_map;
-    for (const auto& [job_id, step_ids] : steps) {
-      auto it = context.job_traceparents.find(job_id);
-      if (it != context.job_traceparents.end()) tp_map[job_id] = it->second;
+    for (const auto& step : steps) {
+      if (auto it = context.job_traceparents.find(step.job_id());
+          it != context.job_traceparents.end() && !it->second.empty()) {
+        tp_map[step.job_id()] = it->second;
+      }
     }
-
     m_rpc_worker_pool_->detach_task([this, craned_id, steps = std::move(steps),
-                                     traceparents = std::move(tp_map)] mutable {
+                                     traceparents = std::move(tp_map)] {
       auto stub = g_craned_keeper->GetCranedStub(craned_id);
-      auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
       if (stub && !stub->Invalid()) {
-        auto first_job_id = steps.begin()->first;
-        CRANE_TRACE_SCOPE_NAMED(rpc_span, "job/rpc_execute");
-        rpc_span.SetAttribute("job_id", first_job_id);
-        rpc_span.SetAttribute("craned_id", std::string(craned_id));
-
-        CraneExpected failed_steps = stub->ExecuteSteps(steps, traceparents);
-        if (!failed_steps.has_value()) {
+        auto err = stub->AllocateStep(steps, traceparents);
+        if (!err.has_value()) {
           CRANE_ERROR(
-              "ExecuteSteps RPC failed for [{}] steps on Node {}; "
-              "terminating affected steps.",
-              util::JobStepsToString(steps), craned_id);
-          g_thread_pool->detach_task(
-              [this, craned_id, steps = std::move(steps)] {
-                HandleExecuteStepsFailure_(craned_id, steps);
-              });
-        } else if (!failed_steps.value().empty()) {
-          CRANE_ERROR("Failed to ExecuteStep for [{}] steps on Node {}",
-                      util::JobStepsToString(failed_steps.value()), craned_id);
-          g_thread_pool->detach_task(
-              [this, craned_id, steps = std::move(failed_steps.value())] {
-                HandleExecuteStepsFailure_(craned_id, steps);
-              });
+              "Failed to AllocateStep for [{}] steps on Node {}: Rpc "
+              "failure",
+              util::StepToDRangeIdString(steps), craned_id);
+          auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
+          EnqueueAllocateStepRpcFailure_(craned_id, steps, now);
+        } else if (!err->step_failures().empty()) {
+          std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
+              failed_steps;
+          auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
+          for (const auto& failure : err->step_failures()) {
+            failed_steps[failure.job_id()].insert(failure.step_id());
+          }
+          ReportAllocateStepRejected_(craned_id, *err, ExitCode::EC_RPC_ERR,
+                                      "AllocRejected", now);
+          CRANE_ERROR(
+              "Failed to AllocateStep for [{}] steps on Node {}: rejected "
+              "by Craned",
+              util::JobStepsToString(failed_steps), craned_id);
         }
       } else {
         CRANE_ERROR(
-            "Failed to ExecuteStep for [{}] steps on Node {}, craned down.",
-            util::JobStepsToString(steps), craned_id);
-        for (const auto& [job_id, step_ids] : steps) {
-          for (const auto& step_id : step_ids)
+            "Failed to AllocateStep for [{}] steps on Node {}: Craned down",
+            util::StepToDRangeIdString(steps), craned_id);
+        auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
+        for (const auto& step : steps) {
+          if (step.step_id() == kDaemonStepId) {
             StepCompletingAndStatusChangeAsync(
-                job_id, step_id, craned_id, crane::grpc::JobStatus::Failed,
-                ExitCode::EC_CRANED_DOWN, "CranedDown", now);
+                step.job_id(), step.step_id(), craned_id,
+                crane::grpc::JobStatus::Failed, ExitCode::EC_CRANED_DOWN,
+                "CranedDown", now);
+          } else {
+            StepStatusChangeAsync(step.job_id(), step.step_id(), craned_id,
+                                  crane::grpc::JobStatus::Failed,
+                                  ExitCode::EC_CRANED_DOWN, "CranedDown", now,
+                                  std::nullopt, false,
+                                  /*clamp_to_expected_end=*/true);
+          }
         }
       }
     });
   }
 
-  for (auto& [craned_id, steps] : context.craned_cancel_steps) {
-    DispatchTerminateSteps_(std::move(craned_id), std::move(steps));
-  }
+  CallPluginHookForStartedJobs_(std::move(context.started_jobs));
 
-  for (auto& [craned_id, steps] : context.craned_mpi_failure_steps) {
-    DispatchTerminateSteps_(std::move(craned_id), std::move(steps),
-                            crane::grpc::TERMINATE_SOURCE_MPI_FAILURE);
+  for (auto& [craned_id, by_source] : context.craned_terminate_steps) {
+    for (auto& [source, steps] : by_source) {
+      DispatchTerminateStep_(craned_id, std::move(steps), source);
+    }
   }
 
   for (auto& [craned_id, jobs] : context.craned_jobs_to_free) {
@@ -8007,19 +8194,31 @@ void JobScheduler::QueryRnJobOnCtldForNodeConfig(
           absl::FormatTime(expected_end_time), absl::FormatTime(now));
     }
 
+    auto node_step_status = [&](const StepInCtld* step) {
+      if (step->CompletingNodes().contains(craned_id) ||
+          step->Status() == crane::grpc::JobStatus::Completing ||
+          step->TerminateSource().has_value()) {
+        return crane::grpc::JobStatus::Completing;
+      }
+      if (step->ConfiguringNodes().contains(craned_id)) {
+        return crane::grpc::JobStatus::Configuring;
+      }
+      return crane::grpc::JobStatus::Running;
+    };
+
     *job_steps[job_id].mutable_job() = daemon_step->GetJobToD(craned_id);
     job_steps[job_id].set_job_suspended(job->Status() ==
                                         crane::grpc::JobStatus::Suspended);
     auto& steps = *job_steps[job_id].mutable_steps();
     auto& step_status = *job_steps[job_id].mutable_step_status();
-    if (!IsFinishedStepStatus(daemon_step->Status())) {
+    if (!IsFinishedStepStatus(daemon_step->Status()) &&
+        daemon_step->RunningNodes().contains(craned_id)) {
       steps[daemon_step->StepId()] = daemon_step->GetStepToD(craned_id);
-      step_status[daemon_step->StepId()] = daemon_step->Status();
+      step_status[daemon_step->StepId()] = node_step_status(daemon_step);
     }
 
     if (job->PrimaryStep() &&
-        std::ranges::contains(job->PrimaryStep()->ExecutionNodes(),
-                              craned_id)) {
+        job->PrimaryStep()->RunningNodes().contains(craned_id)) {
       const auto* step = job->PrimaryStep();
       auto primary_to_d = step->GetStepToD(craned_id);
       primary_to_d.mutable_time_limit()->set_seconds(
@@ -8033,13 +8232,14 @@ void JobScheduler::QueryRnJobOnCtldForNodeConfig(
         primary_to_d.clear_deadline_time();
       }
       steps[step->StepId()] = std::move(primary_to_d);
-      step_status[step->StepId()] = step->Status();
+      step_status[step->StepId()] = node_step_status(step);
     }
-    for (const auto& step : job->Steps() | std::views::values)
-      if (std::ranges::contains(step->ExecutionNodes(), craned_id)) {
+    for (const auto& step : job->Steps() | std::views::values) {
+      if (step->RunningNodes().contains(craned_id)) {
         steps[step->StepId()] = step->GetStepToD(craned_id);
-        step_status[step->StepId()] = step->Status();
+        step_status[step->StepId()] = node_step_status(step.get());
       }
+    }
   }
 }
 
@@ -8055,58 +8255,95 @@ void JobScheduler::TerminateStepsOnOtherNodes(
   CRANE_INFO("Terminate steps on other nodes: [{}] excluding {}.",
              util::JobStepsToString(steps), excluded_node);
 
-  std::unordered_map<CranedId,
-                     std::unordered_map<job_id_t, std::set<step_id_t>>>
+  std::unordered_map<
+      CranedId,
+      std::unordered_map<crane::grpc::TerminateSource,
+                         std::unordered_map<job_id_t, std::set<step_id_t>>>>
       craned_steps_map;
   {
-    LockGuard running_job_guard(&m_running_job_map_mtx_);
-    LockGuard indexes_guard(&m_job_indexes_mtx_);
-    for (const auto& [job_id, step_ids] : steps) {
-      auto job_it = m_running_job_map_.find(job_id);
-      if (job_it == m_running_job_map_.end()) {
-        CRANE_WARN("Job {} not found in running job map.", job_id);
-        continue;
-      }
-
-      auto& job = job_it->second;
-      for (const auto& step_id : step_ids) {
-        StepInCtld* step{nullptr};
-        if (auto* daemon_step = job->DaemonStep();
-            daemon_step != nullptr && daemon_step->StepId() == step_id) {
-          step = daemon_step;
-        } else if (auto* primary_step = job->PrimaryStep();
-                   primary_step != nullptr &&
-                   step_id == primary_step->StepId()) {
-          step = primary_step;
-        } else {
-          step = job->GetStep(step_id);
-        }
-
-        if (step == nullptr) {
-          CRANE_WARN("[Step #{}.{}] Step not found in job.", job_id, step_id);
+    std::lock_guard<std::mutex> step_runtime_guard(m_step_runtime_mtx_);
+    std::vector<std::pair<step_db_id_t, crane::grpc::RuntimeAttrOfStep>>
+        steps_to_persist;
+    {
+      LockGuard running_job_guard(&m_running_job_map_mtx_);
+      LockGuard indexes_guard(&m_job_indexes_mtx_);
+      for (const auto& [job_id, step_ids] : steps) {
+        auto job_it = m_running_job_map_.find(job_id);
+        if (job_it == m_running_job_map_.end()) {
+          CRANE_WARN("Job {} not found in running job map.", job_id);
           continue;
         }
 
-        for (const auto& craned_id : step->ExecutionNodes()) {
-          craned_steps_map[craned_id][job_id].insert(step_id);
+        auto& job = job_it->second;
+        std::unordered_set<StepInCtld*> target_steps;
+        auto add_target_step = [&](StepInCtld* step) {
+          if (step == nullptr || IsFinishedStepStatus(step->Status()) ||
+              step->Status() == crane::grpc::JobStatus::Pending) {
+            return;
+          }
+          target_steps.insert(step);
+        };
+
+        for (const auto& step_id : step_ids) {
+          if (step_id == kDaemonStepId) {
+            add_target_step(job->DaemonStep());
+            add_target_step(job->PrimaryStep());
+            for (const auto& comm_step : job->Steps() | std::views::values) {
+              add_target_step(comm_step.get());
+            }
+            continue;
+          }
+          StepInCtld* step{nullptr};
+          if (auto* primary_step = job->PrimaryStep();
+              primary_step != nullptr && step_id == primary_step->StepId()) {
+            step = primary_step;
+          } else {
+            step = job->GetStep(step_id);
+          }
+
+          if (step == nullptr) {
+            CRANE_WARN("[Step #{}.{}] Step not found in job.", job_id, step_id);
+            continue;
+          }
+          add_target_step(step);
         }
+
+        for (auto* step : target_steps) {
+          if (auto* comm_step = dynamic_cast<CommonStepInCtld*>(step);
+              comm_step != nullptr && !step_ids.contains(comm_step->StepId())) {
+            QueueMpiCancellation_(*comm_step);
+          }
+          if (step->SetTerminateSourceIfUnset(
+                  crane::grpc::TERMINATE_SOURCE_USER_CANCEL)) {
+            steps_to_persist.emplace_back(step->StepDbId(),
+                                          step->RuntimeAttr());
+          }
+          if (!step->RunningNodes().empty()) {
+            m_terminating_step_ids_[job_id].insert(step->StepId());
+          }
+          const auto source = *step->TerminateSource();
+          for (const auto& craned_id : step->RunningNodes()) {
+            if (craned_id == excluded_node) continue;
+            craned_steps_map[craned_id][source][job_id].insert(step->StepId());
+          }
+        }
+      }
+    }
+    for (const auto& [step_db_id, attr] : steps_to_persist) {
+      if (!g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(0, step_db_id,
+                                                                 attr)) {
+        CRANE_ERROR(
+            "Failed to persist terminate_source in TerminateStepsOnOtherNodes "
+            "for step_db_id={}.",
+            step_db_id);
       }
     }
   }
 
-  for (auto& [craned_id, craned_steps] : craned_steps_map) {
-    if (craned_id == excluded_node) continue;
-    g_thread_pool->detach_task(
-        [craned_id, node_job_steps = std::move(craned_steps)] {
-          auto stub = g_craned_keeper->GetCranedStub(craned_id);
-          if (stub && !stub->Invalid()) {
-            if (auto err = stub->TerminateSteps(node_job_steps);
-                err != CraneErrCode::SUCCESS) {
-              CRANE_ERROR("Failed to terminate steps [{}] on node {}.",
-                          util::JobStepsToString(node_job_steps), craned_id);
-            }
-          }
-        });
+  for (auto& [craned_id, source_map] : craned_steps_map) {
+    for (auto& [source, node_job_steps] : source_map) {
+      DispatchTerminateStep_(craned_id, std::move(node_job_steps), source);
+    }
   }
 }
 
@@ -10177,10 +10414,6 @@ bool JobScheduler::RecoverJobSteps(
     return false;
   });
   const bool changed = job.RecoverTerminalStepOutcomes(records);
-  if (auto* daemon = job.DaemonStep();
-      daemon && !IsFinishedStepStatus(daemon->Status()) &&
-      IsFinishedStepStatus(job.PrimaryStepStatus()))
-    daemon->SetStatus(crane::grpc::Completing);
   return changed;
 }
 

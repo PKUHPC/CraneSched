@@ -621,22 +621,18 @@ struct StepStatusChangeContext {
   std::unordered_map<CranedId, std::vector<crane::grpc::StepToD>>
       craned_step_alloc_map;
 
-  // Steps will execute on craned
-  std::unordered_map<CranedId,
-                     std::unordered_map<job_id_t, std::set<step_id_t>>>
-      craned_step_free_map;
-  // Steps will execute on craned
-  std::unordered_map<CranedId,
-                     std::unordered_map<job_id_t, std::set<step_id_t>>>
-      craned_step_exec_map;
-  // Common steps to cancel on Craned.
-  std::unordered_map<CranedId,
-                     std::unordered_map<job_id_t, std::set<step_id_t>>>
-      craned_cancel_steps{};
-  // MPI failures terminate the whole step with an explicit failure cause.
-  std::unordered_map<CranedId,
-                     std::unordered_map<job_id_t, std::set<step_id_t>>>
-      craned_mpi_failure_steps{};
+  // Steps to terminate on Craned, grouped by (CranedId, TerminateSource).
+  std::unordered_map<
+      CranedId,
+      std::unordered_map<crane::grpc::TerminateSource,
+                         std::unordered_map<job_id_t, std::set<step_id_t>>>>
+      craned_terminate_steps;
+
+  void AddTerminateStep(const CranedId& node,
+                        crane::grpc::TerminateSource source, job_id_t job_id,
+                        step_id_t step_id) {
+    craned_terminate_steps[node][source][job_id].insert(step_id);
+  }
   // Steps will update in embeddedDb
   std::unordered_set<StepInCtld*> rn_step_raw_ptrs;
   std::unordered_set<StepInCtld*> step_raw_ptrs;
@@ -660,8 +656,9 @@ struct StepStatusChangeContext {
   std::vector<step_db_id_t> FinishStepArchive(bool steps_archived,
                                               bool jobs_checkpointed) const;
 
-  // Jobs whose primary steps need batch AppendSteps after the main loop.
-  std::vector<JobInCtld*> pending_append_steps_jobs;
+  // Jobs whose DaemonStep transitioned to Running and need PrimaryStep
+  // construction, batch AppendSteps, and publication before releasing locks.
+  std::vector<job_id_t> jobs_needing_primary_step;
 
   // Nodes that reported a confirmed node-level launch fault on an accepted
   // step status transition. Drained after releasing job-map locks and before
@@ -826,6 +823,9 @@ struct StepInCtld {
   }
 
   void SetConfiguringNodes(const std::unordered_set<CranedId>& nodes);
+  const std::unordered_set<CranedId>& ConfiguringNodes() const {
+    return m_configuring_nodes_;
+  }
   void NodeConfigured(const CranedId& node);
   void NodeConfiguredWithCleanupIntent(const CranedId& node);
   bool NodeConfiguredWithTerminal(const CranedId& node,
@@ -844,8 +844,22 @@ struct StepInCtld {
   bool AllNodesFinished() const { return m_running_nodes_.empty(); }
 
   void StepOnNodeCompleting(const CranedId& node);
+  void ClearCompletingNodes();
+  const std::unordered_set<CranedId>& CompletingNodes() const {
+    return m_completing_nodes_;
+  }
   bool AllNodesCompleting() const;
   bool HasCompletingNodes() const { return !m_completing_nodes_.empty(); }
+
+  bool SetTerminateSourceIfUnset(crane::grpc::TerminateSource source) {
+    if (m_runtime_attr_.has_terminate_source()) return false;
+    m_runtime_attr_.set_terminate_source(source);
+    return true;
+  }
+  std::optional<crane::grpc::TerminateSource> TerminateSource() const {
+    if (!m_runtime_attr_.has_terminate_source()) return std::nullopt;
+    return m_runtime_attr_.terminate_source();
+  }
 
   void SetSubmitTime(absl::Time submit_time);
   absl::Time SubmitTime() const { return m_submit_time_; }
@@ -966,6 +980,9 @@ struct CommonStepInCtld : StepInCtld {
   std::unordered_map<CranedId, std::set<task_id_t>> craned_task_map;
 
   ~CommonStepInCtld() override = default;
+
+  void NotifyInteractiveStepCompletion_(crane::grpc::JobStatus final_status,
+                                        uint32_t final_exit_code);
 
   void InitPrimaryStepFromJob(JobInCtld& job);
   bool IsPrimaryStep() const noexcept;
@@ -1415,6 +1432,11 @@ struct JobInCtld {
   // Absent while the allocation is active; otherwise nodes still owning
   // unfinished cleanup work. Caller must hold the running-job lock.
   std::optional<std::unordered_set<CranedId>> AllocationCleanupNodes() const;
+
+  bool AllNonDaemonStepsFinished() const {
+    return IsFinishedStepStatus(PrimaryStepStatus()) &&
+           m_primary_step_ == nullptr && m_steps_.empty();
+  }
 
   bool AllStepsFinished() const {
     return m_steps_.empty() && !m_primary_step_ &&

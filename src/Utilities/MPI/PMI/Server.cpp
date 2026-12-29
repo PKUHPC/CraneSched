@@ -394,7 +394,10 @@ class PmiRuntime final : public mpi::Runtime {
  public:
   bool Init(const mpi::Config& config,
             const crane::grpc::StepToD& step) override {
-    if (!m_server_.Init(config, step, config.OnPmiFailure)) return false;
+    const auto timeout = std::chrono::seconds(
+        std::max<uint32_t>(60, config.EndpointWaitTimeoutSec));
+    if (!m_server_.Init(config, step, config.OnPmiFailure, timeout))
+      return false;
     mpi::StepControlClient control(
         step.job_id(), step.step_id(), config.CranedIdOfThisNode,
         std::vector<CranedId>(step.nodelist().begin(), step.nodelist().end()),

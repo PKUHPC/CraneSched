@@ -623,8 +623,23 @@ class CgroupManager {
 
   static void KillAndDestroyCgroup(std::unique_ptr<CgroupInterface> cgroup);
 
+  // Migrate the current process (whole TGID via cgroup.procs) into the given
+  // relative cgroup path (e.g. "job_1/step_1/system") across v2 or v1 base
+  // controllers.
+  static bool MigrateCurrentProcessToCgroup(const std::string& cg_str);
+
+  // Migrate the current process (whole TGID via cgroup.procs) out of a step
+  // cgroup into the standing pure-leaf /sys/fs/cgroup/crane/system (v2) or
+  // <mount>/crane + cpuset/crane (v1) so the step cgroup tree can be removed.
+  static bool MigrateCurrentProcessOutToSystemLeaf();
+
+  // Synchronously clean up step_<step_id>/{user,system} and step_<step_id>
+  // under job_cg_str (v2 unified or v1 base controllers, never touching v1
+  // cpuset). For step_<id>/user, queues SIGKILL before thawing; for
+  // step_<id>/system, briefly polls cgroup.procs empty before fallback kill.
+  static void CleanupStepTree(const std::string& job_cg_str, step_id_t step_id);
+
   // --- CPU Pool Management ---
-  // All state modifications below must be called from event loop only.
   static bool InitCpuPool(const std::set<uint32_t>& node_cpus);
   static void ShutdownCpuPool();
   static void ReleaseJobCpuPool(job_id_t job_id,
@@ -760,7 +775,11 @@ class CgroupManager {
   inline static CgroupSwapPolicy m_swap_policy_{};
   inline static std::shared_ptr<CgroupV2FsBackend> m_v2_fs_backend_;
 
-  // Overflow pool — modified only from event loop (single-threaded).
+  static void WriteOverflowCpusetLocked_();
+  static std::string FormatOverflowCpusetStringLocked_();
+
+  // Overflow pool — guarded by m_cpu_pool_mtx_.
+  inline static std::mutex m_cpu_pool_mtx_;
   inline static std::vector<bool> m_overflow_bits_;
   inline static uint32_t m_core_count_{0};
   inline static std::unique_ptr<CgroupInterface> m_overflow_cg_;

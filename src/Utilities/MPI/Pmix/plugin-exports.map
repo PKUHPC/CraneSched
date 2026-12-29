@@ -6,6 +6,7 @@
     crane_pmix_runtime_init;
     crane_pmix_runtime_prepare_task;
     crane_pmix_runtime_receive_peers;
+    crane_pmix_runtime_begin_termination;
     crane_pmix_runtime_failed;
   local:
     *;

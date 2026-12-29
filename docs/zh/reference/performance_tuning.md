@@ -11,7 +11,7 @@
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `CraneCtld.ThreadPoolSize` | 0 (auto = hardware_concurrency) | 控制节点通用线程池。处理 gRPC 请求、数据库操作和内部任务分发。当控制节点 CPU 核数较少但管理大量计算节点时，建议调大。 |
-| `CraneCtld.SchedulerRpcThreadPoolSize` | 0 (auto) | 调度器向 Craned 发送 RPC 的专用线程池（AllocSteps、ExecuteSteps、FreeJobs 等）。大规模集群下建议调大以避免调度 RPC 积压。 |
+| `CraneCtld.SchedulerRpcThreadPoolSize` | 0 (auto) | 调度器向 Craned 发送 RPC 的专用线程池（AllocJobs、AllocateStep、TerminateStep、FreeJobs 等）。大规模集群下建议调大以避免调度 RPC 积压。 |
 | `CraneCtld.StatusChangeFlushTimeoutMs` | 100 | 状态变更队列的批处理定时器间隔（毫秒）。值越小，单任务延迟越低，但 CPU 开销越高。高吞吐短时作业场景建议设为 10。 |
 | `CraneCtld.StatusChangeBatchNum` | 1000 | 状态变更队列达到此数量时立即触发处理，无需等待定时器。值越小在突发负载下响应越快。 |
 

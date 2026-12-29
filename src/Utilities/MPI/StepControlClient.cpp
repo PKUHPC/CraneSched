@@ -63,13 +63,13 @@ bool StepControlClient::ReportEndpoint(std::string_view address) {
 void StepControlClient::TerminateSteps() {
   m_termination_requested_.store(true, std::memory_order_release);
   if (!m_stub_) return;
-  crane::grpc::TerminateStepsRequest request;
+  crane::grpc::TerminateStepRequest request;
   request.set_terminate_source(crane::grpc::TERMINATE_SOURCE_MPI_FAILURE);
   (*request.mutable_job_step_ids_map())[m_job_id_].add_steps(m_step_id_);
-  crane::grpc::TerminateStepsReply reply;
+  crane::grpc::TerminateStepReply reply;
   grpc::ClientContext context;
   context.set_deadline(std::chrono::system_clock::now() + kControlTimeout);
-  auto status = m_stub_->TerminateSteps(&context, request, &reply);
+  auto status = m_stub_->TerminateStep(&context, request, &reply);
   if (!status.ok() || !reply.ok())
     CRANE_ERROR("[Step #{}.{}] MPI step termination failed: {}", m_job_id_,
                 m_step_id_, status.error_message());

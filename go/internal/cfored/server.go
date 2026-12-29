@@ -99,6 +99,13 @@ type SupervisorChannelKeeper struct {
 
 	// Request message from Crun/Cattach to Supervisor
 	toSupervisorChannels map[StepIdentifier]map[string] /*CranedId*/ *RequestSupervisorChannel
+	// Active crun steps registered before AllocateStep, used to guard early
+	// normal unregisters against leaking entries after crun exits.
+	activeCrunSteps map[StepIdentifier]bool
+	// Execution nodes expected for a crun step (set on JOB_RES_ALLOC_REPLY).
+	expectedCranedIds map[StepIdentifier]map[string]struct{}
+	// Nodes whose supervisor stream has already normally unregistered for a step.
+	normallyUnregisteredNodes map[StepIdentifier]map[string]struct{}
 
 	stepIORequestChannelMtx sync.Mutex
 	// I/O message from Supervisor to Crun/Cattach
@@ -117,6 +124,9 @@ func NewCranedChannelKeeper() *SupervisorChannelKeeper {
 	keeper := &SupervisorChannelKeeper{}
 	keeper.toSupervisorChannelCV = sync.NewCond(&keeper.toSupervisorChannelMtx)
 	keeper.toSupervisorChannels = make(map[StepIdentifier]map[string]*RequestSupervisorChannel)
+	keeper.activeCrunSteps = make(map[StepIdentifier]bool)
+	keeper.expectedCranedIds = make(map[StepIdentifier]map[string]struct{})
+	keeper.normallyUnregisteredNodes = make(map[StepIdentifier]map[string]struct{})
 	keeper.stepIORequestChannelMap = make(map[StepIdentifier]map[int32]chan *protos.StreamStepIORequest)
 	keeper.stepDoneSignalMap = make(map[StepIdentifier]*stepDoneSignal)
 	keeper.taskIOBufferMap = make(map[StepIdentifier]*TaskIOBuffer)
@@ -137,6 +147,47 @@ func (keeper *SupervisorChannelKeeper) supervisorUpAndSetMsgToSupervisorChannel(
 	}
 	keeper.toSupervisorChannelCV.Broadcast()
 	keeper.toSupervisorChannelMtx.Unlock()
+}
+
+func (keeper *SupervisorChannelKeeper) allExpectedNodesNormallyUnregisteredLocked(stepIdentity StepIdentifier) bool {
+	expected, hasExpected := keeper.expectedCranedIds[stepIdentity]
+	if !hasExpected || len(expected) == 0 {
+		return false
+	}
+	unreg := keeper.normallyUnregisteredNodes[stepIdentity]
+	for node := range expected {
+		if _, ok := unreg[node]; !ok {
+			return false
+		}
+	}
+	return len(keeper.toSupervisorChannels[stepIdentity]) == 0
+}
+
+func (keeper *SupervisorChannelKeeper) closeStepDoneSignal(stepIdentity StepIdentifier) {
+	keeper.stepIORequestChannelMtx.Lock()
+	if signal, ok := keeper.stepDoneSignalMap[stepIdentity]; ok {
+		signal.once.Do(func() {
+			close(signal.channel)
+		})
+	}
+	keeper.stepIORequestChannelMtx.Unlock()
+}
+
+func (keeper *SupervisorChannelKeeper) setExpectedCranedIds(jobId uint32, stepId uint32, execCranedIds []string) {
+	stepIdentity := StepIdentifier{JobId: jobId, StepId: stepId}
+	keeper.toSupervisorChannelMtx.Lock()
+	expected := make(map[string]struct{}, len(execCranedIds))
+	for _, node := range execCranedIds {
+		expected[node] = struct{}{}
+	}
+	keeper.expectedCranedIds[stepIdentity] = expected
+	allGone := keeper.allExpectedNodesNormallyUnregisteredLocked(stepIdentity)
+	keeper.toSupervisorChannelCV.Broadcast()
+	keeper.toSupervisorChannelMtx.Unlock()
+
+	if allGone {
+		keeper.closeStepDoneSignal(stepIdentity)
+	}
 }
 
 // Each StepIOStream handler calls this synchronously, but gRPC runs handlers for
@@ -170,9 +221,17 @@ func (keeper *SupervisorChannelKeeper) supervisorDownAndRemoveChannelToSuperviso
 		return
 	}
 	if !normallyUnregistered {
-		// EOF or a send failure only means that this stream disconnected. Keep its
-		// invalid entry as a placeholder so the step cannot look complete before a
-		// reconnect; final crun cleanup removes the placeholder if no reconnect occurs.
+		if !keeper.activeCrunSteps[stepIdentity] {
+			delete(stepChannels, cranedId)
+			if len(stepChannels) == 0 {
+				delete(keeper.toSupervisorChannels, stepIdentity)
+			}
+			keeper.toSupervisorChannelCV.Broadcast()
+		}
+		// For active steps, EOF or a send failure only means this stream
+		// disconnected. Keep its invalid entry as a placeholder so the step
+		// cannot look complete before a reconnect; final crun cleanup removes
+		// the placeholder if no reconnect occurs.
 		keeper.toSupervisorChannelMtx.Unlock()
 		return
 	}
@@ -180,8 +239,19 @@ func (keeper *SupervisorChannelKeeper) supervisorDownAndRemoveChannelToSuperviso
 	delete(stepChannels, cranedId)
 	if len(stepChannels) == 0 {
 		delete(keeper.toSupervisorChannels, stepIdentity)
+	}
+	if keeper.activeCrunSteps[stepIdentity] {
+		if keeper.normallyUnregisteredNodes[stepIdentity] == nil {
+			keeper.normallyUnregisteredNodes[stepIdentity] = make(map[string]struct{})
+		}
+		keeper.normallyUnregisteredNodes[stepIdentity][cranedId] = struct{}{}
+	}
+	if _, hasExpected := keeper.expectedCranedIds[stepIdentity]; hasExpected {
+		allGone = keeper.allExpectedNodesNormallyUnregisteredLocked(stepIdentity)
+	} else if len(keeper.toSupervisorChannels[stepIdentity]) == 0 && !keeper.activeCrunSteps[stepIdentity] {
 		allGone = true
 	}
+	keeper.toSupervisorChannelCV.Broadcast()
 	keeper.toSupervisorChannelMtx.Unlock()
 
 	// Close the step-done signal AFTER releasing toSupervisorChannelMtx to avoid
@@ -189,13 +259,7 @@ func (keeper *SupervisorChannelKeeper) supervisorDownAndRemoveChannelToSuperviso
 	// Only normal unregisters can make the channel map empty. Keep the close
 	// idempotent as a final guard against duplicate terminal notifications.
 	if allGone {
-		keeper.stepIORequestChannelMtx.Lock()
-		if signal, ok := keeper.stepDoneSignalMap[stepIdentity]; ok {
-			signal.once.Do(func() {
-				close(signal.channel)
-			})
-		}
-		keeper.stepIORequestChannelMtx.Unlock()
+		keeper.closeStepDoneSignal(stepIdentity)
 	}
 }
 
@@ -206,7 +270,11 @@ func (keeper *SupervisorChannelKeeper) waitSupervisorChannelsReady(cranedIds []s
 	stepIdentity := StepIdentifier{JobId: jobId, StepId: stepId}
 	for !stopWaiting.Load() {
 		allReady := true
+		unreg := keeper.normallyUnregisteredNodes[stepIdentity]
 		for _, node := range cranedIds {
+			if _, alreadyDone := unreg[node]; alreadyDone {
+				continue
+			}
 			channel, exists := keeper.toSupervisorChannels[stepIdentity][node]
 			if !exists || !channel.valid.Load() {
 				allReady = false
@@ -479,8 +547,16 @@ func (keeper *SupervisorChannelKeeper) forwardCattachRequestToSingleSupervisor(j
 	)
 }
 
+func (keeper *SupervisorChannelKeeper) registerActiveCrunStep(jobId uint32, stepId uint32) {
+	step := StepIdentifier{JobId: jobId, StepId: stepId}
+	keeper.toSupervisorChannelMtx.Lock()
+	keeper.activeCrunSteps[step] = true
+	keeper.toSupervisorChannelMtx.Unlock()
+}
+
 func (keeper *SupervisorChannelKeeper) setRemoteIoToFrontChannel(frontId int32, jobId uint32, stepId uint32, ioToCrunChannel chan *protos.StreamStepIORequest) []*protos.StreamStepIORequest {
 	step := StepIdentifier{JobId: jobId, StepId: stepId}
+
 	keeper.stepIORequestChannelMtx.Lock()
 	defer keeper.stepIORequestChannelMtx.Unlock()
 
@@ -602,6 +678,9 @@ func (keeper *SupervisorChannelKeeper) crunStepStopAndRemoveChannel(jobId uint32
 		}
 		delete(keeper.toSupervisorChannels, step)
 	}
+	delete(keeper.activeCrunSteps, step)
+	delete(keeper.expectedCranedIds, step)
+	delete(keeper.normallyUnregisteredNodes, step)
 	keeper.toSupervisorChannelMtx.Unlock()
 
 	keeper.stepIORequestChannelMtx.Lock()

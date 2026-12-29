@@ -151,10 +151,8 @@ stateDiagram-v2
 
     [*] --> Pending: Submit
     Pending --> Configuring: Scheduled
-    Configuring --> Starting: Pod startup
-    Configuring --> FailedStartup: Pod startup failed
-    Starting --> Running: Container startup
-    Starting --> FailedStartup: Container startup failed
+    Configuring --> Running: Pod & container startup
+    Configuring --> FailedStartup: Pod / container startup failed
     Running --> Completing: Steps finished
     Completing --> Completed: Pod cleanup
     Running --> FailedRuntime: Execution failed
@@ -170,11 +168,10 @@ stateDiagram-v2
 **Lifecycle Phase Description:**
 
 1. **Pending**: Job enters queue awaiting scheduling.
-2. **Configuring**: Scheduling complete, node is creating Pod and performing necessary configuration (network, mounts, namespaces, etc.).
-3. **Starting**: Pod created, container runtime is pulling image and starting container; image pull may take some time.
-4. **Running**: Resource allocation complete, container started and executing, Primary Step begins running.
-5. **Completing**: All steps finished, awaiting Pod cleanup.
-6. **Completed / Failed / Cancelled / ExceedTimeLimit**: Job terminal states.
+2. **Configuring**: Scheduling complete; node creates Pod, pulls image, and starts the container (network, mounts, namespaces, etc.).
+3. **Running**: Resource allocation complete, container started and executing, Primary Step begins running.
+4. **Completing**: All steps finished, awaiting Pod cleanup.
+5. **Completed / Failed / Cancelled / ExceedTimeLimit**: Job terminal states.
 
 ---
 

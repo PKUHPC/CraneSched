@@ -903,26 +903,17 @@ class SuspendTimerTest : public ::testing::Test {
       return grpc::Status::OK;
     }
 
-    bool WaitForCompleting(std::chrono::milliseconds timeout, Report* out) {
+    bool WaitForTerminal(std::chrono::milliseconds timeout, Report* out) {
       std::unique_lock<std::mutex> lk(mu_);
       return cv_.wait_for(lk, timeout, [&] {
         for (const auto& r : reports_) {
-          if (r.status == crane::grpc::JobStatus::Completing) {
+          if (IsFinishedStepStatus(r.status)) {
             *out = r;
             return true;
           }
         }
         return false;
       });
-    }
-
-    bool WaitForStatusCount(size_t count, std::chrono::milliseconds timeout,
-                            std::vector<Report>* out) {
-      std::unique_lock<std::mutex> lk(mu_);
-      const bool ok =
-          cv_.wait_for(lk, timeout, [&] { return reports_.size() >= count; });
-      *out = reports_;
-      return ok;
     }
 
     void Clear() {
@@ -985,7 +976,6 @@ class SuspendTimerTest : public ::testing::Test {
     g_config.StepSpec.mutable_deadline_time()->set_seconds(
         absl::ToUnixSeconds(absl::Now()) + 900);
     manager_ = std::make_unique<TaskManager>();
-    manager_->m_step_.GotNewStatus(StepStatus::Starting);
     manager_->m_step_.GotNewStatus(StepStatus::Running);
   }
   void TearDown() override {
@@ -1163,32 +1153,20 @@ class SuspendTimerTest : public ::testing::Test {
                      std::chrono::steady_clock::now())
                : std::nullopt;
   }
-  void AcknowledgeTerminateInConfiguringAndStopLoop(TaskFinalizeCause cause) {
-    ASSERT_EQ(manager_->GetStepStatus(), StepStatus::Configuring);
-    manager_->TerminateStepAsync(cause);
-    manager_->Shutdown();
-    manager_->Wait();
-  }
-  CraneErrCode RunExecuteStepCbOnStoppedLoop() {
-    TaskManager::ExecuteStepElem elem;
-    auto fut = elem.ok_prom.get_future();
-    manager_->m_grpc_execute_step_queue_.enqueue(std::move(elem));
-    manager_->m_control_.termination_requested.store(false,
-                                                     std::memory_order_release);
-    manager_->EvGrpcExecuteStepCb_();
-    return fut.get();
+  void StartAndWaitForStatus(StepStatus expected,
+                             std::chrono::milliseconds timeout = 2000ms) {
+    manager_->StartStepExecutionAsync();
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (manager_->GetStepStatus() == expected) return;
+      std::this_thread::sleep_for(10ms);
+    }
   }
   bool HasTimer() const {
     return manager_->m_step_.termination_timer != nullptr;
   }
   bool HasActiveClock() const {
     return manager_->m_time_.active_since.has_value();
-  }
-  void DrainStoppedLoopHandles() {
-    if (manager_ && manager_->m_uvw_loop_->alive()) {
-      manager_->m_uvw_loop_->walk([](auto&& h) { h.close(); });
-      manager_->m_uvw_loop_->run();
-    }
   }
   const StepToSupv& Spec() const { return manager_->m_step_.GetStep(); }
   StepInstance& Step() { return manager_->m_step_; }
@@ -1251,19 +1229,16 @@ TEST_F(SuspendTimerTest,
   ConfigureCallocStepSpec(now_sec, 1000, now_sec + 900);
 
   manager_ = std::make_unique<TaskManager>();
-  Step().GotNewStatus(StepStatus::Starting);
   ASSERT_EQ(Suspend(), CraneErrCode::SUCCESS);
   EXPECT_TRUE(IsSuspended());
-  // Must ACK immediately instead of re-enqueuing while Starting + suspended.
+  // Must ACK immediately instead of re-enqueuing while Configuring + suspended.
   Change(600, Spec().deadline_time().seconds() - 50);
   EXPECT_EQ(Spec().time_limit().seconds(), 600);
   EXPECT_FALSE(HasTimer());
 
-  // ExecuteStep transitions directly to Running + suspended (no Starting hold)
+  // StartStepExecution transitions directly to Running + suspended
   // and arms wall-clock Deadline while keeping TimeLimit paused.
-  auto exec_fut = manager_->ExecuteStepAsync();
-  ASSERT_EQ(exec_fut.wait_for(2s), std::future_status::ready);
-  EXPECT_EQ(exec_fut.get(), CraneErrCode::SUCCESS);
+  StartAndWaitForStatus(StepStatus::Running);
 
   EXPECT_EQ(manager_->GetStepStatus(), StepStatus::Running);
   EXPECT_TRUE(IsSuspended());
@@ -1346,12 +1321,10 @@ TEST_F(SuspendTimerTest,
                                 : std::nullopt);
 
     manager_ = std::make_unique<TaskManager>();
-    Step().GotNewStatus(StepStatus::Starting);
     ASSERT_EQ(Suspend(), CraneErrCode::SUCCESS);
 
-    auto exec_fut = manager_->ExecuteStepAsync();
-    ASSERT_EQ(exec_fut.wait_for(2s), std::future_status::ready);
-    ASSERT_EQ(exec_fut.get(), CraneErrCode::SUCCESS);
+    StartAndWaitForStatus(StepStatus::Running);
+    ASSERT_EQ(manager_->GetStepStatus(), StepStatus::Running);
 
     if (mode == Mode::kResumedTimeout) {
       ASSERT_EQ(Resume(), CraneErrCode::SUCCESS);
@@ -1360,15 +1333,15 @@ TEST_F(SuspendTimerTest,
     }
 
     CaptureStatusService::Report report;
-    ASSERT_TRUE(status_service_.WaitForCompleting(3500ms, &report));
+    ASSERT_TRUE(status_service_.WaitForTerminal(3500ms, &report));
     if (mode == Mode::kSuspendedDeadline) {
-      EXPECT_EQ(report.final_status, crane::grpc::JobStatus::Deadline);
+      EXPECT_EQ(report.status, crane::grpc::JobStatus::Deadline);
       EXPECT_EQ(report.exit_code, ExitCode::EC_REACHED_DEADLINE);
     } else if (mode == Mode::kResumedTimeout) {
-      EXPECT_EQ(report.final_status, crane::grpc::JobStatus::ExceedTimeLimit);
+      EXPECT_EQ(report.status, crane::grpc::JobStatus::ExceedTimeLimit);
       EXPECT_EQ(report.exit_code, ExitCode::EC_EXCEED_TIME_LIMIT);
     } else {
-      EXPECT_EQ(report.final_status, crane::grpc::JobStatus::Cancelled);
+      EXPECT_EQ(report.status, crane::grpc::JobStatus::Cancelled);
       EXPECT_EQ(report.exit_code, ExitCode::EC_TERMINATED);
     }
   }
@@ -1384,10 +1357,8 @@ TEST_F(SuspendTimerTest,
   ConfigureCallocStepSpec(start_sec, kMaxFiniteLimitSec);
 
   manager_ = std::make_unique<TaskManager>();
-  Step().GotNewStatus(StepStatus::Starting);
-  auto exec_fut = manager_->ExecuteStepAsync();
-  ASSERT_EQ(exec_fut.wait_for(2s), std::future_status::ready);
-  ASSERT_EQ(exec_fut.get(), CraneErrCode::SUCCESS);
+  StartAndWaitForStatus(StepStatus::Running);
+  ASSERT_EQ(manager_->GetStepStatus(), StepStatus::Running);
   EXPECT_FALSE(Step().HasTerminationIntent());
   EXPECT_TRUE(HasTimer());
   ASSERT_TRUE(TimeLimitRemainingAt().has_value());
@@ -1424,10 +1395,8 @@ TEST_F(SuspendTimerTest,
     ShutdownAndResetManager();
     ConfigureCallocStepSpec(absl::ToUnixSeconds(absl::Now()), 60);
     manager_ = std::make_unique<TaskManager>();
-    Step().GotNewStatus(StepStatus::Starting);
-    auto exec_fut = manager_->ExecuteStepAsync();
-    ASSERT_EQ(exec_fut.wait_for(2s), std::future_status::ready);
-    ASSERT_EQ(exec_fut.get(), CraneErrCode::SUCCESS);
+    StartAndWaitForStatus(StepStatus::Running);
+    ASSERT_EQ(manager_->GetStepStatus(), StepStatus::Running);
 
     // Backdate active_since by 20s and issue redundant Resume while running.
     StartActiveClock(std::chrono::steady_clock::now() - 20s);
@@ -1445,10 +1414,8 @@ TEST_F(SuspendTimerTest,
     const int64_t now_sec = absl::ToUnixSeconds(absl::Now());
     ConfigureCallocStepSpec(now_sec, kJobMaxTimeLimitSec, now_sec + 500);
     manager_ = std::make_unique<TaskManager>();
-    Step().GotNewStatus(StepStatus::Starting);
-    auto exec_fut = manager_->ExecuteStepAsync();
-    ASSERT_EQ(exec_fut.wait_for(2s), std::future_status::ready);
-    ASSERT_EQ(exec_fut.get(), CraneErrCode::SUCCESS);
+    StartAndWaitForStatus(StepStatus::Running);
+    ASSERT_EQ(manager_->GetStepStatus(), StepStatus::Running);
     EXPECT_TRUE(HasActiveClock());
     EXPECT_FALSE(TimeLimitRemainingAt().has_value());
 
@@ -1474,7 +1441,6 @@ TEST_F(SuspendTimerTest,
 
     manager_ = std::make_unique<TaskManager>();
     AttachObservingTask(&obs);
-    Step().GotNewStatus(StepStatus::Starting);
     Step().GotNewStatus(StepStatus::Running);
     StartActiveClock(std::chrono::steady_clock::now() - 25s);
 
@@ -1541,47 +1507,42 @@ TEST_F(SuspendTimerTest, PreLaunchConstraintEditResumeAndFirstCausePrecedence) {
     ConfigureCallocStepSpec(start_sec, time_limit_sec);
   };
 
-  // 1. Unsuspended Starting step ACKs ChangeStepTimeConstraint immediately and
-  //    enforces the updated active time limit on ExecuteStep.
+  // 1. Unsuspended Configuring step ACKs ChangeStepTimeConstraint immediately
+  //    and enforces the updated active time limit on StartStepExecution.
   const int64_t now_sec = absl::ToUnixSeconds(absl::Now());
   reset_calloc_spec(now_sec - 5, 300);
   manager_ = std::make_unique<TaskManager>();
-  Step().GotNewStatus(StepStatus::Starting);
   EXPECT_FALSE(IsSuspended());
   Change(1, kJobMaxTimeStampSec);
   EXPECT_EQ(Spec().time_limit().seconds(), 1);
 
-  auto exec1 = manager_->ExecuteStepAsync();
-  ASSERT_EQ(exec1.wait_for(2s), std::future_status::ready);
-  EXPECT_EQ(exec1.get(), CraneErrCode::SUCCESS);
+  manager_->StartStepExecutionAsync();
   CaptureStatusService::Report rep1;
-  ASSERT_TRUE(status_service_.WaitForCompleting(2500ms, &rep1));
-  EXPECT_EQ(rep1.final_status, crane::grpc::JobStatus::ExceedTimeLimit);
+  ASSERT_TRUE(status_service_.WaitForTerminal(2500ms, &rep1));
+  EXPECT_EQ(rep1.status, crane::grpc::JobStatus::ExceedTimeLimit);
   EXPECT_EQ(rep1.exit_code, ExitCode::EC_EXCEED_TIME_LIMIT);
 
-  // 2. Starting -> Suspend -> Resume -> ExecuteStep uses current suspension
-  //    state (not stale InitiallySuspended) and enforces updated deadline.
+  // 2. Configuring -> Suspend -> Resume -> StartStepExecution uses current
+  //    suspension state (not stale InitiallySuspended) and enforces updated
+  //    deadline.
   reset_calloc_spec(now_sec, 300);
   g_config.InitiallySuspended = true;
   {
     absl::Cleanup restore_init = [&] { g_config.InitiallySuspended = false; };
     manager_ = std::make_unique<TaskManager>();
-    Step().GotNewStatus(StepStatus::Starting);
     ASSERT_TRUE(IsSuspended());
     ASSERT_EQ(Resume(), CraneErrCode::SUCCESS);
     EXPECT_FALSE(IsSuspended());
     Change(1, kJobMaxTimeStampSec);
   }
-  auto exec2 = manager_->ExecuteStepAsync();
-  ASSERT_EQ(exec2.wait_for(2s), std::future_status::ready);
-  EXPECT_EQ(exec2.get(), CraneErrCode::SUCCESS);
+  manager_->StartStepExecutionAsync();
   CaptureStatusService::Report rep2;
-  ASSERT_TRUE(status_service_.WaitForCompleting(2500ms, &rep2));
-  EXPECT_EQ(rep2.final_status, crane::grpc::JobStatus::ExceedTimeLimit);
+  ASSERT_TRUE(status_service_.WaitForTerminal(2500ms, &rep2));
+  EXPECT_EQ(rep2.status, crane::grpc::JobStatus::ExceedTimeLimit);
   EXPECT_EQ(rep2.exit_code, ExitCode::EC_EXCEED_TIME_LIMIT);
 
-  // 3. Pre-launch expiry consults LatchGracefulTerminationCause_() so an
-  //    earlier acknowledged CANCELLED_BY_USER wins over timeout or deadline.
+  // 3. Pre-launch termination in Configuring finishes with Cancelled (exit 0
+  //    for non-MPI) even when deadline/time_limit already expired.
   for (bool suspended_deadline_expiry : {false, true}) {
     const int64_t prep_now = absl::ToUnixSeconds(absl::Now());
     reset_calloc_spec(prep_now - 20, 300);
@@ -1593,15 +1554,11 @@ TEST_F(SuspendTimerTest, PreLaunchConstraintEditResumeAndFirstCausePrecedence) {
     } else {
       Change(0, kJobMaxTimeStampSec);
     }
-    AcknowledgeTerminateInConfiguringAndStopLoop(
-        TaskFinalizeCause::CANCELLED_BY_USER);
-    Step().GotNewStatus(StepStatus::Starting);
-    EXPECT_EQ(RunExecuteStepCbOnStoppedLoop(), CraneErrCode::SUCCESS);
+    manager_->TerminateStepAsync(TaskFinalizeCause::CANCELLED_BY_USER);
     CaptureStatusService::Report rep4;
-    ASSERT_TRUE(status_service_.WaitForCompleting(2500ms, &rep4));
-    EXPECT_EQ(rep4.final_status, crane::grpc::JobStatus::Cancelled);
-    EXPECT_EQ(rep4.exit_code, ExitCode::EC_TERMINATED);
-    DrainStoppedLoopHandles();
+    ASSERT_TRUE(status_service_.WaitForTerminal(2500ms, &rep4));
+    EXPECT_EQ(rep4.status, crane::grpc::JobStatus::Cancelled);
+    EXPECT_EQ(rep4.exit_code, 0U);
   }
 }
 
@@ -1704,7 +1661,6 @@ TEST_F(
 
   manager_ = std::make_unique<TaskManager>();
   Step().AddTaskInstance(0, std::make_unique<StubbornCrunTask>(&Step(), &rec));
-  Step().GotNewStatus(StepStatus::Starting);
   Step().GotNewStatus(StepStatus::Running);
   Change(300, kJobMaxTimeStampSec);
   ASSERT_EQ(Suspend(), CraneErrCode::SUCCESS);
@@ -1739,7 +1695,6 @@ TEST_F(SuspendTimerTest,
     absl::Cleanup stop_sub_mgr = [&] { ShutdownAndResetManager(); };
     manager_ = std::make_unique<TaskManager>();
     AttachObservingTask(&obs);
-    Step().GotNewStatus(StepStatus::Starting);
     Step().GotNewStatus(StepStatus::Running);
     const absl::Time wall_start = absl::Now();
     const auto steady_start = std::chrono::steady_clock::now();
@@ -1796,7 +1751,6 @@ TEST_F(SuspendTimerTest,
     absl::Cleanup stop_sub_mgr = [&] { ShutdownAndResetManager(); };
     manager_ = std::make_unique<TaskManager>();
     AttachObservingTask(&obs);
-    Step().GotNewStatus(StepStatus::Starting);
     Step().GotNewStatus(StepStatus::Running);
     StartActiveClock(std::chrono::steady_clock::now() - 1s);
 
@@ -1864,25 +1818,17 @@ TEST_F(SuspendTimerTest,
     g_config.StepSpec = expired_spec;
 
     manager_ = std::make_unique<TaskManager>();
-    Step().GotNewStatus(StepStatus::Starting);
-    auto exec_fut = manager_->ExecuteStepAsync();
-    const auto exec_wait = exec_fut.wait_for(3s);
-    const CraneErrCode exec_code = exec_wait == std::future_status::ready
-                                       ? exec_fut.get()
-                                       : CraneErrCode::ERR_RPC_FAILURE;
+    manager_->StartStepExecutionAsync();
 
-    std::vector<CaptureStatusService::Report> reports;
+    CaptureStatusService::Report term_report;
     const bool got_report =
-        status_service_.WaitForStatusCount(1, 3000ms, &reports);
+        status_service_.WaitForTerminal(3000ms, &term_report);
     ShutdownAndResetManager();
 
-    ASSERT_EQ(exec_wait, std::future_status::ready);
-    ASSERT_EQ(exec_code, CraneErrCode::SUCCESS);
     ASSERT_TRUE(got_report);
     EXPECT_FALSE(std::filesystem::exists(marker));
-    EXPECT_EQ(reports.front().status, crane::grpc::JobStatus::Completing);
-    EXPECT_EQ(reports.front().final_status, crane::grpc::JobStatus::Deadline);
-    EXPECT_EQ(reports.front().exit_code, ExitCode::EC_REACHED_DEADLINE);
+    EXPECT_EQ(term_report.status, crane::grpc::JobStatus::Deadline);
+    EXPECT_EQ(term_report.exit_code, ExitCode::EC_REACHED_DEADLINE);
   }
 }
 

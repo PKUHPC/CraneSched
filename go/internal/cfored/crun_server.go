@@ -367,6 +367,7 @@ CforedCrunStateMachineLoop:
 					gVars.pidStepMapMtx.Lock()
 					gVars.pidStepMap[crunPid] = step
 					gVars.pidStepMapMtx.Unlock()
+					gSupervisorChanKeeper.registerActiveCrunStep(jobId, stepId)
 					gSupervisorChanKeeper.setRemoteIoToFrontChannel(crunPid, jobId, stepId, StepIoRequestChannel)
 				}
 
@@ -472,6 +473,9 @@ CforedCrunStateMachineLoop:
 						execCranedIds = []string{ctldPayload.GetCranedIds()[0]}
 					} else {
 						execCranedIds = ctldPayload.GetCranedIds()
+					}
+					if ctldPayload.Ok {
+						gSupervisorChanKeeper.setExpectedCranedIds(jobId, stepId, execCranedIds)
 					}
 					craned_tasks_map = make(map[string][]uint32)
 					task_craned_map = make(map[uint32]string)

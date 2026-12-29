@@ -277,11 +277,9 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
              util::JobStepsToString(orphaned_steps));
   if (!orphaned_steps.empty()) {
     auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
-    // Terminate steps on other alive nodes (normal cancel flow)
-    g_job_scheduler->TerminateStepsOnOtherNodes(orphaned_steps,
-                                                request->craned_id());
-    // For the crashed node: enqueue ordinary outer-status events in order.
-    // CTLD status handling only reads JobStatusChangeArg::new_status.
+    // For the crashed node: enqueue Failed/EC_CRANED_DOWN BEFORE cascading
+    // peer termination so infrastructure failure is ordered ahead of peer
+    // cancellation responses.
     for (const auto& [job_id, steps] : orphaned_steps) {
       for (const auto step_id : steps | std::views::reverse) {
         g_job_scheduler->StepCompletingAndStatusChangeAsync(
@@ -290,6 +288,9 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
             "Craned re-registered but step lost.", now);
       }
     }
+    // Terminate steps on other alive nodes.
+    g_job_scheduler->TerminateStepsOnOtherNodes(orphaned_steps,
+                                                request->craned_id());
   }
 
   stub->SetReady();
@@ -324,6 +325,9 @@ grpc::Status CtldForInternalServiceImpl::CranedPing(
   }
   stub->UpdateLastActiveTime();
   g_meta_container->UpdateNodeTelemetry(*request);
+  if (stub->TryMarkTerminatingReplayed()) {
+    g_job_scheduler->ReplayTerminatingStepsForNode(request->craned_id());
+  }
   response->set_ok(true);
 
   return grpc::Status::OK;
@@ -3735,21 +3739,6 @@ void CtldServer::RestoreInteractiveStep(CommonStepInCtld* step) {
     util::lock_guard guard(m_mtx_);
     m_cfored_running_jobs_[stored.cfored_name()][step->job_id].insert(
         step->StepId());
-  }
-  // Completing steps have already passed the transition that notifies crun.
-  // Re-issue the idempotent cancellation even if cfored has not registered yet.
-  if (step->Status() == crane::grpc::Completing) {
-    step->ia_meta->has_been_cancelled_on_front_end = true;
-    const auto final_status =
-        step->PendingFinalStatus().value_or(crane::grpc::JobStatus::Completed);
-    const uint32_t final_exit_code = step->PendingFinalStatus().has_value()
-                                         ? step->PendingFinalExitCode()
-                                         : 0U;
-    step->ia_meta->cb_step_cancel(
-        {step->job_id, step->StepId(), final_status, final_exit_code});
-    step->ia_meta->cb_step_completed({step->job_id, step->StepId(), false,
-                                      stored.cfored_name(), final_status,
-                                      final_exit_code});
   }
 }
 

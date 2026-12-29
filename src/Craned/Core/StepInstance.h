@@ -47,7 +47,18 @@ struct StepInstance {
   job_id_t job_id;
   step_id_t step_id;
 
-  pid_t supv_pid;
+  std::atomic<pid_t> supv_pid{0};
+  mutable std::mutex supv_watch_mtx;
+  ChildExitWatcher::WatchHandle supv_watch_handle;
+
+  void SetSupvWatchHandle(ChildExitWatcher::WatchHandle handle) {
+    std::lock_guard<std::mutex> lk(supv_watch_mtx);
+    supv_watch_handle = std::move(handle);
+  }
+  ChildExitWatcher::WatchHandle GetSupvWatchHandle() const {
+    std::lock_guard<std::mutex> lk(supv_watch_mtx);
+    return supv_watch_handle;
+  }
 
   crane::grpc::StepToD step_to_d;
   // Keep the submitted and node-authorized group lists separate. The
@@ -62,26 +73,32 @@ struct StepInstance {
   std::string
       traceparent;  // W3C traceparent from JobToD for distributed tracing
 
-  crane::ManualSpan wait_execute_span;
-
   std::atomic_bool err_before_supv_start{false};
-  // Stored when Completing is received from supervisor.
-  // Used to send the real terminal status after cleanup.
+  bool launch_in_progress{false};
+  bool terminal_cleaning{false};
+  std::optional<crane::grpc::TerminateSource> pending_terminate_source;
+  std::optional<int64_t> pending_time_limit_seconds;
+  std::optional<int64_t> pending_deadline_time;
+  // Stored when Completing is received from Daemon supervisor, or when a
+  // non-Daemon terminal status arrives while launch_in_progress is still true.
   struct PendingTerminalStatus {
     crane::grpc::JobStatus final_status;
     uint32_t exit_code;
     std::string reason;
     google::protobuf::Timestamp timestamp;
+    bool mpi_failure{false};
     bool node_launch_fault{false};
     std::string node_drain_reason;
   };
   std::optional<PendingTerminalStatus> pending_terminal_status;
+  std::optional<PendingTerminalStatus> deferred_terminal_status;
 
   // When true, status changes from this step are NOT forwarded to CraneCtld.
   // Used for invalid steps (not tracked by CraneCtld) that need local cleanup.
-  bool silent_cleanup{false};
+  std::atomic_bool silent_cleanup{false};
+  std::chrono::steady_clock::time_point silent_cleanup_started_at{};
 
-  StepStatus status{StepStatus::Invalid};
+  std::atomic<StepStatus> status{StepStatus::Invalid};
   std::shared_ptr<SupervisorStub> supervisor_stub{nullptr};
 
   // job_id/step_id/system group
@@ -98,6 +115,7 @@ struct StepInstance {
     crane::grpc::ResourceInNodeV3 resource;
     EnvMap epilog_env;
     std::unique_ptr<CgroupInterface> job_cgroup;
+    bool cpu_pool_claimed{false};
   };
   std::optional<DaemonJobCleanupCtx> daemon_job_cleanup;
 
@@ -137,15 +155,17 @@ struct StepInstance {
 
   SpawnFailureKind SpawnFailure() const noexcept { return spawn_failure_kind; }
 
+  using ForkAndWatchFn =
+      std::function<std::optional<RunPrologEpilogArgs::ForkAndWatchResult>(
+          std::function<pid_t()>)>;
+  using SignalWatchedFn =
+      std::function<bool(const ChildExitWatcher::WatchHandle&, int, bool)>;
+
   CraneErrCode SpawnSupervisor(const EnvMap& job_env_map,
-                               bool initially_suspended = false);
+                               bool initially_suspended = false,
+                               const ForkAndWatchFn& fork_and_watch_fn = {},
+                               const SignalWatchedFn& signal_watched_fn = {});
 
   void GotNewStatus(const StepStatus& new_status);
-
-  void ExecuteStepAsync();
-
-  // Not implemented yet.
-  CraneExpected<void> TerminateStep(
-      crane::grpc::TerminateSource terminate_source);
 };
 }  // namespace Craned

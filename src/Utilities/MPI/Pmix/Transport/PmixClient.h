@@ -85,10 +85,18 @@ class PmixClient {
     return true;
   }
 
+  void CancelWait() {
+    std::lock_guard lock(m_mutex_);
+    m_cancelled_ = true;
+    m_cv_.notify_all();
+  }
+
   bool WaitForEndpoints(std::chrono::seconds timeout) {
     std::unique_lock lock(m_mutex_);
-    return m_cv_.wait_for(lock, timeout,
-                          [this] { return m_peers_.empty() || m_ready_; });
+    const bool woke = m_cv_.wait_for(lock, timeout, [this] {
+      return m_cancelled_ || m_peers_.empty() || m_ready_;
+    });
+    return woke && !m_cancelled_ && (m_peers_.empty() || m_ready_);
   }
 
   // Direct modex and subgroup collectives may address any member of the step.
@@ -124,6 +132,7 @@ class PmixClient {
   std::mutex m_mutex_;
   std::condition_variable m_cv_;
   bool m_ready_{false};
+  bool m_cancelled_{false};
 };
 
 }  // namespace pmix

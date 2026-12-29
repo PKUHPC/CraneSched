@@ -168,6 +168,7 @@ __attribute__((visibility("default"))) int crane_pmix_runtime_init(
     }
     config.EnableSlurmCompatibleEnv =
         config_c->enable_slurm_compatible_env != 0;
+    config.EndpointWaitTimeoutSec = config_c->endpoint_wait_timeout_sec;
     if (config_c->on_pmi_failure) {
       auto cb = config_c->on_pmi_failure;
       void* user_data = config_c->on_pmi_failure_user_data;
@@ -212,6 +213,15 @@ __attribute__((visibility("default"))) int crane_pmix_runtime_receive_peers(
   } catch (...) {
     return 0;
   }
+}
+
+__attribute__((visibility("default"))) void
+crane_pmix_runtime_begin_termination(void* handle) {
+  try {
+    auto* holder = static_cast<PluginRuntimeHandle*>(handle);
+    if (!holder || !holder->runtime) return;
+    holder->runtime->BeginTermination();
+  } catch (...) {}
 }
 
 __attribute__((visibility("default"))) int crane_pmix_runtime_failed(

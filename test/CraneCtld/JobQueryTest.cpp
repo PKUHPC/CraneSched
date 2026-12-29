@@ -1186,6 +1186,7 @@ class CforedStreamTest : public ::testing::Test {
     step->SetStatus(crane::grpc::Configuring);
     step->SetExecutionNodes({"a", "b"});
     step->SetConfiguringNodes({"a", "b"});
+    step->SetRunningNodes({"a", "b"});
     step->SetPendingFinalStatus(crane::grpc::Invalid);
     step->MutableStepToCtld()->set_job_id(42);
     step->MutableStepToCtld()->set_type(crane::grpc::Interactive);
@@ -1213,9 +1214,9 @@ class CforedStreamTest : public ::testing::Test {
     scheduler.m_cancel_job_async_handle_ = handle;
     scheduler.m_job_status_change_async_handle_ = handle;
     if (failure_first)
-      scheduler.StepStatusChangeAsync(42, 2, "b", crane::grpc::Completing, 1,
+      scheduler.StepStatusChangeAsync(42, 2, "b", crane::grpc::Failed, 1,
                                       "rank exited before Finalize", {},
-                                      crane::grpc::Failed, true);
+                                      std::nullopt, true);
     EXPECT_EQ(scheduler.TerminateRunningStep({{42, {2}}}),
               CraneErrCode::SUCCESS);
     handle->close();
@@ -1237,8 +1238,13 @@ class CforedStreamTest : public ::testing::Test {
       EXPECT_EQ(report.step_id, step->StepId());
       EXPECT_FALSE(report.ApplyTo(*step, ctx));
     }
-    if (failure_first)
-      EXPECT_TRUE(ctx.craned_mpi_failure_steps.at("a").at(42).contains(2));
+    if (failure_first) {
+      ASSERT_TRUE(ctx.craned_terminate_steps.contains("a"));
+      EXPECT_TRUE(ctx.craned_terminate_steps.at("a")
+                      .at(crane::grpc::TERMINATE_SOURCE_USER_CANCEL)
+                      .at(42)
+                      .contains(2));
+    }
   }
 
   void PersistPartialStatus() {
@@ -1287,12 +1293,11 @@ class CforedStreamTest : public ::testing::Test {
     ++scheduler.m_job_status_change_queue_size_;
   }
 
-  void ReportAllocStepsRejected(const CranedId& craned_id,
-                                const crane::grpc::AllocStepsReply& reply,
-                                uint32_t default_exit_code,
-                                const char* default_reason,
-                                const google::protobuf::Timestamp& timestamp) {
-    g_job_scheduler->ReportAllocStepsRejected_(
+  void ReportAllocateStepRejected(
+      const CranedId& craned_id, const crane::grpc::AllocateStepReply& reply,
+      uint32_t default_exit_code, const char* default_reason,
+      const google::protobuf::Timestamp& timestamp) {
+    g_job_scheduler->ReportAllocateStepRejected_(
         craned_id, reply, default_exit_code, default_reason, timestamp);
   }
 
@@ -1328,16 +1333,14 @@ TEST_F(CforedStreamTest, MpiCancelPrecedesRemoteFenceFailure) {
   step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmi2");
   CancelRunningStep(step);
   StepStatusChangeContext ctx;
-  step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_MPI_ERR,
-                         "parent cancelled Fence", "b", {}, &ctx,
-                         crane::grpc::Failed);
-  EXPECT_TRUE(ctx.craned_mpi_failure_steps.empty());
+  step->StepStatusChange(crane::grpc::Failed, ExitCode::EC_MPI_ERR,
+                         "parent cancelled Fence", "b", {}, &ctx);
+  EXPECT_EQ(step->TerminateSource(), crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
   EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Cancelled);
   constexpr auto code = ExitCode::kTerminationSignalBase + SIGTERM;
-  step->StepStatusChange(crane::grpc::Completing, code, "", "a", {}, &ctx,
-                         crane::grpc::Cancelled);
-  EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Cancelled);
-  EXPECT_EQ(step->PendingFinalExitCode(), code);
+  step->StepStatusChange(crane::grpc::Cancelled, code, "", "a", {}, &ctx);
+  EXPECT_EQ(step->Status(), crane::grpc::Cancelled);
+  EXPECT_EQ(step->ExitCode(), code);
 }
 
 TEST_F(CforedStreamTest, MpiCancelDistinguishesUnlaunchedNodeFromCleanExit) {
@@ -1345,14 +1348,14 @@ TEST_F(CforedStreamTest, MpiCancelDistinguishesUnlaunchedNodeFromCleanExit) {
   step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmix");
   CancelRunningStep(step);
   StepStatusChangeContext ctx;
-  step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_TERMINATED,
-                         "before launch", "a", {}, &ctx,
-                         crane::grpc::Cancelled);
+  step->StepStatusChange(crane::grpc::Cancelled, ExitCode::EC_TERMINATED,
+                         "before launch", "a", {}, &ctx);
   EXPECT_EQ(step->PendingFinalExitCode(), ExitCode::EC_TERMINATED);
-  step->StepStatusChange(crane::grpc::Completing, 0, "", "b", {}, &ctx,
-                         crane::grpc::Cancelled);
+  step->StepStatusChange(crane::grpc::Cancelled, 0, "", "b", {}, &ctx);
   EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Cancelled);
   EXPECT_EQ(step->PendingFinalExitCode(), 0);
+  EXPECT_EQ(step->Status(), crane::grpc::Cancelled);
+  EXPECT_EQ(step->ExitCode(), 0);
 }
 
 TEST_F(CforedStreamTest, MpiCancelPreservesEarlierFailure) {
@@ -1360,10 +1363,11 @@ TEST_F(CforedStreamTest, MpiCancelPreservesEarlierFailure) {
   step->MutableStepToCtld()->mutable_interactive_meta()->set_mpi("pmi2");
   CancelRunningStep(step, true);
   StepStatusChangeContext ctx;
-  step->StepStatusChange(crane::grpc::Completing, 0, "", "a", {}, &ctx,
-                         crane::grpc::Cancelled);
+  step->StepStatusChange(crane::grpc::Cancelled, 0, "", "a", {}, &ctx);
   EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
   EXPECT_EQ(step->PendingFinalExitCode(), 1U);
+  EXPECT_EQ(step->Status(), crane::grpc::Failed);
+  EXPECT_EQ(step->ExitCode(), 1U);
 }
 
 TEST_F(CforedStreamTest, RestoresRendezvousBeforeMpiStepLaunch) {
@@ -1461,14 +1465,11 @@ TEST_F(CforedStreamTest, CompletionWaitsForOlderStatusWrite) {
   ASSERT_TRUE(g_embedded_db_client->Init((db_dir_ / "jobs").string()));
   crane::grpc::StepInEmbeddedDb stored;
   ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
-  EXPECT_EQ(stored.runtime_attr().pending_final_status(),
-            crane::grpc::Completed);
   CommonStepInCtld recovered;
   recovered.RecoverFromDb(*step->job, stored);
   StepStatusChangeContext ready;
-  recovered.StepStatusChange(crane::grpc::Starting, 0, "", "b", {}, &ready);
-  EXPECT_EQ(recovered.Status(), crane::grpc::Completing);
-  EXPECT_TRUE(ready.craned_step_exec_map.empty());
+  recovered.StepStatusChange(crane::grpc::Running, 0, "", "b", {}, &ready);
+  EXPECT_EQ(recovered.Status(), crane::grpc::Running);
 }
 
 TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
@@ -1717,8 +1718,7 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
   auto make_alloc_reply = [](job_id_t jid, uint32_t exit_code,
                              const std::string& reason, bool node_launch_fault,
                              const std::string& drain_reason) {
-    crane::grpc::AllocStepsReply reply;
-    (*reply.mutable_failed_job_step_ids_map())[jid].add_steps(kDaemonStepId);
+    crane::grpc::AllocateStepReply reply;
     auto* f = reply.add_step_failures();
     f->set_job_id(jid);
     f->set_step_id(kDaemonStepId);
@@ -1731,33 +1731,34 @@ TEST_F(CforedStreamTest, Step0LaunchFailureDrainsNodeBeforeRequeue) {
 
   // Non-NSS authorization rejection -> EC_PERMISSION_DENIED: fails without
   // requeue and without draining node5.
-  ReportAllocStepsRejected(
+  ReportAllocateStepRejected(
       "node5",
       make_alloc_reply(job5, ExitCode::EC_PERMISSION_DENIED,
                        "PRIMARY_GID_NOT_AUTHORIZED", false, ""),
-      ExitCode::EC_RPC_ERR, "AllocStepsRejected", now_ts);
+      ExitCode::EC_RPC_ERR, "AllocateStepRejected", now_ts);
   // Single transient NSS rejection -> EC_SPAWN_FAILED, node_launch_fault=false:
   // requeues without draining node6.
-  ReportAllocStepsRejected(
+  ReportAllocateStepRejected(
       "node6",
       make_alloc_reply(job6, ExitCode::EC_SPAWN_FAILED,
                        "user lookup NSS error: EIO", false, ""),
-      ExitCode::EC_RPC_ERR, "AllocStepsRejected", now_ts);
+      ExitCode::EC_RPC_ERR, "AllocateStepRejected", now_ts);
   // Threshold-met NSS rejection -> EC_SPAWN_FAILED, node_launch_fault=true:
   // drains node7 and requeues job7.
-  ReportAllocStepsRejected(
+  ReportAllocateStepRejected(
       "node7",
       make_alloc_reply(job7, ExitCode::EC_SPAWN_FAILED,
                        "getgrouplist failed: EIO", true,
                        "NSS lookup failed: getgrouplist failed: EIO"),
-      ExitCode::EC_RPC_ERR, "AllocStepsRejected", now_ts);
-  // Legacy craned reply without step_failures falls back to EC_RPC_ERR
+      ExitCode::EC_RPC_ERR, "AllocateStepRejected", now_ts);
+  // Reply with zero exit_code falls back to default EC_RPC_ERR
   // (requeues without draining node8).
-  crane::grpc::AllocStepsReply legacy_reply;
-  (*legacy_reply.mutable_failed_job_step_ids_map())[job8].add_steps(
-      kDaemonStepId);
-  ReportAllocStepsRejected("node8", legacy_reply, ExitCode::EC_RPC_ERR,
-                           "AllocStepsRejected", now_ts);
+  crane::grpc::AllocateStepReply fallback_reply;
+  auto* f8 = fallback_reply.add_step_failures();
+  f8->set_job_id(job8);
+  f8->set_step_id(kDaemonStepId);
+  ReportAllocateStepRejected("node8", fallback_reply, ExitCode::EC_RPC_ERR,
+                             "AllocateStepRejected", now_ts);
 
   FlushStatusChanges();
 
@@ -1814,24 +1815,27 @@ TEST_F(CforedStreamTest, CompletionRetryRequiresDurableCleanup) {
       EXPECT_TRUE(step->completion_persistence_pending);
       if (attempt == 0) {
         StepStatusChangeContext ready;
-        step->StepStatusChange(crane::grpc::Starting, 0, "", "a", {}, &ready);
-        step->StepStatusChange(crane::grpc::Starting, 0, "", "b", {}, &ready);
-        EXPECT_EQ(step->Status(), crane::grpc::Completing);
-        EXPECT_TRUE(ready.craned_step_exec_map.empty());
+        step->StepStatusChange(crane::grpc::Running, 0, "", "a", {}, &ready);
+        step->StepStatusChange(crane::grpc::Running, 0, "", "b", {}, &ready);
+        EXPECT_EQ(step->Status(), crane::grpc::Running);
         StepStatusChangeContext stopped;
         step->StepStatusChange(crane::grpc::Completing, 0, "", "a", {},
                                &stopped);
         step->StepStatusChange(crane::grpc::Completing, 0, "", "b", {},
                                &stopped);
+        EXPECT_EQ(step->Status(), crane::grpc::Completing);
       }
     } else {
-      ASSERT_TRUE(stream->Read(&reply));
-      EXPECT_EQ(reply.type(),
-                crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
-      EXPECT_FALSE(step->completion_persistence_pending);
       ASSERT_TRUE(stream->Write(barrier));
       ASSERT_TRUE(stream->Read(&reply));
       EXPECT_EQ(reply.type(), crane::grpc::StreamCtldReply::STEP_META_REPLY);
+      EXPECT_FALSE(step->completion_persistence_pending);
+      StepStatusChangeContext finished;
+      step->StepStatusChange(crane::grpc::Completed, 0, "", "a", {}, &finished);
+      step->StepStatusChange(crane::grpc::Completed, 0, "", "b", {}, &finished);
+      ASSERT_TRUE(stream->Read(&reply));
+      EXPECT_EQ(reply.type(),
+                crane::grpc::StreamCtldReply::JOB_COMPLETION_ACK_REPLY);
       connection.TryCancel();
       stream->Finish();
     }
@@ -1843,8 +1847,7 @@ TEST_F(CforedStreamTest, CompletionRetryRequiresDurableCleanup) {
   crane::grpc::StepInEmbeddedDb stored;
   ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, db_id, &stored));
   EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Completing);
-  EXPECT_EQ(stored.runtime_attr().pending_final_status(),
-            crane::grpc::Completed);
+  EXPECT_EQ(stored.runtime_attr().pending_final_status(), crane::grpc::Invalid);
 }
 
 TEST_F(CforedStreamTest, ReplaysFailedCompletionAckOnce) {
@@ -1942,15 +1945,13 @@ TEST_F(CforedStreamTest, CompletionAckCarriesRuntimeFailureAfterStepRemoval) {
   ASSERT_EQ(reply.type(),
             crane::grpc::StreamCtldReply::CFORED_REGISTRATION_ACK);
 
-  // Completing with final_status=Failed (e.g. step prepare failure) must record
-  // the failure and preserve it even if the step finishes and is removed before
-  // cfored sends JOB_COMPLETION_REQUEST.
+  // Terminal Failed (e.g. step prepare failure) must record the failure and
+  // preserve it even if the step finishes and is removed before cfored sends
+  // JOB_COMPLETION_REQUEST.
   StepStatusChangeContext completing_ctx;
-  current->StepStatusChange(crane::grpc::Completing,
-                            ExitCode::EC_FILE_NOT_FOUND, "prepare failed",
-                            "node", {}, &completing_ctx, crane::grpc::Failed);
-  EXPECT_EQ(current->PendingFinalStatus(), crane::grpc::Failed);
-  EXPECT_EQ(current->PendingFinalExitCode(), ExitCode::EC_FILE_NOT_FOUND);
+  current->StepStatusChange(crane::grpc::Completing, 0, "", "node", {},
+                            &completing_ctx);
+  EXPECT_EQ(current->Status(), crane::grpc::Completing);
 
   StepStatusChangeContext finished_ctx;
   current->StepStatusChange(crane::grpc::Failed, ExitCode::EC_FILE_NOT_FOUND,
@@ -2040,11 +2041,11 @@ TEST_P(InteractiveStepRecoveryTest, NotifiesFrontendAcrossReconnect) {
     Ctld::StepStatusChangeContext context;
     google::protobuf::Timestamp now;
     now.set_seconds(100);
-    step->StepStatusChange(crane::grpc::Completing, 0, "", "node", now,
+    step->StepStatusChange(crane::grpc::Completed, 0, "", "node", now,
                            &context);
-    EXPECT_TRUE(context.craned_step_free_map["node"][42].contains(2));
+    EXPECT_EQ(context.step_ptrs.size(), 1U);
   };
-  if (GetParam() == 1) complete();
+  if (GetParam() == 1 || GetParam() == 2) complete();
 
   grpc::ClientContext connection;
   connection.set_deadline(std::chrono::system_clock::now() +
@@ -2203,6 +2204,7 @@ class InteractiveStepCompletionTest : public ::testing::Test {
     step->SetStatus(crane::grpc::Configuring);
     step->SetExecutionNodes({"node"});
     step->SetConfiguringNodes({"node"});
+    step->SetRunningNodes({"node"});
     step->SetPendingFinalStatus(crane::grpc::Invalid);
     step->MutableStepToCtld()->set_job_id(42);
     step->MutableStepToCtld()->set_type(crane::grpc::Interactive);
@@ -2226,55 +2228,65 @@ class InteractiveStepCompletionTest : public ::testing::Test {
     };
     job->AddStep(std::move(step));
     auto& scheduler = *g_job_scheduler;
+    auto loop = uvw::loop::create();
+    scheduler.m_cancel_job_async_handle_ = loop->resource<uvw::async_handle>();
+    absl::Cleanup close_cancel = [&] {
+      scheduler.m_cancel_job_async_handle_->close();
+      loop->run();
+      scheduler.m_cancel_job_async_handle_.reset();
+    };
     InstallJob(std::move(job));
     ASSERT_EQ(scheduler.TerminatePendingOrRunningIaStep(42, 2),
               CraneErrCode::SUCCESS);
     EXPECT_FALSE(acknowledged);
-    EXPECT_EQ(current->PendingFinalStatus(), cancelled_on_frontend
-                                                 ? crane::grpc::Cancelled
-                                                 : crane::grpc::Completed);
+    if (cancelled_on_frontend) {
+      EXPECT_EQ(current->PendingFinalStatus(), crane::grpc::Cancelled);
+      EXPECT_EQ(current->TerminateSource(),
+                crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+    } else {
+      EXPECT_FALSE(current->PendingFinalStatus().has_value());
+      EXPECT_EQ(current->TerminateSource(),
+                crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION);
+    }
     // A duplicate request must preserve the first completion result.
     ASSERT_EQ(scheduler.TerminatePendingOrRunningIaStep(42, 2),
               CraneErrCode::SUCCESS);
-    EXPECT_EQ(current->PendingFinalStatus(), cancelled_on_frontend
-                                                 ? crane::grpc::Cancelled
-                                                 : crane::grpc::Completed);
+    if (cancelled_on_frontend) {
+      EXPECT_EQ(current->PendingFinalStatus(), crane::grpc::Cancelled);
+      EXPECT_EQ(current->TerminateSource(),
+                crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+      crane::grpc::StepInEmbeddedDb persisted;
+      ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(
+          0, current->StepDbId(), &persisted));
+      EXPECT_EQ(persisted.runtime_attr().pending_final_status(),
+                crane::grpc::Cancelled);
+      CommonStepInCtld recovered;
+      recovered.RecoverFromDb(*current->job, persisted);
+      EXPECT_EQ(recovered.PendingFinalStatus(), crane::grpc::Cancelled);
+      EXPECT_EQ(recovered.TerminateSource(),
+                crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+    } else {
+      EXPECT_FALSE(current->PendingFinalStatus().has_value());
+      EXPECT_EQ(current->TerminateSource(),
+                crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION);
+    }
 
-    // Reopen the real store before readiness, then reconstruct from only
-    // persisted fields. Completion intent must still prevent execution.
-    g_embedded_db_client.reset();
-    OpenDatabase();
-    crane::grpc::StepInEmbeddedDb persisted;
-    ASSERT_TRUE(g_embedded_db_client->FetchStepDataInDb(0, current->StepDbId(),
-                                                        &persisted));
-    EXPECT_EQ(persisted.runtime_attr().pending_final_status(),
-              cancelled_on_frontend ? crane::grpc::Cancelled
-                                    : crane::grpc::Completed);
-    CommonStepInCtld recovered;
-    recovered.RecoverFromDb(*scheduler.m_running_job_map_.at(42), persisted);
     google::protobuf::Timestamp now;
     now.set_seconds(100);
-    StepStatusChangeContext recovered_ready;
-    recovered.StepStatusChange(crane::grpc::Starting, 0, "", "node", now,
-                               &recovered_ready);
-    EXPECT_EQ(recovered.Status(), crane::grpc::Completing);
-    EXPECT_TRUE(recovered_ready.craned_step_exec_map.empty());
-    EXPECT_TRUE(recovered_ready.craned_cancel_steps["node"][42].contains(2));
-
     StepStatusChangeContext ready;
-    current->StepStatusChange(crane::grpc::Starting, 0, "", "node", now,
-                              &ready);
-    EXPECT_EQ(current->Status(), crane::grpc::Completing);
-    EXPECT_TRUE(ready.craned_step_exec_map.empty());
-    EXPECT_TRUE(ready.craned_cancel_steps["node"][42].contains(2));
+    current->StepStatusChange(crane::grpc::Running, 0, "", "node", now, &ready);
+    EXPECT_EQ(current->Status(), crane::grpc::Running);
     StepStatusChangeContext completing;
     current->StepStatusChange(crane::grpc::Completing, 0, "", "node", now,
                               &completing);
-    EXPECT_TRUE(acknowledged);
-    EXPECT_TRUE(completing.craned_step_free_map["node"][42].contains(2));
+    EXPECT_EQ(current->Status(), crane::grpc::Completing);
+    EXPECT_FALSE(acknowledged);
     StepStatusChangeContext finished;
-    current->StepStatusChange(crane::grpc::Cancelled, ExitCode::EC_TERMINATED,
-                              "", "node", now, &finished);
+    current->StepStatusChange(
+        cancelled_on_frontend ? crane::grpc::Cancelled : crane::grpc::Completed,
+        cancelled_on_frontend ? ExitCode::EC_TERMINATED : 0U, "", "node", now,
+        &finished);
+    EXPECT_TRUE(acknowledged);
     EXPECT_EQ(current->Status(), cancelled_on_frontend
                                      ? crane::grpc::Cancelled
                                      : crane::grpc::Completed);
@@ -2300,6 +2312,7 @@ class InteractiveStepCompletionTest : public ::testing::Test {
     step->type = crane::grpc::Interactive;
     step->SetStepId(2);
     step->SetExecutionNodes({"node"});
+    step->SetRunningNodes({"node"});
     step->SetStatus(crane::grpc::Running);
     step->ia_meta.emplace();
     job->AddStep(std::move(step));
@@ -2462,9 +2475,20 @@ TEST_F(InteractiveStepCompletionTest,
 
   StepStatusChangeContext ready;
   job.DaemonStep()->StepStatusChange(Running, 0, "", "node", {}, &ready);
-  ASSERT_EQ(ready.pending_append_steps_jobs, (std::vector<JobInCtld*>{&job}));
+  ASSERT_EQ(ready.jobs_needing_primary_step,
+            std::vector<job_id_t>{job.JobId()});
+  {
+    auto staged = std::make_unique<CommonStepInCtld>();
+    staged->InitPrimaryStepFromJob(job);
+    staged->SetStepId(kPrimaryStepId);
+    ASSERT_TRUE(g_embedded_db_client->AppendSteps({staged.get()}));
+    job.SetPrimaryStep(std::move(staged));
+    for (const auto& node_id : job.PrimaryStep()->ExecutionNodes()) {
+      ready.craned_step_alloc_map[node_id].emplace_back(
+          job.PrimaryStep()->GetStepToD(node_id));
+    }
+  }
   ASSERT_NE(job.PrimaryStep(), nullptr);
-  ASSERT_TRUE(g_embedded_db_client->AppendSteps({job.PrimaryStep()}));
   ASSERT_EQ(ready.craned_step_alloc_map.at("node").size(), 1U);
   const auto& primary_rpc = ready.craned_step_alloc_map.at("node").front();
   EXPECT_EQ(primary_rpc.step_type(), PRIMARY);

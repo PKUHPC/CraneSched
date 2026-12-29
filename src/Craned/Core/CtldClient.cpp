@@ -187,7 +187,7 @@ void CtldClientStateMachine::StopRegistration() {
 
   // Wait only for in-flight registration RPCs here. StopRegistration() runs
   // inside JobManager::EvSigintCb_() on JobMgrLoopThr, whereas CfgCleanupThr
-  // may be waiting on JobManager FreeSteps/FreeInvalidJobs futures; waiting
+  // may be waiting on JobManager TerminateStep/FreeInvalidJobs futures; waiting
   // for CfgCleanupThr happens in WaitForConfigCleanups() after JobManager's
   // event loop exits and resolves any remaining cleanup futures.
   { absl::WriterMutexLock lock(&m_registration_rpc_mtx_); }
@@ -703,32 +703,34 @@ void CtldClient::Init() {
         }
         auto ctld_job_ids = ctld_job_steps_id_map | std::views::keys;
 
-        // std::map keys are ordered, so we can use set difference.
-        std::map exact_job_steps = g_job_mgr->GetAllocatedJobSteps();
+        // Keep live allocated steps and queued outbound status changes
+        // strictly separate so queued terminal reports never misclassify
+        // finished jobs as invalid_jobs or clobber live step states.
+        const std::map allocated_steps = g_job_mgr->GetAllocatedJobSteps();
+        const auto queued_changes = g_ctld_client->GetAllStepStatusChange();
 
-        for (auto status_change_steps = g_ctld_client->GetAllStepStatusChange();
-             auto& [job_id, step_status_map] : status_change_steps) {
-          for (auto& [step_id, status] : step_status_map) {
-            exact_job_steps[job_id][step_id] = status;
-          }
+        std::set<job_id_t> known_craned_job_ids;
+        for (const auto& [job_id, _] : allocated_steps) {
+          known_craned_job_ids.insert(job_id);
         }
-        auto craned_job_ids = exact_job_steps | std::views::keys;
+        for (const auto& [job_id, _] : queued_changes) {
+          known_craned_job_ids.insert(job_id);
+        }
+        auto allocated_job_ids = allocated_steps | std::views::keys;
+
         std::set<job_id_t> lost_jobs{};
         std::set<job_id_t> invalid_jobs{};
-        std::set<job_id_t> valid_jobs{};
 
-        std::ranges::set_difference(ctld_job_ids, craned_job_ids,
+        std::ranges::set_difference(ctld_job_ids, known_craned_job_ids,
                                     std::inserter(lost_jobs, lost_jobs.end()));
         std::ranges::set_difference(
-            craned_job_ids, ctld_job_ids,
+            allocated_job_ids, ctld_job_ids,
             std::inserter(invalid_jobs, invalid_jobs.end()));
-        std::ranges::set_intersection(
-            ctld_job_ids, craned_job_ids,
-            std::inserter(valid_jobs, valid_jobs.end()));
 
         std::unordered_map<job_id_t, std::set<step_id_t>> lost_steps{};
         std::unordered_map<job_id_t, std::set<step_id_t>> invalid_steps{};
-        std::unordered_map<job_id_t, std::set<step_id_t>> valid_job_steps{};
+        std::unordered_map<job_id_t, std::set<step_id_t>>
+            valid_allocated_steps{};
 
         // For lost jobs, all steps are lost
         for (auto job_id : lost_jobs) {
@@ -737,58 +739,50 @@ void CtldClient::Init() {
             lost_steps[job_id].insert(step_id);
         }
 
-        // For valid jobs, do step-level comparison
-        for (auto job_id : valid_jobs) {
-          const auto& ctld_steps =
-              ctld_job_steps_id_map.at(job_id) | std::views::keys;
-          const auto& craned_steps =
-              exact_job_steps.at(job_id) | std::views::keys;
-          std::ranges::set_difference(
-              ctld_steps, craned_steps,
-              std::inserter(lost_steps[job_id], lost_steps[job_id].end()));
-          std::ranges::set_difference(
-              craned_steps, ctld_steps,
-              std::inserter(invalid_steps[job_id],
-                            invalid_steps[job_id].end()));
-          std::ranges::set_intersection(
-              ctld_steps, craned_steps,
-              std::inserter(valid_job_steps[job_id],
-                            valid_job_steps[job_id].end()));
+        // For jobs tracked by Ctld and known on Craned, do step-level diff.
+        for (const auto& [job_id, ctld_step_map] : ctld_job_steps_id_map) {
+          if (lost_jobs.contains(job_id)) continue;
+
+          std::set<step_id_t> known_step_ids;
+          auto alloc_it = allocated_steps.find(job_id);
+          if (alloc_it != allocated_steps.end()) {
+            for (const auto& [step_id, _] : alloc_it->second) {
+              known_step_ids.insert(step_id);
+              if (ctld_step_map.contains(step_id)) {
+                valid_allocated_steps[job_id].insert(step_id);
+              } else {
+                invalid_steps[job_id].insert(step_id);
+              }
+            }
+          }
+          if (auto q_it = queued_changes.find(job_id);
+              q_it != queued_changes.end()) {
+            for (const auto& [step_id, _] : q_it->second) {
+              known_step_ids.insert(step_id);
+            }
+          }
+          for (const auto& [step_id, _] : ctld_step_map) {
+            if (!known_step_ids.contains(step_id)) {
+              lost_steps[job_id].insert(step_id);
+            }
+          }
         }
-        std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
-            completing_steps{};
         std::unordered_map<job_id_t, std::unordered_map<step_id_t, StepStatus>>
             steps_to_sync{};
 
-        // Define status priority for intelligent merging
-        // Ctld valid status:
-        //   - Completing
-        //   - Running
-        //   - Starting
-        //   - Configuring
-        // Craned valid status:
-        //   - Finished states (see IsFinishedStepStatus())
-        //   - Completing (All steps finished on CommonStep / Asked to exit on
-        //     DaemonStep, during Epilog)
-        //   - Running
-        //   - Starting (Only for CommonStep)
-        //   - Configuring
         auto GetStatusPriority = [](StepStatus status) -> int {
           if (IsFinishedStepStatus(status))
             return 100;  // Terminal states - highest priority
 
           switch (status) {
           case StepStatus::Completing:
-            return 90;  // Almost terminal
+            return 90;  // Teardown telemetry
 
           case StepStatus::Running:
             return 50;  // Active execution
 
-          case StepStatus::Starting:
-            return 30;  // Configuration completed
-
           case StepStatus::Configuring:
-            return 20;  // Being starting
+            return 20;  // Starting up
 
           case StepStatus::Pending:
             return 10;  // Lowest priority
@@ -798,52 +792,21 @@ void CtldClient::Init() {
           }
         };
 
-        // Intelligent status synchronization for valid steps
-        for (const auto& [job_id, steps] : valid_job_steps) {
+        // Intelligent status synchronization for live steps in ctld ∩ allocated
+        for (const auto& [job_id, steps] : valid_allocated_steps) {
           for (const auto& step_id : steps) {
             auto ctld_status =
                 arg.req.job_steps().at(job_id).step_status().at(step_id);
-            auto craned_status = exact_job_steps.at(job_id).at(step_id);
+            auto craned_status = allocated_steps.at(job_id).at(step_id);
             CRANE_TRACE("[Step #{}.{}] Ctld status: {}, Craned status: {}.",
                         job_id, step_id, ctld_status, craned_status);
 
             if (ctld_status == StepStatus::Completing) {
-              if (craned_status == StepStatus::Running) {
-                if (step_id == kDaemonStepId) {
-                  CRANE_INFO(
-                      "[Step #{}.{}] Ctld is Completing while daemon is still "
-                      "Running. Replay daemon cleanup.",
-                      job_id, step_id);
-                  completing_steps[job_id].insert(step_id);
-                  continue;
-                }
-
-                // Non-daemon steps may still have live user processes. Let
-                // Ctld continue through the terminate path before cleanup.
-                CRANE_INFO(
-                    "[Step #{}.{}] Ctld is Completing while Craned is still "
-                    "Running. Skip FreeSteps replay and let Ctld drive the "
-                    "terminate path.",
-                    job_id, step_id);
-                continue;
-              }
-
-              CRANE_TRACE(
-                  "[Step #{}.{}] Ctld is completing, replay local cleanup.",
-                  job_id, step_id);
-              completing_steps[job_id].insert(step_id);
-              continue;
-            }
-
-            if (ctld_status == StepStatus::Running &&
-                craned_status == StepStatus::Starting) {
-              CRANE_WARN(
-                  "[Step #{}.{}] Ctld is Running but Craned is still "
-                  "Starting. Starting recovery is unsupported; report lost "
-                  "step and clean up local residue.",
-                  job_id, step_id);
-              invalid_steps[job_id].insert(step_id);
-              lost_steps[job_id].insert(step_id);
+              CRANE_INFO(
+                  "[Step #{}.{}] Ctld is Completing (craned status {}); "
+                  "letting Ctld replay authoritative TerminateStep or "
+                  "supervisor drive completion.",
+                  job_id, step_id, craned_status);
               continue;
             }
 
@@ -855,20 +818,23 @@ void CtldClient::Init() {
             int craned_priority = GetStatusPriority(craned_status);
 
             if (craned_priority > ctld_priority) {
-              // Craned has more advanced state
-              CRANE_INFO(
-                  "[Step #{}.{}] Craned has more advanced status {} (Ctld has "
-                  "{}), sent a statuschange to kick ctld step status machine",
-                  job_id, step_id, craned_status, ctld_status);
-              steps_to_sync[job_id][step_id] = craned_status;
-            } else if (craned_status == StepStatus::Starting) {
-              CRANE_WARN(
-                  "[Step #{}.{}] is Starting while Ctld has {}. Starting "
-                  "recovery is unsupported; report lost step and clean up "
-                  "locally.",
-                  job_id, step_id, ctld_status);
-              invalid_steps[job_id].insert(step_id);
-              lost_steps[job_id].insert(step_id);
+              bool already_queued = false;
+              if (auto q_job = queued_changes.find(job_id);
+                  q_job != queued_changes.end()) {
+                if (auto q_step = q_job->second.find(step_id);
+                    q_step != q_job->second.end() &&
+                    GetStatusPriority(q_step->second) >= craned_priority) {
+                  already_queued = true;
+                }
+              }
+              if (!already_queued) {
+                CRANE_INFO(
+                    "[Step #{}.{}] Craned has more advanced status {} (Ctld "
+                    "has {}), sending a statuschange to kick ctld step state "
+                    "machine.",
+                    job_id, step_id, craned_status, ctld_status);
+                steps_to_sync[job_id][step_id] = craned_status;
+              }
             } else {
               CRANE_WARN(
                   "[Step #{}.{}] Status mismatch: Ctld has {}, Craned has {}. "
@@ -888,8 +854,6 @@ void CtldClient::Init() {
                                    lost_steps = std::move(lost_steps),
                                    invalid_steps = std::move(invalid_steps),
                                    invalid_jobs = std::move(invalid_jobs),
-                                   completing_steps =
-                                       std::move(completing_steps),
                                    steps_to_sync =
                                        std::move(steps_to_sync)]() mutable {
           util::SetCurrentThreadName("CfgCleanupThr");
@@ -938,12 +902,18 @@ void CtldClient::Init() {
 
             CraneErrCode result = CraneErrCode::SUCCESS;
             if (!non_daemon_steps.empty()) {
-              result = JobManager::WaitStepCleanupFutures(
-                  g_job_mgr->FreeSteps(std::move(non_daemon_steps)));
+              result =
+                  JobManager::WaitStepCleanupFutures(g_job_mgr->TerminateStep(
+                      std::move(non_daemon_steps),
+                      crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION,
+                      /*silent=*/true));
             }
             if (result == CraneErrCode::SUCCESS && !daemon_steps.empty()) {
-              result = JobManager::WaitStepCleanupFutures(
-                  g_job_mgr->FreeSteps(std::move(daemon_steps)));
+              result =
+                  JobManager::WaitStepCleanupFutures(g_job_mgr->TerminateStep(
+                      std::move(daemon_steps),
+                      crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION,
+                      /*silent=*/true));
             }
             return result;
           };
@@ -1003,11 +973,6 @@ void CtldClient::Init() {
             }
           }
 
-          if (!completing_steps.empty()) {
-            CRANE_INFO("Terminating completing steps: [{}].",
-                       util::JobStepsToString(completing_steps));
-            g_job_mgr->FreeSteps(std::move(completing_steps));
-          }
           g_ctld_client_sm->EvConfigurationDone(token, session_id, lost_jobs,
                                                 lost_steps);
         };

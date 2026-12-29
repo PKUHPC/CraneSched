@@ -25,16 +25,6 @@
 
 namespace Craned {
 
-struct ExecuteStepRpcResult {
-  CraneErrCode code{CraneErrCode::SUCCESS};
-  grpc::StatusCode grpc_status{grpc::StatusCode::OK};
-  std::string error_message;
-
-  [[nodiscard]] bool Ok() const {
-    return code == CraneErrCode::SUCCESS && grpc_status == grpc::StatusCode::OK;
-  }
-};
-
 class SupervisorStub {
  public:
   SupervisorStub(job_id_t job_id, step_id_t step_id);
@@ -60,8 +50,6 @@ class SupervisorStub {
     StepStatus status{StepStatus::Invalid};
   };
 
-  CraneErrCode ExecuteStep();
-  ExecuteStepRpcResult ExecuteStepWithStatus();
   CraneExpected<EnvMap> QueryStepEnv();
   CraneExpected<DetailedStatus> CheckStatus();
 

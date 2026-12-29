@@ -149,12 +149,6 @@ message SupervisorReady {
   bool ok = 1;
 }
 
-message StepExecutionRequest {}
-
-message StepExecutionReply {
-  ErrCode code = 1;
-}
-
 message QueryStepEnvRequest {}
 
 message QueryStepEnvReply {
@@ -217,7 +211,6 @@ message SetStepSuspendedReply {
 }
 
 service Supervisor {
-  rpc ExecuteStep(StepExecutionRequest) returns (StepExecutionReply);
   rpc QueryEnvMap(QueryStepEnvRequest) returns (QueryStepEnvReply);
   rpc CheckStatus(CheckStatusRequest) returns (CheckStatusReply);
   rpc ChangeStepTimeConstraint(ChangeStepTimeConstraintRequest) returns (ChangeStepTimeConstraintReply);

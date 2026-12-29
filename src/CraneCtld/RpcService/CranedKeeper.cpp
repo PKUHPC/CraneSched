@@ -117,16 +117,16 @@ CraneErrCode CranedStub::UpdateTraceConfig(
   return CraneErrCode::SUCCESS;
 }
 
-CraneErrCode CranedStub::TerminateSteps(
+CraneErrCode CranedStub::TerminateStep(
     const std::unordered_map<job_id_t, std::set<step_id_t>> &steps,
     crane::grpc::TerminateSource terminate_source) {
-  using crane::grpc::TerminateStepsReply;
-  using crane::grpc::TerminateStepsRequest;
+  using crane::grpc::TerminateStepReply;
+  using crane::grpc::TerminateStepRequest;
 
   ClientContext context;
   Status status;
-  TerminateStepsRequest request;
-  TerminateStepsReply reply;
+  TerminateStepRequest request;
+  TerminateStepReply reply;
   context.set_deadline(std::chrono::system_clock::now() +
                        std::chrono::seconds(kCtldRpcTimeoutSeconds));
 
@@ -137,11 +137,10 @@ CraneErrCode CranedStub::TerminateSteps(
                                                  step_ids.end());
   }
   request.set_terminate_source(terminate_source);
-  status = m_stub_->TerminateSteps(&context, request, &reply);
+  status = m_stub_->TerminateStep(&context, request, &reply);
   if (!status.ok()) {
-    CRANE_DEBUG(
-        "TerminateRunningJob RPC for Node {} returned with status not ok: {}",
-        m_craned_id_, status.error_message());
+    CRANE_DEBUG("TerminateStep RPC for Node {} returned with status not ok: {}",
+                m_craned_id_, status.error_message());
     HandleGrpcErrorCode_(status.error_code());
     return CraneErrCode::ERR_RPC_FAILURE;
   }
@@ -254,94 +253,30 @@ CraneErrCode CranedStub::FreeJobs(const std::vector<job_id_t> &jobs) {
   return CraneErrCode::SUCCESS;
 }
 
-CraneExpected<crane::grpc::AllocStepsReply> CranedStub::AllocSteps(
-    const std::vector<crane::grpc::StepToD> &steps) {
-  using crane::grpc::AllocStepsReply;
-  using crane::grpc::AllocStepsRequest;
-  AllocStepsRequest request;
-  AllocStepsReply reply;
+CraneExpected<crane::grpc::AllocateStepReply> CranedStub::AllocateStep(
+    const std::vector<crane::grpc::StepToD> &steps,
+    const std::unordered_map<job_id_t, std::string> &traceparents) {
+  using crane::grpc::AllocateStepReply;
+  using crane::grpc::AllocateStepRequest;
+  AllocateStepRequest request;
+  AllocateStepReply reply;
   ClientContext context;
   context.set_deadline(std::chrono::system_clock::now() +
                        std::chrono::seconds(kCtldRpcTimeoutSeconds));
-  for (auto &step : steps) *request.add_steps() = step;
-  Status status = m_stub_->AllocSteps(&context, request, &reply);
+  for (const auto &step : steps) *request.add_steps() = step;
+  auto &tp_map = *request.mutable_job_traceparents();
+  for (const auto &[job_id, tp] : traceparents) {
+    tp_map[job_id] = tp;
+  }
+  Status status = m_stub_->AllocateStep(&context, request, &reply);
   if (!status.ok()) {
-    CRANE_DEBUG("AllocSteps RPC for Node {} returned with status not ok: {}",
+    CRANE_DEBUG("AllocateStep RPC for Node {} returned with status not ok: {}",
                 m_craned_id_, status.error_message());
     HandleGrpcErrorCode_(status.error_code());
     return std::unexpected(CraneErrCode::ERR_RPC_FAILURE);
   }
   UpdateLastActiveTime();
   return reply;
-}
-
-CraneExpected<std::unordered_map<job_id_t, std::set<step_id_t>>>
-CranedStub::ExecuteSteps(
-    const std::unordered_map<job_id_t, std::set<step_id_t>> &steps,
-    const std::unordered_map<job_id_t, std::string> &traceparents) {
-  using crane::grpc::ExecuteStepsReply;
-  using crane::grpc::ExecuteStepsRequest;
-  ExecuteStepsRequest request;
-  ExecuteStepsReply reply;
-  ClientContext context;
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCtldRpcTimeoutSeconds));
-
-  auto &job_step_map = *request.mutable_job_step_ids_map();
-
-  for (const auto &[job_id, step_ids] : steps) {
-    job_step_map[job_id].mutable_steps()->Assign(step_ids.begin(),
-                                                 step_ids.end());
-  }
-
-  // Pass traceparents for cross-process trace correlation
-  auto &tp_map = *request.mutable_job_traceparents();
-  for (const auto &[job_id, tp] : traceparents) {
-    tp_map[job_id] = tp;
-  }
-
-  auto status = m_stub_->ExecuteSteps(&context, request, &reply);
-  if (!status.ok()) {
-    CRANE_DEBUG("ExecuteSteps RPC for Node {} returned with status not ok: {}",
-                m_craned_id_, status.error_message());
-    HandleGrpcErrorCode_(status.error_code());
-    return std::unexpected{CraneErrCode::ERR_RPC_FAILURE};
-  }
-  if (reply.failed_job_step_ids_map().empty()) {
-    return {};
-  }
-  std::unordered_map<job_id_t, std::set<step_id_t>> failed_job_step_ids_map;
-  for (const auto &[job_id, step_ids] : reply.failed_job_step_ids_map()) {
-    failed_job_step_ids_map[job_id].insert(step_ids.steps().begin(),
-                                           step_ids.steps().end());
-  }
-  return failed_job_step_ids_map;
-}
-
-CraneErrCode CranedStub::FreeSteps(
-    const std::unordered_map<job_id_t, std::set<step_id_t>> &steps) {
-  using crane::grpc::FreeStepsReply;
-  using crane::grpc::FreeStepsRequest;
-  FreeStepsRequest request;
-  FreeStepsReply reply;
-  ClientContext context;
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCtldRpcTimeoutSeconds));
-  auto &job_step_map = *request.mutable_job_step_ids_map();
-
-  for (const auto &[job_id, step_ids] : steps) {
-    job_step_map[job_id].mutable_steps()->Assign(step_ids.begin(),
-                                                 step_ids.end());
-  }
-
-  Status status = m_stub_->FreeSteps(&context, request, &reply);
-  if (!status.ok()) {
-    CRANE_DEBUG("FreeSteps RPC for Node {} returned with status not ok: {}",
-                m_craned_id_, status.error_message());
-    HandleGrpcErrorCode_(status.error_code());
-    return CraneErrCode::ERR_RPC_FAILURE;
-  }
-  return CraneErrCode::SUCCESS;
 }
 
 CraneErrCode CranedStub::ChangeJobTimeConstraint(
