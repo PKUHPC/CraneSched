@@ -342,84 +342,31 @@ TEST(CgroupV2FsBackendTest, ProbeFailsWhenPidsUnavailable) {
   }
 }
 
-TEST(CgroupPidsPolicyTest, ComputesScaledClampedAndDisabledLimits) {
-  using Craned::Common::CgroupPidsPolicy;
+TEST(CgroupPidsMaxTest, ComputesScaledClampedAndDisabledLimits) {
   using Craned::Common::ComputeCgroupPidsMax;
 
-  // Default policy: 1024 per CPU, floor 512, no upper cap.
-  const CgroupPidsPolicy defaults{};
-  EXPECT_EQ(ComputeCgroupPidsMax(0.02, defaults), 512U);
-  EXPECT_EQ(ComputeCgroupPidsMax(0.5, defaults), 512U);
-  EXPECT_EQ(ComputeCgroupPidsMax(1.0, defaults), 1024U);
-  EXPECT_EQ(ComputeCgroupPidsMax(2.0, defaults), 2048U);
-  EXPECT_EQ(ComputeCgroupPidsMax(1.5, defaults), 1536U);
-  EXPECT_EQ(ComputeCgroupPidsMax(0.0, defaults), 512U);
+  // Default per-CPU scaling (1024) with internal floor (kCgMinPidsMax = 512).
+  EXPECT_EQ(ComputeCgroupPidsMax(0.02, 1024), 512U);
+  EXPECT_EQ(ComputeCgroupPidsMax(0.5, 1024), 512U);
+  EXPECT_EQ(ComputeCgroupPidsMax(1.0, 1024), 1024U);
+  EXPECT_EQ(ComputeCgroupPidsMax(1.5, 1024), 1536U);
+  EXPECT_EQ(ComputeCgroupPidsMax(2.0, 1024), 2048U);
+  EXPECT_EQ(ComputeCgroupPidsMax(0.0, 1024), 512U);
+  EXPECT_EQ(ComputeCgroupPidsMax(-1.0, 1024), 512U);
 
-  // Scaled with upper cap.
-  const CgroupPidsPolicy capped{
-      .constrain_pids = true,
-      .pids_max_per_cpu = 1024,
-      .min_pids_max = 512,
-      .max_pids_max = 4096,
-  };
-  EXPECT_EQ(ComputeCgroupPidsMax(1.0, capped), 1024U);
-  EXPECT_EQ(ComputeCgroupPidsMax(8.0, capped), 4096U);
+  // Custom per-CPU values above and below the internal floor.
+  EXPECT_EQ(ComputeCgroupPidsMax(1.0, 600), 600U);
+  EXPECT_EQ(ComputeCgroupPidsMax(2.0, 600), 1200U);
+  EXPECT_EQ(ComputeCgroupPidsMax(1.0, 100), 512U);
 
-  // Fixed limit (per_cpu = 0) via MinPidsMax or MaxPidsMax.
-  const CgroupPidsPolicy fixed{
-      .constrain_pids = true,
-      .pids_max_per_cpu = 0,
-      .min_pids_max = 256,
-      .max_pids_max = 0,
-  };
-  EXPECT_EQ(ComputeCgroupPidsMax(4.0, fixed), 256U);
-  const CgroupPidsPolicy fixed_max{
-      .constrain_pids = true,
-      .pids_max_per_cpu = 0,
-      .min_pids_max = 0,
-      .max_pids_max = 256,
-  };
-  EXPECT_EQ(ComputeCgroupPidsMax(4.0, fixed_max), 256U);
+  // 0 disables pids.max limiting (unconstrained).
+  EXPECT_FALSE(ComputeCgroupPidsMax(1.0, 0).has_value());
+  EXPECT_FALSE(ComputeCgroupPidsMax(64.0, 0).has_value());
 
-  // Scaled without floor.
-  const CgroupPidsPolicy no_floor{
-      .constrain_pids = true,
-      .pids_max_per_cpu = 64,
-      .min_pids_max = 0,
-      .max_pids_max = 0,
-  };
-  EXPECT_EQ(ComputeCgroupPidsMax(1.0, no_floor), 64U);
-  EXPECT_EQ(ComputeCgroupPidsMax(2.0, no_floor), 128U);
-  EXPECT_FALSE(ComputeCgroupPidsMax(0.0, no_floor).has_value());
-
-  // Disabled policy yields std::nullopt. ParseCranedConfig rejects
-  // constrain_pids=true with all three limits equal to 0, while
-  // ComputeCgroupPidsMax defensively returns std::nullopt for direct callers.
-  const CgroupPidsPolicy disabled{.constrain_pids = false};
-  EXPECT_FALSE(ComputeCgroupPidsMax(4.0, disabled).has_value());
-  const CgroupPidsPolicy all_zero{
-      .constrain_pids = true,
-      .pids_max_per_cpu = 0,
-      .min_pids_max = 0,
-      .max_pids_max = 0,
-  };
-  EXPECT_FALSE(ComputeCgroupPidsMax(4.0, all_zero).has_value());
-
-  // Large scaled or minimum values clamp to Linux 64-bit PID_MAX_LIMIT.
-  const CgroupPidsPolicy huge{
-      .constrain_pids = true,
-      .pids_max_per_cpu = 100000,
-      .min_pids_max = 512,
-      .max_pids_max = 0,
-  };
-  EXPECT_EQ(ComputeCgroupPidsMax(64.0, huge), 4194304U);
-  const CgroupPidsPolicy huge_min{
-      .constrain_pids = true,
-      .pids_max_per_cpu = 0,
-      .min_pids_max = 5000000,
-      .max_pids_max = 0,
-  };
-  EXPECT_EQ(ComputeCgroupPidsMax(1.0, huge_min), 4194304U);
+  // Large scaled values clamp directly to Linux 64-bit PID_MAX_LIMIT (2^22).
+  EXPECT_EQ(ComputeCgroupPidsMax(64.0, 100000), 4194304U);
+  EXPECT_EQ(ComputeCgroupPidsMax(1e300, std::numeric_limits<uint64_t>::max()),
+            4194304U);
 }
 
 }  // namespace

@@ -74,96 +74,30 @@ TEST_F(CranedCompletionConfigTest, RejectsInvalidKillWaitWithFieldName) {
   }
 }
 
-TEST_F(CranedCompletionConfigTest, PidsPolicyDefaultsAndAcceptsValidConfigs) {
+TEST_F(CranedCompletionConfigTest, PidsMaxPerCpuDefaultsAndAcceptsValidValues) {
   ParseCranedConfig(YAML::Load("{}"));
-  EXPECT_TRUE(g_config.CranedConf.ConstrainPids);
   EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 1024U);
-  EXPECT_EQ(g_config.CranedConf.MinPidsMax, 512U);
-  EXPECT_EQ(g_config.CranedConf.MaxPidsMax, 0U);
 
-  ParseCranedConfig(
-      YAML::Load("Craned: {ConstrainPids: false, PidsMaxPerCpu: 256, "
-                 "MinPidsMax: 128, MaxPidsMax: 2048}"));
-  EXPECT_FALSE(g_config.CranedConf.ConstrainPids);
-  EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 256U);
-  EXPECT_EQ(g_config.CranedConf.MinPidsMax, 128U);
-  EXPECT_EQ(g_config.CranedConf.MaxPidsMax, 2048U);
-
-  ParseCranedConfig(
-      YAML::Load("Craned: {PidsMaxPerCpu: 0, MinPidsMax: 64, MaxPidsMax: 64}"));
-  EXPECT_TRUE(g_config.CranedConf.ConstrainPids);
-  EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 0U);
-  EXPECT_EQ(g_config.CranedConf.MinPidsMax, 64U);
-  EXPECT_EQ(g_config.CranedConf.MaxPidsMax, 64U);
-
-  ParseCranedConfig(
-      YAML::Load("Craned: {PidsMaxPerCpu: 0, MinPidsMax: 0, MaxPidsMax: 256}"));
-  EXPECT_TRUE(g_config.CranedConf.ConstrainPids);
-  EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 0U);
-  EXPECT_EQ(g_config.CranedConf.MinPidsMax, 0U);
-  EXPECT_EQ(g_config.CranedConf.MaxPidsMax, 256U);
-
-  ParseCranedConfig(YAML::Load(
-      "Craned: {ConstrainPids: false, PidsMaxPerCpu: 0, MinPidsMax: 0, "
-      "MaxPidsMax: 0}"));
-  EXPECT_FALSE(g_config.CranedConf.ConstrainPids);
-  EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 0U);
-  EXPECT_EQ(g_config.CranedConf.MinPidsMax, 0U);
-  EXPECT_EQ(g_config.CranedConf.MaxPidsMax, 0U);
+  for (uint64_t value : {0U, 600U, 2048U, 4194304U}) {
+    ParseCranedConfig(
+        YAML::Load("Craned: {PidsMaxPerCpu: " + std::to_string(value) + "}"));
+    EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, value);
+  }
 }
 
-TEST_F(CranedCompletionConfigTest, RejectsInvalidPidsPolicyWithFieldName) {
+TEST_F(CranedCompletionConfigTest, RejectsInvalidPidsMaxPerCpuWithFieldName) {
   for (const char* value :
-       {"invalid", "123", "[true]", "null", "\"\"", "{a: 1}"}) {
+       {"-1", "1.5", "invalid", "[1]", "null", "\"\"", "{a: 1}"}) {
     SCOPED_TRACE(value);
     EXPECT_EXIT(
         {
           spdlog::set_default_logger(
-              spdlog::stderr_color_mt("constrain-pids-test"));
-          ParseCranedConfig(YAML::Load(std::string("Craned: {ConstrainPids: ") +
+              spdlog::stderr_color_mt("pids-limit-test"));
+          ParseCranedConfig(YAML::Load(std::string("Craned: {PidsMaxPerCpu: ") +
                                        value + "}"));
         },
         ::testing::ExitedWithCode(1),
-        "Craned[.]ConstrainPids must be a boolean");
-  }
-  for (const char* field : {"PidsMaxPerCpu", "MinPidsMax", "MaxPidsMax"}) {
-    for (const char* value :
-         {"-1", "1.5", "invalid", "[1]", "null", "\"\"", "{a: 1}"}) {
-      SCOPED_TRACE(std::string(field) + "=" + value);
-      EXPECT_EXIT(
-          {
-            spdlog::set_default_logger(
-                spdlog::stderr_color_mt("pids-limit-test"));
-            ParseCranedConfig(YAML::Load(std::string("Craned: {") + field +
-                                         ": " + value + "}"));
-          },
-          ::testing::ExitedWithCode(1),
-          std::string("Craned[.]") + field + " must be a non-negative integer");
-    }
-  }
-  EXPECT_EXIT(
-      {
-        spdlog::set_default_logger(spdlog::stderr_color_mt("pids-range-test"));
-        ParseCranedConfig(
-            YAML::Load("Craned: {MinPidsMax: 512, MaxPidsMax: 256}"));
-      },
-      ::testing::ExitedWithCode(1),
-      "Craned[.]MinPidsMax cannot exceed Craned[.]MaxPidsMax");
-  for (const char* cfg :
-       {"Craned: {ConstrainPids: true, PidsMaxPerCpu: 0, MinPidsMax: 0, "
-        "MaxPidsMax: 0}",
-        "Craned: {PidsMaxPerCpu: 0, MinPidsMax: 0}"}) {
-    SCOPED_TRACE(cfg);
-    EXPECT_EXIT(
-        {
-          spdlog::set_default_logger(
-              spdlog::stderr_color_mt("pids-all-zero-test"));
-          ParseCranedConfig(YAML::Load(cfg));
-        },
-        ::testing::ExitedWithCode(1),
-        "When Craned[.]ConstrainPids is true, at least one of "
-        "Craned[.]PidsMaxPerCpu, Craned[.]MinPidsMax, or Craned[.]MaxPidsMax "
-        "must be greater than 0");
+        "Craned[.]PidsMaxPerCpu must be a non-negative integer");
   }
 }
 

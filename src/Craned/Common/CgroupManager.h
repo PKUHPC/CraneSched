@@ -107,6 +107,7 @@ inline constexpr bool kCgLimitDeviceWrite = true;
 inline constexpr bool kCgLimitDeviceMknod = true;
 
 constexpr std::uint64_t kCgMinMem = 1024U * 1024 * 50;
+constexpr std::uint64_t kCgMinPidsMax = 512;
 
 // NOTE: cgroup_name != cgroup_path.
 // For manual cgroup operation, use kSystemCgPathPrefix / cgroup_name
@@ -308,18 +309,11 @@ enum class CgroupV2CleanupMode : uint8_t {
   ASYNC_RMDIR,
 };
 
-struct CgroupPidsPolicy {
-  bool constrain_pids{true};
-  uint64_t pids_max_per_cpu{1024};
-  uint64_t min_pids_max{512};
-  uint64_t max_pids_max{0};
-};
-
 // Computes the effective pids.max limit for a job cgroup given its allocated
-// CPU count on this node. Returns std::nullopt when pids limiting is disabled
-// or yields no limit.
+// CPU count on this node and per-CPU limit. Returns std::nullopt when
+// pids_max_per_cpu is 0 (unlimited).
 std::optional<uint64_t> ComputeCgroupPidsMax(double cpu_count,
-                                             const CgroupPidsPolicy& policy);
+                                             uint64_t pids_max_per_cpu);
 
 class CgroupV2FsBackend;
 
@@ -594,7 +588,7 @@ class CgroupManager {
   static void ConfigureCgroupOpConcurrency(uint32_t concurrency);
   static void ConfigureCgroupV2FastPath(bool enabled);
   static void ConfigureCgroupV2CleanupMode(std::string_view mode);
-  static void ConfigurePidsPolicy(const CgroupPidsPolicy& policy);
+  static void ConfigurePidsMaxPerCpu(uint64_t pids_max_per_cpu);
   static void ShutdownCgroupV2FastPath();
   static sem_t* CgroupOpSemaphore();
 
@@ -726,7 +720,7 @@ class CgroupManager {
   inline static bool m_cgroup_v2_fast_path_enabled_{true};
   inline static CgroupV2CleanupMode m_cgroup_v2_cleanup_mode_{
       CgroupV2CleanupMode::SYNC_RMDIR};
-  inline static CgroupPidsPolicy m_pids_policy_{};
+  inline static uint64_t m_pids_max_per_cpu_{1024};
   inline static std::shared_ptr<CgroupV2FsBackend> m_v2_fs_backend_;
 
   // Overflow pool — modified only from event loop (single-threaded).

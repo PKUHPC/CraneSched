@@ -503,40 +503,27 @@ void CgroupManager::ConfigureCgroupV2CleanupMode(std::string_view mode) {
          std::string(CleanupModeString(m_cgroup_v2_cleanup_mode_)).c_str(), 1);
 }
 
-void CgroupManager::ConfigurePidsPolicy(const CgroupPidsPolicy& policy) {
-  m_pids_policy_ = policy;
+void CgroupManager::ConfigurePidsMaxPerCpu(uint64_t pids_max_per_cpu) {
+  m_pids_max_per_cpu_ = pids_max_per_cpu;
 }
 
 std::optional<uint64_t> ComputeCgroupPidsMax(double cpu_count,
-                                             const CgroupPidsPolicy& policy) {
+                                             uint64_t pids_max_per_cpu) {
   // Linux kernel cgroup pids.max rejects values above PID_MAX_LIMIT (2^22 on
   // 64-bit systems) with -EINVAL.
   constexpr uint64_t kCgroupPidsMaxKernelLimit = 4194304;
 
-  if (!policy.constrain_pids) return std::nullopt;
-  uint64_t limit = 0;
-  if (policy.pids_max_per_cpu > 0 && std::isfinite(cpu_count) &&
-      cpu_count > 0.0) {
+  if (pids_max_per_cpu == 0) return std::nullopt;
+  uint64_t limit = CgConstant::kCgMinPidsMax;
+  if (std::isfinite(cpu_count) && cpu_count > 0.0) {
     const long double scaled =
         std::ceil(static_cast<long double>(cpu_count) *
-                  static_cast<long double>(policy.pids_max_per_cpu));
-    if (scaled >=
-        static_cast<long double>(std::numeric_limits<uint64_t>::max())) {
-      limit = std::numeric_limits<uint64_t>::max();
-    } else {
-      limit = static_cast<uint64_t>(scaled);
+                  static_cast<long double>(pids_max_per_cpu));
+    if (scaled >= static_cast<long double>(kCgroupPidsMaxKernelLimit)) {
+      return kCgroupPidsMaxKernelLimit;
     }
+    limit = std::max(CgConstant::kCgMinPidsMax, static_cast<uint64_t>(scaled));
   }
-  if (policy.min_pids_max > 0 && limit < policy.min_pids_max) {
-    limit = policy.min_pids_max;
-  }
-  if (policy.max_pids_max > 0 && (limit == 0 || limit > policy.max_pids_max)) {
-    limit = policy.max_pids_max;
-  }
-  if (limit > kCgroupPidsMaxKernelLimit) {
-    limit = kCgroupPidsMaxKernelLimit;
-  }
-  if (limit == 0) return std::nullopt;
   return limit;
 }
 
@@ -1170,7 +1157,7 @@ CgroupManager::AllocateAndGetCgroup(
   if (ok && level == CgroupLevel::JOB) {
     if (auto pids_max = ComputeCgroupPidsMax(
             static_cast<double>(res_v3.GetCpuSet().cpu_count),
-            m_pids_policy_)) {
+            m_pids_max_per_cpu_)) {
       ok &= cg_unique_ptr->SetPidsMax(*pids_max);
     }
   }
