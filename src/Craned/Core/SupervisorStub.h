@@ -43,7 +43,6 @@ class SupervisorStub {
     pid_t pid;
     StepStatus status;
     std::shared_ptr<SupervisorStub> supervisor_stub;
-    bool termination_started{false};
   };
   /**
    * @brief Query all existing supervisor for steps they hold.
@@ -54,17 +53,28 @@ class SupervisorStub {
   [[nodiscard]] static CraneExpected<absl::flat_hash_map<
       std::pair<job_id_t, step_id_t>, SupervisorRecoverInfo>>
   InitAndGetRecoveredMap();
+  struct DetailedStatus {
+    job_id_t job_id{0};
+    step_id_t step_id{0};
+    pid_t pid{0};
+    StepStatus status{StepStatus::Invalid};
+  };
+
   CraneErrCode ExecuteStep();
   ExecuteStepRpcResult ExecuteStepWithStatus();
   CraneExpected<EnvMap> QueryStepEnv();
-  CraneExpected<std::tuple<job_id_t, step_id_t, pid_t, StepStatus, bool>>
-  CheckStatus();
+  CraneExpected<DetailedStatus> CheckStatus();
 
   CraneErrCode TerminateStep(crane::grpc::TerminateSource terminate_source);
   CraneErrCode ChangeStepTimeConstraint(
       std::optional<int64_t> time_limit_seconds,
-      std::optional<int64_t> deadline_time, bool suspend_timer = false,
-      const std::string& suspend_token = {});
+      std::optional<int64_t> deadline_time,
+      std::optional<std::chrono::system_clock::time_point> deadline =
+          std::nullopt);
+  CraneErrCode SetStepSuspended(
+      bool suspended,
+      std::optional<std::chrono::system_clock::time_point> deadline =
+          std::nullopt);
   CraneErrCode MigrateSshProcToCg(pid_t pid);
   CraneErrCode ShutdownSupervisor();
   CraneErrCode ReceiveMpiEndpoints(

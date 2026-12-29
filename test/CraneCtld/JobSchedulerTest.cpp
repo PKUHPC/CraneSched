@@ -5357,6 +5357,37 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_EQ(stored_inflight.job_to_ctld().extra_attr(), child_only);
   }
 
+  void ExerciseChangeJobTimeConstraintRejectsCancelledParentWithoutSpinning() {
+    auto& scheduler = *g_job_scheduler;
+    auto* parent = MakeParent(scheduler, 2);
+    const auto parent_id = parent->JobId();
+    auto& arrays = *scheduler.m_array_manager_;
+
+    auto running_child =
+        arrays.MaterializeChildForAllocation(parent, absl::Now());
+    ASSERT_NE(running_child, nullptr);
+    running_child->SetStatus(crane::grpc::Running);
+    running_child->SetStartTime(absl::FromUnixSeconds(1000));
+    running_child->SetEndTime(absl::FromUnixSeconds(1300));
+    const auto child_id = running_child->JobId();
+    {
+      absl::MutexLock running_guard(&scheduler.m_running_job_map_mtx_);
+      scheduler.m_running_job_map_.emplace(child_id, std::move(running_child));
+    }
+
+    // Mark the array parent terminal while it still resides in
+    // m_pending_job_map_ awaiting unfinished running children.
+    // ChangeJobTimeConstraint must return promptly with ERR_INVALID_PARAM
+    // instead of spinning on lock coverage.
+    parent->SetStatus(crane::grpc::Cancelled);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto err =
+        scheduler.ChangeJobTimeConstraint(parent_id, 600, std::nullopt);
+    EXPECT_LT(std::chrono::steady_clock::now() - t0,
+              std::chrono::milliseconds(500));
+    EXPECT_EQ(err.code(), CraneErrCode::ERR_INVALID_PARAM);
+  }
+
   void ExerciseEndHookSentOnArchiveFailureAndRequeueDrop() {
     class RecordingEndHookService final
         : public crane::grpc::plugin::CranePluginD::Service {
@@ -6146,6 +6177,11 @@ TEST_F(ArrayRequeueCancellationTest,
   ExerciseChangeJobDependencyGuardsAndDbAtomicity();
 }
 
+TEST_F(ArrayRequeueCancellationTest,
+       ChangeJobTimeConstraintRejectsCancelledParentWithoutSpinning) {
+  ExerciseChangeJobTimeConstraintRejectsCancelledParentWithoutSpinning();
+}
+
 class RunningDeadlineUpdateTest : public ::testing::Test {
  protected:
   class FakeCranedService final : public crane::grpc::Craned::Service {
@@ -6155,6 +6191,7 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
         const crane::grpc::ChangeJobTimeConstraintRequest* request,
         crane::grpc::ChangeJobTimeConstraintReply* reply) override {
       absl::MutexLock lock(&mu_);
+      rpc_events_.emplace_back("change_enter");
       requests_.push_back(*request);
       if (fail_next_change_) {
         fail_next_change_ = false;
@@ -6165,11 +6202,55 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
       return grpc::Status::OK;
     }
 
-    grpc::Status ResumeJobs(grpc::ServerContext*,
-                            const crane::grpc::ResumeJobsRequest*,
-                            crane::grpc::ResumeJobsReply* reply) override {
+    grpc::Status SuspendJobs(grpc::ServerContext*,
+                             const crane::grpc::SuspendJobsRequest* request,
+                             crane::grpc::SuspendJobsReply* reply) override {
+      absl::MutexLock lock(&mu_);
+      rpc_events_.emplace_back("suspend_enter");
+      suspend_requests_.push_back(*request);
+      if (fail_next_suspend_.has_value()) {
+        const CraneErrCode code = *fail_next_suspend_;
+        fail_next_suspend_.reset();
+        reply->set_ok(false);
+        reply->set_code(static_cast<crane::grpc::ErrCode>(code));
+        return grpc::Status::OK;
+      }
       reply->set_ok(true);
+      reply->set_code(static_cast<crane::grpc::ErrCode>(CraneErrCode::SUCCESS));
       return grpc::Status::OK;
+    }
+
+    grpc::Status ResumeJobs(grpc::ServerContext*,
+                            const crane::grpc::ResumeJobsRequest* request,
+                            crane::grpc::ResumeJobsReply* reply) override {
+      std::function<void()> hook;
+      std::optional<CraneErrCode> fail_code;
+      {
+        absl::MutexLock lock(&mu_);
+        rpc_events_.emplace_back("resume_enter");
+        resume_requests_.push_back(*request);
+        hook = on_resume_;
+        fail_code = fail_next_resume_;
+        fail_next_resume_.reset();
+      }
+      if (hook) hook();
+      {
+        absl::MutexLock lock(&mu_);
+        rpc_events_.emplace_back("resume_exit");
+      }
+      if (fail_code.has_value()) {
+        reply->set_ok(false);
+        reply->set_code(static_cast<crane::grpc::ErrCode>(*fail_code));
+        return grpc::Status::OK;
+      }
+      reply->set_ok(true);
+      reply->set_code(static_cast<crane::grpc::ErrCode>(CraneErrCode::SUCCESS));
+      return grpc::Status::OK;
+    }
+
+    void SetOnResume(std::function<void()> fn) {
+      absl::MutexLock lock(&mu_);
+      on_resume_ = std::move(fn);
     }
 
     void FailNextChange() {
@@ -6177,20 +6258,54 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
       fail_next_change_ = true;
     }
 
+    void FailNextSuspend(CraneErrCode code) {
+      absl::MutexLock lock(&mu_);
+      fail_next_suspend_ = code;
+    }
+
+    void FailNextResume(CraneErrCode code) {
+      absl::MutexLock lock(&mu_);
+      fail_next_resume_ = code;
+    }
+
     std::vector<crane::grpc::ChangeJobTimeConstraintRequest> Requests() const {
       absl::MutexLock lock(&mu_);
       return requests_;
     }
 
+    std::vector<crane::grpc::SuspendJobsRequest> SuspendRequests() const {
+      absl::MutexLock lock(&mu_);
+      return suspend_requests_;
+    }
+
+    std::vector<crane::grpc::ResumeJobsRequest> ResumeRequests() const {
+      absl::MutexLock lock(&mu_);
+      return resume_requests_;
+    }
+
+    std::vector<std::string> RpcEvents() const {
+      absl::MutexLock lock(&mu_);
+      return rpc_events_;
+    }
+
     void ClearRequests() {
       absl::MutexLock lock(&mu_);
       requests_.clear();
+      suspend_requests_.clear();
+      resume_requests_.clear();
+      rpc_events_.clear();
     }
 
    private:
     mutable absl::Mutex mu_;
     bool fail_next_change_{false};
+    std::optional<CraneErrCode> fail_next_suspend_;
+    std::optional<CraneErrCode> fail_next_resume_;
+    std::function<void()> on_resume_;
     std::vector<crane::grpc::ChangeJobTimeConstraintRequest> requests_;
+    std::vector<crane::grpc::SuspendJobsRequest> suspend_requests_;
+    std::vector<crane::grpc::ResumeJobsRequest> resume_requests_;
+    std::vector<std::string> rpc_events_;
   };
 
   void SetUp() override {
@@ -6290,6 +6405,18 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
     return raw;
   }
 
+  JobInCtld* InstallAllocatedJobOnN1(
+      absl::Time start_time, int64_t time_limit_sec,
+      std::optional<absl::Time> deadline_time = std::nullopt) {
+    JobInCtld* job =
+        InstallRunningJob(start_time, time_limit_sec, deadline_time);
+    ResourceV3 allocation;
+    allocation.AddResourceInNode(
+        "n1", g_meta_container->GetCranedMetaPtr("n1")->res_total);
+    job->SetAllocatedRes(std::move(allocation));
+    return job;
+  }
+
   JobInCtld* ReloadRunningJobFromDb(job_id_t job_id, job_db_id_t job_db_id) {
     crane::grpc::JobInEmbeddedDb persisted;
     EXPECT_TRUE(
@@ -6303,6 +6430,54 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
     g_job_scheduler->m_running_job_map_[job_id] = std::move(reloaded);
     return raw;
   }
+
+  static std::mutex& StepRuntimeMutex() {
+    return g_job_scheduler->m_step_runtime_mtx_;
+  }
+
+  static void TrackRunningNodeJob(const CranedId& craned_id, job_id_t job_id) {
+    g_job_scheduler->m_node_to_jobs_map_[craned_id].insert(job_id);
+  }
+
+  struct ScopedSingleNodeConfig {
+    decltype(g_config.Nodes) saved_nodes;
+    decltype(g_config.NodeOrder) saved_node_order;
+    decltype(g_config.CranedIdByAlias) saved_aliases;
+    decltype(g_config.Partitions) saved_parts;
+    decltype(g_config.PartitionOrder) saved_part_order;
+
+    explicit ScopedSingleNodeConfig(
+        std::optional<bool> freezer_supported = std::nullopt)
+        : saved_nodes(std::move(g_config.Nodes)),
+          saved_node_order(std::move(g_config.NodeOrder)),
+          saved_aliases(std::move(g_config.CranedIdByAlias)),
+          saved_parts(std::move(g_config.Partitions)),
+          saved_part_order(std::move(g_config.PartitionOrder)) {
+      auto node = std::make_shared<Config::Node>();
+      node->cpu = 4;
+      node->memory_bytes = 8192;
+      g_config.Nodes = {{"n1", node}};
+      g_config.NodeOrder = {"n1"};
+      g_config.CranedIdByAlias = {{"n1", "n1"}};
+      g_config.Partitions.clear();
+      g_config.Partitions["batch"].nodes.emplace("n1");
+      g_config.PartitionOrder = {"batch"};
+      g_meta_container->InitFromConfig(g_config);
+      crane::grpc::CranedRemoteMeta remote_meta;
+      if (freezer_supported.has_value()) {
+        remote_meta.set_cgroup_freezer_supported(*freezer_supported);
+      }
+      g_meta_container->CranedUp("n1", remote_meta);
+    }
+
+    ~ScopedSingleNodeConfig() {
+      g_config.Nodes = std::move(saved_nodes);
+      g_config.NodeOrder = std::move(saved_node_order);
+      g_config.CranedIdByAlias = std::move(saved_aliases);
+      g_config.Partitions = std::move(saved_parts);
+      g_config.PartitionOrder = std::move(saved_part_order);
+    }
+  };
 
   std::filesystem::path tmp_dir_;
   std::shared_ptr<spdlog::logger> old_logger_;
@@ -6359,47 +6534,12 @@ TEST_F(RunningDeadlineUpdateTest,
 
 TEST_F(RunningDeadlineUpdateTest,
        ExtendingDeadlineAfterResumePreservesSuspendedDurationAndChecksResv) {
-  auto saved_nodes = std::move(g_config.Nodes);
-  auto saved_node_order = std::move(g_config.NodeOrder);
-  auto saved_aliases = std::move(g_config.CranedIdByAlias);
-  auto saved_parts = std::move(g_config.Partitions);
-  auto saved_part_order = std::move(g_config.PartitionOrder);
-  struct RestoreConfig {
-    decltype(saved_nodes)& nodes;
-    decltype(saved_node_order)& order;
-    decltype(saved_aliases)& aliases;
-    decltype(saved_parts)& parts;
-    decltype(saved_part_order)& part_order;
-    ~RestoreConfig() {
-      g_config.Nodes = std::move(nodes);
-      g_config.NodeOrder = std::move(order);
-      g_config.CranedIdByAlias = std::move(aliases);
-      g_config.Partitions = std::move(parts);
-      g_config.PartitionOrder = std::move(part_order);
-    }
-  } restore{saved_nodes, saved_node_order, saved_aliases, saved_parts,
-            saved_part_order};
-
-  auto node = std::make_shared<Config::Node>();
-  node->cpu = 4;
-  node->memory_bytes = 8192;
-  g_config.Nodes = {{"n1", node}};
-  g_config.NodeOrder = {"n1"};
-  g_config.CranedIdByAlias = {{"n1", "n1"}};
-  g_config.Partitions.clear();
-  g_config.Partitions["batch"].nodes.emplace("n1");
-  g_config.PartitionOrder = {"batch"};
-  g_meta_container->InitFromConfig(g_config);
-  g_meta_container->CranedUp("n1", {});
+  ScopedSingleNodeConfig single_node;
 
   const absl::Time start =
       absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
   const absl::Time initial_deadline = start + absl::Seconds(20);
-  JobInCtld* job = InstallRunningJob(start, 30, initial_deadline);
-  ResourceV3 allocation;
-  allocation.AddResourceInNode(
-      "n1", g_meta_container->GetCranedMetaPtr("n1")->res_total);
-  job->SetAllocatedRes(std::move(allocation));
+  JobInCtld* job = InstallAllocatedJobOnN1(start, 30, initial_deadline);
   job->SetStatus(crane::grpc::Suspended);
   job->SetSuspendTime(absl::Now() - absl::Seconds(8));
 
@@ -6414,6 +6554,8 @@ TEST_F(RunningDeadlineUpdateTest,
   EXPECT_GE(job->AccumulatedSuspendedDuration(), absl::Seconds(8));
   EXPECT_LE(job->AccumulatedSuspendedDuration(), absl::Seconds(10));
   const absl::Duration suspended = job->AccumulatedSuspendedDuration();
+  // Resume no longer sends a second ChangeJobTimeConstraint RPC.
+  EXPECT_TRUE(fake_craned_.Requests().empty());
   fake_craned_.ClearRequests();
 
   // Verify RuntimeAttr round-trip preserves accumulated_suspended_duration and
@@ -6473,49 +6615,14 @@ TEST_F(RunningDeadlineUpdateTest,
 
 TEST_F(RunningDeadlineUpdateTest,
        LegacyRecoveredJobPersistsInferredSuspensionAndResyncsConstraints) {
-  auto saved_nodes = std::move(g_config.Nodes);
-  auto saved_node_order = std::move(g_config.NodeOrder);
-  auto saved_aliases = std::move(g_config.CranedIdByAlias);
-  auto saved_parts = std::move(g_config.Partitions);
-  auto saved_part_order = std::move(g_config.PartitionOrder);
-  struct RestoreConfig {
-    decltype(saved_nodes)& nodes;
-    decltype(saved_node_order)& order;
-    decltype(saved_aliases)& aliases;
-    decltype(saved_parts)& parts;
-    decltype(saved_part_order)& part_order;
-    ~RestoreConfig() {
-      g_config.Nodes = std::move(nodes);
-      g_config.NodeOrder = std::move(order);
-      g_config.CranedIdByAlias = std::move(aliases);
-      g_config.Partitions = std::move(parts);
-      g_config.PartitionOrder = std::move(part_order);
-    }
-  } restore{saved_nodes, saved_node_order, saved_aliases, saved_parts,
-            saved_part_order};
-
-  auto node = std::make_shared<Config::Node>();
-  node->cpu = 4;
-  node->memory_bytes = 8192;
-  g_config.Nodes = {{"n1", node}};
-  g_config.NodeOrder = {"n1"};
-  g_config.CranedIdByAlias = {{"n1", "n1"}};
-  g_config.Partitions.clear();
-  g_config.Partitions["batch"].nodes.emplace("n1");
-  g_config.PartitionOrder = {"batch"};
-  g_meta_container->InitFromConfig(g_config);
-  g_meta_container->CranedUp("n1", {});
+  ScopedSingleNodeConfig single_node;
 
   const absl::Time start =
       absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
 
   // Build a legacy persisted RuntimeAttr without accumulated_suspended_duration
   // representing a 30s job with 8s already suspended (end_time = start + 38s).
-  JobInCtld* job = InstallRunningJob(start, 30, std::nullopt);
-  ResourceV3 allocation;
-  allocation.AddResourceInNode(
-      "n1", g_meta_container->GetCranedMetaPtr("n1")->res_total);
-  job->SetAllocatedRes(std::move(allocation));
+  JobInCtld* job = InstallAllocatedJobOnN1(start, 30, std::nullopt);
   crane::grpc::RuntimeAttrOfJob legacy_attr = job->RuntimeAttr();
   legacy_attr.mutable_end_time()->set_seconds(absl::ToUnixSeconds(start) + 38);
   legacy_attr.clear_accumulated_suspended_duration();
@@ -6541,7 +6648,7 @@ TEST_F(RunningDeadlineUpdateTest,
     const auto failed_reqs = fake_craned_.Requests();
     ASSERT_FALSE(failed_reqs.empty());
     ASSERT_TRUE(failed_reqs.front().has_time_limit_seconds());
-    EXPECT_EQ(failed_reqs.front().time_limit_seconds(), 38);
+    EXPECT_EQ(failed_reqs.front().time_limit_seconds(), 30);
     fake_craned_.ClearRequests();
   }
 
@@ -6569,10 +6676,10 @@ TEST_F(RunningDeadlineUpdateTest,
 
   const auto requests = fake_craned_.Requests();
   ASSERT_EQ(requests.size(), 2U);
-  // First successful sync after recovery carries both time_limit=38 and
-  // deadline.
+  // First successful sync after recovery carries both raw time_limit=30 and
+  // deadline (supervisors track pure active runtime locally).
   ASSERT_TRUE(requests[0].has_time_limit_seconds());
-  EXPECT_EQ(requests[0].time_limit_seconds(), 38);
+  EXPECT_EQ(requests[0].time_limit_seconds(), 30);
   ASSERT_TRUE(requests[0].has_deadline_time());
   EXPECT_EQ(requests[0].deadline_time(), absl::ToUnixSeconds(start) + 25);
   // Subsequent deadline-only edit omits time_limit_seconds.
@@ -6754,5 +6861,295 @@ TEST_F(AccountMetaWallTimeTest,
   EXPECT_EQ(configuring_container->Status(), crane::grpc::Configuring);
   EXPECT_EQ(configuring_container->PrimaryStep()->Status(),
             crane::grpc::Configuring);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       SuspendRejectsContainerJobAndUnsupportedFreezerNode) {
+  ScopedSingleNodeConfig single_node(/*freezer_supported=*/false);
+
+  const absl::Time start =
+      absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+  JobInCtld* job = InstallAllocatedJobOnN1(start, 60);
+
+  // Node explicitly reporting no freezer support must reject before DB commit.
+  auto res = g_job_scheduler->SuspendRunningJobs({job->JobId()});
+  ASSERT_EQ(res.size(), 1U);
+  EXPECT_EQ(res[0], CraneErrCode::ERR_CGROUP);
+  EXPECT_EQ(job->Status(), crane::grpc::Running);
+
+  // Container jobs must be rejected on both Suspend and Resume.
+  g_meta_container->CranedDown("n1");
+  crane::grpc::CranedRemoteMeta freezer_meta;
+  freezer_meta.set_cgroup_freezer_supported(true);
+  g_meta_container->CranedUp("n1", freezer_meta);
+  job->type = crane::grpc::Container;
+  res = g_job_scheduler->SuspendRunningJobs({job->JobId()});
+  ASSERT_EQ(res.size(), 1U);
+  EXPECT_EQ(res[0], CraneErrCode::ERR_INVALID_PARAM);
+  EXPECT_EQ(job->Status(), crane::grpc::Running);
+
+  job->SetStatus(crane::grpc::Suspended);
+  auto resume_res = g_job_scheduler->ResumeSuspendedJobs({job->JobId()});
+  ASSERT_EQ(resume_res.size(), 1U);
+  EXPECT_EQ(resume_res[0].code(), CraneErrCode::ERR_INVALID_PARAM);
+  EXPECT_EQ(job->Status(), crane::grpc::Suspended);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       ConcurrentResumeAndSuspendSerializePerJobControlOpMutex) {
+  ScopedSingleNodeConfig single_node;
+
+  const absl::Time start =
+      absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+  JobInCtld* job = InstallAllocatedJobOnN1(start, 30);
+  job->SetStatus(crane::grpc::Suspended);
+  job->SetSuspendTime(absl::Now() - absl::Seconds(10));
+
+  std::promise<void> resume_in_rpc;
+  auto resume_in_rpc_fut = resume_in_rpc.get_future();
+  std::promise<void> release_resume_rpc;
+  auto release_resume_rpc_fut = release_resume_rpc.get_future().share();
+  std::atomic<bool> resume_released{false};
+  std::atomic<bool> resume_rpc_finished{false};
+  fake_craned_.SetOnResume([&] {
+    resume_in_rpc.set_value();
+    (void)release_resume_rpc_fut.wait_for(std::chrono::seconds(5));
+    resume_rpc_finished.store(true, std::memory_order_release);
+  });
+
+  const job_id_t job_id = job->JobId();
+  std::promise<void> suspend_entered;
+  auto suspend_entered_fut = suspend_entered.get_future();
+  std::atomic<bool> suspend_done{false};
+  std::thread resume_thr;
+  std::thread suspend_thr;
+  absl::Cleanup join_threads = [&] {
+    fake_craned_.SetOnResume(nullptr);
+    if (!resume_released.exchange(true)) {
+      release_resume_rpc.set_value();
+    }
+    if (resume_thr.joinable()) resume_thr.join();
+    if (suspend_thr.joinable()) suspend_thr.join();
+  };
+
+  resume_thr = std::thread([&] {
+    auto res = g_job_scheduler->ResumeSuspendedJobs({job_id});
+    ASSERT_EQ(res.size(), 1U);
+    EXPECT_EQ(res[0].code(), CraneErrCode::SUCCESS);
+  });
+
+  ASSERT_EQ(resume_in_rpc_fut.wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  auto op_mtx = job->ControlOpMutex();
+  ASSERT_NE(op_mtx, nullptr);
+  const bool unexpectedly_locked = op_mtx->try_lock();
+  if (unexpectedly_locked) op_mtx->unlock();
+  EXPECT_FALSE(unexpectedly_locked);
+
+  suspend_thr = std::thread([&] {
+    suspend_entered.set_value();
+    auto res = g_job_scheduler->SuspendRunningJobs({job_id});
+    ASSERT_EQ(res.size(), 1U);
+    EXPECT_EQ(res[0], CraneErrCode::SUCCESS);
+    EXPECT_TRUE(resume_rpc_finished.load(std::memory_order_acquire));
+    suspend_done.store(true, std::memory_order_release);
+  });
+
+  ASSERT_EQ(suspend_entered_fut.wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  EXPECT_TRUE(fake_craned_.SuspendRequests().empty());
+
+  if (!resume_released.exchange(true)) {
+    release_resume_rpc.set_value();
+  }
+  resume_thr.join();
+  suspend_thr.join();
+  EXPECT_TRUE(suspend_done.load(std::memory_order_acquire));
+  EXPECT_EQ(job->Status(), crane::grpc::Suspended);
+  EXPECT_EQ(fake_craned_.ResumeRequests().size(), 1U);
+  EXPECT_EQ(fake_craned_.SuspendRequests().size(), 1U);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       RequeueJobSerializesWithRuntimePersistenceMutex) {
+  const bool old_requeue_conf = g_config.CtldConf.JobRequeue;
+  g_config.CtldConf.JobRequeue = true;
+  absl::Cleanup restore_conf = [&] {
+    g_config.CtldConf.JobRequeue = old_requeue_conf;
+  };
+
+  struct InterceptingStore final : public RocksDbEmbeddedStore {
+    std::atomic<bool> armed{false};
+    job_db_id_t target_id{0};
+    std::promise<void> entered_write;
+    std::promise<void> release_write;
+    std::shared_future<void> release_write_fut{
+        release_write.get_future().share()};
+    std::atomic<bool> hooked{false};
+
+    bool UpdateRuntimeAttrOfJob(
+        rocks_txn_id_t txn_id, db_id_t db_id,
+        const crane::grpc::RuntimeAttrOfJob& attr) override {
+      if (armed.load(std::memory_order_acquire) && db_id == target_id &&
+          !hooked.exchange(true, std::memory_order_acq_rel)) {
+        entered_write.set_value();
+        release_write_fut.wait();
+      }
+      return RocksDbEmbeddedStore::UpdateRuntimeAttrOfJob(txn_id, db_id, attr);
+    }
+  };
+
+  auto store = std::make_unique<InterceptingStore>();
+  auto* raw_store = store.get();
+  ASSERT_TRUE(store->Init((tmp_dir_ / "jobs-requeue-sync").string()));
+  g_embedded_db_client = std::move(store);
+
+  const absl::Time start =
+      absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+  JobInCtld* job = InstallRunningJob(start, 60, std::nullopt);
+  const job_id_t job_id = job->JobId();
+  const job_db_id_t job_db_id = job->JobDbId();
+  raw_store->target_id = job_db_id;
+  raw_store->armed.store(true, std::memory_order_release);
+
+  auto entered_fut = raw_store->entered_write.get_future();
+  std::atomic<bool> write_released{false};
+  std::thread requeue_thr;
+  absl::Cleanup cleanup = [&] {
+    if (!write_released.exchange(true, std::memory_order_acq_rel)) {
+      raw_store->release_write.set_value();
+    }
+    if (requeue_thr.joinable()) requeue_thr.join();
+  };
+
+  requeue_thr = std::thread([&] {
+    crane::grpc::RequeueJobRequest req;
+    req.set_operator_uid(0);
+    req.add_job_ids(job_id);
+    const auto reply = g_job_scheduler->RequeueJob(req);
+    EXPECT_EQ(reply.requeued_jobs_size(), 1);
+  });
+
+  // Pause RequeueJob inside its UpdateRuntimeAttrOfJob DB write and verify from
+  // another thread that m_step_runtime_mtx_ is held across the persistence
+  // call, preventing concurrent CleanJobStatusChangeQueueCb_ writes from
+  // interleaving or overwriting requeue_requested.
+  ASSERT_EQ(entered_fut.wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  {
+    std::unique_lock<std::mutex> try_persist(StepRuntimeMutex(),
+                                             std::try_to_lock);
+    EXPECT_FALSE(try_persist.owns_lock());
+  }
+
+  if (!write_released.exchange(true, std::memory_order_acq_rel)) {
+    raw_store->release_write.set_value();
+  }
+  requeue_thr.join();
+
+  {
+    std::unique_lock<std::mutex> after_persist(StepRuntimeMutex(),
+                                               std::try_to_lock);
+    EXPECT_TRUE(after_persist.owns_lock());
+  }
+
+  crane::grpc::JobInEmbeddedDb persisted;
+  ASSERT_TRUE(g_embedded_db_client->FetchJobDataInDb(0, job_db_id, &persisted));
+  EXPECT_TRUE(persisted.runtime_attr().requeue_requested());
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       SuspendAndResumeSurfaceNodeFreezerFailureAndAllowIdempotentRetry) {
+  ScopedSingleNodeConfig single_node(/*freezer_supported=*/true);
+
+  const absl::Time start =
+      absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()) - 10);
+  JobInCtld* job = InstallAllocatedJobOnN1(start, 60);
+  const job_id_t job_id = job->JobId();
+  auto daemon = std::make_unique<DaemonStepInCtld>();
+  daemon->InitFromJob(*job);
+  daemon->SetStepId(kDaemonStepId);
+  daemon->SetExecutionNodes({"n1"});
+  daemon->SetRunningNodes({"n1"});
+  daemon->SetStatus(crane::grpc::Running);
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({daemon.get()}));
+  job->SetDaemonStep(std::move(daemon));
+
+  auto primary = std::make_unique<CommonStepInCtld>();
+  primary->InitPrimaryStepFromJob(*job);
+  primary->SetStepId(kPrimaryStepId);
+  primary->SetExecutionNodes({"n1"});
+  primary->SetRunningNodes({"n1"});
+  primary->SetStatus(crane::grpc::Running);
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({primary.get()}));
+  job->SetPrimaryStep(std::move(primary));
+  TrackRunningNodeJob("n1", job_id);
+
+  // 1. Node freezer failure on SuspendJobs surfaces ERR_CGROUP while preserving
+  //    forward-committed Suspended state; retry converges without resetting
+  //    SuspendTime; subsequent duplicate suspend rejects with
+  //    ERR_INVALID_PARAM.
+  fake_craned_.FailNextSuspend(CraneErrCode::ERR_CGROUP);
+  auto s1 = g_job_scheduler->SuspendRunningJobs({job_id});
+  ASSERT_EQ(s1.size(), 1U);
+  EXPECT_EQ(s1[0], CraneErrCode::ERR_CGROUP);
+  EXPECT_EQ(job->Status(), crane::grpc::Suspended);
+  EXPECT_TRUE(job->IsControlBroadcastIncomplete());
+  {
+    crane::grpc::ConfigureCranedRequest cfg_req;
+    g_job_scheduler->QueryRnJobOnCtldForNodeConfig("n1", &cfg_req);
+    ASSERT_TRUE(cfg_req.job_steps().contains(job_id));
+    EXPECT_TRUE(cfg_req.job_steps().at(job_id).job_suspended());
+  }
+
+  const absl::Time seeded_suspend_at = absl::Now() - absl::Seconds(7);
+  job->SetSuspendTime(seeded_suspend_at);
+
+  auto s2 = g_job_scheduler->SuspendRunningJobs({job_id});
+  ASSERT_EQ(s2.size(), 1U);
+  EXPECT_EQ(s2[0], CraneErrCode::SUCCESS);
+  EXPECT_EQ(job->Status(), crane::grpc::Suspended);
+  EXPECT_FALSE(job->IsControlBroadcastIncomplete());
+  EXPECT_EQ(job->SuspendTime(), seeded_suspend_at);
+
+  auto s3 = g_job_scheduler->SuspendRunningJobs({job_id});
+  ASSERT_EQ(s3.size(), 1U);
+  EXPECT_EQ(s3[0], CraneErrCode::ERR_INVALID_PARAM);
+  EXPECT_EQ(fake_craned_.SuspendRequests().size(), 2U);
+
+  // 2. Node thaw failure on ResumeJobs surfaces ERR_CGROUP while preserving
+  //    forward-committed Running state; retry converges without double-counting
+  //    AccumulatedSuspendedDuration, and subsequent duplicate resume rejects
+  //    with ERR_INVALID_PARAM.
+  fake_craned_.FailNextResume(CraneErrCode::ERR_CGROUP);
+  auto r1 = g_job_scheduler->ResumeSuspendedJobs({job_id});
+  ASSERT_EQ(r1.size(), 1U);
+  EXPECT_EQ(r1[0].code(), CraneErrCode::ERR_CGROUP);
+  EXPECT_EQ(job->Status(), crane::grpc::Running);
+  EXPECT_TRUE(job->IsControlBroadcastIncomplete());
+  const absl::Duration committed_susp = job->AccumulatedSuspendedDuration();
+  EXPECT_GE(committed_susp, absl::Seconds(7));
+  {
+    crane::grpc::ConfigureCranedRequest cfg_req;
+    g_job_scheduler->QueryRnJobOnCtldForNodeConfig("n1", &cfg_req);
+    ASSERT_TRUE(cfg_req.job_steps().contains(job_id));
+    const auto& js = cfg_req.job_steps().at(job_id);
+    EXPECT_FALSE(js.job_suspended());
+    ASSERT_TRUE(js.steps().contains(kPrimaryStepId));
+    EXPECT_EQ(js.steps().at(kPrimaryStepId).time_limit().seconds(), 60);
+  }
+  EXPECT_EQ(fake_craned_.ResumeRequests().size(), 1U);
+
+  auto r2 = g_job_scheduler->ResumeSuspendedJobs({job_id});
+  ASSERT_EQ(r2.size(), 1U);
+  EXPECT_EQ(r2[0].code(), CraneErrCode::SUCCESS);
+  EXPECT_EQ(job->Status(), crane::grpc::Running);
+  EXPECT_FALSE(job->IsControlBroadcastIncomplete());
+  EXPECT_EQ(job->AccumulatedSuspendedDuration(), committed_susp);
+
+  auto r3 = g_job_scheduler->ResumeSuspendedJobs({job_id});
+  ASSERT_EQ(r3.size(), 1U);
+  EXPECT_EQ(r3[0].code(), CraneErrCode::ERR_INVALID_PARAM);
+  EXPECT_EQ(fake_craned_.ResumeRequests().size(), 2U);
 }
 }  // namespace Ctld

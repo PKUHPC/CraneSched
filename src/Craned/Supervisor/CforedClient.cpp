@@ -18,6 +18,7 @@
 
 #include "CforedClient.h"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 
@@ -95,6 +96,11 @@ CforedClient::~CforedClient() {
   if (m_ev_thread_.joinable()) m_ev_thread_.join();
 
   m_cq_.Shutdown();
+  for (auto& [tid, meta] : m_fwd_meta_map) {
+    if (!meta.pty && meta.stdin_write >= 0) {
+      ::close(std::exchange(meta.stdin_write, -1));
+    }
+  }
   CRANE_ASSERT(m_fwd_meta_map.empty());
 
   CRANE_TRACE("CforedClient to {} was destructed.", m_cfored_name_);
@@ -109,6 +115,7 @@ bool CforedClient::InitFwdMetaAndUvStdoutFwdHandler(task_id_t task_id,
       "pty:{}",
       task_id, stdin_write, stdout_read, stderr_read, pty);
 
+  if (stdin_write >= 0) util::os::SetFdNonBlocking(stdin_write);
   util::os::SetFdNonBlocking(stdout_read);
 
   TaskFwdMeta meta = {.task_id = task_id,
@@ -291,6 +298,7 @@ void CforedClient::CleanStdoutFwdHandlerQueueCb_() {
         if (err) {
           CRANE_ERROR("[Task #{}] Failed to init pipe_handle for fd {}: {}",
                       meta.task_id, meta.stdout_read, uv_strerror(err));
+          if (meta.stdin_write >= 0) close(std::exchange(meta.stdin_write, -1));
           elem.promise.set_value(false);
           close(meta.stdout_read);
           continue;
@@ -300,6 +308,7 @@ void CforedClient::CleanStdoutFwdHandlerQueueCb_() {
         if (err) {
           CRANE_ERROR("[Task #{}] Failed to open pipe_handle for fd {}: {}",
                       meta.task_id, meta.stdout_read, uv_strerror(err));
+          if (meta.stdin_write >= 0) close(std::exchange(meta.stdin_write, -1));
           elem.promise.set_value(false);
           close(meta.stdout_read);
           continue;
@@ -344,6 +353,8 @@ void CforedClient::CleanStdoutFwdHandlerQueueCb_() {
         if (err) {
           CRANE_ERROR("[Task #{}] Failed to init pipe_handle for fd {}: {}",
                       meta.task_id, meta.stderr_read, uv_strerror(err));
+          if (ph) ph->close();
+          if (meta.stdin_write >= 0) close(std::exchange(meta.stdin_write, -1));
           elem.promise.set_value(false);
           close(meta.stderr_read);
           continue;
@@ -353,6 +364,8 @@ void CforedClient::CleanStdoutFwdHandlerQueueCb_() {
         if (err) {
           CRANE_ERROR("[Task #{}] Failed to open pipe_handle for fd {}: {}",
                       meta.task_id, meta.stderr_read, uv_strerror(err));
+          if (ph) ph->close();
+          if (meta.stdin_write >= 0) close(std::exchange(meta.stdin_write, -1));
           elem.promise.set_value(false);
           close(meta.stderr_read);
           continue;
@@ -417,29 +430,32 @@ void CforedClient::CleanStdoutFwdHandlerQueueCb_() {
 
       th->on<uvw::end_event>(
           [this, task_id](uvw::end_event&, uvw::tty_handle& h) {
-            // The remote end is closed, go to EOF process.
-            h.close();
+            // Invalidate PTY fd under m_mtx_ before uv_close() closes it so
+            // AsyncSendRecvThread_ cannot dup or ioctl a closed/reused fd.
             {
               absl::MutexLock lock(&m_mtx_);
               auto it = m_fwd_meta_map.find(task_id);
               if (it != m_fwd_meta_map.end()) {
                 it->second.input_stopped = true;
+                it->second.stdin_write = -1;
               }
             }
+            h.close();
             HandleOutputStop_(task_id, true);
           });
 
       th->on<uvw::error_event>([this, tid = meta.task_id](uvw::error_event& e,
                                                           uvw::tty_handle& h) {
         CRANE_WARN("[Task #{}] pty read error: {}. Closing.", tid, e.what());
-        h.close();
         {
           absl::MutexLock lock(&m_mtx_);
           auto it = m_fwd_meta_map.find(tid);
           if (it != m_fwd_meta_map.end()) {
             it->second.input_stopped = true;
+            it->second.stdin_write = -1;
           }
         }
+        h.close();
         HandleOutputStop_(tid, true);
       });
 
@@ -510,12 +526,19 @@ bool CforedClient::FinishTaskIO_(task_id_t task_id) {
   output_handle.tty.reset();
   meta.err_handle.reset();
 
+  if (meta.pty) {
+    meta.stdin_write = -1;
+  }
   if (meta.stdout_read != -1) close(std::exchange(meta.stdout_read, -1));
   if (meta.stderr_read != -1) close(std::exchange(meta.stderr_read, -1));
 
   CRANE_DEBUG("[Task #{}] Finished its output and err output.", task_id);
 
   if (!meta.proc_stopped) return false;
+  if (!meta.pty && meta.stdin_write >= 0) {
+    close(std::exchange(meta.stdin_write, -1));
+    meta.input_stopped = true;
+  }
   m_task_fwd_req_queue_.enqueue(
       FwdRequest{.type = StreamStepIORequest::TASK_EXIT_STATUS,
                  .data = TaskFinishStatus{.task_id = task_id,
@@ -943,51 +966,112 @@ void CforedClient::AsyncSendRecvThread_() {
           break;
         }
 
-        m_mtx_.Lock();
-
         if (reply.type() == StreamStepIOReply::STEP_X11_INPUT) {
           x11_local_id_t x11_id = reply.payload_step_x11_input_req().local_id();
           bool eof = reply.payload_step_x11_input_req().eof();
-          auto x11_fd_info_it = m_x11_fd_info_map_.find(x11_id);
-          if (x11_fd_info_it != m_x11_fd_info_map_.end()) {
-            auto& x11_fd_info = x11_fd_info_it->second;
-            if (!x11_fd_info->x11_input_stopped)
-              x11_fd_info->x11_input_stopped =
-                  !WriteStringToFd_(*msg, x11_fd_info->fd, eof);
-            if (eof) {
-              CRANE_DEBUG("[X11 #{}] Received EOF.", x11_id);
-              // User closed X11 connection at crun
-              x11_fd_info->sock->close();
+          int dup_fd = -1;
+          {
+            absl::MutexLock lock(&m_mtx_);
+            auto x11_fd_info_it = m_x11_fd_info_map_.find(x11_id);
+            if (x11_fd_info_it != m_x11_fd_info_map_.end()) {
+              auto& x11_fd_info = x11_fd_info_it->second;
+              if (!x11_fd_info->x11_input_stopped && x11_fd_info->fd >= 0) {
+                dup_fd = ::fcntl(x11_fd_info->fd, F_DUPFD_CLOEXEC, 0);
+              }
+            } else {
+              CRANE_WARN(
+                  "Trying to write X11 input to unknown x11_local_id: {}.",
+                  x11_id);
             }
-          } else {
-            CRANE_WARN("Trying to write X11 input to unknown x11_local_id: {}.",
-                       x11_id);
+          }
+          bool write_ok = true;
+          if (dup_fd >= 0) {
+            write_ok = WriteStringToFd_(*msg, dup_fd, /*close_fd=*/false);
+            ::close(dup_fd);
+          }
+          if (!write_ok || eof) {
+            absl::MutexLock lock(&m_mtx_);
+            if (auto it = m_x11_fd_info_map_.find(x11_id);
+                it != m_x11_fd_info_map_.end()) {
+              if (!write_ok) it->second->x11_input_stopped = true;
+              if (eof) {
+                CRANE_DEBUG("[X11 #{}] Received EOF.", x11_id);
+                // User closed X11 connection at crun
+                it->second->sock->close();
+              }
+            }
           }
         } else {
           // CRANED_TASK_INPUT
+          struct StdinWriteTarget {
+            task_id_t task_id{0};
+            int dup_fd{-1};
+            bool close_on_eof{false};
+          };
           bool eof = reply.payload_task_input_req().eof();
-          if (reply.payload_task_input_req().has_task_id()) {
-            task_id_t task_id = reply.payload_task_input_req().task_id();
-            auto fwd_meta_it = m_fwd_meta_map.find(task_id);
-            if (fwd_meta_it != m_fwd_meta_map.end()) {
-              auto& fwd_meta = fwd_meta_it->second;
-              if (!fwd_meta.input_stopped)
-                fwd_meta.input_stopped = !WriteStringToFd_(
-                    *msg, fwd_meta.stdin_write, !fwd_meta.pty && eof);
+          std::vector<StdinWriteTarget> targets;
+          {
+            absl::MutexLock lock(&m_mtx_);
+            auto enqueue_target = [&](task_id_t tid, TaskFwdMeta& fwd_meta) {
+              if (fwd_meta.stdin_write < 0) return;
+              if (fwd_meta.input_stopped) {
+                // Always honor non-PTY EOF even after an earlier write timeout
+                // on a full frozen pipe so resumed tasks never hang waiting
+                // for EOF.
+                if (!fwd_meta.pty && eof) {
+                  ::close(std::exchange(fwd_meta.stdin_write, -1));
+                }
+                return;
+              }
+              int dup_fd = ::fcntl(fwd_meta.stdin_write, F_DUPFD_CLOEXEC, 0);
+              if (dup_fd < 0) {
+                fwd_meta.input_stopped = true;
+                if (!fwd_meta.pty && eof) {
+                  ::close(std::exchange(fwd_meta.stdin_write, -1));
+                }
+                return;
+              }
+              targets.push_back(StdinWriteTarget{
+                  .task_id = tid,
+                  .dup_fd = dup_fd,
+                  .close_on_eof = !fwd_meta.pty && eof,
+              });
+            };
+            if (reply.payload_task_input_req().has_task_id()) {
+              task_id_t task_id = reply.payload_task_input_req().task_id();
+              auto fwd_meta_it = m_fwd_meta_map.find(task_id);
+              if (fwd_meta_it != m_fwd_meta_map.end()) {
+                enqueue_target(task_id, fwd_meta_it->second);
+              } else {
+                CRANE_WARN("Trying to write input to unknown task_id: {}.",
+                           task_id);
+              }
             } else {
-              CRANE_WARN("Trying to write input to unknown task_id: {}.",
-                         task_id);
+              targets.reserve(m_fwd_meta_map.size());
+              for (auto& [tid, fwd_meta] : m_fwd_meta_map) {
+                enqueue_target(tid, fwd_meta);
+              }
             }
-          } else {
-            for (auto& fwd_meta : m_fwd_meta_map | std::views::values) {
-              if (!fwd_meta.input_stopped)
-                fwd_meta.input_stopped = !WriteStringToFd_(
-                    *msg, fwd_meta.stdin_write, !fwd_meta.pty && eof);
+          }
+          // Deliver stdin outside m_mtx_ so TaskManager::TaskProcessStop() on
+          // TaskMgrLoopThr can never block behind a full pipe of a frozen task.
+          for (const auto& target : targets) {
+            const bool write_ok =
+                WriteStringToFd_(*msg, target.dup_fd, /*close_fd=*/false);
+            ::close(target.dup_fd);
+            if (!write_ok || target.close_on_eof) {
+              absl::MutexLock lock(&m_mtx_);
+              if (auto it = m_fwd_meta_map.find(target.task_id);
+                  it != m_fwd_meta_map.end()) {
+                if (!write_ok) it->second.input_stopped = true;
+                if (target.close_on_eof && it->second.stdin_write >= 0) {
+                  ::close(std::exchange(it->second.stdin_write, -1));
+                  it->second.input_stopped = true;
+                }
+              }
             }
           }
         }
-
-        m_mtx_.Unlock();
 
         reply.Clear();
         stream->Read(&reply, (void*)Tag::Read);
@@ -1053,6 +1137,10 @@ void CforedClient::TaskProcessStop(task_id_t task_id, uint32_t exit_code,
   meta.proc_stopped = true;
   meta.exit_code = exit_code;
   meta.signaled = signaled;
+  if (!meta.pty && meta.stdin_write >= 0) {
+    ::close(std::exchange(meta.stdin_write, -1));
+    meta.input_stopped = true;
+  }
   if (meta.output_stopped && meta.err_stopped) {
     m_stop_task_io_queue_.enqueue(task_id);
     m_clean_stop_task_io_queue_async_handle_->send();

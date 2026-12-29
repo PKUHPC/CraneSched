@@ -81,9 +81,6 @@ struct StepInstance {
   // Used for invalid steps (not tracked by CraneCtld) that need local cleanup.
   bool silent_cleanup{false};
 
-  // Protected by the job step-map lock; prevents freezing an active KillWait.
-  bool termination_started{false};
-
   StepStatus status{StepStatus::Invalid};
   std::shared_ptr<SupervisorStub> supervisor_stub{nullptr};
 
@@ -140,7 +137,8 @@ struct StepInstance {
 
   SpawnFailureKind SpawnFailure() const noexcept { return spawn_failure_kind; }
 
-  CraneErrCode SpawnSupervisor(const EnvMap& job_env_map);
+  CraneErrCode SpawnSupervisor(const EnvMap& job_env_map,
+                               bool initially_suspended = false);
 
   void GotNewStatus(const StepStatus& new_status);
 

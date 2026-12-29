@@ -142,6 +142,7 @@ message InitSupervisorRequest {
   string trace_level = 43;
 
   uint32 cpu_affinity_mask_bytes = 44;  // Zero if the node could not determine the mask size.
+  bool initially_suspended = 45;
 }
 
 message SupervisorReady {
@@ -169,14 +170,15 @@ message CheckStatusReply {
   int32 supervisor_pid = 3;
   JobStatus status = 4;
   bool ok = 5;
-  bool termination_started = 6;
+  reserved 6;
+  reserved "termination_started";
 }
 
 message ChangeStepTimeConstraintRequest {
   optional int64 time_limit_seconds = 1;
   optional int64 deadline_time = 2;
-  bool suspend_timer = 3;
-  string suspend_token = 4;
+  reserved 3, 4;
+  reserved "suspend_timer", "suspend_token";
 }
 
 message ChangeStepTimeConstraintReply {
@@ -205,6 +207,15 @@ message ShutdownSupervisorRequest {}
 
 message ShutdownSupervisorReply {}
 
+message SetStepSuspendedRequest {
+  bool suspended = 1;
+}
+
+message SetStepSuspendedReply {
+  ErrCode code = 1;
+  string reason = 2;
+}
+
 service Supervisor {
   rpc ExecuteStep(StepExecutionRequest) returns (StepExecutionReply);
   rpc QueryEnvMap(QueryStepEnvRequest) returns (QueryStepEnvReply);
@@ -213,5 +224,6 @@ service Supervisor {
   rpc TerminateStep(TerminateStepRequest) returns (TerminateStepReply);
   rpc MigrateSshProcToCgroup(MigrateSshProcToCgroupRequest) returns (MigrateSshProcToCgroupReply);
   rpc ShutdownSupervisor(ShutdownSupervisorRequest) returns (ShutdownSupervisorReply);
+  rpc SetStepSuspended(SetStepSuspendedRequest) returns (SetStepSuspendedReply);
   rpc ReceiveMpiEndpoints(crane.grpc.mpi.ReceiveMpiEndpointsRequest) returns (crane.grpc.mpi.ReceiveMpiEndpointsReply);
 }

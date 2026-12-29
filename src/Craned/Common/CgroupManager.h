@@ -32,6 +32,7 @@
 
 #include <memory>
 #include <string_view>
+#include <utility>
 
 #ifdef CRANE_ENABLE_BPF
 #  include "BpfRuntime.h"
@@ -333,8 +334,13 @@ class Cgroup {
  public:
   Cgroup(const std::string& name, struct cgroup* handle, uint64_t id = 0)
       : m_cgroup_name_(name), m_cgroup_(handle), m_cgroup_id_(id) {}
-  ~Cgroup() = default;
+  ~Cgroup();
+  Cgroup(const Cgroup&) = delete;
+  Cgroup& operator=(const Cgroup&) = delete;
+  Cgroup(Cgroup&&) = delete;
+  Cgroup& operator=(Cgroup&&) = delete;
 
+  void ReleaseHandle();
   struct cgroup* NativeHandle() { return m_cgroup_; }
 
   // Using the zombie object pattern as exceptions are not available.
@@ -666,15 +672,25 @@ class CgroupManager {
   // Absolute path in the memory controller (v1 has separate mounts).
   static std::filesystem::path MemoryCgroupPath(const std::string& cgroup_name);
 
+  // Absolute path in the freezer controller (v2 uses the unified path).
+  static std::filesystem::path FreezerCgroupPath(const std::string& cg_path);
+
+  // Returns true if the node supports cgroup freezing (v2 cgroup.freeze or
+  // v1 freezer controller mounted).
+  [[nodiscard]] static bool IsFreezerSupported();
+
   // Freeze/Thaw cgroup by absolute cgroup path.
   // For cgroup v1: writes "FROZEN"/"THAWED" to freezer.state
   // For cgroup v2: writes "1"/"0" to cgroup.freeze
   static bool FreezeCgroupByPath(const std::string& cg_path);
   static bool ThawCgroupByPath(const std::string& cg_path);
 
-  // Freeze/Thaw all direct child cgroups under the given path.
-  static bool FreezeChildCgroupsByPath(const std::string& cg_path);
+  // Thaw all descendant cgroups under the given path.
   static bool ThawChildCgroupsByPath(const std::string& cg_path);
+
+  // Best-effort recursive thaw of a cgroup root and its descendants before
+  // teardown/cleanup. No-op when freezer is unavailable or path is gone.
+  static void ThawCgroupTreeBestEffort(const std::filesystem::path& cg_path);
 
   // Make these functions public for use in Craned.cpp
   static std::unique_ptr<CgroupInterface> CreateOrOpen_(

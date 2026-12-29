@@ -49,7 +49,7 @@ grpc::Status CranedForPamServiceImpl::QueryStepFromPortForward(
   // this node and belong to the SSH user.
   auto accept_job = [&](job_id_t job_id) {
     auto job = g_job_mgr->QueryJob(job_id);
-    if (!job || job->Uid() != request->uid()) return false;
+    if (!job || job->Uid() != request->uid() || job->suspended) return false;
     response->set_job_id(job_id);
     response->set_ok(true);
     return true;

@@ -1336,6 +1336,12 @@ struct JobInCtld {
   void ClearLegacyTimeConstraintResync() {
     legacy_time_constraints_need_resync = false;
   }
+  bool IsControlBroadcastIncomplete() const {
+    return m_control_broadcast_incomplete_;
+  }
+  void SetControlBroadcastIncomplete(bool incomplete) {
+    m_control_broadcast_incomplete_ = incomplete;
+  }
 
   void SetActualLicenses(
       std::unordered_map<LicenseId, uint32_t>&& actual_licenses);
@@ -1472,6 +1478,16 @@ struct JobInCtld {
   void SetSubmitId(std::string id) { submit_id_ = std::move(id); }
   const std::string& SubmitId() const { return submit_id_; }
 
+  std::shared_ptr<absl::Mutex> ControlOpMutex() const {
+    return m_control_op_mtx_;
+  }
+
+ private:
+  std::shared_ptr<absl::Mutex> m_control_op_mtx_{
+      std::make_shared<absl::Mutex>()};
+  bool m_control_broadcast_incomplete_{false};
+
+ public:
   crane::ManualSpan& LifecycleSpan() { return lifecycle_span_; }
   crane::ManualSpan& PendingSpan() { return pending_span_; }
 

@@ -28,6 +28,7 @@
 #include "DeviceManager.h"
 #include "JobManager.h"
 #include "SupervisorStub.h"
+#include "absl/cleanup/cleanup.h"
 #include "crane/GrpcHelper.h"
 #include "crane/Network.h"
 #include "crane/String.h"
@@ -184,8 +185,31 @@ void CtldClientStateMachine::StopRegistration() {
     if (g_ctld_client) g_ctld_client->StopPingCtld();
   }
 
-  // Wait for any in-flight registration RPC before closing the listener.
-  absl::WriterMutexLock lock(&m_registration_rpc_mtx_);
+  // Wait only for in-flight registration RPCs here. StopRegistration() runs
+  // inside JobManager::EvSigintCb_() on JobMgrLoopThr, whereas CfgCleanupThr
+  // may be waiting on JobManager FreeSteps/FreeInvalidJobs futures; waiting
+  // for CfgCleanupThr happens in WaitForConfigCleanups() after JobManager's
+  // event loop exits and resolves any remaining cleanup futures.
+  { absl::WriterMutexLock lock(&m_registration_rpc_mtx_); }
+}
+
+void CtldClientStateMachine::WaitForConfigCleanups() {
+  absl::MutexLock cleanup_lock(&m_config_cleanup_mtx_);
+  auto done = +[](size_t* active) { return *active == 0; };
+  m_config_cleanup_mtx_.Await(
+      absl::Condition(done, &m_active_config_cleanups_));
+}
+
+bool CtldClientStateMachine::BeginConfigCleanup() {
+  absl::MutexLock cleanup_lock(&m_config_cleanup_mtx_);
+  if (m_registration_stopped_.load(std::memory_order_acquire)) return false;
+  ++m_active_config_cleanups_;
+  return true;
+}
+
+void CtldClientStateMachine::EndConfigCleanup() {
+  absl::MutexLock cleanup_lock(&m_config_cleanup_mtx_);
+  if (m_active_config_cleanups_ > 0) --m_active_config_cleanups_;
 }
 
 std::optional<Status> CtldClientStateMachine::RunRegistrationRpc(
@@ -198,6 +222,7 @@ std::optional<Status> CtldClientStateMachine::RunRegistrationRpc(
 void CtldClientStateMachine::Shutdown() {
   m_stopping_ = true;
   if (m_uvw_thread_.joinable()) m_uvw_thread_.join();
+  WaitForConfigCleanups();
 }
 
 void CtldClientStateMachine::SetActionRequestConfigCb(
@@ -259,6 +284,7 @@ bool CtldClientStateMachine::EvRecvConfigFromCtld(
             .node_topo_info = g_config.node_topo_info};
       }
       m_last_op_time_ = std::chrono::steady_clock::now();
+      m_check_reg_timeout_ = false;
       m_state_ = State::CONFIGURING;
       m_configure_in_progress_ = true;
     } else {
@@ -733,7 +759,6 @@ void CtldClient::Init() {
             completing_steps{};
         std::unordered_map<job_id_t, std::unordered_map<step_id_t, StepStatus>>
             steps_to_sync{};
-        std::unordered_set<job_id_t> refrozen_jobs{};
 
         // Define status priority for intelligent merging
         // Ctld valid status:
@@ -822,25 +847,6 @@ void CtldClient::Init() {
               continue;
             }
 
-            // Handle Suspended status from Ctld: re-freeze cgroup to ensure
-            // consistency after Craned restart
-            if (ctld_status == StepStatus::Suspended) {
-              if (refrozen_jobs.insert(job_id).second) {
-                CRANE_INFO(
-                    "[Job #{}] Ctld reports Suspended, re-freezing by "
-                    "job cgroup during recovery.",
-                    job_id);
-                auto err = g_job_mgr->SuspendJobByCgroup(job_id);
-                if (err != CraneErrCode::SUCCESS) {
-                  CRANE_WARN(
-                      "[Job #{}] Failed to re-freeze job cgroup during "
-                      "recovery: {}",
-                      job_id, CraneErrStr(err));
-                }
-              }
-              continue;
-            }
-
             if (craned_status == ctld_status) {
               continue;
             }
@@ -874,36 +880,21 @@ void CtldClient::Init() {
           }
         }
 
-        std::thread([token, session_id = arg.req.session_id(),
-                     craned_id = session.craned_id,
-                     lost_jobs = std::move(lost_jobs),
-                     lost_steps = std::move(lost_steps),
-                     invalid_steps = std::move(invalid_steps),
-                     invalid_jobs = std::move(invalid_jobs),
-                     completing_steps = std::move(completing_steps),
-                     steps_to_sync = std::move(steps_to_sync)]() mutable {
+        // Construct the worker closure before BeginConfigCleanup() so any
+        // capture allocation failure cannot leak the cleanup counter.
+        auto run_config_cleanup = [token, session_id = arg.req.session_id(),
+                                   craned_id = session.craned_id,
+                                   lost_jobs = std::move(lost_jobs),
+                                   lost_steps = std::move(lost_steps),
+                                   invalid_steps = std::move(invalid_steps),
+                                   invalid_jobs = std::move(invalid_jobs),
+                                   completing_steps =
+                                       std::move(completing_steps),
+                                   steps_to_sync =
+                                       std::move(steps_to_sync)]() mutable {
           util::SetCurrentThreadName("CfgCleanupThr");
-
-          auto wait_step_futures =
-              [](StepCleanupFutureMap&& futures) -> CraneErrCode {
-            CraneErrCode result = CraneErrCode::SUCCESS;
-            for (auto& [job_id, step_futures] : futures) {
-              for (auto& [step_id, future] : step_futures) {
-                try {
-                  auto step_result = future.get();
-                  if (step_result != CraneErrCode::SUCCESS &&
-                      result == CraneErrCode::SUCCESS) {
-                    result = step_result;
-                  }
-                } catch (const std::exception& ex) {
-                  CRANE_ERROR("[Step #{}.{}] Cleanup future failed: {}", job_id,
-                              step_id, ex.what());
-                  if (result == CraneErrCode::SUCCESS)
-                    result = CraneErrCode::ERR_SYSTEM_ERR;
-                }
-              }
-            }
-            return result;
+          absl::Cleanup end_cleanup = [] {
+            g_ctld_client_sm->EndConfigCleanup();
           };
 
           auto wait_job_futures =
@@ -947,19 +938,18 @@ void CtldClient::Init() {
 
             CraneErrCode result = CraneErrCode::SUCCESS;
             if (!non_daemon_steps.empty()) {
-              result = wait_step_futures(
+              result = JobManager::WaitStepCleanupFutures(
                   g_job_mgr->FreeSteps(std::move(non_daemon_steps)));
             }
             if (result == CraneErrCode::SUCCESS && !daemon_steps.empty()) {
-              result = wait_step_futures(
+              result = JobManager::WaitStepCleanupFutures(
                   g_job_mgr->FreeSteps(std::move(daemon_steps)));
             }
             return result;
           };
 
-          // Only terminate truly invalid steps (those not tracked by Ctld).
-          // Recovery waits for these local cleanups before Craned can become
-          // READY, so stale local supervisors cannot survive startup.
+          // Terminate invalid steps and jobs BEFORE reconciling valid jobs so
+          // stale/orphaned supervisors cannot be resumed or wedge configure.
           if (!invalid_steps.empty()) {
             CRANE_INFO("Terminating invalid steps (not tracked by Ctld): [{}].",
                        util::JobStepsToString(invalid_steps));
@@ -972,6 +962,8 @@ void CtldClient::Init() {
               return;
             }
           }
+
+          if (g_ctld_client_sm->IsRegistrationStopped()) return;
 
           if (!invalid_jobs.empty()) {
             CRANE_INFO("Freeing invalid jobs: [{}].",
@@ -986,6 +978,8 @@ void CtldClient::Init() {
               return;
             }
           }
+
+          if (g_ctld_client_sm->IsRegistrationStopped()) return;
 
           // Report status changes to Ctld for steps that need synchronization
           for (const auto& [job_id, step_status_map] : steps_to_sync) {
@@ -1016,7 +1010,17 @@ void CtldClient::Init() {
           }
           g_ctld_client_sm->EvConfigurationDone(token, session_id, lost_jobs,
                                                 lost_steps);
-        }).detach();
+        };
+
+        if (!g_ctld_client_sm || !g_ctld_client_sm->BeginConfigCleanup()) {
+          return;
+        }
+        try {
+          std::thread(std::move(run_config_cleanup)).detach();
+        } catch (...) {
+          g_ctld_client_sm->EndConfigCleanup();
+          throw;
+        }
       },
       CallbackInvokeMode::ASYNC, false);
 
@@ -1250,6 +1254,7 @@ bool CtldClient::CranedRegister_(
       static_cast<crane::grpc::DedicatedResourceInNode>(dres));
   grpc_meta->set_craned_version(CRANE_VERSION_STRING);
   grpc_meta->set_config_crc(g_config.ConfigCrcVal);
+  grpc_meta->set_cgroup_freezer_supported(CgroupManager::IsFreezerSupported());
   auto* topology = grpc_meta->mutable_node_topo_info();
   topology->set_sockets(session.node_topo_info.sockets);
   for (const auto& node : session.node_topo_info.numa_nodes)

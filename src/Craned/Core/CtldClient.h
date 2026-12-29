@@ -38,7 +38,13 @@ class CtldClientStateMachine {
   CtldClientStateMachine();
   ~CtldClientStateMachine();
   void StopRegistration();
+  void WaitForConfigCleanups();
   std::optional<Status> RunRegistrationRpc(absl::FunctionRef<Status()> rpc);
+  bool BeginConfigCleanup();
+  void EndConfigCleanup();
+  bool IsRegistrationStopped() const {
+    return m_registration_stopped_.load(std::memory_order_acquire);
+  }
   void Shutdown();
   CtldClientStateMachine(CtldClientStateMachine const&) = delete;
   CtldClientStateMachine& operator=(CtldClientStateMachine const&) = delete;
@@ -166,6 +172,8 @@ class CtldClientStateMachine {
   absl::Mutex m_mtx_;
   // Serialize shutdown with registration RPCs already queued on the pool.
   absl::Mutex m_registration_rpc_mtx_;
+  absl::Mutex m_config_cleanup_mtx_;
+  size_t m_active_config_cleanups_ ABSL_GUARDED_BY(m_config_cleanup_mtx_){0};
   std::atomic_bool m_registration_stopped_{false};
 
   // Job callbacks can read the session while holding job locks.

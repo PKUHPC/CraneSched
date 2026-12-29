@@ -191,72 +191,79 @@ std::vector<std::string> FindUnknownNodes_(
 
 constexpr size_t kMaxExecutionGroups = 256;
 
-bool PersistJobRuntimeStateNoLock_(JobInCtld* job, task_id_t job_id,
-                                   crane::grpc::JobStatus status,
-                                   absl::Time end_time, absl::Time suspend_time,
-                                   const char* failure_reason) {
-  auto prev_status = job->Status();
-  auto prev_end_time = job->EndTime();
-  auto prev_suspend_time = job->SuspendTime();
-
-  job->SetStatus(status);
-  job->SetEndTime(end_time);
-  job->SetSuspendTime(suspend_time);
-
-  if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-          0, job->JobDbId(), job->RuntimeAttr())) {
-    job->SetStatus(prev_status);
-    job->SetEndTime(prev_end_time);
-    job->SetSuspendTime(prev_suspend_time);
-    CRANE_ERROR("Failed to persist runtime state for job #{} during {}", job_id,
-                failure_reason);
-    return false;
+CraneErrCode PrecheckJobControlTargetNodes_(
+    job_id_t job_id, const std::vector<CranedId>& target_nodes,
+    std::string_view action_gerund, std::string_view action_noun,
+    bool require_freezer_support) {
+  if (target_nodes.empty()) {
+    CRANE_WARN("Job #{} has no target craned when {}", job_id, action_gerund);
+    return CraneErrCode::ERR_INVALID_PARAM;
   }
-
-  return true;
+  for (const auto& craned_id : target_nodes) {
+    if (!g_meta_container->CheckCranedOnline(craned_id)) {
+      CRANE_WARN("Job #{} {} skipped because craned {} is offline.", job_id,
+                 action_noun, craned_id);
+      return CraneErrCode::ERR_RPC_FAILURE;
+    }
+    auto stub = g_craned_keeper->GetCranedStub(craned_id);
+    if (!stub || stub->Invalid()) {
+      CRANE_WARN("Job #{} {} skipped because stub for {} is invalid.", job_id,
+                 action_noun, craned_id);
+      return CraneErrCode::ERR_RPC_FAILURE;
+    }
+    if (require_freezer_support) {
+      auto node_meta = g_meta_container->GetCranedMetaPtr(craned_id);
+      if (node_meta &&
+          node_meta->remote_meta.cgroup_freezer_supported.has_value() &&
+          !*node_meta->remote_meta.cgroup_freezer_supported) {
+        CRANE_WARN(
+            "Job #{} suspend rejected because craned {} does not support "
+            "cgroup freezer.",
+            job_id, craned_id);
+        return CraneErrCode::ERR_CGROUP;
+      }
+    }
+  }
+  return CraneErrCode::SUCCESS;
 }
 
-bool SuspendJobOnNodes_(const std::vector<CranedId>& craned_ids,
-                        const std::vector<job_id_t>& broadcast_job_ids,
-                        task_id_t job_id, const char* failure_reason) {
-  if (craned_ids.empty()) return true;
-
-  bool suspend_failed = false;
-  absl::Mutex suspend_result_mtx;
-  absl::BlockingCounter suspend_counter(craned_ids.size());
-
-  for (const auto& craned_id : craned_ids) {
+CraneErrCode BroadcastJobControlToNodes_(
+    job_id_t job_id, const std::vector<CranedId>& target_nodes,
+    std::string_view rpc_name, std::string_view action_verb,
+    absl::FunctionRef<CraneErrCode(CranedStub&)> rpc_fn) {
+  absl::Mutex err_mtx;
+  CraneErrCode first_node_err = CraneErrCode::SUCCESS;
+  absl::BlockingCounter blocking_counter(static_cast<int>(target_nodes.size()));
+  for (const auto& craned_id : target_nodes) {
     g_thread_pool->detach_task([&, craned_id]() {
       auto stub = g_craned_keeper->GetCranedStub(craned_id);
       if (!stub || stub->Invalid()) {
-        CRANE_ERROR(
-            "{} for job #{} on craned {}: stub unavailable. "
-            "Node may remain running.",
-            failure_reason, job_id, craned_id);
+        CRANE_WARN("{} stub for {} unavailable for job #{}", rpc_name,
+                   craned_id, job_id);
         {
-          absl::MutexLock lock(&suspend_result_mtx);
-          suspend_failed = true;
+          absl::MutexLock lk(&err_mtx);
+          if (first_node_err == CraneErrCode::SUCCESS) {
+            first_node_err = CraneErrCode::ERR_RPC_FAILURE;
+          }
         }
-        suspend_counter.DecrementCount();
+        blocking_counter.DecrementCount();
         return;
       }
 
-      CraneErrCode err = stub->SuspendJobs(broadcast_job_ids);
+      const CraneErrCode err = rpc_fn(*stub);
       if (err != CraneErrCode::SUCCESS) {
-        CRANE_ERROR("{} for job #{} on craned {}: {}. Node may remain running.",
-                    failure_reason, job_id, craned_id, CraneErrStr(err));
-        {
-          absl::MutexLock lock(&suspend_result_mtx);
-          suspend_failed = true;
+        CRANE_WARN("Failed to {} job #{} on craned {}: {}", action_verb, job_id,
+                   craned_id, CraneErrStr(err));
+        absl::MutexLock lk(&err_mtx);
+        if (first_node_err == CraneErrCode::SUCCESS) {
+          first_node_err = err;
         }
       }
-
-      suspend_counter.DecrementCount();
+      blocking_counter.DecrementCount();
     });
   }
-
-  suspend_counter.Wait();
-  return !suspend_failed;
+  blocking_counter.Wait();
+  return first_node_err;
 }
 
 absl::Duration SuspendedDurationForTimeConstraintChange_(const JobInCtld& job) {
@@ -3201,8 +3208,15 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
   std::vector<RunningConstraintSyncTarget> running_jobs_craneds;
 
   {
+    // Lock hierarchy: m_step_runtime_mtx_ -> m_pending_job_map_mtx_ ->
+    // m_running_job_map_mtx_.
+    std::unique_lock persistence_guard(m_step_runtime_mtx_);
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
+
+    is_pending = false;
+    is_array_parent = false;
+    running_jobs_craneds.clear();
 
     JobInCtld* job = nullptr;
     bool found = false;
@@ -3262,6 +3276,12 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
       CRANE_DEBUG("Job #{} not in Pd/Rn queue for time limit change!", job_id);
       return FormatRichErr(CraneErrCode::ERR_NON_EXISTENT, "");
     }
+    if (IsFinishedStepStatus(job->Status())) {
+      CRANE_DEBUG("Job #{} is already terminal (status {}) for time limit edit",
+                  job_id, static_cast<int>(job->Status()));
+      return FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                           "Job #{} has already terminated", job_id);
+    }
 
     std::vector<JobInCtld*> jobs_to_update{job};
 
@@ -3304,7 +3324,8 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
       }
       pending_updates.emplace_back(target, std::move(job_to_ctld));
 
-      if (target->Status() != crane::grpc::Pending) {
+      const bool target_is_running_entry = !(target == job && is_pending);
+      if (target_is_running_entry) {
         const absl::Duration suspended_duration =
             SuspendedDurationForTimeConstraintChange_(*target);
         absl::Time new_end_time = EffectiveJobEndTimeAfterTimeConstraintChange_(
@@ -3319,7 +3340,9 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
         std::optional<int64_t> node_time_limit_seconds;
         if (time_limit_seconds || resync) {
           node_time_limit_seconds =
-              absl::ToInt64Seconds(new_time_limit + suspended_duration);
+              new_time_limit >= absl::Seconds(kJobMaxTimeLimitSec)
+                  ? kJobMaxTimeLimitSec
+                  : absl::ToInt64Seconds(new_time_limit);
         }
         std::optional<int64_t> node_deadline_time = deadline_time;
         if (!node_deadline_time && resync) {
@@ -3377,8 +3400,8 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
             secs);
         runtime_attr.mutable_accumulated_suspended_duration()->set_nanos(nanos);
       }
-      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-              0, target->JobDbId(), runtime_attr)) {
+      if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, target->JobDbId(),
+                                                        runtime_attr)) {
         CRANE_ERROR("Failed to persist runtime end_time for job #{}.",
                     target->JobId());
         return FormatRichErr(CraneErrCode::ERR_UPDATE_DATABASE, "");
@@ -3470,64 +3493,6 @@ std::vector<CraneErrCode> JobScheduler::SuspendRunningJobs(
   std::vector<CraneErrCode> results;
   results.reserve(job_ids.size());
   for (task_id_t job_id : job_ids) {
-    std::vector<CranedId> executing_nodes;
-
-    auto persist_status = [&](crane::grpc::JobStatus status,
-                              const char* failure_reason) {
-      LockGuard running_guard(&m_running_job_map_mtx_);
-      auto iter = m_running_job_map_.find(job_id);
-      if (iter == m_running_job_map_.end()) {
-        CRANE_WARN("Job #{} disappeared while persisting status {} during {}",
-                   job_id, static_cast<int>(status), failure_reason);
-        return false;
-      }
-
-      JobInCtld* job = iter->second.get();
-      auto prev_status = job->Status();
-      if (prev_status == status) return true;
-
-      job->SetStatus(status);
-
-      // Manage suspend_time based on status transitions:
-      // - When transitioning to Suspended: record current time
-      // - When transitioning away from Suspended: clear suspend_time
-      absl::Time prev_suspend_time = job->SuspendTime();
-      if (status == crane::grpc::Suspended) {
-        job->SetSuspendTime(absl::Now());
-      } else if (prev_status == crane::grpc::Suspended) {
-        // Transitioning away from Suspended, clear suspend_time
-        job->SetSuspendTime(absl::InfinitePast());
-      }
-
-      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-              0, job->JobDbId(), job->RuntimeAttr())) {
-        job->SetStatus(prev_status);
-        job->SetSuspendTime(prev_suspend_time);
-        CRANE_ERROR("Failed to persist status {} for job #{} during {}",
-                    static_cast<int>(status), job_id, failure_reason);
-        return false;
-      }
-
-      return true;
-    };
-
-    auto persist_current_suspended_state = [&](absl::Time suspend_time,
-                                               const char* failure_reason) {
-      LockGuard running_guard(&m_running_job_map_mtx_);
-      auto iter = m_running_job_map_.find(job_id);
-      if (iter == m_running_job_map_.end()) {
-        CRANE_WARN(
-            "Job #{} disappeared while converging to Suspended during {}",
-            job_id, failure_reason);
-        return false;
-      }
-
-      JobInCtld* job = iter->second.get();
-      return PersistJobRuntimeStateNoLock_(job, job_id, crane::grpc::Suspended,
-                                           job->EndTime(), suspend_time,
-                                           failure_reason);
-    };
-
     // Check if job is pending (cannot be suspended).
     // Lock ordering: pending_guard before running_guard.
     {
@@ -3539,6 +3504,9 @@ std::vector<CraneErrCode> JobScheduler::SuspendRunningJobs(
       }
     }
 
+    std::shared_ptr<Mutex> op_mtx;
+    job_db_id_t expected_db_id = 0;
+    int32_t expected_requeue_count = 0;
     {
       LockGuard running_guard(&m_running_job_map_mtx_);
       auto iter = m_running_job_map_.find(job_id);
@@ -3547,186 +3515,87 @@ std::vector<CraneErrCode> JobScheduler::SuspendRunningJobs(
         results.emplace_back(CraneErrCode::ERR_NON_EXISTENT);
         continue;
       }
+      op_mtx = iter->second->ControlOpMutex();
+      expected_db_id = iter->second->JobDbId();
+      expected_requeue_count = iter->second->RequeueCount();
+    }
+
+    // Serialize Suspend/Resume/Requeue per job without holding global map locks
+    // across network RPCs.
+    LockGuard op_guard(op_mtx.get());
+    std::vector<CranedId> target_nodes;
+    {
+      std::unique_lock persistence_guard(m_step_runtime_mtx_);
+      LockGuard running_guard(&m_running_job_map_mtx_);
+      auto iter = m_running_job_map_.find(job_id);
+      if (iter == m_running_job_map_.end() ||
+          iter->second->JobDbId() != expected_db_id ||
+          iter->second->RequeueCount() != expected_requeue_count) {
+        CRANE_TRACE("Job #{} not in Rn queue for suspend", job_id);
+        results.emplace_back(CraneErrCode::ERR_NON_EXISTENT);
+        continue;
+      }
 
       JobInCtld* job = iter->second.get();
-      if (job->Status() == crane::grpc::Suspended) {
-        CRANE_TRACE("Job #{} already suspended", job_id);
+      const bool retry_incomplete_suspend =
+          job->Status() == crane::grpc::Suspended &&
+          job->IsControlBroadcastIncomplete();
+      if ((job->Status() != crane::grpc::Running &&
+           !retry_incomplete_suspend) ||
+          job->IsContainer()) {
+        CRANE_TRACE("Job #{} is not suspendable (status {}, container={})",
+                    job_id, static_cast<int>(job->Status()),
+                    job->IsContainer());
         results.emplace_back(CraneErrCode::ERR_INVALID_PARAM);
         continue;
       }
-      if (job->Status() != crane::grpc::Running) {
-        CRANE_TRACE("Job #{} is not running (status {}) for suspend", job_id,
-                    static_cast<int>(job->Status()));
-        results.emplace_back(CraneErrCode::ERR_INVALID_PARAM);
+
+      target_nodes = !job->CranedIds().empty() ? job->CranedIds()
+                                               : job->executing_craned_ids;
+      const CraneErrCode precheck_err = PrecheckJobControlTargetNodes_(
+          job_id, target_nodes, "suspending", "suspend",
+          /*require_freezer_support=*/true);
+      if (precheck_err != CraneErrCode::SUCCESS) {
+        results.emplace_back(precheck_err);
         continue;
       }
 
-      executing_nodes = job->executing_craned_ids;
-    }
-
-    if (executing_nodes.empty()) {
-      CRANE_WARN("Job #{} has no executing craned when suspending", job_id);
-      results.emplace_back(CraneErrCode::ERR_INVALID_PARAM);
-      continue;
-    }
-
-    std::vector<CranedId> offline_nodes;
-    offline_nodes.reserve(executing_nodes.size());
-    for (const auto& craned_id : executing_nodes) {
-      if (!g_meta_container->CheckCranedOnline(craned_id)) {
-        offline_nodes.push_back(craned_id);
+      if (!retry_incomplete_suspend) {
+        const auto prev_status = job->Status();
+        const auto prev_suspend_time = job->SuspendTime();
+        job->SetStatus(crane::grpc::Suspended);
+        job->SetSuspendTime(absl::Now());
+        if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job->JobDbId(),
+                                                          job->RuntimeAttr())) {
+          job->SetStatus(prev_status);
+          job->SetSuspendTime(prev_suspend_time);
+          CRANE_ERROR("Failed to persist Suspended status for job #{}", job_id);
+          results.emplace_back(CraneErrCode::ERR_UPDATE_DATABASE);
+          continue;
+        }
       }
     }
 
-    if (!offline_nodes.empty()) {
-      // Ensure suspension only proceeds when every craned involved is online.
-      CRANE_WARN("Job #{} suspend skipped because craned(s) {} are offline.",
-                 job_id, absl::StrJoin(offline_nodes, ","));
-      results.emplace_back(CraneErrCode::ERR_RPC_FAILURE);
-      continue;
-    }
+    // Forward-only broadcast (zero rollback): authoritative state is committed.
+    // Surface any node RPC/freezer error and allow an explicit retry to
+    // converge remaining online nodes without resetting SuspendTime.
+    const std::vector<job_id_t> broadcast_job_ids{job_id};
+    const CraneErrCode first_node_err = BroadcastJobControlToNodes_(
+        job_id, target_nodes, "SuspendJobs", "suspend",
+        [&](CranedStub& stub) { return stub.SuspendJobs(broadcast_job_ids); });
 
-    std::vector<job_id_t> broadcast_job_ids{job_id};
-    CraneErrCode failure_code = CraneErrCode::SUCCESS;
-    bool has_failure = false;
-    Mutex result_mtx;
-    std::vector<CranedId> suspended_nodes;
-    suspended_nodes.reserve(executing_nodes.size());
-
-    // Set status to Suspended BEFORE freezing cgroups to close the race window.
-    // This ensures the scheduling thread will skip this job immediately.
-    if (!persist_status(crane::grpc::Suspended, "pre-suspend status change")) {
-      CRANE_ERROR(
-          "Failed to persist Suspended status for job #{} before freezing",
-          job_id);
-      results.emplace_back(CraneErrCode::ERR_GENERIC_FAILURE);
-      continue;
-    }
-
-    // Broadcast SuspendJobs via the thread pool and track successes/errors.
-    absl::BlockingCounter blocking_counter(executing_nodes.size());
-    for (const auto& craned_id : executing_nodes) {
-      g_thread_pool->detach_task([&, craned_id]() {
-        auto stub = g_craned_keeper->GetCranedStub(craned_id);
-        if (!stub || stub->Invalid()) {
-          CRANE_WARN("SuspendJobs stub for {} unavailable", craned_id);
-          {
-            LockGuard lock(&result_mtx);
-            if (failure_code == CraneErrCode::SUCCESS)
-              failure_code = CraneErrCode::ERR_RPC_FAILURE;
-            has_failure = true;
-          }
-          blocking_counter.DecrementCount();
-          return;
-        }
-
-        CraneErrCode err = stub->SuspendJobs(broadcast_job_ids);
-        if (err != CraneErrCode::SUCCESS) {
-          CRANE_ERROR("Failed to suspend job #{} on craned {}: {}", job_id,
-                      craned_id, CraneErrStr(err));
-          {
-            LockGuard lock(&result_mtx);
-            if (failure_code == CraneErrCode::SUCCESS) failure_code = err;
-            has_failure = true;
-          }
-        } else {
-          LockGuard lock(&result_mtx);
-          suspended_nodes.emplace_back(craned_id);
-        }
-
-        blocking_counter.DecrementCount();
-      });
-    }
-
-    blocking_counter.Wait();
-
-    if (has_failure) {
-      CRANE_ERROR(
-          "Job #{} suspend partially failed on node(s); rolling back by "
-          "resuming successfully suspended nodes and reverting status.",
-          job_id);
-
-      bool rollback_resume_failed = false;
-      if (!suspended_nodes.empty()) {
-        absl::BlockingCounter rollback_counter(suspended_nodes.size());
-        Mutex rollback_result_mtx;
-        for (const auto& craned_id : suspended_nodes) {
-          g_thread_pool->detach_task([&, craned_id]() {
-            auto stub = g_craned_keeper->GetCranedStub(craned_id);
-            if (!stub || stub->Invalid()) {
-              CRANE_ERROR(
-                  "Rollback resume failed for job #{} on craned {}: "
-                  "stub unavailable. Node may remain frozen.",
-                  job_id, craned_id);
-              {
-                LockGuard lock(&rollback_result_mtx);
-                rollback_resume_failed = true;
-              }
-              rollback_counter.DecrementCount();
-              return;
-            }
-
-            CraneErrCode rb_err = stub->ResumeJobs(broadcast_job_ids);
-            if (rb_err != CraneErrCode::SUCCESS) {
-              CRANE_ERROR(
-                  "Rollback resume failed for job #{} on craned {}: {}. "
-                  "Node may remain frozen.",
-                  job_id, craned_id, CraneErrStr(rb_err));
-              {
-                LockGuard lock(&rollback_result_mtx);
-                rollback_resume_failed = true;
-              }
-            }
-
-            rollback_counter.DecrementCount();
-          });
-        }
-        rollback_counter.Wait();
+    {
+      LockGuard running_guard(&m_running_job_map_mtx_);
+      if (auto it = m_running_job_map_.find(job_id);
+          it != m_running_job_map_.end() &&
+          it->second->JobDbId() == expected_db_id &&
+          it->second->RequeueCount() == expected_requeue_count) {
+        it->second->SetControlBroadcastIncomplete(first_node_err !=
+                                                  CraneErrCode::SUCCESS);
       }
-
-      // Rollback status to Running only if all nodes were successfully resumed.
-      // If rollback resume failed, keep status as Suspended to reflect reality.
-      if (!rollback_resume_failed) {
-        if (!persist_status(crane::grpc::Running,
-                            "rollback after suspend failure")) {
-          CRANE_ERROR(
-              "Failed to rollback status to Running for job #{} after suspend "
-              "failure. Re-suspending all nodes to converge with ctld state.",
-              job_id);
-
-          if (SuspendJobOnNodes_(executing_nodes, broadcast_job_ids, job_id,
-                                 "Converge suspend failed")) {
-            const absl::Time converge_suspend_time = absl::Now();
-            if (!persist_current_suspended_state(
-                    converge_suspend_time,
-                    "converging after suspend rollback status persist "
-                    "failure")) {
-              CRANE_ERROR(
-                  "Job #{} was re-suspended to match ctld state, but failed "
-                  "to persist the refreshed suspend_time.",
-                  job_id);
-            }
-          } else {
-            CRANE_ERROR(
-                "Job #{} converge suspend incomplete after suspend rollback "
-                "status persist failure. Manual intervention may be required.",
-                job_id);
-          }
-        }
-      } else {
-        CRANE_ERROR(
-            "Job #{} rollback incomplete: some nodes may remain frozen while "
-            "status is Suspended. Manual intervention may be required.",
-            job_id);
-      }
-
-      results.emplace_back(failure_code == CraneErrCode::SUCCESS
-                               ? CraneErrCode::ERR_GENERIC_FAILURE
-                               : failure_code);
-      continue;
     }
 
-    results.emplace_back(CraneErrCode::SUCCESS);
+    results.emplace_back(first_node_err);
   }
   return results;
 }
@@ -3736,76 +3605,9 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
   std::vector<CraneRichError> results;
   results.reserve(job_ids.size());
   for (task_id_t job_id : job_ids) {
-    std::vector<CranedId> executing_nodes;
-    int64_t new_time_limit_secs = 0;
-    std::optional<int64_t> new_deadline_secs;
-    absl::Time prev_end_time = absl::InfinitePast();
-    absl::Time prev_suspend_time = absl::InfinitePast();
-    absl::Duration prev_accumulated_suspended = absl::ZeroDuration();
-    bool resume_prep_applied = false;
-
-    auto rollback_resume_preparation = [&] {
-      if (!resume_prep_applied) return;
-
-      LockGuard running_guard(&m_running_job_map_mtx_);
-      auto iter = m_running_job_map_.find(job_id);
-      if (iter == m_running_job_map_.end()) {
-        CRANE_WARN("Job #{} disappeared while rolling back resume preparation.",
-                   job_id);
-        return;
-      }
-
-      JobInCtld* job = iter->second.get();
-      job->SetEndTime(prev_end_time);
-      job->SetSuspendTime(prev_suspend_time);
-      job->SetAccumulatedSuspendedDuration(prev_accumulated_suspended);
-
-      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-              0, job->JobDbId(), job->RuntimeAttr())) {
-        CRANE_WARN(
-            "Failed to persist rollback of resume preparation for job #{}",
-            job_id);
-      }
-    };
-
-    auto persist_resuspended_state_after_failed_resume =
-        [&](absl::Time rollback_suspend_time, const char* failure_reason) {
-          LockGuard running_guard(&m_running_job_map_mtx_);
-          auto iter = m_running_job_map_.find(job_id);
-          if (iter == m_running_job_map_.end()) {
-            CRANE_WARN(
-                "Job #{} disappeared while persisting resuspended state during "
-                "{}.",
-                job_id, failure_reason);
-            return false;
-          }
-
-          JobInCtld* job = iter->second.get();
-          // Keep the already-extended end_time because the suspend interval
-          // before this resume attempt is real. Only time after the rollback
-          // re-freeze should count as newly suspended.
-          return PersistJobRuntimeStateNoLock_(
-              job, job_id, crane::grpc::Suspended, job->EndTime(),
-              rollback_suspend_time, failure_reason);
-        };
-
-    auto persist_running_after_incomplete_resume_rollback =
-        [&](const char* failure_reason) {
-          LockGuard running_guard(&m_running_job_map_mtx_);
-          auto iter = m_running_job_map_.find(job_id);
-          if (iter == m_running_job_map_.end()) {
-            CRANE_WARN(
-                "Job #{} disappeared while persisting Running state during {}.",
-                job_id, failure_reason);
-            return false;
-          }
-
-          JobInCtld* job = iter->second.get();
-          return PersistJobRuntimeStateNoLock_(
-              job, job_id, crane::grpc::Running, job->EndTime(),
-              absl::InfinitePast(), failure_reason);
-        };
-
+    std::shared_ptr<Mutex> op_mtx;
+    job_db_id_t expected_db_id = 0;
+    int32_t expected_requeue_count = 0;
     {
       LockGuard running_guard(&m_running_job_map_mtx_);
       auto iter = m_running_job_map_.find(job_id);
@@ -3814,404 +3616,126 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
         results.emplace_back(FormatRichErr(CraneErrCode::ERR_NON_EXISTENT, ""));
         continue;
       }
-
-      JobInCtld* job = iter->second.get();
-      if (job->Status() != crane::grpc::Suspended) {
-        CRANE_TRACE("Job #{} is not suspended (status {}) for resume", job_id,
-                    static_cast<int>(job->Status()));
-        results.emplace_back(
-            FormatRichErr(CraneErrCode::ERR_INVALID_PARAM, ""));
-        continue;
-      }
-
-      executing_nodes = job->executing_craned_ids;
-      if (executing_nodes.empty()) {
-        CRANE_WARN("Job #{} has no executing craned when resuming", job_id);
-        results.emplace_back(
-            FormatRichErr(CraneErrCode::ERR_INVALID_PARAM, ""));
-        continue;
-      }
-
-      prev_end_time = job->EndTime();
-      prev_suspend_time = job->SuspendTime();
-      prev_accumulated_suspended = job->AccumulatedSuspendedDuration();
-
-      // Extend end_time BEFORE sending resume RPC to avoid race condition
-      // with StepStatusChangeAsyncCb_. If the job completes immediately
-      // after SIGCONT (e.g. sleep timer expired during suspension),
-      // the completion handler will already see the extended end_time
-      // since both code paths contend on m_running_job_map_mtx_.
-      //
-      // IMPORTANT: Preserve accumulated suspended duration independently of
-      // deadline-clipped end_time so later deadline-only updates still check
-      // reservations and compute controller end_time against the node's true
-      // time_limit + accumulated_suspended_duration target.
-      absl::Duration new_accumulated_suspended =
-          SuspendedDurationForTimeConstraintChange_(*job);
-      if (job->SuspendTime() != absl::InfinitePast()) {
-        absl::Duration suspended_duration = absl::Now() - job->SuspendTime();
-        if (suspended_duration > absl::ZeroDuration()) {
-          new_accumulated_suspended += suspended_duration;
-          absl::Time new_end_time =
-              job->StartTime() + job->time_limit + new_accumulated_suspended;
-
-          // If deadline is set, take the minimum of extended end_time and
-          // deadline
-          if (job->deadline_time !=
-              absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
-            new_end_time = std::min(new_end_time, job->deadline_time);
-            CRANE_INFO(
-                "Job #{} pre-resume: extended end_time by {:.1f}s "
-                "(suspended duration), capped by deadline. New end_time: {}",
-                job_id, absl::ToDoubleSeconds(suspended_duration),
-                absl::FormatTime(new_end_time));
-          } else {
-            CRANE_INFO(
-                "Job #{} pre-resume: extended end_time by {:.1f}s "
-                "(suspended duration). New end_time: {}",
-                job_id, absl::ToDoubleSeconds(suspended_duration),
-                absl::FormatTime(new_end_time));
-          }
-
-          if (auto err = g_meta_container->CheckReservationEndTime(
-                  job->reservation, job->ReservationCreationOrder(),
-                  job->AllocatedRes(), job->EndTime(), new_end_time);
-              err.code() != CraneErrCode::SUCCESS) {
-            results.emplace_back(std::move(err));
-            continue;
-          }
-          job->SetEndTime(new_end_time);
-          job->SetAccumulatedSuspendedDuration(new_accumulated_suspended);
-        }
-        job->SetSuspendTime(absl::InfinitePast());
-      }
-
-      // Persist the updated end_time and reset suspend_time together.
-      if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-              0, job->JobDbId(), job->RuntimeAttr())) {
-        job->SetEndTime(prev_end_time);
-        job->SetSuspendTime(prev_suspend_time);
-        job->SetAccumulatedSuspendedDuration(prev_accumulated_suspended);
-        CRANE_ERROR("Failed to persist pre-resume runtime attrs for job #{}",
-                    job_id);
-        results.emplace_back(
-            FormatRichErr(CraneErrCode::ERR_GENERIC_FAILURE, ""));
-        continue;
-      }
-
-      resume_prep_applied = true;
-
-      // Keep time_limit (including accumulated suspended duration) and
-      // deadline independent so craned/csupervisor select the true cause.
-      new_time_limit_secs =
-          absl::ToInt64Seconds(job->time_limit + new_accumulated_suspended);
-
-      // Also send deadline to craned if it's set
-      if (job->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
-        new_deadline_secs = absl::ToUnixSeconds(job->deadline_time);
-      }
+      op_mtx = iter->second->ControlOpMutex();
+      expected_db_id = iter->second->JobDbId();
+      expected_requeue_count = iter->second->RequeueCount();
     }
 
-    std::vector<CranedId> offline_nodes;
-    offline_nodes.reserve(executing_nodes.size());
-    for (const auto& craned_id : executing_nodes) {
-      if (!g_meta_container->CheckCranedOnline(craned_id)) {
-        offline_nodes.push_back(craned_id);
-      }
-    }
-
-    if (!offline_nodes.empty()) {
-      CRANE_WARN("Job #{} resume skipped because craned(s) {} are offline.",
-                 job_id, absl::StrJoin(offline_nodes, ","));
-      rollback_resume_preparation();
-      results.emplace_back(FormatRichErr(CraneErrCode::ERR_RPC_FAILURE, ""));
-      continue;
-    }
-
-    std::vector<job_id_t> broadcast_job_ids{job_id};
-    CraneErrCode failure_code = CraneErrCode::SUCCESS;
-    bool has_failure = false;
-    Mutex result_mtx;
-    std::vector<CranedId> resumed_nodes;
-    resumed_nodes.reserve(executing_nodes.size());
-
-    // Broadcast ResumeJobs via the thread pool and track successes/errors.
-    absl::BlockingCounter blocking_counter(executing_nodes.size());
-    for (const auto& craned_id : executing_nodes) {
-      g_thread_pool->detach_task([&, craned_id]() {
-        auto stub = g_craned_keeper->GetCranedStub(craned_id);
-        if (!stub || stub->Invalid()) {
-          CRANE_WARN("ResumeJobs stub for {} unavailable", craned_id);
-          {
-            LockGuard lock(&result_mtx);
-            if (failure_code == CraneErrCode::SUCCESS)
-              failure_code = CraneErrCode::ERR_RPC_FAILURE;
-            has_failure = true;
-          }
-          blocking_counter.DecrementCount();
-          return;
-        }
-
-        CraneErrCode err = stub->ResumeJobs(broadcast_job_ids);
-        if (err != CraneErrCode::SUCCESS) {
-          CRANE_ERROR("Failed to resume job #{} on craned {}: {}", job_id,
-                      craned_id, CraneErrStr(err));
-          {
-            LockGuard lock(&result_mtx);
-            if (failure_code == CraneErrCode::SUCCESS) failure_code = err;
-            has_failure = true;
-          }
-        } else {
-          LockGuard lock(&result_mtx);
-          resumed_nodes.emplace_back(craned_id);
-        }
-
-        blocking_counter.DecrementCount();
-      });
-    }
-
-    blocking_counter.Wait();
-
-    if (has_failure) {
-      CRANE_ERROR(
-          "Job #{} resume partially failed on node(s); rolling back by "
-          "re-suspending successfully resumed nodes.",
-          job_id);
-
-      const bool rollback_suspend_succeeded = SuspendJobOnNodes_(
-          resumed_nodes, broadcast_job_ids, job_id, "Rollback suspend failed");
-
-      if (resumed_nodes.empty()) {
-        rollback_resume_preparation();
-      } else if (rollback_suspend_succeeded) {
-        if (!persist_resuspended_state_after_failed_resume(
-                absl::Now(), "partial resume rollback")) {
-          CRANE_WARN(
-              "Failed to persist resuspended state for job #{} after partial "
-              "resume rollback",
-              job_id);
-        }
-      } else {
-        if (!persist_running_after_incomplete_resume_rollback(
-                "partial resume rollback incomplete")) {
-          CRANE_ERROR(
-              "Job #{} rollback incomplete after partial resume failure and "
-              "failed to persist fallback Running state.",
-              job_id);
-        }
-        CRANE_ERROR(
-            "Job #{} rollback incomplete after partial resume failure: some "
-            "nodes may remain running. Manual intervention may be required.",
-            job_id);
-      }
-
-      results.emplace_back(FormatRichErr(failure_code == CraneErrCode::SUCCESS
-                                             ? CraneErrCode::ERR_GENERIC_FAILURE
-                                             : failure_code,
-                                         ""));
-      continue;
-    }
-
+    LockGuard op_guard(op_mtx.get());
+    std::vector<CranedId> target_nodes;
     {
+      std::unique_lock persistence_guard(m_step_runtime_mtx_);
       LockGuard running_guard(&m_running_job_map_mtx_);
       auto iter = m_running_job_map_.find(job_id);
-      if (iter == m_running_job_map_.end()) {
-        // Job completed concurrently after resume RPC returned.
-        // end_time was already extended before the RPC (under the same
-        // lock), so the completion handler used the correct value.
-        CRANE_INFO(
-            "Job #{} completed concurrently after resume RPC; "
-            "end_time was pre-extended.",
-            job_id);
-        results.emplace_back(FormatRichErr(CraneErrCode::SUCCESS, ""));
+      if (iter == m_running_job_map_.end() ||
+          iter->second->JobDbId() != expected_db_id ||
+          iter->second->RequeueCount() != expected_requeue_count) {
+        CRANE_TRACE("Job #{} not in Rn queue for resume", job_id);
+        results.emplace_back(FormatRichErr(CraneErrCode::ERR_NON_EXISTENT, ""));
         continue;
       }
 
       JobInCtld* job = iter->second.get();
+      const bool retry_incomplete_resume =
+          job->Status() == crane::grpc::Running &&
+          job->IsControlBroadcastIncomplete();
+      if ((job->Status() != crane::grpc::Suspended &&
+           !retry_incomplete_resume) ||
+          job->IsContainer()) {
+        CRANE_TRACE("Job #{} is not resumable (status {}, container={})",
+                    job_id, static_cast<int>(job->Status()),
+                    job->IsContainer());
+        results.emplace_back(
+            FormatRichErr(CraneErrCode::ERR_INVALID_PARAM, ""));
+        continue;
+      }
 
-      if (job->Status() != crane::grpc::Running) {
-        auto prev_status = job->Status();
-        job->SetStatus(crane::grpc::Running);
-        if (!g_embedded_db_client->UpdateRuntimeAttrOfJobIfExists(
-                0, job->JobDbId(), job->RuntimeAttr())) {
-          job->SetStatus(prev_status);
-          CRANE_ERROR("Failed to persist resumed status for job #{}", job_id);
+      target_nodes = !job->CranedIds().empty() ? job->CranedIds()
+                                               : job->executing_craned_ids;
+      const CraneErrCode precheck_err = PrecheckJobControlTargetNodes_(
+          job_id, target_nodes, "resuming", "resume",
+          /*require_freezer_support=*/false);
+      if (precheck_err != CraneErrCode::SUCCESS) {
+        results.emplace_back(FormatRichErr(precheck_err, ""));
+        continue;
+      }
 
-          if (SuspendJobOnNodes_(
-                  executing_nodes, broadcast_job_ids, job_id,
-                  "Rollback suspend failed after status persist failure")) {
-            const absl::Time rollback_suspend_time = absl::Now();
+      if (!retry_incomplete_resume) {
+        const auto prev_status = job->Status();
+        const auto prev_end_time = job->EndTime();
+        const auto prev_suspend_time = job->SuspendTime();
+        const auto prev_accumulated_suspended =
+            job->AccumulatedSuspendedDuration();
 
-            // Keep the extended end_time because the prior suspended interval
-            // has already been accounted for before sending ResumeJobs.
-            if (!PersistJobRuntimeStateNoLock_(
-                    job, job_id, crane::grpc::Suspended, job->EndTime(),
-                    rollback_suspend_time,
-                    "resume status persist failure rollback")) {
-              CRANE_WARN(
-                  "Failed to persist rollback after resume status persist "
-                  "failure for job #{}",
-                  job_id);
+        absl::Duration new_accumulated_suspended =
+            SuspendedDurationForTimeConstraintChange_(*job);
+        absl::Time new_end_time = prev_end_time;
+        if (job->SuspendTime() != absl::InfinitePast()) {
+          absl::Duration suspended_duration = absl::Now() - job->SuspendTime();
+          if (suspended_duration > absl::ZeroDuration()) {
+            new_accumulated_suspended += suspended_duration;
+            if (job->time_limit >= absl::Seconds(kJobMaxTimeLimitSec)) {
+              new_end_time = job->StartTime() + job->time_limit;
+            } else {
+              new_end_time = job->StartTime() + job->time_limit +
+                             new_accumulated_suspended;
             }
-          } else {
-            if (!PersistJobRuntimeStateNoLock_(
-                    job, job_id, crane::grpc::Running, job->EndTime(),
-                    absl::InfinitePast(),
-                    "resume status persist failure incomplete rollback")) {
-              CRANE_ERROR(
-                  "Job #{} rollback incomplete after resume status persist "
-                  "failure and failed to persist fallback Running state.",
-                  job_id);
+
+            if (job->deadline_time !=
+                absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
+              new_end_time = std::min(new_end_time, job->deadline_time);
             }
-            CRANE_ERROR(
-                "Job #{} rollback incomplete after resume status persist "
-                "failure: some nodes may remain running. Manual intervention "
-                "may be required.",
-                job_id);
+
+            if (auto err = g_meta_container->CheckReservationEndTime(
+                    job->reservation, job->ReservationCreationOrder(),
+                    job->AllocatedRes(), job->EndTime(), new_end_time);
+                err.code() != CraneErrCode::SUCCESS) {
+              results.emplace_back(std::move(err));
+              continue;
+            }
           }
+        }
+
+        job->SetStatus(crane::grpc::Running);
+        job->SetEndTime(new_end_time);
+        job->SetAccumulatedSuspendedDuration(new_accumulated_suspended);
+        job->SetSuspendTime(absl::InfinitePast());
+
+        if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(0, job->JobDbId(),
+                                                          job->RuntimeAttr())) {
+          job->SetStatus(prev_status);
+          job->SetEndTime(prev_end_time);
+          job->SetSuspendTime(prev_suspend_time);
+          job->SetAccumulatedSuspendedDuration(prev_accumulated_suspended);
+          CRANE_ERROR("Failed to persist resumed runtime attrs for job #{}",
+                      job_id);
           results.emplace_back(
-              FormatRichErr(CraneErrCode::ERR_GENERIC_FAILURE, ""));
+              FormatRichErr(CraneErrCode::ERR_UPDATE_DATABASE, ""));
           continue;
         }
       }
     }
 
-    // Notify all executing craned nodes about the effective time limit and
-    // deadline so they can reset their termination timers correctly. The timer
-    // on craned side should be min(end_time, deadline) - now. If any node
-    // fails, rollback the entire resume operation. Check again if job still
-    // exists before updating time limits.
-    bool job_still_exists = false;
-    {
-      LockGuard running_guard(&m_running_job_map_mtx_);
-      job_still_exists = m_running_job_map_.contains(job_id);
-    }
-
-    if (!job_still_exists) {
-      // Job completed between status update and time limit update.
-      CRANE_INFO(
-          "Job #{} completed before time limit update; skipping time limit "
-          "update.",
-          job_id);
-      results.emplace_back(FormatRichErr(CraneErrCode::SUCCESS, ""));
-      continue;
-    }
-
-    bool timelimit_update_failed = false;
-    CraneErrCode timelimit_failure_code = CraneErrCode::SUCCESS;
-    for (const CranedId& craned_id : executing_nodes) {
-      auto stub = g_craned_keeper->GetCranedStub(craned_id);
-      if (stub && !stub->Invalid()) {
-        CraneErrCode err = stub->ChangeJobTimeConstraint(
-            job_id, new_time_limit_secs, new_deadline_secs);
-        if (err != CraneErrCode::SUCCESS) {
-          // Check if job completed concurrently before treating as failure
-          bool job_completed = false;
-          {
-            LockGuard running_guard(&m_running_job_map_mtx_);
-            job_completed = !m_running_job_map_.contains(job_id);
-          }
-
-          if (job_completed) {
-            CRANE_INFO(
-                "Job #{} completed concurrently during time limit update on "
-                "craned {}. Treating as success.",
-                job_id, craned_id);
-            // Job completed, no need to continue updating other nodes
-            break;
-          }
-
-          CRANE_ERROR(
-              "Failed to update time constraint of job #{} on craned {} "
-              "after resume: {}. Rolling back resume operation.",
-              job_id, craned_id, CraneErrStr(err));
-          timelimit_update_failed = true;
-          timelimit_failure_code = err;
-          break;
-        }
-      } else {
-        // Check if job completed concurrently before treating stub
-        // unavailability as failure
-        bool job_completed = false;
-        {
-          LockGuard running_guard(&m_running_job_map_mtx_);
-          job_completed = !m_running_job_map_.contains(job_id);
-        }
-
-        if (job_completed) {
-          CRANE_INFO(
-              "Job #{} completed concurrently; stub unavailable for craned {} "
-              "is acceptable. Treating as success.",
-              job_id, craned_id);
-          // Job completed, no need to continue updating other nodes
-          break;
-        }
-
-        CRANE_ERROR(
-            "Failed to get valid stub for craned {} when updating time limit "
-            "of job #{}. Rolling back resume operation.",
-            craned_id, job_id);
-        timelimit_update_failed = true;
-        timelimit_failure_code = CraneErrCode::ERR_RPC_FAILURE;
-        break;
-      }
-    }
-
-    if (timelimit_update_failed) {
-      // Rollback: re-suspend the job on all nodes
-      const bool rollback_suspend_succeeded = SuspendJobOnNodes_(
-          executing_nodes, broadcast_job_ids, job_id,
-          "Rollback suspend failed after timelimit update failure");
-
-      // Rollback status and time attributes only if all nodes were successfully
-      // suspended
-      {
-        LockGuard running_guard(&m_running_job_map_mtx_);
-        auto iter = m_running_job_map_.find(job_id);
-        if (iter != m_running_job_map_.end()) {
-          JobInCtld* job = iter->second.get();
-
-          if (rollback_suspend_succeeded) {
-            // Keep the extended end_time so the already-finished suspend
-            // interval before this resume attempt remains accounted for.
-            if (!PersistJobRuntimeStateNoLock_(
-                    job, job_id, crane::grpc::Suspended, job->EndTime(),
-                    absl::Now(), "timelimit update failure rollback")) {
-              CRANE_WARN(
-                  "Failed to persist rollback status for job #{} after "
-                  "timelimit update failure",
-                  job_id);
-            }
-          } else {
-            // Some nodes failed to suspend, keep status as Running and keep
-            // extended time to reflect reality (job is still running with
-            // extended time limit)
-            CRANE_ERROR(
-                "Job #{} rollback incomplete: some nodes may remain running "
-                "while "
-                "others are suspended. Status kept as Running with extended "
-                "time. "
-                "Manual intervention may be required.",
-                job_id);
-            // Do NOT rollback end_time/suspend_time because the job is still
-            // running and needs the extended time limit
-          }
-        }
-      }
-
-      results.emplace_back(FormatRichErr(timelimit_failure_code, ""));
-      continue;
-    }
+    // Forward-only broadcast (zero rollback): authoritative state is committed.
+    // Surface any node RPC/freezer error and allow an explicit retry to
+    // converge remaining online nodes without double-counting suspended time.
+    const std::vector<job_id_t> broadcast_job_ids{job_id};
+    const CraneErrCode first_node_err = BroadcastJobControlToNodes_(
+        job_id, target_nodes, "ResumeJobs", "resume",
+        [&](CranedStub& stub) { return stub.ResumeJobs(broadcast_job_ids); });
 
     {
       LockGuard running_guard(&m_running_job_map_mtx_);
-      if (auto iter = m_running_job_map_.find(job_id);
-          iter != m_running_job_map_.end()) {
-        iter->second->ClearLegacyTimeConstraintResync();
+      if (auto it = m_running_job_map_.find(job_id);
+          it != m_running_job_map_.end() &&
+          it->second->JobDbId() == expected_db_id &&
+          it->second->RequeueCount() == expected_requeue_count) {
+        it->second->SetControlBroadcastIncomplete(first_node_err !=
+                                                  CraneErrCode::SUCCESS);
       }
     }
 
-    results.emplace_back(FormatRichErr(CraneErrCode::SUCCESS, ""));
+    results.emplace_back(FormatRichErr(first_node_err, ""));
   }
   return results;
 }
@@ -5236,6 +4760,7 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
   crane::grpc::RequeueJobReply reply;
   uid_t operator_uid = request.operator_uid();
 
+  std::lock_guard persistence_guard(m_step_runtime_mtx_);
   LockGuard pending_guard(&m_pending_job_map_mtx_);
   LockGuard running_guard(&m_running_job_map_mtx_);
 
@@ -7145,7 +6670,14 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
     step_db_id_t db_id;
     crane::grpc::RuntimeAttrOfStep attr;
   };
+  struct JobRuntimeSnapshot {
+    job_id_t job_id;
+    job_db_id_t db_id;
+    std::string traceparent;
+    crane::grpc::RuntimeAttrOfJob attr;
+  };
   std::vector<StepRuntimeSnapshot> rn_steps;
+  std::vector<JobRuntimeSnapshot> rn_jobs;
   {
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     LockGuard running_guard(&m_running_job_map_mtx_);
@@ -7402,6 +6934,19 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
         m_array_manager_->OnChildStarted(job);
       }
     }
+    rn_jobs.reserve(context.rn_job_raw_ptrs.size());
+    for (auto* job : context.rn_job_raw_ptrs) {
+      context.job_traceparents[job->JobId()] = job->Traceparent();
+      if (!context.job_raw_ptrs.contains(job)) {
+        rn_jobs.push_back({.job_id = job->JobId(),
+                           .db_id = job->JobDbId(),
+                           .traceparent = job->Traceparent(),
+                           .attr = job->RuntimeAttr()});
+      }
+    }
+    for (auto* job : context.job_raw_ptrs) {
+      context.job_traceparents[job->JobId()] = job->Traceparent();
+    }
     SpliceFinalArrayParentsFromPendingMapNoLock_(final_array_parents);
   }  // Release m_pending_job_map_mtx_, m_running_job_map_mtx_ and
      // m_job_indexes_mtx_
@@ -7432,11 +6977,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   sc_span.SetAttribute("resource_released_job_count",
                        static_cast<int64_t>(resource_released_job_count));
 
-  // Populate traceparent lookup for RPC worker threads
-  for (auto* job : context.rn_job_raw_ptrs)
-    context.job_traceparents[job->JobId()] = job->Traceparent();
-  for (auto* job : context.job_raw_ptrs)
-    context.job_traceparents[job->JobId()] = job->Traceparent();
+  // Populate remaining traceparent lookup entries for RPC worker threads
   {
     LockGuard running_guard(&m_running_job_map_mtx_);
     for (const auto& [craned_id, job_steps] : context.craned_step_exec_map) {
@@ -7731,7 +7272,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       }
     }
   }
-  persistence_guard.unlock();
   auto step_txn_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - step_txn_begin)
                          .count();
@@ -7740,11 +7280,6 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
   db_commit_span.SetAttribute("step_runtime_update_ms", step_txn_ms);
   bool job_updates_ok = true;
   auto job_txn_begin = std::chrono::steady_clock::now();
-  std::vector<JobInCtld*> rn_jobs;
-  rn_jobs.reserve(context.rn_job_raw_ptrs.size());
-  for (auto* job : context.rn_job_raw_ptrs) {
-    if (!context.job_raw_ptrs.contains(job)) rn_jobs.push_back(job);
-  }
   db_commit_span.SetAttribute("job_runtime_update_count",
                               static_cast<int64_t>(rn_jobs.size()));
   for (size_t begin = 0; begin < rn_jobs.size(); begin += db_chunk_size) {
@@ -7771,15 +7306,15 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       updates_span.SetAttribute("chunk_size",
                                 static_cast<int64_t>(end - begin));
       for (size_t i = begin; i < end; ++i) {
-        auto* job = rn_jobs[i];
+        const auto& job = rn_jobs[i];
         CRANE_TRACE_SCOPE_FROM_REMOTE(commit_span, "job/commit",
-                                      job->Traceparent());
-        commit_span.SetAttribute("job_id", job->JobId());
-        if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(
-                txn_id, job->JobDbId(), job->RuntimeAttr())) {
+                                      job.traceparent);
+        commit_span.SetAttribute("job_id", job.job_id);
+        if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(txn_id, job.db_id,
+                                                          job.attr)) {
           job_updates_ok = false;
           CRANE_ERROR("[Job #{}] Failed to call UpdateRuntimeAttrOfJob()",
-                      job->JobId());
+                      job.job_id);
           updates_span.SetStatus(crane::StatusCode::kError,
                                  "job_update_failed");
         }
@@ -7802,6 +7337,7 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
       }
     }
   }
+  persistence_guard.unlock();
   auto job_txn_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - job_txn_begin)
                         .count();
@@ -8472,6 +8008,8 @@ void JobScheduler::QueryRnJobOnCtldForNodeConfig(
     }
 
     *job_steps[job_id].mutable_job() = daemon_step->GetJobToD(craned_id);
+    job_steps[job_id].set_job_suspended(job->Status() ==
+                                        crane::grpc::JobStatus::Suspended);
     auto& steps = *job_steps[job_id].mutable_steps();
     auto& step_status = *job_steps[job_id].mutable_step_status();
     if (!IsFinishedStepStatus(daemon_step->Status())) {
@@ -8483,7 +8021,18 @@ void JobScheduler::QueryRnJobOnCtldForNodeConfig(
         std::ranges::contains(job->PrimaryStep()->ExecutionNodes(),
                               craned_id)) {
       const auto* step = job->PrimaryStep();
-      steps[step->StepId()] = step->GetStepToD(craned_id);
+      auto primary_to_d = step->GetStepToD(craned_id);
+      primary_to_d.mutable_time_limit()->set_seconds(
+          job->time_limit >= absl::Seconds(kJobMaxTimeLimitSec)
+              ? kJobMaxTimeLimitSec
+              : absl::ToInt64Seconds(job->time_limit));
+      if (job->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec)) {
+        primary_to_d.mutable_deadline_time()->set_seconds(
+            absl::ToUnixSeconds(job->deadline_time));
+      } else {
+        primary_to_d.clear_deadline_time();
+      }
+      steps[step->StepId()] = std::move(primary_to_d);
       step_status[step->StepId()] = step->Status();
     }
     for (const auto& step : job->Steps() | std::views::values)
@@ -9714,6 +9263,8 @@ JobScheduler::ResetAndRequeueJobs_(
     }
     if (ok) ok = g_embedded_db_client->ResetJobStepIdCounter(job_id);
     if (ok) {
+      absl::MutexLock op_guard(job->ControlOpMutex().get());
+      std::lock_guard persistence_guard(m_step_runtime_mtx_);
       const auto terminal_attr = job->RuntimeAttr();
       job->ResetForRequeue();
       if (job->RequeueCount() >= g_config.CtldConf.MaxRequeueCount) {

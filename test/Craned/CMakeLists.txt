@@ -49,7 +49,7 @@ add_executable(job_manager_test
         ${job_manager_sources})
 target_link_libraries(job_manager_test PRIVATE
         GTest::gtest GTest::gtest_main ${job_manager_libraries})
-gtest_discover_tests(job_manager_test)
+gtest_discover_tests(job_manager_test PROPERTIES TIMEOUT 30)
 
 add_executable(oom_cgroup_integration_test
         OomCgroupIntegrationTest.cpp

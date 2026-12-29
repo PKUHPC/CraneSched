@@ -34,6 +34,8 @@ CranedRemoteMeta::CranedRemoteMeta(
   if (grpc_meta.has_cpu_load()) this->cpu_load = grpc_meta.cpu_load();
   if (grpc_meta.has_free_memory_mb())
     this->free_memory_mb = grpc_meta.free_memory_mb();
+  if (grpc_meta.has_cgroup_freezer_supported())
+    this->cgroup_freezer_supported = grpc_meta.cgroup_freezer_supported();
 
   this->network_interfaces.clear();
   for (const auto& interface : grpc_meta.network_interfaces()) {

@@ -18,6 +18,8 @@
 
 #include "../../src/Craned/Core/CranedServer.h"
 #include "../../src/Craned/Core/CtldClient.h"
+#include "../../src/Craned/Core/JobManager.h"
+#include "absl/cleanup/cleanup.h"
 #include "spdlog/sinks/null_sink.h"
 
 namespace Craned {
@@ -435,6 +437,82 @@ TEST_F(CtldClientShutdownTest, DrainsStatusBeforeReadyWhenConnected) {
 TEST_F(CtldClientShutdownTest, DropsStatusBeforeReadyWhenDisconnected) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_EXIT(CheckSenderShutdown(false), ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(CtldClientShutdownTest,
+       StopRegistrationDoesNotDeadlockActiveConfigCleanupWaitingOnFreeSteps) {
+  CtldClientStateMachine machine;
+  auto jm = std::make_unique<JobManager>();
+
+  // Install a completing step without a supervisor so FreeSteps registers a
+  // cleanup waiter that remains pending on JobManager until shutdown resolves
+  // pending waiters.
+  crane::grpc::JobToD job_spec;
+  job_spec.set_job_id(88);
+  job_spec.set_uid(1001);
+  std::unordered_map<job_id_t, JobInD> jobs;
+  jobs.emplace(88, JobInD(job_spec));
+
+  crane::grpc::StepToD step_spec;
+  step_spec.set_job_id(88);
+  step_spec.set_step_id(1);
+  step_spec.set_step_type(crane::grpc::PRIMARY);
+  absl::flat_hash_map<std::pair<job_id_t, step_id_t>,
+                      std::unique_ptr<StepInstance>>
+      steps;
+  steps.emplace(std::make_pair(88, 1),
+                std::make_unique<StepInstance>(step_spec, getpid(),
+                                               StepStatus::Running, nullptr));
+  ASSERT_EQ(jm->Recover(std::move(jobs), std::move(steps)),
+            CraneErrCode::SUCCESS);
+
+  jm->Start([&] { machine.StopRegistration(); });
+
+  ASSERT_TRUE(machine.BeginConfigCleanup());
+  std::promise<void> cleanup_entered;
+  auto cleanup_entered_fut = cleanup_entered.get_future();
+  std::promise<void> cleanup_done;
+  auto cleanup_done_fut = cleanup_done.get_future();
+  std::promise<void> shutdown_done;
+  auto shutdown_done_fut = shutdown_done.get_future();
+  std::atomic<bool> sigterm_sent{false};
+  std::thread cleanup_worker;
+  std::thread shutdown_seq;
+  absl::Cleanup join_workers = [&] {
+    if (!sigterm_sent.exchange(true)) {
+      (void)::kill(::getpid(), SIGTERM);
+    }
+    if (shutdown_seq.joinable()) shutdown_seq.join();
+    if (cleanup_worker.joinable()) cleanup_worker.join();
+  };
+
+  cleanup_worker = std::thread([&] {
+    absl::Cleanup end_cleanup = [&] {
+      machine.EndConfigCleanup();
+      cleanup_done.set_value();
+    };
+    auto futures = jm->FreeSteps({{88, {1}}});
+    cleanup_entered.set_value();
+    const CraneErrCode code = futures.at(88).at(1).get();
+    EXPECT_TRUE(code == CraneErrCode::SUCCESS ||
+                code == CraneErrCode::ERR_SHUTTING_DOWN);
+  });
+
+  ASSERT_EQ(cleanup_entered_fut.wait_for(2s), std::future_status::ready);
+  sigterm_sent.store(true);
+  ASSERT_EQ(::kill(::getpid(), SIGTERM), 0);
+
+  shutdown_seq = std::thread([&] {
+    jm->Wait();
+    machine.WaitForConfigCleanups();
+    machine.Shutdown();
+    shutdown_done.set_value();
+  });
+  ASSERT_EQ(shutdown_done_fut.wait_for(3s), std::future_status::ready);
+  ASSERT_EQ(cleanup_done_fut.wait_for(1s), std::future_status::ready);
+  shutdown_seq.join();
+  cleanup_worker.join();
+  EXPECT_TRUE(machine.IsRegistrationStopped());
 }
 
 }  // namespace Craned

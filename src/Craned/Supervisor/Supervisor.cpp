@@ -281,6 +281,7 @@ int InitFromStdin(int argc, char** argv) {
   g_config.ThreadPoolSize = msg.thread_pool_size();
   if (msg.has_kill_wait_seconds())
     g_config.KillWaitSec = msg.kill_wait_seconds();
+  g_config.InitiallySuspended = msg.initially_suspended();
 
   auto log_level = StrToLogLevel(g_config.SupervisorDebugLevel);
   if (log_level.has_value()) {
@@ -561,9 +562,12 @@ void StartServer(int grpc_output_fd) {
     g_task_mgr->SupervisorFinishInit(StepStatus::Starting);
   }
 
-  g_server->Wait();
-  g_server.reset();
   g_task_mgr->Wait();
+  if (g_server) {
+    g_server->Shutdown();
+    g_server->Wait();
+    g_server.reset();
+  }
   g_task_mgr.reset();
 
   g_craned_client.reset();

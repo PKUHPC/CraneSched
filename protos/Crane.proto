@@ -26,15 +26,6 @@ import "google/protobuf/timestamp.proto";
 import "PublicDefs.proto";
 import "mpi/Mpi.proto";
 
-message PrepareStepTerminationRequest {
-  uint32 job_id = 1;
-  uint32 step_id = 2;
-}
-
-message PrepareStepTerminationReply {
-  ErrCode code = 1;
-}
-
 message StepStatusChangeRequest {
   uint32 job_id = 1;
   uint32 step_id = 2;
@@ -309,6 +300,7 @@ message SuspendJobsRequest {
 message SuspendJobsReply {
   bool ok = 1;
   string reason = 2;
+  optional ErrCode code = 3;
 }
 
 message ResumeJobsRequest {
@@ -319,6 +311,7 @@ message ResumeJobsRequest {
 message ResumeJobsReply {
   bool ok = 1;
   string reason = 2;
+  optional ErrCode code = 3;
 }
 
 message ChangeJobTimeConstraintRequest {
@@ -1973,7 +1966,6 @@ service Craned {
   rpc QueryStepFromPort(QueryStepFromPortRequest) returns (QueryStepFromPortReply);
   rpc QuerySshStepEnvVariables(QuerySshStepEnvVariablesRequest) returns (QuerySshStepEnvVariablesReply);
   /* ----------------------------------- Called from Supervisor  --------------------------------------------------- */
-  rpc PrepareStepTermination(PrepareStepTerminationRequest) returns (PrepareStepTerminationReply);
   rpc StepStatusChange(StepStatusChangeRequest) returns (StepStatusChangeReply);
   /* ----------------------------------- Called from PMIX  -------------------------------------------------------- */
   rpc BroadcastMpiEndpoint(crane.grpc.mpi.BroadcastMpiEndpointRequest)
