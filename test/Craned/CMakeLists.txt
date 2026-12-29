@@ -1,5 +1,17 @@
 include(GoogleTest)
 
+add_executable(crash_log_handler_test
+        CrashLogHandlerTest.cpp
+        ../../src/Craned/Supervisor/CrashLogHandler.cpp)
+target_include_directories(crash_log_handler_test PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/Craned/Supervisor)
+target_link_libraries(crash_log_handler_test PRIVATE
+        GTest::gtest
+        GTest::gtest_main
+        Backward::Interface
+        Threads::Threads)
+gtest_discover_tests(crash_log_handler_test PROPERTIES TIMEOUT 30)
+
 add_executable(execution_groups_test ExecutionGroupsTest.cpp)
 target_link_libraries(execution_groups_test
         GTest::gtest

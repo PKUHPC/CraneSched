@@ -23,6 +23,7 @@
 #include <cxxopts.hpp>
 
 #include "CranedClient.h"
+#include "CrashLogHandler.h"
 #include "SupervisorServer.h"
 #include "TaskManager.h"
 #include "crane/PasswordEntry.h"
@@ -229,6 +230,12 @@ int InitFromStdin(int argc, char** argv) {
   g_config.SupervisorLogFile =
       std::filesystem::path(msg.log_dir()) /
       fmt::format("{}.{}.log", g_config.JobId, g_config.StepId);
+  const std::string crash_log_path =
+      (std::filesystem::path(msg.log_dir()) /
+       fmt::format("{}.{}.crash.log", g_config.JobId, g_config.StepId))
+          .string();
+  const bool crash_log_configured = Craned::Supervisor::ConfigureCrashLog(
+      crash_log_path, g_config.JobId, g_config.StepId);
   g_config.SupervisorMaxLogFileSize = msg.max_log_file_size();
   g_config.SupervisorMaxLogFileNum = msg.max_log_file_num();
   g_config.SupervisorUnixSockPath =
@@ -331,10 +338,19 @@ int InitFromStdin(int argc, char** argv) {
     ostream.Flush();
     std::abort();
   }
+  if (!Craned::Supervisor::InstallCrashLogHandlers()) {
+    CRANE_ERROR("Failed to install stacktrace hooks.");
+    std::exit(1);
+  }
   CRANE_INFO("Supervisor start at: {}",
              std::chrono::current_zone()->to_local(supervisor_start_time));
   CRANE_INFO("Supervisor recv init msg at: {}",
              std::chrono::current_zone()->to_local(recv_init_msg_time));
+  if (!crash_log_configured) {
+    CRANE_WARN(
+        "Supervisor crash log disabled (invalid or overlong path, len={}): {}",
+        crash_log_path.size(), crash_log_path);
+  }
   return grpc_output_fd;
 }
 
@@ -572,16 +588,7 @@ void StartServer(int grpc_output_fd) {
   _exit(0);
 }
 
-void InstallStackTraceHooks() {
-  static backward::SignalHandling sh;
-  if (!sh.loaded()) {
-    CRANE_ERROR("Failed to install stacktrace hooks.");
-    std::exit(1);
-  }
-}
-
 int main(int argc, char** argv) {
   auto grpc_output_fd = InitFromStdin(argc, argv);
-  InstallStackTraceHooks();
   StartServer(grpc_output_fd);
 }
