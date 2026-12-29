@@ -171,12 +171,8 @@ func applySrunJobOnlyOptions(
 	return nil
 }
 
-// parseSrunSignal mirrors Slurm 26.11.0 src/common/proc_args.c:1145
-// (get_signal_opts): parses a single [R][B][:]<sig_num>[@<sig_time>] or
-// [B][R][:]<sig_num>[@<sig_time>] specification with case-insensitive R/B
-// modifiers and at most one optional colon. Valid batch-only (B) forms warn
-// (when warn != nil) and are ignored since Crane interactive allocations
-// cannot target a batch shell.
+// parseSrunSignal parses a single srun --signal specification into Crane
+// interactive job signals. Valid batch-only (B) forms warn and are ignored.
 func parseSrunSignal(raw string, warn func(string)) ([]*protos.Signal, error) {
 	item := strings.TrimSpace(raw)
 	if item == "" {
