@@ -22,11 +22,14 @@ Usage:
 """
 
 import argparse
+import json
 import logging
+import re
 import sys
 from dataclasses import dataclass
-from typing import Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from bson.int64 import Int64
 import pymongo
 import yaml
 
@@ -186,26 +189,299 @@ def migrate_cpus_mem_alloc(db: pymongo.database.Database, dry_run: bool = False)
     logger.info(f"[add_cpus_mem_alloc] Updated {result.modified_count} record(s).")
 
 
+_MAX_INT64 = (1 << 63) - 1
+_BRACKET_HOST_RE = re.compile(r"^(.*)\[([^\[\]]+)\](.*)$")
+
+
+def _parse_non_negative_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer")
+    if value < 0 or value > _MAX_INT64:
+        raise ValueError(f"{field_name} out of range: {value}")
+    return value
+
+
+def parse_legacy_device_map_json(raw: str) -> Dict[str, Dict[str, Any]]:
+    """Convert a legacy JSON-encoded device_map string into the current BSON layout."""
+    trimmed = raw.strip()
+    if not trimmed:
+        return {}
+    if not (trimmed.startswith("{") and trimmed.endswith("}")):
+        raise ValueError("device_map JSON must be an object")
+
+    parsed = json.loads(trimmed)
+    if not isinstance(parsed, dict):
+        raise ValueError("device_map JSON must decode to an object")
+
+    result: Dict[str, Dict[str, Any]] = {}
+    for device_name, device_val in parsed.items():
+        if not isinstance(device_name, str) or not device_name:
+            raise ValueError("device_map contains an empty device name")
+        if not isinstance(device_val, dict):
+            raise ValueError(f"device_map['{device_name}'] must be an object")
+
+        keys = set(device_val.keys())
+        allowed_legacy = {"untyped_req_count", "type_map"}
+        allowed_modern = {"total", "type_count_map"}
+        unknown = keys - (allowed_legacy | allowed_modern)
+        if unknown:
+            raise ValueError(
+                f"device_map['{device_name}'] has unexpected fields: {sorted(unknown)}"
+            )
+        has_legacy = bool(keys & allowed_legacy)
+        has_modern = bool(keys & allowed_modern)
+        if has_legacy and has_modern:
+            raise ValueError(
+                f"device_map['{device_name}'] mixes legacy and modern fields"
+            )
+        if not has_legacy and not has_modern:
+            raise ValueError(f"device_map['{device_name}'] is an empty object")
+
+        if has_legacy:
+            untyped = 0
+            if "untyped_req_count" in device_val:
+                untyped = _parse_non_negative_int(
+                    device_val["untyped_req_count"], "untyped_req_count"
+                )
+            type_count_map: Dict[str, Int64] = {}
+            typed_sum = 0
+            if "type_map" in device_val:
+                raw_type_map = device_val["type_map"]
+                if not isinstance(raw_type_map, dict):
+                    raise ValueError(
+                        f"device_map['{device_name}'].type_map must be an object"
+                    )
+                for type_name, count_val in raw_type_map.items():
+                    if not isinstance(type_name, str) or not type_name:
+                        raise ValueError(
+                            f"device_map['{device_name}'].type_map has empty type name"
+                        )
+                    count = _parse_non_negative_int(count_val, "type_map value")
+                    if typed_sum > _MAX_INT64 - count:
+                        raise ValueError(
+                            f"device_map['{device_name}'] type_map sum overflow"
+                        )
+                    typed_sum += count
+                    type_count_map[type_name] = Int64(count)
+            if untyped > _MAX_INT64 - typed_sum:
+                raise ValueError(f"device_map['{device_name}'] total count overflow")
+            result[device_name] = {
+                "total": Int64(untyped + typed_sum),
+                "type_count_map": type_count_map,
+            }
+        else:
+            if "total" not in device_val:
+                raise ValueError(
+                    f"device_map['{device_name}'] missing required field 'total'"
+                )
+            total = _parse_non_negative_int(device_val["total"], "total")
+            type_count_map = {}
+            typed_sum = 0
+            if "type_count_map" in device_val:
+                raw_type_map = device_val["type_count_map"]
+                if not isinstance(raw_type_map, dict):
+                    raise ValueError(
+                        f"device_map['{device_name}'].type_count_map must be an object"
+                    )
+                for type_name, count_val in raw_type_map.items():
+                    if not isinstance(type_name, str) or not type_name:
+                        raise ValueError(
+                            f"device_map['{device_name}'].type_count_map has empty type name"
+                        )
+                    count = _parse_non_negative_int(
+                        count_val, "type_count_map value"
+                    )
+                    if typed_sum > _MAX_INT64 - count:
+                        raise ValueError(
+                            f"device_map['{device_name}'] type_count_map sum overflow"
+                        )
+                    typed_sum += count
+                    type_count_map[type_name] = Int64(count)
+            if typed_sum > total:
+                raise ValueError(
+                    f"device_map['{device_name}'] sum(type_count_map)={typed_sum} exceeds total={total}"
+                )
+            result[device_name] = {
+                "total": Int64(total),
+                "type_count_map": type_count_map,
+            }
+
+    return result
+
+
+def expand_hostlist(host_str: str) -> List[str]:
+    """Expand a Slurm/Crane compressed hostlist expression, preserving leading zeros."""
+    compact = host_str.replace(" ", "")
+    if not compact:
+        return []
+
+    tokens: List[str] = []
+    current: List[str] = []
+    in_brackets = False
+    for ch in compact:
+        if ch == "[":
+            if in_brackets:
+                raise ValueError("nested '[' in hostlist")
+            in_brackets = True
+            current.append(ch)
+        elif ch == "]":
+            if not in_brackets:
+                raise ValueError("unmatched ']' in hostlist")
+            in_brackets = False
+            current.append(ch)
+        elif ch == "," and not in_brackets:
+            token = "".join(current).strip()
+            if token:
+                tokens.append(token)
+            current = []
+        else:
+            current.append(ch)
+    if in_brackets:
+        raise ValueError("unclosed '[' in hostlist")
+    token = "".join(current).strip()
+    if token:
+        tokens.append(token)
+
+    hosts: List[str] = []
+    for item in tokens:
+        if "[" not in item and "]" not in item:
+            hosts.append(item)
+            continue
+        m = _BRACKET_HOST_RE.match(item)
+        if not m:
+            raise ValueError(f"invalid hostlist token '{item}'")
+        prefix, body, suffix = m.groups()
+        if "[" in prefix or "]" in prefix or "[" in suffix or "]" in suffix:
+            raise ValueError(f"multiple bracket groups not supported in '{item}'")
+        for part in body.split(","):
+            part = part.strip()
+            if not part:
+                raise ValueError(f"empty range segment in '{item}'")
+            if "-" in part:
+                bounds = part.split("-")
+                if len(bounds) != 2 or not bounds[0].isdigit() or not bounds[1].isdigit():
+                    raise ValueError(f"invalid range '{part}' in '{item}'")
+                start_s, end_s = bounds
+                start_n, end_n = int(start_s), int(end_s)
+                if start_n > end_n:
+                    raise ValueError(f"descending range '{part}' in '{item}'")
+                width = len(start_s) if start_s.startswith("0") else 0
+                for n in range(start_n, end_n + 1):
+                    num_str = str(n).zfill(width) if width else str(n)
+                    hosts.append(f"{prefix}{num_str}{suffix}")
+            else:
+                if not part.isdigit():
+                    raise ValueError(f"non-numeric bracket item '{part}' in '{item}'")
+                hosts.append(f"{prefix}{part}{suffix}")
+    return hosts
+
+
+def infer_nodename_list(nodelist: str, nodes_alloc: int) -> List[str]:
+    """Expand nodelist and verify unique host count matches nodes_alloc."""
+    if isinstance(nodes_alloc, bool) or not isinstance(nodes_alloc, int) or nodes_alloc <= 0:
+        raise ValueError(f"nodes_alloc must be positive, got {nodes_alloc}")
+    trimmed = nodelist.strip()
+    if not trimmed:
+        raise ValueError("nodelist is empty")
+    hosts = expand_hostlist(trimmed)
+    if len(hosts) != nodes_alloc:
+        raise ValueError(
+            f"expanded host count {len(hosts)} does not match nodes_alloc {nodes_alloc}"
+        )
+    seen = set()
+    for h in hosts:
+        if not h or h in seen:
+            raise ValueError(f"invalid or duplicate expanded host '{h}'")
+        seen.add(h)
+    return hosts
+
+
 @register_migration(
     name="add_device_map",
-    description="Add 'device_map: {}' to legacy task records (pre-v1.1.3).",
+    description="Backfill missing 'device_map: {}' and convert legacy JSON-string device_map to BSON object.",
 )
 def migrate_device_map(db: pymongo.database.Database, dry_run: bool = False):
-    """Add 'device_map: {}' to task records missing this field."""
+    """Backfill missing device_map and convert legacy JSON-string device_map entries."""
     collection = db[JOB_COLLECTION]
-    query = {"device_map": {"$exists": False}}
-    count = collection.count_documents(query)
-    logger.info(f"[add_device_map] Found {count} record(s) missing 'device_map'.")
 
-    if count == 0:
-        logger.info("[add_device_map] No migration needed.")
+    missing_query = {"$or": [{"device_map": {"$exists": False}}, {"device_map": None}]}
+    missing_count = collection.count_documents(missing_query)
+    logger.info(
+        f"[add_device_map] Found {missing_count} record(s) with missing/null 'device_map'."
+    )
+    if missing_count > 0:
+        if dry_run:
+            logger.info(
+                f"[add_device_map] [Dry run] Would backfill {missing_count} record(s) with {{}}."
+            )
+        else:
+            result = collection.update_many(missing_query, {"$set": {"device_map": {}}})
+            logger.info(
+                f"[add_device_map] Backfilled {result.modified_count} record(s) with {{}}."
+            )
+
+    legacy_query = {"device_map": {"$type": "string"}}
+    legacy_count = collection.count_documents(legacy_query)
+    logger.info(
+        f"[add_device_map] Found {legacy_count} record(s) with legacy string 'device_map'."
+    )
+    if legacy_count == 0:
         return
+
+    migrated = 0
+    skipped = 0
+    batch_ops: List[pymongo.UpdateOne] = []
+    batch_size = 1000
+    cursor = collection.find(
+        legacy_query, {"_id": 1, "job_id": 1, "device_map": 1}
+    ).sort("_id", pymongo.ASCENDING)
+    for doc in cursor:
+        raw_str = doc.get("device_map")
+        if not isinstance(raw_str, str):
+            continue
+        try:
+            converted = parse_legacy_device_map_json(raw_str)
+        except Exception as exc:
+            skipped += 1
+            if skipped <= 20:
+                logger.warning(
+                    "[add_device_map] Skipping invalid string device_map for "
+                    "_id=%s job_id=%s: %s",
+                    doc.get("_id"),
+                    doc.get("job_id"),
+                    exc,
+                )
+            continue
+
+        if dry_run:
+            migrated += 1
+            continue
+
+        batch_ops.append(
+            pymongo.UpdateOne(
+                {"_id": doc["_id"], "device_map": raw_str},
+                {"$set": {"device_map": converted}},
+            )
+        )
+        if len(batch_ops) >= batch_size:
+            res = collection.bulk_write(batch_ops, ordered=False)
+            migrated += res.modified_count
+            batch_ops.clear()
+
+    if batch_ops:
+        res = collection.bulk_write(batch_ops, ordered=False)
+        migrated += res.modified_count
+
     if dry_run:
-        logger.info(f"[add_device_map] [Dry run] Would update {count} record(s).")
-        return
-
-    result = collection.update_many(query, {"$set": {"device_map": {}}})
-    logger.info(f"[add_device_map] Updated {result.modified_count} record(s).")
+        logger.info(
+            f"[add_device_map] [Dry run] Would convert {migrated} string record(s), "
+            f"skip {skipped} invalid record(s)."
+        )
+    else:
+        logger.info(
+            f"[add_device_map] Converted {migrated} string record(s), "
+            f"skipped {skipped} invalid record(s)."
+        )
 
 
 @register_migration(
@@ -267,24 +543,106 @@ def migrate_licenses_alloc(db: pymongo.database.Database, dry_run: bool = False)
 
 @register_migration(
     name="add_nodename_list",
-    description="Add 'nodename_list: []' to legacy task records (pre-v1.1.3).",
+    description="Backfill missing/empty 'nodename_list' from 'nodelist' for allocated jobs.",
 )
 def migrate_nodename_list(db: pymongo.database.Database, dry_run: bool = False):
-    """Add 'nodename_list: []' to task records missing this field."""
+    """Backfill missing/null/empty nodename_list from nodelist when nodes_alloc > 0."""
     collection = db[JOB_COLLECTION]
-    query = {"nodename_list": {"$exists": False}}
-    count = collection.count_documents(query)
-    logger.info(f"[add_nodename_list] Found {count} record(s) missing 'nodename_list'.")
 
-    if count == 0:
-        logger.info("[add_nodename_list] No migration needed.")
-        return
-    if dry_run:
-        logger.info(f"[add_nodename_list] [Dry run] Would update {count} record(s).")
-        return
+    empty_nodename_or = [
+        {"nodename_list": {"$exists": False}},
+        {"nodename_list": None},
+        {"nodename_list": {"$size": 0}},
+    ]
+    backfill_query = {
+        "nodes_alloc": {"$gt": 0},
+        "nodelist": {"$type": "string", "$ne": ""},
+        "$or": empty_nodename_or,
+    }
+    backfill_count = collection.count_documents(backfill_query)
+    logger.info(
+        f"[add_nodename_list] Found {backfill_count} allocated record(s) needing "
+        "'nodename_list' backfill from 'nodelist'."
+    )
 
-    result = collection.update_many(query, {"$set": {"nodename_list": []}})
-    logger.info(f"[add_nodename_list] Updated {result.modified_count} record(s).")
+    backfilled = 0
+    skipped = 0
+    batch_ops: List[pymongo.UpdateOne] = []
+    batch_size = 1000
+    if backfill_count > 0:
+        cursor = collection.find(
+            backfill_query, {"_id": 1, "job_id": 1, "nodes_alloc": 1, "nodelist": 1}
+        ).sort("_id", pymongo.ASCENDING)
+        for doc in cursor:
+            nodelist = doc.get("nodelist")
+            nodes_alloc = doc.get("nodes_alloc")
+            if not isinstance(nodelist, str):
+                continue
+            try:
+                hosts = infer_nodename_list(nodelist, nodes_alloc)
+            except Exception as exc:
+                skipped += 1
+                if skipped <= 20:
+                    logger.warning(
+                        "[add_nodename_list] Skipping backfill for _id=%s job_id=%s "
+                        "(nodelist=%r, nodes_alloc=%r): %s",
+                        doc.get("_id"),
+                        doc.get("job_id"),
+                        nodelist,
+                        nodes_alloc,
+                        exc,
+                    )
+                continue
+
+            if dry_run:
+                backfilled += 1
+                continue
+
+            batch_ops.append(
+                pymongo.UpdateOne(
+                    {
+                        "_id": doc["_id"],
+                        "nodes_alloc": nodes_alloc,
+                        "nodelist": nodelist,
+                        "$or": empty_nodename_or,
+                    },
+                    {"$set": {"nodename_list": hosts}},
+                )
+            )
+            if len(batch_ops) >= batch_size:
+                res = collection.bulk_write(batch_ops, ordered=False)
+                backfilled += res.modified_count
+                batch_ops.clear()
+
+        if batch_ops:
+            res = collection.bulk_write(batch_ops, ordered=False)
+            backfilled += res.modified_count
+
+        if dry_run:
+            logger.info(
+                f"[add_nodename_list] [Dry run] Would backfill {backfilled} record(s), "
+                f"skip {skipped} record(s)."
+            )
+        else:
+            logger.info(
+                f"[add_nodename_list] Backfilled {backfilled} record(s), "
+                f"skipped {skipped} record(s)."
+            )
+
+    missing_query = {"$or": [{"nodename_list": {"$exists": False}}, {"nodename_list": None}]}
+    missing_count = collection.count_documents(missing_query)
+    if missing_count > 0:
+        if dry_run:
+            logger.info(
+                f"[add_nodename_list] [Dry run] Would initialize {missing_count} "
+                "remaining missing/null record(s) to []."
+            )
+        else:
+            result = collection.update_many(missing_query, {"$set": {"nodename_list": []}})
+            logger.info(
+                f"[add_nodename_list] Initialized {result.modified_count} remaining "
+                "missing/null record(s) to []."
+            )
 
 
 @register_migration(

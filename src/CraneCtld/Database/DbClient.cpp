@@ -1131,8 +1131,29 @@ bool MongodbClient::FetchJobRecords(
         mutable_allocated_res_view->set_memory_bytes(mem_alloc);
         mutable_allocated_res_view->set_memory_sw_bytes(mem_alloc);
         auto* gres_map_ptr = mutable_allocated_res_view->mutable_gres_map();
-        *gres_map_ptr = ToGrpcGresMap(
-            BsonToGresMap(view["device_map"].get_document().value));
+        if (auto device_map_elem = view["device_map"]; device_map_elem) {
+          if (device_map_elem.type() == bsoncxx::type::k_document) {
+            *gres_map_ptr = ToGrpcGresMap(
+                BsonToGresMap(device_map_elem.get_document().value));
+          } else if (device_map_elem.type() == bsoncxx::type::k_string) {
+            std::string parse_err;
+            if (auto parsed = ParseLegacyDeviceMapJson(
+                    device_map_elem.get_string().value, &parse_err)) {
+              *gres_map_ptr = ToGrpcGresMap(*parsed);
+            } else {
+              CRANE_LOGGER_ERROR(
+                  m_logger_,
+                  "Failed to parse legacy string device_map for job_id={}: {}",
+                  job_id, parse_err);
+            }
+          } else if (device_map_elem.type() != bsoncxx::type::k_null) {
+            CRANE_LOGGER_ERROR(
+                m_logger_,
+                "Unexpected BSON type {} for device_map on job_id={}; "
+                "treating as empty.",
+                static_cast<int>(device_map_elem.type()), job_id);
+          }
+        }
         if (auto env_elem = view["env"]; env_elem) {
           auto env_doc =
               bsoncxx::from_json(std::string(env_elem.get_string().value));
@@ -5607,6 +5628,12 @@ bool MongodbClient::MigrateV0ToV1_() {
                          kvp("$ifNull", make_array("$steps", make_array()))))));
     collection.update_many({}, update_pipeline);
 
+    // Step E: Convert legacy JSON-string device_map entries and backfill
+    // empty nodename_list from nodelist for allocated jobs.
+    if (!RepairLegacyJobFields_(collection)) {
+      return false;
+    }
+
     CRANE_LOGGER_INFO(m_logger_, "Schema migration v0 -> v1 completed.");
     return true;
   } catch (const std::exception& e) {
@@ -5811,6 +5838,441 @@ bool MongodbClient::MigrateV1ToV2_() {
     return true;
   } catch (const std::exception& e) {
     CRANE_LOGGER_ERROR(m_logger_, "Schema migration v1 -> v2 failed: {}",
+                       e.what());
+    return false;
+  }
+}
+
+std::optional<GresMap> MongodbClient::ParseLegacyDeviceMapJson(
+    std::string_view json_str, std::string* error) {
+  auto set_error = [&](std::string msg) -> std::optional<GresMap> {
+    if (error) *error = std::move(msg);
+    return std::nullopt;
+  };
+
+  auto read_non_negative_int64 = [&](const bsoncxx::document::element& elem,
+                                     std::string_view field_name,
+                                     int64_t* out) -> bool {
+    if (elem.type() == bsoncxx::type::k_int32) {
+      int64_t val = elem.get_int32().value;
+      if (val < 0) {
+        if (error) {
+          *error =
+              fmt::format("{} must be non-negative, got {}", field_name, val);
+        }
+        return false;
+      }
+      *out = val;
+      return true;
+    }
+    if (elem.type() == bsoncxx::type::k_int64) {
+      int64_t val = elem.get_int64().value;
+      if (val < 0) {
+        if (error) {
+          *error =
+              fmt::format("{} must be non-negative, got {}", field_name, val);
+        }
+        return false;
+      }
+      *out = val;
+      return true;
+    }
+    if (error) {
+      *error = fmt::format("{} must be an integer", field_name);
+    }
+    return false;
+  };
+
+  std::string_view trimmed = absl::StripAsciiWhitespace(json_str);
+  if (trimmed.empty()) {
+    return GresMap{};
+  }
+  if (trimmed.front() != '{' || trimmed.back() != '}') {
+    return set_error("device_map JSON must be an object");
+  }
+
+  bsoncxx::document::value bson_doc = bsoncxx::builder::basic::make_document();
+  try {
+    bson_doc = bsoncxx::from_json(std::string(trimmed));
+  } catch (const std::exception& e) {
+    return set_error(fmt::format("invalid JSON: {}", e.what()));
+  }
+
+  GresMap gres_map;
+  for (const auto& device_elem : bson_doc.view()) {
+    std::string device_name{device_elem.key()};
+    if (device_name.empty()) {
+      return set_error("device_map contains an empty device name");
+    }
+    if (device_elem.type() != bsoncxx::type::k_document) {
+      return set_error(
+          fmt::format("device_map['{}'] must be an object", device_name));
+    }
+
+    auto device_doc = device_elem.get_document().view();
+    bool has_legacy = false;
+    bool has_modern = false;
+    for (const auto& field : device_doc) {
+      std::string_view key = field.key();
+      if (key == "untyped_req_count" || key == "type_map") {
+        has_legacy = true;
+      } else if (key == "total" || key == "type_count_map") {
+        has_modern = true;
+      } else {
+        return set_error(fmt::format(
+            "device_map['{}'] has unexpected field '{}'", device_name, key));
+      }
+    }
+    if (has_legacy && has_modern) {
+      return set_error(fmt::format(
+          "device_map['{}'] mixes legacy and modern fields", device_name));
+    }
+    if (!has_legacy && !has_modern) {
+      return set_error(
+          fmt::format("device_map['{}'] is an empty object", device_name));
+    }
+
+    constexpr int64_t kMaxInt64 = std::numeric_limits<int64_t>::max();
+    if (has_legacy) {
+      int64_t untyped = 0;
+      if (auto elem = device_doc["untyped_req_count"]; elem) {
+        if (!read_non_negative_int64(elem, "untyped_req_count", &untyped)) {
+          return std::nullopt;
+        }
+      }
+
+      std::unordered_map<std::string, uint64_t> type_count_map;
+      int64_t typed_sum = 0;
+      if (auto elem = device_doc["type_map"]; elem) {
+        if (elem.type() != bsoncxx::type::k_document) {
+          return set_error(fmt::format(
+              "device_map['{}'].type_map must be an object", device_name));
+        }
+        for (const auto& type_elem : elem.get_document().view()) {
+          std::string type_name{type_elem.key()};
+          if (type_name.empty()) {
+            return set_error(fmt::format(
+                "device_map['{}'].type_map contains an empty type name",
+                device_name));
+          }
+          int64_t count = 0;
+          if (!read_non_negative_int64(type_elem, "type_map value", &count)) {
+            return std::nullopt;
+          }
+          if (typed_sum > kMaxInt64 - count) {
+            return set_error(fmt::format(
+                "device_map['{}'] type_map sum overflow", device_name));
+          }
+          typed_sum += count;
+          type_count_map[std::move(type_name)] = static_cast<uint64_t>(count);
+        }
+      }
+
+      if (untyped > kMaxInt64 - typed_sum) {
+        return set_error(
+            fmt::format("device_map['{}'] total count overflow", device_name));
+      }
+      const uint64_t total = static_cast<uint64_t>(untyped + typed_sum);
+      gres_map[std::move(device_name)] =
+          GresCount{total, std::move(type_count_map)};
+    } else {
+      auto total_elem = device_doc["total"];
+      if (!total_elem) {
+        return set_error(fmt::format(
+            "device_map['{}'] missing required field 'total'", device_name));
+      }
+      int64_t total = 0;
+      if (!read_non_negative_int64(total_elem, "total", &total)) {
+        return std::nullopt;
+      }
+
+      std::unordered_map<std::string, uint64_t> type_count_map;
+      int64_t typed_sum = 0;
+      if (auto elem = device_doc["type_count_map"]; elem) {
+        if (elem.type() != bsoncxx::type::k_document) {
+          return set_error(
+              fmt::format("device_map['{}'].type_count_map must be an object",
+                          device_name));
+        }
+        for (const auto& type_elem : elem.get_document().view()) {
+          std::string type_name{type_elem.key()};
+          if (type_name.empty()) {
+            return set_error(fmt::format(
+                "device_map['{}'].type_count_map contains an empty type name",
+                device_name));
+          }
+          int64_t count = 0;
+          if (!read_non_negative_int64(type_elem, "type_count_map value",
+                                       &count)) {
+            return std::nullopt;
+          }
+          if (typed_sum > kMaxInt64 - count) {
+            return set_error(fmt::format(
+                "device_map['{}'] type_count_map sum overflow", device_name));
+          }
+          typed_sum += count;
+          type_count_map[std::move(type_name)] = static_cast<uint64_t>(count);
+        }
+      }
+
+      if (typed_sum > total) {
+        return set_error(fmt::format(
+            "device_map['{}'] sum(type_count_map)={} exceeds total={}",
+            device_name, typed_sum, total));
+      }
+      gres_map[std::move(device_name)] =
+          GresCount{static_cast<uint64_t>(total), std::move(type_count_map)};
+    }
+  }
+
+  return gres_map;
+}
+
+std::optional<std::vector<std::string>>
+MongodbClient::InferNodenameListFromNodelist(std::string_view nodelist,
+                                             int32_t nodes_alloc,
+                                             std::string* error) {
+  auto set_error =
+      [&](std::string msg) -> std::optional<std::vector<std::string>> {
+    if (error) *error = std::move(msg);
+    return std::nullopt;
+  };
+
+  if (nodes_alloc <= 0) {
+    return set_error(
+        fmt::format("nodes_alloc must be positive, got {}", nodes_alloc));
+  }
+  std::string_view trimmed = absl::StripAsciiWhitespace(nodelist);
+  if (trimmed.empty()) {
+    return set_error("nodelist is empty");
+  }
+
+  std::list<std::string> parsed_hosts;
+  if (!util::ParseHostList(std::string(trimmed), &parsed_hosts)) {
+    return set_error(fmt::format("failed to parse nodelist '{}'", trimmed));
+  }
+  if (parsed_hosts.size() != static_cast<size_t>(nodes_alloc)) {
+    return set_error(
+        fmt::format("expanded host count {} does not match nodes_alloc {}",
+                    parsed_hosts.size(), nodes_alloc));
+  }
+
+  std::vector<std::string> result;
+  result.reserve(parsed_hosts.size());
+  std::unordered_set<std::string> seen;
+  seen.reserve(parsed_hosts.size());
+  for (auto& host : parsed_hosts) {
+    if (host.empty()) {
+      return set_error("expanded nodelist contains empty hostname");
+    }
+    if (!seen.insert(host).second) {
+      return set_error(
+          fmt::format("expanded nodelist contains duplicate host '{}'", host));
+    }
+    result.push_back(std::move(host));
+  }
+
+  return result;
+}
+
+bool MongodbClient::RepairLegacyJobFields_(mongocxx::collection& collection) {
+  using bsoncxx::builder::basic::array;
+  using bsoncxx::builder::basic::document;
+  using bsoncxx::builder::basic::kvp;
+  using bsoncxx::builder::basic::make_array;
+  using bsoncxx::builder::basic::make_document;
+
+  CRANE_LOGGER_INFO(
+      m_logger_,
+      "Repairing legacy job fields on '{}': converting legacy string "
+      "device_map and backfilling empty nodename_list from nodelist...",
+      collection.name());
+
+  try {
+    constexpr int64_t kBatchSize = 1000;
+    constexpr size_t kMaxWarnSamples = 20;
+
+    // Phase 1: Convert legacy JSON-string device_map entries to BSON documents.
+    size_t device_map_migrated = 0;
+    size_t device_map_skipped = 0;
+    {
+      std::optional<bsoncxx::types::bson_value::value> last_id;
+      mongocxx::options::find find_opts;
+      find_opts.projection(
+          make_document(kvp("_id", 1), kvp("job_id", 1), kvp("device_map", 1)));
+      find_opts.sort(make_document(kvp("_id", 1)));
+      find_opts.limit(kBatchSize);
+
+      while (true) {
+        document batch_filter;
+        batch_filter.append(
+            kvp("device_map", make_document(kvp("$type", "string"))));
+        if (last_id.has_value()) {
+          batch_filter.append(
+              kvp("_id", make_document(kvp("$gt", last_id->view()))));
+        }
+
+        mongocxx::options::bulk_write bulk_opts;
+        bulk_opts.ordered(false);
+        auto bulk = collection.create_bulk_write(bulk_opts);
+        size_t batch_count = 0;
+        size_t pending_ops = 0;
+
+        for (const auto& doc :
+             collection.find(batch_filter.view(), find_opts)) {
+          auto id_elem = doc["_id"];
+          auto dm_elem = doc["device_map"];
+          if (!id_elem) continue;
+          last_id.emplace(id_elem.get_value());
+          ++batch_count;
+          if (!dm_elem || dm_elem.type() != bsoncxx::type::k_string) continue;
+
+          std::string raw_str{dm_elem.get_string().value};
+          std::string parse_err;
+          auto parsed = ParseLegacyDeviceMapJson(raw_str, &parse_err);
+          if (!parsed) {
+            ++device_map_skipped;
+            if (device_map_skipped <= kMaxWarnSamples) {
+              const int32_t jid = ViewValueOr_(doc["job_id"], int32_t{-1});
+              CRANE_LOGGER_WARN(
+                  m_logger_,
+                  "Schema migration v0 -> v1 skipped invalid string device_map "
+                  "for job_id={}: {}",
+                  jid, parse_err);
+            }
+            continue;
+          }
+
+          document set_fields;
+          DocumentAppendItem_(set_fields, "device_map", *parsed);
+          auto update_filter = make_document(kvp("_id", id_elem.get_value()),
+                                             kvp("device_map", raw_str));
+          auto update_doc = make_document(kvp("$set", set_fields.view()));
+          bulk.append(mongocxx::model::update_one{update_filter.view(),
+                                                  update_doc.view()});
+          ++pending_ops;
+        }
+
+        if (pending_ops > 0) {
+          auto res = bulk.execute();
+          if (res) {
+            device_map_migrated += static_cast<size_t>(res->modified_count());
+          }
+        }
+        if (batch_count < static_cast<size_t>(kBatchSize)) break;
+      }
+    }
+
+    // Phase 2: Backfill missing/null/empty nodename_list from nodelist for
+    // jobs that actually had allocated nodes.
+    size_t nodename_list_backfilled = 0;
+    size_t nodename_list_skipped = 0;
+    {
+      auto empty_nodename_or = []() {
+        return make_array(
+            make_document(
+                kvp("nodename_list", make_document(kvp("$exists", false)))),
+            make_document(kvp("nodename_list", bsoncxx::types::b_null{})),
+            make_document(
+                kvp("nodename_list", make_document(kvp("$size", 0)))));
+      };
+
+      std::optional<bsoncxx::types::bson_value::value> last_id;
+      mongocxx::options::find find_opts;
+      find_opts.projection(make_document(kvp("_id", 1), kvp("job_id", 1),
+                                         kvp("nodes_alloc", 1),
+                                         kvp("nodelist", 1)));
+      find_opts.sort(make_document(kvp("_id", 1)));
+      find_opts.limit(kBatchSize);
+
+      while (true) {
+        document batch_filter;
+        batch_filter.append(
+            kvp("nodes_alloc", make_document(kvp("$gt", 0))),
+            kvp("nodelist",
+                make_document(kvp("$type", "string"), kvp("$ne", ""))),
+            kvp("$or", empty_nodename_or()));
+        if (last_id.has_value()) {
+          batch_filter.append(
+              kvp("_id", make_document(kvp("$gt", last_id->view()))));
+        }
+
+        mongocxx::options::bulk_write bulk_opts;
+        bulk_opts.ordered(false);
+        auto bulk = collection.create_bulk_write(bulk_opts);
+        size_t batch_count = 0;
+        size_t pending_ops = 0;
+
+        for (const auto& doc :
+             collection.find(batch_filter.view(), find_opts)) {
+          auto id_elem = doc["_id"];
+          auto nl_elem = doc["nodelist"];
+          auto na_elem = doc["nodes_alloc"];
+          if (!id_elem) continue;
+          last_id.emplace(id_elem.get_value());
+          ++batch_count;
+          if (!nl_elem || nl_elem.type() != bsoncxx::type::k_string ||
+              !na_elem ||
+              (na_elem.type() != bsoncxx::type::k_int32 &&
+               na_elem.type() != bsoncxx::type::k_int64)) {
+            continue;
+          }
+
+          std::string nodelist_str{nl_elem.get_string().value};
+          const int32_t nodes_alloc = ViewGetArithmeticValue_<int32_t>(na_elem);
+          std::string infer_err;
+          auto inferred = InferNodenameListFromNodelist(
+              nodelist_str, nodes_alloc, &infer_err);
+          if (!inferred) {
+            ++nodename_list_skipped;
+            if (nodename_list_skipped <= kMaxWarnSamples) {
+              const int32_t jid = ViewValueOr_(doc["job_id"], int32_t{-1});
+              CRANE_LOGGER_WARN(
+                  m_logger_,
+                  "Schema migration v0 -> v1 skipped nodename_list backfill "
+                  "for job_id={} (nodelist='{}', nodes_alloc={}): {}",
+                  jid, nodelist_str, nodes_alloc, infer_err);
+            }
+            continue;
+          }
+
+          array nodename_arr;
+          for (const auto& host : *inferred) {
+            nodename_arr.append(host);
+          }
+
+          auto update_filter = make_document(
+              kvp("_id", id_elem.get_value()),
+              kvp("nodes_alloc", na_elem.get_value()),
+              kvp("nodelist", nodelist_str), kvp("$or", empty_nodename_or()));
+          auto update_doc = make_document(
+              kvp("$set", make_document(kvp("nodename_list", nodename_arr))));
+          bulk.append(mongocxx::model::update_one{update_filter.view(),
+                                                  update_doc.view()});
+          ++pending_ops;
+        }
+
+        if (pending_ops > 0) {
+          auto res = bulk.execute();
+          if (res) {
+            nodename_list_backfilled +=
+                static_cast<size_t>(res->modified_count());
+          }
+        }
+        if (batch_count < static_cast<size_t>(kBatchSize)) break;
+      }
+    }
+
+    CRANE_LOGGER_INFO(
+        m_logger_,
+        "Legacy job field repair on '{}' completed: device_map_migrated={}, "
+        "device_map_skipped={}, nodename_list_backfilled={}, "
+        "nodename_list_skipped={}.",
+        collection.name(), device_map_migrated, device_map_skipped,
+        nodename_list_backfilled, nodename_list_skipped);
+    return true;
+  } catch (const std::exception& e) {
+    CRANE_LOGGER_ERROR(m_logger_, "Legacy job field repair failed: {}",
                        e.what());
     return false;
   }
