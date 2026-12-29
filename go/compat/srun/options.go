@@ -736,7 +736,7 @@ func validateSrunCLIOccurrence(opt utils.Option, now time.Time) error {
 		}
 	case "signal":
 		if _, err := parseSrunSignal(opt.Value, nil); err != nil {
-			return srunArgErr("Invalid --signal value %q: %v", opt.Value, err)
+			return &srunGetoptError{err: fmt.Errorf("Invalid --signal specification %q: %v", opt.Value, err)}
 		}
 	}
 	return nil

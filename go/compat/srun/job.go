@@ -171,10 +171,12 @@ func applySrunJobOnlyOptions(
 	return nil
 }
 
-// parseSrunSignal parses a single Slurm --signal=[R:][B:]<sig_num>[@<sig_time>]
-// specification (case-insensitive R/B modifiers, no comma lists) into Crane
-// interactive job signals. Valid batch-only (B:) forms warn (when warn != nil)
-// and are ignored since Crane interactive allocations cannot target a batch shell.
+// parseSrunSignal mirrors Slurm 26.11.0 src/common/proc_args.c:1145
+// (get_signal_opts): parses a single [R][B][:]<sig_num>[@<sig_time>] or
+// [B][R][:]<sig_num>[@<sig_time>] specification with case-insensitive R/B
+// modifiers and at most one optional colon. Valid batch-only (B) forms warn
+// (when warn != nil) and are ignored since Crane interactive allocations
+// cannot target a batch shell.
 func parseSrunSignal(raw string, warn func(string)) ([]*protos.Signal, error) {
 	item := strings.TrimSpace(raw)
 	if item == "" {
@@ -183,48 +185,47 @@ func parseSrunSignal(raw string, warn func(string)) ([]*protos.Signal, error) {
 	if strings.Contains(item, ",") {
 		return nil, fmt.Errorf("invalid signal format: %q", item)
 	}
-	parts := strings.Split(item, ":")
-	if len(parts) > 1 {
-		sigPart := parts[len(parts)-1]
-		hasR, hasB := false, false
-		validModifiers := true
-		for _, mod := range parts[:len(parts)-1] {
-			if mod == "" {
-				validModifiers = false
-				break
-			}
-			for _, ch := range mod {
-				switch ch {
-				case 'R', 'r':
-					hasR = true
-				case 'B', 'b':
-					hasB = true
-				default:
-					validModifiers = false
-				}
-			}
-		}
-		if !validModifiers {
-			return nil, fmt.Errorf("invalid signal format: %q", item)
-		}
-		if hasB {
-			checkSpec := sigPart
-			if hasR {
-				checkSpec = "R:" + sigPart
-			}
-			if _, err := util.ParseInteractiveSignalParamString(checkSpec); err != nil {
-				return nil, err
-			}
-			if warn != nil {
-				warn(fmt.Sprintf("The batch-only modifier in --signal=%s is not supported by Crane in interactive mode; the option is ignored.", item))
-			}
-			return nil, nil
-		}
-		if hasR {
-			item = "R:" + sigPart
-		}
+
+	rest := item
+	hasR, hasB := false, false
+	if len(rest) > 0 && (rest[0] == 'R' || rest[0] == 'r') {
+		hasR = true
+		rest = rest[1:]
 	}
-	return util.ParseInteractiveSignalParamString(item)
+	if len(rest) > 0 && (rest[0] == 'B' || rest[0] == 'b') {
+		hasB = true
+		rest = rest[1:]
+	}
+	if !hasR && len(rest) > 0 && (rest[0] == 'R' || rest[0] == 'r') {
+		hasR = true
+		rest = rest[1:]
+	}
+	if len(rest) > 0 && rest[0] == ':' {
+		rest = rest[1:]
+	}
+	if rest == "" || strings.Contains(rest, ":") {
+		return nil, fmt.Errorf("invalid signal format: %q", item)
+	}
+
+	if hasB {
+		checkSpec := rest
+		if hasR {
+			checkSpec = "R:" + rest
+		}
+		if _, err := util.ParseInteractiveSignalParamString(checkSpec); err != nil {
+			return nil, err
+		}
+		if warn != nil {
+			warn(fmt.Sprintf("The batch-only modifier in --signal=%s is not supported by Crane in interactive mode; the option is ignored.", item))
+		}
+		return nil, nil
+	}
+
+	canonical := rest
+	if hasR {
+		canonical = "R:" + rest
+	}
+	return util.ParseInteractiveSignalParamString(canonical)
 }
 
 func filterSupportedMailTypes(normalized string) string {

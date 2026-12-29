@@ -166,7 +166,7 @@ func TestSrunUnsupportedOptionsIndependent(t *testing.T) {
 	if err != nil || len(pSigEnv.opts.Signals) != 1 || pSigEnv.opts.Signals[0].SignalNumber != 12 || pSigEnv.opts.Signals[0].SignalTime != 45 || pSigEnv.opts.Signals[0].SignalFlag != protos.Signal_RESERVATION_OVERLAP {
 		t.Fatalf("SLURM_SIGNAL=R:USR2@45: sigs=%v err=%v", pSigEnv.opts.Signals, err)
 	}
-	for _, bSpec := range []string{"b:USR1@30", "RB:USR1@30"} {
+	for _, bSpec := range []string{"b:USR1@30", "BUSR1@30", "RB:USR1@30", "br:USR1@30"} {
 		pSigB, err := parseSrun([]string{"--signal=" + bSpec, "hostname"}, nil, "/tmp", now)
 		if err != nil || len(pSigB.opts.Signals) != 0 || !slices.ContainsFunc(pSigB.warnings, func(w string) bool { return strings.Contains(w, "--signal") }) {
 			t.Fatalf("--signal=%s: sigs=%v warns=%v err=%v", bSpec, pSigB.opts.Signals, pSigB.warnings, err)
@@ -182,6 +182,9 @@ func TestSrunUnsupportedOptionsIndependent(t *testing.T) {
 		{"--signal=BOGUS@10", "hostname"},
 		{"--signal=B:USR1@65536", "hostname"},
 		{"--signal=X:USR1@10", "hostname"},
+		{"--signal=R:B:USR1@45", "hostname"},
+		{"--signal=bb:TERM", "hostname"},
+		{"--signal=RR:TERM", "hostname"},
 		{"--signal=USR1,TERM", "hostname"},
 		{"--signal=BAD", "--signal=USR1", "hostname"},
 		{"--jobid=42", "--signal=BAD", "hostname"},

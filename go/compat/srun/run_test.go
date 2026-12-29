@@ -510,34 +510,21 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		}
 
 		// Idle FIFO writer kept open after job ACK must not hang CLI shutdown.
+		// Open O_RDWR in the test process so early client failure never blocks openat.
 		fifoPath := filepath.Join(unwritableDir, "idle-input.fifo")
 		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
 			t.Fatal(err)
 		}
-		fifoWriterReady := make(chan *os.File, 1)
-		fifoWriterErr := make(chan error, 1)
-		go func() {
-			w, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
-			if err != nil {
-				fifoWriterErr <- err
-				return
-			}
-			if _, err := w.Write([]byte("fifo-marker\n")); err != nil {
-				_ = w.Close()
-				fifoWriterErr <- err
-				return
-			}
-			// Intentionally keep w open until subprocess finishes.
-			fifoWriterReady <- w
-		}()
+		fifoHolder, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fifoHolder.Close()
+		if _, err := fifoHolder.Write([]byte("fifo-marker\n")); err != nil {
+			t.Fatal(err)
+		}
 		capture.setScenario(&srunStreamScenario{stdout: "FIFO_OK\n", stopOnInputMarker: "fifo-marker"})
 		_, fifoOut, fifoErr, fifoCode := runSrunSubprocess(t, nil, "-i", fifoPath, "true")
-		select {
-		case w := <-fifoWriterReady:
-			_ = w.Close()
-		case err := <-fifoWriterErr:
-			t.Fatalf("FIFO writer failed: %v", err)
-		}
 		if fifoCode != 0 || fifoOut != "FIFO_OK\n" || fifoErr != "" {
 			t.Fatalf("idle open FIFO srun: code=%d stdout=%q stderr=%q, want exit 0 and FIFO_OK\\n", fifoCode, fifoOut, fifoErr)
 		}
@@ -591,8 +578,16 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 			t.Fatalf("--version: code=%d req=%v stdout=%q stderr=%q", code, req, stdout, stderr)
 		}
 
-		// Unknown options (including Crane-only --config) exit 255 with Try --help on stderr.
-		for _, badFlag := range [][]string{{"--bogus"}, {"--config", configPath, "true"}} {
+		// Unknown options (including Crane-only --config) and invalid CLI --signal
+		// setters exit 255 with Try --help on stderr and send zero RPC.
+		for _, badFlag := range [][]string{
+			{"--bogus"},
+			{"--config", configPath, "true"},
+			{"--signal=BAD", "--version"},
+			{"--signal=R:B:USR1@45", "true"},
+			{"--signal=bb:TERM", "true"},
+			{"--signal=USR1,TERM", "true"},
+		} {
 			req, stdout, stderr, code = runSrunSubprocess(t, nil, badFlag...)
 			if code != 255 || req != nil || stdout != "" || !strings.Contains(stderr, `Try "srun --help" for more information`) {
 				t.Fatalf("%v: code=%d req=%v stdout=%q stderr=%q", badFlag, code, req, stdout, stderr)
