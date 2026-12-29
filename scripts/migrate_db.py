@@ -190,7 +190,15 @@ def migrate_cpus_mem_alloc(db: pymongo.database.Database, dry_run: bool = False)
 
 
 _MAX_INT64 = (1 << 63) - 1
-_BRACKET_HOST_RE = re.compile(r"^(.*)\[([^\[\]]+)\](.*)$")
+
+
+def _parse_json_no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    obj: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate JSON key '{k}'")
+        obj[k] = v
+    return obj
 
 
 def _parse_non_negative_int(value: Any, field_name: str) -> int:
@@ -209,7 +217,7 @@ def parse_legacy_device_map_json(raw: str) -> Dict[str, Dict[str, Any]]:
     if not (trimmed.startswith("{") and trimmed.endswith("}")):
         raise ValueError("device_map JSON must be an object")
 
-    parsed = json.loads(trimmed)
+    parsed = json.loads(trimmed, object_pairs_hook=_parse_json_no_duplicate_keys)
     if not isinstance(parsed, dict):
         raise ValueError("device_map JSON must decode to an object")
 
@@ -309,7 +317,75 @@ def parse_legacy_device_map_json(raw: str) -> Dict[str, Dict[str, Any]]:
     return result
 
 
-def expand_hostlist(host_str: str) -> List[str]:
+def _expand_bracket_token(item: str, max_hosts: Optional[int] = None) -> List[str]:
+    """Expand a single host token supporting multiple [...] groups via Cartesian product."""
+    results = [""]
+    pos = 0
+    length = len(item)
+    while pos < length:
+        lb = item.find("[", pos)
+        if lb == -1:
+            suffix = item[pos:]
+            if "]" in suffix:
+                raise ValueError(f"unmatched ']' in hostlist token '{item}'")
+            if suffix:
+                results = [r + suffix for r in results]
+            break
+
+        prefix = item[pos:lb]
+        if "]" in prefix:
+            raise ValueError(f"unmatched ']' in hostlist token '{item}'")
+        rb = item.find("]", lb + 1)
+        if rb == -1:
+            raise ValueError(f"unclosed '[' in hostlist token '{item}'")
+        body = item[lb + 1 : rb]
+        if "[" in body:
+            raise ValueError(f"nested '[' in hostlist token '{item}'")
+
+        unit_values: List[str] = []
+        for part in body.split(","):
+            part = part.strip()
+            if not part:
+                raise ValueError(f"empty range segment in '{item}'")
+            if "-" in part:
+                bounds = part.split("-")
+                if len(bounds) != 2 or not bounds[0].isdigit() or not bounds[1].isdigit():
+                    raise ValueError(f"invalid range '{part}' in '{item}'")
+                start_s, end_s = bounds
+                start_n, end_n = int(start_s), int(end_s)
+                if start_n > end_n:
+                    raise ValueError(f"descending range '{part}' in '{item}'")
+                span = end_n - start_n + 1
+                if max_hosts is not None and (
+                    len(unit_values) + span > max_hosts
+                    or len(results) * (len(unit_values) + span) > max_hosts
+                ):
+                    raise ValueError(
+                        f"expanded host count exceeds limit {max_hosts} in '{item}'"
+                    )
+                width = len(start_s) if start_s.startswith("0") else 0
+                for n in range(start_n, end_n + 1):
+                    num_str = str(n).zfill(width) if width else str(n)
+                    unit_values.append(num_str)
+            else:
+                if not part.isdigit():
+                    raise ValueError(f"non-numeric bracket item '{part}' in '{item}'")
+                if max_hosts is not None and (
+                    len(unit_values) + 1 > max_hosts
+                    or len(results) * (len(unit_values) + 1) > max_hosts
+                ):
+                    raise ValueError(
+                        f"expanded host count exceeds limit {max_hosts} in '{item}'"
+                    )
+                unit_values.append(part)
+
+        results = [f"{left}{prefix}{right}" for left in results for right in unit_values]
+        pos = rb + 1
+
+    return results
+
+
+def expand_hostlist(host_str: str, max_hosts: Optional[int] = None) -> List[str]:
     """Expand a Slurm/Crane compressed hostlist expression, preserving leading zeros."""
     compact = host_str.replace(" ", "")
     if not compact:
@@ -344,35 +420,13 @@ def expand_hostlist(host_str: str) -> List[str]:
 
     hosts: List[str] = []
     for item in tokens:
+        remaining = None if max_hosts is None else max_hosts - len(hosts)
+        if remaining is not None and remaining <= 0:
+            raise ValueError(f"expanded host count exceeds limit {max_hosts}")
         if "[" not in item and "]" not in item:
             hosts.append(item)
             continue
-        m = _BRACKET_HOST_RE.match(item)
-        if not m:
-            raise ValueError(f"invalid hostlist token '{item}'")
-        prefix, body, suffix = m.groups()
-        if "[" in prefix or "]" in prefix or "[" in suffix or "]" in suffix:
-            raise ValueError(f"multiple bracket groups not supported in '{item}'")
-        for part in body.split(","):
-            part = part.strip()
-            if not part:
-                raise ValueError(f"empty range segment in '{item}'")
-            if "-" in part:
-                bounds = part.split("-")
-                if len(bounds) != 2 or not bounds[0].isdigit() or not bounds[1].isdigit():
-                    raise ValueError(f"invalid range '{part}' in '{item}'")
-                start_s, end_s = bounds
-                start_n, end_n = int(start_s), int(end_s)
-                if start_n > end_n:
-                    raise ValueError(f"descending range '{part}' in '{item}'")
-                width = len(start_s) if start_s.startswith("0") else 0
-                for n in range(start_n, end_n + 1):
-                    num_str = str(n).zfill(width) if width else str(n)
-                    hosts.append(f"{prefix}{num_str}{suffix}")
-            else:
-                if not part.isdigit():
-                    raise ValueError(f"non-numeric bracket item '{part}' in '{item}'")
-                hosts.append(f"{prefix}{part}{suffix}")
+        hosts.extend(_expand_bracket_token(item, max_hosts=remaining))
     return hosts
 
 
@@ -383,7 +437,7 @@ def infer_nodename_list(nodelist: str, nodes_alloc: int) -> List[str]:
     trimmed = nodelist.strip()
     if not trimmed:
         raise ValueError("nodelist is empty")
-    hosts = expand_hostlist(trimmed)
+    hosts = expand_hostlist(trimmed, max_hosts=nodes_alloc)
     if len(hosts) != nodes_alloc:
         raise ValueError(
             f"expanded host count {len(hosts)} does not match nodes_alloc {nodes_alloc}"
@@ -430,47 +484,58 @@ def migrate_device_map(db: pymongo.database.Database, dry_run: bool = False):
 
     migrated = 0
     skipped = 0
-    batch_ops: List[pymongo.UpdateOne] = []
     batch_size = 1000
-    cursor = collection.find(
-        legacy_query, {"_id": 1, "job_id": 1, "device_map": 1}
-    ).sort("_id", pymongo.ASCENDING)
-    for doc in cursor:
-        raw_str = doc.get("device_map")
-        if not isinstance(raw_str, str):
-            continue
-        try:
-            converted = parse_legacy_device_map_json(raw_str)
-        except Exception as exc:
-            skipped += 1
-            if skipped <= 20:
-                logger.warning(
-                    "[add_device_map] Skipping invalid string device_map for "
-                    "_id=%s job_id=%s: %s",
-                    doc.get("_id"),
-                    doc.get("job_id"),
-                    exc,
-                )
-            continue
-
-        if dry_run:
-            migrated += 1
-            continue
-
-        batch_ops.append(
-            pymongo.UpdateOne(
-                {"_id": doc["_id"], "device_map": raw_str},
-                {"$set": {"device_map": converted}},
+    last_id = None
+    while True:
+        batch_filter: Dict[str, Any] = dict(legacy_query)
+        if last_id is not None:
+            batch_filter["_id"] = {"$gt": last_id}
+        docs = list(
+            collection.find(
+                batch_filter, {"_id": 1, "job_id": 1, "device_map": 1}
             )
+            .sort("_id", pymongo.ASCENDING)
+            .limit(batch_size)
         )
-        if len(batch_ops) >= batch_size:
+        if not docs:
+            break
+
+        batch_ops: List[pymongo.UpdateOne] = []
+        for doc in docs:
+            last_id = doc["_id"]
+            raw_str = doc.get("device_map")
+            if not isinstance(raw_str, str):
+                continue
+            try:
+                converted = parse_legacy_device_map_json(raw_str)
+            except Exception as exc:
+                skipped += 1
+                if skipped <= 20:
+                    logger.warning(
+                        "[add_device_map] Skipping invalid string device_map for "
+                        "_id=%s job_id=%s: %s",
+                        doc.get("_id"),
+                        doc.get("job_id"),
+                        exc,
+                    )
+                continue
+
+            if dry_run:
+                migrated += 1
+                continue
+
+            batch_ops.append(
+                pymongo.UpdateOne(
+                    {"_id": doc["_id"], "device_map": raw_str},
+                    {"$set": {"device_map": converted}},
+                )
+            )
+
+        if batch_ops:
             res = collection.bulk_write(batch_ops, ordered=False)
             migrated += res.modified_count
-            batch_ops.clear()
-
-    if batch_ops:
-        res = collection.bulk_write(batch_ops, ordered=False)
-        migrated += res.modified_count
+        if len(docs) < batch_size:
+            break
 
     if dry_run:
         logger.info(
@@ -567,56 +632,68 @@ def migrate_nodename_list(db: pymongo.database.Database, dry_run: bool = False):
 
     backfilled = 0
     skipped = 0
-    batch_ops: List[pymongo.UpdateOne] = []
     batch_size = 1000
+    last_id = None
     if backfill_count > 0:
-        cursor = collection.find(
-            backfill_query, {"_id": 1, "job_id": 1, "nodes_alloc": 1, "nodelist": 1}
-        ).sort("_id", pymongo.ASCENDING)
-        for doc in cursor:
-            nodelist = doc.get("nodelist")
-            nodes_alloc = doc.get("nodes_alloc")
-            if not isinstance(nodelist, str):
-                continue
-            try:
-                hosts = infer_nodename_list(nodelist, nodes_alloc)
-            except Exception as exc:
-                skipped += 1
-                if skipped <= 20:
-                    logger.warning(
-                        "[add_nodename_list] Skipping backfill for _id=%s job_id=%s "
-                        "(nodelist=%r, nodes_alloc=%r): %s",
-                        doc.get("_id"),
-                        doc.get("job_id"),
-                        nodelist,
-                        nodes_alloc,
-                        exc,
-                    )
-                continue
-
-            if dry_run:
-                backfilled += 1
-                continue
-
-            batch_ops.append(
-                pymongo.UpdateOne(
-                    {
-                        "_id": doc["_id"],
-                        "nodes_alloc": nodes_alloc,
-                        "nodelist": nodelist,
-                        "$or": empty_nodename_or,
-                    },
-                    {"$set": {"nodename_list": hosts}},
+        while True:
+            batch_filter: Dict[str, Any] = dict(backfill_query)
+            if last_id is not None:
+                batch_filter["_id"] = {"$gt": last_id}
+            docs = list(
+                collection.find(
+                    batch_filter,
+                    {"_id": 1, "job_id": 1, "nodes_alloc": 1, "nodelist": 1},
                 )
+                .sort("_id", pymongo.ASCENDING)
+                .limit(batch_size)
             )
-            if len(batch_ops) >= batch_size:
+            if not docs:
+                break
+
+            batch_ops: List[pymongo.UpdateOne] = []
+            for doc in docs:
+                last_id = doc["_id"]
+                nodelist = doc.get("nodelist")
+                nodes_alloc = doc.get("nodes_alloc")
+                if not isinstance(nodelist, str):
+                    continue
+                try:
+                    hosts = infer_nodename_list(nodelist, nodes_alloc)
+                except Exception as exc:
+                    skipped += 1
+                    if skipped <= 20:
+                        logger.warning(
+                            "[add_nodename_list] Skipping backfill for _id=%s job_id=%s "
+                            "(nodelist=%r, nodes_alloc=%r): %s",
+                            doc.get("_id"),
+                            doc.get("job_id"),
+                            nodelist,
+                            nodes_alloc,
+                            exc,
+                        )
+                    continue
+
+                if dry_run:
+                    backfilled += 1
+                    continue
+
+                batch_ops.append(
+                    pymongo.UpdateOne(
+                        {
+                            "_id": doc["_id"],
+                            "nodes_alloc": nodes_alloc,
+                            "nodelist": nodelist,
+                            "$or": empty_nodename_or,
+                        },
+                        {"$set": {"nodename_list": hosts}},
+                    )
+                )
+
+            if batch_ops:
                 res = collection.bulk_write(batch_ops, ordered=False)
                 backfilled += res.modified_count
-                batch_ops.clear()
-
-        if batch_ops:
-            res = collection.bulk_write(batch_ops, ordered=False)
-            backfilled += res.modified_count
+            if len(docs) < batch_size:
+                break
 
         if dry_run:
             logger.info(

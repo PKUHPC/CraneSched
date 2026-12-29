@@ -257,7 +257,6 @@ class MongodbClient {
   void CleanupMigrationTemp_();
   bool MigrateV0ToV1_();
   bool MigrateV1ToV2_();
-  bool RepairLegacyJobFields_(mongocxx::collection& collection);
 
  public:
   // Parses a legacy JSON-encoded device_map string into GresMap.

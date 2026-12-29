@@ -94,6 +94,8 @@ TEST(DbSchemaMigrationTest, ParseLegacyDeviceMapRejectsMalformedOrAmbiguous) {
       R"({"npu": {"untyped_req_count": 0, "type_map": {"910B3": -2}}})",
       R"({"npu": {"untyped_req_count": 1, "total": 1}})",
       R"({"npu": {"total": 1, "type_count_map": {"910B3": 2}}})",
+      R"({"npu": {"untyped_req_count": 0, "type_map": {"910B3": 1, "910B3": 2}}})",
+      R"({"npu": {"untyped_req_count": 0, "type_map": {"910B3": 1}}, "npu": {"untyped_req_count": 0, "type_map": {"910B3": 1}}})",
       R"({"npu": {"unknown_field": 1}})",
   };
   for (const auto& input : invalid_inputs) {
@@ -107,9 +109,16 @@ TEST(DbSchemaMigrationTest, ParseLegacyDeviceMapRejectsMalformedOrAmbiguous) {
 TEST(DbSchemaMigrationTest, InferNodenameListExpandsRangesWithLeadingZeros) {
   std::string err;
   auto hosts =
-      MongodbClient::InferNodenameListFromNodelist("cnkunpeng[07-08]", 2, &err);
+      MongodbClient::InferNodenameListFromNodelist("node[07-08]", 2, &err);
   ASSERT_TRUE(hosts.has_value()) << err;
-  EXPECT_EQ(*hosts, (std::vector<std::string>{"cnkunpeng07", "cnkunpeng08"}));
+  EXPECT_EQ(*hosts, (std::vector<std::string>{"node07", "node08"}));
+
+  auto multi_bracket = MongodbClient::InferNodenameListFromNodelist(
+      "rack[01-02]-node[01-02]", 4, &err);
+  ASSERT_TRUE(multi_bracket.has_value()) << err;
+  EXPECT_EQ(*multi_bracket,
+            (std::vector<std::string>{"rack01-node01", "rack01-node02",
+                                      "rack02-node01", "rack02-node02"}));
 
   auto mixed = MongodbClient::InferNodenameListFromNodelist(
       "node[01-02,05]-gpu,gpu09", 4, &err);
@@ -118,26 +127,25 @@ TEST(DbSchemaMigrationTest, InferNodenameListExpandsRangesWithLeadingZeros) {
                                               "node05-gpu", "gpu09"}));
 
   auto single =
-      MongodbClient::InferNodenameListFromNodelist("cnkunpengb02", 1, &err);
+      MongodbClient::InferNodenameListFromNodelist("nodeb02", 1, &err);
   ASSERT_TRUE(single.has_value()) << err;
-  EXPECT_EQ(*single, (std::vector<std::string>{"cnkunpengb02"}));
+  EXPECT_EQ(*single, (std::vector<std::string>{"nodeb02"}));
 }
 
 TEST(DbSchemaMigrationTest, InferNodenameListRejectsInvalidOrMismatched) {
   std::string err;
-  EXPECT_FALSE(
-      MongodbClient::InferNodenameListFromNodelist("cnkunpeng07", 0, &err)
-          .has_value());
+  EXPECT_FALSE(MongodbClient::InferNodenameListFromNodelist("node07", 0, &err)
+                   .has_value());
   EXPECT_FALSE(
       MongodbClient::InferNodenameListFromNodelist("", 1, &err).has_value());
   EXPECT_FALSE(
-      MongodbClient::InferNodenameListFromNodelist("cnkunpeng[07-08]", 1, &err)
+      MongodbClient::InferNodenameListFromNodelist("node[07-08]", 1, &err)
           .has_value());
-  EXPECT_FALSE(MongodbClient::InferNodenameListFromNodelist(
-                   "cnkunpeng07,cnkunpeng07", 2, &err)
-                   .has_value());
   EXPECT_FALSE(
-      MongodbClient::InferNodenameListFromNodelist("cnkunpeng[07-08", 2, &err)
+      MongodbClient::InferNodenameListFromNodelist("node07,node07", 2, &err)
+          .has_value());
+  EXPECT_FALSE(
+      MongodbClient::InferNodenameListFromNodelist("node[07-08", 2, &err)
           .has_value());
 }
 

@@ -5628,13 +5628,212 @@ bool MongodbClient::MigrateV0ToV1_() {
                          kvp("$ifNull", make_array("$steps", make_array()))))));
     collection.update_many({}, update_pipeline);
 
-    // Step E: Convert legacy JSON-string device_map entries and backfill
-    // empty nodename_list from nodelist for allocated jobs.
-    if (!RepairLegacyJobFields_(collection)) {
-      return false;
+    // Step E: Convert legacy JSON-string device_map entries to BSON documents
+    // and backfill empty nodename_list from nodelist for allocated jobs.
+    constexpr int64_t kBatchSize = 1000;
+    constexpr size_t kMaxWarnSamples = 20;
+
+    size_t device_map_migrated = 0;
+    size_t device_map_skipped = 0;
+    {
+      std::optional<bsoncxx::types::bson_value::value> last_id;
+      mongocxx::options::find find_opts;
+      find_opts.projection(
+          make_document(kvp("_id", 1), kvp("job_id", 1), kvp("device_map", 1)));
+      find_opts.sort(make_document(kvp("_id", 1)));
+      find_opts.limit(kBatchSize);
+
+      while (true) {
+        document batch_filter;
+        batch_filter.append(
+            kvp("device_map", make_document(kvp("$type", "string"))));
+        if (last_id.has_value()) {
+          batch_filter.append(
+              kvp("_id", make_document(kvp("$gt", last_id->view()))));
+        }
+
+        mongocxx::options::bulk_write bulk_opts;
+        bulk_opts.ordered(false);
+        auto bulk = collection.create_bulk_write(bulk_opts);
+        size_t batch_count = 0;
+        size_t pending_ops = 0;
+
+        for (const auto& doc :
+             collection.find(batch_filter.view(), find_opts)) {
+          auto id_elem = doc["_id"];
+          auto dm_elem = doc["device_map"];
+          if (!id_elem) continue;
+          last_id.emplace(id_elem.get_value());
+          ++batch_count;
+          if (!dm_elem || dm_elem.type() != bsoncxx::type::k_string) continue;
+
+          std::string raw_str{dm_elem.get_string().value};
+          std::string parse_err;
+          auto parsed = ParseLegacyDeviceMapJson(raw_str, &parse_err);
+          if (!parsed) {
+            ++device_map_skipped;
+            if (device_map_skipped <= kMaxWarnSamples) {
+              const int32_t jid = ViewValueOr_(doc["job_id"], int32_t{-1});
+              CRANE_LOGGER_WARN(
+                  m_logger_,
+                  "Schema migration v0 -> v1 skipped invalid string device_map "
+                  "for job_id={}: {}",
+                  jid, parse_err);
+            }
+            continue;
+          }
+
+          document set_fields;
+          DocumentAppendItem_(set_fields, "device_map", *parsed);
+          auto update_filter = make_document(kvp("_id", id_elem.get_value()),
+                                             kvp("device_map", raw_str));
+          auto update_doc = make_document(kvp("$set", set_fields.view()));
+          bulk.append(mongocxx::model::update_one{update_filter.view(),
+                                                  update_doc.view()});
+          ++pending_ops;
+        }
+
+        if (pending_ops > 0) {
+          auto res = bulk.execute();
+          if (res) {
+            device_map_migrated += static_cast<size_t>(res->modified_count());
+          }
+        }
+        if (batch_count < static_cast<size_t>(kBatchSize)) break;
+      }
     }
 
-    CRANE_LOGGER_INFO(m_logger_, "Schema migration v0 -> v1 completed.");
+    size_t nodename_list_backfilled = 0;
+    size_t nodename_list_skipped = 0;
+    {
+      auto empty_nodename_or = []() {
+        return make_array(
+            make_document(
+                kvp("nodename_list", make_document(kvp("$exists", false)))),
+            make_document(kvp("nodename_list", bsoncxx::types::b_null{})),
+            make_document(
+                kvp("nodename_list", make_document(kvp("$size", 0)))));
+      };
+
+      std::optional<bsoncxx::types::bson_value::value> last_id;
+      mongocxx::options::find find_opts;
+      find_opts.projection(make_document(kvp("_id", 1), kvp("job_id", 1),
+                                         kvp("nodes_alloc", 1),
+                                         kvp("nodelist", 1)));
+      find_opts.sort(make_document(kvp("_id", 1)));
+      find_opts.limit(kBatchSize);
+
+      while (true) {
+        document batch_filter;
+        batch_filter.append(
+            kvp("nodes_alloc", make_document(kvp("$gt", 0))),
+            kvp("nodelist",
+                make_document(kvp("$type", "string"), kvp("$ne", ""))),
+            kvp("$or", empty_nodename_or()));
+        if (last_id.has_value()) {
+          batch_filter.append(
+              kvp("_id", make_document(kvp("$gt", last_id->view()))));
+        }
+
+        mongocxx::options::bulk_write bulk_opts;
+        bulk_opts.ordered(false);
+        auto bulk = collection.create_bulk_write(bulk_opts);
+        size_t batch_count = 0;
+        size_t pending_ops = 0;
+
+        for (const auto& doc :
+             collection.find(batch_filter.view(), find_opts)) {
+          auto id_elem = doc["_id"];
+          auto nl_elem = doc["nodelist"];
+          auto na_elem = doc["nodes_alloc"];
+          if (!id_elem) continue;
+          last_id.emplace(id_elem.get_value());
+          ++batch_count;
+          if (!nl_elem || nl_elem.type() != bsoncxx::type::k_string ||
+              !na_elem ||
+              (na_elem.type() != bsoncxx::type::k_int32 &&
+               na_elem.type() != bsoncxx::type::k_int64)) {
+            ++nodename_list_skipped;
+            if (nodename_list_skipped <= kMaxWarnSamples) {
+              const int32_t jid = ViewValueOr_(doc["job_id"], int32_t{-1});
+              CRANE_LOGGER_WARN(
+                  m_logger_,
+                  "Schema migration v0 -> v1 skipped nodename_list backfill "
+                  "for job_id={}: non-integer nodes_alloc or non-string "
+                  "nodelist.",
+                  jid);
+            }
+            continue;
+          }
+
+          const int64_t nodes_alloc_raw =
+              ViewGetArithmeticValue_<int64_t>(na_elem);
+          if (nodes_alloc_raw <= 0 ||
+              nodes_alloc_raw > std::numeric_limits<int32_t>::max()) {
+            ++nodename_list_skipped;
+            if (nodename_list_skipped <= kMaxWarnSamples) {
+              const int32_t jid = ViewValueOr_(doc["job_id"], int32_t{-1});
+              CRANE_LOGGER_WARN(
+                  m_logger_,
+                  "Schema migration v0 -> v1 skipped nodename_list backfill "
+                  "for job_id={}: nodes_alloc={} out of int32 range.",
+                  jid, nodes_alloc_raw);
+            }
+            continue;
+          }
+
+          std::string nodelist_str{nl_elem.get_string().value};
+          const int32_t nodes_alloc = static_cast<int32_t>(nodes_alloc_raw);
+          std::string infer_err;
+          auto inferred = InferNodenameListFromNodelist(
+              nodelist_str, nodes_alloc, &infer_err);
+          if (!inferred) {
+            ++nodename_list_skipped;
+            if (nodename_list_skipped <= kMaxWarnSamples) {
+              const int32_t jid = ViewValueOr_(doc["job_id"], int32_t{-1});
+              CRANE_LOGGER_WARN(
+                  m_logger_,
+                  "Schema migration v0 -> v1 skipped nodename_list backfill "
+                  "for job_id={} (nodelist='{}', nodes_alloc={}): {}",
+                  jid, nodelist_str, nodes_alloc, infer_err);
+            }
+            continue;
+          }
+
+          array nodename_arr;
+          for (const auto& host : *inferred) {
+            nodename_arr.append(host);
+          }
+
+          auto update_filter = make_document(
+              kvp("_id", id_elem.get_value()),
+              kvp("nodes_alloc", na_elem.get_value()),
+              kvp("nodelist", nodelist_str), kvp("$or", empty_nodename_or()));
+          auto update_doc = make_document(
+              kvp("$set", make_document(kvp("nodename_list", nodename_arr))));
+          bulk.append(mongocxx::model::update_one{update_filter.view(),
+                                                  update_doc.view()});
+          ++pending_ops;
+        }
+
+        if (pending_ops > 0) {
+          auto res = bulk.execute();
+          if (res) {
+            nodename_list_backfilled +=
+                static_cast<size_t>(res->modified_count());
+          }
+        }
+        if (batch_count < static_cast<size_t>(kBatchSize)) break;
+      }
+    }
+
+    CRANE_LOGGER_INFO(
+        m_logger_,
+        "Schema migration v0 -> v1 completed: device_map_migrated={}, "
+        "device_map_skipped={}, nodename_list_backfilled={}, "
+        "nodename_list_skipped={}.",
+        device_map_migrated, device_map_skipped, nodename_list_backfilled,
+        nodename_list_skipped);
     return true;
   } catch (const std::exception& e) {
     CRANE_LOGGER_ERROR(m_logger_, "Schema migration v0 -> v1 failed: {}",
@@ -5904,6 +6103,10 @@ std::optional<GresMap> MongodbClient::ParseLegacyDeviceMapJson(
     if (device_name.empty()) {
       return set_error("device_map contains an empty device name");
     }
+    if (gres_map.contains(device_name)) {
+      return set_error(fmt::format("device_map contains duplicate device '{}'",
+                                   device_name));
+    }
     if (device_elem.type() != bsoncxx::type::k_document) {
       return set_error(
           fmt::format("device_map['{}'] must be an object", device_name));
@@ -5963,8 +6166,14 @@ std::optional<GresMap> MongodbClient::ParseLegacyDeviceMapJson(
             return set_error(fmt::format(
                 "device_map['{}'] type_map sum overflow", device_name));
           }
+          if (!type_count_map
+                   .emplace(std::move(type_name), static_cast<uint64_t>(count))
+                   .second) {
+            return set_error(
+                fmt::format("device_map['{}'].type_map contains duplicate type",
+                            device_name));
+          }
           typed_sum += count;
-          type_count_map[std::move(type_name)] = static_cast<uint64_t>(count);
         }
       }
 
@@ -6010,8 +6219,14 @@ std::optional<GresMap> MongodbClient::ParseLegacyDeviceMapJson(
             return set_error(fmt::format(
                 "device_map['{}'] type_count_map sum overflow", device_name));
           }
+          if (!type_count_map
+                   .emplace(std::move(type_name), static_cast<uint64_t>(count))
+                   .second) {
+            return set_error(fmt::format(
+                "device_map['{}'].type_count_map contains duplicate type",
+                device_name));
+          }
           typed_sum += count;
-          type_count_map[std::move(type_name)] = static_cast<uint64_t>(count);
         }
       }
 
@@ -6073,209 +6288,6 @@ MongodbClient::InferNodenameListFromNodelist(std::string_view nodelist,
   }
 
   return result;
-}
-
-bool MongodbClient::RepairLegacyJobFields_(mongocxx::collection& collection) {
-  using bsoncxx::builder::basic::array;
-  using bsoncxx::builder::basic::document;
-  using bsoncxx::builder::basic::kvp;
-  using bsoncxx::builder::basic::make_array;
-  using bsoncxx::builder::basic::make_document;
-
-  CRANE_LOGGER_INFO(
-      m_logger_,
-      "Repairing legacy job fields on '{}': converting legacy string "
-      "device_map and backfilling empty nodename_list from nodelist...",
-      collection.name());
-
-  try {
-    constexpr int64_t kBatchSize = 1000;
-    constexpr size_t kMaxWarnSamples = 20;
-
-    // Phase 1: Convert legacy JSON-string device_map entries to BSON documents.
-    size_t device_map_migrated = 0;
-    size_t device_map_skipped = 0;
-    {
-      std::optional<bsoncxx::types::bson_value::value> last_id;
-      mongocxx::options::find find_opts;
-      find_opts.projection(
-          make_document(kvp("_id", 1), kvp("job_id", 1), kvp("device_map", 1)));
-      find_opts.sort(make_document(kvp("_id", 1)));
-      find_opts.limit(kBatchSize);
-
-      while (true) {
-        document batch_filter;
-        batch_filter.append(
-            kvp("device_map", make_document(kvp("$type", "string"))));
-        if (last_id.has_value()) {
-          batch_filter.append(
-              kvp("_id", make_document(kvp("$gt", last_id->view()))));
-        }
-
-        mongocxx::options::bulk_write bulk_opts;
-        bulk_opts.ordered(false);
-        auto bulk = collection.create_bulk_write(bulk_opts);
-        size_t batch_count = 0;
-        size_t pending_ops = 0;
-
-        for (const auto& doc :
-             collection.find(batch_filter.view(), find_opts)) {
-          auto id_elem = doc["_id"];
-          auto dm_elem = doc["device_map"];
-          if (!id_elem) continue;
-          last_id.emplace(id_elem.get_value());
-          ++batch_count;
-          if (!dm_elem || dm_elem.type() != bsoncxx::type::k_string) continue;
-
-          std::string raw_str{dm_elem.get_string().value};
-          std::string parse_err;
-          auto parsed = ParseLegacyDeviceMapJson(raw_str, &parse_err);
-          if (!parsed) {
-            ++device_map_skipped;
-            if (device_map_skipped <= kMaxWarnSamples) {
-              const int32_t jid = ViewValueOr_(doc["job_id"], int32_t{-1});
-              CRANE_LOGGER_WARN(
-                  m_logger_,
-                  "Schema migration v0 -> v1 skipped invalid string device_map "
-                  "for job_id={}: {}",
-                  jid, parse_err);
-            }
-            continue;
-          }
-
-          document set_fields;
-          DocumentAppendItem_(set_fields, "device_map", *parsed);
-          auto update_filter = make_document(kvp("_id", id_elem.get_value()),
-                                             kvp("device_map", raw_str));
-          auto update_doc = make_document(kvp("$set", set_fields.view()));
-          bulk.append(mongocxx::model::update_one{update_filter.view(),
-                                                  update_doc.view()});
-          ++pending_ops;
-        }
-
-        if (pending_ops > 0) {
-          auto res = bulk.execute();
-          if (res) {
-            device_map_migrated += static_cast<size_t>(res->modified_count());
-          }
-        }
-        if (batch_count < static_cast<size_t>(kBatchSize)) break;
-      }
-    }
-
-    // Phase 2: Backfill missing/null/empty nodename_list from nodelist for
-    // jobs that actually had allocated nodes.
-    size_t nodename_list_backfilled = 0;
-    size_t nodename_list_skipped = 0;
-    {
-      auto empty_nodename_or = []() {
-        return make_array(
-            make_document(
-                kvp("nodename_list", make_document(kvp("$exists", false)))),
-            make_document(kvp("nodename_list", bsoncxx::types::b_null{})),
-            make_document(
-                kvp("nodename_list", make_document(kvp("$size", 0)))));
-      };
-
-      std::optional<bsoncxx::types::bson_value::value> last_id;
-      mongocxx::options::find find_opts;
-      find_opts.projection(make_document(kvp("_id", 1), kvp("job_id", 1),
-                                         kvp("nodes_alloc", 1),
-                                         kvp("nodelist", 1)));
-      find_opts.sort(make_document(kvp("_id", 1)));
-      find_opts.limit(kBatchSize);
-
-      while (true) {
-        document batch_filter;
-        batch_filter.append(
-            kvp("nodes_alloc", make_document(kvp("$gt", 0))),
-            kvp("nodelist",
-                make_document(kvp("$type", "string"), kvp("$ne", ""))),
-            kvp("$or", empty_nodename_or()));
-        if (last_id.has_value()) {
-          batch_filter.append(
-              kvp("_id", make_document(kvp("$gt", last_id->view()))));
-        }
-
-        mongocxx::options::bulk_write bulk_opts;
-        bulk_opts.ordered(false);
-        auto bulk = collection.create_bulk_write(bulk_opts);
-        size_t batch_count = 0;
-        size_t pending_ops = 0;
-
-        for (const auto& doc :
-             collection.find(batch_filter.view(), find_opts)) {
-          auto id_elem = doc["_id"];
-          auto nl_elem = doc["nodelist"];
-          auto na_elem = doc["nodes_alloc"];
-          if (!id_elem) continue;
-          last_id.emplace(id_elem.get_value());
-          ++batch_count;
-          if (!nl_elem || nl_elem.type() != bsoncxx::type::k_string ||
-              !na_elem ||
-              (na_elem.type() != bsoncxx::type::k_int32 &&
-               na_elem.type() != bsoncxx::type::k_int64)) {
-            continue;
-          }
-
-          std::string nodelist_str{nl_elem.get_string().value};
-          const int32_t nodes_alloc = ViewGetArithmeticValue_<int32_t>(na_elem);
-          std::string infer_err;
-          auto inferred = InferNodenameListFromNodelist(
-              nodelist_str, nodes_alloc, &infer_err);
-          if (!inferred) {
-            ++nodename_list_skipped;
-            if (nodename_list_skipped <= kMaxWarnSamples) {
-              const int32_t jid = ViewValueOr_(doc["job_id"], int32_t{-1});
-              CRANE_LOGGER_WARN(
-                  m_logger_,
-                  "Schema migration v0 -> v1 skipped nodename_list backfill "
-                  "for job_id={} (nodelist='{}', nodes_alloc={}): {}",
-                  jid, nodelist_str, nodes_alloc, infer_err);
-            }
-            continue;
-          }
-
-          array nodename_arr;
-          for (const auto& host : *inferred) {
-            nodename_arr.append(host);
-          }
-
-          auto update_filter = make_document(
-              kvp("_id", id_elem.get_value()),
-              kvp("nodes_alloc", na_elem.get_value()),
-              kvp("nodelist", nodelist_str), kvp("$or", empty_nodename_or()));
-          auto update_doc = make_document(
-              kvp("$set", make_document(kvp("nodename_list", nodename_arr))));
-          bulk.append(mongocxx::model::update_one{update_filter.view(),
-                                                  update_doc.view()});
-          ++pending_ops;
-        }
-
-        if (pending_ops > 0) {
-          auto res = bulk.execute();
-          if (res) {
-            nodename_list_backfilled +=
-                static_cast<size_t>(res->modified_count());
-          }
-        }
-        if (batch_count < static_cast<size_t>(kBatchSize)) break;
-      }
-    }
-
-    CRANE_LOGGER_INFO(
-        m_logger_,
-        "Legacy job field repair on '{}' completed: device_map_migrated={}, "
-        "device_map_skipped={}, nodename_list_backfilled={}, "
-        "nodename_list_skipped={}.",
-        collection.name(), device_map_migrated, device_map_skipped,
-        nodename_list_backfilled, nodename_list_skipped);
-    return true;
-  } catch (const std::exception& e) {
-    CRANE_LOGGER_ERROR(m_logger_, "Legacy job field repair failed: {}",
-                       e.what());
-    return false;
-  }
 }
 
 // Detect and recover from interrupted copy-migrate-swap migration on startup.
