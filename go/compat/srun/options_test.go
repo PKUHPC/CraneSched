@@ -152,23 +152,43 @@ func TestSrunUnsupportedOptionsIndependent(t *testing.T) {
 		}
 	}
 
-	// --signal and SLURM_SIGNAL map representable advance signals into RunOptions.Signals;
-	// batch-only B: forms validate signal/time and warn; invalid forms are rejected.
+	// --signal and SLURM_SIGNAL map representable single advance signals into RunOptions.Signals;
+	// modifiers (R/r, B/b) are case-insensitive; invalid occurrences and comma lists fail immediately.
 	pSig, err := parseSrun([]string{"--signal=USR1@120", "hostname"}, []string{"SLURM_SIGNAL=TERM@30"}, "/tmp", now)
 	if err != nil || len(pSig.opts.Signals) != 1 || pSig.opts.Signals[0].SignalNumber != 10 || pSig.opts.Signals[0].SignalTime != 120 {
 		t.Fatalf("--signal=USR1@120: sigs=%v err=%v", pSig.opts.Signals, err)
+	}
+	pSigLowerR, err := parseSrun([]string{"--signal=r:USR1@120", "hostname"}, nil, "/tmp", now)
+	if err != nil || len(pSigLowerR.opts.Signals) != 1 || pSigLowerR.opts.Signals[0].SignalNumber != 10 || pSigLowerR.opts.Signals[0].SignalTime != 120 || pSigLowerR.opts.Signals[0].SignalFlag != protos.Signal_RESERVATION_OVERLAP {
+		t.Fatalf("--signal=r:USR1@120: sigs=%v err=%v", pSigLowerR.opts.Signals, err)
 	}
 	pSigEnv, err := parseSrun([]string{"hostname"}, []string{"SLURM_SIGNAL=R:USR2@45"}, "/tmp", now)
 	if err != nil || len(pSigEnv.opts.Signals) != 1 || pSigEnv.opts.Signals[0].SignalNumber != 12 || pSigEnv.opts.Signals[0].SignalTime != 45 || pSigEnv.opts.Signals[0].SignalFlag != protos.Signal_RESERVATION_OVERLAP {
 		t.Fatalf("SLURM_SIGNAL=R:USR2@45: sigs=%v err=%v", pSigEnv.opts.Signals, err)
 	}
-	pSigRB, err := parseSrun([]string{"--signal=RB:USR1@30", "hostname"}, nil, "/tmp", now)
-	if err != nil || len(pSigRB.opts.Signals) != 0 || !slices.ContainsFunc(pSigRB.warnings, func(w string) bool { return strings.Contains(w, "--signal") }) {
-		t.Fatalf("--signal=RB:USR1@30: sigs=%v warns=%v err=%v", pSigRB.opts.Signals, pSigRB.warnings, err)
+	for _, bSpec := range []string{"b:USR1@30", "RB:USR1@30"} {
+		pSigB, err := parseSrun([]string{"--signal=" + bSpec, "hostname"}, nil, "/tmp", now)
+		if err != nil || len(pSigB.opts.Signals) != 0 || !slices.ContainsFunc(pSigB.warnings, func(w string) bool { return strings.Contains(w, "--signal") }) {
+			t.Fatalf("--signal=%s: sigs=%v warns=%v err=%v", bSpec, pSigB.opts.Signals, pSigB.warnings, err)
+		}
 	}
-	for _, badSig := range []string{"USR1@65536", "BOGUS@10", "B:USR1@65536", "X:USR1@10"} {
-		if _, err := parseSrun([]string{"--signal=" + badSig, "hostname"}, nil, "/tmp", now); err == nil {
-			t.Errorf("--signal=%s unexpectedly succeeded", badSig)
+	// Earlier valid batch-only --signal overridden by later interactive --signal emits no warning.
+	pSigOverride, err := parseSrun([]string{"--signal=b:USR1@30", "--signal=USR1@120", "hostname"}, nil, "/tmp", now)
+	if err != nil || len(pSigOverride.warnings) != 0 || len(pSigOverride.opts.Signals) != 1 || pSigOverride.opts.Signals[0].SignalTime != 120 {
+		t.Fatalf("--signal=b:USR1@30 --signal=USR1@120: sigs=%v warns=%v err=%v", pSigOverride.opts.Signals, pSigOverride.warnings, err)
+	}
+	for _, badArgv := range [][]string{
+		{"--signal=USR1@65536", "hostname"},
+		{"--signal=BOGUS@10", "hostname"},
+		{"--signal=B:USR1@65536", "hostname"},
+		{"--signal=X:USR1@10", "hostname"},
+		{"--signal=USR1,TERM", "hostname"},
+		{"--signal=BAD", "--signal=USR1", "hostname"},
+		{"--jobid=42", "--signal=BAD", "hostname"},
+		{"--signal=BAD", "--version"},
+	} {
+		if _, err := parseSrun(badArgv, nil, "/tmp", now); err == nil {
+			t.Errorf("%v unexpectedly succeeded", badArgv)
 		}
 	}
 }
@@ -1300,7 +1320,7 @@ func TestSrunEnvironmentVariables(t *testing.T) {
 			"SLURM_WORKING_DIR=/parent/dir",
 			"SLURM_PARTITION=CPU",
 			"SLURM_ACCOUNT=acct1",
-			"SLURM_EXCLUSIVE=1",
+			"SLURM_EXCLUSIVE=user",
 			"SLURM_NTASKS=2",
 			"SLURM_MEM_PER_NODE=1024",
 			"SLURM_CPUS_PER_TASK=4",
@@ -1350,7 +1370,7 @@ func TestSrunEnvironmentVariables(t *testing.T) {
 				pAlloc.opts.Ntasks, pAlloc.opts.NtasksSet, pAlloc.opts.CpusPerTask, pAlloc.opts.CpusPerTaskSet, pAlloc.opts.JobName, pAlloc.opts.Cwd)
 		}
 
-		// Explicit --external-launcher=0 disables inherited SLURM_EXTERNAL_LAUNCHER=1 and strips it from workload env.
+		// Explicit --external-launcher=0 disables inherited SLURM_EXTERNAL_LAUNCHER=1 and marks it for unset without hijacking PrebuiltEnv.
 		pDisableExt, err := parseSrun([]string{"--external-launcher=0", "hostname"}, batchEnv, "/child/dir", now)
 		if err != nil {
 			t.Fatal(err)
@@ -1358,8 +1378,8 @@ func TestSrunEnvironmentVariables(t *testing.T) {
 		if !pDisableExt.opts.ExternalLauncherSet || pDisableExt.opts.ExternalLauncher {
 			t.Fatalf("--external-launcher=0 failed to record explicit disable: set=%v val=%v", pDisableExt.opts.ExternalLauncherSet, pDisableExt.opts.ExternalLauncher)
 		}
-		if _, leaked := pDisableExt.opts.PrebuiltEnv["SLURM_EXTERNAL_LAUNCHER"]; leaked {
-			t.Fatalf("--external-launcher=0 leaked SLURM_EXTERNAL_LAUNCHER in PrebuiltEnv: %v", pDisableExt.opts.PrebuiltEnv)
+		if pDisableExt.opts.PrebuiltEnv != nil || !slices.Contains(pDisableExt.opts.UnsetEnvKeys, "SLURM_EXTERNAL_LAUNCHER") {
+			t.Fatalf("--external-launcher=0 env policy mismatch: PrebuiltEnv=%v UnsetEnvKeys=%v", pDisableExt.opts.PrebuiltEnv, pDisableExt.opts.UnsetEnvKeys)
 		}
 
 		// SLURM_NTASKS overrides deprecated SLURM_NPROCS before comparing with CRANE_NTASKS.
@@ -1374,7 +1394,7 @@ func TestSrunEnvironmentVariables(t *testing.T) {
 		}
 
 		// Cross-job --jobid=99 inside CRANE_JOB_ID=42 or SLURM_JOB_ID=42 must not inherit job 42's allocation or step GRES vars.
-		crossEnv := append(slices.Clone(batchEnv), "SLURM_MEM_PER_CPU=256", "SLURM_GPUS_PER_NODE=2")
+		crossEnv := append(slices.Clone(batchEnv), "SLURM_MEM_PER_CPU=256", "SLURM_GPUS_PER_NODE=2", "SLURM_GRES=gpu:2")
 		pCross, err := parseSrun([]string{"--jobid=99", "hostname"}, crossEnv, "/child/dir", now)
 		if err != nil {
 			t.Fatal(err)
@@ -1382,11 +1402,10 @@ func TestSrunEnvironmentVariables(t *testing.T) {
 		if pCross.opts.CpusPerTaskSet || pCross.opts.ExternalLauncher || pCross.opts.Cwd != "" || pCross.opts.JobName != "" || pCross.opts.MemPerCpu != nil || pCross.opts.Gres != nil {
 			t.Fatalf("cross-job --jobid=99 leaked parent job 42 env: %+v", pCross.opts)
 		}
-		if _, leaked := pCross.opts.PrebuiltEnv["SLURM_STEP_GRES"]; leaked {
-			t.Fatalf("cross-job --jobid=99 leaked SLURM_STEP_GRES into PrebuiltEnv")
-		}
-		if _, leaked := pCross.opts.PrebuiltEnv["SLURM_EXTERNAL_LAUNCHER"]; leaked {
-			t.Fatalf("cross-job --jobid=99 leaked SLURM_EXTERNAL_LAUNCHER into PrebuiltEnv")
+		for _, wantUnset := range []string{"SLURM_STEP_GRES", "SLURM_GRES", "SLURM_GPUS_PER_NODE", "SLURM_EXTERNAL_LAUNCHER"} {
+			if !slices.Contains(pCross.opts.UnsetEnvKeys, wantUnset) {
+				t.Fatalf("cross-job --jobid=99 missing %s in UnsetEnvKeys=%v", wantUnset, pCross.opts.UnsetEnvKeys)
+			}
 		}
 		pSlurmCross, err := parseSrun([]string{"--jobid=99", "hostname"}, []string{"SLURM_JOB_ID=42", "SLURM_MEM_PER_CPU=256", "SLURM_GPUS_PER_NODE=2", "SLURM_STEP_GRES=gres/gpu:2"}, "/child/dir", now)
 		if err != nil {

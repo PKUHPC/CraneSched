@@ -90,9 +90,10 @@ type RunOptions struct {
 	Excludes    string
 	Reservation string
 
-	GetUserEnv  bool
-	Export      string
-	PrebuiltEnv map[string]string
+	GetUserEnv   bool
+	Export       string
+	PrebuiltEnv  map[string]string
+	UnsetEnvKeys []string
 
 	ExternalLauncher    bool
 	ExternalLauncherSet bool
@@ -207,8 +208,17 @@ func ValidateOptions(opts RunOptions, args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = buildSubmissionProto(opts, args, prep)
-	return err
+	if _, err := buildSubmissionProto(opts, args, prep); err != nil {
+		return err
+	}
+	return validatePtyIOConflict(opts)
+}
+
+func validatePtyIOConflict(opts RunOptions) error {
+	if opts.Pty && (opts.InputSet || opts.OutputSet || opts.ErrSet) {
+		return util.NewCraneErr(util.ErrorCmdArg, "--input/--output/--err are incompatible with --pty.")
+	}
+	return nil
 }
 
 func buildSubmissionWithPrepared(opts RunOptions, args []string, prep *preparedSubmissionEnv) (*submission, error) {
@@ -218,6 +228,24 @@ func buildSubmissionWithPrepared(opts RunOptions, args []string, prep *preparedS
 	}
 	if err := attachInteractiveRuntime(sub, opts); err != nil {
 		return nil, err
+	}
+	if err := validatePtyIOConflict(opts); err != nil {
+		return nil, err
+	}
+	if sub.exec.Pty {
+		log.Debugf("Crun with pty, set input/output/error to 0/0/none")
+		sub.exec.Input = "0"
+		sub.exec.Output = "0"
+		sub.exec.Err = "none"
+		var ioMeta *protos.IoMeta
+		if sub.job != nil {
+			ioMeta = sub.job.IoMeta
+		} else {
+			ioMeta = sub.step.IoMeta
+		}
+		ioMeta.InputFilePattern = sub.exec.Input
+		ioMeta.OutputFilePattern = sub.exec.Output
+		ioMeta.ErrorFilePattern = sub.exec.Err
 	}
 	return sub, nil
 }
@@ -518,6 +546,17 @@ func buildSubmissionProto(opts RunOptions, args []string, prep *preparedSubmissi
 	} else {
 		util.SetPropagatedEnviron(&step.Env, &step.GetUserEnv)
 	}
+	if len(opts.UnsetEnvKeys) > 0 {
+		var targetEnv map[string]string
+		if jobMode {
+			targetEnv = job.Env
+		} else {
+			targetEnv = step.Env
+		}
+		for _, key := range opts.UnsetEnvKeys {
+			delete(targetEnv, key)
+		}
+	}
 
 	if jobMode {
 		if err := util.CheckJobArgs(job); err != nil {
@@ -552,16 +591,6 @@ func buildSubmissionProto(opts RunOptions, args []string, prep *preparedSubmissi
 	}
 	if exec.Err == "" {
 		exec.Err = FlagIOForwardALL
-	}
-
-	if exec.Pty {
-		if opts.InputSet || opts.OutputSet || opts.ErrSet {
-			return nil, util.NewCraneErr(util.ErrorCmdArg, "--input/--output/--err are incompatible with --pty.")
-		}
-		log.Debugf("Crun with pty, set input/output/error to 0/0/none")
-		exec.Input = "0"
-		exec.Output = "0"
-		exec.Err = "none"
 	}
 
 	var ioMeta *protos.IoMeta

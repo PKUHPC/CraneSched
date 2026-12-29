@@ -130,6 +130,40 @@ func TestBuildSubmissionJobOptions(t *testing.T) {
 	}, []string{"true"}); err == nil {
 		t.Fatal("ValidateOptions(--pty -o out.log) = nil, want incompatibility error")
 	}
+
+	// Native buildSubmission keeps terminal-size check ahead of --pty/-o conflict
+	// when stdin is not a terminal (matching original crun exit-6 order).
+	if _, err := buildSubmission(RunOptions{
+		ExecutionSettings: ExecutionSettings{Pty: true, Output: "out.log"},
+		OutputSet:         true,
+	}, []string{"true"}); err != nil {
+		if ce, ok := errors.AsType[*util.CraneError](err); !ok || ce.Code != util.ErrorSystem {
+			t.Fatalf("buildSubmission(--pty -o out.log without TTY) = %v, want ErrorSystem (terminal size before conflict)", err)
+		}
+	} else {
+		t.Fatal("buildSubmission(--pty -o out.log without TTY) = nil, want ErrorSystem")
+	}
+
+	// UnsetEnvKeys strips targeted keys without altering default CRANE_EXPORT_ENV / GetUserEnv handling.
+	t.Setenv("CRANE_EXPORT_ENV", "NONE")
+	t.Setenv("ORDINARY_MARKER", "should-not-export")
+	t.Setenv("SLURM_STEP_GRES", "gres/gpu:2")
+	subUnset, err := buildSubmission(RunOptions{
+		Export:       "NONE",
+		UnsetEnvKeys: []string{"SLURM_STEP_GRES"},
+	}, []string{"true"})
+	if err != nil {
+		t.Fatalf("buildSubmission with UnsetEnvKeys failed: %v", err)
+	}
+	if !subUnset.job.GetUserEnv {
+		t.Error("UnsetEnvKeys unexpectedly cleared GetUserEnv")
+	}
+	if _, leaked := subUnset.job.Env["ORDINARY_MARKER"]; leaked {
+		t.Error("UnsetEnvKeys leaked ORDINARY_MARKER under Export=NONE")
+	}
+	if _, leaked := subUnset.job.Env["SLURM_STEP_GRES"]; leaked {
+		t.Error("UnsetEnvKeys did not remove SLURM_STEP_GRES")
+	}
 }
 
 func TestBuildSubmissionStepIsolationAndRejections(t *testing.T) {

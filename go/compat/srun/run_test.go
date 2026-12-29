@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -26,9 +27,10 @@ import (
 )
 
 type srunStreamScenario struct {
-	stdout           string
-	taskExits        []*protos.StreamCrunReply_TaskExitStatusReply
-	completionStatus *protos.JobStatus
+	stdout            string
+	stopOnInputMarker string
+	taskExits         []*protos.StreamCrunReply_TaskExitStatusReply
+	completionStatus  *protos.JobStatus
 }
 
 type srunCaptureServer struct {
@@ -114,10 +116,14 @@ func (s *srunCaptureServer) CrunStream(stream protos.CraneForeD_CrunStreamServer
 			}
 			return err
 		}
-		if (inReq.Type == protos.StreamCrunRequest_TASK_IO_FORWARD &&
-			inReq.GetPayloadTaskIoForwardReq().GetEof()) ||
-			inReq.Type == protos.StreamCrunRequest_STEP_COMPLETION_REQUEST {
+		if inReq.Type == protos.StreamCrunRequest_STEP_COMPLETION_REQUEST {
 			break
+		}
+		if inReq.Type == protos.StreamCrunRequest_TASK_IO_FORWARD {
+			payload := inReq.GetPayloadTaskIoForwardReq()
+			if payload.GetEof() || (sc.stopOnInputMarker != "" && bytes.Contains(payload.GetMsg(), []byte(sc.stopOnInputMarker))) {
+				break
+			}
 		}
 	}
 	var finishReplies []*protos.StreamCrunReply
@@ -391,10 +397,16 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 			}
 		}
 
-		// Cross-job --jobid=42 strips stale SLURM_STEP_GRES from both GresPerNode and workload Env.
+		// Cross-job --jobid=42 strips stale parent allocation GPU/GRES/launcher vars from both
+		// the immediate step and a nested second-hop srun launched inside job 42, under both
+		// default export and --export=NONE.
 		for _, extraArgs := range [][]string{{"--jobid=42", "true"}, {"--jobid=42", "--export=NONE", "true"}} {
 			crossReq, crossOut, crossErr, crossCode := runSrunSubprocess(t,
-				[]string{"CRANE_JOB_ID=10", "SLURM_JOB_ID=10", "SLURM_STEP_GRES=gres/gpu:2", "SLURM_EXTERNAL_LAUNCHER=1"},
+				[]string{
+					"CRANE_JOB_ID=10", "SLURM_JOB_ID=10",
+					"SLURM_STEP_GRES=gres/gpu:2", "SLURM_GRES=gpu:2", "SLURM_GPUS_PER_NODE=2", "SLURM_GPUS=2",
+					"SLURM_EXTERNAL_LAUNCHER=1",
+				},
 				extraArgs...,
 			)
 			if crossCode != 1 || crossOut != "" || crossReq == nil || crossReq.Type != protos.StreamCrunRequest_STEP_REQUEST {
@@ -404,12 +416,50 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 			if crossStep.GetGresPerNode() != nil {
 				t.Errorf("cross-job %v leaked GresPerNode=%v", extraArgs, crossStep.GetGresPerNode())
 			}
-			if _, leaked := crossStep.GetEnv()["SLURM_STEP_GRES"]; leaked {
-				t.Errorf("cross-job %v leaked SLURM_STEP_GRES in StepToCtld.Env", extraArgs)
+			for _, staleKey := range []string{"SLURM_STEP_GRES", "SLURM_GRES", "SLURM_GPUS_PER_NODE", "SLURM_GPUS", "SLURM_EXTERNAL_LAUNCHER"} {
+				if _, leaked := crossStep.GetEnv()[staleKey]; leaked {
+					t.Errorf("cross-job %v leaked %s in StepToCtld.Env", extraArgs, staleKey)
+				}
 			}
-			if _, leaked := crossStep.GetEnv()["SLURM_EXTERNAL_LAUNCHER"]; leaked {
-				t.Errorf("cross-job %v leaked SLURM_EXTERNAL_LAUNCHER in StepToCtld.Env", extraArgs)
+			// Feed captured step1 Env into a nested second-hop srun on target job 42.
+			var hop2Env []string
+			for k, v := range crossStep.GetEnv() {
+				if k != "CRANE_JOB_ID" && k != "SLURM_JOB_ID" {
+					hop2Env = append(hop2Env, k+"="+v)
+				}
 			}
+			hop2Env = append(hop2Env, "CRANE_JOB_ID=42", "SLURM_JOB_ID=42")
+			hop2Req, hop2Out, hop2Err, hop2Code := runSrunSubprocess(t, hop2Env, "true")
+			if hop2Code != 1 || hop2Out != "" || hop2Req == nil || hop2Req.Type != protos.StreamCrunRequest_STEP_REQUEST {
+				t.Fatalf("nested hop2 after %v failed: code=%d stdout=%q req=%v stderr=%q", extraArgs, hop2Code, hop2Out, hop2Req, hop2Err)
+			}
+			hop2Step := hop2Req.GetPayloadStepReq().GetStep()
+			if hop2Step.GetJobId() != 42 || hop2Step.GetGresPerNode() != nil || hop2Step.GetExternalLauncher() {
+				t.Errorf("nested hop2 after %v inherited stale parent settings: jobId=%d gres=%v ext=%v",
+					extraArgs, hop2Step.GetJobId(), hop2Step.GetGresPerNode(), hop2Step.GetExternalLauncher())
+			}
+		}
+
+		// Stale-key cleanup without --export must not alter default CRANE_EXPORT_ENV=NONE / GetUserEnv policy.
+		preserveReq, preserveOut, preserveErr, preserveCode := runSrunSubprocess(t,
+			[]string{
+				"CRANE_JOB_ID=10", "SLURM_JOB_ID=10", "SLURM_STEP_GRES=gres/gpu:2",
+				"CRANE_EXPORT_ENV=NONE", "ORDINARY_MARKER=drop-me",
+			},
+			"--jobid=42", "true",
+		)
+		if preserveCode != 1 || preserveOut != "" || preserveReq == nil || preserveReq.Type != protos.StreamCrunRequest_STEP_REQUEST {
+			t.Fatalf("CRANE_EXPORT_ENV=NONE cross-job check failed: code=%d stdout=%q req=%v stderr=%q", preserveCode, preserveOut, preserveReq, preserveErr)
+		}
+		preserveStep := preserveReq.GetPayloadStepReq().GetStep()
+		if !preserveStep.GetGetUserEnv() {
+			t.Errorf("stale-key unset broke GetUserEnv=true under CRANE_EXPORT_ENV=NONE")
+		}
+		if _, leaked := preserveStep.GetEnv()["ORDINARY_MARKER"]; leaked {
+			t.Errorf("stale-key unset leaked ORDINARY_MARKER under CRANE_EXPORT_ENV=NONE")
+		}
+		if _, leaked := preserveStep.GetEnv()["SLURM_STEP_GRES"]; leaked {
+			t.Errorf("stale-key unset leaked SLURM_STEP_GRES under CRANE_EXPORT_ENV=NONE")
 		}
 
 		// Winning SLURM_NTASKS=4 overrides deprecated SLURM_NPROCS=2 and matches CRANE_NTASKS=4.
@@ -457,6 +507,39 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 			if inCode != 7 || inOut != "" || !strings.Contains(inErr, badIn.want) {
 				t.Fatalf("%s with SLURM_EXIT_ERROR=7: code=%d stdout=%q stderr=%q", badIn.name, inCode, inOut, inErr)
 			}
+		}
+
+		// Idle FIFO writer kept open after job ACK must not hang CLI shutdown.
+		fifoPath := filepath.Join(unwritableDir, "idle-input.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		fifoWriterReady := make(chan *os.File, 1)
+		fifoWriterErr := make(chan error, 1)
+		go func() {
+			w, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+			if err != nil {
+				fifoWriterErr <- err
+				return
+			}
+			if _, err := w.Write([]byte("fifo-marker\n")); err != nil {
+				_ = w.Close()
+				fifoWriterErr <- err
+				return
+			}
+			// Intentionally keep w open until subprocess finishes.
+			fifoWriterReady <- w
+		}()
+		capture.setScenario(&srunStreamScenario{stdout: "FIFO_OK\n", stopOnInputMarker: "fifo-marker"})
+		_, fifoOut, fifoErr, fifoCode := runSrunSubprocess(t, nil, "-i", fifoPath, "true")
+		select {
+		case w := <-fifoWriterReady:
+			_ = w.Close()
+		case err := <-fifoWriterErr:
+			t.Fatalf("FIFO writer failed: %v", err)
+		}
+		if fifoCode != 0 || fifoOut != "FIFO_OK\n" || fifoErr != "" {
+			t.Fatalf("idle open FIFO srun: code=%d stdout=%q stderr=%q, want exit 0 and FIFO_OK\\n", fifoCode, fifoOut, fifoErr)
 		}
 
 		// Exhaustive exit-order permutations are unit-tested in internal/crun;

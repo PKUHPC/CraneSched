@@ -734,6 +734,10 @@ func validateSrunCLIOccurrence(opt utils.Option, now time.Time) error {
 		if _, err := utils.ParseSlurmOpenMode(strings.TrimSpace(opt.Value)); err != nil {
 			return util.WrapCraneErr(util.ErrorCmdArg, "%v", err)
 		}
+	case "signal":
+		if _, err := parseSrunSignal(opt.Value, nil); err != nil {
+			return srunArgErr("Invalid --signal value %q: %v", opt.Value, err)
+		}
 	}
 	return nil
 }

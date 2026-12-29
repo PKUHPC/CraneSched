@@ -171,65 +171,60 @@ func applySrunJobOnlyOptions(
 	return nil
 }
 
-// parseSrunSignal parses Slurm --signal=[R:][B:]<sig_num>[@<sig_time>] into
-// Crane interactive job signals. Valid batch-only (B:) forms warn and are
-// ignored since Crane interactive allocations cannot target a batch shell.
+// parseSrunSignal parses a single Slurm --signal=[R:][B:]<sig_num>[@<sig_time>]
+// specification (case-insensitive R/B modifiers, no comma lists) into Crane
+// interactive job signals. Valid batch-only (B:) forms warn (when warn != nil)
+// and are ignored since Crane interactive allocations cannot target a batch shell.
 func parseSrunSignal(raw string, warn func(string)) ([]*protos.Signal, error) {
-	if strings.TrimSpace(raw) == "" {
+	item := strings.TrimSpace(raw)
+	if item == "" {
 		return nil, fmt.Errorf("empty signal specification")
 	}
-	var out []*protos.Signal
-	for item := range strings.SplitSeq(raw, ",") {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			return nil, fmt.Errorf("empty signal specification in %q", raw)
-		}
-		parts := strings.Split(item, ":")
-		if len(parts) > 1 {
-			sigPart := parts[len(parts)-1]
-			hasR, hasB := false, false
-			validModifiers := true
-			for _, mod := range parts[:len(parts)-1] {
-				if mod == "" {
-					validModifiers = false
-					break
-				}
-				for _, ch := range mod {
-					switch ch {
-					case 'R':
-						hasR = true
-					case 'B':
-						hasB = true
-					default:
-						validModifiers = false
-					}
-				}
-			}
-			if !validModifiers {
-				return nil, fmt.Errorf("invalid signal format: %q", item)
-			}
-			if hasB {
-				checkSpec := sigPart
-				if hasR {
-					checkSpec = "R:" + sigPart
-				}
-				if _, err := util.ParseInteractiveSignalParamString(checkSpec); err != nil {
-					return nil, err
-				}
-				warn(fmt.Sprintf("The batch-only modifier in --signal=%s is not supported by Crane in interactive mode; the option is ignored.", item))
-				continue
-			}
-			if hasR {
-				item = "R:" + sigPart
-			}
-		}
-		sigs, err := util.ParseInteractiveSignalParamString(item)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, sigs...)
+	if strings.Contains(item, ",") {
+		return nil, fmt.Errorf("invalid signal format: %q", item)
 	}
-	return out, nil
+	parts := strings.Split(item, ":")
+	if len(parts) > 1 {
+		sigPart := parts[len(parts)-1]
+		hasR, hasB := false, false
+		validModifiers := true
+		for _, mod := range parts[:len(parts)-1] {
+			if mod == "" {
+				validModifiers = false
+				break
+			}
+			for _, ch := range mod {
+				switch ch {
+				case 'R', 'r':
+					hasR = true
+				case 'B', 'b':
+					hasB = true
+				default:
+					validModifiers = false
+				}
+			}
+		}
+		if !validModifiers {
+			return nil, fmt.Errorf("invalid signal format: %q", item)
+		}
+		if hasB {
+			checkSpec := sigPart
+			if hasR {
+				checkSpec = "R:" + sigPart
+			}
+			if _, err := util.ParseInteractiveSignalParamString(checkSpec); err != nil {
+				return nil, err
+			}
+			if warn != nil {
+				warn(fmt.Sprintf("The batch-only modifier in --signal=%s is not supported by Crane in interactive mode; the option is ignored.", item))
+			}
+			return nil, nil
+		}
+		if hasR {
+			item = "R:" + sigPart
+		}
+	}
+	return util.ParseInteractiveSignalParamString(item)
 }
 
 func filterSupportedMailTypes(normalized string) string {
@@ -278,19 +273,19 @@ func applySrunExecutionOptions(
 	}
 
 	if v, ok := chosen["exclusive"]; ok {
-		enable, unsupported, err := parseSrunExclusiveMode(v.value)
-		if err != nil {
-			return err
-		}
-		if unsupported {
-			warn(fmt.Sprintf("The feature --exclusive=%s is not yet supported by Crane, the use is ignored.", v.value))
-		} else if enable {
-			if stepMode {
-				if v.fromCLI {
+		if !stepMode || v.fromCLI {
+			enable, unsupported, err := parseSrunExclusiveMode(v.value)
+			if err != nil {
+				return err
+			}
+			if unsupported {
+				warn(fmt.Sprintf("The feature --exclusive=%s is not yet supported by Crane, the use is ignored.", v.value))
+			} else if enable {
+				if stepMode {
 					warn("The option --exclusive is ignored in step mode because nodes are already allocated.")
+				} else {
+					opts.Exclusive = true
 				}
-			} else {
-				opts.Exclusive = true
 			}
 		}
 	}
@@ -391,36 +386,65 @@ func applySrunExecutionOptions(
 		opts.TaskEpilog = v.value
 	}
 
-	dropStepGres := crossJobTarget
-	dropExtLauncher := (opts.ExternalLauncherSet && !opts.ExternalLauncher) || (crossJobTarget && !opts.ExternalLauncher)
-	workloadBaseEnv, sanitized := sanitizeSrunWorkloadEnv(env, dropStepGres, dropExtLauncher)
+	dropKeys := staleSrunWorkloadEnvKeys(crossJobTarget, opts.ExternalLauncherSet && !opts.ExternalLauncher, !opts.ExternalLauncher)
 	if v, ok := chosen["export"]; ok {
-		opts.PrebuiltEnv = buildSrunExportEnv(workloadBaseEnv, v.value)
-	} else if sanitized {
-		opts.PrebuiltEnv = workloadBaseEnv
+		opts.PrebuiltEnv = buildSrunExportEnv(withoutEnvKeys(env, dropKeys), v.value)
+	} else if len(dropKeys) > 0 {
+		// Use UnsetEnvKeys so crun's default environment propagation (including
+		// CRANE_EXPORT_ENV / GetUserEnv) remains untouched while stale keys are removed.
+		opts.UnsetEnvKeys = dropKeys
 	}
 	return nil
 }
 
-// sanitizeSrunWorkloadEnv removes stale parent-step environment variables that
-// the supervisor does not regenerate (SLURM_STEP_GRES on cross-job --jobid,
-// SLURM_EXTERNAL_LAUNCHER when explicitly disabled or targeting another job).
-func sanitizeSrunWorkloadEnv(env map[string]string, dropStepGres, dropExtLauncher bool) (map[string]string, bool) {
-	_, hasStepGres := env["SLURM_STEP_GRES"]
-	_, hasExtLauncher := env["SLURM_EXTERNAL_LAUNCHER"]
-	needDropGres := dropStepGres && hasStepGres
-	needDropLauncher := dropExtLauncher && hasExtLauncher
-	if !needDropGres && !needDropLauncher {
-		return env, false
+var srunCrossJobUnsetEnvKeys = []string{
+	"SLURM_ACCOUNT",
+	"SLURM_DEPENDENCY",
+	"SLURM_EXCLUSIVE",
+	"SLURM_GPUS",
+	"SLURM_GPUS_PER_NODE",
+	"SLURM_GRES",
+	"SLURM_MEM_PER_CPU",
+	"SLURM_PARTITION",
+	"SLURM_QOS",
+	"SLURM_RESERVATION",
+	"SLURM_SIGNAL",
+	"SLURM_STEP_GRES",
+	"SLURM_TIMELIMIT",
+	"SLURM_TRES_PER_TASK",
+	"SLURM_WCKEY",
+}
+
+func staleSrunWorkloadEnvKeys(crossJobTarget, explicitLauncherOff, launcherOff bool) []string {
+	var keys []string
+	if crossJobTarget {
+		keys = append(keys, srunCrossJobUnsetEnvKeys...)
+	}
+	if explicitLauncherOff || (crossJobTarget && launcherOff) {
+		keys = append(keys, "SLURM_EXTERNAL_LAUNCHER")
+	}
+	return keys
+}
+
+func withoutEnvKeys(env map[string]string, keys []string) map[string]string {
+	if len(keys) == 0 {
+		return env
+	}
+	needClone := false
+	for _, k := range keys {
+		if _, ok := env[k]; ok {
+			needClone = true
+			break
+		}
+	}
+	if !needClone {
+		return env
 	}
 	cloned := maps.Clone(env)
-	if needDropGres {
-		delete(cloned, "SLURM_STEP_GRES")
+	for _, k := range keys {
+		delete(cloned, k)
 	}
-	if needDropLauncher {
-		delete(cloned, "SLURM_EXTERNAL_LAUNCHER")
-	}
-	return cloned, true
+	return cloned
 }
 
 // splitTopLevelLicenses splits a Slurm license specification in a single pass

@@ -1315,25 +1315,18 @@ func (m *StateMachineOfCrun) CombinedFileWriterRoutine(filePath string, stdoutSr
 	}
 }
 
-// failLocalInputReader records a local input failure, delivers a non-blocking
-// EOF marker when possible, and cancels the step so the state machine exits.
+// failLocalInputReader records a local input failure and immediately cancels
+// the step without blocking on chanInputFromLocal backpressure.
 func (m *StateMachineOfCrun) failLocalInputReader() {
 	m.localIOErr.Store(true)
-	if m.chanInputFromLocal != nil {
-		if m.stopReadCtx != nil {
-			select {
-			case m.chanInputFromLocal <- nil:
-			case <-m.stopReadCtx.Done():
-			}
-		} else {
-			select {
-			case m.chanInputFromLocal <- nil:
-			default:
-			}
-		}
-	}
 	if m.stopStepCb != nil {
 		m.stopStepCb()
+	}
+	if m.chanInputFromLocal != nil {
+		select {
+		case m.chanInputFromLocal <- nil:
+		default:
+		}
 	}
 }
 
@@ -1533,58 +1526,73 @@ func (m *StateMachineOfCrun) FileReaderRoutine(filePattern string) {
 	}
 	if !isLocalFile {
 		log.Debugf("Input file is not a local file: %s", filePattern)
-		select {
-		case m.chanInputFromLocal <- nil:
-		case <-m.stopReadCtx.Done():
-		}
 		if m.stopStepCb != nil {
 			m.stopStepCb()
 		}
+		select {
+		case m.chanInputFromLocal <- nil:
+		default:
+		}
 		return
 	}
-	file, err := os.Open(parsedFilePath)
+	// Open with O_NONBLOCK so an unopened FIFO cannot block Close()/inputWg.Wait().
+	fd, err := unix.Open(parsedFilePath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		log.Errorf("Failed to open file %s: %s", parsedFilePath, err)
 		m.failLocalInputReader()
 		return
 	}
-	log.Debugf("Reading from file %s", parsedFilePath)
-	reader := bufio.NewReader(file)
-	buffer := make([]byte, 4096)
-	defer func(file *os.File) {
-		err := file.Close()
-		if err != nil {
+	defer func() {
+		if err := unix.Close(fd); err != nil {
 			log.Errorf("Failed to close stdin file: %s.", err)
 		}
-	}(file)
-reading:
+	}()
+	log.Debugf("Reading from file %s", parsedFilePath)
+
+	events := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	buf := make([]byte, 4096)
 	for {
 		select {
 		case <-m.stopReadCtx.Done():
-			break reading
+			return
 		default:
-			n, err := reader.Read(buffer)
-			if err != nil {
-				if err == io.EOF {
-					if n > 0 {
-						data := append([]byte(nil), buffer[:n]...)
-						select {
-						case m.chanInputFromLocal <- data:
-						case <-m.stopReadCtx.Done():
-						}
-					}
-					break reading
-				}
-				log.Errorf("Failed to read from file %s: %v", parsedFilePath, err)
-				m.failLocalInputReader()
-				break reading
+		}
+
+		_, err := unix.Poll(events, 100)
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
 			}
-			data := append([]byte(nil), buffer[:n]...)
-			select {
-			case m.chanInputFromLocal <- data:
-			case <-m.stopReadCtx.Done():
-				break reading
+			log.Errorf("Failed to poll file %s: %v", parsedFilePath, err)
+			m.failLocalInputReader()
+			return
+		}
+		if events[0].Revents&unix.POLLNVAL != 0 {
+			log.Errorf("Input file fd for %s is no longer valid", parsedFilePath)
+			m.failLocalInputReader()
+			return
+		}
+		if events[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
+			continue
+		}
+
+		nr, err := syscall.Read(fd, buf)
+		if err != nil {
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR) {
+				continue
 			}
+			log.Errorf("Failed to read from file %s: %v", parsedFilePath, err)
+			m.failLocalInputReader()
+			return
+		}
+		if nr == 0 {
+			return
+		}
+		data := append([]byte(nil), buf[:nr]...)
+		select {
+		case m.chanInputFromLocal <- data:
+		case <-m.stopReadCtx.Done():
+			return
 		}
 	}
 }

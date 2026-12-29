@@ -871,4 +871,129 @@ func TestFileReaderRoutineErrorsReportLocalIOErr(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("full input channel does not block step cancellation on read failure", func(t *testing.T) {
+		stepCtx, stepCancel := context.WithCancel(context.Background())
+		readCtx, readCancel := context.WithCancel(stepCtx)
+		defer readCancel()
+
+		ch := make(chan []byte, 1)
+		ch <- []byte("buffered")
+		m := &StateMachineOfCrun{
+			stopStepCtx:        stepCtx,
+			stopStepCb:         stepCancel,
+			stopReadCtx:        readCtx,
+			stopReadCb:         readCancel,
+			chanInputFromLocal: ch,
+			exec:               ExecutionSettings{FailOnLocalIOError: true},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.failLocalInputReader()
+		}()
+		select {
+		case <-stepCtx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("failLocalInputReader blocked on full chanInputFromLocal before cancelling step")
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("failLocalInputReader did not return promptly")
+		}
+	})
+
+	t.Run("FIFO input stops promptly on cancellation (unopened and idle-open) and forwards ordinary EOF", func(t *testing.T) {
+		// 1. Unopened FIFO must not block open() or inputWg.Wait() after cancellation.
+		unopenedFifo := filepath.Join(dir, "unopened.fifo")
+		if err := syscall.Mkfifo(unopenedFifo, 0600); err != nil {
+			t.Fatal(err)
+		}
+		readCtx1, cancel1 := context.WithCancel(context.Background())
+		m1 := &StateMachineOfCrun{
+			job:                &protos.JobToCtld{Name: "test"},
+			stopReadCtx:        readCtx1,
+			chanInputFromLocal: make(chan []byte, 4),
+		}
+		m1.startInputRoutine(func() { m1.FileReaderRoutine(unopenedFifo) })
+		time.Sleep(30 * time.Millisecond)
+		cancel1()
+		done1 := make(chan struct{})
+		go func() { m1.inputWg.Wait(); close(done1) }()
+		select {
+		case <-done1:
+		case <-time.After(time.Second):
+			t.Fatal("unopened FIFO FileReaderRoutine hung after stopReadCtx cancellation")
+		}
+
+		// 2. Open-but-idle FIFO forwards marker and exits promptly when cancelled while writer stays open.
+		idleFifo := filepath.Join(dir, "idle.fifo")
+		if err := syscall.Mkfifo(idleFifo, 0600); err != nil {
+			t.Fatal(err)
+		}
+		readCtx2, cancel2 := context.WithCancel(context.Background())
+		m2 := &StateMachineOfCrun{
+			job:                &protos.JobToCtld{Name: "test"},
+			stopReadCtx:        readCtx2,
+			chanInputFromLocal: make(chan []byte, 4),
+		}
+		m2.startInputRoutine(func() { m2.FileReaderRoutine(idleFifo) })
+		writer, err := os.OpenFile(idleFifo, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Close()
+		if _, err := writer.Write([]byte("marker\n")); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-m2.chanInputFromLocal:
+			if string(got) != "marker\n" {
+				t.Fatalf("idle FIFO chunk = %q, want marker\\n", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("idle FIFO did not forward marker")
+		}
+		cancel2()
+		done2 := make(chan struct{})
+		go func() { m2.inputWg.Wait(); close(done2) }()
+		select {
+		case <-done2:
+		case <-time.After(time.Second):
+			t.Fatal("idle open FIFO FileReaderRoutine hung after stopReadCtx cancellation")
+		}
+
+		// 3. Ordinary FIFO forwards payload and closes channel cleanly on writer EOF.
+		eofFifo := filepath.Join(dir, "eof.fifo")
+		if err := syscall.Mkfifo(eofFifo, 0600); err != nil {
+			t.Fatal(err)
+		}
+		readCtx3, cancel3 := context.WithCancel(context.Background())
+		defer cancel3()
+		m3 := &StateMachineOfCrun{
+			job:                &protos.JobToCtld{Name: "test"},
+			stopReadCtx:        readCtx3,
+			chanInputFromLocal: make(chan []byte, 4),
+		}
+		m3.startInputRoutine(func() { m3.FileReaderRoutine(eofFifo) })
+		eofWriter, err := os.OpenFile(eofFifo, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eofWriter.Write([]byte("eof-data\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := eofWriter.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var received []byte
+		for chunk := range m3.chanInputFromLocal {
+			received = append(received, chunk...)
+		}
+		if string(received) != "eof-data\n" {
+			t.Fatalf("ordinary FIFO received %q, want eof-data\\n", received)
+		}
+		m3.inputWg.Wait()
+	})
 }
