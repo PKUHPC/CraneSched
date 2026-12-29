@@ -225,6 +225,27 @@ User namespace mapping failure prevents container user from accessing mounted ho
 
 ---
 
+### UserNS Startup Fails: overlayfs Does Not Support ID-Mapped Mounts
+
+**Symptom**
+
+A container job submitted with `--userns` (Fake Root) fails to start, and node `containerd` or `csupervisor` logs report:
+
+```text
+snapshotter "overlayfs" doesn't support idmap mounts on this host, configure `slow_chown` to allow a slower and expensive fallback
+```
+
+**Possible Cause**
+
+The compute node's host kernel does not support `overlayfs` ID Mapped Mounts (for example, RHEL/Rocky Linux 9.3 default `5.14` kernels, older than upstream Linux 5.19). Note that this affects the container image rootfs layer and is separate from `BindFs`, which handles mounted host volume directories.
+
+**Solutions**
+
+1. Temporary workaround: disable user namespaces with `--userns=false` (or `cbatch --pod --pod-userns=false`).
+2. Administrator fix: upgrade the node kernel to a version supporting `overlayfs` ID Mapped Mounts, or enable `slow_chown = true` in containerd as documented in [Container Deployment - Containerd OverlayFS (slow_chown)](../../deployment/container.md#containerd-overlayfs-slow_chown).
+
+---
+
 ### GPU Device Unavailable
 
 **Symptom**
@@ -270,6 +291,7 @@ Container operations may return these error codes. See [Error Code Reference](..
 | `ERR_CRI_GENERIC` | CRI runtime error | Internal error from CRI runtime (containerd/CRI-O) | Check container runtime logs, verify image exists and container config is correct |
 | `ERR_CRI_DISABLED` | Container support disabled | Cluster has not configured container support | Contact administrator to enable container support (see [Container Deployment](../../deployment/container.md)) |
 | `ERR_CRI_CONTAINER_NOT_READY` | Container not ready | Job is pending or container has not finished starting | Please wait for job to enter Running state, check container status with `ccon ps` |
+| `ERR_CRI_CONTAINER_EXITED` | Container has exited | Container already finished before attach/exec | Check final job/step status with `ccon ps -a` / `cacct` and view output with `ccon logs` |
 | `ERR_CRI_MULTIPLE_NODES` | Multi-node operation unsupported | Attempted unsupported container operation on multi-node step | Some container operations only support single-node steps |
 
 ## Getting Help

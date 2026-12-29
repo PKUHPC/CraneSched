@@ -1354,6 +1354,9 @@ class JobScheduler {
 
   CraneErrCode ChangeJobPriority(job_id_t job_id, double priority);
 
+  CraneErrCode ChangeJobDependency(job_id_t job_id,
+                                   const crane::grpc::Dependencies& new_deps);
+
   CraneErrCode ChangeJobExtraAttrs(job_id_t job_id,
                                    const std::string& new_extra_attr);
 
@@ -1591,7 +1594,7 @@ class JobScheduler {
   // Pre-submit checks (compile-time capability, feature flags, etc.).
   // Return ok when allowed; otherwise return human-readable reason.
   static std::expected<void, std::string> PreJobSubmitCheck(
-      const JobInCtld* job);
+      const JobInCtld* job, bool recovering = false);
   static std::expected<void, std::string> PreStepSubmitCheck(
       const CommonStepInCtld* step);
 
@@ -1606,11 +1609,12 @@ class JobScheduler {
 
   // For failed dependency, timestamp should be absl::InfiniteFuture()
   void AddDependencyEvent(job_id_t dependent, job_id_t dependee,
-                          absl::Time timestamp) {
+                          absl::Time timestamp, uint64_t generation = 0) {
     m_dependency_event_queue_.enqueue(
         DependencyEvent{.dependent_job_id = dependent,
                         .dependee_job_id = dependee,
-                        .event_time = timestamp});
+                        .event_time = timestamp,
+                        .generation = generation});
   }
 
   MpiEndpointsMap& GetMpiEndpointsMap() { return m_mpi_endpoints_; }
@@ -1646,7 +1650,8 @@ class JobScheduler {
   };
 
   CraneExpectedRich<CranedId> ResolveContainerStepTarget_(
-      const ContainerStepTargetQuery& query);
+      const ContainerStepTargetQuery& query,
+      std::optional<crane::grpc::JobStatus>* current_status = nullptr);
 
   void PutRecoveredJobIntoRunningQueueLock_(std::unique_ptr<JobInCtld> job);
   void HandleFailToRecoverRngJob_(job_id_t job_id);
@@ -1981,7 +1986,10 @@ class JobScheduler {
     job_id_t dependent_job_id;
     job_id_t dependee_job_id;
     absl::Time event_time;
+    uint64_t generation{0};
   };
+
+  void DrainDependencyEventsNoLock_();
 
   ConcurrentQueue<DependencyEvent> m_dependency_event_queue_;
 

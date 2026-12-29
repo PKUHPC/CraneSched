@@ -1054,35 +1054,50 @@ TEST_F(JobSchedulerTest, MinimumCpusPerTaskUsesSubmittedValue) {
   }
 }
 
+namespace {
+crane::grpc::JobToCtld MakeValidContainerJobRequest(
+    bool batch_pod, bool userns,
+    crane::grpc::PodJobAdditionalMeta::NamespaceMode net_mode,
+    uint32_t nodes = 1, uint32_t ntasks = 1, uint32_t ntasks_per_node = 1) {
+  crane::grpc::JobToCtld req;
+  req.set_type(crane::grpc::JobType::Container);
+  req.set_uid(1000);
+  req.add_gids(1000);
+  req.set_node_num_min(nodes);
+  req.set_node_num_max(nodes);
+  req.set_ntasks(ntasks);
+  req.set_ntasks_per_node(ntasks_per_node);
+  req.mutable_time_limit()->set_seconds(60);
+  auto* pod = req.mutable_pod_meta();
+  pod->set_userns(userns);
+  pod->set_run_as_user(userns ? 0 : 1000);
+  pod->set_run_as_group(userns ? 0 : 1000);
+  pod->mutable_namespace_()->set_network(net_mode);
+  if (batch_pod) {
+    req.mutable_batch_meta();
+  } else {
+    req.mutable_container_meta()->mutable_image()->set_image(
+        "example.invalid/test:1");
+  }
+  return req;
+}
+
+std::unique_ptr<Ctld::JobInCtld> MakeContainerJobFromRequest(
+    const crane::grpc::JobToCtld& req) {
+  auto job = std::make_unique<Ctld::JobInCtld>();
+  job->SetFieldsByJobToCtld(req);
+  return job;
+}
+}  // namespace
+
 TEST(ContainerSubmitCheckTest,
      PreJobSubmitCheckRejectsHostNetworkWithUsernsAndMultiTaskContainers) {
   auto make_container_job =
       [](bool batch_pod, bool userns,
          crane::grpc::PodJobAdditionalMeta::NamespaceMode net_mode,
          uint32_t nodes, uint32_t ntasks, uint32_t ntasks_per_node) {
-        crane::grpc::JobToCtld req;
-        req.set_type(crane::grpc::JobType::Container);
-        req.set_uid(1000);
-        req.add_gids(1000);
-        req.set_node_num_min(nodes);
-        req.set_node_num_max(nodes);
-        req.set_ntasks(ntasks);
-        req.set_ntasks_per_node(ntasks_per_node);
-        req.mutable_time_limit()->set_seconds(60);
-        auto* pod = req.mutable_pod_meta();
-        pod->set_userns(userns);
-        pod->set_run_as_user(userns ? 0 : 1000);
-        pod->set_run_as_group(userns ? 0 : 1000);
-        pod->mutable_namespace_()->set_network(net_mode);
-        if (batch_pod) {
-          req.mutable_batch_meta();
-        } else {
-          req.mutable_container_meta()->mutable_image()->set_image(
-              "example.invalid/test:1");
-        }
-        auto job = std::make_unique<Ctld::JobInCtld>();
-        job->SetFieldsByJobToCtld(req);
-        return job;
+        return MakeContainerJobFromRequest(MakeValidContainerJobRequest(
+            batch_pod, userns, net_mode, nodes, ntasks, ntasks_per_node));
       };
 
   // Host network + userns is rejected for both standalone and batch Pod jobs.
@@ -1129,6 +1144,43 @@ TEST(ContainerSubmitCheckTest,
   ASSERT_FALSE(hybrid_res.has_value());
   EXPECT_NE(hybrid_res.error().find("both batch metadata and container"),
             std::string::npos);
+}
+
+TEST(ContainerSubmitCheckTest,
+     PreJobSubmitCheckRejectsContainerRequeueAndAllowsRecovery) {
+  for (bool batch_pod : {false, true}) {
+    auto bad_req = MakeValidContainerJobRequest(
+        batch_pod, /*userns=*/false, crane::grpc::PodJobAdditionalMeta::POD);
+    bad_req.set_requeue_if_failed(true);
+    auto bad = MakeContainerJobFromRequest(bad_req);
+    auto res = Ctld::JobScheduler::PreJobSubmitCheck(bad.get());
+    ASSERT_FALSE(res.has_value());
+    EXPECT_NE(res.error().find("container jobs cannot be requeued"),
+              std::string::npos);
+
+    // Recovery of a legacy persisted container job must stay compatible.
+    EXPECT_TRUE(
+        Ctld::JobScheduler::PreJobSubmitCheck(bad.get(), /*recovering=*/true)
+            .has_value());
+
+    // Lua submit hooks may toggle job->requeue_if_failed without mutating the
+    // original JobToCtld proto; pre-submit validation must reject that too.
+    auto lua_set = MakeContainerJobFromRequest(MakeValidContainerJobRequest(
+        batch_pod, /*userns=*/false, crane::grpc::PodJobAdditionalMeta::POD));
+    lua_set->requeue_if_failed = true;
+    auto lua_res = Ctld::JobScheduler::PreJobSubmitCheck(lua_set.get());
+    ASSERT_FALSE(lua_res.has_value());
+    EXPECT_NE(lua_res.error().find("container jobs cannot be requeued"),
+              std::string::npos);
+
+    // Explicit --no-requeue remains harmless and allowed on container jobs.
+    auto no_requeue_req = MakeValidContainerJobRequest(
+        batch_pod, /*userns=*/false, crane::grpc::PodJobAdditionalMeta::POD);
+    no_requeue_req.set_no_requeue(true);
+    auto no_requeue_ok = MakeContainerJobFromRequest(no_requeue_req);
+    EXPECT_TRUE(
+        Ctld::JobScheduler::PreJobSubmitCheck(no_requeue_ok.get()).has_value());
+  }
 }
 
 TEST_F(JobSchedulerTest, CheckStepValidityEnforcesSingleContainerPerNode) {
@@ -4554,6 +4606,177 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
     EXPECT_EQ(ended.at(job_b_id).extra_attr(), updated_b_extra);
   }
 
+  JobInCtld* AddDependencyTestJob(crane::grpc::JobStatus status,
+                                  absl::Time start_time = absl::UnixEpoch(),
+                                  bool is_array_parent = false) {
+    auto job = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld submission;
+    submission.set_uid(::getuid());
+    submission.set_type(crane::grpc::Batch);
+    submission.mutable_time_limit()->set_seconds(300);
+    if (is_array_parent) {
+      submission.mutable_array_spec()->set_start(1);
+      submission.mutable_array_spec()->set_end(2);
+    }
+    job->SetFieldsByJobToCtld(submission);
+    job->SetStatus(status);
+    job->SetStartTime(start_time);
+    job->SetEndTime(absl::UnixEpoch());
+    EXPECT_TRUE(
+        g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+    auto* raw = job.get();
+    if (status == crane::grpc::Pending) {
+      if (is_array_parent) {
+        g_job_scheduler->m_array_manager_->RegisterParent(raw);
+      }
+      g_job_scheduler->m_pending_job_map_.emplace(raw->JobId(), std::move(job));
+    } else {
+      g_job_scheduler->m_running_job_map_.emplace(raw->JobId(), std::move(job));
+    }
+    return raw;
+  }
+
+  static crane::grpc::Dependencies MakeDeps(
+      std::initializer_list<
+          std::tuple<job_id_t, crane::grpc::DependencyType, uint64_t>>
+          items) {
+    crane::grpc::Dependencies deps;
+    for (auto [id, type, delay] : items) {
+      auto* c = deps.add_deps();
+      c->set_job_id(id);
+      c->set_type(type);
+      c->set_delay_seconds(delay);
+    }
+    return deps;
+  }
+
+  void ExerciseChangeJobDependencyStaleEventsAndStartedAfter() {
+    const absl::Time now =
+        absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+    auto* dep_a = AddDependencyTestJob(crane::grpc::Pending);
+    auto* target = AddDependencyTestJob(crane::grpc::Pending);
+    ASSERT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{dep_a->JobId(), crane::grpc::AFTER, 0}})),
+              CraneErrCode::SUCCESS);
+
+    dep_a->TriggerDependencyEvents(crane::grpc::AFTER, now);
+    ASSERT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{dep_a->JobId(), crane::grpc::AFTER_OK, 0}})),
+              CraneErrCode::SUCCESS);
+    {
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      g_job_scheduler->DrainDependencyEventsNoLock_();
+    }
+    EXPECT_FALSE(target->Dependencies().is_met(now));
+    EXPECT_TRUE(target->Dependencies().deps.contains(dep_a->JobId()));
+
+    dep_a->SetStatus(crane::grpc::Completed);
+    dep_a->SetExitCode(0);
+    dep_a->TriggerTerminalDependencyEvents(now);
+    {
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      g_job_scheduler->DrainDependencyEventsNoLock_();
+    }
+    EXPECT_TRUE(target->Dependencies().is_met(now));
+
+    auto* running =
+        AddDependencyTestJob(crane::grpc::Running, now - absl::Seconds(10));
+    auto* started_parent = AddDependencyTestJob(
+        crane::grpc::Pending, now - absl::Seconds(5), /*is_array_parent=*/true);
+    started_parent->SetArrayParentStarted(true);
+    target->pending_reason = "Dependency";
+
+    ASSERT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{running->JobId(), crane::grpc::AFTER, 0}})),
+              CraneErrCode::SUCCESS);
+    EXPECT_TRUE(target->Dependencies().is_met(now));
+    EXPECT_TRUE(target->pending_reason.empty());
+
+    ASSERT_EQ(
+        g_job_scheduler->ChangeJobDependency(
+            target->JobId(),
+            MakeDeps({{started_parent->JobId(), crane::grpc::AFTER, 60}})),
+        CraneErrCode::SUCCESS);
+    EXPECT_FALSE(target->Dependencies().is_met(now));
+    EXPECT_TRUE(target->Dependencies().is_met(now + absl::Seconds(60)));
+    EXPECT_EQ(target->pending_reason, "Dependency");
+  }
+
+  void ExerciseChangeJobDependencyGuardsAndDbAtomicity() {
+    auto* dep_a = AddDependencyTestJob(crane::grpc::Pending);
+    auto* dep_b = AddDependencyTestJob(crane::grpc::Pending);
+    auto* running = AddDependencyTestJob(crane::grpc::Running, absl::Now());
+    auto* target = AddDependencyTestJob(crane::grpc::Pending);
+    const auto dep_a_ok =
+        MakeDeps({{dep_a->JobId(), crane::grpc::AFTER_OK, 0}});
+    ASSERT_EQ(g_job_scheduler->ChangeJobDependency(target->JobId(), dep_a_ok),
+              CraneErrCode::SUCCESS);
+
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(running->JobId(), dep_a_ok),
+              CraneErrCode::ERR_NON_EXISTENT);
+    EXPECT_EQ(
+        g_job_scheduler->ChangeJobDependency(
+            target->JobId(), MakeDeps({{999999U, crane::grpc::AFTER_OK, 0}})),
+        CraneErrCode::ERR_MISSING_DEPENDENCY);
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{target->JobId(), crane::grpc::AFTER_OK, 0}})),
+              CraneErrCode::ERR_INVALID_PARAM);
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{dep_a->JobId(), crane::grpc::AFTER_OK, 0},
+                            {dep_a->JobId(), crane::grpc::AFTER_ANY, 0}})),
+              CraneErrCode::ERR_INVALID_PARAM);
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{dep_b->JobId(), crane::grpc::AFTER_OK, 0},
+                            {dep_b->JobId(), crane::grpc::AFTER_OK, 0}})),
+              CraneErrCode::ERR_INVALID_PARAM);
+
+    auto* fresh_parent = AddDependencyTestJob(
+        crane::grpc::Pending, absl::UnixEpoch(), /*is_array_parent=*/true);
+    EXPECT_EQ(
+        g_job_scheduler->ChangeJobDependency(fresh_parent->JobId(), dep_a_ok),
+        CraneErrCode::SUCCESS);
+
+    auto* started_parent = AddDependencyTestJob(
+        crane::grpc::Pending, absl::UnixEpoch(), /*is_array_parent=*/true);
+    started_parent->SetArrayParentStarted(true);
+    EXPECT_EQ(
+        g_job_scheduler->ChangeJobDependency(started_parent->JobId(), dep_a_ok),
+        CraneErrCode::ERR_INVALID_PARAM);
+
+    auto* partial_parent = AddDependencyTestJob(
+        crane::grpc::Pending, absl::UnixEpoch(), /*is_array_parent=*/true);
+    ASSERT_NE(g_job_scheduler->m_array_manager_->MaterializeChildForAllocation(
+                  partial_parent, absl::Now()),
+              nullptr);
+    EXPECT_EQ(
+        g_job_scheduler->ChangeJobDependency(partial_parent->JobId(), dep_a_ok),
+        CraneErrCode::ERR_INVALID_PARAM);
+
+    auto* expanded_parent = AddDependencyTestJob(
+        crane::grpc::Pending, absl::UnixEpoch(), /*is_array_parent=*/true);
+    expanded_parent->SetArrayMaterializationComplete(true);
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(expanded_parent->JobId(),
+                                                   dep_a_ok),
+              CraneErrCode::ERR_INVALID_PARAM);
+
+    auto* fault = static_cast<FailingStore*>(g_embedded_db_client.get());
+    fault->fail_fixed_update = true;
+    const uint64_t gen_before = target->DependencyGeneration();
+    EXPECT_EQ(g_job_scheduler->ChangeJobDependency(
+                  target->JobId(),
+                  MakeDeps({{dep_b->JobId(), crane::grpc::AFTER_OK, 0}})),
+              CraneErrCode::ERR_UPDATE_DATABASE);
+    EXPECT_EQ(target->DependencyGeneration(), gen_before);
+    EXPECT_TRUE(target->Dependencies().deps.contains(dep_a->JobId()));
+    EXPECT_FALSE(target->Dependencies().deps.contains(dep_b->JobId()));
+  }
+
   void SetUp() override {
     char path[] = "/tmp/crane-array-requeue-XXXXXX";
     ASSERT_NE(::mkdtemp(path), nullptr);
@@ -4987,6 +5210,16 @@ TEST_F(ArrayRequeueCancellationTest,
 TEST_F(ArrayRequeueCancellationTest,
        EndHookSentOnArchiveFailureAndRequeueDrop) {
   ExerciseEndHookSentOnArchiveFailureAndRequeueDrop();
+}
+
+TEST_F(ArrayRequeueCancellationTest,
+       ChangeJobDependencyFiltersStaleEventsAndSettlesStartedAfter) {
+  ExerciseChangeJobDependencyStaleEventsAndStartedAfter();
+}
+
+TEST_F(ArrayRequeueCancellationTest,
+       ChangeJobDependencyEnforcesGuardsAndDbAtomicity) {
+  ExerciseChangeJobDependencyGuardsAndDbAtomicity();
 }
 
 class RunningDeadlineUpdateTest : public ::testing::Test {
@@ -5523,5 +5756,79 @@ TEST(ResourceViewParseTest, RejectsNegativeAndNonFiniteCpuValues) {
   EXPECT_DOUBLE_EQ(view.CpuCountDouble(), 0.0);
   EXPECT_TRUE(util::ConvertStringToResourceView("cpu:2", &view));
   EXPECT_DOUBLE_EQ(view.CpuCountDouble(), 2.0);
+}
+
+TEST_F(AccountMetaWallTimeTest,
+       RequeueJobRejectsContainerAndNonBatchWithoutMutating) {
+  const bool old_default = g_config.CtldConf.JobRequeue;
+  g_config.CtldConf.JobRequeue = true;
+  auto restore =
+      absl::MakeCleanup([&] { g_config.CtldConf.JobRequeue = old_default; });
+
+  auto make_running = [&](job_id_t id, crane::grpc::JobType type,
+                          crane::grpc::JobStatus status, bool requeue_if_failed,
+                          bool no_requeue) {
+    crane::grpc::JobToCtld req;
+    req.set_type(type);
+    req.set_uid(1001);
+    req.set_requeue_if_failed(requeue_if_failed);
+    req.set_no_requeue(no_requeue);
+    auto job = std::make_unique<JobInCtld>();
+    job->SetFieldsByJobToCtld(req);
+    job->SetJobId(id);
+    job->SetStatus(status);
+    auto primary = std::make_unique<CommonStepInCtld>();
+    primary->job = job.get();
+    primary->job_id = id;
+    primary->type = type;
+    primary->SetStepType(crane::grpc::PRIMARY);
+    primary->SetStepId(kPrimaryStepId);
+    primary->SetStatus(status);
+    job->SetPrimaryStep(std::move(primary));
+    JobInCtld* raw = job.get();
+    InsertRunningJob(id, std::move(job));
+    return raw;
+  };
+
+  JobInCtld* running_container = make_running(
+      101, crane::grpc::Container, crane::grpc::Running, false, false);
+  JobInCtld* configuring_container = make_running(
+      102, crane::grpc::Container, crane::grpc::Configuring, true, true);
+  JobInCtld* interactive_job = make_running(103, crane::grpc::Interactive,
+                                            crane::grpc::Running, true, false);
+  JobInCtld* invalid_type_job =
+      make_running(104, static_cast<crane::grpc::JobType>(99),
+                   crane::grpc::Running, true, false);
+
+  crane::grpc::RequeueJobRequest request;
+  request.set_operator_uid(1001);
+  request.add_job_ids(101);
+  request.add_job_ids(102);
+  request.add_job_ids(103);
+  request.add_job_ids(104);
+
+  auto reply = g_job_scheduler->RequeueJob(request);
+  EXPECT_TRUE(reply.requeued_jobs().empty());
+  ASSERT_EQ(reply.not_requeued_jobs_size(), 4);
+  EXPECT_EQ(reply.not_requeued_jobs().at(101),
+            "Container jobs cannot be requeued");
+  EXPECT_EQ(reply.not_requeued_jobs().at(102),
+            "Container jobs cannot be requeued");
+  EXPECT_EQ(reply.not_requeued_jobs().at(103),
+            "Interactive jobs cannot be requeued");
+  EXPECT_EQ(reply.not_requeued_jobs().at(104),
+            "Only batch jobs can be requeued");
+
+  for (JobInCtld* job : {running_container, configuring_container,
+                         interactive_job, invalid_type_job}) {
+    EXPECT_FALSE(job->RequeueRequested());
+    EXPECT_FALSE(job->CancelRequested());
+    ASSERT_NE(job->PrimaryStep(), nullptr);
+  }
+  EXPECT_EQ(running_container->Status(), crane::grpc::Running);
+  EXPECT_EQ(running_container->PrimaryStep()->Status(), crane::grpc::Running);
+  EXPECT_EQ(configuring_container->Status(), crane::grpc::Configuring);
+  EXPECT_EQ(configuring_container->PrimaryStep()->Status(),
+            crane::grpc::Configuring);
 }
 }  // namespace Ctld

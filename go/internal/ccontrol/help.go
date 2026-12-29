@@ -91,7 +91,7 @@ COMMANDS:
     future: Release a FUTURE node's machine binding while preserving its definition.
             Stop its craned first; jobs and reservations must have finished.
 
-  update jobid=<jobid> [priority=<priority>] [timelimit=<timelimit>] [comment=<comment>] [mailuser=<mailuser>] [mailtype=<mailtype>] [deadline=<deadline>]
+  update jobid=<jobid> [priority=<priority>] [timelimit=<timelimit>] [comment=<comment>] [mailuser=<mailuser>] [mailtype=<mailtype>] [deadline=<deadline>] [dependency=<dependency>]
     Update attributes of a job.
     job/jobid: ID of the job to update
     priority: New priority value
@@ -100,6 +100,7 @@ COMMANDS:
     mailuser: New mailuser for the job
     mailtype: New mailtype for the job
     deadline: New deadline for the job
+    dependency: New dependency expression for the job (empty value clears dependencies)
 
   update partitionName=<partition> [accounts=<accounts>] [deniedaccounts=<accounts>]
     Update partition attributes.

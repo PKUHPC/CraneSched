@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -130,6 +131,51 @@ func TestGetJobInformationWithClientErrors(t *testing.T) {
 			}
 			if tc.rpcErr != nil && !errors.Is(err, tc.rpcErr) {
 				t.Errorf("RPC error was not preserved: %v", err)
+			}
+		})
+	}
+}
+
+func TestQueryServiceGetJobInformationClosesClient(t *testing.T) {
+	publicJob := &protos.JobInfo{JobId: 42, QueryVisibility: protos.QueryVisibility_QUERY_VISIBILITY_PUBLIC}
+	for _, tc := range []struct {
+		name    string
+		reply   *protos.QueryJobsInfoReply
+		rpcErr  error
+		wantErr bool
+	}{
+		{
+			name:  "closes on success",
+			reply: &protos.QueryJobsInfoReply{Ok: true, JobInfoList: []*protos.JobInfo{publicJob}},
+		},
+		{
+			name:    "closes on RPC error",
+			rpcErr:  status.Error(codes.Unavailable, "ctld unavailable"),
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			closed := 0
+			client := &jobInformationClient{reply: tc.reply, err: tc.rpcErr}
+			svc := &QueryService{
+				craneConfig: &util.Config{},
+				newCtldClient: func(*util.Config) (protos.CraneCtldClient, func() error) {
+					return client, func() error {
+						closed++
+						return nil
+					}
+				},
+			}
+			jobs, err := svc.getJobInformation(context.Background(), []uint32{42})
+			if tc.wantErr {
+				if err == nil || jobs != nil {
+					t.Fatalf("got jobs=%v err=%v, want error", jobs, err)
+				}
+			} else if err != nil || len(jobs) != 1 {
+				t.Fatalf("got jobs=%v err=%v, want 1 job", jobs, err)
+			}
+			if closed != 1 {
+				t.Fatalf("expected ctld client to be closed once, got %d", closed)
 			}
 		})
 	}

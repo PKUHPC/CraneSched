@@ -126,6 +126,7 @@ JOBID PARTITION NAME     USER     ACCOUNT   STATUS TYPE TIME    TIMELIMIT NODES 
 
 未指定时，采用集群的 `JobRequeue` 配置判断作业是否允许重排。
 `--requeue` 不会让普通非零退出、程序崩溃、超时或 OOM 自动重试。重排保留作业 ID，批处理脚本从头执行。
+容器作业（`--pod`）不支持重新排队；同时传入 `--pod` 与 `--requeue` 或对容器作业执行 `ccontrol requeue` 都会被拒绝。
 
 ## 使用示例
 

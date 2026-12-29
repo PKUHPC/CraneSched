@@ -1217,6 +1217,7 @@ void DestroyCtldGlobalVariables() {
   if (g_craned_keeper) g_craned_keeper->Shutdown();
   if (g_job_scheduler) g_job_scheduler->Shutdown();
   g_thread_pool->wait();
+  if (g_meta_container) g_meta_container->ShutdownNodeStatePersistence();
   g_job_scheduler.reset();
   g_craned_keeper.reset();
 

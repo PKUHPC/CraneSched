@@ -146,3 +146,73 @@ func TestParseTresRejectsNegativeAndNonFiniteValues(t *testing.T) {
 		}
 	}
 }
+
+func TestParseJobDependencies(t *testing.T) {
+	empty, err := ParseJobDependencies("   ")
+	if err != nil {
+		t.Fatalf("empty dependency returned error: %v", err)
+	}
+	if len(empty.Deps) != 0 || empty.IsOr {
+		t.Fatalf("empty dependency = %+v, want empty non-OR", empty)
+	}
+
+	andDeps, err := ParseJobDependencies("afterok:10:11+5,after:12+30s")
+	if err != nil {
+		t.Fatalf("AND dependency failed: %v", err)
+	}
+	if andDeps.IsOr || len(andDeps.Deps) != 3 {
+		t.Fatalf("AND deps = %+v, want 3 non-OR deps", andDeps)
+	}
+	if andDeps.Deps[0].JobId != 10 || andDeps.Deps[0].Type != protos.DependencyType_AFTER_OK || andDeps.Deps[0].DelaySeconds != 0 ||
+		andDeps.Deps[1].JobId != 11 || andDeps.Deps[1].DelaySeconds != 300 ||
+		andDeps.Deps[2].JobId != 12 || andDeps.Deps[2].Type != protos.DependencyType_AFTER || andDeps.Deps[2].DelaySeconds != 30 {
+		t.Fatalf("unexpected AND deps: %+v", andDeps.Deps)
+	}
+
+	orDeps, err := ParseJobDependencies("afterok:1?afternotok:2")
+	if err != nil {
+		t.Fatalf("OR dependency failed: %v", err)
+	}
+	if !orDeps.IsOr || len(orDeps.Deps) != 2 {
+		t.Fatalf("OR deps = %+v, want 2 OR deps", orDeps)
+	}
+
+	// Preserve existing submit-side parsing and CheckJobArgs error contracts.
+	dupJob := &protos.JobToCtld{Ntasks: 1, TimeLimit: InvalidDuration()}
+	if err := SetJobDependencies(dupJob, "after:10:10"); err != nil {
+		t.Fatalf("SetJobDependencies(after:10:10) returned unexpected error: %v", err)
+	}
+	if err := CheckJobArgs(dupJob); err == nil || !strings.Contains(err.Error(), "duplicate job 10 in dependencies") {
+		t.Fatalf("CheckJobArgs duplicate dep = %v, want duplicate job 10 error", err)
+	}
+
+	zeroDep, err := ParseJobDependencies("after:0")
+	if err != nil || len(zeroDep.Deps) != 1 || zeroDep.Deps[0].JobId != 0 {
+		t.Fatalf("ParseJobDependencies(after:0) = (%+v, %v), want job_id 0", zeroDep, err)
+	}
+
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"afterok:1,afterany:2?after:3", "cannot use both"},
+		{"after:-1", "invalid job list format in '-1': should only contain job_id[+delay] separated by ':'"},
+		{"after:1.1", "invalid job list format in '1.1': should only contain job_id[+delay] separated by ':'"},
+		{"after:10+-10", "invalid job list format in '10+-10': should only contain job_id[+delay] separated by ':'"},
+		{"afterok:", "unrecognized dependency string"},
+		{"afterok:1+", "invalid delay format"},
+		{"after:10+307445734561825861", "duration overflow"},
+		{"after:10+153722867280912930m10s", "duration overflow"},
+		{"AFTEROK:1", "unrecognized dependency string"},
+		{"unknown:1", "unrecognized dependency string"},
+	} {
+		if _, err := ParseJobDependencies(tc.input); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("ParseJobDependencies(%q) err = %v, want substring %q", tc.input, err, tc.want)
+		}
+	}
+
+	job := &protos.JobToCtld{}
+	if err := SetJobDependencies(job, ""); err == nil {
+		t.Errorf("SetJobDependencies with empty string succeeded, want error")
+	}
+}

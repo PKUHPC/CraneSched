@@ -909,6 +909,20 @@ bool JobScheduler::Init() {
     for (auto& [db_id, job_in_embedded_db] : snapshot.final_queue) {
       job_id_t job_id = job_in_embedded_db.runtime_attr().job_id();
       if (job_in_embedded_db.runtime_attr().requeue_requested() &&
+          job_in_embedded_db.job_to_ctld().type() != crane::grpc::Batch) {
+        CRANE_WARN(
+            "Ignoring requeue request for recovered non-batch job #{} "
+            "(type={})",
+            job_id, static_cast<int>(job_in_embedded_db.job_to_ctld().type()));
+        job_in_embedded_db.mutable_runtime_attr()->set_requeue_requested(false);
+        if (!g_embedded_db_client->UpdateRuntimeAttrOfJob(
+                0, db_id, job_in_embedded_db.runtime_attr())) {
+          CRANE_ERROR("Failed to clear requeue request for recovered job #{}",
+                      job_id);
+          return false;
+        }
+      }
+      if (job_in_embedded_db.runtime_attr().requeue_requested() &&
           failed_reservations.contains(
               {job_in_embedded_db.job_to_ctld().reservation(),
                job_in_embedded_db.runtime_attr()
@@ -1533,7 +1547,7 @@ bool JobScheduler::Init() {
 
 // Compile-time and feature-gate pre-submit checks
 std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
-    const JobInCtld* job) {
+    const JobInCtld* job, bool recovering) {
   if (job == nullptr) return std::unexpected("null job pointer");
   if (auto valid = CheckCpusPerTask(job->JobToCtld()); !valid) return valid;
   if (job->gids.empty()) return std::unexpected("GID list must not be empty");
@@ -1541,6 +1555,12 @@ std::expected<void, std::string> JobScheduler::PreJobSubmitCheck(
     return std::unexpected("GID list exceeds maximum size");
 
   if (job->IsContainer()) {
+    if (!recovering &&
+        (job->requeue_if_failed || job->JobToCtld().requeue_if_failed())) {
+      return std::unexpected(
+          "container jobs cannot be requeued; --requeue is not supported with "
+          "--pod");
+    }
     if (!job->pod_meta)
       return std::unexpected("container job requires Pod metadata");
     const auto& pod = *job->pod_meta;
@@ -1899,26 +1919,7 @@ void JobScheduler::ScheduleThread_() {
       sched_cycle.SetAttribute("running_job_count_begin",
                                static_cast<int64_t>(running_job_count));
 
-      std::vector<DependencyEvent> dep_events;
-      size_t approx_size = m_dependency_event_queue_.size_approx();
-      if (approx_size > 0) {
-        dep_events.resize(approx_size);
-        size_t actual_size = m_dependency_event_queue_.try_dequeue_bulk(
-            dep_events.begin(), approx_size);
-        dep_events.resize(actual_size);
-
-        for (const auto& event : dep_events) {
-          auto it = m_pending_job_map_.find(event.dependent_job_id);
-          if (it != m_pending_job_map_.end()) {
-            it->second->UpdateDependency(event.dependee_job_id,
-                                         event.event_time);
-            continue;
-          }
-
-          // Array parents are represented in m_pending_job_map_; if a dependent
-          // is not pending anymore, there is no array-side owner to update.
-        }
-      }
+      DrainDependencyEventsNoLock_();
 
       // Phase 1: Build pending_jobs list for scheduling.
       std::vector<std::unique_ptr<PdJobInScheduler>> pending_jobs;
@@ -2058,6 +2059,8 @@ void JobScheduler::ScheduleThread_() {
       LockGuard pending_guard(&m_pending_job_map_mtx_);
       LockGuard running_guard(&m_running_job_map_mtx_);
 
+      const absl::Time dep_check_now =
+          absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
       for (auto& job_in_scheduler : pending_jobs) {
         auto it = m_pending_job_map_.find(job_in_scheduler->job_id);
         if (it == m_pending_job_map_.end()) {
@@ -2070,6 +2073,12 @@ void JobScheduler::ScheduleThread_() {
         auto& job = it->second;
         if (job->Held()) {
           job->pending_reason = job->HoldReason();
+          continue;
+        }
+        if (!job->Dependencies().is_met(dep_check_now)) {
+          job->pending_reason = job->Dependencies().is_failed()
+                                    ? "DependencyNeverSatisfied"
+                                    : "Dependency";
           continue;
         }
         if (job->reservation != job_in_scheduler->reservation ||
@@ -4133,6 +4142,24 @@ std::vector<CraneRichError> JobScheduler::ResumeSuspendedJobs(
   return results;
 }
 
+void JobScheduler::DrainDependencyEventsNoLock_() {
+  std::vector<DependencyEvent> dep_events;
+  size_t approx_size = m_dependency_event_queue_.size_approx();
+  if (approx_size == 0) return;
+
+  dep_events.resize(approx_size);
+  size_t actual_size = m_dependency_event_queue_.try_dequeue_bulk(
+      dep_events.begin(), approx_size);
+  dep_events.resize(actual_size);
+
+  for (const auto& event : dep_events) {
+    auto it = m_pending_job_map_.find(event.dependent_job_id);
+    if (it == m_pending_job_map_.end()) continue;
+    if (event.generation != it->second->DependencyGeneration()) continue;
+    it->second->UpdateDependency(event.dependee_job_id, event.event_time);
+  }
+}
+
 CraneErrCode JobScheduler::ChangeJobPriority(job_id_t job_id, double priority) {
   m_pending_job_map_mtx_.Lock();
 
@@ -4145,6 +4172,115 @@ CraneErrCode JobScheduler::ChangeJobPriority(job_id_t job_id, double priority) {
 
   pd_iter->second->mandated_priority = priority;
   m_pending_job_map_mtx_.Unlock();
+  return CraneErrCode::SUCCESS;
+}
+
+CraneErrCode JobScheduler::ChangeJobDependency(
+    job_id_t job_id, const crane::grpc::Dependencies& new_deps) {
+  LockGuard pending_guard(&m_pending_job_map_mtx_);
+  LockGuard running_guard(&m_running_job_map_mtx_);
+
+  auto pd_iter = m_pending_job_map_.find(job_id);
+  if (pd_iter == m_pending_job_map_.end()) {
+    CRANE_TRACE("Job #{} not in Pd queue for dependency change", job_id);
+    return CraneErrCode::ERR_NON_EXISTENT;
+  }
+
+  JobInCtld* job = pd_iter->second.get();
+  if (job->CancelRequested() || IsFinishedStepStatus(job->Status()) ||
+      (job->IsArrayParent() &&
+       (job->ArrayMaterializationComplete() || job->IsArrayParentStarted() ||
+        (m_array_manager_ != nullptr &&
+         !m_array_manager_->MaterializedChildren(job_id).empty())))) {
+    return CraneErrCode::ERR_INVALID_PARAM;
+  }
+
+  crane::grpc::Dependencies normalized_deps;
+  std::unordered_set<job_id_t> seen_deps;
+  if (!new_deps.deps().empty()) {
+    normalized_deps.set_is_or(new_deps.is_or());
+    for (const auto& dep : new_deps.deps()) {
+      if (!crane::grpc::DependencyType_IsValid(dep.type()) ||
+          dep.job_id() == 0 || dep.job_id() == job_id ||
+          !seen_deps.insert(dep.job_id()).second) {
+        return CraneErrCode::ERR_INVALID_PARAM;
+      }
+      *normalized_deps.add_deps() = dep;
+    }
+  }
+
+  std::vector<std::tuple<JobInCtld*, crane::grpc::DependencyType, job_id_t>>
+      resolved_dependees;
+  resolved_dependees.reserve(normalized_deps.deps().size());
+  for (const auto& dep : normalized_deps.deps()) {
+    JobInCtld* dependee = nullptr;
+    if (auto it = m_pending_job_map_.find(dep.job_id());
+        it != m_pending_job_map_.end()) {
+      dependee = it->second.get();
+    } else if (auto it = m_running_job_map_.find(dep.job_id());
+               it != m_running_job_map_.end()) {
+      dependee = it->second.get();
+    } else {
+      return CraneErrCode::ERR_MISSING_DEPENDENCY;
+    }
+    resolved_dependees.emplace_back(dependee, dep.type(), dep.job_id());
+  }
+
+  crane::grpc::JobToCtld updated_job_to_ctld = job->JobToCtld();
+  if (normalized_deps.deps().empty()) {
+    updated_job_to_ctld.clear_dependencies();
+  } else {
+    *updated_job_to_ctld.mutable_dependencies() = normalized_deps;
+  }
+
+  if (!g_embedded_db_client->UpdateJobToCtldIfExists(0, job->JobDbId(),
+                                                     updated_job_to_ctld)) {
+    CRANE_ERROR("Failed to persist dependency change for job #{}.", job_id);
+    return CraneErrCode::ERR_UPDATE_DATABASE;
+  }
+
+  for (const auto& old_dep : job->JobToCtld().dependencies().deps()) {
+    if (auto it = m_pending_job_map_.find(old_dep.job_id());
+        it != m_pending_job_map_.end()) {
+      it->second->RemoveDependent(old_dep.type(), job_id);
+    } else if (auto it = m_running_job_map_.find(old_dep.job_id());
+               it != m_running_job_map_.end()) {
+      it->second->RemoveDependent(old_dep.type(), job_id);
+    }
+  }
+
+  if (normalized_deps.deps().empty()) {
+    job->MutableJobToCtld()->clear_dependencies();
+  } else {
+    *job->MutableJobToCtld()->mutable_dependencies() = normalized_deps;
+  }
+
+  job->IncrementDependencyGeneration();
+  job->SetDependency(normalized_deps);
+
+  const uint64_t generation = job->DependencyGeneration();
+  for (auto [dependee, dep_type, dep_id] : resolved_dependees) {
+    if (dep_type == crane::grpc::DependencyType::AFTER &&
+        dependee->IsAfterSatisfied()) {
+      job->UpdateDependency(dep_id, dependee->StartTime());
+    } else {
+      dependee->AddDependent(dep_type, job_id, generation);
+    }
+  }
+
+  const absl::Time now =
+      absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+  if (!job->Held() && job->begin_time <= now) {
+    if (!job->Dependencies().is_met(now)) {
+      job->pending_reason = job->Dependencies().is_failed()
+                                ? "DependencyNeverSatisfied"
+                                : "Dependency";
+    } else if (job->pending_reason == "Dependency" ||
+               job->pending_reason == "DependencyNeverSatisfied") {
+      job->pending_reason.clear();
+    }
+  }
+
   return CraneErrCode::SUCCESS;
 }
 
@@ -5052,10 +5188,20 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
       }
     }
 
-    // Interactive jobs cannot be requeued
+    // Only batch jobs can be requeued
     if (job->type == crane::grpc::Interactive) {
       (*reply.mutable_not_requeued_jobs())[job_id] =
           "Interactive jobs cannot be requeued";
+      continue;
+    }
+    if (job->type == crane::grpc::Container) {
+      (*reply.mutable_not_requeued_jobs())[job_id] =
+          "Container jobs cannot be requeued";
+      continue;
+    }
+    if (job->type != crane::grpc::Batch) {
+      (*reply.mutable_not_requeued_jobs())[job_id] =
+          "Only batch jobs can be requeued";
       continue;
     }
 
@@ -5111,11 +5257,30 @@ crane::grpc::RequeueJobReply JobScheduler::RequeueJob(
 }
 
 CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
-    const ContainerStepTargetQuery& query) {
+    const ContainerStepTargetQuery& query,
+    std::optional<crane::grpc::JobStatus>* current_status) {
+  auto set_status = [current_status](crane::grpc::JobStatus status) {
+    if (current_status != nullptr) *current_status = status;
+  };
+  const auto exited_code = query.is_exec
+                               ? CraneErrCode::ERR_INVALID_PARAM
+                               : CraneErrCode::ERR_CRI_CONTAINER_EXITED;
+  auto deny_err = [&query]() {
+    return FormatRichErr(CraneErrCode::ERR_PERMISSION_USER,
+                         query.is_exec ? "Insufficient permission to exec."
+                                       : "Insufficient permission to attach.");
+  };
+
   LockGuard pending_guard(&m_pending_job_map_mtx_);
   LockGuard running_guard(&m_running_job_map_mtx_);
 
-  if (m_pending_job_map_.contains(query.job_id)) {
+  if (auto pend_it = m_pending_job_map_.find(query.job_id);
+      pend_it != m_pending_job_map_.end()) {
+    if (!g_account_manager->CheckIfUidHasPermOnUser(
+            query.uid, pend_it->second->Username(), false)) {
+      return std::unexpected(deny_err());
+    }
+    set_status(pend_it->second->Status());
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
                       "Job is still pending. Try again later."));
@@ -5123,22 +5288,58 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
 
   auto rn_it = m_running_job_map_.find(query.job_id);
   if (rn_it == m_running_job_map_.end()) {
-    return std::unexpected(FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
-                                         "Requested job is not running."));
+    return std::unexpected(
+        FormatRichErr(exited_code, "Requested job is not running."));
   }
 
   JobInCtld* job = rn_it->second.get();
+  if (!g_account_manager->CheckIfUidHasPermOnUser(query.uid, job->Username(),
+                                                  false)) {
+    return std::unexpected(deny_err());
+  }
   if (!job->IsContainer()) {
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
                       "Requested job is not a container job."));
   }
 
+  if (IsFinishedStepStatus(job->Status())) {
+    if (query.step_id == kPrimaryStepId) {
+      set_status(job->Status());
+    }
+    return std::unexpected(
+        FormatRichErr(exited_code, "Requested job has already finished."));
+  }
+
   auto* step = job->GetStep(query.step_id);
   if (step == nullptr) {
-    return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
-                      "Requested step not running, already done?"));
+    if (!query.is_exec && query.step_id == kPrimaryStepId) {
+      if (IsFinishedStepStatus(job->PrimaryStepStatus())) {
+        set_status(job->PrimaryStepStatus());
+        return std::unexpected(FormatRichErr(
+            exited_code, "Requested primary step has already finished."));
+      }
+      if (job->IsAllocationCleaningUp() ||
+          job->Status() == crane::grpc::JobStatus::Completing) {
+        set_status(crane::grpc::JobStatus::Completing);
+        return std::unexpected(
+            FormatRichErr(exited_code, "Requested job is completing."));
+      }
+      if (job->Status() == crane::grpc::JobStatus::Suspended) {
+        set_status(crane::grpc::JobStatus::Suspended);
+        return std::unexpected(
+            FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
+                          "Job is currently suspended."));
+      }
+      if (job->Status() == crane::grpc::JobStatus::Configuring) {
+        set_status(crane::grpc::JobStatus::Configuring);
+        return std::unexpected(
+            FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
+                          "Job is still configuring. Try again later."));
+      }
+    }
+    return std::unexpected(FormatRichErr(
+        exited_code, "Requested step not running, already done?"));
   }
 
   if (step->type != crane::grpc::JobType::Container ||
@@ -5154,8 +5355,27 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
                                          "Command cannot be empty."));
   }
 
-  if (step->Status() != crane::grpc::JobStatus::Running &&
-      step->Status() != crane::grpc::JobStatus::Starting) {
+  const auto step_status = step->Status();
+  if (IsFinishedStepStatus(step_status)) {
+    set_status(step_status);
+    return std::unexpected(
+        FormatRichErr(exited_code, "Requested step has already finished."));
+  }
+  if (step_status == crane::grpc::JobStatus::Completing) {
+    set_status(crane::grpc::JobStatus::Completing);
+    return std::unexpected(FormatRichErr(
+        query.is_exec ? CraneErrCode::ERR_CRI_CONTAINER_NOT_READY : exited_code,
+        "Step is completing."));
+  }
+  if (!query.is_exec && job->Status() == crane::grpc::JobStatus::Suspended) {
+    set_status(crane::grpc::JobStatus::Suspended);
+    return std::unexpected(
+        FormatRichErr(CraneErrCode::ERR_CRI_CONTAINER_NOT_READY,
+                      "Job is currently suspended."));
+  }
+  if (step_status != crane::grpc::JobStatus::Running &&
+      step_status != crane::grpc::JobStatus::Starting) {
+    set_status(step_status);
     return std::unexpected(FormatRichErr(
         CraneErrCode::ERR_CRI_CONTAINER_NOT_READY, "Step is not running."));
   }
@@ -5174,19 +5394,12 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
     }
   }
 
-  if (!g_account_manager->CheckIfUidHasPermOnUser(query.uid, job->Username(),
-                                                  false)) {
-    return std::unexpected(
-        FormatRichErr(CraneErrCode::ERR_PERMISSION_USER,
-                      query.is_exec ? "Insufficient permission to exec."
-                                    : "Insufficient permission to attach."));
-  }
-
   auto exec_nodes = step->ExecutionNodes();
   const auto requested_node =
       ResolveCranedIdAlias(std::string(query.node_name));
   if (query.node_name.empty()) {
     if (exec_nodes.size() > 1) {
+      set_status(step_status);
       return std::unexpected(FormatRichErr(
           CraneErrCode::ERR_CRI_MULTIPLE_NODES,
           query.is_exec
@@ -5195,9 +5408,11 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
               : "Cannot attach to container running on multiple nodes without "
                 "target node name."));
     }
+    set_status(step_status);
     return *exec_nodes.begin();
   }
   if (exec_nodes.contains(requested_node)) {
+    set_status(step_status);
     return requested_node;
   }
   return std::unexpected(
@@ -5208,6 +5423,7 @@ CraneExpectedRich<CranedId> JobScheduler::ResolveContainerStepTarget_(
 crane::grpc::AttachContainerStepReply JobScheduler::AttachContainerStep(
     const crane::grpc::AttachContainerStepRequest& request) {
   crane::grpc::AttachContainerStepReply response;
+  std::optional<crane::grpc::JobStatus> current_status;
 
   auto target = ResolveContainerStepTarget_({.job_id = request.job_id(),
                                              .step_id = request.step_id(),
@@ -5215,9 +5431,13 @@ crane::grpc::AttachContainerStepReply JobScheduler::AttachContainerStep(
                                              .node_name = request.node_name(),
                                              .is_exec = false,
                                              .req_tty = request.tty(),
-                                             .req_stdin = request.stdin()});
+                                             .req_stdin = request.stdin()},
+                                            &current_status);
   if (!target.has_value()) {
     *response.mutable_status() = std::move(target.error());
+    if (current_status.has_value()) {
+      response.set_current_status(*current_status);
+    }
     response.set_ok(false);
     return response;
   }
@@ -5232,7 +5452,12 @@ crane::grpc::AttachContainerStepReply JobScheduler::AttachContainerStep(
 
   auto normalized_request = request;
   normalized_request.set_node_name(*target);
-  return stub->AttachContainerStep(normalized_request);
+  auto reply = stub->AttachContainerStep(normalized_request);
+  if (!reply.ok() && !reply.has_current_status() &&
+      current_status.has_value()) {
+    reply.set_current_status(*current_status);
+  }
+  return reply;
 }
 
 crane::grpc::ExecInContainerStepReply JobScheduler::ExecInContainerStep(
@@ -9871,7 +10096,7 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
 
 CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
                                                        bool recovering) {
-  if (auto valid = PreJobSubmitCheck(job); !valid) {
+  if (auto valid = PreJobSubmitCheck(job, recovering); !valid) {
     return std::unexpected(
         FormatRichErr(CraneErrCode::ERR_INVALID_PARAM, "{}", valid.error()));
   }

@@ -774,6 +774,42 @@ TEST(CtldTerminalDependencyTest, SuccessRequiresCompletedStatusAndZeroExit) {
   }
 }
 
+TEST(CtldTerminalDependencyTest,
+     SetDependencyClearsPreviousAndNormalizesEmpty) {
+  Ctld::JobInCtld job{};
+  crane::grpc::Dependencies first;
+  auto* c1 = first.add_deps();
+  c1->set_job_id(10);
+  c1->set_type(crane::grpc::AFTER_OK);
+  job.SetDependency(first);
+  ASSERT_EQ(job.Dependencies().deps.size(), 1U);
+  EXPECT_TRUE(job.Dependencies().deps.contains(10));
+
+  crane::grpc::Dependencies second;
+  second.set_is_or(true);
+  auto* c2 = second.add_deps();
+  c2->set_job_id(20);
+  c2->set_type(crane::grpc::AFTER_ANY);
+  c2->set_delay_seconds(30);
+  job.SetDependency(second);
+  ASSERT_EQ(job.Dependencies().deps.size(), 1U);
+  EXPECT_FALSE(job.Dependencies().deps.contains(10));
+  EXPECT_TRUE(job.Dependencies().deps.contains(20));
+  EXPECT_TRUE(job.Dependencies().is_or);
+
+  crane::grpc::Dependencies empty_or;
+  empty_or.set_is_or(true);
+  job.SetDependency(empty_or);
+  EXPECT_TRUE(job.Dependencies().deps.empty());
+  EXPECT_FALSE(job.Dependencies().is_or);
+  EXPECT_FALSE(job.Dependencies().is_failed());
+  EXPECT_TRUE(job.Dependencies().is_met(absl::FromUnixSeconds(100)));
+
+  crane::grpc::JobInfo info;
+  job.SetFieldsOfJobInfo(&info);
+  EXPECT_FALSE(info.has_dependency_status());
+}
+
 TEST(CtldAccountingTimeTest, TerminalReportIsClampedToStart) {
   const absl::Time start =
       absl::FromUnixSeconds(1'700'000'000) + absl::Milliseconds(900);
@@ -1524,6 +1560,36 @@ TEST(ShouldRequeueTest, InteractiveJobNeverRequeues) {
   job.type = crane::grpc::Interactive;
   job.SetRequeueRequested(true);
   EXPECT_FALSE(job.ShouldRequeue());
+}
+
+TEST(ShouldRequeueTest, ContainerJobNeverRequeues) {
+  const bool old_default = g_config.CtldConf.JobRequeue;
+  for (bool policy : {false, true}) {
+    g_config.CtldConf.JobRequeue = policy;
+    Ctld::JobInCtld job;
+    job.type = crane::grpc::Container;
+    for (bool enabled : {false, true}) {
+      job.requeue_if_failed = enabled;
+      EXPECT_FALSE(job.RequeueEligible());
+    }
+
+    // Explicit requeue request is still rejected for Container jobs.
+    job.requeue_if_failed = true;
+    job.SetRequeueRequested(true);
+    job.SetStatus(crane::grpc::Completed);
+    EXPECT_FALSE(job.ShouldRequeue());
+
+    // Unrequested system and Step 0 launch failures also never auto-requeue.
+    job.SetRequeueRequested(false);
+    job.SetStatus(crane::grpc::Failed);
+    job.SetExitCode(ExitCode::EC_CRANED_DOWN);
+    EXPECT_FALSE(job.ShouldRequeue());
+
+    job.SetPrimaryStepStatus(crane::grpc::Pending);
+    job.SetExitCode(ExitCode::EC_SPAWN_FAILED);
+    EXPECT_FALSE(job.ShouldRequeue());
+  }
+  g_config.CtldConf.JobRequeue = old_default;
 }
 
 TEST(ShouldRequeueTest, BatchRequeueRequestedAlwaysRequeues) {
