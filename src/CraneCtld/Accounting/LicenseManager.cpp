@@ -165,60 +165,61 @@ std::expected<void, std::string> LicenseManager::CheckLicensesLegal(
   return {};
 }
 
-void LicenseManager::CheckLicenseCountSufficient(
-    std::vector<PdJobInScheduler*>* job_ptr_vec) {
-  std::unordered_map<LicenseId, License> avail_license_map;
-
-  {
-    auto licenses_map = m_licenses_map_.GetMapExclusivePtr();
-    for (const auto& [license_id, license] : *licenses_map) {
-      avail_license_map.emplace(license_id, *license.GetExclusivePtr());
-    }
+LicenseManager::LicenseSnapshotMap LicenseManager::SnapshotAvailableLicenses() {
+  LicenseSnapshotMap avail_license_map;
+  auto licenses_map = m_licenses_map_.GetMapExclusivePtr();
+  avail_license_map.reserve(licenses_map->size());
+  for (const auto& [license_id, license] : *licenses_map) {
+    avail_license_map.emplace(license_id, *license.GetExclusivePtr());
   }
+  return avail_license_map;
+}
 
-  for (const auto& job_ptr : *job_ptr_vec) {
-    if (job_ptr->req_licenses.empty()) continue;
+bool LicenseManager::TryAllocateFromSnapshot(
+    LicenseSnapshotMap* avail_license_map, PdJobInScheduler* job_ptr) {
+  CRANE_ASSERT(avail_license_map != nullptr && job_ptr != nullptr);
+  if (job_ptr->req_licenses.empty()) return true;
 
-    job_ptr->actual_licenses.clear();
+  job_ptr->actual_licenses.clear();
 
-    if (job_ptr->is_license_or) {
-      for (const auto& license : job_ptr->req_licenses) {
-        auto iter = avail_license_map.find(license.key());
-        if (iter != avail_license_map.end()) {
-          auto lic = iter->second;
-          if (license.count() + lic.reserved + lic.used + lic.last_deficit <=
-              lic.total) {
-            job_ptr->actual_licenses.emplace(license.key(), license.count());
-            break;
-          }
-        }
-      }
-    } else {
-      for (const auto& license : job_ptr->req_licenses) {
-        auto iter = avail_license_map.find(license.key());
-        if (iter == avail_license_map.end()) {
-          job_ptr->actual_licenses.clear();
-          break;
-        }
-        auto lic = iter->second;
-        if (license.count() + lic.reserved + lic.used + lic.last_deficit >
+  if (job_ptr->is_license_or) {
+    for (const auto& license : job_ptr->req_licenses) {
+      auto iter = avail_license_map->find(license.key());
+      if (iter != avail_license_map->end()) {
+        const auto& lic = iter->second;
+        if (license.count() + lic.reserved + lic.used + lic.last_deficit <=
             lic.total) {
-          job_ptr->actual_licenses.clear();
+          job_ptr->actual_licenses.emplace(license.key(), license.count());
           break;
         }
-        job_ptr->actual_licenses.emplace(license.key(), license.count());
       }
     }
-
-    if (job_ptr->actual_licenses.empty()) {
-      job_ptr->reason = "License";
-      continue;
-    }
-
-    for (const auto& [lic_id, count] : job_ptr->actual_licenses) {
-      avail_license_map[lic_id].used += count;
+  } else {
+    for (const auto& license : job_ptr->req_licenses) {
+      auto iter = avail_license_map->find(license.key());
+      if (iter == avail_license_map->end()) {
+        job_ptr->actual_licenses.clear();
+        break;
+      }
+      const auto& lic = iter->second;
+      if (license.count() + lic.reserved + lic.used + lic.last_deficit >
+          lic.total) {
+        job_ptr->actual_licenses.clear();
+        break;
+      }
+      job_ptr->actual_licenses.emplace(license.key(), license.count());
     }
   }
+
+  if (job_ptr->actual_licenses.empty()) {
+    job_ptr->reason = "License";
+    return false;
+  }
+
+  for (const auto& [lic_id, count] : job_ptr->actual_licenses) {
+    (*avail_license_map)[lic_id].used += count;
+  }
+  return true;
 }
 
 void LicenseManager::FreeReserved(

@@ -130,6 +130,20 @@ std::optional<array_task_id_t> ArrayMeta::NextMaterializableTaskId() const {
   return static_cast<array_task_id_t>(max_materialized_task_id_ + stride);
 }
 
+uint32_t ArrayMeta::AvailableMaterializeCount() const {
+  auto remaining = RemainingTaskSpec();
+  if (!remaining.has_value()) return 0;
+
+  uint32_t remaining_tasks = ArrayUtil::TaskCount(*remaining);
+  size_t limit =
+      ArrayUtil::EffectiveRunLimit(parent_job_->JobToCtld().array_spec());
+  size_t unfinished = UnfinishedChildCount();
+  if (unfinished >= limit) return 0;
+
+  return static_cast<uint32_t>(
+      std::min<size_t>(remaining_tasks, limit - unfinished));
+}
+
 bool ArrayMeta::WillCompleteMaterializationAfter(
     array_task_id_t task_id) const {
   if (parent_job_ == nullptr || !parent_job_->HasArraySpec()) return false;
@@ -613,17 +627,25 @@ void ArrayManager::RecoverAccountingForRegisteredParents() {
 // ArrayManager: materialization
 // ----------------------------------------------------------------------------
 
-CraneExpected<void> ArrayManager::AdmitChildNoLock_(ArrayMeta& meta,
-                                                    JobInCtld& child) {
-  CRANE_ASSERT(meta.ParentPtr() != nullptr);
-  CRANE_ASSERT(child.IsArrayChild() && child.ArrayJobId().has_value() &&
-               child.ArrayJobId().value() == meta.Parent().JobId());
-  auto& parent = meta.MutableParent();
+CraneExpected<void> ArrayManager::AdmitChildrenNoLock_(
+    ArrayMeta* meta, const std::vector<std::unique_ptr<JobInCtld>>& children) {
+  CRANE_ASSERT(meta != nullptr && meta->ParentPtr() != nullptr);
+  CRANE_ASSERT(!children.empty());
+  auto& parent = meta->MutableParent();
 
-  auto child_task_id = child.ArrayTaskId();
+  std::vector<JobInCtld*> raw_children;
+  raw_children.reserve(children.size());
+  for (const auto& child : children) {
+    CRANE_ASSERT(child != nullptr && child->IsArrayChild() &&
+                 child->ArrayJobId().has_value() &&
+                 child->ArrayJobId().value() == parent.JobId());
+    raw_children.push_back(child.get());
+  }
+
+  auto last_task_id = children.back()->ArrayTaskId();
   bool mark_materialization_complete =
-      child_task_id.has_value() &&
-      meta.WillCompleteMaterializationAfter(child_task_id.value());
+      last_task_id.has_value() &&
+      meta->WillCompleteMaterializationAfter(*last_task_id);
 
   std::vector<EmbeddedDbClient::ExtraVariableWrite> extra_writes;
   if (mark_materialization_complete) {
@@ -631,15 +653,14 @@ CraneExpected<void> ArrayManager::AdmitChildNoLock_(ArrayMeta& meta,
     extra_writes.push_back({parent.JobDbId(), &parent.RuntimeAttr()});
   }
 
-  std::vector<JobInCtld*> one{&child};
   // This embedded-DB API is used here only to allocate/persist
-  // job_id/job_db_id for the materialized child. The child is never inserted
+  // job_id/job_db_id for the materialized children. They are never inserted
   // into the scheduler pending map; ScheduleThread_ immediately applies the
-  // allocation and moves it into the running map.
+  // allocations and moves them into the running map.
   if (!g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
-          one, extra_writes)) {
-    CRANE_ERROR("Failed to persist array child for parent job #{}.",
-                parent.JobId());
+          raw_children, extra_writes)) {
+    CRANE_ERROR("Failed to persist {} array child(ren) for parent job #{}.",
+                raw_children.size(), parent.JobId());
     if (mark_materialization_complete) {
       parent.SetArrayMaterializationComplete(false);
     }
@@ -647,9 +668,11 @@ CraneExpected<void> ArrayManager::AdmitChildNoLock_(ArrayMeta& meta,
   }
 
   if (mark_materialization_complete && parent.IsArrayParentStarted()) {
-    meta.SetParentStartPersisted(true);
+    meta->SetParentStartPersisted(true);
   }
-  meta.TrackMaterialized(&child);
+  for (JobInCtld* child : raw_children) {
+    meta->TrackMaterialized(child);
+  }
   return {};
 }
 
@@ -813,38 +836,71 @@ ArrayManager::PrepareParentForMaterialization(const JobInCtld& parent,
   }
 
   auto reason = meta->SpawnBlockReason(now);
-  if (!reason.has_value()) {
-    decision.can_materialize = true;
-  } else {
+  if (reason.has_value()) {
     decision.pending_reason = std::move(*reason);
+    return decision;
   }
+
+  uint32_t count = meta->AvailableMaterializeCount();
+  CRANE_ASSERT(count > 0);
+  decision.can_materialize = true;
+  decision.max_materialize_count = count;
   return decision;
 }
 
 std::unique_ptr<JobInCtld> ArrayManager::MaterializeChildForAllocation(
     JobInCtld* parent, absl::Time now) {
-  if (parent == nullptr || !parent->IsArrayParent()) return nullptr;
+  auto children = MaterializeChildrenForAllocation(parent, 1, now);
+  if (children.empty()) return nullptr;
+  return std::move(children.front());
+}
+
+std::vector<std::unique_ptr<JobInCtld>>
+ArrayManager::MaterializeChildrenForAllocation(JobInCtld* parent,
+                                               size_t max_count,
+                                               absl::Time now) {
+  std::vector<std::unique_ptr<JobInCtld>> children;
+  if (parent == nullptr || !parent->IsArrayParent() || max_count == 0) {
+    return children;
+  }
   auto* meta = FindMeta_(parent->JobId());
-  if (meta == nullptr || meta->ParentPtr() == nullptr) return nullptr;
-  if (meta->SpawnBlockReason(now).has_value()) return nullptr;
+  if (meta == nullptr || meta->ParentPtr() == nullptr) return children;
+  if (meta->SpawnBlockReason(now).has_value()) return children;
 
-  auto next_task_id = meta->NextMaterializableTaskId();
-  if (!next_task_id.has_value()) return nullptr;
-  auto child = meta->BuildChild(*next_task_id);
-  if (child == nullptr) return nullptr;
+  size_t target_count =
+      std::min<size_t>(max_count, meta->AvailableMaterializeCount());
+  if (target_count == 0) return children;
 
-  auto admit = AdmitChildNoLock_(*meta, *child);
-  if (!admit.has_value()) {
-    CRANE_ERROR("Failed to admit array child task {} for parent job #{}: {}.",
-                child->ArrayTaskId().value_or(0), parent->JobId(),
-                CraneErrStr(admit.error()));
-    return nullptr;
+  auto first_task_id = meta->NextMaterializableTaskId();
+  if (!first_task_id.has_value()) return children;
+
+  uint32_t stride = ArrayUtil::Stride(parent->JobToCtld().array_spec());
+  children.reserve(target_count);
+  for (size_t i = 0; i < target_count; ++i) {
+    auto task_id = static_cast<array_task_id_t>(*first_task_id + (i * stride));
+    auto child = meta->BuildChild(task_id);
+    if (child == nullptr) {
+      children.clear();
+      return children;
+    }
+    children.push_back(std::move(child));
   }
 
-  // Child skips the pending phase: materialization is only called
-  // when NodeSelect has already given the parent an allocation.
-  meta->TrackUnfinishedChild(child->JobId());
-  return child;
+  auto admit = AdmitChildrenNoLock_(meta, children);
+  if (!admit.has_value()) {
+    CRANE_ERROR(
+        "Failed to admit {} array child task(s) starting at {} for parent job "
+        "#{}: {}.",
+        children.size(), *first_task_id, parent->JobId(),
+        CraneErrStr(admit.error()));
+    children.clear();
+    return children;
+  }
+
+  for (const auto& child : children) {
+    meta->TrackUnfinishedChild(child->JobId());
+  }
+  return children;
 }
 
 bool ArrayManager::OnChildStarted(JobInCtld* child) {

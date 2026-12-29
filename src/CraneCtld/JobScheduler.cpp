@@ -2026,6 +2026,7 @@ void JobScheduler::ScheduleThread_() {
           job->pending_reason.clear();
           auto pd = std::make_unique<PdJobInScheduler>(job.get());
           pd->materializes_array_child = true;
+          pd->array_expand_count = decision.max_materialize_count;
           pending_jobs.emplace_back(std::move(pd));
           continue;
         }
@@ -2133,64 +2134,29 @@ void JobScheduler::ScheduleThread_() {
       LockGuard pending_guard(&m_pending_job_map_mtx_);
       LockGuard running_guard(&m_running_job_map_mtx_);
 
-      const absl::Time dep_check_now =
-          absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
-      for (auto& job_in_scheduler : pending_jobs) {
-        auto it = m_pending_job_map_.find(job_in_scheduler->job_id);
-        if (it == m_pending_job_map_.end()) {
-          CRANE_TRACE(
-              "Pending job #{} not found in pending map, may has been "
-              "canceled",
-              job_in_scheduler->job_id);
-          continue;
-        }
-        auto& job = it->second;
-        if (job->Held()) {
-          job->pending_reason = job->HoldReason();
-          continue;
-        }
-        if (!job->Dependencies().is_met(dep_check_now)) {
-          job->pending_reason = job->Dependencies().is_failed()
-                                    ? "DependencyNeverSatisfied"
-                                    : "Dependency";
-          continue;
-        }
-        if (job->reservation != job_in_scheduler->reservation ||
-            job->ReservationCreationOrder() !=
-                job_in_scheduler->reservation_creation_order ||
-            job->time_limit != job_in_scheduler->time_limit)
-          continue;
-        job->SetCachedPriority(job_in_scheduler->priority);
-        if (!job_in_scheduler->materializes_array_child ||
-            !job->IsArrayParentStarted()) {
-          job->SetStartTime(job_in_scheduler->start_time);
-          job->scheduled_nodes.assign(job_in_scheduler->craned_ids.begin(),
-                                      job_in_scheduler->craned_ids.end());
-        }
-        if (!job_in_scheduler->reason.empty()) {
-          job->pending_reason = job_in_scheduler->reason;
-          continue;
-        }
-        absl::Time end_time = job_in_scheduler->end_time;
-        bool check_node_changes = job_in_scheduler->reservation.empty();
-        if (!job_in_scheduler->reservation.empty()) {
+      auto validate_and_reserve_candidate =
+          [&](PdJobInScheduler* candidate) -> bool {
+        if (!candidate->reason.empty()) return false;
+
+        absl::Time end_time = candidate->end_time;
+        bool check_node_changes = candidate->reservation.empty();
+        if (!candidate->reservation.empty()) {
           auto resv_meta =
-              g_meta_container->GetResvMetaPtr(job_in_scheduler->reservation);
+              g_meta_container->GetResvMetaPtr(candidate->reservation);
           if (!resv_meta || resv_meta->creation_order !=
-                                job_in_scheduler->reservation_creation_order) {
-            job_in_scheduler->reason = "Reservation deleted";
+                                candidate->reservation_creation_order) {
+            candidate->reason = "Reservation deleted";
           } else if (absl::Now() >= resv_meta->end_time) {
-            job_in_scheduler->reason = "Reservation Expired";
+            candidate->reason = "Reservation Expired";
           } else if (resv_meta->flex) {
             check_node_changes = true;
-          } else if (affected_resv_set.contains(
-                         job_in_scheduler->reservation)) {
+          } else if (affected_resv_set.contains(candidate->reservation)) {
             if (resv_meta->end_time < end_time) {
-              job_in_scheduler->reason = "Resource";
+              candidate->reason = "Resource";
             } else {
-              for (const CranedId& craned_id : job_in_scheduler->craned_ids) {
+              for (const CranedId& craned_id : candidate->craned_ids) {
                 if (!resv_meta->craned_ids.contains(craned_id)) {
-                  job_in_scheduler->reason = "Reservation changed";
+                  candidate->reason = "Reservation changed";
                   break;
                 }
               }
@@ -2198,21 +2164,18 @@ void JobScheduler::ScheduleThread_() {
           }
         }
         if (check_node_changes) {
-          for (const CranedId& craned_id : job_in_scheduler->craned_ids) {
-            auto it = craned_id_change_time_map.find(craned_id);
-            if (it != craned_id_change_time_map.end() &&
-                it->second < end_time) {
-              job_in_scheduler->reason = "Resource changed";
+          for (const CranedId& craned_id : candidate->craned_ids) {
+            auto change_it = craned_id_change_time_map.find(craned_id);
+            if (change_it != craned_id_change_time_map.end() &&
+                change_it->second < end_time) {
+              candidate->reason = "Resource changed";
             }
           }
         }
-        if (!job_in_scheduler->reason.empty()) {
-          job->pending_reason = job_in_scheduler->reason;
-          continue;
-        }
+        if (!candidate->reason.empty()) return false;
 
         bool preempted_still_alive = false;
-        for (const auto& preempted : job_in_scheduler->preempted_jobs) {
+        for (const auto& preempted : candidate->preempted_jobs) {
           auto* rn_ptr = std::get_if<RnJobInScheduler*>(&preempted);
           if (!rn_ptr) continue;
           if (m_running_job_map_.contains((*rn_ptr)->job_id)) {
@@ -2221,57 +2184,50 @@ void JobScheduler::ScheduleThread_() {
           }
         }
         if (preempted_still_alive) {
-          job_in_scheduler->reason = "Waiting for Preemption";
-          job->pending_reason = job_in_scheduler->reason;
-          continue;
+          candidate->reason = "Waiting for Preemption";
+          return false;
         }
 
-        if (!job_in_scheduler->actual_licenses.empty()) {
-          if (!g_license_manager->MallocLicense(
-                  job_in_scheduler->actual_licenses)) {
-            job->pending_reason = "Licenses";
-            continue;
+        if (!candidate->actual_licenses.empty()) {
+          if (!g_license_manager->MallocLicense(candidate->actual_licenses)) {
+            candidate->reason = "Licenses";
+            return false;
           }
         }
 
         if (auto result = g_account_meta_container->CheckAndMallocMetaResource(
-                *job_in_scheduler);
+                *candidate);
             !result) {
-          if (!job_in_scheduler->actual_licenses.empty()) {
-            g_license_manager->FreeLicense(job_in_scheduler->actual_licenses);
+          if (!candidate->actual_licenses.empty()) {
+            g_license_manager->FreeLicense(candidate->actual_licenses);
           }
-          job->pending_reason = result.error();
-          continue;
+          candidate->reason = result.error();
+          return false;
         }
+        return true;
+      };
 
-        std::unique_ptr<JobInCtld> child_holder;
-        JobInCtld* launch_job = job.get();
-        if (job_in_scheduler->materializes_array_child) {
-          child_holder = m_array_manager_->MaterializeChildForAllocation(
-              job.get(), absl::Now());
-          if (!child_holder) {
-            if (!job_in_scheduler->actual_licenses.empty()) {
-              g_license_manager->FreeLicense(job_in_scheduler->actual_licenses);
+      auto rollback_candidate_reservations =
+          [](const PdJobInScheduler& candidate) {
+            if (!candidate.actual_licenses.empty()) {
+              g_license_manager->FreeLicense(candidate.actual_licenses);
             }
-            g_account_meta_container->FreeMetaResource(*job_in_scheduler);
-            continue;
-          }
-          launch_job = child_holder.get();
-        }
+            g_account_meta_container->FreeMetaResource(candidate);
+          };
 
-        launch_job->SetCachedPriority(job_in_scheduler->priority);
-        launch_job->SetStartTime(job_in_scheduler->start_time);
-        launch_job->SetEndTime(end_time);
+      auto apply_allocation_to_launch_job = [&](JobInCtld* launch_job,
+                                                PdJobInScheduler* candidate) {
+        launch_job->SetCachedPriority(candidate->priority);
+        launch_job->SetStartTime(candidate->start_time);
+        launch_job->SetEndTime(candidate->end_time);
         launch_job->SetAccumulatedSuspendedDuration(absl::ZeroDuration());
         launch_job->ClearLegacyTimeConstraintResync();
-        launch_job->SetCranedIds(std::move(job_in_scheduler->craned_ids));
-        launch_job->SetTaskNodeList(job_in_scheduler->craned_id_to_task_num);
-        launch_job->SetStepResAvail(job_in_scheduler->allocated_res);
-        launch_job->SetAllocatedRes(std::move(job_in_scheduler->allocated_res));
-        launch_job->SetAffinityManagers(
-            std::move(job_in_scheduler->node_affinities));
-        launch_job->SetActualLicenses(
-            std::move(job_in_scheduler->actual_licenses));
+        launch_job->SetCranedIds(std::move(candidate->craned_ids));
+        launch_job->SetTaskNodeList(candidate->craned_id_to_task_num);
+        launch_job->SetStepResAvail(candidate->allocated_res);
+        launch_job->SetAllocatedRes(std::move(candidate->allocated_res));
+        launch_job->SetAffinityManagers(std::move(candidate->node_affinities));
+        launch_job->SetActualLicenses(std::move(candidate->actual_licenses));
         launch_job->allocated_res_view.SetToZero();
         launch_job->allocated_res_view += launch_job->AllocatedRes();
         launch_job->nodes_alloc = launch_job->CranedIds().size();
@@ -2306,7 +2262,7 @@ void JobScheduler::ScheduleThread_() {
         if (launch_job->reservation != "") {
           g_meta_container->MallocResourceFromResv(
               launch_job->reservation, launch_job->ReservationCreationOrder(),
-              launch_job->JobId(), job_in_scheduler->resv_allocated_res);
+              launch_job->JobId(), candidate->resv_allocated_res);
         }
 
         if (launch_job->ShouldLaunchOnAllNodes()) {
@@ -2316,12 +2272,130 @@ void JobScheduler::ScheduleThread_() {
           launch_job->executing_craned_ids.emplace_back(
               launch_job->CranedIds().front());
         }
+      };
 
-        if (job_in_scheduler->materializes_array_child) {
-          jobs_to_run.push_back(std::move(child_holder));
-        } else {
+      const absl::Time dep_check_now =
+          absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()));
+      for (auto& job_in_scheduler : pending_jobs) {
+        auto it = m_pending_job_map_.find(job_in_scheduler->job_id);
+        if (it == m_pending_job_map_.end()) {
+          CRANE_TRACE(
+              "Pending job #{} not found in pending map, may has been "
+              "canceled",
+              job_in_scheduler->job_id);
+          continue;
+        }
+        auto& job = it->second;
+        if (job->Held()) {
+          job->pending_reason = job->HoldReason();
+          continue;
+        }
+        if (!job->Dependencies().is_met(dep_check_now)) {
+          job->pending_reason = job->Dependencies().is_failed()
+                                    ? "DependencyNeverSatisfied"
+                                    : "Dependency";
+          continue;
+        }
+        if (job->reservation != job_in_scheduler->reservation ||
+            job->ReservationCreationOrder() !=
+                job_in_scheduler->reservation_creation_order ||
+            job->time_limit != job_in_scheduler->time_limit)
+          continue;
+        job->SetCachedPriority(job_in_scheduler->priority);
+
+        if (!job_in_scheduler->materializes_array_child) {
+          job->SetStartTime(job_in_scheduler->start_time);
+          job->scheduled_nodes.assign(job_in_scheduler->craned_ids.begin(),
+                                      job_in_scheduler->craned_ids.end());
+          if (!validate_and_reserve_candidate(job_in_scheduler.get())) {
+            job->pending_reason = job_in_scheduler->reason;
+            continue;
+          }
+          apply_allocation_to_launch_job(job.get(), job_in_scheduler.get());
           jobs_to_run.push_back(std::move(job));
           m_pending_job_map_.erase(it);
+          continue;
+        }
+
+        if (job_in_scheduler->expanded_array_tasks.empty()) {
+          if (!job->IsArrayParentStarted()) {
+            job->SetStartTime(job_in_scheduler->start_time);
+            job->scheduled_nodes.assign(job_in_scheduler->craned_ids.begin(),
+                                        job_in_scheduler->craned_ids.end());
+          }
+          job->pending_reason = job_in_scheduler->reason;
+          continue;
+        }
+
+        std::vector<PdJobInScheduler*> valid_candidates;
+        valid_candidates.reserve(job_in_scheduler->expanded_array_tasks.size());
+        const PdJobInScheduler* first_blocked_candidate = nullptr;
+        for (auto& candidate : job_in_scheduler->expanded_array_tasks) {
+          if (validate_and_reserve_candidate(candidate.get())) {
+            valid_candidates.push_back(candidate.get());
+          } else if (first_blocked_candidate == nullptr) {
+            first_blocked_candidate = candidate.get();
+          }
+        }
+
+        const absl::Time materialize_now = absl::Now();
+        std::vector<std::unique_ptr<JobInCtld>> children;
+        if (!valid_candidates.empty()) {
+          children = m_array_manager_->MaterializeChildrenForAllocation(
+              job.get(), valid_candidates.size(), materialize_now);
+          for (size_t idx = children.size(); idx < valid_candidates.size();
+               ++idx) {
+            rollback_candidate_reservations(*valid_candidates[idx]);
+          }
+        }
+
+        std::optional<ArrayManager::ParentMaterializationDecision>
+            live_decision;
+        if (children.size() < valid_candidates.size()) {
+          live_decision = m_array_manager_->PrepareParentForMaterialization(
+              *job, materialize_now);
+        }
+
+        if (children.empty()) {
+          if (live_decision.has_value() && !live_decision->can_materialize &&
+              !live_decision->pending_reason.empty()) {
+            job->pending_reason = live_decision->pending_reason;
+          } else if (first_blocked_candidate != nullptr) {
+            if (!job->IsArrayParentStarted()) {
+              job->SetStartTime(first_blocked_candidate->start_time);
+              job->scheduled_nodes.assign(
+                  first_blocked_candidate->craned_ids.begin(),
+                  first_blocked_candidate->craned_ids.end());
+            }
+            job->pending_reason = first_blocked_candidate->reason;
+          }
+          continue;
+        }
+
+        if (!job->IsArrayParentStarted()) {
+          job->SetStartTime(valid_candidates.front()->start_time);
+        }
+        if (job->ArrayMaterializationComplete()) {
+          job->pending_reason.clear();
+        } else if (live_decision.has_value() &&
+                   !live_decision->can_materialize &&
+                   !live_decision->pending_reason.empty()) {
+          job->pending_reason = live_decision->pending_reason;
+        } else if (first_blocked_candidate != nullptr) {
+          job->pending_reason = first_blocked_candidate->reason;
+        } else {
+          auto next_decision =
+              m_array_manager_->PrepareParentForMaterialization(
+                  *job, materialize_now);
+          job->pending_reason = next_decision.can_materialize
+                                    ? std::string{}
+                                    : next_decision.pending_reason;
+        }
+
+        for (size_t idx = 0; idx < children.size(); ++idx) {
+          apply_allocation_to_launch_job(children[idx].get(),
+                                         valid_candidates[idx]);
+          jobs_to_run.push_back(std::move(children[idx]));
         }
       }
 
@@ -9367,85 +9441,145 @@ void SchedulerAlgo::NodeSelect(
                                           g_config.ScheduledBatchSize,
                                           job_ptr_vec);
 
-  g_license_manager->CheckLicenseCountSufficient(&job_ptr_vec);
+  auto avail_license_map = g_license_manager->SnapshotAvailableLicenses();
+  size_t remaining_batch_budget = g_config.ScheduledBatchSize;
 
-  // Schedule pending jobs
-  // TODO: do it in parallel
-  for (const auto& job : job_ptr_vec) {
-    if (!job->reason.empty()) continue;
-
-    LocalScheduler* scheduler;
-    if (job->reservation.empty()) {
-      auto it = part_scheduler_map.find(job->partition_id);
+  auto resolve_scheduler = [&](PdJobInScheduler* candidate) -> LocalScheduler* {
+    if (candidate->reservation.empty()) {
+      auto it = part_scheduler_map.find(candidate->partition_id);
       if (it == part_scheduler_map.end()) {
-        job->reason = "Partition Not Found";
-        continue;
+        candidate->reason = "Partition Not Found";
+        return nullptr;
       }
-      scheduler = &part_scheduler_map[job->partition_id];
-    } else {
-      auto resv_it = resv_node_state_map.find(job->reservation);
-      if (resv_it == resv_node_state_map.end() ||
-          resv_it->second.creation_order != job->reservation_creation_order) {
-        job->reason = "Reservation Not Found";
-        continue;
-      }
-      auto it = resv_scheduler_map.find(
-          std::make_pair(job->partition_id, job->reservation));
-      if (it == resv_scheduler_map.end()) {
-        job->reason = "Reservation Expired";
-        continue;
-      }
-      scheduler = &it->second;
+      return &it->second;
+    }
+    auto resv_it = resv_node_state_map.find(candidate->reservation);
+    if (resv_it == resv_node_state_map.end() ||
+        resv_it->second.creation_order !=
+            candidate->reservation_creation_order) {
+      candidate->reason = "Reservation Not Found";
+      return nullptr;
+    }
+    auto it = resv_scheduler_map.find(
+        std::make_pair(candidate->partition_id, candidate->reservation));
+    if (it == resv_scheduler_map.end()) {
+      candidate->reason = "Reservation Expired";
+      return nullptr;
+    }
+    return &it->second;
+  };
+
+  auto schedule_candidate = [&](PdJobInScheduler* candidate) -> bool {
+    --remaining_batch_budget;
+    if (!LicenseManager::TryAllocateFromSnapshot(&avail_license_map,
+                                                 candidate)) {
+      return false;
     }
 
-    if (auto result = check_resources(*job); !result) {
-      job->reason = result.error();
-      continue;
+    LocalScheduler* scheduler = resolve_scheduler(candidate);
+    if (scheduler == nullptr) {
+      return false;
+    }
+
+    if (auto result = check_resources(*candidate); !result) {
+      candidate->reason = result.error();
+      return false;
     }
 
     bool ok = scheduler->CalculateRunningNodesAndStartTime_(
-        now, job, pending.qos_preempt_map, m_preempting_set_);
+        now, candidate, pending.qos_preempt_map, m_preempting_set_);
 
-    if (job->start_time == now) {
-      job->reason.clear();
+    if (ok && candidate->start_time == now) {
+      candidate->reason.clear();
     } else {
-      if (job->reason.empty()) {
-        job->reason = scheduler->has_blocked_job ? "Priority" : "Resource";
+      if (candidate->reason.empty()) {
+        candidate->reason =
+            scheduler->has_blocked_job ? "Priority" : "Resource";
       }
       scheduler->has_blocked_job = true;
     }
 
-    if (ok) {
-      // FIXME: Keep this consistent with deadline-aware placement once the
-      // scheduler uses effective job end time.
-      job->end_time = job->start_time + job->time_limit;
-      if constexpr (kAlgoTraceOutput) {
-        CRANE_TRACE("\t job #{} ExpectedStartTime=now+{}s, EndTime=now+{}s",
-                    job->job_id, absl::ToInt64Seconds(job->start_time - now),
-                    absl::ToInt64Seconds(job->end_time - now));
+    if (!ok) {
+      return false;
+    }
+
+    // FIXME: Keep this consistent with deadline-aware placement once the
+    // scheduler uses effective job end time.
+    candidate->end_time = candidate->start_time + candidate->time_limit;
+    if constexpr (kAlgoTraceOutput) {
+      CRANE_TRACE("\t job #{} ExpectedStartTime=now+{}s, EndTime=now+{}s",
+                  candidate->job_id,
+                  absl::ToInt64Seconds(candidate->start_time - now),
+                  absl::ToInt64Seconds(candidate->end_time - now));
+    }
+
+    if (!candidate->reservation.empty() &&
+        candidate->start_time >=
+            resv_node_state_map.at(candidate->reservation).end_time) {
+      return false;
+    }
+
+    std::vector<job_id_t> preempted_rn_jobs;
+    for (const auto& preempted : candidate->preempted_jobs) {
+      scheduler->UpdateNodeSelectorWithPreemptedJob(now, preempted);
+      if (std::holds_alternative<PdJobInScheduler*>(preempted)) {
+        std::get<PdJobInScheduler*>(preempted)->reason = "Preempted";
+        continue;
+      }
+      auto* rn = std::get<RnJobInScheduler*>(preempted);
+      if (!m_preempting_set_.insert(rn->job_id).second) continue;
+      CRANE_INFO("Preempting running job #{} for job #{}", rn->job_id,
+                 candidate->job_id);
+      preempted_rn_jobs.push_back(rn->job_id);
+    }
+    // TODO(preempt): dispatch to REQUEUE / SUSPEND queue when supported.
+    if (!preempted_rn_jobs.empty())
+      cancel_preempted(std::move(preempted_rn_jobs));
+
+    scheduler->UpdateNodeSelectorWithScheduledJob(now, candidate);
+    return candidate->start_time == now;
+  };
+
+  // Schedule pending jobs
+  // TODO: do it in parallel
+  for (auto* job : job_ptr_vec) {
+    if (!job->reason.empty()) continue;
+    if (remaining_batch_budget == 0) {
+      job->reason = "Priority";
+      continue;
+    }
+
+    if (!job->materializes_array_child) {
+      schedule_candidate(job);
+      continue;
+    }
+
+    CRANE_ASSERT(job->array_expand_count > 0);
+    const uint32_t max_tasks = job->array_expand_count;
+    job->expanded_array_tasks.clear();
+    uint32_t scheduled_now_count = 0;
+    ResourceView scheduled_now_res;
+
+    for (uint32_t k = 0; k < max_tasks; ++k) {
+      if (remaining_batch_budget == 0) {
+        auto blocked = job->CreateArrayTaskCandidate(scheduled_now_count,
+                                                     scheduled_now_res);
+        blocked->reason = "Priority";
+        job->expanded_array_tasks.push_back(std::move(blocked));
+        break;
       }
 
-      if (job->reservation.empty() ||
-          job->start_time < resv_node_state_map.at(job->reservation).end_time) {
-        std::vector<job_id_t> preempted_rn_jobs;
-        for (const auto& preempted : job->preempted_jobs) {
-          scheduler->UpdateNodeSelectorWithPreemptedJob(now, preempted);
-          if (std::holds_alternative<PdJobInScheduler*>(preempted)) {
-            std::get<PdJobInScheduler*>(preempted)->reason = "Preempted";
-            continue;
-          }
-          auto* rn = std::get<RnJobInScheduler*>(preempted);
-          if (!m_preempting_set_.insert(rn->job_id).second) continue;
-          CRANE_INFO("Preempting running job #{} for job #{}", rn->job_id,
-                     job->job_id);
-          preempted_rn_jobs.push_back(rn->job_id);
-        }
-        // TODO(preempt): dispatch to REQUEUE / SUSPEND queue when supported.
-        if (!preempted_rn_jobs.empty())
-          cancel_preempted(std::move(preempted_rn_jobs));
+      auto candidate =
+          job->CreateArrayTaskCandidate(scheduled_now_count, scheduled_now_res);
+      PdJobInScheduler* candidate_ptr = candidate.get();
+      job->expanded_array_tasks.push_back(std::move(candidate));
 
-        scheduler->UpdateNodeSelectorWithScheduledJob(now, job);
+      if (!schedule_candidate(candidate_ptr)) {
+        break;
       }
+
+      ++scheduled_now_count;
+      scheduled_now_res += candidate_ptr->allocated_res.View();
     }
   }
 }

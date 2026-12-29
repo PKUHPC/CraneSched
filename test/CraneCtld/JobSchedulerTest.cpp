@@ -44,6 +44,7 @@ struct TestMongodbOverrides {
   uid_t uid{0};
   std::string partition;
   bool archive_live_inserts{false};
+  std::optional<std::pair<cpu_t, uint32_t>> normal_qos_caps;
 };
 
 class SharedTestMongodbClient final : public MongodbClient {
@@ -205,6 +206,16 @@ class SharedTestMongodbClient final : public MongodbClient {
     qos.max_submit_jobs_per_account = std::numeric_limits<uint32_t>::max();
     qos.max_jobs = std::numeric_limits<uint32_t>::max();
     qos.max_submit_jobs = std::numeric_limits<uint32_t>::max();
+    if (overrides_->normal_qos_caps.has_value()) {
+      ResourceView unlimited;
+      unlimited.SetCpuCount(kUnlimitedCpu);
+      unlimited.SetMemoryBytes(kMaxJobMemoryBytes);
+      qos.max_cpus_per_user = overrides_->normal_qos_caps->first;
+      qos.max_jobs = overrides_->normal_qos_caps->second;
+      qos.max_tres = unlimited;
+      qos.max_tres_per_user = unlimited;
+      qos.max_tres_per_account = unlimited;
+    }
     qos_list->push_back(std::move(qos));
   }
 
@@ -6754,5 +6765,380 @@ TEST_F(AccountMetaWallTimeTest,
   EXPECT_EQ(configuring_container->Status(), crane::grpc::Configuring);
   EXPECT_EQ(configuring_container->PrimaryStep()->Status(),
             crane::grpc::Configuring);
+}
+
+class ArrayBatchMaterializationTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    char path[] = "/tmp/crane-array-batch-mat-XXXXXX";
+    ASSERT_NE(::mkdtemp(path), nullptr);
+    m_db_dir_ = path;
+    m_saved_db_ = std::move(g_embedded_db_client);
+    m_saved_account_meta_ = std::move(g_account_meta_container);
+    g_embedded_db_client = std::make_unique<RocksDbEmbeddedStore>();
+    ASSERT_TRUE(g_embedded_db_client->Init((m_db_dir_ / "jobs").string()));
+    g_account_meta_container = std::make_unique<AccountMetaContainer>();
+  }
+
+  void TearDown() override {
+    g_account_meta_container = std::move(m_saved_account_meta_);
+    g_embedded_db_client = std::move(m_saved_db_);
+    if (!m_db_dir_.empty()) std::filesystem::remove_all(m_db_dir_);
+  }
+
+  static std::unique_ptr<JobInCtld> MakeParent(
+      uint32_t start, uint32_t end, uint32_t stride, uint32_t max_concurrent,
+      std::optional<int64_t> deadline_sec = std::nullopt) {
+    auto parent = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld submission;
+    submission.set_uid(::getuid());
+    submission.set_type(crane::grpc::Batch);
+    submission.mutable_time_limit()->set_seconds(300);
+    if (deadline_sec.has_value()) {
+      submission.mutable_deadline_time()->set_seconds(*deadline_sec);
+    }
+    submission.mutable_array_spec()->set_start(start);
+    submission.mutable_array_spec()->set_end(end);
+    submission.mutable_array_spec()->set_stride(stride);
+    submission.mutable_array_spec()->set_max_concurrent(max_concurrent);
+    parent->SetFieldsByJobToCtld(submission);
+    parent->account_chain.emplace_back("test-account");
+    parent->SetStatus(crane::grpc::Pending);
+    EXPECT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {parent.get()}));
+    return parent;
+  }
+
+  std::filesystem::path m_db_dir_;
+  std::unique_ptr<EmbeddedDbClient> m_saved_db_;
+  std::unique_ptr<AccountMetaContainer> m_saved_account_meta_;
+};
+
+TEST_F(ArrayBatchMaterializationTest,
+       StrideHeadroomAtomicCompletionAndLiveBlockReasons) {
+  const absl::Time now = absl::FromUnixSeconds(1000);
+  ArrayManager arrays;
+
+  auto strided = MakeParent(2, 10, 2, 3);
+  arrays.RegisterParent(strided.get());
+  auto decision = arrays.PrepareParentForMaterialization(*strided, now);
+  EXPECT_TRUE(decision.can_materialize);
+  EXPECT_EQ(decision.max_materialize_count, 3U);
+
+  auto first = arrays.MaterializeChildrenForAllocation(strided.get(), 5, now);
+  ASSERT_EQ(first.size(), 3U);
+  EXPECT_EQ(first[0]->ArrayTaskId(), 2U);
+  EXPECT_EQ(first[1]->ArrayTaskId(), 4U);
+  EXPECT_EQ(first[2]->ArrayTaskId(), 6U);
+  EXPECT_LT(first[0]->JobId(), first[1]->JobId());
+  EXPECT_LT(first[1]->JobId(), first[2]->JobId());
+  EXPECT_FALSE(strided->ArrayMaterializationComplete());
+  EXPECT_EQ(
+      arrays.PrepareParentForMaterialization(*strided, now).pending_reason,
+      "ArrayTaskLimit");
+
+  for (int i = 0; i < 2; ++i) {
+    first[i]->SetStatus(crane::grpc::Completed);
+    EXPECT_TRUE(
+        arrays.OnChildTerminal(first[i].get(), {first[i].get()}).empty());
+  }
+  auto second = arrays.MaterializeChildrenForAllocation(strided.get(), 2, now);
+  ASSERT_EQ(second.size(), 2U);
+  EXPECT_EQ(second[0]->ArrayTaskId(), 8U);
+  EXPECT_EQ(second[1]->ArrayTaskId(), 10U);
+  EXPECT_TRUE(strided->ArrayMaterializationComplete());
+
+  crane::grpc::JobInEmbeddedDb stored;
+  ASSERT_TRUE(
+      g_embedded_db_client->FetchJobDataInDb(0, strided->JobDbId(), &stored));
+  EXPECT_TRUE(stored.runtime_attr().array_children_expanded());
+  EXPECT_EQ(
+      arrays.PrepareParentForMaterialization(*strided, now).pending_reason,
+      "ArrayMaterializationComplete");
+
+  auto shrunk = MakeParent(0, 4, 1, 2);
+  arrays.RegisterParent(shrunk.get());
+  ASSERT_EQ(
+      arrays.MaterializeChildrenForAllocation(shrunk.get(), 1, now).size(), 1U);
+  auto clamped = arrays.MaterializeChildrenForAllocation(shrunk.get(), 2, now);
+  ASSERT_EQ(clamped.size(), 1U);
+  EXPECT_EQ(clamped[0]->ArrayTaskId(), 1U);
+  EXPECT_EQ(arrays.PrepareParentForMaterialization(*shrunk, now).pending_reason,
+            "ArrayTaskLimit");
+
+  auto expired = MakeParent(0, 4, 1, 2, absl::ToUnixSeconds(now));
+  arrays.RegisterParent(expired.get());
+  EXPECT_TRUE(
+      arrays.MaterializeChildrenForAllocation(expired.get(), 2, now).empty());
+  EXPECT_EQ(
+      arrays.PrepareParentForMaterialization(*expired, now).pending_reason,
+      "Deadline");
+
+  auto cancelled = MakeParent(0, 4, 1, 2);
+  arrays.RegisterParent(cancelled.get());
+  arrays.RecordParentTerminalResult(cancelled->JobId(), crane::grpc::Cancelled,
+                                    0);
+  EXPECT_TRUE(
+      arrays.MaterializeChildrenForAllocation(cancelled.get(), 2, now).empty());
+  EXPECT_FALSE(
+      arrays.PrepareParentForMaterialization(*cancelled, now).can_materialize);
+}
+
+class SchedulerNodeSelectTest : public ::testing::Test {
+ protected:
+  static absl::Time At(int seconds) { return absl::FromUnixSeconds(seconds); }
+
+  void SetUp() override {
+    m_saved_config_ = std::exchange(g_config, Config{});
+    m_saved_nodes_ = std::move(g_meta_container);
+    m_saved_licenses_ = std::move(g_license_manager);
+    m_saved_account_mgr_ = std::move(g_account_manager);
+    m_saved_account_meta_ = std::move(g_account_meta_container);
+    m_saved_db_ = std::move(g_db_client);
+
+    g_config.CraneCtldDebugLevel = "off";
+    g_config.ScheduledBatchSize = 100;
+    g_config.DefaultPartition = "batch";
+    for (const auto* id : {"n1", "n2"}) {
+      auto node = std::make_shared<Config::Node>();
+      node->cpu = 4;
+      node->memory_bytes = 8192;
+      g_config.Nodes.emplace(id, node);
+      g_config.NodeOrder.emplace_back(id);
+      g_config.CranedIdByAlias.emplace(id, id);
+      g_config.Partitions["batch"].nodes.emplace(id);
+      g_config.Partitions["shared"].nodes.emplace(id);
+    }
+    g_config.PartitionOrder = {"batch", "shared"};
+    g_meta_container = std::make_unique<CranedMetaContainer>();
+    g_meta_container->InitFromConfig(g_config);
+    for (const auto* id : {"n1", "n2"}) g_meta_container->CranedUp(id, {});
+    g_license_manager = std::make_unique<LicenseManager>();
+  }
+
+  void TearDown() override {
+    g_account_meta_container = std::move(m_saved_account_meta_);
+    g_account_manager = std::move(m_saved_account_mgr_);
+    if (m_took_shared_db_) {
+      ReturnSharedTestMongodbClient(std::move(g_db_client));
+    }
+    g_db_client = std::move(m_saved_db_);
+    g_license_manager = std::move(m_saved_licenses_);
+    g_meta_container = std::move(m_saved_nodes_);
+    g_config = std::move(m_saved_config_);
+  }
+
+  PdJobInScheduler& Pending(int duration, const std::string& node = "",
+                            int cpus = 1,
+                            const std::string& partition = "batch") {
+    JobInCtld source;
+    source.SetJobId(m_next_id_++);
+    source.partition_id = partition;
+    source.time_limit = absl::Seconds(duration);
+    source.node_num = 1;
+    source.ntasks = 1;
+    source.ntasks_per_node_min = 1;
+    source.ntasks_per_node_max = 1;
+    source.req_task_res_view.SetCpuCount(cpu_t{cpus});
+    source.req_total_res_view.SetCpuCount(cpu_t{cpus});
+    if (!node.empty()) source.included_nodes.insert(node);
+    m_pending_.push_back(std::make_unique<PdJobInScheduler>(&source));
+    return *m_pending_.back();
+  }
+
+  PdJobInScheduler& ArrayPending(uint32_t expand_count, int duration = 10,
+                                 const std::string& node = "", int cpus = 1,
+                                 const std::string& partition = "batch") {
+    auto& pd = Pending(duration, node, cpus, partition);
+    pd.materializes_array_child = true;
+    pd.array_expand_count = expand_count;
+    return pd;
+  }
+
+  void Running(int end, const std::string& node = "n1") {
+    ResourceV3 allocation;
+    allocation.AddResourceInNode(
+        node, g_meta_container->GetCranedMetaPtr(node)->res_total);
+    JobInCtld source;
+    source.SetJobId(m_next_id_++);
+    source.partition_id = "batch";
+    source.SetStartTime(At(90));
+    source.SetEndTime(At(end));
+    source.SetAllocatedRes(std::move(allocation));
+    m_running_.push_back(std::make_unique<RnJobInScheduler>(&source));
+  }
+
+  void Schedule(bool high_preempts_low = false) {
+    SchedulerAlgo::PendingJobGroups groups(m_pending_,
+                                           /*collect_qos=*/high_preempts_low);
+    if (high_preempts_low) groups.qos_preempt_map.at("high") = {"low"};
+    BasicPriority priority;
+    SchedulerAlgo algo(&priority);
+    algo.NodeSelect(
+        At(100), m_running_, groups,
+        [](const PdJobInScheduler& job) {
+          return g_account_meta_container
+                     ? g_account_meta_container->CheckMetaResource(job)
+                     : std::expected<void, std::string>{};
+        },
+        [](std::vector<job_id_t>) {});
+  }
+
+  std::string EnableNormalQosCaps(cpu_t max_cpus, uint32_t max_jobs) {
+    const uid_t uid = ::getuid();
+    PasswordEntry pw(uid);
+    EXPECT_TRUE(pw.Valid());
+    g_db_client = TakeSharedTestMongodbClient();
+    m_took_shared_db_ = true;
+    static_cast<SharedTestMongodbClient*>(g_db_client.get())
+        ->SetOverrides(TestMongodbOverrides{
+            .username = pw.Username(),
+            .uid = uid,
+            .partition = "batch",
+            .normal_qos_caps = std::pair{max_cpus, max_jobs},
+        });
+    g_account_manager = std::make_unique<AccountManager>();
+    g_account_meta_container = std::make_unique<AccountMetaContainer>();
+
+    JobInCtld submit_holder;
+    submit_holder.SetJobId(900);
+    submit_holder.SetUsername(pw.Username());
+    submit_holder.account = "root";
+    submit_holder.account_chain = {"root"};
+    submit_holder.qos = "normal";
+    submit_holder.partition_id = "batch";
+    g_account_meta_container->MallocMetaSubmitResource(submit_holder, 5);
+    g_account_meta_container->UserAddJob(pw.Username(), 5);
+    return pw.Username();
+  }
+
+  Config m_saved_config_;
+  std::unique_ptr<CranedMetaContainer> m_saved_nodes_;
+  std::unique_ptr<LicenseManager> m_saved_licenses_;
+  std::unique_ptr<AccountManager> m_saved_account_mgr_;
+  std::unique_ptr<AccountMetaContainer> m_saved_account_meta_;
+  std::unique_ptr<MongodbClient> m_saved_db_;
+  bool m_took_shared_db_{false};
+  std::vector<std::unique_ptr<PdJobInScheduler>> m_pending_;
+  std::vector<std::unique_ptr<RnJobInScheduler>> m_running_;
+  job_id_t m_next_id_{1};
+};
+
+TEST_F(SchedulerNodeSelectTest,
+       ArrayExpandsAcrossNodesAndStopsAtFirstBackfill) {
+  auto& array = ArrayPending(10, 20, "", 3);
+  auto& filler = Pending(5, "", 1);
+  Schedule();
+
+  ASSERT_EQ(array.expanded_array_tasks.size(), 3U);
+  EXPECT_EQ(array.expanded_array_tasks[0]->start_time, At(100));
+  EXPECT_TRUE(array.expanded_array_tasks[0]->reason.empty());
+  EXPECT_EQ(array.expanded_array_tasks[1]->start_time, At(100));
+  EXPECT_TRUE(array.expanded_array_tasks[1]->reason.empty());
+  EXPECT_NE(array.expanded_array_tasks[0]->craned_ids,
+            array.expanded_array_tasks[1]->craned_ids);
+  EXPECT_EQ(array.expanded_array_tasks[2]->start_time, At(120));
+  EXPECT_EQ(array.expanded_array_tasks[2]->reason, "Resource");
+  EXPECT_EQ(filler.start_time, At(100));
+  EXPECT_TRUE(filler.reason.empty());
+
+  m_pending_.clear();
+  Running(150, "n1");
+  Running(160, "n2");
+  auto& blocked_first = ArrayPending(5, 20, "", 4);
+  Schedule();
+
+  ASSERT_EQ(blocked_first.expanded_array_tasks.size(), 1U);
+  EXPECT_EQ(blocked_first.expanded_array_tasks[0]->reason, "Resource");
+  EXPECT_EQ(blocked_first.expanded_array_tasks[0]->start_time, At(150));
+  EXPECT_EQ(blocked_first.expanded_array_tasks[0]->craned_ids,
+            (std::vector<CranedId>{"n1"}));
+}
+
+TEST_F(SchedulerNodeSelectTest,
+       ArrayExpansionHonorsOrLicensesAndBatchSizeBudget) {
+  {
+    auto licenses = g_license_manager->GetLicensesMapExclusivePtr();
+    licenses->emplace("lic_a", License{.license_id = "lic_a", .total = 1});
+    licenses->emplace("lic_b", License{.license_id = "lic_b", .total = 1});
+  }
+  auto& licensed = ArrayPending(5, 10, "", 1);
+  licensed.is_license_or = true;
+  for (const char* key : {"lic_a", "lic_b"}) {
+    auto* entry = licensed.req_licenses.Add();
+    entry->set_key(key);
+    entry->set_count(1);
+  }
+  Schedule();
+
+  ASSERT_EQ(licensed.expanded_array_tasks.size(), 3U);
+  EXPECT_EQ(licensed.expanded_array_tasks[0]->actual_licenses,
+            (std::unordered_map<LicenseId, uint32_t>{{"lic_a", 1}}));
+  EXPECT_EQ(licensed.expanded_array_tasks[1]->actual_licenses,
+            (std::unordered_map<LicenseId, uint32_t>{{"lic_b", 1}}));
+  EXPECT_EQ(licensed.expanded_array_tasks[2]->reason, "License");
+
+  m_pending_.clear();
+  g_config.ScheduledBatchSize = 3;
+  auto& big_array = ArrayPending(5, 10, "", 1);
+  auto& tail_job = Pending(10, "", 1);
+  Schedule();
+
+  ASSERT_EQ(big_array.expanded_array_tasks.size(), 4U);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_TRUE(big_array.expanded_array_tasks[i]->reason.empty());
+  }
+  EXPECT_EQ(big_array.expanded_array_tasks[3]->reason, "Priority");
+  EXPECT_EQ(tail_job.reason, "Priority");
+}
+
+TEST_F(SchedulerNodeSelectTest,
+       IntraRoundPreemptionCancelsOnlyVictimExpandedArrayTask) {
+  auto& victim_array = ArrayPending(2, 20, "n2", 2, "batch");
+  victim_array.qos = "low";
+  auto& high_single = Pending(10, "n2", 2, "shared");
+  high_single.qos = "high";
+  Schedule(/*high_preempts_low=*/true);
+
+  ASSERT_EQ(victim_array.expanded_array_tasks.size(), 2U);
+  const auto* surviving = victim_array.expanded_array_tasks[0]->reason.empty()
+                              ? victim_array.expanded_array_tasks[0].get()
+                              : victim_array.expanded_array_tasks[1].get();
+  const auto* preempted =
+      surviving == victim_array.expanded_array_tasks[0].get()
+          ? victim_array.expanded_array_tasks[1].get()
+          : victim_array.expanded_array_tasks[0].get();
+  EXPECT_EQ(preempted->reason, "Preempted");
+  EXPECT_TRUE(surviving->reason.empty());
+  EXPECT_TRUE(high_single.reason.empty());
+  for (uint32_t core :
+       high_single.allocated_res.At("n2").GetCpuSet().core_ids) {
+    EXPECT_FALSE(
+        surviving->allocated_res.At("n2").GetCpuSet().core_ids.contains(core));
+  }
+}
+
+TEST_F(SchedulerNodeSelectTest, StopsArrayAtCumulativeQosLimits) {
+  const std::string user = EnableNormalQosCaps(cpu_t{5}, 3);
+  auto check_caps = [&](int cpus) -> PdJobInScheduler& {
+    m_pending_.clear();
+    auto& pd = ArrayPending(5, 10, "", cpus);
+    pd.username = user;
+    pd.account = "root";
+    pd.account_chain = {"root"};
+    pd.qos = "normal";
+    Schedule();
+    return pd;
+  };
+
+  auto& by_cpu = check_caps(2);
+  ASSERT_EQ(by_cpu.expanded_array_tasks.size(), 3U);
+  EXPECT_TRUE(by_cpu.expanded_array_tasks[1]->reason.empty());
+  EXPECT_EQ(by_cpu.expanded_array_tasks[2]->reason, "QosCpuResourceLimit");
+
+  auto& by_jobs = check_caps(1);
+  ASSERT_EQ(by_jobs.expanded_array_tasks.size(), 4U);
+  EXPECT_TRUE(by_jobs.expanded_array_tasks[2]->reason.empty());
+  EXPECT_EQ(by_jobs.expanded_array_tasks[3]->reason, "QosJobsResourceLimit");
 }
 }  // namespace Ctld

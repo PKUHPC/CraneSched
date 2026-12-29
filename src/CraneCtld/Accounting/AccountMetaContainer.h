@@ -225,14 +225,14 @@ class AccountMetaContainer final {
   std::expected<void, std::string> CheckQosRunLimitsForEntity_(
       const MetaResourceStat& stat, const std::string& qos_name, const Qos& qos,
       bool is_user, const ResourceView& allocated_res,
-      absl::Duration time_limit) const;
+      absl::Duration time_limit, uint32_t count) const;
 
   std::expected<void, std::string> CheckPartitionRunLimitsForEntity_(
       const MetaResourceStat& stat, const std::string& account,
       const std::string& partition_id,
       const PartitionResourceLimit* partition_limit,
       const ResourceView& allocated_res, absl::Duration time_limit,
-      const Qos& qos, bool is_user) const;
+      const Qos& qos, bool is_user, uint32_t count) const;
 
   // Schedule-time combined check for a single entity (QoS + Partition).
   std::expected<void, std::string> CheckEntityRunLimits_(
@@ -240,7 +240,8 @@ class AccountMetaContainer final {
       const std::string& qos_name, const Qos& qos,
       const std::string& partition_id,
       const PartitionResourceLimit* partition_limit, bool is_user,
-      const ResourceView& allocated_res, absl::Duration time_limit) const;
+      const ResourceView& allocated_res, absl::Duration time_limit,
+      uint32_t count) const;
 
   // Submit-time aggregated check across all entities.
   // Replaces the old CheckMetaSubmitResourceUsage_.
@@ -253,11 +254,11 @@ class AccountMetaContainer final {
   std::expected<void, std::string> CheckRunLimits_(
       const PdJobInScheduler& job, const User& user,
       const AccountRawMap& account_map, const Qos& qos,
-      const ResourceView& resource);
+      const ResourceView& resource, uint32_t count);
 
   std::expected<void, std::string> CheckMetaResource_(
       const PdJobInScheduler& job, const ResourceView& resource,
-      bool should_malloc);
+      bool should_malloc, uint32_t count);
 
   // Atomically increments both QoS and partition counters for user, every
   // account in the chain, and the global QoS map.
