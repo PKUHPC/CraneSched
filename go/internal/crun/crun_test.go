@@ -876,6 +876,92 @@ func TestCombinedFileWriterRoutineErrorDrainsAndReportsSystemError(t *testing.T)
 	}
 }
 
+func TestWriteStandardStreamErrorPolicy(t *testing.T) {
+	fullDev, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("/dev/full unavailable: %v", err)
+	}
+	defer fullDev.Close()
+
+	for _, tc := range []struct {
+		name           string
+		failOnLocalIO  bool
+		wantStepCancel bool
+		wantErrCode    util.ExitCode
+	}{
+		{
+			name:           "native drain-only does not cancel step or fail result",
+			failOnLocalIO:  false,
+			wantStepCancel: false,
+			wantErrCode:    util.ErrorSuccess,
+		},
+		{
+			name:           "standalone srun cancels step and reports system error",
+			failOnLocalIO:  true,
+			wantStepCancel: true,
+			wantErrCode:    util.ErrorSystem,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stepCtx, stepCancel := context.WithCancel(context.Background())
+			defer stepCancel()
+			writeCtx, writeCancel := context.WithCancel(context.Background())
+
+			ch := make(chan []byte, 1)
+			m := &StateMachineOfCrun{
+				stopStepCtx:  stepCtx,
+				stopStepCb:   stepCancel,
+				stopWriteCtx: writeCtx,
+				stopWriteCb:  writeCancel,
+				exec:         ExecutionSettings{FailOnLocalIOError: tc.failOnLocalIO},
+			}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				m.writeStandardStream(fullDev, "stdout", ch)
+			}()
+
+			// Send well past channel capacity so both policies must keep draining.
+			for i := range 32 {
+				select {
+				case ch <- []byte("chunk\n"):
+				case <-time.After(time.Second):
+					t.Fatalf("deadlocked sending chunk %d", i)
+				}
+			}
+
+			if tc.wantStepCancel {
+				select {
+				case <-stepCtx.Done():
+				case <-time.After(time.Second):
+					t.Fatal("expected step cancellation on write failure")
+				}
+			} else if stepCtx.Err() != nil {
+				t.Fatal("native drain-only unexpectedly cancelled step context")
+			}
+
+			writeCancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("writeStandardStream did not exit after stopWriteCtx cancellation")
+			}
+
+			if tc.wantErrCode == util.ErrorSuccess {
+				if err := m.resultError(); err != nil {
+					t.Fatalf("resultError() = %v, want nil", err)
+				}
+			} else {
+				var craneErr *util.CraneError
+				if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != tc.wantErrCode {
+					t.Fatalf("resultError() = %v, want CraneError(%d)", err, tc.wantErrCode)
+				}
+			}
+		})
+	}
+}
+
 func TestFileReaderRoutineErrorsReportLocalIOErr(t *testing.T) {
 	dir := t.TempDir()
 	for _, tc := range []struct {

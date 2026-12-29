@@ -1155,7 +1155,11 @@ func (m *StateMachineOfCrun) writeStandardStream(dst *os.File, name string, src 
 		select {
 		case msg := <-src:
 			if !writeAndFlush(msg) {
-				m.failLocalOutputWriter(src, nil)
+				if m.exec.FailOnLocalIOError {
+					m.failLocalOutputWriter(src, nil)
+				} else {
+					m.DiscardRoutine(src, name)
+				}
 				return
 			}
 		case <-m.stopWriteCtx.Done():
