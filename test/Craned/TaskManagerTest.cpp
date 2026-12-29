@@ -2227,6 +2227,15 @@ TEST(MpiFailureExitAccountingTest,
       .raw_exit = TaskExitInfo{.is_terminated_by_signal = false, .value = 7},
   };
   EXPECT_EQ(MpiFailureExitCode(natural_nonzero), 7U);
+  // Collateral peer/sibling exits (e.g. secondary PMI2_Init failure exit 25)
+  // must map to synthetic EC_MPI_ERR instead of polluting the originating code.
+  TaskFinalInfo collateral_nonzero{
+      .cause = TaskFinalizeCause::MPI_FAILURE,
+      .raw_exit = TaskExitInfo{.is_terminated_by_signal = false, .value = 25},
+  };
+  EXPECT_EQ(
+      MpiFailureExitCode(collateral_nonzero, /*preserve_natural_exit=*/false),
+      ExitCode::EC_MPI_ERR);
 
   TaskFinalInfo natural_zero{
       .cause = TaskFinalizeCause::MPI_FAILURE,
@@ -2323,6 +2332,65 @@ TEST(MpiFailureExitAccountingTest,
     EXPECT_EQ(perm_step.final_termination_status.max_exit_code,
               ExitCode::EC_SPAWN_FAILED);
   } while (std::next_permutation(order.begin(), order.end()));
+
+  // A collateral sibling exiting 25 (mapped to EC_MPI_ERR via
+  // preserve_natural_exit=false) must never override rank 0's exit 7.
+  TaskFinalInfo rank1_collateral_25{
+      .cause = TaskFinalizeCause::MPI_FAILURE,
+      .raw_exit = TaskExitInfo{.is_terminated_by_signal = false, .value = 25},
+  };
+  for (bool natural_first : {true, false}) {
+    StepInstance step(spec);
+    if (natural_first) {
+      step.RecordTaskResult(StepStatus::Failed,
+                            MpiFailureExitCode(rank0_exit7, true),
+                            "MPI runtime failure", rank0_exit7);
+      step.RecordTaskResult(StepStatus::Failed,
+                            MpiFailureExitCode(rank1_collateral_25, false),
+                            "MPI runtime failure", rank1_collateral_25);
+    } else {
+      step.RecordTaskResult(StepStatus::Failed,
+                            MpiFailureExitCode(rank1_collateral_25, false),
+                            "MPI runtime failure", rank1_collateral_25);
+      step.RecordTaskResult(StepStatus::Failed,
+                            MpiFailureExitCode(rank0_exit7, true),
+                            "MPI runtime failure", rank0_exit7);
+    }
+    EXPECT_EQ(step.final_termination_status.final_status_on_termination,
+              StepStatus::Failed);
+    EXPECT_EQ(step.final_termination_status.max_exit_code, 7U);
+  }
+
+  // Remote MPI termination marks peer steps only when the local runtime has
+  // not already recorded a local failure.
+  struct StubMpiRuntime final : mpi::Runtime {
+    explicit StubMpiRuntime(bool failed) : failed_(failed) {}
+    bool Init(const mpi::Config&, const crane::grpc::StepToD&) override {
+      return true;
+    }
+    std::optional<mpi::LaunchInfo> PrepareTask(uint32_t) override {
+      return mpi::LaunchInfo{};
+    }
+    bool ReceivePeers(
+        const std::vector<std::pair<CranedId, std::string>>&) override {
+      return true;
+    }
+    void TaskExited(uint32_t) override {}
+    bool Failed() const override { return failed_; }
+    bool failed_;
+  };
+  {
+    StepInstance peer_step(spec);
+    peer_step.mpi_runtime = std::make_unique<StubMpiRuntime>(false);
+    peer_step.MarkRemoteMpiTerminationIfNotLocallyFailed();
+    EXPECT_TRUE(peer_step.IsRemoteMpiTermination());
+  }
+  {
+    StepInstance origin_step(spec);
+    origin_step.mpi_runtime = std::make_unique<StubMpiRuntime>(true);
+    origin_step.MarkRemoteMpiTerminationIfNotLocallyFailed();
+    EXPECT_FALSE(origin_step.IsRemoteMpiTermination());
+  }
 }
 
 class StepProcessEnvTest : public ::testing::Test {

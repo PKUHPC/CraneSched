@@ -43,6 +43,7 @@ class Server {
   void BeginTermination();
   void TaskExited(uint32_t rank);
   bool Failed() const;
+  bool ShouldPreserveTaskExitCode(uint32_t rank) const;
   std::string Port() const;
 
  private:

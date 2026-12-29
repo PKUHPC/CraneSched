@@ -63,8 +63,10 @@ struct Server::Impl : crane::grpc::mpi::pmi::Pmi::Service {
     int fd{-1};
     uint32_t rank{};
     std::optional<Protocol> protocol;
+    bool contacted{false};
     bool initialized{false};
     bool finalized{false};
+    bool exited{false};
     bool closing{false};
     std::string input;
     std::string output;
@@ -106,15 +108,19 @@ struct Server::Impl : crane::grpc::mpi::pmi::Pmi::Service {
   std::optional<std::chrono::steady_clock::time_point> m_fence_deadline_;
   std::unique_ptr<grpc::ClientContext> m_outgoing_context_;
   int m_wake_fd_{-1};
+  bool m_any_contacted_{false};
   bool m_terminating_{false};
   bool m_stopping_{false};
   bool m_failed_{false};
+  std::optional<uint32_t> m_faulting_rank_;
   std::function<void()> m_on_failure_;
   std::chrono::seconds m_timeout_;
 
   ~Impl();
   void Wake_() const;
-  void Fail_(std::string_view reason);
+  std::optional<uint32_t> FindUnfinalizedExitedRank_() const;
+  void Fail_(std::string_view reason,
+             std::optional<uint32_t> faulting_rank = std::nullopt);
   uint32_t ProtocolVersion_() const;
   void Reply_(Client& c, const Fields& request, Fields fields, int rc = 0);
   void Attribute_(Client& c, const Fields& request, const Fields& attributes);

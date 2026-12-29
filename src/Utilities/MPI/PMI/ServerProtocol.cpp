@@ -132,8 +132,8 @@ void Server::Impl::Pmi1Get_(Client& c, const pmi1::Fields& request) {
     Reply_(c, request, {{"value", it->second}});
 }
 
-void Server::Impl::Pmi1Abort_(Client&, const pmi1::Fields&) {
-  Fail_("PMI-1 client requested Abort");
+void Server::Impl::Pmi1Abort_(Client& c, const pmi1::Fields&) {
+  Fail_("PMI-1 client requested Abort", c.rank);
 }
 
 void Server::Impl::RequestPmi11_(Client& c, const pmi1::Fields& request) {
@@ -208,8 +208,8 @@ void Server::Impl::Pmi2Initialize_(Client& client, const Fields& request) {
           {"pmiverbose", "FALSE"}});
 }
 
-void Server::Impl::Pmi2Abort_(Client&, const Fields&) {
-  Fail_("client requested Abort");
+void Server::Impl::Pmi2Abort_(Client& c, const Fields&) {
+  Fail_("client requested Abort", c.rank);
 }
 void Server::Impl::Pmi2JobId_(Client& client, const Fields& request) {
   Reply_(client, request, {{"jobid", m_jobid_}});

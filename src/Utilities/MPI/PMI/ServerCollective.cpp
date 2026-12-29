@@ -106,6 +106,11 @@ grpc::Status Server::Impl::Fence(
   }
 
   std::unique_lock lock(m_mutex_);
+  m_any_contacted_ = true;
+  if (const auto early = FindUnfinalizedExitedRank_(); early.has_value()) {
+    Fail_("local rank exited before PMI collective", *early);
+    return {grpc::StatusCode::CANCELLED, "step fence did not complete"};
+  }
   if (m_protocol_ && version != ProtocolVersion_())
     return {grpc::StatusCode::FAILED_PRECONDITION,
             "PMI protocol differs across step nodes"};
@@ -259,6 +264,11 @@ grpc::Status Server::Impl::Ring(
     return {grpc::StatusCode::FAILED_PRECONDITION, "ring requires PMI-2"};
   if (m_failed_ || m_stopping_)
     return {grpc::StatusCode::CANCELLED, "step ring did not complete"};
+  m_any_contacted_ = true;
+  if (const auto early = FindUnfinalizedExitedRank_(); early.has_value()) {
+    Fail_("local rank exited before PMI collective", *early);
+    return {grpc::StatusCode::CANCELLED, "step ring did not complete"};
+  }
   RingValue incoming{request->count(), request->left(), request->right()};
   if (m_ring_.completed == request->epoch()) {
     if (m_ring_.completed_contributions.at(request->craned_id()) != incoming)

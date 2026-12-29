@@ -62,14 +62,19 @@ subtree summaries. Each Fence streams bounded chunks of the current round's
 KVS updates in both directions. Each node publishes the updates after the
 exchange completes and retains the last delta for retries.
 Polling buffers and encoded process mappings are reused across requests.
-Initialization deadlines start on first client contact. A PMI runtime failure
-uses a dedicated termination source and becomes Failed, including failures
-during Starting. Running tasks use KillWait escalation. A prior user
-cancellation remains Cancelled. When a rank exits naturally with a nonzero exit
-code before Finalize, accounting retains that natural nonzero exit code (matching
-`crun`) while still propagating `mpi_failure` to terminate peer nodes; zero exits
-without Finalize, cleanup signals from MPI teardown, and pre-launch MPI failures
-record `EC_MPI_ERR` (331).
+Initialization deadlines start on first client contact. Non-MPI commands run
+under `--mpi=pmi2` that never contact PMI exit normally without triggering a PMI
+failure (matching `--mpi=pmix` and Slurm `srun --mpi=pmi2`). Once any rank
+contacts PMI, an unfinalized exit or disconnect fails the step, using a
+dedicated termination source that becomes Failed (including failures during
+Starting). Running tasks use KillWait escalation. A prior user cancellation
+remains Cancelled. When the originating rank exits naturally with a nonzero exit
+code before Finalize, accounting retains that natural nonzero exit code
+(matching `crun`) while still propagating `mpi_failure` to terminate peer nodes;
+collateral peer/sibling exits (such as secondary `PMI2_Init` errors after a
+remote abort closes `PMI_FD`), zero exits without Finalize, cleanup signals from
+MPI teardown, and pre-launch MPI failures record `EC_MPI_ERR` (331) so they
+cannot override the originating exit code.
 
 Modex requests are indexed by sequence. Response, transport failure, timeout and
 shutdown all remove a pending request before completing it; callbacks run outside

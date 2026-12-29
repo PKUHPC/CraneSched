@@ -580,6 +580,13 @@ bool StepInstance::DeliverMpiEndpoints(
   return runtime->ReceivePeers(peers);
 }
 
+void StepInstance::MarkRemoteMpiTerminationIfNotLocallyFailed() {
+  std::lock_guard lock(m_mpi_runtime_mutex_);
+  if (m_mpi_runtime_closing_ || !mpi_runtime || !mpi_runtime->Failed()) {
+    m_remote_mpi_termination_.store(true, std::memory_order_release);
+  }
+}
+
 void StepInstance::ResetMpiRuntime() {
   std::unique_ptr<mpi::Runtime> runtime;
   {
@@ -1124,8 +1131,9 @@ void StepInstance::InitOomMonitor() {
   }
 }
 
-uint32_t MpiFailureExitCode(const TaskFinalInfo& final_info) {
-  if (final_info.raw_exit.has_value() &&
+uint32_t MpiFailureExitCode(const TaskFinalInfo& final_info,
+                            bool preserve_natural_exit) {
+  if (preserve_natural_exit && final_info.raw_exit.has_value() &&
       !final_info.raw_exit->is_terminated_by_signal &&
       final_info.raw_exit->value != 0) {
     return static_cast<uint32_t>(final_info.raw_exit->value);
@@ -4282,14 +4290,21 @@ std::future<CraneErrCode> TaskManager::SetStepSuspendedAsync(
       context);
 }
 
-void TaskManager::TerminateStepAsync(TaskFinalizeCause cause) {
-  std::lock_guard<std::mutex> lk(m_control_.mtx);
-  if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load()) return;
-  if (!m_step_.IsDaemon()) {
-    m_control_.termination_requested.store(true, std::memory_order_release);
-    if (UsesKillWait_(cause) && !m_control_.first_graceful_cause.has_value()) {
-      m_control_.first_graceful_cause = cause;
+void TaskManager::TerminateStepAsync(TaskFinalizeCause cause,
+                                     bool remote_mpi_termination) {
+  {
+    std::lock_guard<std::mutex> lk(m_control_.mtx);
+    if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load()) return;
+    if (!m_step_.IsDaemon()) {
+      m_control_.termination_requested.store(true, std::memory_order_release);
+      if (UsesKillWait_(cause) &&
+          !m_control_.first_graceful_cause.has_value()) {
+        m_control_.first_graceful_cause = cause;
+      }
     }
+  }
+  if (remote_mpi_termination) {
+    m_step_.MarkRemoteMpiTerminationIfNotLocallyFailed();
   }
   m_step_terminate_queue_.enqueue(StepTerminateQueueElem{
       .cause = cause,
@@ -4676,6 +4691,11 @@ void TaskManager::EvCleanFinalizingTaskQueueCb_() {
       return raw_exit.value;
     };
 
+    const bool preserve_mpi_exit =
+        !m_step_.IsRemoteMpiTermination() &&
+        (!m_step_.mpi_runtime ||
+         m_step_.mpi_runtime->ShouldPreserveTaskExitCode(task_id));
+
     switch (fi->cause) {
     case TaskFinalizeCause::TASK_PREPARE_FAILED:
     case TaskFinalizeCause::STEP_PREPARE_FAILED:
@@ -4700,7 +4720,7 @@ void TaskManager::EvCleanFinalizingTaskQueueCb_() {
       continue;
     case TaskFinalizeCause::MPI_FAILURE:
       ResolveFinishedTask_(task_id, crane::grpc::JobStatus::Failed,
-                           MpiFailureExitCode(*fi),
+                           MpiFailureExitCode(*fi, preserve_mpi_exit),
                            fi->reason.value_or("MPI runtime failure"));
       continue;
     case TaskFinalizeCause::CANCELLED_BY_USER: {
@@ -4743,6 +4763,17 @@ void TaskManager::EvCleanFinalizingTaskQueueCb_() {
                            ExitCode::EC_REACHED_DEADLINE, fi->reason);
       continue;
     case TaskFinalizeCause::NORMAL:
+      // Collateral peer/sibling tasks can exit nonzero (e.g. PMI2_Init failing
+      // after its socket was closed by peer abort) before TerminateStepAsync
+      // rewrites fi->cause. Map them to synthetic EC_MPI_ERR so they cannot
+      // pollute the originating rank's exit code.
+      if (!preserve_mpi_exit &&
+          (m_step_.IsRemoteMpiTermination() ||
+           (m_step_.mpi_runtime && m_step_.mpi_runtime->Failed()))) {
+        ResolveFinishedTask_(task_id, crane::grpc::JobStatus::Failed,
+                             ExitCode::EC_MPI_ERR, "MPI runtime failure");
+        continue;
+      }
       break;
     }
 
