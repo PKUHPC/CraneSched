@@ -560,15 +560,21 @@ func TestStartOutputForwardingSharedLocalFile(t *testing.T) {
 }
 
 func TestMainCrunPreservesNativeValidationOrder(t *testing.T) {
-	oldTime, oldNodes := FlagTime, FlagNodes
+	oldTime, oldNodes, oldPty, oldX11, oldMpi := FlagTime, FlagNodes, FlagPty, FlagX11, FlagMpi
 	t.Cleanup(func() {
 		FlagTime = oldTime
 		FlagNodes = oldNodes
+		FlagPty = oldPty
+		FlagX11 = oldX11
+		FlagMpi = oldMpi
 	})
 
 	cmd := &cobra.Command{}
 	cmd.Flags().StringVar(&FlagTime, "time", "", "")
 	cmd.Flags().Uint32VarP(&FlagNodes, NodesOptionStr, "N", 0, "")
+	cmd.Flags().BoolVar(&FlagPty, "pty", false, "")
+	cmd.Flags().BoolVar(&FlagX11, "x11", false, "")
+	cmd.Flags().StringVar(&FlagMpi, "mpi", "", "")
 	if err := cmd.ParseFlags([]string{"--time=bad"}); err != nil {
 		t.Fatal(err)
 	}
@@ -601,6 +607,45 @@ func TestMainCrunPreservesNativeValidationOrder(t *testing.T) {
 	nodeErr, ok := errors.AsType[*util.CraneError](err)
 	if !ok || nodeErr.Code != util.ErrorCmdArg || !strings.Contains(nodeErr.Message, "--nodes must be > 0") {
 		t.Fatalf("MainCrun(-N0 --time=bad) = %v, want --nodes must be > 0", err)
+	}
+
+	// Native PTY and X11 runtime checks (exit 6) run before --mpi validation (exit 2).
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origStdin := os.Stdin
+	os.Stdin = devNull
+	t.Cleanup(func() {
+		os.Stdin = origStdin
+		_ = devNull.Close()
+	})
+	FlagTime, FlagNodes, FlagPty, FlagX11, FlagMpi = "", 0, false, false, ""
+	ptyCmd := &cobra.Command{}
+	ptyCmd.Flags().BoolVar(&FlagPty, "pty", false, "")
+	ptyCmd.Flags().StringVar(&FlagMpi, "mpi", "", "")
+	if err := ptyCmd.ParseFlags([]string{"--pty", "--mpi=bogus"}); err != nil {
+		t.Fatal(err)
+	}
+	err = MainCrun(ptyCmd, []string{"true"})
+	if ce, ok := errors.AsType[*util.CraneError](err); !ok || ce.Code != util.ErrorSystem || !strings.Contains(ce.Message, "terminal size") {
+		t.Fatalf("MainCrun(--pty --mpi=bogus on /dev/null) = %v, want ErrorSystem (terminal size)", err)
+	}
+
+	t.Setenv("DISPLAY", "")
+	if err := os.Unsetenv("DISPLAY"); err != nil {
+		t.Fatal(err)
+	}
+	FlagPty, FlagX11, FlagMpi = false, false, ""
+	x11Cmd := &cobra.Command{}
+	x11Cmd.Flags().BoolVar(&FlagX11, "x11", false, "")
+	x11Cmd.Flags().StringVar(&FlagMpi, "mpi", "", "")
+	if err := x11Cmd.ParseFlags([]string{"--x11", "--mpi=bogus"}); err != nil {
+		t.Fatal(err)
+	}
+	err = MainCrun(x11Cmd, []string{"true"})
+	if ce, ok := errors.AsType[*util.CraneError](err); !ok || ce.Code != util.ErrorSystem || !strings.Contains(ce.Message, "DISPLAY") {
+		t.Fatalf("MainCrun(--x11 --mpi=bogus without DISPLAY) = %v, want ErrorSystem (DISPLAY)", err)
 	}
 }
 

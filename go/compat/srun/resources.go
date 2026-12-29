@@ -540,7 +540,7 @@ func finalizeSrunNodes(
 					effTpn, effNtasks, maxNodes,
 				))
 				opts.NtasksPerNode = 0
-				opts.NtasksPerNodeSet = false
+				opts.NtasksPerNodeSet = true
 				effTpn = 0
 			}
 		}

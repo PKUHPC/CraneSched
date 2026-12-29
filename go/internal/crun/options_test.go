@@ -130,6 +130,9 @@ func TestBuildSubmissionJobOptions(t *testing.T) {
 	}, []string{"true"}); err == nil {
 		t.Fatal("ValidateOptions(--pty -o out.log) = nil, want incompatibility error")
 	}
+	if err := ValidateOptions(RunOptions{Mpi: "bogus"}, []string{"true"}); err == nil {
+		t.Fatal("ValidateOptions(--mpi=bogus) = nil, want unsupported MPI error")
+	}
 
 	// Native buildSubmission keeps terminal-size check ahead of --pty/-o conflict
 	// when stdin is not a terminal (matching original crun exit-6 order).
@@ -205,6 +208,21 @@ func TestBuildSubmissionStepIsolationAndRejections(t *testing.T) {
 	}
 	if disabledSub.step == nil || disabledSub.step.ExternalLauncher {
 		t.Errorf("explicit ExternalLauncher=false did not override inherited env: %+v", disabledSub.step)
+	}
+
+	// Standalone adapter setting NtasksPerNodeSet=true with NtasksPerNode=0 clears inherited CRANE_NTASKS_PER_NODE.
+	t.Setenv("CRANE_NTASKS_PER_NODE", "2")
+	inheritedTpnSub, err := buildSubmission(RunOptions{JobID: &sameID}, []string{"hostname"})
+	if err != nil || inheritedTpnSub.step == nil || inheritedTpnSub.step.NtasksPerNode != 2 {
+		t.Fatalf("same-job inherited CRANE_NTASKS_PER_NODE=2: sub=%+v err=%v", inheritedTpnSub, err)
+	}
+	clearedTpnSub, err := buildSubmission(RunOptions{
+		JobID:            &sameID,
+		NtasksPerNode:    0,
+		NtasksPerNodeSet: true,
+	}, []string{"hostname"})
+	if err != nil || clearedTpnSub.step == nil || clearedTpnSub.step.NtasksPerNode != 0 {
+		t.Fatalf("same-job cleared NtasksPerNode: sub=%+v err=%v", clearedTpnSub, err)
 	}
 
 	// Targeting another job ID must not inherit job 10's CRANE_* env vars or SLURM_EXTERNAL_LAUNCHER.

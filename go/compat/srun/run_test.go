@@ -27,10 +27,12 @@ import (
 )
 
 type srunStreamScenario struct {
-	stdout            string
-	stopOnInputMarker string
-	taskExits         []*protos.StreamCrunReply_TaskExitStatusReply
-	completionStatus  *protos.JobStatus
+	stdout                string
+	stdoutFrames          []string
+	stopOnInputMarker     string
+	cancelOnCompletionReq bool
+	taskExits             []*protos.StreamCrunReply_TaskExitStatusReply
+	completionStatus      *protos.JobStatus
 }
 
 type srunCaptureServer struct {
@@ -117,6 +119,11 @@ func (s *srunCaptureServer) CrunStream(stream protos.CraneForeD_CrunStreamServer
 			return err
 		}
 		if inReq.Type == protos.StreamCrunRequest_STEP_COMPLETION_REQUEST {
+			if sc.cancelOnCompletionReq {
+				if err := stream.Send(&protos.StreamCrunReply{Type: protos.StreamCrunReply_STEP_CANCEL_REQUEST}); err != nil {
+					return err
+				}
+			}
 			break
 		}
 		if inReq.Type == protos.StreamCrunRequest_TASK_IO_FORWARD {
@@ -133,6 +140,16 @@ func (s *srunCaptureServer) CrunStream(stream protos.CraneForeD_CrunStreamServer
 			Payload: &protos.StreamCrunReply_PayloadTaskIoForwardReply{
 				PayloadTaskIoForwardReply: &protos.StreamCrunReply_TaskIOForwardReply{
 					Msg: []byte(sc.stdout),
+				},
+			},
+		})
+	}
+	for _, frame := range sc.stdoutFrames {
+		finishReplies = append(finishReplies, &protos.StreamCrunReply{
+			Type: protos.StreamCrunReply_TASK_IO_FORWARD,
+			Payload: &protos.StreamCrunReply_PayloadTaskIoForwardReply{
+				PayloadTaskIoForwardReply: &protos.StreamCrunReply_TaskIOForwardReply{
+					Msg: []byte(frame),
 				},
 			},
 		})
@@ -211,7 +228,7 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runSrunSubprocess := func(t *testing.T, extraEnv []string, srunArgs ...string) (*protos.StreamCrunRequest, string, string, int) {
+	runSrunSubprocessWithStdout := func(t *testing.T, stdoutOverride io.Writer, extraEnv []string, srunArgs ...string) (*protos.StreamCrunRequest, string, string, int) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -234,7 +251,12 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		}
 		cmd.Env = append(cmd.Env, extraEnv...)
 		var stdout, stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if stdoutOverride != nil {
+			cmd.Stdout = stdoutOverride
+		} else {
+			cmd.Stdout = &stdout
+		}
+		cmd.Stderr = &stderr
 		err := cmd.Run()
 		code := 0
 		if err != nil {
@@ -250,6 +272,10 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		default:
 		}
 		return req, stdout.String(), stderr.String(), code
+	}
+	runSrunSubprocess := func(t *testing.T, extraEnv []string, srunArgs ...string) (*protos.StreamCrunRequest, string, string, int) {
+		t.Helper()
+		return runSrunSubprocessWithStdout(t, nil, extraEnv, srunArgs...)
 	}
 
 	t.Run("standalone job with mixed supported, partial, and unsupported options", func(t *testing.T) {
@@ -473,6 +499,32 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		if got := ntasksReq.GetPayloadStepReq().GetStep().GetNtasks(); got != 4 {
 			t.Errorf("SLURM_NPROCS=2 SLURM_NTASKS=4 wire Ntasks = %d, want 4", got)
 		}
+
+		// Discarded incoherent --ntasks-per-node clears inherited parent CRANE_NTASKS_PER_NODE on the wire,
+		// while an unoverridden step continues to inherit it.
+		clearReq, clearOut, clearErr, clearCode := runSrunSubprocess(t,
+			[]string{"CRANE_JOB_ID=10", "CRANE_NTASKS_PER_NODE=2"},
+			"-N", "2", "-n", "4", "--ntasks-per-node=1", "true",
+		)
+		if clearCode != 1 || clearOut != "" || clearReq == nil || clearReq.Type != protos.StreamCrunRequest_STEP_REQUEST {
+			t.Fatalf("cleared tpn wire check failed: code=%d stdout=%q req=%v stderr=%q", clearCode, clearOut, clearReq, clearErr)
+		}
+		if got := clearReq.GetPayloadStepReq().GetStep().GetNtasksPerNode(); got != 0 {
+			t.Errorf("discarded --ntasks-per-node wire NtasksPerNode = %d, want 0 (cleared inherited 2)", got)
+		}
+		if !strings.Contains(clearErr, "ignoring --ntasks-per-node") {
+			t.Errorf("discarded --ntasks-per-node missing warning in stderr: %q", clearErr)
+		}
+		keepReq, keepOut, keepErr, keepCode := runSrunSubprocess(t,
+			[]string{"CRANE_JOB_ID=10", "CRANE_NTASKS_PER_NODE=2"},
+			"-N", "2", "-n", "4", "true",
+		)
+		if keepCode != 1 || keepOut != "" || keepReq == nil || keepReq.Type != protos.StreamCrunRequest_STEP_REQUEST {
+			t.Fatalf("inherited tpn control failed: code=%d stdout=%q req=%v stderr=%q", keepCode, keepOut, keepReq, keepErr)
+		}
+		if got := keepReq.GetPayloadStepReq().GetStep().GetNtasksPerNode(); got != 2 {
+			t.Errorf("inherited CRANE_NTASKS_PER_NODE=2 wire NtasksPerNode = %d, want 2", got)
+		}
 	})
 
 	t.Run("successful stream keeps stdout pure and propagates aggregated task and OOM exit status", func(t *testing.T) {
@@ -491,6 +543,37 @@ func TestSrunEndToEndSubmission(t *testing.T) {
 		_, ioOut, ioErr, ioCode := runSrunSubprocess(t, []string{"SLURM_EXIT_ERROR=7"}, "-o", unwritableDir, "true")
 		if ioCode != 7 || ioOut != "" || !strings.Contains(ioErr, "Failed to open file") {
 			t.Fatalf("unwritable -o dir with SLURM_EXIT_ERROR=7: code=%d stdout=%q stderr=%q", ioCode, ioOut, ioErr)
+		}
+
+		// Crossed STEP_CANCEL_REQUEST while waiting for completion ACK must not log.Fatalf;
+		// standalone srun drains to ACK and preserves SLURM_EXIT_ERROR.
+		capture.setScenario(&srunStreamScenario{cancelOnCompletionReq: true})
+		_, xOut, xErr, xCode := runSrunSubprocess(t, []string{"SLURM_EXIT_ERROR=7"}, "-i", "none", "-o", unwritableDir, "true")
+		if xCode != 7 || xOut != "" || !strings.Contains(xErr, "Failed to open file") || strings.Contains(xErr, "JOB_CANCEL_REQUEST in WaitAck") {
+			t.Fatalf("crossed STEP_CANCEL_REQUEST in WaitAck: code=%d stdout=%q stderr=%q", xCode, xOut, xErr)
+		}
+
+		// Failed stdout sink (/dev/full) reports to stderr, drains past channel capacity without
+		// deadlocking, and maps to SLURM_EXIT_ERROR even when the server ACKs normally.
+		if fullDev, err := os.OpenFile("/dev/full", os.O_WRONLY, 0); err == nil {
+			defer fullDev.Close()
+			manyFrames := make([]string, 65)
+			for i := range manyFrames {
+				manyFrames[i] = "PAYLOAD\n"
+			}
+			for _, tc := range []struct {
+				name string
+				sc   *srunStreamScenario
+			}{
+				{"single frame", &srunStreamScenario{stdout: "PAYLOAD\n"}},
+				{"over channel capacity (65 frames)", &srunStreamScenario{stdoutFrames: manyFrames}},
+			} {
+				capture.setScenario(tc.sc)
+				req, _, fullErr, fullCode := runSrunSubprocessWithStdout(t, fullDev, []string{"SLURM_EXIT_ERROR=7"}, "true")
+				if fullCode != 7 || req == nil || !strings.Contains(fullErr, "Failed to") {
+					t.Fatalf("/dev/full stdout (%s): code=%d req=%v stderr=%q, want exit 7 and stderr diagnostic", tc.name, fullCode, req, fullErr)
+				}
+			}
 		}
 
 		// Local input open/read failures (missing file and directory) map to SLURM_EXIT_ERROR even when task ACK is 0.

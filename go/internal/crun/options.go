@@ -211,7 +211,17 @@ func ValidateOptions(opts RunOptions, args []string) error {
 	if _, err := buildSubmissionProto(opts, args, prep); err != nil {
 		return err
 	}
+	if err := validateMpiType(opts.Mpi); err != nil {
+		return err
+	}
 	return validatePtyIOConflict(opts)
+}
+
+func validateMpiType(mpi string) error {
+	if mpi != "" && mpi != MpiTypePmix && mpi != MpiTypePmi2 {
+		return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: unsupported MPI type %s.", mpi))
+	}
+	return nil
 }
 
 func validatePtyIOConflict(opts RunOptions) error {
@@ -227,6 +237,9 @@ func buildSubmissionWithPrepared(opts RunOptions, args []string, prep *preparedS
 		return nil, err
 	}
 	if err := attachInteractiveRuntime(sub, opts); err != nil {
+		return nil, err
+	}
+	if err := validateMpiType(opts.Mpi); err != nil {
 		return nil, err
 	}
 	if err := validatePtyIOConflict(opts); err != nil {
@@ -357,9 +370,8 @@ func buildSubmissionProto(opts RunOptions, args []string, prep *preparedSubmissi
 			step.NodeNum = opts.NodesMin
 		}
 		if opts.NtasksPerNodeSet {
-			if opts.NtasksPerNode == 0 {
-				return nil, util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --ntasks-per-node must be > 0")
-			}
+			// Callers that already validated CLI input may pass NtasksPerNodeSet=true
+			// with NtasksPerNode=0 in step mode to clear an inherited parent cap.
 			step.NtasksPerNode = opts.NtasksPerNode
 		}
 		if opts.NtasksSet {
@@ -575,10 +587,6 @@ func buildSubmissionProto(opts RunOptions, args []string, prep *preparedSubmissi
 		iaMeta = step.GetInteractiveMeta()
 	}
 	iaMeta.Pty = opts.Pty
-
-	if opts.Mpi != "" && opts.Mpi != MpiTypePmix && opts.Mpi != MpiTypePmi2 {
-		return nil, util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: unsupported MPI type %s.", opts.Mpi))
-	}
 	iaMeta.Mpi = opts.Mpi
 	iaMeta.InteractiveType = protos.InteractiveJobType_Crun
 

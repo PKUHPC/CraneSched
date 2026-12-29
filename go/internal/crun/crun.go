@@ -1015,6 +1015,10 @@ func (m *StateMachineOfCrun) StateWaitAck() {
 		return // Still in WaitAck state
 
 	case protos.StreamCrunReply_STEP_CANCEL_REQUEST:
+		if m.exec.FailOnLocalIOError || m.exec.SlurmExitAggregation {
+			log.Warningf("Received STEP_CANCEL_REQUEST in WaitAck state, ignoring.")
+			return
+		}
 		log.Fatalf("Received JOB_CANCEL_REQUEST in WaitAck state, ignored.")
 		return
 
@@ -1132,31 +1136,42 @@ loop:
 	log.Tracef("Signal processing goroutine exit.")
 }
 
-func (m *StateMachineOfCrun) StdoutWriterRoutine() {
-	log.Trace("Starting StdoutWriterRoutine")
-	writer := bufio.NewWriter(os.Stdout)
+func (m *StateMachineOfCrun) writeStandardStream(dst *os.File, name string, src <-chan []byte) {
+	log.Tracef("Starting %s writer routine", name)
+	writer := bufio.NewWriter(dst)
+	writeAndFlush := func(msg []byte) bool {
+		if _, err := writer.Write(msg); err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to write to %s: %v\n", name, err)
+			return false
+		}
+		if err := writer.Flush(); err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to flush to %s: %v\n", name, err)
+			return false
+		}
+		return true
+	}
 
-writing:
 	for {
 		select {
-		case msg := <-m.chanOutputFromRemote:
-			if _, err := writer.Write(msg); err != nil {
-				fmt.Printf("Failed to write to fd: %v\n", err)
-				break writing
+		case msg := <-src:
+			if !writeAndFlush(msg) {
+				m.failLocalOutputWriter(src, nil)
+				return
 			}
-			if err := writer.Flush(); err != nil {
-				fmt.Printf("Failed to flush to fd: %v\n", err)
-				break writing
-			}
-
 		case <-m.stopWriteCtx.Done():
 			// Drain remaining messages before exiting
 			for {
 				select {
-				case msg := <-m.chanOutputFromRemote:
-					writer.Write(msg)
+				case msg := <-src:
+					if !writeAndFlush(msg) {
+						m.localIOErr.Store(true)
+						return
+					}
 				default:
-					writer.Flush()
+					if err := writer.Flush(); err != nil {
+						fmt.Fprintf(os.Stderr, "Failed to flush to %s: %v\n", name, err)
+						m.localIOErr.Store(true)
+					}
 					return
 				}
 			}
@@ -1164,35 +1179,12 @@ writing:
 	}
 }
 
-func (m *StateMachineOfCrun) StderrWriterRoutine() {
-	log.Trace("Starting StderrWriterRoutine")
-	writer := bufio.NewWriter(os.Stderr)
+func (m *StateMachineOfCrun) StdoutWriterRoutine() {
+	m.writeStandardStream(os.Stdout, "stdout", m.chanOutputFromRemote)
+}
 
-writing:
-	for {
-		select {
-		case msg := <-m.chanErrOutputFromRemote:
-			if _, err := writer.Write(msg); err != nil {
-				fmt.Fprintf(os.Stderr, "Failed to write to stderr: %v\n", err)
-				break writing
-			}
-			if err := writer.Flush(); err != nil {
-				fmt.Fprintf(os.Stderr, "Failed to flush to stderr: %v\n", err)
-				break writing
-			}
-		case <-m.stopWriteCtx.Done():
-			// Drain remaining messages before exiting
-			for {
-				select {
-				case msg := <-m.chanErrOutputFromRemote:
-					writer.Write(msg)
-				default:
-					writer.Flush()
-					return
-				}
-			}
-		}
-	}
+func (m *StateMachineOfCrun) StderrWriterRoutine() {
+	m.writeStandardStream(os.Stderr, "stderr", m.chanErrOutputFromRemote)
 }
 
 func (m *StateMachineOfCrun) DiscardRoutine(src <-chan []byte, name string) {
