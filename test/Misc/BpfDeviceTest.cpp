@@ -90,6 +90,7 @@ class AllocatorCgroup : public Craned::Common::CgroupInterface {
   bool SetMemorySwLimitBytes(uint64_t) override { return true; }
   bool SetMemorySoftLimitBytes(uint64_t) override { return true; }
   bool SetBlockioWeight(uint64_t) override { return true; }
+  bool SetPidsMax(uint64_t) override { return true; }
   bool KillAllProcesses(int) override { return true; }
   bool Empty() override { return true; }
   bool SetDeviceAccess(const std::unordered_set<SlotId>& slots, bool read,

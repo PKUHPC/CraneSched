@@ -123,9 +123,9 @@ TEST(CgroupV2FsBackendTest, CreateOrOpenMergesControllerEnableAndUsesCache) {
       backend.CreateOrOpen("crane/job_1", CG_V2_REQUIRED_CONTROLLERS, false);
   ASSERT_TRUE(result.has_value());
   EXPECT_TRUE(std::filesystem::exists(fs.Root() / "crane/job_1"));
-  EXPECT_EQ("+cpu +memory +io +cpuset",
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
             ReadText(fs.Root() / "cgroup.subtree_control"));
-  EXPECT_EQ("+cpu +memory +io +cpuset",
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
             ReadText(fs.Root() / "crane/cgroup.subtree_control"));
 
   std::filesystem::remove(fs.Root() / "crane/cgroup.subtree_control");
@@ -159,7 +159,7 @@ TEST(CgroupV2FsBackendTest, InodeChangeInvalidatesControllerCache) {
   EXPECT_TRUE(
       backend.CreateOrOpen("crane/job_2", CG_V2_REQUIRED_CONTROLLERS, false)
           .has_value());
-  EXPECT_EQ("+cpu +memory +io +cpuset",
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
             ReadText(fs.Root() / "crane/cgroup.subtree_control"));
 }
 
@@ -297,6 +297,76 @@ TEST(CgroupManagerHelperTest,
     auto parsed = CgroupManager::ParseIdsFromProcCgroupLine(non_crane);
     EXPECT_FALSE(std::get<0>(parsed).has_value()) << non_crane;
   }
+}
+
+TEST(CgroupV2FsBackendTest, ProbeEnablesPidsAndWritesPidsMax) {
+  FakeCgroupFs fs;
+  fs.PrepareNode(fs.Root() / "crane");
+
+  CgroupV2FsBackend backend(CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
+  ASSERT_TRUE(backend.Probe(CG_V2_REQUIRED_CONTROLLERS));
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
+            ReadText(fs.Root() / "cgroup.subtree_control"));
+
+  auto result =
+      backend.CreateOrOpen("crane/job_9", CG_V2_REQUIRED_CONTROLLERS, false);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ("+cpu +memory +io +cpuset +pids",
+            ReadText(fs.Root() / "crane/cgroup.subtree_control"));
+
+  WriteText(fs.Root() / "crane/job_9/pids.max", "max\n");
+  ASSERT_TRUE(backend.WriteControllerFile("crane/job_9",
+                                          ControllerFile::PIDS_MAX_V2, "1024"));
+  EXPECT_EQ("1024", ReadText(fs.Root() / "crane/job_9/pids.max"));
+}
+
+TEST(CgroupV2FsBackendTest, ProbeFailsWhenPidsUnavailable) {
+  using Craned::Common::ControllerFlags;
+  using Craned::Common::CgConstant::Controller;
+  {
+    FakeCgroupFs fs;
+    WriteText(fs.Root() / "cgroup.controllers", "cpu memory io cpuset\n");
+
+    CgroupV2FsBackend backend(CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
+    EXPECT_FALSE(backend.Probe(CG_V2_REQUIRED_CONTROLLERS));
+    EXPECT_EQ("", ReadText(fs.Root() / "cgroup.subtree_control"));
+  }
+  {
+    FakeCgroupFs fs;
+    const auto without_pids = CG_V2_REQUIRED_CONTROLLERS &
+                              ~ControllerFlags{Controller::PIDS_CONTROLLER_V2};
+
+    CgroupV2FsBackend backend(CgroupV2CleanupMode::SYNC_RMDIR, fs.Root());
+    EXPECT_FALSE(backend.Probe(without_pids));
+    EXPECT_EQ("", ReadText(fs.Root() / "cgroup.subtree_control"));
+  }
+}
+
+TEST(CgroupPidsMaxTest, ComputesScaledClampedAndDisabledLimits) {
+  using Craned::Common::ComputeCgroupPidsMax;
+
+  // Default per-CPU scaling (1024) with internal floor (kCgMinPidsMax = 512).
+  EXPECT_EQ(ComputeCgroupPidsMax(0.02, 1024), 512U);
+  EXPECT_EQ(ComputeCgroupPidsMax(0.5, 1024), 512U);
+  EXPECT_EQ(ComputeCgroupPidsMax(1.0, 1024), 1024U);
+  EXPECT_EQ(ComputeCgroupPidsMax(1.5, 1024), 1536U);
+  EXPECT_EQ(ComputeCgroupPidsMax(2.0, 1024), 2048U);
+  EXPECT_EQ(ComputeCgroupPidsMax(0.0, 1024), 512U);
+  EXPECT_EQ(ComputeCgroupPidsMax(-1.0, 1024), 512U);
+
+  // Custom per-CPU values above and below the internal floor.
+  EXPECT_EQ(ComputeCgroupPidsMax(1.0, 600), 600U);
+  EXPECT_EQ(ComputeCgroupPidsMax(2.0, 600), 1200U);
+  EXPECT_EQ(ComputeCgroupPidsMax(1.0, 100), 512U);
+
+  // 0 disables pids.max limiting (unconstrained).
+  EXPECT_FALSE(ComputeCgroupPidsMax(1.0, 0).has_value());
+  EXPECT_FALSE(ComputeCgroupPidsMax(64.0, 0).has_value());
+
+  // Large scaled values clamp directly to Linux 64-bit PID_MAX_LIMIT (2^22).
+  EXPECT_EQ(ComputeCgroupPidsMax(64.0, 100000), 4194304U);
+  EXPECT_EQ(ComputeCgroupPidsMax(1e300, std::numeric_limits<uint64_t>::max()),
+            4194304U);
 }
 
 }  // namespace

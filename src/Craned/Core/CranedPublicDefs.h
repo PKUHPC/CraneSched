@@ -98,6 +98,7 @@ struct Config {
     uint32_t SupervisorCompletionTimeoutSec{30};
     bool CgroupV2FastPath{true};
     std::string CgroupV2CleanupMode{"sync_rmdir"};
+    uint64_t PidsMaxPerCpu{1024};
   };
   CranedConfig CranedConf;
   struct CranedListenConf {

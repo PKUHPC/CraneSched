@@ -74,6 +74,33 @@ TEST_F(CranedCompletionConfigTest, RejectsInvalidKillWaitWithFieldName) {
   }
 }
 
+TEST_F(CranedCompletionConfigTest, PidsMaxPerCpuDefaultsAndAcceptsValidValues) {
+  ParseCranedConfig(YAML::Load("{}"));
+  EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, 1024U);
+
+  for (uint64_t value : {0U, 600U, 2048U, 4194304U}) {
+    ParseCranedConfig(
+        YAML::Load("Craned: {PidsMaxPerCpu: " + std::to_string(value) + "}"));
+    EXPECT_EQ(g_config.CranedConf.PidsMaxPerCpu, value);
+  }
+}
+
+TEST_F(CranedCompletionConfigTest, RejectsInvalidPidsMaxPerCpuWithFieldName) {
+  for (const char* value :
+       {"-1", "1.5", "invalid", "[1]", "null", "\"\"", "{a: 1}"}) {
+    SCOPED_TRACE(value);
+    EXPECT_EXIT(
+        {
+          spdlog::set_default_logger(
+              spdlog::stderr_color_mt("pids-limit-test"));
+          ParseCranedConfig(YAML::Load(std::string("Craned: {PidsMaxPerCpu: ") +
+                                       value + "}"));
+        },
+        ::testing::ExitedWithCode(1),
+        "Craned[.]PidsMaxPerCpu must be a non-negative integer");
+  }
+}
+
 TEST(CranedStartupTest,
      RelativeLogPathSurvivesDirectorySetupAndWorkingDirectoryChange) {
   std::string pattern = "/tmp/crane-log-startup-XXXXXX";

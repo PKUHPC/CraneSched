@@ -275,6 +275,17 @@ Supervisor before sending `SIGKILL`. Use a positive integer in seconds (default
 result is missing. With `RunInJob`, allow enough time for the Job Epilog.
 Restart Craned after changing this setting.
 
+`Craned.PidsMaxPerCpu` configures the job-level cgroup `pids.max` limit on a
+compute node (non-negative integer, default `1024`). Compute nodes must have the
+Linux cgroup `pids` controller enabled alongside the other standard controllers
+(`cpu`, `memory`, `io`/`blkio`, `cpuset`). When non-zero, Craned writes
+`clamp(ceil(allocated_cpus * PidsMaxPerCpu), 512, 4194304)` to the job cgroup's
+`pids.max` (the internal floor of `512` preserves headroom for `csupervisor` and
+step processes, and failing to write `pids.max` fails job cgroup setup). Set to
+`0` to skip writing `pids.max` and leave it unconstrained (`max`). Restart
+Craned after changing this setting; existing running jobs keep the `pids.max`
+applied when their job cgroup was created.
+
 ## Advanced Options
 
 ### TLS Encryption

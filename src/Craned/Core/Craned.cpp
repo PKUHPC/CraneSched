@@ -333,6 +333,14 @@ void ParseCranedConfig(const YAML::Node& config) {
         YamlValueOr<bool>(craned_config["CgroupV2FastPath"], true);
     conf.CgroupV2CleanupMode = YamlValueOr<std::string>(
         craned_config["CgroupV2CleanupMode"], "sync_rmdir");
+    if (const auto pids_per_cpu = craned_config["PidsMaxPerCpu"]) {
+      const auto value = pids_per_cpu.as<int64_t>(-1);
+      if (value < 0) {
+        CRANE_ERROR("Craned.PidsMaxPerCpu must be a non-negative integer.");
+        std::exit(1);
+      }
+      conf.PidsMaxPerCpu = static_cast<uint64_t>(value);
+    }
   }
   g_config.CranedConf = std::move(conf);
 }
@@ -1631,6 +1639,7 @@ void GlobalVariableInit() {
       g_config.CranedConf.CgroupV2FastPath);
   CgroupManager::ConfigureCgroupV2CleanupMode(
       g_config.CranedConf.CgroupV2CleanupMode);
+  CgroupManager::ConfigurePidsMaxPerCpu(g_config.CranedConf.PidsMaxPerCpu);
   CgroupManager::Init(StrToLogLevel(g_config.CranedDebugLevel).value());
   CgroupManager::ConfigureCgroupOpConcurrency(
       g_config.CranedConf.CgroupOpConcurrency);

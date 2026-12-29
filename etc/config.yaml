@@ -125,6 +125,8 @@ Craned:
   CgroupV2FastPath: true
   # sync_rmdir or async_rmdir. async_rmdir lets a background janitor remove dirs.
   CgroupV2CleanupMode: sync_rmdir
+  # Job cgroup pids.max per allocated CPU (0 = unlimited; internal floor 512).
+  PidsMaxPerCpu: 1024
 
 # Scheduling settings
 # Current implemented scheduling algorithms are:
