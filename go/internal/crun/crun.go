@@ -1649,6 +1649,19 @@ func parseCpuBinding(value string) (*protos.CpuBinding, error) {
 	return binding, nil
 }
 
+func gresRequestFromCommand(cmd *cobra.Command) (*protos.GresMap, error) {
+	var gresValue, gpuValue *string
+	if cmd.Flags().Changed("gres") {
+		value, _ := cmd.Flags().GetString("gres")
+		gresValue = &value
+	}
+	if cmd.Flags().Changed("gpus-per-node") {
+		value, _ := cmd.Flags().GetString("gpus-per-node")
+		gpuValue = &value
+	}
+	return util.BuildGresRequest(gresValue, gpuValue)
+}
+
 func MainCrun(cmd *cobra.Command, args []string) error {
 	util.InitDiagLogger(FlagDebugLevel)
 
@@ -1856,20 +1869,14 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 			step.MemPerCpu = &memInBytePerCpu
 		}
 	}
-	setGresGpusFlag := false
-	if FlagGres != "" {
-		gresMap, err := util.ParseGres(FlagGres)
-		if err != nil {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --gres value '%s'.", FlagGres))
-		}
-		if jobMode {
-			job.GresPerNode = gresMap
-			if _, exist := gresMap.NameGresMap[util.GresGpuName]; exist {
-				setGresGpusFlag = true
-			}
-		} else {
-			step.GresPerNode = gresMap
-		}
+	gresRequest, gresErr := gresRequestFromCommand(cmd)
+	if gresErr != nil {
+		return util.NewCraneErr(util.ErrorCmdArg, gresErr.Error())
+	}
+	if jobMode {
+		job.GresPerNode = gresRequest
+	} else {
+		step.GresPerNode = gresRequest
 	}
 	if FlagPartition != "" {
 		if jobMode {
@@ -2001,31 +2008,6 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		job.LicensesCount = licCount
 		job.IsLicensesOr = isLicenseOr
 	}
-	if FlagGpusPerNode != "" {
-		if setGresGpusFlag {
-			return &util.CraneError{
-				Code:    util.ErrorCmdArg,
-				Message: "Cannot specify both --gres gpus and --gpus-per-node flags simultaneously",
-			}
-		}
-		gpuDeviceMap, err := util.ParseGpusPerNodeStr(FlagGpusPerNode)
-		if err != nil {
-			return &util.CraneError{
-				Code:    util.ErrorCmdArg,
-				Message: fmt.Sprintf("Invalid argument: invalid --gpus-per-node: %s", err),
-			}
-
-		}
-		if jobMode {
-			job.GresPerNode = gpuDeviceMap
-		} else {
-			if len(gpuDeviceMap.NameGresMap) != 0 {
-				step.GresPerNode = gpuDeviceMap
-			}
-		}
-
-	}
-
 	if FlagDeadlineTime != "" {
 		deadlineTime, err := util.ParseTime(FlagDeadlineTime)
 		if err != nil {

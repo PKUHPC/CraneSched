@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/PKUHPC/CraneSched/go/compat/utils"
@@ -28,6 +29,44 @@ var (
 
 func unsupported(feature string) error {
 	return fmt.Errorf("%s is not supported by this version of Crane", feature)
+}
+
+func isOptionToken(token string) bool {
+	if len(token) < 2 || token[0] != '-' {
+		return false
+	}
+	if token == "--" {
+		return true
+	}
+	if strings.HasPrefix(token, "--") {
+		name, _, _ := strings.Cut(token[2:], "=")
+		if name == "" {
+			return false
+		}
+		for _, spec := range specs {
+			if spec.Name == name || strings.HasPrefix(spec.Name, name) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, spec := range specs {
+		if spec.Short != 0 && token[1] == spec.Short {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeferredGresOption(name string) bool {
+	return name == "gres" || name == "gpus" || name == "gpus-per-node"
+}
+
+func validateGresArgument(opt utils.Option) error {
+	if isDeferredGresOption(opt.Name) && !opt.Attached && isOptionToken(opt.Value) {
+		return fmt.Errorf("option '--%s' requires an argument", opt.Name)
+	}
+	return nil
 }
 
 type cliError struct {
@@ -77,6 +116,9 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 		if err != nil {
 			return getoptFail(argv[0], err)
 		}
+		if err := validateGresArgument(opt); err != nil {
+			return getoptFail(argv[0], err)
+		}
 		switch opt.Name {
 		case "version":
 			fmt.Fprintln(stdout, "slurm 26.11.0")
@@ -123,6 +165,11 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 	}
 	now := time.Now().In(utils.CommandTimezone(env))
 	validate := func(name, value string) error {
+		// GRES options are validated after all sources and repeated options
+		// have selected their effective value, in setGres.
+		if isDeferredGresOption(name) {
+			return nil
+		}
 		return validateOptionSyntax(name, value, now, early.has("test-only"))
 	}
 	chosen := options{}
@@ -133,6 +180,9 @@ func execute(ctx context.Context, config string, argv, environ []string, stdin i
 			break
 		}
 		if err != nil {
+			return getoptFail("sbatch", err)
+		}
+		if err := validateGresArgument(opt); err != nil {
 			return getoptFail("sbatch", err)
 		}
 		if err := validate(opt.Name, opt.Value); err != nil {

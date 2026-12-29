@@ -17,6 +17,7 @@ import (
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 type allocationServer struct {
@@ -163,6 +164,53 @@ func TestAllocationShellCleanup(t *testing.T) {
 				if err != nil || string(data) != "42" {
 					t.Fatalf("shell did not execute with allocation environment: %q, %v", data, err)
 				}
+			}
+		})
+	}
+}
+
+func TestCallocGresSources(t *testing.T) {
+	fpga := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"fpga": {Total: 2},
+	}}
+	gpu := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"gpu": {Total: 3, Specified: map[string]uint64{"2080ti": 3}},
+	}}
+	fpgaGPU := &protos.GresMap{NameGresMap: map[string]*protos.GresCount{
+		"fpga": {Total: 2},
+		"gpu":  {Total: 3, Specified: map[string]uint64{"2080ti": 3}},
+	}}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want *protos.GresMap
+		err  string
+	}{
+		{name: "omitted"},
+		{name: "gres", args: []string{"--gres=fpga:2"}, want: fpga},
+		{name: "gpu", args: []string{"--gpus-per-node=2080ti:3"}, want: gpu},
+		{name: "combined", args: []string{"--gres=fpga:2", "--gpus-per-node=2080ti:3"}, want: fpgaGPU},
+		{name: "last-cli-gres", args: []string{"--gres=shard:9", "--gres", "none"}, want: &protos.GresMap{}},
+		{name: "last-cli-gpu", args: []string{"--gpus-per-node=invalid", "--gpus-per-node=2080ti:3"}, want: gpu},
+		{name: "empty-cli-gres", args: []string{"--gres="}, err: "invalid --gres value \"\""},
+		{name: "empty-cli-gpu", args: []string{"--gpus-per-node="}, err: "invalid --gpus-per-node value \"\""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := &cobra.Command{}
+			cmd.Flags().String("gres", "", "")
+			cmd.Flags().String("gpus-per-node", "", "")
+			if err := cmd.ParseFlags(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			got, err := buildGresPerNode(cmd)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("resources=%v error=%v, want error containing %q", got, err, tc.err)
+				}
+				return
+			}
+			if err != nil || !proto.Equal(got, tc.want) {
+				t.Fatalf("resources=%v error=%v, want %v", got, err, tc.want)
 			}
 		})
 	}

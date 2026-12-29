@@ -25,6 +25,150 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func TestGresMissingArgumentDoesNotOverrideHold(t *testing.T) {
+	for _, tc := range []struct {
+		name, directive, args string
+	}{
+		{"gpus-per-node", "#SBATCH --gpus-per-node", "--gpus-per-node=1"},
+		{"gres", "#SBATCH --gres", "--gres=gpu:1"},
+		{"gpus", "#SBATCH --gpus", "--gpus=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &recorder{jobs: make(chan *pb.JobToCtld, 1)}
+			cfg := serveController(t, r)
+			var out, diag bytes.Buffer
+			args := []string{"sbatch"}
+			if tc.args != "" {
+				args = append(args, tc.args)
+			}
+			code := execute(t.Context(), cfg, args, nil,
+				strings.NewReader("#!/bin/sh\n"+tc.directive+"\n#SBATCH --hold\ntrue\n"), &out, &diag)
+			if code == 0 || len(r.jobs) != 0 || !strings.Contains(diag.String(), "requires an argument") {
+				t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+			}
+		})
+	}
+	t.Run("valid-count-and-hold", func(t *testing.T) {
+		r := &recorder{jobs: make(chan *pb.JobToCtld, 1)}
+		cfg := serveController(t, r)
+		var out, diag bytes.Buffer
+		code := execute(t.Context(), cfg, []string{"sbatch"}, nil,
+			strings.NewReader("#!/bin/sh\n#SBATCH --gpus-per-node 2\n#SBATCH --hold\ntrue\n"), &out, &diag)
+		if code != 0 || len(r.jobs) != 1 {
+			t.Fatalf("code=%d diag=%q\n", code, diag.String())
+		}
+		j := <-r.jobs
+		if !j.GetHold() || j.GresPerNode.GetNameGresMap()["gpu"].GetTotal() != 2 {
+			t.Fatalf("hold=%v gres=%v", j.GetHold(), j.GresPerNode)
+		}
+	})
+}
+
+func TestGresMissingArgumentAcrossScriptAndCommandLine(t *testing.T) {
+	checkRejected := func(t *testing.T, code int, diag string, submitted int) {
+		t.Helper()
+		if code == 0 || submitted != 0 || !strings.Contains(diag, "requires an argument") {
+			t.Fatalf("code=%d diag=%q submitted=%d", code, diag, submitted)
+		}
+	}
+
+	t.Run("script-short-option", func(t *testing.T) {
+		r := &recorder{jobs: make(chan *pb.JobToCtld, 1)}
+		cfg := serveController(t, r)
+		var out, diag bytes.Buffer
+		code := execute(t.Context(), cfg, []string{"sbatch", "-G1"}, nil,
+			strings.NewReader("#!/bin/sh\n#SBATCH -G\n#SBATCH -H\ntrue\n"), &out, &diag)
+		checkRejected(t, code, diag.String(), len(r.jobs))
+	})
+
+	t.Run("command-line", func(t *testing.T) {
+		scriptPath := filepath.Join(t.TempDir(), "job.sh")
+		if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\ntrue\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"gpus-per-node", []string{"--gpus-per-node", "--hold", "--gpus-per-node=1"}},
+			{"gres", []string{"--gres", "--hold", "--gres=gpu:1"}},
+			{"gpus", []string{"--gpus", "--hold", "--gpus=1"}},
+			{"short-gpus", []string{"-G", "-H", "-G1"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := &recorder{jobs: make(chan *pb.JobToCtld, 1)}
+				cfg := serveController(t, r)
+				var out, diag bytes.Buffer
+				args := append([]string{"sbatch"}, tc.args...)
+				args = append(args, scriptPath)
+				code := execute(t.Context(), cfg, args, nil, nil, &out, &diag)
+				checkRejected(t, code, diag.String(), len(r.jobs))
+			})
+		}
+	})
+
+	t.Run("valid-count-and-hold", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, directive string
+			args            []string
+		}{
+			{"script-short", "#SBATCH -G2\n#SBATCH -H", nil},
+			{"cli-long", "", []string{"--gpus-per-node", "2", "--hold"}},
+			{"cli-equals", "", []string{"--gpus-per-node=2", "--hold"}},
+			{"cli-short", "", []string{"-G2", "-H"}},
+			{"cli-gres", "", []string{"--gres", "gpu:2", "--hold"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := &recorder{jobs: make(chan *pb.JobToCtld, 1)}
+				cfg := serveController(t, r)
+				var out, diag bytes.Buffer
+				body := "#!/bin/sh\ntrue\n"
+				if tc.directive != "" {
+					body = "#!/bin/sh\n" + tc.directive + "\ntrue\n"
+				}
+				code := execute(t.Context(), cfg, append([]string{"sbatch"}, tc.args...), nil,
+					strings.NewReader(body), &out, &diag)
+				if code != 0 || len(r.jobs) != 1 {
+					t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+				}
+				j := <-r.jobs
+				if !j.GetHold() || j.GresPerNode.GetNameGresMap()["gpu"].GetTotal() != 2 {
+					t.Fatalf("hold=%v gres=%v", j.GetHold(), j.GresPerNode)
+				}
+			})
+		}
+	})
+}
+
+func TestGresSourceOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name, directive string
+		args            []string
+		count           uint64
+	}{
+		{"adjacent-marker", "#SBATCH--gres=gpu:2080ti", nil, 1},
+		{"cli-overrides-invalid-directive", "#SBATCH --gres=invalid::", []string{"--gres=gpu:2080ti:3"}, 3},
+		{"duplicate-cli", "#SBATCH --gres=invalid::", []string{"--gres=invalid::", "--gres=gpu:2080ti:4"}, 4},
+		{"none", "#SBATCH --gres=gpu:1", []string{"--gres=none"}, 0},
+		{"zero", "#SBATCH --gres=gpu:1", []string{"--gres=gpu:0"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &recorder{jobs: make(chan *pb.JobToCtld, 1)}
+			cfg := serveController(t, r)
+			var out, diag bytes.Buffer
+			code := execute(t.Context(), cfg, append([]string{"sbatch"}, tc.args...), nil,
+				strings.NewReader("#!/bin/sh\n"+tc.directive+"\ntrue\n"), &out, &diag)
+			if code != 0 || len(r.jobs) != 1 {
+				t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+			}
+			job := <-r.jobs
+			if job.GresPerNode == nil || job.GresPerNode.GetNameGresMap()["gpu"].GetTotal() != tc.count {
+				t.Fatalf("request=%v", job.GresPerNode)
+			}
+		})
+	}
+}
+
 type recorder struct {
 	pb.UnimplementedCraneCtldServer
 	mu         sync.Mutex
@@ -70,6 +214,33 @@ func (r *recorder) QueryJobsInfo(ctx context.Context, req *pb.QueryJobsInfoReque
 		}
 	}
 	return &pb.QueryJobsInfoReply{Ok: true, JobInfoList: []*pb.JobInfo{{JobId: 97, Status: pb.JobStatus_Failed, ExitCode: 7}}}, nil
+}
+
+func TestDirectiveHashCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, directive string
+		wantOutput      string
+		wantHold        bool
+	}{
+		{"unquoted-hash-ends-value", "#SBATCH --output=job.out#note --hold", "job.out", false},
+		{"quoted-hash-preserved", "#SBATCH --output='job#2.out' --hold", "job#2.out", true},
+		{"separate-comment", "#SBATCH --output job.out # comment --hold", "job.out", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &recorder{jobs: make(chan *pb.JobToCtld, 1)}
+			cfg := serveController(t, r)
+			var out, diag bytes.Buffer
+			code := execute(t.Context(), cfg, []string{"sbatch"}, nil,
+				strings.NewReader("#!/bin/sh\n"+tc.directive+"\ntrue\n"), &out, &diag)
+			if code != 0 || len(r.jobs) != 1 {
+				t.Fatalf("code=%d diag=%q submitted=%d", code, diag.String(), len(r.jobs))
+			}
+			j := <-r.jobs
+			if j.GetIoMeta().GetOutputFilePattern() != tc.wantOutput || j.GetHold() != tc.wantHold {
+				t.Fatalf("output=%q hold=%v, want %q %v", j.GetIoMeta().GetOutputFilePattern(), j.GetHold(), tc.wantOutput, tc.wantHold)
+			}
+		})
+	}
 }
 
 func serveController(t *testing.T, r *recorder) string {
