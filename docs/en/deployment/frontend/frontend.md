@@ -94,7 +94,7 @@ To help users familiar with Slurm transition to CraneSched, two compatibility me
 
     ```bash
     # RPM systems
-    sudo dnf install /tmp/cranesched-slurm-compat-*.rpm
+    sudo dnf install /tmp/cranesched-slurm-compat_*.rpm
 
     # DEB systems
     sudo apt install ./cranesched-slurm-compat_*.deb

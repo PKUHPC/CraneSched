@@ -926,7 +926,7 @@ func (m *StateMachineOfCrun) resultError() error {
 	if m.err != util.ErrorSuccess {
 		return &util.CraneError{Code: m.err, Message: m.errMsg}
 	}
-	if m.localIOErr.Load() {
+	if m.localIOErr.Load() && m.exec.FailOnLocalIOError {
 		return &util.CraneError{Code: util.ErrorSystem}
 	}
 	if m.taskExitCode != 0 {
@@ -1315,34 +1315,26 @@ func (m *StateMachineOfCrun) CombinedFileWriterRoutine(filePath string, stdoutSr
 	}
 }
 
-func (m *StateMachineOfCrun) StdoutFileWriterRoutine(filePattern string) {
-	parsedFilePath, isLocalFile, err := m.ParseFilePattern(filePattern)
-	if err != nil {
-		log.Errorf("Failed to parse file pattern %s: %s", filePattern, err)
-		m.failLocalOutputWriter(m.chanOutputFromRemote, nil)
-		return
+// failLocalInputReader records a local input failure, delivers a non-blocking
+// EOF marker when possible, and cancels the step so the state machine exits.
+func (m *StateMachineOfCrun) failLocalInputReader() {
+	m.localIOErr.Store(true)
+	if m.chanInputFromLocal != nil {
+		if m.stopReadCtx != nil {
+			select {
+			case m.chanInputFromLocal <- nil:
+			case <-m.stopReadCtx.Done():
+			}
+		} else {
+			select {
+			case m.chanInputFromLocal <- nil:
+			default:
+			}
+		}
 	}
-	if !isLocalFile {
-		log.Debugf("Output file pattern is remote-only, skip: %s", filePattern)
-		return
+	if m.stopStepCb != nil {
+		m.stopStepCb()
 	}
-	log.Debugf("Writing stdout to file %s", parsedFilePath)
-	m.FileWriterRoutine(parsedFilePath, m.chanOutputFromRemote)
-}
-
-func (m *StateMachineOfCrun) StderrFileWriterRoutine(filePattern string) {
-	parsedFilePath, isLocalFile, err := m.ParseFilePattern(filePattern)
-	if err != nil {
-		log.Errorf("Failed to parse file pattern %s: %s", filePattern, err)
-		m.failLocalOutputWriter(nil, m.chanErrOutputFromRemote)
-		return
-	}
-	if !isLocalFile {
-		log.Debugf("Error file pattern is remote-only, skip: %s", filePattern)
-		return
-	}
-	log.Debugf("Writing stderr to file %s", parsedFilePath)
-	m.FileWriterRoutine(parsedFilePath, m.chanErrOutputFromRemote)
 }
 
 func setFileNonblocking(fd int) (int, error) {
@@ -1536,21 +1528,24 @@ func (m *StateMachineOfCrun) FileReaderRoutine(filePattern string) {
 	parsedFilePath, isLocalFile, err := m.ParseFilePattern(filePattern)
 	if err != nil {
 		log.Errorf("Failed to parse file pattern %s: %s", filePattern, err)
-		m.chanInputFromLocal <- nil
-		m.stopStepCb()
+		m.failLocalInputReader()
 		return
 	}
 	if !isLocalFile {
 		log.Debugf("Input file is not a local file: %s", filePattern)
-		m.chanInputFromLocal <- nil
-		m.stopStepCb()
+		select {
+		case m.chanInputFromLocal <- nil:
+		case <-m.stopReadCtx.Done():
+		}
+		if m.stopStepCb != nil {
+			m.stopStepCb()
+		}
 		return
 	}
 	file, err := os.Open(parsedFilePath)
 	if err != nil {
 		log.Errorf("Failed to open file %s: %s", parsedFilePath, err)
-		m.chanInputFromLocal <- nil
-		m.stopStepCb()
+		m.failLocalInputReader()
 		return
 	}
 	log.Debugf("Reading from file %s", parsedFilePath)
@@ -1571,14 +1566,17 @@ reading:
 			n, err := reader.Read(buffer)
 			if err != nil {
 				if err == io.EOF {
-					data := append([]byte(nil), buffer[:n]...)
-					select {
-					case m.chanInputFromLocal <- data:
-					case <-m.stopReadCtx.Done():
+					if n > 0 {
+						data := append([]byte(nil), buffer[:n]...)
+						select {
+						case m.chanInputFromLocal <- data:
+						case <-m.stopReadCtx.Done():
+						}
 					}
 					break reading
 				}
-				log.Errorf("Failed to read from fd: %v", err)
+				log.Errorf("Failed to read from file %s: %v", parsedFilePath, err)
+				m.failLocalInputReader()
 				break reading
 			}
 			data := append([]byte(nil), buffer[:n]...)
@@ -1607,14 +1605,40 @@ func (m *StateMachineOfCrun) initIOForwarding() {
 	m.chanErrOutputFromRemote = make(chan []byte, 20)
 }
 
-func (m *StateMachineOfCrun) resolveLocalOutputPath(flag string) (string, bool, error) {
-	if strings.EqualFold(flag, FlagIOForwardALL) || strings.EqualFold(flag, FlagIOForwardNONE) {
-		return "", false, nil
+type outputTargetKind uint8
+
+const (
+	outputTargetStream outputTargetKind = iota
+	outputTargetDiscard
+	outputTargetLocalFile
+	outputTargetRemoteOnly
+	outputTargetError
+)
+
+type resolvedOutputTarget struct {
+	kind outputTargetKind
+	path string
+	err  error
+}
+
+func (m *StateMachineOfCrun) classifyOutputTarget(flag string) resolvedOutputTarget {
+	if strings.EqualFold(flag, FlagIOForwardALL) {
+		return resolvedOutputTarget{kind: outputTargetStream}
+	}
+	if strings.EqualFold(flag, FlagIOForwardNONE) {
+		return resolvedOutputTarget{kind: outputTargetDiscard}
 	}
 	if taskId, err := strconv.ParseUint(flag, 10, 32); err == nil && taskId < uint64(m.ntasksTotal) {
-		return "", false, nil
+		return resolvedOutputTarget{kind: outputTargetStream}
 	}
-	return m.ParseFilePattern(flag)
+	parsedPath, isLocal, err := m.ParseFilePattern(flag)
+	if err != nil {
+		return resolvedOutputTarget{kind: outputTargetError, err: err}
+	}
+	if !isLocal {
+		return resolvedOutputTarget{kind: outputTargetRemoteOnly}
+	}
+	return resolvedOutputTarget{kind: outputTargetLocalFile, path: parsedPath}
 }
 
 func (m *StateMachineOfCrun) startOutputForwarding() {
@@ -1626,59 +1650,37 @@ func (m *StateMachineOfCrun) startOutputForwarding() {
 		}()
 	}
 
-	outPath, outLocal, outErr := m.resolveLocalOutputPath(m.exec.Output)
-	errPath, errLocal, errErr := m.resolveLocalOutputPath(m.exec.Err)
+	outTarget := m.classifyOutputTarget(m.exec.Output)
+	errTarget := m.classifyOutputTarget(m.exec.Err)
 	// Match Slurm src/srun/launch.c:1259 (!xstrcmp(ofname, efname)): share one
 	// file handle when expanded output and error paths are identical strings.
-	if outErr == nil && errErr == nil && outLocal && errLocal && outPath == errPath {
-		log.Debugf("Combined stdout and stderr to local file %s", outPath)
-		startWriter(func() { m.CombinedFileWriterRoutine(outPath, m.chanOutputFromRemote, m.chanErrOutputFromRemote) })
+	if outTarget.kind == outputTargetLocalFile && errTarget.kind == outputTargetLocalFile && outTarget.path == errTarget.path {
+		log.Debugf("Combined stdout and stderr to local file %s", outTarget.path)
+		startWriter(func() { m.CombinedFileWriterRoutine(outTarget.path, m.chanOutputFromRemote, m.chanErrOutputFromRemote) })
 		return
 	}
 
-	if strings.ToLower(m.exec.Output) == FlagIOForwardALL {
-		log.Debugf("Output to stdout")
-		startWriter(m.StdoutWriterRoutine)
-	} else if strings.ToLower(m.exec.Output) == FlagIOForwardNONE {
-		log.Debugf("Output discarded")
-		startWriter(func() { m.DiscardRoutine(m.chanOutputFromRemote, "stdout") })
-	} else {
-		taskId, err := strconv.ParseUint(m.exec.Output, 10, 32)
-		if err != nil {
-			log.Debugf("Output to file %s", m.exec.Output)
-			startWriter(func() { m.StdoutFileWriterRoutine(m.exec.Output) })
-		} else {
-			if taskId < uint64(m.ntasksTotal) {
-				log.Debugf("Output to stdout (filtered by sender task %d)", taskId)
-				startWriter(m.StdoutWriterRoutine)
-			} else {
-				log.Debugf("Output to file %s (task id %d >= ntasksTotal %d)", m.exec.Output, taskId, m.ntasksTotal)
-				startWriter(func() { m.StdoutFileWriterRoutine(m.exec.Output) })
-			}
+	dispatchSingle := func(name, flag string, target resolvedOutputTarget, ch <-chan []byte, streamWriter func()) {
+		switch target.kind {
+		case outputTargetStream:
+			log.Debugf("%s forwarded to terminal stream", name)
+			startWriter(streamWriter)
+		case outputTargetDiscard:
+			log.Debugf("%s discarded", name)
+			startWriter(func() { m.DiscardRoutine(ch, name) })
+		case outputTargetLocalFile:
+			log.Debugf("Writing %s to file %s", name, target.path)
+			startWriter(func() { m.FileWriterRoutine(target.path, ch) })
+		case outputTargetRemoteOnly:
+			log.Debugf("%s file pattern is remote-only, skip: %s", name, flag)
+		case outputTargetError:
+			log.Errorf("Failed to parse %s file pattern %s: %s", name, flag, target.err)
+			startWriter(func() { m.failLocalOutputWriter(ch, nil) })
 		}
 	}
 
-	if strings.ToLower(m.exec.Err) == FlagIOForwardALL {
-		log.Debugf("Stderr output to stderr")
-		startWriter(m.StderrWriterRoutine)
-	} else if strings.EqualFold(m.exec.Err, "none") {
-		log.Debugf("Stderr output discarded")
-		startWriter(func() { m.DiscardRoutine(m.chanErrOutputFromRemote, "stderr") })
-	} else {
-		taskId, err := strconv.ParseUint(m.exec.Err, 10, 32)
-		if err != nil {
-			log.Debugf("Stderr output to file %s", m.exec.Err)
-			startWriter(func() { m.StderrFileWriterRoutine(m.exec.Err) })
-		} else {
-			if taskId < uint64(m.ntasksTotal) {
-				log.Debugf("Stderr output to stderr (filtered by sender task %d)", taskId)
-				startWriter(m.StderrWriterRoutine)
-			} else {
-				log.Debugf("Stderr output to file %s (task id %d >= ntasksTotal %d)", m.exec.Err, taskId, m.ntasksTotal)
-				startWriter(func() { m.StderrFileWriterRoutine(m.exec.Err) })
-			}
-		}
-	}
+	dispatchSingle("stdout", m.exec.Output, outTarget, m.chanOutputFromRemote, m.StdoutWriterRoutine)
+	dispatchSingle("stderr", m.exec.Err, errTarget, m.chanErrOutputFromRemote, m.StderrWriterRoutine)
 }
 
 func (m *StateMachineOfCrun) startInputForwarding() {
@@ -1692,15 +1694,14 @@ func (m *StateMachineOfCrun) startInputForwarding() {
 		taskId, err := strconv.ParseUint(m.exec.Input, 10, 32)
 		if err != nil {
 			log.Debugf("Input from file %s, filepath is not a number", m.exec.Input)
-			go m.FileReaderRoutine(m.exec.Input)
+			m.startInputRoutine(func() { m.FileReaderRoutine(m.exec.Input) })
 		} else {
 			if taskId < uint64(m.ntasksTotal) {
 				log.Debugf("Input from stdin to %d", taskId)
 				m.startStdinReader()
 			} else {
 				log.Debugf("Input from file %s, num but greater than ntasksTotal %d", m.exec.Input, m.ntasksTotal)
-				go m.FileReaderRoutine(m.exec.Input)
-
+				m.startInputRoutine(func() { m.FileReaderRoutine(m.exec.Input) })
 			}
 		}
 	}
@@ -1851,45 +1852,44 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 			Epilog:            FlagEpilog,
 			Quiet:             FlagQuiet,
 		},
-		DebugLevel:          FlagDebugLevel,
-		NodesMin:            FlagNodes,
-		NodesMax:            FlagNodes,
-		NodesSet:            cmd.Flags().Changed(NodesOptionStr),
-		CpusPerTask:         FlagCpuPerTask,
-		CpusPerTaskSet:      cmd.Flags().Changed(CpuPerTaskOptionStr),
-		Ntasks:              FlagNtasks,
-		NtasksSet:           cmd.Flags().Changed(NtasksOptionStr),
-		NtasksPerNode:       FlagNtasksPerNode,
-		NtasksPerNodeSet:    cmd.Flags().Changed(NtasksPerNodeOptionStr),
-		Partition:           FlagPartition,
-		JobName:             FlagJob,
-		Account:             FlagAccount,
-		Qos:                 FlagQos,
-		Cwd:                 FlagCwd,
-		Nodelist:            FlagNodelist,
-		Excludes:            FlagExcludes,
-		Reservation:         FlagReservation,
-		GetUserEnv:          FlagGetUserEnv,
-		Export:              FlagExport,
-		ExternalLauncher:    FlagExternalLauncher,
-		ExternalLauncherSet: cmd.Flags().Changed("external-launcher"),
-		InputSet:            cmd.Flags().Changed("input"),
-		OutputSet:           cmd.Flags().Changed("output"),
-		ErrSet:              cmd.Flags().Changed("err"),
-		IoOpenModeAppend:    &defaultRemoteAppend,
-		X11:                 FlagX11,
-		X11Fwd:              FlagX11Fwd,
-		ExtraAttr:           FlagExtraAttr,
-		MailType:            FlagMailType,
-		MailTypeSet:         cmd.Flags().Changed("mail-type") || FlagMailType != "",
-		MailUser:            FlagMailUser,
-		MailUserSet:         cmd.Flags().Changed("mail-user") || FlagMailUser != "",
-		Comment:             FlagComment,
-		Exclusive:           FlagExclusive,
-		Hold:                FlagHold,
-		Mpi:                 FlagMpi,
-		TaskProlog:          FlagTaskProlog,
-		TaskEpilog:          FlagTaskEpilog,
+		DebugLevel:       FlagDebugLevel,
+		NodesMin:         FlagNodes,
+		NodesMax:         FlagNodes,
+		NodesSet:         cmd.Flags().Changed(NodesOptionStr),
+		CpusPerTask:      FlagCpuPerTask,
+		CpusPerTaskSet:   cmd.Flags().Changed(CpuPerTaskOptionStr),
+		Ntasks:           FlagNtasks,
+		NtasksSet:        cmd.Flags().Changed(NtasksOptionStr),
+		NtasksPerNode:    FlagNtasksPerNode,
+		NtasksPerNodeSet: cmd.Flags().Changed(NtasksPerNodeOptionStr),
+		Partition:        FlagPartition,
+		JobName:          FlagJob,
+		Account:          FlagAccount,
+		Qos:              FlagQos,
+		Cwd:              FlagCwd,
+		Nodelist:         FlagNodelist,
+		Excludes:         FlagExcludes,
+		Reservation:      FlagReservation,
+		GetUserEnv:       FlagGetUserEnv,
+		Export:           FlagExport,
+		ExternalLauncher: FlagExternalLauncher,
+		InputSet:         cmd.Flags().Changed("input"),
+		OutputSet:        cmd.Flags().Changed("output"),
+		ErrSet:           cmd.Flags().Changed("err"),
+		IoOpenModeAppend: &defaultRemoteAppend,
+		X11:              FlagX11,
+		X11Fwd:           FlagX11Fwd,
+		ExtraAttr:        FlagExtraAttr,
+		MailType:         FlagMailType,
+		MailTypeSet:      cmd.Flags().Changed("mail-type") || FlagMailType != "",
+		MailUser:         FlagMailUser,
+		MailUserSet:      cmd.Flags().Changed("mail-user") || FlagMailUser != "",
+		Comment:          FlagComment,
+		Exclusive:        FlagExclusive,
+		Hold:             FlagHold,
+		Mpi:              FlagMpi,
+		TaskProlog:       FlagTaskProlog,
+		TaskEpilog:       FlagTaskEpilog,
 	}
 
 	if cmd.Flags().Changed("cpu-bind") {

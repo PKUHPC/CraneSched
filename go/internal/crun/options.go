@@ -54,6 +54,7 @@ type ExecutionSettings struct {
 	SuppressProgress     bool
 	SlurmExitAggregation bool
 	ReturnConfigError    bool
+	FailOnLocalIOError   bool
 }
 
 // RunOptions holds typed configuration needed to build and execute an
@@ -198,7 +199,30 @@ func buildSubmission(opts RunOptions, args []string) (*submission, error) {
 	return buildSubmissionWithPrepared(opts, args, prep)
 }
 
+// ValidateOptions validates pure local argument, environment, and resource
+// constraints for opts and args without probing terminal/X11 state, loading
+// site config, or opening an RPC connection.
+func ValidateOptions(opts RunOptions, args []string) error {
+	prep, err := prepareSubmissionEnv(opts, args)
+	if err != nil {
+		return err
+	}
+	_, err = buildSubmissionProto(opts, args, prep)
+	return err
+}
+
 func buildSubmissionWithPrepared(opts RunOptions, args []string, prep *preparedSubmissionEnv) (*submission, error) {
+	sub, err := buildSubmissionProto(opts, args, prep)
+	if err != nil {
+		return nil, err
+	}
+	if err := attachInteractiveRuntime(sub, opts); err != nil {
+		return nil, err
+	}
+	return sub, nil
+}
+
+func buildSubmissionProto(opts RunOptions, args []string, prep *preparedSubmissionEnv) (*submission, error) {
 	cwd := prep.cwd
 	jobId := prep.jobId
 	stepMode := prep.stepMode
@@ -512,54 +536,11 @@ func buildSubmissionWithPrepared(opts RunOptions, args []string, prep *preparedS
 		iaMeta = step.GetInteractiveMeta()
 	}
 	iaMeta.Pty = opts.Pty
-	if opts.Pty {
-		columns, rows, err := term.GetSize(int(os.Stdin.Fd()))
-		if err != nil {
-			return nil, util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("Failed to read terminal size: %s.", err))
-		}
-		if !validTerminalSize(rows, columns) {
-			return nil, util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("Invalid terminal size %dx%d.", rows, columns))
-		}
-		iaMeta.TerminalSize = &protos.TerminalSize{
-			Rows:    uint32(rows),
-			Columns: uint32(columns),
-		}
-	}
-
-	if opts.X11 {
-		target, port, err := util.GetX11DisplayEx(!opts.X11Fwd)
-		if err != nil {
-			return nil, util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("Error in reading X11 $DISPLAY: %s.", err))
-		}
-		if !opts.X11Fwd && (target == "" || target == "localhost") {
-			if target, err = os.Hostname(); err != nil {
-				return nil, util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("failed to get hostname: %s.", err))
-			}
-			log.Debugf("Host in $DISPLAY (%v) is invalid, using hostname: %s",
-				port-util.X11TcpPortOffset, target)
-		}
-		cookie, err := util.GetX11AuthCookie()
-		if err != nil {
-			return nil, util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("Error in reading X11 xauth cookies: %s.", err))
-		}
-		iaMeta.X11 = true
-		iaMeta.X11Meta = &protos.X11Meta{
-			Cookie:           cookie,
-			Target:           target,
-			Port:             uint32(port),
-			EnableForwarding: opts.X11Fwd,
-		}
-		log.Debugf("X11 forwarding enabled (%v:%d). ", target, port)
-	}
 
 	if opts.Mpi != "" && opts.Mpi != MpiTypePmix && opts.Mpi != MpiTypePmi2 {
 		return nil, util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: unsupported MPI type %s.", opts.Mpi))
 	}
 	iaMeta.Mpi = opts.Mpi
-
-	if termEnv, exists := syscall.Getenv("TERM"); exists {
-		iaMeta.TermEnv = termEnv
-	}
 	iaMeta.InteractiveType = protos.InteractiveJobType_Crun
 
 	exec := opts.ExecutionSettings
@@ -608,6 +589,60 @@ func buildSubmissionWithPrepared(opts RunOptions, args []string, prep *preparedS
 		mailType:  structExtraFromCli.MailType,
 		extraAttr: structExtraFromCli.ExtraAttr,
 	}, nil
+}
+
+func attachInteractiveRuntime(sub *submission, opts RunOptions) error {
+	var iaMeta *protos.InteractiveJobAdditionalMeta
+	if sub.job != nil {
+		iaMeta = sub.job.GetInteractiveMeta()
+	} else {
+		iaMeta = sub.step.GetInteractiveMeta()
+	}
+
+	if opts.Pty {
+		columns, rows, err := term.GetSize(int(os.Stdin.Fd()))
+		if err != nil {
+			return util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("Failed to read terminal size: %s.", err))
+		}
+		if !validTerminalSize(rows, columns) {
+			return util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("Invalid terminal size %dx%d.", rows, columns))
+		}
+		iaMeta.TerminalSize = &protos.TerminalSize{
+			Rows:    uint32(rows),
+			Columns: uint32(columns),
+		}
+	}
+
+	if opts.X11 {
+		target, port, err := util.GetX11DisplayEx(!opts.X11Fwd)
+		if err != nil {
+			return util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("Error in reading X11 $DISPLAY: %s.", err))
+		}
+		if !opts.X11Fwd && (target == "" || target == "localhost") {
+			if target, err = os.Hostname(); err != nil {
+				return util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("failed to get hostname: %s.", err))
+			}
+			log.Debugf("Host in $DISPLAY (%v) is invalid, using hostname: %s",
+				port-util.X11TcpPortOffset, target)
+		}
+		cookie, err := util.GetX11AuthCookie()
+		if err != nil {
+			return util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("Error in reading X11 xauth cookies: %s.", err))
+		}
+		iaMeta.X11 = true
+		iaMeta.X11Meta = &protos.X11Meta{
+			Cookie:           cookie,
+			Target:           target,
+			Port:             uint32(port),
+			EnableForwarding: opts.X11Fwd,
+		}
+		log.Debugf("X11 forwarding enabled (%v:%d). ", target, port)
+	}
+
+	if termEnv, exists := syscall.Getenv("TERM"); exists {
+		iaMeta.TermEnv = termEnv
+	}
+	return nil
 }
 
 // RunWithOptions validates opts, executes the crun state machine against cfored,

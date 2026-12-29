@@ -789,6 +789,7 @@ func TestCombinedFileWriterRoutineErrorDrainsAndReportsSystemError(t *testing.T)
 		stopStepCb:   stepCancel,
 		stopWriteCtx: writeCtx,
 		stopWriteCb:  writeCancel,
+		exec:         ExecutionSettings{FailOnLocalIOError: true},
 	}
 
 	done := make(chan struct{})
@@ -827,5 +828,47 @@ func TestCombinedFileWriterRoutineErrorDrainsAndReportsSystemError(t *testing.T)
 	var craneErr *util.CraneError
 	if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != util.ErrorSystem {
 		t.Fatalf("resultError() = %v, want CraneError(%d)", err, util.ErrorSystem)
+	}
+}
+
+func TestFileReaderRoutineErrorsReportLocalIOErr(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"missing file", filepath.Join(dir, "absent.in")},
+		{"directory read error", dir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stepCtx, stepCancel := context.WithCancel(context.Background())
+			readCtx, readCancel := context.WithCancel(stepCtx)
+			defer readCancel()
+
+			m := &StateMachineOfCrun{
+				job:                &protos.JobToCtld{Name: "test"},
+				stopStepCtx:        stepCtx,
+				stopStepCb:         stepCancel,
+				stopReadCtx:        readCtx,
+				stopReadCb:         readCancel,
+				chanInputFromLocal: make(chan []byte, 4),
+				exec:               ExecutionSettings{FailOnLocalIOError: true},
+			}
+			m.startInputRoutine(func() { m.FileReaderRoutine(tc.path) })
+			m.inputWg.Wait()
+
+			if stepCtx.Err() == nil {
+				t.Fatal("input failure did not cancel step context")
+			}
+			var craneErr *util.CraneError
+			if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != util.ErrorSystem {
+				t.Fatalf("resultError() = %v, want CraneError(%d)", err, util.ErrorSystem)
+			}
+			// Native mode preserves historical exit 0 behavior when FailOnLocalIOError is false.
+			m.exec.FailOnLocalIOError = false
+			if err := m.resultError(); err != nil {
+				t.Fatalf("native mode resultError() = %v, want nil", err)
+			}
+		})
 	}
 }

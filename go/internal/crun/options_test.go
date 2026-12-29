@@ -106,6 +106,30 @@ func TestBuildSubmissionJobOptions(t *testing.T) {
 	if subEmptyGres.job.GresPerNode == nil {
 		t.Fatal("job.GresPerNode = nil, want non-nil empty GresMap for native --gres=fpga:0")
 	}
+
+	// ValidateOptions checks pure resource/flag constraints without probing terminal or X11.
+	if err := ValidateOptions(RunOptions{
+		NodesMin:         2,
+		NodesMax:         2,
+		NodesSet:         true,
+		Ntasks:           4,
+		NtasksSet:        true,
+		NtasksPerNode:    1,
+		NtasksPerNodeSet: true,
+	}, []string{"true"}); err == nil {
+		t.Fatal("ValidateOptions(-N2 -n4 --ntasks-per-node=1) = nil, want CheckJobArgs error")
+	}
+	if err := ValidateOptions(RunOptions{
+		ExecutionSettings: ExecutionSettings{Pty: true},
+	}, []string{"true"}); err != nil {
+		t.Fatalf("ValidateOptions(--pty without TTY) = %v, want nil (no terminal probe)", err)
+	}
+	if err := ValidateOptions(RunOptions{
+		ExecutionSettings: ExecutionSettings{Pty: true, Output: "out.log"},
+		OutputSet:         true,
+	}, []string{"true"}); err == nil {
+		t.Fatal("ValidateOptions(--pty -o out.log) = nil, want incompatibility error")
+	}
 }
 
 func TestBuildSubmissionStepIsolationAndRejections(t *testing.T) {
@@ -124,7 +148,19 @@ func TestBuildSubmissionStepIsolationAndRejections(t *testing.T) {
 		t.Errorf("same-job step did not inherit CRANE_* / launcher env: %+v", sameSub.step)
 	}
 
-	// Explicitly disabling external launcher overrides inherited SLURM_EXTERNAL_LAUNCHER=1.
+	// Native crun does not set ExternalLauncherSet, preserving base SLURM_EXTERNAL_LAUNCHER=1 inheritance.
+	nativeFalseSub, err := buildSubmission(RunOptions{
+		JobID:            &sameID,
+		ExternalLauncher: false,
+	}, []string{"hostname"})
+	if err != nil {
+		t.Fatalf("native ExternalLauncher=false buildSubmission failed: %v", err)
+	}
+	if nativeFalseSub.step == nil || !nativeFalseSub.step.ExternalLauncher {
+		t.Errorf("native unset ExternalLauncherSet broke inherited SLURM_EXTERNAL_LAUNCHER=1: %+v", nativeFalseSub.step)
+	}
+
+	// Standalone adapter setting ExternalLauncherSet=true explicitly disables inherited SLURM_EXTERNAL_LAUNCHER=1.
 	disabledSub, err := buildSubmission(RunOptions{
 		JobID:               &sameID,
 		ExternalLauncher:    false,

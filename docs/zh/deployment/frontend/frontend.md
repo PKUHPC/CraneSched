@@ -90,11 +90,11 @@ systemctl status cplugind
 
 为了方便熟悉 Slurm 的用户迁移到鹤思（CraneSched），我们提供两类 Slurm 兼容入口：
 
-1. **独立兼容命令（`sinfo`、`squeue`、`sbatch`、`srun`）**：这四个命令已提供独立二进制，通过可选软件包 `cranesched-slurm-compat` 安装到 `/usr/bin/`（软件包构建与详情参见[打包指南](../packaging.md#cranesched-slurm-compat-软件包)）：
+1. **独立兼容命令（`sinfo`、`squeue`、`sbatch`、`srun`）**：这四个命令已提供独立二进制，通过可选软件包 `cranesched-slurm-compat` 安装到 `/usr/bin/`（软件包构建与详情参见[打包指南](../packaging.md#cranesched-slurm-compat)）：
 
     ```bash
     # RPM 系统
-    sudo dnf install /tmp/cranesched-slurm-compat-*.rpm
+    sudo dnf install /tmp/cranesched-slurm-compat_*.rpm
 
     # DEB 系统
     sudo apt install ./cranesched-slurm-compat_*.deb

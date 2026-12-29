@@ -1,0 +1,60 @@
+Allocate resource and run executable interactive
+
+Usage:
+  srun [flags] executable
+
+Flags:
+  -A, --account string              charge job to specified account
+  -b, --begin string                defer job until specified time
+  -D, --chdir string                change remote current working directory
+      --comment string              arbitrary comment
+      --cpu-bind string             bind tasks to CPUs (threads or none, optionally with quiet/verbose)
+  -c, --cpus-per-task number        number of CPUs required per task
+      --deadline string             remove the job if no ending possible before this deadline
+  -d, --dependency string           defer job until condition on jobid is satisfied
+  -e, --error string                location of stderr redirection
+      --exact                       use only the resources requested for the step
+  -x, --exclude string              exclude a specific list of hosts
+      --exclusive[=type]            allocate nodes in exclusive mode
+      --export string               environment variables passed to launcher (ALL, NONE, or list)
+      --external-launcher           create an external launcher step reusing parent allocation
+  -G, --gpus string                 count of GPUs required for single-node job
+      --gpus-per-node string        GPUs required per allocated node
+      --gres string                 required generic resources per node
+  -h, --help                        show this help message
+  -H, --hold                        submit job in held state
+  -i, --input string                location of stdin redirection
+  -J, --job-name string             name of job or step
+      --jobid uint                  run under already allocated job
+  -L, --licenses string             required licenses
+      --mail-type string            notify on state change
+      --mail-user string            email notification recipient
+      --mem string                  minimum amount of real memory per node
+      --mem-per-cpu string          minimum amount of real memory per allocated CPU
+      --mpi string                  type of MPI being used (none, pmix, pmi2, list)
+  -F, --nodefile string             file containing list of hosts to allocate
+  -w, --nodelist string             request a specific list of hosts
+  -N, --nodes string                number of nodes on which to run (min[-max])
+  -n, --ntasks uint                 number of tasks to run
+      --ntasks-per-node uint        number of tasks to invoke on each node
+      --open-mode string            open output/error files in append or truncate mode
+  -o, --output string               location of stdout redirection
+  -p, --partition string            partition requested
+      --pty                         run task zero in pseudo terminal
+  -q, --qos string                  quality of service
+  -Q, --quiet                       quiet mode (suppress informational messages)
+      --quit-on-interrupt           quit on single Ctrl-C
+      --reservation string          allocate resources from named reservation
+      --signal=[R:]num[@time]       send signal when time limit within time seconds
+      --task-epilog string          run program after each task
+      --task-prolog string          run program before each task
+  -t, --time string                 time limit
+      --tres-per-task string        list of TRES required per task (cpu=<n> supported)
+      --usage                       display brief usage message
+  -v, --verbose                     verbose mode (multiple -v's increase verbosity)
+  -V, --version                     output version information and exit
+      --wckey string                wckey to run job under
+      --x11[=mode]                  enable X11 forwarding
+
+Other standard Slurm srun options not yet implemented by CraneSched are
+accepted with a warning and ignored so existing scripts can still run.
