@@ -258,18 +258,6 @@ class MongodbClient {
   bool MigrateV0ToV1_();
   bool MigrateV1ToV2_();
 
- public:
-  // Parses a legacy JSON-encoded device_map string into GresMap.
-  // Returns std::nullopt when the JSON or schema is invalid/ambiguous.
-  static std::optional<GresMap> ParseLegacyDeviceMapJson(
-      std::string_view json_str, std::string* error = nullptr);
-
-  // Expands a compressed nodelist string into nodename_list when nodes_alloc
-  // matches the expanded unique host count.
-  static std::optional<std::vector<std::string>> InferNodenameListFromNodelist(
-      std::string_view nodelist, int32_t nodes_alloc,
-      std::string* error = nullptr);
-
   /* ----- Method of operating the account table ----------- */
  public:
   bool InsertUser(const User& new_user);

@@ -24,7 +24,6 @@ Usage:
 import argparse
 import json
 import logging
-import re
 import sys
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -631,6 +630,7 @@ def migrate_nodename_list(db: pymongo.database.Database, dry_run: bool = False):
     )
 
     backfilled = 0
+    backfilled_missing_or_null = 0
     skipped = 0
     batch_size = 1000
     last_id = None
@@ -642,7 +642,13 @@ def migrate_nodename_list(db: pymongo.database.Database, dry_run: bool = False):
             docs = list(
                 collection.find(
                     batch_filter,
-                    {"_id": 1, "job_id": 1, "nodes_alloc": 1, "nodelist": 1},
+                    {
+                        "_id": 1,
+                        "job_id": 1,
+                        "nodes_alloc": 1,
+                        "nodelist": 1,
+                        "nodename_list": 1,
+                    },
                 )
                 .sort("_id", pymongo.ASCENDING)
                 .limit(batch_size)
@@ -675,6 +681,8 @@ def migrate_nodename_list(db: pymongo.database.Database, dry_run: bool = False):
 
                 if dry_run:
                     backfilled += 1
+                    if doc.get("nodename_list") is None:
+                        backfilled_missing_or_null += 1
                     continue
 
                 batch_ops.append(
@@ -708,18 +716,19 @@ def migrate_nodename_list(db: pymongo.database.Database, dry_run: bool = False):
 
     missing_query = {"$or": [{"nodename_list": {"$exists": False}}, {"nodename_list": None}]}
     missing_count = collection.count_documents(missing_query)
-    if missing_count > 0:
-        if dry_run:
+    if dry_run:
+        remaining_missing = max(0, missing_count - backfilled_missing_or_null)
+        if remaining_missing > 0:
             logger.info(
-                f"[add_nodename_list] [Dry run] Would initialize {missing_count} "
+                f"[add_nodename_list] [Dry run] Would initialize {remaining_missing} "
                 "remaining missing/null record(s) to []."
             )
-        else:
-            result = collection.update_many(missing_query, {"$set": {"nodename_list": []}})
-            logger.info(
-                f"[add_nodename_list] Initialized {result.modified_count} remaining "
-                "missing/null record(s) to []."
-            )
+    elif missing_count > 0:
+        result = collection.update_many(missing_query, {"$set": {"nodename_list": []}})
+        logger.info(
+            f"[add_nodename_list] Initialized {result.modified_count} remaining "
+            "missing/null record(s) to []."
+        )
 
 
 @register_migration(
