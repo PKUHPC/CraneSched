@@ -1137,7 +1137,6 @@ loop:
 }
 
 func (m *StateMachineOfCrun) writeStandardStream(dst *os.File, name string, src <-chan []byte) {
-	log.Tracef("Starting %s writer routine", name)
 	writer := bufio.NewWriter(dst)
 	writeAndFlush := func(msg []byte) bool {
 		if _, err := writer.Write(msg); err != nil {
@@ -1184,10 +1183,12 @@ func (m *StateMachineOfCrun) writeStandardStream(dst *os.File, name string, src 
 }
 
 func (m *StateMachineOfCrun) StdoutWriterRoutine() {
+	log.Trace("Starting StdoutWriterRoutine")
 	m.writeStandardStream(os.Stdout, "stdout", m.chanOutputFromRemote)
 }
 
 func (m *StateMachineOfCrun) StderrWriterRoutine() {
+	log.Trace("Starting StderrWriterRoutine")
 	m.writeStandardStream(os.Stderr, "stderr", m.chanErrOutputFromRemote)
 }
 
