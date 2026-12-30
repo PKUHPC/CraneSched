@@ -2295,7 +2295,16 @@ void JobScheduler::ScheduleThread_() {
           if (!job_in_scheduler->actual_licenses.empty())
             g_license_manager->FreeLicense(job_in_scheduler->actual_licenses);
           g_account_meta_container->FreeMetaResource(*job_in_scheduler);
-          job->pending_reason = "Resources changed before allocation commit";
+          const std::string reason =
+              "Resources changed before allocation commit";
+          job->pending_reason = reason;
+          if (child_holder) {
+            child_holder->pending_reason = reason;
+            m_pending_job_map_.emplace(child_holder->JobId(),
+                                       std::move(child_holder));
+            m_pending_map_cached_size_.store(m_pending_job_map_.size(),
+                                             std::memory_order_relaxed);
+          }
           continue;
         }
 

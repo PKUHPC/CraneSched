@@ -1175,22 +1175,13 @@ void ParseConfig(int argc, char** argv) {
                         device_name, device_type);
                     std::exit(1);
                   }
-                  if (device_name == "gpu") {
-                    for (const auto& path : device_path_list)
-                      devices.push_back(
-                          {device_name, device_type, std::vector{path},
-                           !env_injector.empty() ? std::optional(env_injector)
-                                                 : std::nullopt,
-                           std::nullopt, cni_pipeline});
-                  } else {
-                    devices.push_back({device_name, device_type,
-                                       std::vector(device_path_list.begin(),
-                                                   device_path_list.end()),
-                                       !env_injector.empty()
-                                           ? std::optional(env_injector)
-                                           : std::nullopt,
-                                       std::nullopt, cni_pipeline});
-                  }
+                  devices.push_back({device_name, device_type,
+                                     std::vector(device_path_list.begin(),
+                                                 device_path_list.end()),
+                                     !env_injector.empty()
+                                         ? std::optional(env_injector)
+                                         : std::nullopt,
+                                     std::nullopt, cni_pipeline});
                 }
               }
 
@@ -1225,8 +1216,8 @@ void ParseConfig(int argc, char** argv) {
           std::vector<SharedGpuConfig> gpu_configs;
           for (const auto& dev : devices)
             if (dev.name == "gpu")
-              gpu_configs.push_back(
-                  {dev.path.front(), dev.type, dev.DmemRegion});
+              gpu_configs.push_back({dev.path.front(), dev.type, dev.DmemRegion,
+                                     dev.path.size()});
           try {
             node_res->GetSharedDevices() = NormalizeSharedDevices(
                 gpu_configs, shard_configs,

@@ -534,8 +534,12 @@ TEST_F(BpfDeviceKernel, InheritanceUpdatesRestartAndReclamation) {
   EXPECT_EQ(OpenIn(leaf, "/dev/zero", O_RDWR), 0);
   auto changed = device_keys_by_slot_;
   changed["added"] = {{BPF_DEVCG_DEV_CHAR, 1, 7}};
-  EXPECT_FALSE(runtime_->Initialize(changed));
-  EXPECT_EQ(runtime_->DeviceIndicesBySlot(), indices);
+  auto extended = runtime_->Initialize(changed);
+  ASSERT_TRUE(extended) << extended.error();
+  auto updated = runtime_->DeviceIndicesBySlot();
+  for (const auto& [slot, values] : indices)
+    EXPECT_EQ(updated.at(slot), values);
+  EXPECT_EQ(updated.at("added").size(), 1);
 
   BpfRuntimeInfo supervisor(paths_);
   ASSERT_TRUE(supervisor.Connect(indices));

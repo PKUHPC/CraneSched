@@ -209,6 +209,8 @@ TEST_F(SharedResourceTest, LargeCountsRejectOverflowWithoutCorruptingLedger) {
 TEST_F(SharedResourceTest, ExplicitSingleGpuConfigValidation) {
   EXPECT_TRUE(
       NormalizeSharedDevices({{"gpu0", "a100", ""}}, {}, false).empty());
+  EXPECT_TRUE(
+      NormalizeSharedDevices({{"gpu0", "a100", "", 2}}, {}, false).empty());
   const auto devices =
       NormalizeSharedDevices({{"gpu0", "actual_gpu_type", "region0"}},
                              {{"legacy_shard_type", {"gpu0"}, 4}}, false);
@@ -230,6 +232,11 @@ TEST_F(SharedResourceTest, ExplicitSingleGpuConfigValidation) {
   EXPECT_THROW(
       NormalizeSharedDevices(gpus, {{"", {"gpu0"}, 1}, {"", {}, 1}}, true),
       std::invalid_argument);
+  EXPECT_THROW(NormalizeSharedDevices(gpus, {{"", {"gpu0"}, 0}}, true),
+               std::invalid_argument);
+  EXPECT_THROW(NormalizeSharedDevices({{"gpu0", "a100", "region0", 2}},
+                                      {{"", {"gpu0"}, 1}}, true),
+               std::invalid_argument);
   gpus[0].region.clear();
   EXPECT_THROW(NormalizeSharedDevices(gpus, {{"", {"gpu0"}, 1}}, true),
                std::invalid_argument);

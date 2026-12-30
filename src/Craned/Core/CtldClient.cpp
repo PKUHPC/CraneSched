@@ -1620,8 +1620,6 @@ bool CtldClient::NeedHealthCheck_() {
 
 bool CtldClient::Ping_() {
   grpc::ClientContext context;
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
 
   crane::grpc::CranedPingRequest req;
   auto session = g_ctld_client_sm->GetSession();
@@ -1635,6 +1633,8 @@ bool CtldClient::Ping_() {
     UpdateNodeDrainState_(
         session, true,
         "Shared device execution failure; reconciliation required");
+  context.set_deadline(std::chrono::system_clock::now() +
+                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
   crane::grpc::CranedPingReply reply;
   CRANE_LOGGER_DEBUG(g_runtime_status.conn_logger,
                      "Sending CranedPing request to CraneCtlD.");

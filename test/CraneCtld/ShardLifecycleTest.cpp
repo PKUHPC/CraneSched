@@ -237,4 +237,71 @@ TEST_F(ShardLifecycleTest, RecoveryRestoresInventoryFromSnapshot) {
   }
 }
 
+TEST_F(ShardLifecycleTest, RecoveryPreservesCountsWithoutDiscoveryMetadata) {
+  g_config.Nodes.at("shard-n1")->shared_devices = NormalizeSharedDevices(
+      {{"/dev/nvidia3", "a100", "nvidia/0000:03:00/vidmem"}},
+      {{"", {"/dev/nvidia3"}, 16}}, false);
+  g_meta_container = std::make_unique<Ctld::CranedMetaContainer>();
+  g_meta_container->InitFromConfig(g_config);
+
+  auto device = g_meta_container->GetCranedMetaPtr("shard-n1")
+                    ->res_total.GetSharedDevices()
+                    .at("/dev/nvidia3");
+  EXPECT_EQ(device.discovery_state(), crane::grpc::SHARED_DEVICE_UNKNOWN);
+  EXPECT_TRUE(device.pci_addr().empty());
+  EXPECT_EQ(device.capacity_bytes(), 0);
+
+  auto make_allocation = [&] {
+    ResourceInNodeV3 snapshot;
+    snapshot.GetCpuSet().cpu_count = cpu_t{1};
+    snapshot.SetMemoryBytes(1ULL << 20);
+    snapshot.SetMemorySwBytes(1ULL << 20);
+    auto allocated = device;
+    allocated.set_shard_count(4);
+    allocated.set_quota_bytes(0);
+    snapshot.GetSharedDevices().emplace("/dev/nvidia3", allocated);
+    ResourceV3 allocation;
+    allocation.AddResourceInNode("shard-n1", snapshot);
+    return allocation;
+  };
+  auto first = make_allocation();
+  auto second = make_allocation();
+  ASSERT_TRUE(g_meta_container->MallocResources(31, first, true));
+  ASSERT_TRUE(g_meta_container->MallocResources(32, second, true));
+  EXPECT_EQ(FreeSlots(), 8);
+  g_meta_container->FreeResourceFromNode("shard-n1", 31);
+  EXPECT_EQ(FreeSlots(), 12);
+  g_meta_container->FreeResourceFromNode("shard-n1", 32);
+  EXPECT_EQ(FreeSlots(), 16);
+}
+
+TEST_F(ShardLifecycleTest, LegacyDedicatedShardRecoveryBlocksSharedInventory) {
+  ResourceInNodeV3 snapshot;
+  snapshot.GetCpuSet().cpu_count = cpu_t{1};
+  snapshot.SetMemoryBytes(1ULL << 20);
+  snapshot.SetMemorySwBytes(1ULL << 20);
+  snapshot.GetGres()["shard"]["generic"].insert("/dev/shard0");
+  ResourceV3 allocation;
+  allocation.AddResourceInNode("shard-n1", snapshot);
+
+  ASSERT_TRUE(g_meta_container->MallocResources(41, allocation, true));
+  EXPECT_EQ(FreeSlots(), 0);
+  EXPECT_TRUE(Plan(1).IsZero());
+  EXPECT_TRUE(PlanWholeGpu().IsZero());
+  auto remote = Remote();
+  EXPECT_TRUE(
+      g_meta_container->ValidateSharedDeviceRegistration("shard-n1", remote)
+          .empty());
+  g_meta_container->CranedUp("shard-n1", remote);
+  {
+    auto node = g_meta_container->GetCranedMetaPtr("shard-n1");
+    EXPECT_FALSE(node->drain);
+  }
+  EXPECT_EQ(FreeSlots(), 0);
+
+  g_meta_container->FreeResourceFromNode("shard-n1", 41);
+  EXPECT_EQ(FreeSlots(), 16);
+  EXPECT_FALSE(PlanWholeGpu().IsZero());
+}
+
 }  // namespace

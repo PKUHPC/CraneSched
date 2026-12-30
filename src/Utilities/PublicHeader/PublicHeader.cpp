@@ -121,11 +121,16 @@ SharedDeviceMap NormalizeSharedDevices(
   if (shard.device_files.size() != 1)
     throw std::invalid_argument(
         "PR2 requires one explicit single-GPU shard binding");
+  if (shard.count == 0)
+    throw std::invalid_argument("Shard capacity must be positive");
   const auto& slot = shard.device_files.front();
   auto physical_it = physical.find(slot);
   if (physical_it == physical.end())
     throw std::invalid_argument("Shard references missing physical GPU");
   const auto& gpu = *physical_it->second;
+  if (gpu.device_file_count != 1)
+    throw std::invalid_argument(
+        "Shard binding requires a single-device-file GPU");
 
   auto& device = result[slot];
   device.set_slot_id(slot);

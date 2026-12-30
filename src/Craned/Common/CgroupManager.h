@@ -640,7 +640,10 @@ class CgroupManager {
   static Common::EnvMap GetResourceEnvMapByResInNode(
       const crane::grpc::ResourceInNodeV3& res_in_node);
 
-  static void KillAndDestroyCgroup(std::unique_ptr<CgroupInterface> cgroup);
+  // Returns false when processes remain after the bounded kill loop. Deferred
+  // cgroup-v2 directory removal is reported separately by CleanupMayBeDeferred.
+  static bool KillAndDestroyCgroup(std::unique_ptr<CgroupInterface> cgroup);
+  static bool CleanupMayBeDeferred();
 
   // --- CPU Pool Management ---
   // All state modifications below must be called from event loop only.

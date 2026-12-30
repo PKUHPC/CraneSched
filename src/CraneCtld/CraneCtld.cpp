@@ -699,6 +699,8 @@ void ParseConfig(int argc, char** argv) {
               Ctld::Config::Node::GresResource resource_order{device_name,
                                                               device_type,
                                                               {}};
+              const auto region =
+                  YamlValueOr<std::string>(gres_node["DmemRegion"], "");
               if (gres_node["DeviceFileRegex"]) {
                 std::list<std::string> device_path_list;
                 if (!util::ParseHostList(gres_node["DeviceFileRegex"].Scalar(),
@@ -712,6 +714,9 @@ void ParseConfig(int argc, char** argv) {
                   resource_order.devices.push_back(device_path);
                   resourceInNode.name_type_slots_map[device_name][device_type]
                       .emplace(device_path);
+                  if (device_name == "gpu")
+                    shared_gpus.push_back(
+                        {device_path, device_type, region, 1});
                 }
               }
 
@@ -741,25 +746,14 @@ void ParseConfig(int argc, char** argv) {
                         device_name, device_type);
                     std::exit(1);
                   }
-                  if (device_name == "gpu") {
-                    for (const auto& device_path : device_path_list) {
-                      resourceInNode
-                          .name_type_slots_map[device_name][device_type]
-                          .emplace(device_path);
-                      resource_order.devices.push_back(device_path);
-                    }
-                  } else {
-                    resourceInNode.name_type_slots_map[device_name][device_type]
-                        .emplace(device_path_list.front());
-                    resource_order.devices.push_back(device_path_list.front());
-                  }
+                  resourceInNode.name_type_slots_map[device_name][device_type]
+                      .emplace(device_path_list.front());
+                  resource_order.devices.push_back(device_path_list.front());
+                  if (device_name == "gpu")
+                    shared_gpus.push_back({device_path_list.front(),
+                                           device_type, region,
+                                           device_path_list.size()});
                 }
-              }
-              if (device_name == "gpu") {
-                const auto region =
-                    YamlValueOr<std::string>(gres_node["DmemRegion"], "");
-                for (const auto& slot : resource_order.devices)
-                  shared_gpus.push_back({slot, device_type, region});
               }
               node_ptr->gres_order.push_back(std::move(resource_order));
             }

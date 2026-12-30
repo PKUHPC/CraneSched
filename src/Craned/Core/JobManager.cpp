@@ -53,7 +53,9 @@ constexpr int kUnexpectedSupervisorExitGraceRetryCount = 10;
 bool CheckSupervisorCompletion_(CompletingStepState& state,
                                 std::chrono::steady_clock::time_point now) {
   auto* step = state.step;
-  if (step == nullptr || step->err_before_supv_start) return true;
+  if (step == nullptr || step->err_before_supv_start ||
+      state.cleanup_retry_only)
+    return true;
 
   const job_id_t job_id = step->job_id;
   const step_id_t step_id = step->step_id;
@@ -1191,7 +1193,9 @@ bool JobManager::EvCheckSupervisorRunning_() {
     for (const auto& step_key : exit_steps) {
       auto completing_it = m_completing_step_retry_map_.find(step_key);
       if (completing_it == m_completing_step_retry_map_.end()) continue;
+      auto owned_step = std::move(completing_it->second.owned_step);
       auto* step = completing_it->second.step;
+      if (step == nullptr) step = owned_step.get();
       m_completing_step_retry_map_.erase(completing_it);
       if (step == nullptr) continue;
       if (step->IsDaemonStep()) {
@@ -1216,14 +1220,17 @@ bool JobManager::EvCheckSupervisorRunning_() {
         continue;
       }
 
-      steps_to_clean.emplace_back(step);
+      if (owned_step)
+        steps_to_clean.emplace_back(std::move(owned_step));
+      else
+        steps_to_clean.emplace_back(step);
     }
   }
 
   for (auto& request : daemon_cleanup_requests) {
     g_thread_pool->detach_task([this, request = std::move(request)]() mutable {
       StepInstance* step = nullptr;
-      std::optional<StepInstance::DaemonJobCleanupCtx> cleanup_ctx;
+      bool has_cleanup_ctx = false;
       CraneErrCode cleanup_result = CraneErrCode::SUCCESS;
       {
         auto job_ptr = m_job_map_.GetValueExclusivePtr(request.job_id);
@@ -1239,7 +1246,7 @@ bool JobManager::EvCheckSupervisorRunning_() {
           } else {
             step = step_it->second.get();
             if (step->daemon_job_cleanup.has_value()) {
-              cleanup_ctx.emplace(std::move(*step->daemon_job_cleanup));
+              has_cleanup_ctx = true;
             } else {
               CRANE_WARN("[Step #{}.{}] Daemon cleanup context not found.",
                          request.job_id, request.step_id);
@@ -1249,9 +1256,39 @@ bool JobManager::EvCheckSupervisorRunning_() {
         }
       }
 
-      if (step != nullptr) step->CleanUp(false);
-      if (cleanup_ctx.has_value()) {
-        CleanUpJobEnvironment_(request.job_id, std::move(*cleanup_ctx));
+      StepInstance::CleanupResult step_cleanup =
+          StepInstance::CleanupResult::kSuccess;
+      if (step != nullptr) step_cleanup = step->CleanUp(false);
+      if (step != nullptr &&
+          step_cleanup != StepInstance::CleanupResult::kSuccess) {
+        if (step->HasSharedAllocation() &&
+            step_cleanup == StepInstance::CleanupResult::kFailed)
+          CgroupManager::BlockShardLaunches(
+              "Shared daemon step cleanup failed; allocation retained pending "
+              "retry");
+        const StepKey key{request.job_id, request.step_id};
+        CompletingStepState state{.step = step};
+        state.cleanup_retry_only = true;
+        absl::MutexLock lk(&m_free_job_step_mtx_);
+        m_completing_step_retry_map_[key] = std::move(state);
+        return;
+      }
+
+      if (step != nullptr && has_cleanup_ctx) {
+        std::optional<StepInstance::DaemonJobCleanupCtx> cleanup_ctx;
+        auto job_ptr = m_job_map_.GetValueExclusivePtr(request.job_id);
+        if (job_ptr) {
+          absl::MutexLock lk(job_ptr->step_map_mtx.get());
+          auto step_it = job_ptr->step_map.find(request.step_id);
+          if (step_it != job_ptr->step_map.end() &&
+              step_it->second->daemon_job_cleanup.has_value())
+            cleanup_ctx.emplace(
+                std::move(*step_it->second->daemon_job_cleanup));
+        }
+        if (cleanup_ctx.has_value())
+          CleanUpJobEnvironment_(request.job_id, std::move(*cleanup_ctx));
+        else
+          cleanup_result = CraneErrCode::ERR_SYSTEM_ERR;
       }
 
       {
@@ -1750,13 +1787,24 @@ void JobManager::FreeStepAllocation_(
     job_id_t job_id = step->job_id;
     step_id_t step_id = step->step_id;
     const bool shared = step->HasSharedAllocation();
-    const bool cleaned = shared ? step->CleanUp(false) : true;
-    if (!shared) step->CleanUp();
-    if (!cleaned) {
-      CgroupManager::BlockShardLaunches(
-          std::format("Shared step {}.{} cleanup incomplete; allocation "
-                      "retained pending reconciliation",
-                      job_id, step_id));
+    StepInstance::CleanupResult cleanup_result =
+        StepInstance::CleanupResult::kSuccess;
+    if (shared)
+      cleanup_result = step->CleanUp(false);
+    else
+      step->CleanUp();
+    if (shared && cleanup_result != StepInstance::CleanupResult::kSuccess) {
+      if (cleanup_result == StepInstance::CleanupResult::kFailed)
+        CgroupManager::BlockShardLaunches(
+            std::format("Shared step {}.{} cleanup failed; allocation "
+                        "retained pending retry",
+                        job_id, step_id));
+      const StepKey key{job_id, step_id};
+      CompletingStepState state{.step = step.get()};
+      state.owned_step = std::move(step);
+      state.cleanup_retry_only = true;
+      absl::MutexLock lk(&m_free_job_step_mtx_);
+      m_completing_step_retry_map_[key] = std::move(state);
       // No terminal acknowledgement: CraneCtld keeps the allocation until a
       // healthy node can prove cleanup completed.
       continue;
@@ -1953,7 +2001,8 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
                SameSharedDeviceSnapshot(parent->second, child) &&
                child.shard_count() <= parent->second.shard_count();
     }
-    if (step_ptr->step_to_d.step_type() == crane::grpc::COMMON) {
+    if (!step_ptr->step_to_d.external_launcher() &&
+        step_ptr->step_to_d.step_type() == crane::grpc::COMMON) {
       absl::MutexLock lock(job->step_map_mtx.get());
       for (const auto& [slot, child] :
            step_ptr->step_to_d.res().shared_devices()) {
@@ -1965,7 +2014,8 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
         uint64_t remaining = parent->second.shard_count();
         for (const auto& [other_id, other] : job->step_map) {
           if (other_id == step_id ||
-              other->step_to_d.step_type() != crane::grpc::COMMON)
+              other->step_to_d.step_type() != crane::grpc::COMMON ||
+              other->step_to_d.external_launcher())
             continue;
           const auto held = other->step_to_d.res().shared_devices().find(slot);
           if (held == other->step_to_d.res().shared_devices().end()) continue;
@@ -2662,7 +2712,11 @@ void JobManager::EvCleanFreeStepsQueueCb_() {
   FreeStepElem elem;
   std::vector<StepInstance*> steps_to_shutdown;
   {
-    std::vector<StepInstance*> steps_to_free;
+    struct StepToFree {
+      StepInstance* daemon{nullptr};
+      std::unique_ptr<StepInstance> non_daemon;
+    };
+    std::vector<StepToFree> steps_to_free;
     absl::flat_hash_set<StepKey> steps_to_free_keys;
     while (m_free_steps_queue_.try_dequeue(elem)) {
       const StepKey key{elem.job_id, elem.step_id};
@@ -2708,27 +2762,34 @@ void JobManager::EvCleanFreeStepsQueueCb_() {
             .epilog_env = job->GetJobEnvMap(),
             .job_cgroup = std::move(job->cgroup)};
         step->daemon_job_cleanup = std::move(cleanup_ctx);
-        steps_to_free.emplace_back(step.get());
+        steps_to_free.push_back({.daemon = step.get()});
         steps_to_free_keys.insert(key);
         continue;
       }
 
-      steps_to_free.emplace_back(step.release());
-      steps_to_free_keys.insert(key);
+      auto owned = std::move(step);
       job->step_map.erase(elem.step_id);
+      steps_to_free.push_back({.non_daemon = std::move(owned)});
+      steps_to_free_keys.insert(key);
     }
 
     if (steps_to_free.empty()) return;
 
     absl::MutexLock lk(&m_free_job_step_mtx_);
-    for (auto* step : steps_to_free) {
+    for (auto& candidate : steps_to_free) {
+      StepInstance* step = candidate.daemon != nullptr
+                               ? candidate.daemon
+                               : candidate.non_daemon.get();
       const StepKey key{step->job_id, step->step_id};
       if (m_completing_step_retry_map_.contains(key)) {
         CRANE_DEBUG("[Step #{}.{}] is already cleaning, ignore clean up.",
                     step->job_id, step->step_id);
         continue;
       }
-      m_completing_step_retry_map_[key] = CompletingStepState{.step = step};
+      CompletingStepState state{.step = step};
+      if (candidate.non_daemon)
+        state.owned_step = std::move(candidate.non_daemon);
+      m_completing_step_retry_map_[key] = std::move(state);
       if (step->err_before_supv_start) continue;
       if (!step->silent_cleanup && !step->IsDaemonStep()) continue;
       steps_to_shutdown.emplace_back(step);

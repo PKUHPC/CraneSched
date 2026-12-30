@@ -41,10 +41,14 @@ using JobCleanupFutureMap =
 
 struct CompletingStepState {
   StepInstance* step = nullptr;
+  // Non-daemon step removed from JobInD::step_map is owned here while its
+  // cleanup is pending. Daemon steps remain owned by JobInD::step_map.
+  std::unique_ptr<StepInstance> owned_step;
   std::chrono::steady_clock::time_point completion_started_at{
       std::chrono::steady_clock::now()};
   int status_wait_count = 0;
   bool sigkill_sent = false;
+  bool cleanup_retry_only = false;
 };
 
 using StepToD = crane::grpc::StepToD;

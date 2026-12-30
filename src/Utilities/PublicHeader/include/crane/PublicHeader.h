@@ -651,6 +651,7 @@ struct SharedGpuConfig {
   std::string type;
   // PR2 requires an explicit region; "off" explicitly excludes enforcement.
   std::string region;
+  std::size_t device_file_count{1};
 };
 
 struct SharedShardConfig {

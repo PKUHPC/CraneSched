@@ -57,6 +57,55 @@ bool NaturalLess(std::string_view a, std::string_view b) {
   return i == a.size();
 }
 
+bool HasLegacyDedicatedShard(const ResourceInNodeV3& allocation) {
+  return allocation.GetSharedDevices().empty() &&
+         allocation.GetGres().name_type_slots_map.contains("shard");
+}
+
+ResourceInNodeV3 WithoutLegacyDedicatedShard(
+    const ResourceInNodeV3& allocation) {
+  ResourceInNodeV3 effective(allocation);
+  effective.GetGres().name_type_slots_map.erase("shard");
+  return effective;
+}
+
+bool NodeHasLegacyDedicatedShard(const CranedMeta& node) {
+  for (const auto& [job, allocation] : node.rn_job_res_map)
+    if (HasLegacyDedicatedShard(allocation)) return true;
+  return false;
+}
+
+void SetSharedDeviceCount(crane::grpc::SharedDeviceResource* device,
+                          uint64_t count) {
+  device->set_shard_count(count);
+  device->set_quota_bytes(
+      device->shard_total() == 0
+          ? 0
+          : count * (device->capacity_bytes() / device->shard_total()));
+}
+
+void HydrateSharedDevice(crane::grpc::SharedDeviceResource* target,
+                         const crane::grpc::SharedDeviceResource& source,
+                         uint64_t count) {
+  *target = source;
+  SetSharedDeviceCount(target, count);
+}
+
+void BlockSharedInventoryForLegacy(ResourceInNodeV3* available) {
+  for (auto& [slot, device] : available->GetSharedDevices())
+    SetSharedDeviceCount(&device, 0);
+}
+
+void RestoreSharedInventoryFromTotal(ResourceInNodeV3* available,
+                                     const ResourceInNodeV3& total) {
+  for (const auto& [slot, device] : total.GetSharedDevices()) {
+    auto& target = available->GetSharedDevices()[slot];
+    target = device;
+    SetSharedDeviceCount(&target, target.shard_total());
+  }
+  available->SetSharedInventory(true);
+}
+
 bool HasNonDefaultRuntimeState(const CranedMeta& node) {
   return node.drain || !node.state_reason.empty() ||
          node.state_reason_uid.has_value() ||
@@ -328,7 +377,22 @@ std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
       }
       total.SetSharedInventory();
       auto available = total;
+      bool has_legacy_shard = false;
+      bool has_shared_allocation = false;
       for (const auto& [job, allocation] : node_meta->rn_job_res_map) {
+        if (HasLegacyDedicatedShard(allocation)) {
+          has_legacy_shard = true;
+          const auto effective = WithoutLegacyDedicatedShard(allocation);
+          if (!(effective <= available)) {
+            node_meta->drain = true;
+            node_meta->state_reason =
+                "Discovery conflicts with live allocation";
+            return nullptr;
+          }
+          available -= effective;
+          continue;
+        }
+        has_shared_allocation |= !allocation.GetSharedDevices().empty();
         if (!(allocation <= available)) {
           node_meta->drain = true;
           node_meta->state_reason = "Discovery conflicts with live allocation";
@@ -336,6 +400,13 @@ std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
         }
         available -= allocation;
       }
+      if (has_legacy_shard && has_shared_allocation) {
+        node_meta->drain = true;
+        node_meta->state_reason =
+            "Legacy dedicated-shard allocation conflicts with shared devices";
+        return nullptr;
+      }
+      if (has_legacy_shard) BlockSharedInventoryForLegacy(&available);
       const auto old_total = node_meta->res_total.ToResourceView();
       node_meta->res_total = std::move(total);
       node_meta->res_avail = std::move(available);
@@ -546,30 +617,38 @@ bool CranedMetaContainer::MallocResources(job_id_t job_id,
     }
     if (!recovering && (!node->alive || node->drain)) return false;
 
+    const bool legacy_shard = recovering && HasLegacyDedicatedShard(allocation);
+    ResourceInNodeV3 effective =
+        legacy_shard ? WithoutLegacyDedicatedShard(allocation) : allocation;
+    if (legacy_shard) {
+      for (const auto& [job, existing_allocation] : node->rn_job_res_map)
+        if (!existing_allocation.GetSharedDevices().empty()) {
+          node->drain = true;
+          node->state_reason =
+              "Legacy dedicated-shard allocation conflicts with shared devices";
+          return false;
+        }
+    }
+
     auto total_it = staged_total.try_emplace(id, node->res_total).first;
     auto avail_it = staged_avail.try_emplace(id, node->res_avail).first;
     if (recovering) {
       for (const auto& [slot, device] : allocation.GetSharedDevices()) {
-        auto& inventory = total_it->second.GetSharedDevices()[slot];
-        const bool need_inventory = inventory.slot_id().empty() ||
-                                    inventory.capacity_bytes() == 0 ||
-                                    inventory.pci_addr().empty();
-        if (need_inventory) {
-          inventory = device;
-          inventory.set_shard_count(device.shard_total());
-          inventory.set_quota_bytes(device.capacity_bytes() /
-                                    device.shard_total() *
-                                    device.shard_total());
-        }
+        auto inventory_it =
+            total_it->second.GetSharedDevices().try_emplace(slot).first;
+        HydrateSharedDevice(&inventory_it->second, device,
+                            device.shard_total());
         total_it->second.SetSharedInventory();
-        auto& available = avail_it->second.GetSharedDevices()[slot];
-        if (available.slot_id().empty() || available.capacity_bytes() == 0 ||
-            available.pci_addr().empty())
-          available = inventory;
+        auto [available_it, available_inserted] =
+            avail_it->second.GetSharedDevices().try_emplace(slot);
+        const uint64_t available_count =
+            available_inserted ? device.shard_total()
+                               : available_it->second.shard_count();
+        HydrateSharedDevice(&available_it->second, device, available_count);
         avail_it->second.SetSharedInventory();
       }
     }
-    if (!(allocation <= avail_it->second)) {
+    if (!(effective <= avail_it->second)) {
       if (recovering) {
         node->drain = true;
         node->state_reason = "Recovered allocation exceeds available resources";
@@ -586,12 +665,16 @@ bool CranedMetaContainer::MallocResources(job_id_t job_id,
     auto avail_it = staged_avail.find(id);
     if (total_it == staged_total.end() || avail_it == staged_avail.end())
       continue;
+    const bool legacy_shard = recovering && HasLegacyDedicatedShard(allocation);
+    const ResourceInNodeV3 effective =
+        legacy_shard ? WithoutLegacyDedicatedShard(allocation) : allocation;
     const auto old_available = node->res_avail.ToResourceView();
     node->res_total = std::move(total_it->second);
     node->res_avail = std::move(avail_it->second);
     node->rn_job_res_map.emplace(job_id, allocation);
-    node->res_avail -= allocation;
+    node->res_avail -= effective;
     node->res_in_use += allocation;
+    if (legacy_shard) BlockSharedInventoryForLegacy(&node->res_avail);
     const auto new_available = node->res_avail.ToResourceView();
     for (const auto& partition : node->static_meta.partition_ids) {
       auto lock_it = part_locks.find(partition);
@@ -686,7 +769,10 @@ void CranedMetaContainer::FreeResourceFromNode(CranedId node_id,
     return;
   }
 
-  ResourceInNodeV3 const& resources = resource_iter->second;
+  ResourceInNodeV3 resources = std::move(resource_iter->second);
+  const bool legacy_shard = HasLegacyDedicatedShard(resources);
+  const ResourceInNodeV3 effective =
+      legacy_shard ? WithoutLegacyDedicatedShard(resources) : resources;
 
   CRANE_TRACE(
       "[RESTRACK] FreeNode: job={} node={} "
@@ -698,8 +784,16 @@ void CranedMetaContainer::FreeResourceFromNode(CranedId node_id,
       static_cast<double>(resources.GetCpuSet().cpu_count));
 
   const auto old_available = node_meta->res_avail.ToResourceView();
-  node_meta->res_avail += resources;
+  node_meta->rn_job_res_map.erase(resource_iter);
+  node_meta->res_avail += effective;
   node_meta->res_in_use -= resources;
+  if (legacy_shard) {
+    if (NodeHasLegacyDedicatedShard(*node_meta))
+      BlockSharedInventoryForLegacy(&node_meta->res_avail);
+    else
+      RestoreSharedInventoryFromTotal(&node_meta->res_avail,
+                                      node_meta->res_total);
+  }
   for (auto& partition_meta : part_meta_ptrs) {
     PartitionGlobalMeta& part_global_meta =
         partition_meta->partition_global_meta;
@@ -709,8 +803,6 @@ void CranedMetaContainer::FreeResourceFromNode(CranedId node_id,
     }
     part_global_meta.res_in_use -= resources;
   }
-
-  node_meta->rn_job_res_map.erase(resource_iter);
 }
 
 void CranedMetaContainer::MallocResourceFromResv(ResvId resv_id,

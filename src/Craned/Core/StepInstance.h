@@ -107,7 +107,8 @@ struct StepInstance {
                         StepStatus status,
                         std::shared_ptr<SupervisorStub> supervisor_stub);
   ~StepInstance() = default;
-  bool CleanUp(bool async = true);
+  enum class CleanupResult { kSuccess, kPending, kFailed };
+  CleanupResult CleanUp(bool async = true);
 
   [[nodiscard]] bool IsDaemonStep() const noexcept {
     return step_to_d.step_type() == crane::grpc::StepType::DAEMON;

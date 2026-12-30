@@ -48,7 +48,7 @@ StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d,
       status(status),
       supervisor_stub(supervisor_stub) {}
 
-bool StepInstance::CleanUp(bool async) {
+StepInstance::CleanupResult StepInstance::CleanUp(bool async) {
   if (this->status != StepStatus::Completing &&
       !IsFinishedStepStatus(this->status)) {
     CRANE_WARN(
@@ -57,79 +57,123 @@ bool StepInstance::CleanUp(bool async) {
         job_id, step_id, static_cast<int>(this->status));
   }
 
-  auto* cgroup = crane_cgroup.release();
-  if (cgroup == nullptr && !HasSharedAllocation()) return true;
+  auto* raw_cgroup = crane_cgroup.release();
+  const bool shared = HasSharedAllocation();
+  if (raw_cgroup == nullptr && (!shared || cg_str.empty()))
+    return CleanupResult::kSuccess;
 
-  auto clean_step_cgroup = [job_id = job_id, step_id = step_id, cgroup,
+  auto clean_step_cgroup = [job_id = job_id, step_id = step_id, raw_cgroup,
                             step_cg_str = this->cg_str,
-                            shared = HasSharedAllocation()]() -> bool {
-    bool cleaned = true;
-    // step_cg_str is e.g. "overflow/job_1/step_0/system"
-    // Clean up any surviving sibling user cgroup before tearing down the step
-    // system cgroup and step_N directory so frozen orphaned children are always
-    // thawed and terminated cleanly without blocking the event loop on async
-    // cleanup.
+                            shared]() -> CleanupResult {
+    if (step_cg_str.empty()) {
+      if (raw_cgroup != nullptr)
+        CgroupManager::KillAndDestroyCgroup(
+            std::unique_ptr<CgroupInterface>{raw_cgroup});
+      return CleanupResult::kSuccess;
+    }
+
     const auto step_cg_path =
         (std::filesystem::path{Common::CgConstant::kSystemCgPathPrefix} /
          Common::CgConstant::kRootCgNamePrefix / step_cg_str)
             .parent_path();
     const auto user_cg_path = step_cg_path / "user";
-    {
-      std::error_code user_ec;
-      if (std::filesystem::exists(
-              CgroupManager::FreezerCgroupPath(user_cg_path.string()),
-              user_ec) ||
-          std::filesystem::exists(user_cg_path, user_ec)) {
-        const auto user_cg_str =
-            (std::filesystem::path{step_cg_str}.parent_path() / "user")
-                .string();
-        auto user_cg_expt =
-            CgroupManager::CreateOrOpenCgroup(user_cg_str, true);
-        if (user_cg_expt.has_value() && user_cg_expt.value()) {
-          CgroupManager::KillAndDestroyCgroup(std::move(user_cg_expt.value()));
-        } else {
-          CgroupManager::ThawCgroupTreeBestEffort(user_cg_path);
-          cleaned = false;
-        }
+    const auto system_cg_path = step_cg_path / "system";
+    const auto user_cg_str =
+        (std::filesystem::path{step_cg_str}.parent_path() / "user").string();
+
+    bool emptied = true;
+    bool open_failed = false;
+    auto destroy_child = [&](const std::string& cg_name,
+                             const std::filesystem::path& path,
+                             std::unique_ptr<CgroupInterface> owned) {
+      std::error_code exists_ec;
+      const bool exists = std::filesystem::exists(path, exists_ec);
+      if (exists_ec) {
+        open_failed = true;
+        return;
       }
+      if (!exists) {
+        if (owned != nullptr)
+          emptied &= CgroupManager::KillAndDestroyCgroup(std::move(owned));
+        return;
+      }
+      if (owned == nullptr) {
+        auto reopened = CgroupManager::CreateOrOpenCgroup(cg_name, true);
+        if (!reopened.has_value() || !reopened.value()) {
+          std::error_code recheck_ec;
+          if (!std::filesystem::exists(path, recheck_ec) && !recheck_ec) return;
+          CgroupManager::ThawCgroupTreeBestEffort(path);
+          open_failed = true;
+          return;
+        }
+        owned = std::move(reopened.value());
+      }
+      emptied &= CgroupManager::KillAndDestroyCgroup(std::move(owned));
+    };
+
+    destroy_child(user_cg_str, user_cg_path, nullptr);
+    destroy_child(step_cg_str, system_cg_path,
+                  std::unique_ptr<CgroupInterface>(raw_cgroup));
+
+    std::error_code user_ec;
+    std::error_code system_ec;
+    const bool user_exists = std::filesystem::exists(user_cg_path, user_ec);
+    const bool system_exists =
+        std::filesystem::exists(system_cg_path, system_ec);
+    if (user_ec || system_ec) {
+      CRANE_ERROR(
+          "[Step #{}.{}] Failed to inspect step cgroup children: {} / {}",
+          job_id, step_id, user_ec.message(), system_ec.message());
+      return shared ? CleanupResult::kFailed : CleanupResult::kSuccess;
+    }
+    if (user_exists || system_exists) {
+      if (!shared) return CleanupResult::kSuccess;
+      if (open_failed || !emptied) {
+        CRANE_ERROR(
+            "[Step #{}.{}] Could not remove shared step cgroups {} / {}",
+            job_id, step_id, user_cg_path, system_cg_path);
+        return CleanupResult::kFailed;
+      }
+      if (CgroupManager::CleanupMayBeDeferred()) return CleanupResult::kPending;
+      CRANE_ERROR(
+          "[Step #{}.{}] Step cgroup children remain after synchronous "
+          "cleanup: {} / {}",
+          job_id, step_id, user_cg_path, system_cg_path);
+      return CleanupResult::kFailed;
     }
 
-    CgroupManager::KillAndDestroyCgroup(
-        std::unique_ptr<CgroupInterface>{cgroup});
-
+    const auto step_parent = user_cg_path.parent_path();
     std::error_code ec;
-    if (std::filesystem::exists(step_cg_path, ec)) {
-      std::filesystem::remove(step_cg_path, ec);
+    const bool parent_exists = std::filesystem::exists(step_parent, ec);
+    if (ec) {
+      CRANE_ERROR(
+          "[Step #{}.{}] Failed to check existence of step cgroup dir {}: {}",
+          job_id, step_id, step_parent, ec.message());
+      return shared ? CleanupResult::kFailed : CleanupResult::kSuccess;
+    }
+    if (parent_exists) {
+      std::filesystem::remove(step_parent, ec);
       if (ec) {
         CRANE_ERROR("[Step #{}.{}] Failed to remove step cgroup dir {}: {}",
-                    job_id, step_id, step_cg_path, ec.message());
-        cleaned = false;
-      } else {
-        CRANE_DEBUG("[Step #{}.{}] Step cgroup dir {} removed.", job_id,
-                    step_id, step_cg_path);
+                    job_id, step_id, step_parent, ec.message());
+        return shared ? CleanupResult::kFailed : CleanupResult::kSuccess;
       }
+      CRANE_DEBUG("[Step #{}.{}] Step cgroup dir {} removed.", job_id, step_id,
+                  step_parent);
     } else {
-      if (ec) {
-        CRANE_ERROR(
-            "[Step #{}.{}] Failed to check existence of step cgroup dir {}: {}",
-            job_id, step_id, step_cg_path, ec.message());
-        cleaned = false;
-      } else {
-        CRANE_DEBUG(
-            "[Step #{}.{}] Step cgroup dir {} does not exist, skip clean.",
-            job_id, step_id, step_cg_path);
-      }
+      CRANE_DEBUG(
+          "[Step #{}.{}] Step cgroup dir {} does not exist, skip clean.",
+          job_id, step_id, step_parent);
     }
-    if (!cleaned && shared)
-      CgroupManager::BlockShardLaunches(
-          "Shared step cleanup incomplete; allocation retained");
-    return cleaned;
+    if (open_failed || !emptied)
+      return shared ? CleanupResult::kFailed : CleanupResult::kSuccess;
+    return CleanupResult::kSuccess;
   };
 
   if (async) {
     g_thread_pool->detach_task(
         [clean = std::move(clean_step_cgroup)]() mutable { (void)clean(); });
-    return true;
+    return CleanupResult::kSuccess;
   }
   return clean_step_cgroup();
 }

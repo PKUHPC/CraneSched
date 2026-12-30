@@ -232,13 +232,55 @@ BpfResult BpfRuntimeInfo::Create_(
 
 BpfResult BpfRuntimeInfo::ResolveIndices_(
     const ManagedDeviceKeysBySlot& device_keys_by_slot) {
+  std::map<DeviceIdentity, DeviceKey> unique_keys;
+  for (const auto& [slot, keys] : device_keys_by_slot)
+    for (const auto& key : keys) unique_keys.try_emplace(Identity(key), key);
+
+  std::map<DeviceIdentity, uint32_t> indices;
+  size_t missing = 0;
+  for (const auto& [identity, key] : unique_keys) {
+    uint32_t index{};
+    if (bpf_map_lookup_elem(m_devices_fd_, &key, &index) == 0) {
+      if (index >= MAX_MANAGED_DEVICES || !m_indices_.contains(index))
+        return std::unexpected("Invalid managed device index in pinned map");
+      indices.emplace(identity, index);
+    } else if (errno == ENOENT) {
+      ++missing;
+    } else {
+      return Error("Read managed device index");
+    }
+  }
+  if (m_indices_.size() + missing > MAX_MANAGED_DEVICES)
+    return std::unexpected("Too many managed device files (maximum 4096)");
+
+  std::vector<std::pair<DeviceKey, uint32_t>> added;
+  uint32_t next = 0;
+  for (const auto& [identity, key] : unique_keys) {
+    if (indices.contains(identity)) continue;
+    while (next < MAX_MANAGED_DEVICES && m_indices_.contains(next)) ++next;
+    if (next >= MAX_MANAGED_DEVICES)
+      return std::unexpected("No free managed device index");
+    if (bpf_map_update_elem(m_devices_fd_, &key, &next, BPF_NOEXIST) < 0) {
+      auto error = Error("Add managed device index");
+      for (const auto& [added_key, added_index] : added) {
+        (void)bpf_map_delete_elem(m_devices_fd_, &added_key);
+        m_indices_.erase(added_index);
+      }
+      return error;
+    }
+    m_indices_.insert(next);
+    indices.emplace(identity, next);
+    added.emplace_back(key, next);
+  }
+
   ManagedDeviceIndicesBySlot resolved;
   for (const auto& [slot, keys] : device_keys_by_slot) {
     for (const auto& key : keys) {
-      uint32_t index;
-      if (bpf_map_lookup_elem(m_devices_fd_, &key, &index) < 0)
-        return Error("Read managed device index for slot " + slot);
-      resolved[slot].push_back(index);
+      const auto it = indices.find(Identity(key));
+      if (it == indices.end())
+        return std::unexpected("Missing resolved device index for slot " +
+                               slot);
+      resolved[slot].push_back(it->second);
     }
   }
   m_device_indices_by_slot_ = std::move(resolved);

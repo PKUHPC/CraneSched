@@ -1625,9 +1625,9 @@ Common::EnvMap CgroupManager::GetResourceEnvMapByResInNode(
   return env_map;
 }
 
-void CgroupManager::KillAndDestroyCgroup(
+bool CgroupManager::KillAndDestroyCgroup(
     std::unique_ptr<CgroupInterface> cgroup) {
-  if (cgroup == nullptr) return;
+  if (cgroup == nullptr) return true;
 
   const auto cgroup_name = cgroup->CgroupName();
   const auto cgroup_path = cgroup->CgroupPath().string();
@@ -1639,6 +1639,7 @@ void CgroupManager::KillAndDestroyCgroup(
   ThawCgroupTreeBestEffort(cgroup->CgroupPath());
 
   int cnt = 0;
+  bool emptied = true;
   while (true) {
     if (cgroup->Empty()) break;
     if (cnt >= 5) {
@@ -1646,6 +1647,7 @@ void CgroupManager::KillAndDestroyCgroup(
           "Couldn't kill the processes in cgroup {} after {} times. "
           "Skipping it.",
           cgroup_name, cnt);
+      emptied = false;
       break;
     }
 
@@ -1656,6 +1658,12 @@ void CgroupManager::KillAndDestroyCgroup(
 
   cgroup->Destroy();
   CRANE_DEBUG("Cgroup {} destroyed.", cgroup_path);
+  return emptied;
+}
+
+bool CgroupManager::CleanupMayBeDeferred() {
+  return m_v2_fs_backend_ &&
+         m_v2_fs_backend_->CleanupMode() == CgroupV2CleanupMode::ASYNC_RMDIR;
 }
 
 CraneExpected<CgroupStrParsedIds> CgroupManager::GetIdsByPid(pid_t pid) {
