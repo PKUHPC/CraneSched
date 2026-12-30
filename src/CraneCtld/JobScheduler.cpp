@@ -5594,61 +5594,53 @@ CraneExpectedRich<void> JobScheduler::ApplyResvTimeUpdate_(
   return {};
 }
 
-CraneExpectedRich<void> JobScheduler::CheckResvJobForUpdate_(
-    const ResvMeta& updated, const JobInCtld& job, bool pending,
-    bool check_nodes, absl::Time now) {
+namespace {
+CraneExpectedRich<void> CheckPendingResvJobForUpdate(const ResvMeta& updated,
+                                                     job_id_t job_id,
+                                                     const auto& job,
+                                                     bool check_nodes,
+                                                     absl::Time now) {
   const auto& name = updated.name;
-  if (job.reservation != name ||
-      job.ReservationCreationOrder() != updated.creation_order)
-    return {};
-  const auto end =
-      pending
-          ? std::max({now, updated.start_time, job.begin_time}) + job.time_limit
-          : job.EndTime();
-  if (end > updated.end_time || (!pending && now < updated.start_time))
+  if (std::max({now, updated.start_time, job.begin_time}) + job.time_limit >
+      updated.end_time)
     return std::unexpected(FormatRichErr(
         CraneErrCode::ERR_EXISTING_JOB,
-        "{} job {} does not fit the updated non-FLEX reservation window",
-        pending ? "Pending" : "Running", job.JobId()));
+        "Pending job {} does not fit the updated non-FLEX reservation window",
+        job_id));
   if (!check_nodes) return {};
-  if (!pending) {
-    for (const auto& node : job.CranedIds()) {
-      if (!updated.craned_ids.contains(node))
-        return std::unexpected(
-            FormatRichErr(CraneErrCode::ERR_EXISTING_JOB,
-                          "Running job {} uses node {} outside reservation {}",
-                          job.JobId(), node, name));
-    }
-    return {};
-  }
   for (const auto& node : job.included_nodes) {
     if (!updated.craned_ids.contains(node))
       return std::unexpected(FormatRichErr(
           CraneErrCode::ERR_EXISTING_JOB,
-          "Pending job {} requests node {} outside reservation {}", job.JobId(),
+          "Pending job {} requests node {} outside reservation {}", job_id,
           node, name));
   }
-  std::vector<uint64_t> capacities;
   auto partition = g_meta_container->GetPartitionMetasPtr(job.partition_id);
+  if (!partition)
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_INVALID_PARTITION,
+        "Partition {} for pending job {} not found", job.partition_id, job_id));
+
+  std::vector<uint64_t> capacities;
+  const auto minimum =
+      job.req_node_res_view + job.req_task_res_view * job.ntasks_per_node_min;
   for (const auto& [node, resource] : updated.res_total.EachNodeResMap()) {
     if (!partition->craned_ids.contains(node) ||
         (!job.included_nodes.empty() && !job.included_nodes.contains(node)) ||
         job.excluded_nodes.contains(node))
       continue;
-    ResourceInNodeV3 node_res;
-    if (!job.req_node_res_view.GetFeasibleResourceInNode(resource, &node_res))
-      continue;
+    ResourceInNodeV3 feasible;
+    if (!minimum.GetFeasibleResourceInNode(resource, &feasible)) continue;
     auto remaining_res = resource;
-    remaining_res -= node_res;
+    remaining_res -= feasible;
     const auto remaining = remaining_res.ToResourceView();
     const auto cpu_capacity =
         static_cast<uint64_t>(remaining.GetCpuCount().raw_value() /
                               job.req_task_res_view.GetCpuCount().raw_value());
-    const auto capacity =
+    const auto extra =
         std::min(cpu_capacity, remaining / job.req_task_res_view);
-    if (capacity >= job.ntasks_per_node_min)
-      capacities.push_back(
-          std::min<uint64_t>(capacity, job.ntasks_per_node_max));
+    capacities.push_back(std::min<uint64_t>(job.ntasks_per_node_min + extra,
+                                            job.ntasks_per_node_max));
   }
   std::ranges::sort(capacities, std::greater<>());
   if (capacities.size() < job.node_num ||
@@ -5657,9 +5649,33 @@ CraneExpectedRich<void> JobScheduler::CheckResvJobForUpdate_(
     return std::unexpected(FormatRichErr(
         CraneErrCode::ERR_EXISTING_JOB,
         "Pending job {} cannot fit the nodes of non-FLEX reservation {}",
-        job.JobId(), name));
+        job_id, name));
   return {};
 }
+
+CraneExpectedRich<void> CheckRunningResvJobForUpdate(const ResvMeta& updated,
+                                                     const JobInCtld& job,
+                                                     bool check_nodes,
+                                                     absl::Time now) {
+  if (job.reservation != updated.name ||
+      job.ReservationCreationOrder() != updated.creation_order)
+    return {};
+  if (job.EndTime() > updated.end_time || now < updated.start_time)
+    return std::unexpected(FormatRichErr(
+        CraneErrCode::ERR_EXISTING_JOB,
+        "Running job {} does not fit the updated non-FLEX reservation window",
+        job.JobId()));
+  if (!check_nodes) return {};
+  for (const auto& node : job.CranedIds()) {
+    if (!updated.craned_ids.contains(node))
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_EXISTING_JOB,
+                        "Running job {} uses node {} outside reservation {}",
+                        job.JobId(), node, updated.name));
+  }
+  return {};
+}
+}  // namespace
 
 CraneExpectedRich<void> JobScheduler::LockAndCheckResvNodes_(
     const ResvMeta& updated, const absl::flat_hash_set<CranedId>& old_nodes,
@@ -5785,26 +5801,36 @@ JobScheduler::MakeResvUpdateReduceEvents_(
 CraneExpectedRich<void> JobScheduler::CheckResvJobsForUpdate_(
     const ResvMeta& updated, absl::Time old_start, absl::Time old_end,
     bool old_flex, bool nodes_changed, absl::Time now) {
+  if (updated.flex) return {};
   const bool restrict_window =
-      !updated.flex && (old_flex || updated.start_time > old_start ||
-                        updated.end_time < old_end);
+      old_flex || updated.start_time > old_start || updated.end_time < old_end;
   if (restrict_window) {
-    for (const auto& [_, job] : m_pending_job_map_) {
+    for (const auto& [id, job] : m_pending_job_map_) {
+      if (job->reservation != updated.name ||
+          job->ReservationCreationOrder() != updated.creation_order)
+        continue;
       if (auto result =
-              CheckResvJobForUpdate_(updated, *job, true, old_flex, now);
+              CheckPendingResvJobForUpdate(updated, id, *job, old_flex, now);
+          !result)
+        return result;
+    }
+    for (const auto& [id, meta] : m_requeuing_jobs_) {
+      if (!meta.reservation || meta.job_to_ctld.reservation() != updated.name ||
+          meta.reservation->creation_order != updated.creation_order)
+        continue;
+      if (auto result = CheckPendingResvJobForUpdate(
+              updated, id, *meta.reservation, old_flex, now);
           !result)
         return result;
     }
   }
-  if (restrict_window || (!updated.flex && nodes_changed)) {
-    for (const auto& [_, job] : m_running_job_map_) {
-      if (auto result = CheckResvJobForUpdate_(updated, *job, false,
-                                               old_flex || nodes_changed, now);
-          !result)
-        return result;
-    }
+  if (!restrict_window && !nodes_changed) return {};
+  for (const auto& [_, job] : m_running_job_map_) {
+    if (auto result = CheckRunningResvJobForUpdate(
+            updated, *job, old_flex || nodes_changed, now);
+        !result)
+      return result;
   }
-
   return {};
 }
 
@@ -7402,9 +7428,12 @@ void JobScheduler::CleanJobStatusChangeQueueCb_() {
 
           // Collect raw ptr for batch EmbeddedDB write (first write:
           // terminal status). ResetAndRequeueJobs_ handles the reset afterward.
-          m_requeuing_jobs_.insert_or_assign(
-              job->JobId(), RequeuingJobMeta{.job_db_id = job->JobDbId(),
-                                             .job_to_ctld = job->JobToCtld()});
+          RequeuingJobMeta meta{.job_db_id = job->JobDbId(),
+                                .job_to_ctld = job->JobToCtld()};
+          if (!job->reservation.empty()) {
+            meta.reservation = std::make_unique<RequeuingResvJob>(*job);
+          }
+          m_requeuing_jobs_.insert_or_assign(job->JobId(), std::move(meta));
           context.rn_job_raw_ptrs.insert(job.get());
           context.requeue_jobs.emplace_back(std::move(job));
           m_running_job_map_.erase(iter);
