@@ -24,6 +24,7 @@
 #include <expected>
 #include <format>
 #include <fpm/fixed.hpp>
+#include <map>
 #include <unordered_map>
 
 #include "protos/Crane.pb.h"
@@ -538,7 +539,12 @@ struct GresCount {
   explicit GresCount(const crane::grpc::GresCount& rhs);
   explicit operator crane::grpc::GresCount() const;
 
-  bool IsZero() const { return total == 0 && specified.empty(); }
+  bool IsZero() const {
+    if (total != 0) return false;
+    for (const auto& [type, count] : specified)
+      if (count != 0) return false;
+    return true;
+  }
 
   GresCount& operator+=(const GresCount& rhs);
   GresCount& operator-=(const GresCount& rhs);
@@ -637,6 +643,33 @@ inline std::string NodeResourceError(uint32_t cpu, uint64_t memory_bytes,
   return {};
 }
 
+inline constexpr uint32_t kShardProtocolVersion = 1;
+using SharedDeviceMap = std::map<SlotId, crane::grpc::SharedDeviceResource>;
+
+struct SharedGpuConfig {
+  SlotId slot_id;
+  std::string type;
+  // PR2 requires an explicit region; "off" explicitly excludes enforcement.
+  std::string region;
+};
+
+struct SharedShardConfig {
+  std::string type;
+  std::vector<SlotId> device_files;
+  uint64_t count{0};
+};
+
+// Throws invalid_argument for ambiguous, duplicate or unsupported bindings.
+// PR2 supports one explicit GPU/shard binding per node; count-only and
+// multi-GPU normalization belongs to PR3.
+SharedDeviceMap NormalizeSharedDevices(
+    const std::vector<SharedGpuConfig>& gpus,
+    const std::vector<SharedShardConfig>& shards, bool enforce_device_memory);
+
+// Compares physical identity and mapping, ignoring the count/quota being held.
+bool SameSharedDeviceSnapshot(const crane::grpc::SharedDeviceResource& lhs,
+                              const crane::grpc::SharedDeviceResource& rhs);
+
 // ResourceInNodeV3: Execution phase resource tracking for a single node
 // Tracks actual hardware resources with specific slot IDs for affinity
 class ResourceInNodeV3 {
@@ -674,6 +707,13 @@ class ResourceInNodeV3 {
   const DedicatedResourceInNode& GetGres() const;
   DedicatedResourceInNode& GetGres();
 
+  const SharedDeviceMap& GetSharedDevices() const { return m_shared_devices_; }
+  SharedDeviceMap& GetSharedDevices() { return m_shared_devices_; }
+  bool IsSharedInventory() const { return m_shared_inventory_; }
+  void SetSharedInventory(bool inventory = true) {
+    m_shared_inventory_ = inventory;
+  }
+
   // Deprecated: will be removed after TimeResMap migrates to ResourceView.
   // Use ResourceView::Min() for new code.
   [[deprecated("Use ResourceView::Min() after TimeResMap migration")]]
@@ -687,6 +727,8 @@ class ResourceInNodeV3 {
   uint64_t m_memory_bytes_{0};
   uint64_t m_memory_sw_bytes_{0};
   DedicatedResourceInNode m_gres_;
+  SharedDeviceMap m_shared_devices_;
+  bool m_shared_inventory_{false};
 
   friend ResourceInNodeV3 operator+(const ResourceInNodeV3& lhs,
                                     const ResourceInNodeV3& rhs);
@@ -725,7 +767,7 @@ class ResourceV3 {
   void SetToZero();
 
   // Convert to ResourceView (aggregates all nodes to counts only)
-  ResourceView View() const noexcept;
+  ResourceView View() const;
 
   std::unordered_map<std::string, ResourceInNodeV3>& EachNodeResMap() {
     return m_each_node_res_map_;
