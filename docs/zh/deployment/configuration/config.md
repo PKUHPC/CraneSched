@@ -236,6 +236,7 @@ Craned:
   CraneCtldTimeout: 5     # cranectld 连接超时时间
   KillWait: 30
   SupervisorCompletionTimeout: 30
+  ConstrainDeviceMemory: false
   ConstrainSwapSpace: true
   AllowedSwapSpace: 0
 ```
@@ -272,6 +273,8 @@ cgroup 创建）。设为 `0` 表示不写入限额，保持 `max`。修改后�
 生效，已有运行中作业保留创建时的 `pids.max`。
 
 `Craned.ConstrainSwapSpace`（布尔值，默认 `true`）控制是否在 cgroup 中限制 swap 使用量（cgroup v2 写 `memory.swap.max`，cgroup v1 写 `memory.memsw.limit_in_bytes`）；设为 `false` 时不限制 swap。`Craned.AllowedSwapSpace`（`0`–`100` 的数值，默认 `0`）在开启 `ConstrainSwapSpace` 时设置允许使用的 swap 占已分配内存上限的百分比（默认 `0` 表示不允许额外使用 swap，使 cgroup v1 与 v2 行为一致）。修改后需重启 Craned；新策略仅对新创建的 cgroup 和新启动的 Supervisor 生效，已有运行中的作业会保持原有 swap 限制直至结束。
+
+`Craned.ConstrainDeviceMemory`（布尔值，默认 `false`）控制显式 GPU shard 的设备内存强制。`false` 仅按库存执行调度共享和整卡/shard 互斥，不写入 `dmem.max`/`dmem.min` 配额；`true` 会在放行工作负载前同时实施设备 ACL 与精确的 `dmem.max`/`dmem.min` 字节限额，要求 cgroup v2、可用的 dmem 控制器和 eBPF 支持。缺少显式映射、dmem 能力、策略不匹配或清理不完整时按失败关闭处理，不发布可运行库存。修改后需重启 Craned；运行中分配的 dmem 限制只做只读核对，配置变化会使恢复失败并隔离节点。
 
 ## 高级选项
 
@@ -368,6 +371,38 @@ DeviceCDIRegex 与 DeviceCDIList 二选一，且同 name:type 下的**所有设�
 | AMD/海光DCU | /dev/dri/renderD128... | hip         |
 | 昇腾        | /dev/davinci0 ...       | ascend      |
 | 天数智芯    | /dev/iluvatar0 ...      | nvidia      |
+
+#### 显式 GPU shard 共享
+
+NVIDIA 节点可把一份显式配置的物理 GPU 划分为固定数量的 shard。节点配置必须同时给出 `gpu` 与 `shard` 条目，且只支持一个 `shard` 映射、单个设备文件绑定：
+
+```yaml
+Nodes:
+  - name: "gpu01"
+    cpu: 16
+    memory: 64G
+    gres:
+      - name: gpu
+        type: a100
+        DeviceFileList:
+          - /dev/nvidia3
+        EnvInjector: nvidia
+        # 必须显式指定内核 dmem.capacity 中的 region；off 表示禁用共享
+        DmemRegion: gpu/0000:03:00/vidmem
+      - name: shard
+        type: a100
+        DeviceFileList:
+          - /dev/nvidia3
+        # 物理 GPU 的总 shard 数，必须为正整数
+        Count: 16
+```
+
+- 启用 `shard` 时，节点上的每个 `gpu` 条目都必须设置非空的 `DmemRegion` 或 `off`。`DmemRegion` 必须与内核 `dmem.capacity` 中的 region 一致；不会自动探测 PCI 地址或 region。`off` 会把该 GPU 排除出共享调度。
+- `shard` 的 `type` 必须与对应物理 GPU 的 `type` 一致；`Count` 是物理 GPU 可切分的总数，必须是正整数。每个 shard 的字节配额为 `floor(capacity_bytes / Count) * allocated_shards`。
+- 共享分配与整卡 GPU 分配互斥：只要该 GPU 仍有 shard 被占用，整卡请求就不会被调度；分配整卡后也不会再分配该 GPU 的 shard。释放会幂等恢复库存。
+- 作业可用 `--gres=shard:a100:4`（或 `--gres=shard:4`）请求 shard，必须是单节点；`shard` 请求不支持数组作业、reservation 或共享容器步骤，多节点请求和单个 `shard` 映射绑定多个 GPU 文件会被拒绝。普通 GPU 节点不配置 `shard` 时无需设置 `DmemRegion`，原有整卡行为不变。
+- 启用 `EnableSlurmCompatibleEnv` 时，共享分配还会生成 `SLURM_SHARDS_ON_NODE` 和 `SLURM_SHARD_MEM_PER_GPU`（每项为 `PCI=<MiB>M`，逗号分隔，例如 `0000:03:00.0=1024M`）；无论开关是否启用，都会清除继承的同名旧变量。详见[作业环境变量](../../reference/job_env_vars.md)。
+- 启用 `ConstrainDeviceMemory` 时，Craned 在启动工作负载前写入并回读 `dmem.max`/`dmem.min`；Supervisor 启动前重新校验 cgroup 策略、分配快照和配额，恢复只读校验且不回写运行中配额。若 cgroup ACL、dmem 写入/回读、快照或清理失败，Craned 会创建 `CraneBaseDir/shard-launch-blocked`（内容为原因），阻止新的共享或整卡 GPU 工作负载启动，并在注册/心跳时请求节点 drain。该标记跨重启保留；处理时先 drain 节点、等待相关分配清理或结束后删除标记并重启 Craned。不要在运行中手动删除 `CraneBaseDir/shared-cgroup-snapshots` 下的快照。
 
 ### 队列限制
 

@@ -350,6 +350,8 @@ CraneSched 默认生成下列变量。要关闭此功能，请在[集群配置](
 | `SLURM_CPUS_ON_NODE`、`SLURM_CPUS_PER_TASK` | 当前执行单元在本节点的 CPU 分配量，以及每任务请求的 CPU 数 |
 | `SLURM_MEM_PER_NODE` | 当前执行单元在本节点的内存，按 1024² 字节换算的整数，不带 `M` 后缀 |
 | `SLURM_GPUS_ON_NODE` | 本节点上非零的作业 GPU 数；作业步 GPU 数大于零时会替换该值。零 GPU 的作业步不会清除继承值，因此不能仅凭此变量判断该步已分配 GPU。 |
+| `SLURM_SHARDS_ON_NODE` | 当前共享分配在本节点的 shard 总数。仅在开关启用且分配了共享 shard 时生成；否则清除继承的同名变量。 |
+| `SLURM_SHARD_MEM_PER_GPU` | 当前共享分配的每 GPU 字节配额列表，格式为 `PCI=<MiB>M` 的逗号分隔项（配额按 MiB 向下取整，例如 `0000:03:00.0=1024M`）。仅在开关启用、存在 PCI 与正配额时生成；否则清除继承的同名变量。 |
 | `SLURM_CPU_BIND_TYPE` | 当前设置为 `none`；不表示已实现 Slurm 的 `--cpu-bind` 选项 |
 | `SLURM_EXTERNAL_LAUNCHER` | 外部启动器步骤设置为 `1`；`crun` 也会读取此变量以启用该模式，见[crun](../command/crun.md) |
 
