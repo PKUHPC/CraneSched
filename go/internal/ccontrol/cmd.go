@@ -738,6 +738,14 @@ func executeUpdateReservationCommand(command *CControlCommand) error {
 			}
 			req.DurationSeconds = &seconds
 		case "account", "user":
+			if util.IsSlurmOutputMode() {
+				for name := range strings.SplitSeq(value, ",") {
+					name = strings.TrimSpace(name)
+					if strings.HasPrefix(name, "+") || strings.HasPrefix(name, "-") {
+						return util.NewCraneErr(util.ErrorCmdArg, "incremental reservation "+key+" updates are not supported; specify the complete allowed list")
+					}
+				}
+			}
 			allowed, denied, err := util.ParsePosNegList(value)
 			if err != nil {
 				return util.NewCraneErr(util.ErrorCmdArg, err.Error())

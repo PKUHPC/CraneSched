@@ -26,9 +26,11 @@ import (
 func showHelp() {
 	commandName := "ccontrol"
 	traceTargets := "online craned nodes"
+	reservationAccess := "Account/User replace the respective list. Prefix names with '-' to deny access."
 	if util.IsSlurmOutputMode() {
 		commandName = "scontrol"
 		traceTargets = "online nodes"
+		reservationAccess = "Accounts/Users accept complete allowed lists only. Signed names are unsupported."
 	}
 	help := fmt.Sprintf(`CraneSched Control Tool (%s) - version %s
 
@@ -117,7 +119,7 @@ COMMANDS:
     Ordinary reservations cannot remove nodes used by their allocated jobs; FLEX jobs keep running.
     A node-only update leaves pending jobs queued even if they no longer fit the reservation.
     StartTime can only change before the reservation starts; its duration is preserved.
-    Account/User replace the respective list; prefix names with '-' to deny access.
+    %s
     Empty Account/User clears that list; at least one access list must remain.
     Access-list changes affect future submission checks; admitted jobs retain access.
     Shortening a non-FLEX window or disabling FLEX is rejected if existing jobs cannot fit.
@@ -176,6 +178,6 @@ GLOBAL OPTIONS:
   --json, -J     Format output as JSON
   --config, -C   Specify an alternative configuration file
   
-`, commandName, util.Version(), commandName, traceTargets)
+`, commandName, util.Version(), commandName, traceTargets, reservationAccess)
 	fmt.Println(help)
 }

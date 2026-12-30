@@ -956,7 +956,11 @@ func normalizeScontrolReservationUpdate(args []string) ([]string, error) {
 		if arg == "update" {
 			update = true
 		}
-		if key, _, _, ok := splitWrapperAssignment(arg); ok && (key == "reservation" || key == "reservationname") {
+		key, _, _, ok := splitWrapperAssignment(arg)
+		if !ok {
+			key = strings.ToLower(arg)
+		}
+		if key == "reservation" || key == "reservationname" {
 			reservation = true
 		}
 	}
@@ -981,17 +985,6 @@ func normalizeScontrolReservationUpdate(args []string) ([]string, error) {
 		case "duration":
 			if seconds, infinite, err := utils.ParseSlurmDuration(value); err == nil && !infinite {
 				args[i] = key + op + util.SecondTimeFormat(seconds)
-			}
-		case "account", "accounts", "user", "users":
-			if len(value) >= 2 && ((value[0] == '\'' && value[len(value)-1] == '\'') ||
-				(value[0] == '"' && value[len(value)-1] == '"')) {
-				value = value[1 : len(value)-1]
-			}
-			for name := range strings.SplitSeq(value, ",") {
-				name = strings.TrimSpace(name)
-				if strings.HasPrefix(name, "+") || strings.HasPrefix(name, "-") {
-					return nil, fmt.Errorf("incremental reservation %s updates are not supported; specify the complete allowed list", key)
-				}
 			}
 		}
 	}

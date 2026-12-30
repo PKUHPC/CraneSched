@@ -11,6 +11,7 @@ import (
 
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/testutil"
+	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"github.com/tidwall/gjson"
 	"google.golang.org/grpc"
 )
@@ -319,6 +320,33 @@ func TestReservationUpdateOptions(t *testing.T) {
 		before := len(client.updates)
 		if err := executeUpdateCommand(command); err == nil || !strings.Contains(err.Error(), "duplicate reservation attribute") || len(client.updates) != before {
 			t.Fatalf("duplicate update %q: err=%v, requests before=%d after=%d", option, err, before, len(client.updates))
+		}
+	}
+}
+
+func TestSlurmReservationUpdateAccessLists(t *testing.T) {
+	withOutputMode(t, util.OutputModeSlurm)
+	oldStub := stub
+	t.Cleanup(func() { stub = oldStub })
+	client := &reservationClient{}
+	stub = client
+	for _, input := range []string{
+		"ReservationName=class Users -bob",
+		"ReservationName class Users=-bob",
+		"Reservation class Accounts +students",
+		"ReservationName=class Accounts=+students",
+		"ReservationName=class Users='-bob'",
+		`ReservationName=class Users="alice,-bob"`,
+		"ReservationName=class Accounts='+students'",
+		`ReservationName=class Accounts="-students"`,
+	} {
+		args := append([]string{"update"}, strings.Fields(input)...)
+		command, err := ParseCControlCommand(getCmdStringByArgs(preParseGlobalFlags(args)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := executeUpdateCommand(command); err == nil || !strings.Contains(err.Error(), "complete allowed list") || len(client.updates) != 0 {
+			t.Fatalf("%s: err=%v, updates=%v", input, err, client.updates)
 		}
 	}
 }

@@ -316,6 +316,7 @@ func TestNormalizeScontrolReservationUpdate(t *testing.T) {
 		want []string
 	}{
 		{[]string{"UPDATE", "ReservationName=class", "Duration=120", "Flags=FLEX"}, []string{"ccontrol", "update", "reservationname=class", "duration=02:00:00", "flex=true"}},
+		{[]string{"update", "ReservationName", "class", "Duration=4", "Flags=-FLEX"}, []string{"ccontrol", "update", "ReservationName", "class", "duration=00:04:00", "flex=false"}},
 		{[]string{"update", "Reservation=class", "Duration=1-02:00", "Flags-=FLEX"}, []string{"ccontrol", "update", "reservation=class", "duration=1-02:00:00", "flex=false"}},
 		{[]string{"update", "ReservationName=class", "Flags=-FLEX", "Accounts=research-team", "Users="}, []string{"ccontrol", "update", "reservationname=class", "flex=false", "accounts=research-team", "users="}},
 		{[]string{"update", "ReservationName=class", "Accounts='research-team'", `Users="alice,bob"`}, []string{"ccontrol", "update", "reservationname=class", "accounts='research-team'", `users="alice,bob"`}},
@@ -331,7 +332,7 @@ func TestNormalizeScontrolReservationUpdate(t *testing.T) {
 			t.Errorf("args=%v: got %v, err=%v; want %v", tc.args, got, err, tc.want)
 		}
 	}
-	for _, option := range []string{"Flags=MAINT", "Flags=FLEX,MAINT", "Users=alice,-bob", "Accounts=+students", "Users='-bob'", `Users="alice,-bob"`, "Accounts='+students'", `Accounts="-students"`} {
+	for _, option := range []string{"Flags=MAINT", "Flags=FLEX,MAINT"} {
 		_, err := normalizeScontrolReservationUpdate(normalizeScontrolArgs([]string{"update", "ReservationName=class", option}))
 		if err == nil {
 			t.Errorf("unsupported update %q accepted", option)
