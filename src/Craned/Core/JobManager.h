@@ -139,7 +139,9 @@ class JobManager {
       job_id_t job_id, step_id_t step_id,
       std::optional<int64_t> time_limit_seconds,
       std::optional<int64_t> deadline_time,
-      grpc::ServerContext* context = nullptr);
+      grpc::ServerContext* context = nullptr,
+      std::optional<int64_t> time_limit_remaining_ms = std::nullopt,
+      std::optional<int64_t> deadline_remaining_ms = std::nullopt);
 
   std::optional<JobInfoOfUid> QueryJobInfoOfUid(uid_t uid);
 
@@ -185,13 +187,12 @@ class JobManager {
                                   bool node_launch_fault = false,
                                   std::string node_drain_reason = {});
 
-  void StepStatusChangeAsync(job_id_t job_id, step_id_t step_id,
-                             crane::grpc::JobStatus new_status,
-                             uint32_t exit_code,
-                             std::optional<std::string> reason,
-                             std::optional<crane::grpc::JobStatus> final_status,
-                             const google::protobuf::Timestamp& timestamp,
-                             bool mpi_failure = false);
+  void StepStatusChangeAsync(
+      job_id_t job_id, step_id_t step_id, crane::grpc::JobStatus new_status,
+      uint32_t exit_code, std::optional<std::string> reason,
+      std::optional<crane::grpc::JobStatus> final_status,
+      const google::protobuf::Timestamp& timestamp, bool mpi_failure = false,
+      std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
 
   // Wait internal libuv base loop to exit...
   void Wait();
@@ -287,7 +288,8 @@ class JobManager {
       uint32_t exit_code, std::optional<std::string> reason,
       std::optional<crane::grpc::JobStatus> final_status,
       const google::protobuf::Timestamp& timestamp, bool mpi_failure = false,
-      bool node_launch_fault = false, std::string node_drain_reason = {});
+      bool node_launch_fault = false, std::string node_drain_reason = {},
+      std::optional<int64_t> monotonic_elapsed_ms = std::nullopt);
 
   // Contains all the jobs that are running on this Craned node.
   JobMap m_job_map_;

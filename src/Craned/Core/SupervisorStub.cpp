@@ -201,7 +201,9 @@ CraneErrCode SupervisorStub::TerminateStep(
 CraneErrCode SupervisorStub::ChangeStepTimeConstraint(
     std::optional<int64_t> time_limit_seconds,
     std::optional<int64_t> deadline_time,
-    std::optional<std::chrono::system_clock::time_point> deadline) {
+    std::optional<std::chrono::system_clock::time_point> deadline,
+    std::optional<int64_t> time_limit_remaining_ms,
+    std::optional<int64_t> deadline_remaining_ms) {
   ClientContext context;
   ConfigureRpcContext(context, deadline);
   crane::grpc::supervisor::ChangeStepTimeConstraintRequest request;
@@ -213,6 +215,14 @@ CraneErrCode SupervisorStub::ChangeStepTimeConstraint(
 
   if (deadline_time) {
     request.set_deadline_time(deadline_time.value());
+  }
+
+  if (time_limit_remaining_ms) {
+    request.set_time_limit_remaining_ms(time_limit_remaining_ms.value());
+  }
+
+  if (deadline_remaining_ms) {
+    request.set_deadline_remaining_ms(deadline_remaining_ms.value());
   }
 
   auto ok = m_stub_->ChangeStepTimeConstraint(&context, request, &reply);

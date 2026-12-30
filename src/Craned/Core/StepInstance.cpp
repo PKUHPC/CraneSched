@@ -29,12 +29,19 @@
 
 namespace Craned {
 using namespace std::literals::chrono_literals;
-StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d)
+StepInstance::StepInstance(
+    const crane::grpc::StepToD& step_to_d,
+    std::chrono::steady_clock::time_point created_steady_time)
     : job_id(step_to_d.job_id()),
       step_id(step_to_d.step_id()),
       supv_pid(0),
       step_to_d(step_to_d),
       requested_gids(step_to_d.gids().begin(), step_to_d.gids().end()),
+      created_steady_time(created_steady_time),
+      pre_dispatch_elapsed_ms(step_to_d.has_pre_dispatch_elapsed_ms() &&
+                                      step_to_d.pre_dispatch_elapsed_ms() > 0
+                                  ? step_to_d.pre_dispatch_elapsed_ms()
+                                  : 0),
       status(StepStatus::Configuring) {}
 
 StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d,
@@ -45,6 +52,7 @@ StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d,
       supv_pid(supv_pid),
       step_to_d(step_to_d),
       requested_gids(step_to_d.gids().begin(), step_to_d.gids().end()),
+      created_steady_time(std::nullopt),
       status(status),
       supervisor_stub(supervisor_stub) {}
 
@@ -300,6 +308,23 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
     init_req.set_crane_base_dir(g_config.CraneBaseDir);
     init_req.set_crane_script_dir(g_config.CranedScriptDir);
     init_req.mutable_step_spec()->CopyFrom(step_to_d);
+    if (const auto local_pre_ms = LocalMonotonicElapsedMs();
+        local_pre_ms.has_value()) {
+      init_req.set_pre_supervisor_elapsed_ms(pre_dispatch_elapsed_ms +
+                                             *local_pre_ms);
+      // Remaining durations were refreshed by the controller at RPC send time;
+      // deduct only local preparation time elapsed since AllocSteps receipt.
+      if (init_req.step_spec().has_deadline_remaining_ms()) {
+        init_req.mutable_step_spec()->set_deadline_remaining_ms(
+            init_req.step_spec().deadline_remaining_ms() - *local_pre_ms);
+      }
+      if (init_req.step_spec().has_time_limit_remaining_ms()) {
+        init_req.mutable_step_spec()->set_time_limit_remaining_ms(
+            init_req.step_spec().time_limit_remaining_ms() - *local_pre_ms);
+      }
+    } else if (pre_dispatch_elapsed_ms > 0) {
+      init_req.set_pre_supervisor_elapsed_ms(pre_dispatch_elapsed_ms);
+    }
     for (const auto& [craned_id, endpoint] : node_endpoints) {
       (*init_req.mutable_craned_id_to_node_hostname())[craned_id] =
           endpoint.hostname();

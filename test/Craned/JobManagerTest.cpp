@@ -1103,4 +1103,33 @@ TEST_F(EpilogCleanupIntegrationTest,
   }
 }
 
+TEST_F(JobManagerTest, StepInstanceCreatedSteadyTimeTracksPreAllocationDelay) {
+  crane::grpc::StepToD step;
+  step.set_job_id(601);
+  step.set_step_id(1);
+  step.set_uid(getuid());
+  step.add_gids(getgid());
+  step.set_deadline_remaining_ms(100);
+  step.set_pre_dispatch_elapsed_ms(5000);
+
+  const auto earlier = std::chrono::steady_clock::now() - 250ms;
+  StepInstance inst(step, earlier);
+  ASSERT_TRUE(inst.LocalMonotonicElapsedMs().has_value());
+  EXPECT_GE(*inst.LocalMonotonicElapsedMs(), 240);
+  EXPECT_LT(*inst.LocalMonotonicElapsedMs(), 2000);
+  // Remaining deadline deducts only local prep time (not pre-dispatch wait,
+  // which was already accounted for when refreshing remaining_ms at RPC send).
+  EXPECT_LT(step.deadline_remaining_ms() - *inst.LocalMonotonicElapsedMs(), 0);
+
+  // Accounting elapsed includes both pre-dispatch wait and local prep time.
+  const auto local_before = inst.LocalMonotonicElapsedMs();
+  const auto total_ms = inst.MonotonicElapsedMs();
+  const auto local_after = inst.LocalMonotonicElapsedMs();
+  ASSERT_TRUE(local_before.has_value());
+  ASSERT_TRUE(total_ms.has_value());
+  ASSERT_TRUE(local_after.has_value());
+  EXPECT_GE(*total_ms, 5000 + *local_before);
+  EXPECT_LE(*total_ms, 5000 + *local_after);
+}
+
 }  // namespace Craned

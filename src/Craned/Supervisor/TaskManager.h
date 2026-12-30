@@ -293,6 +293,15 @@ class StepInstance {
 
   // OOM monitoring methods
   void InitOomMonitor();
+  int64_t SupervisorElapsedMs() const {
+    return std::max<int64_t>(
+        0, std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - m_steady_start_time_)
+               .count());
+  }
+  int64_t MonotonicElapsedMs() const {
+    return m_pre_supervisor_elapsed_ms_ + SupervisorElapsedMs();
+  }
   void RecordTaskResult(StepStatus new_status, uint32_t exit_code,
                         std::optional<std::string> reason,
                         const TaskFinalInfo& final_info);
@@ -313,6 +322,10 @@ class StepInstance {
   bool m_has_explicit_termination_{false};
   std::string m_task_oom_reason_;
   std::atomic<StepStatus> m_status_{StepStatus::Configuring};
+  int64_t m_pre_supervisor_elapsed_ms_{
+      std::max<int64_t>(0, g_config.PreSupervisorElapsedMs)};
+  std::chrono::steady_clock::time_point m_steady_start_time_{
+      std::chrono::steady_clock::now()};
   crane::grpc::StepToD m_step_to_supv_;
   std::unique_ptr<cri::CriClient> m_cri_client_;
   std::unique_ptr<CforedClient> m_cfored_client_;
@@ -762,7 +775,9 @@ class TaskManager {
 
   std::future<CraneErrCode> ChangeStepTimeConstraintAsync(
       std::optional<int64_t> time_limit, std::optional<int64_t> deadline_time,
-      grpc::ServerContext* context = nullptr);
+      grpc::ServerContext* context = nullptr,
+      std::optional<int64_t> time_limit_remaining_ms = std::nullopt,
+      std::optional<int64_t> deadline_remaining_ms = std::nullopt);
 
   std::future<CraneErrCode> SetStepSuspendedAsync(
       bool suspended, grpc::ServerContext* context = nullptr);
@@ -813,6 +828,10 @@ class TaskManager {
     Kind kind{Kind::kSuspend};
     std::optional<int64_t> time_limit{std::nullopt};
     std::optional<int64_t> deadline_time{std::nullopt};
+    std::optional<int64_t> time_limit_remaining_ms{std::nullopt};
+    std::optional<int64_t> deadline_remaining_ms{std::nullopt};
+    std::chrono::steady_clock::time_point received_at{
+        std::chrono::steady_clock::now()};
     std::optional<std::chrono::system_clock::time_point> rpc_deadline{
         std::nullopt};
     std::promise<CraneErrCode> ok_prom;
@@ -888,7 +907,9 @@ class TaskManager {
   void HandleChangeStepTimeConstraint_(StepControlQueueElem& elem);
   void HandleSuspendStep_(std::promise<CraneErrCode>& prom);
   void HandleResumeStep_(std::promise<CraneErrCode>& prom);
-  std::optional<absl::Time> CurrentDeadlineTime_() const;
+  std::optional<absl::Time> CurrentDeadlineTimeAt_(
+      std::chrono::steady_clock::time_point steady_now,
+      absl::Time wall_now) const;
   std::optional<absl::Duration> TimeLimitRemainingAt_(
       std::chrono::steady_clock::time_point steady_now) const;
   void RearmStepTimers_(std::chrono::steady_clock::time_point steady_now,
@@ -973,7 +994,14 @@ class TaskManager {
   // to true.
   std::atomic_bool m_allow_daemon_shutdown_{false};
 
+  using SteadyMsTimePoint = std::chrono::time_point<std::chrono::steady_clock,
+                                                    std::chrono::milliseconds>;
+
   StepInstance m_step_;
+  std::optional<absl::Duration> m_time_limit_active_budget_;
+  std::optional<absl::Duration> m_ctld_initial_time_limit_active_budget_;
+  std::optional<SteadyMsTimePoint> m_deadline_steady_end_;
+  bool m_has_live_time_limit_update_{false};
   std::unordered_map<TaskExecId, task_id_t> m_exec_id_task_id_map_;
 };
 

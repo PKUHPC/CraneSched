@@ -70,7 +70,9 @@ class SupervisorStub {
       std::optional<int64_t> time_limit_seconds,
       std::optional<int64_t> deadline_time,
       std::optional<std::chrono::system_clock::time_point> deadline =
-          std::nullopt);
+          std::nullopt,
+      std::optional<int64_t> time_limit_remaining_ms = std::nullopt,
+      std::optional<int64_t> deadline_remaining_ms = std::nullopt);
   CraneErrCode SetStepSuspended(
       bool suspended,
       std::optional<std::chrono::system_clock::time_point> deadline =
