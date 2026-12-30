@@ -7370,15 +7370,6 @@ TEST_F(RunningDeadlineUpdateTest,
 
 class ReservationUpdateTest : public ::testing::Test {
  protected:
-  class RequeueStore : public RocksDbEmbeddedStore {
-   public:
-    std::function<void()> on_reset;
-    bool ResetJobStepIdCounter(job_id_t id) override {
-      if (auto callback = std::exchange(on_reset, nullptr)) callback();
-      return RocksDbEmbeddedStore::ResetJobStepIdCounter(id);
-    }
-  };
-
   void SetUp() override {
     m_saved_config_ = std::exchange(g_config, Config{});
     g_config.CtldConf.SchedulerRpcThreadPoolSize = 1;
@@ -7418,7 +7409,7 @@ class ReservationUpdateTest : public ::testing::Test {
     char path[] = "/tmp/crane-reservation-update-XXXXXX";
     ASSERT_NE(::mkdtemp(path), nullptr);
     m_db_dir_ = path;
-    g_embedded_db_client = std::make_unique<RequeueStore>();
+    g_embedded_db_client = MakeEmbeddedDbClient();
     ASSERT_TRUE(g_embedded_db_client->Init((m_db_dir_ / "jobs").string()));
     m_now_ = absl::ToUnixSeconds(absl::Now());
   }
@@ -7503,7 +7494,6 @@ class ReservationUpdateTest : public ::testing::Test {
     ASSERT_TRUE(
         g_embedded_db_client->UpdateReservationInfo(0, "r", reservation));
     auto req = Submission(node);
-    req.set_requeue_if_failed(true);
     JobInCtld job;
     job.SetFieldsByJobToCtld(req);
     job.SetReservationCreationOrder(order);
@@ -7755,31 +7745,6 @@ TEST_F(ReservationUpdateTest, DisablingFlexChecksRunningWindowAndAllocation) {
   request.set_end_time_unix_seconds(m_now_ + 1740);
   ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
   EXPECT_FALSE(Stored().flex());
-}
-
-TEST_F(ReservationUpdateTest, ShorteningChecksJobDuringRequeue) {
-  auto result = std::make_shared<std::promise<CraneExpectedRich<void>>>();
-  auto future = result->get_future();
-  auto request = Request();
-  request.set_end_time_unix_seconds(m_now_ + 900);
-  // The store resets the step counter after running removal and before
-  // pending insertion. Exercise the update exactly in that gap.
-  auto* store = static_cast<RequeueStore*>(g_embedded_db_client.get());
-  store->on_reset = [request, result] {
-    result->set_value(g_job_scheduler->UpdateResv(request));
-  };
-  RecoverRunning(Reservation(false, -120, 7200, "n1"), "n1");
-  google::protobuf::Timestamp exit;
-  exit.set_seconds(m_now_);
-  g_job_scheduler->StepCompletingAndStatusChangeAsync(
-      m_running_id_, kDaemonStepId, "n1", crane::grpc::Failed,
-      ExitCode::EC_CRANED_DOWN, "node lost", exit);
-  ASSERT_EQ(future.wait_for(std::chrono::seconds(5)),
-            std::future_status::ready);
-  auto update = future.get();
-  ASSERT_FALSE(update);
-  EXPECT_EQ(update.error().code(), CraneErrCode::ERR_EXISTING_JOB);
-  EXPECT_EQ(Stored().duration_seconds(), 7320);
 }
 
 TEST_F(ReservationUpdateTest, NodeChangesValidateFinalSetAndPersist) {

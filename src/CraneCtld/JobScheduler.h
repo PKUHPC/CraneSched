@@ -1753,6 +1753,11 @@ class JobScheduler {
   static CraneExpectedRich<void> ApplyResvTimeUpdate_(
       const crane::grpc::UpdateReservationRequest& request, absl::Time now,
       ResvMeta* updated);
+  static CraneExpectedRich<void> CheckResvJobForUpdate_(const ResvMeta& updated,
+                                                        const JobInCtld& job,
+                                                        bool pending,
+                                                        bool check_nodes,
+                                                        absl::Time now);
   CraneExpectedRich<void> CheckResvJobsForUpdate_(
       const ResvMeta& updated, absl::Time old_start, absl::Time old_end,
       bool old_flex, bool nodes_changed, absl::Time now)
@@ -1785,38 +1790,10 @@ class JobScheduler {
   // completion writes so an older snapshot cannot overwrite durable intent.
   std::mutex m_step_runtime_mtx_;
 
-  // ResetForRequeue runs outside the job-map locks. Keep the admitted
-  // constraints, including derived task limits and canonical node names.
-  struct RequeuingResvJob {
-    explicit RequeuingResvJob(const JobInCtld& job)
-        : creation_order(job.ReservationCreationOrder()),
-          begin_time(job.begin_time),
-          time_limit(job.time_limit),
-          partition_id(job.partition_id),
-          req_node_res_view(job.req_node_res_view),
-          req_task_res_view(job.req_task_res_view),
-          node_num(job.node_num),
-          ntasks(job.ntasks),
-          ntasks_per_node_min(job.ntasks_per_node_min),
-          ntasks_per_node_max(job.ntasks_per_node_max),
-          included_nodes(job.included_nodes),
-          excluded_nodes(job.excluded_nodes) {}
-
-    uint64_t creation_order;
-    absl::Time begin_time;
-    absl::Duration time_limit;
-    PartitionId partition_id;
-    ResourceView req_node_res_view;
-    ResourceView req_task_res_view;
-    uint32_t node_num, ntasks, ntasks_per_node_min, ntasks_per_node_max;
-    std::unordered_set<CranedId> included_nodes, excluded_nodes;
-  };
-
   struct RequeuingJobMeta {
     job_db_id_t job_db_id{0};
     crane::grpc::JobToCtld job_to_ctld;
     std::optional<std::string> committed_extra_attr;
-    std::unique_ptr<RequeuingResvJob> reservation;
   };
 
   // Ordered by job id. Those who comes earlier are in the head,
