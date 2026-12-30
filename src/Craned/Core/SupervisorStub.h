@@ -23,6 +23,8 @@
 
 #include <protos/Supervisor.grpc.pb.h>
 
+#include <stop_token>
+
 namespace Craned {
 
 struct ExecuteStepRpcResult {
@@ -55,10 +57,10 @@ class SupervisorStub {
       std::pair<job_id_t, step_id_t>, SupervisorRecoverInfo>>
   InitAndGetRecoveredMap();
   CraneErrCode ExecuteStep();
-  ExecuteStepRpcResult ExecuteStepWithStatus();
+  ExecuteStepRpcResult ExecuteStepWithStatus(std::stop_token stop = {});
   CraneExpected<EnvMap> QueryStepEnv();
   CraneExpected<std::tuple<job_id_t, step_id_t, pid_t, StepStatus, bool>>
-  CheckStatus();
+  CheckStatus(std::stop_token stop = {});
 
   CraneErrCode TerminateStep(crane::grpc::TerminateSource terminate_source);
   CraneErrCode ChangeStepTimeConstraint(

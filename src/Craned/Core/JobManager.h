@@ -23,6 +23,7 @@
 
 #include <grp.h>
 
+#include <atomic>
 #include <future>
 
 #include "StepInstance.h"
@@ -40,11 +41,12 @@ using JobCleanupFutureMap =
     std::unordered_map<job_id_t, std::future<CraneErrCode>>;
 
 struct CompletingStepState {
-  StepInstance* step = nullptr;
-  std::chrono::steady_clock::time_point completion_started_at{
+  std::future<std::chrono::steady_clock::time_point> shutdown;
+  std::chrono::steady_clock::time_point started_at{
       std::chrono::steady_clock::now()};
   int status_wait_count = 0;
   bool sigkill_sent = false;
+  bool includes_kill_wait = false;
 };
 
 using StepToD = crane::grpc::StepToD;
@@ -80,8 +82,31 @@ struct JobInD {
   std::unique_ptr<absl::Mutex> step_map_mtx;
   absl::flat_hash_map<step_id_t, std::unique_ptr<StepInstance>> step_map;
 
-  bool is_prolog_run{false};
+  struct PrologSync {
+    enum class State : uint8_t {
+      NotStarted,
+      Running,
+      Succeeded,
+      Failed,
+    };
+    struct PendingStep {
+      step_id_t step_id;
+      std::string traceparent;
+      EnvMap job_env;
+    };
+    absl::Mutex mtx;
+    State state{State::NotStarted};
+    std::vector<PendingStep> waiters;
+  };
+  std::shared_ptr<PrologSync> prolog_sync{std::make_shared<PrologSync>()};
   bool suspended{false};
+  // Reconciliation keeps the job reserved through cleanup even if recovery
+  // found a job cgroup but no daemon step.
+  std::vector<std::promise<CraneErrCode>> invalid_cleanup_waiters;
+
+  [[nodiscard]] bool CanRelease() const {
+    return step_map.empty() && !cgroup && invalid_cleanup_waiters.empty();
+  }
 
   EnvMap GetJobEnvMap();
 };
@@ -172,9 +197,12 @@ class JobManager {
   // Send Completing + Terminal as two separate status changes.
   // Used for error paths where Craned detects failure and needs to
   // drive both AllNodesCompleting and AllNodesFinished on CraneCtld.
+  // Set ignore_if_terminal_or_missing=true for inferred RPC failures so they
+  // cannot overwrite an earlier terminal status or leak after step removal.
   void SendCompletingAndTerminal_(job_id_t job_id, step_id_t step_id,
                                   crane::grpc::JobStatus terminal_status,
                                   uint32_t exit_code, std::string reason,
+                                  bool ignore_if_terminal_or_missing = false,
                                   bool node_launch_fault = false,
                                   std::string node_drain_reason = {});
 
@@ -197,23 +225,18 @@ class JobManager {
   using UidMap = util::AtomicHashMap<absl::flat_hash_map, uid_t /*uid*/,
                                      absl::flat_hash_set<job_id_t>>;
 
-  struct EvQueueAllocateJobElem {
-    std::promise<bool> ok_prom;
-    std::vector<JobInD> job_specs;
-  };
-
   struct EvQueueAllocateStepElem {
-    std::unique_ptr<StepInstance> step_inst;
-    bool need_run_prolog;
+    job_id_t job_id;
+    step_id_t step_id;
+    std::string traceparent;
     EnvMap job_env;
-    std::promise<CraneErrCode> ok_prom;
   };
 
   struct EvQueueExecuteStepElem {
     job_id_t job_id;
     step_id_t step_id;
+    std::stop_token allocation;
     std::string traceparent;
-    std::promise<CraneErrCode> ok_prom;
   };
 
   struct EvQueueQueryJobIdFromPid {
@@ -224,10 +247,10 @@ class JobManager {
   struct StepTerminateQueueElem {
     job_id_t job_id;
     step_id_t step_id;
+    std::stop_token allocation;
     crane::grpc::TerminateSource terminate_source{
         crane::grpc::TERMINATE_SOURCE_USER_CANCEL};
-    bool mark_as_orphaned{false};
-    std::promise<void> terminate_prom;
+    absl::flat_hash_set<step_id_t> terminated_steps;
   };
 
   struct UnexpectedSupervisorExitInfo {
@@ -245,16 +268,15 @@ class JobManager {
                               StepInstance::DaemonJobCleanupCtx&& ctx,
                               bool run_epilog = true);
 
-  void FreeStepAllocation_(std::vector<std::unique_ptr<StepInstance>>&& steps);
-
-  void ResolveStepCleanupWaiters_(const StepKey& key, CraneErrCode result);
+  void CleanUpStep_(job_id_t job_id, step_id_t step_id);
+  void CleanUpInvalidJob_(job_id_t job_id);
 
   bool RunPrologWhenAllocSteps_(job_id_t job_id, step_id_t step_id,
                                 const EnvMap& job_env);
 
   void AttachHookWatcher_(RunPrologEpilogArgs* args);
 
-  void LaunchStepMt_(std::unique_ptr<StepInstance> step);
+  void LaunchStepMt_(job_id_t job_id, step_id_t step_id, const EnvMap& job_env);
 
   static constexpr uint32_t kConsecutiveNssFailureDrainThreshold = 2;
   static bool IsNodeNssLookupFailure_(std::string_view reason);
@@ -277,6 +299,7 @@ class JobManager {
       uint32_t exit_code, std::optional<std::string> reason,
       std::optional<crane::grpc::JobStatus> final_status,
       const google::protobuf::Timestamp& timestamp, bool mpi_failure = false,
+      bool ignore_if_terminal_or_missing = false,
       bool node_launch_fault = false, std::string node_drain_reason = {});
 
   // Contains all the jobs that are running on this Craned node.
@@ -293,13 +316,19 @@ class JobManager {
 
   void EvCleanGrpcAllocStepsQueueCb_();
 
+  void DispatchStepInitialization_(job_id_t job_id, step_id_t step_id,
+                                   std::string traceparent, EnvMap job_env);
+  void ReportPrologFailure_(job_id_t job_id, step_id_t step_id);
+  void RecordPreStartCompleting_(const JobInD& job, StepInstance& step);
+
   void EvCleanGrpcExecuteStepQueueCb_();
 
   void EvCleanStepStatusChangeQueueCb_();
 
   void EvCleanTerminateStepQueueCb_();
 
-  void RecordUnexpectedSupervisorExit_(pid_t pid, int status);
+  void RecordUnexpectedSupervisorExit_(
+      pid_t pid, int status, std::optional<StepKey> target = std::nullopt);
   void HandleUnexpectedSupervisorExits_();
 
   std::shared_ptr<uvw::loop> m_uvw_loop_;
@@ -311,15 +340,11 @@ class JobManager {
   std::shared_ptr<uvw::signal_handle> m_sigint_handle_;
   std::shared_ptr<uvw::signal_handle> m_sigterm_handle_;
 
-  absl::Mutex m_free_job_step_mtx_;
   std::atomic<uint32_t> m_consecutive_nss_failures_{0};
-  // Step ownership remains in m_job_map_ or in the cleanup caller; this map
-  // only tracks cleanup polling state.
-  absl::flat_hash_map<StepKey, CompletingStepState> m_completing_step_retry_map_
-      ABSL_GUARDED_BY(m_free_job_step_mtx_);
-  using StepCleanupPromise = std::shared_ptr<std::promise<CraneErrCode>>;
-  absl::flat_hash_map<StepKey, std::vector<StepCleanupPromise>>
-      m_step_cleanup_waiters_ ABSL_GUARDED_BY(m_free_job_step_mtx_);
+  // Only the event loop polls these RPCs. The allocation and its cleanup
+  // waiters remain in JobInD::step_map until the worker finishes.
+  absl::flat_hash_map<StepKey, std::future<bool>> m_pending_executions_;
+  absl::flat_hash_map<StepKey, CompletingStepState> m_completing_steps_;
 
   absl::Mutex m_unexpected_supervisor_exit_mtx_;
   absl::flat_hash_map<std::pair<job_id_t, step_id_t>,
@@ -349,19 +374,11 @@ class JobManager {
     step_id_t step_id;
   };
 
-  struct FreeJobElem {
-    JobInD job;
-    std::chrono::steady_clock::time_point enqueue_time;
-    int64_t queue_len_at_enqueue{};
-  };
-
-  std::shared_ptr<uvw::async_handle> m_free_jobs_async_handle_;
-  ConcurrentQueue<FreeJobElem> m_free_jobs_queue_;
-  void EvCleanFreeJobsQueueCb_();
-
   std::shared_ptr<uvw::async_handle> m_free_steps_async_handle_;
   ConcurrentQueue<FreeStepElem> m_free_steps_queue_;
+  ConcurrentQueue<StepKey> m_step_initialization_finished_queue_;
   void EvCleanFreeStepsQueueCb_();
+  void EvCleanStepInitializationFinishedQueueCb_();
 
   // The function which will be called when SIGINT is triggered.
   std::function<void()> m_sigint_cb_;
