@@ -20,6 +20,10 @@
 
 #include <sys/sysmacros.h>
 
+#include <fstream>
+#include <regex>
+
+#include "CgroupV2Fs.h"
 #include "crane/String.h"
 
 namespace Craned::Common {
@@ -65,6 +69,60 @@ bool BasicDevice::Init() {
   for (auto& device_file_meta : device_file_metas) {
     auto err = DeviceManager::GetDeviceFileMajorMinorOpType(&device_file_meta);
     if (err != CraneErrCode::SUCCESS) return false;
+  }
+  // Resolve a physical PCI function from the kernel's device topology.
+  static const std::regex pci_pattern(
+      "[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\\.[0-7]");
+  for (const auto& file : device_file_metas) {
+    std::error_code ec;
+    const auto sys_path = std::filesystem::canonical(
+        std::format("/sys/dev/{}/{}:{}", file.op_type == 'b' ? "block" : "char",
+                    file.major, file.minor),
+        ec);
+    if (!ec) {
+      for (const auto& part : sys_path) {
+        if (std::regex_match(part.string(), pci_pattern))
+          pci_addr = part.string();
+      }
+    }
+    const auto filename = std::filesystem::path(file.path).filename().string();
+    std::smatch match;
+    static const std::regex nvidia_pattern("nvidia([0-9]+)");
+    if (std::regex_match(filename, match, nvidia_pattern))
+      visibility_id = match[1];
+    if (env_injector == DeviceEnvInjectorEnum::Nvidia && visibility_id.empty())
+      visibility_id = std::to_string(file.minor);
+  }
+  // NVIDIA exposes PCI identity here even on drivers without a sysfs PCI link.
+  if (env_injector == DeviceEnvInjectorEnum::Nvidia && !visibility_id.empty()) {
+    std::error_code ec;
+    const std::filesystem::path proc_gpus("/proc/driver/nvidia/gpus");
+    if (std::filesystem::is_directory(proc_gpus, ec)) {
+      for (const auto& entry :
+           std::filesystem::directory_iterator(proc_gpus, ec)) {
+        std::ifstream info(entry.path() / "information");
+        std::string line, minor, uuid;
+        while (std::getline(info, line)) {
+          const auto separator = line.find(':');
+          if (separator == std::string::npos) continue;
+          auto value = line.substr(separator + 1);
+          value.erase(0, value.find_first_not_of(" \t"));
+          if (line.starts_with("Device Minor:")) minor = value;
+          if (line.starts_with("GPU UUID:")) uuid = value;
+        }
+        if (minor == visibility_id) {
+          pci_addr = entry.path().filename().string();
+          if (uuid.starts_with("GPU-")) visibility_id = uuid;
+          break;
+        }
+      }
+    }
+  }
+  if (cdi_name && env_injector == DeviceEnvInjectorEnum::Nvidia) {
+    const auto separator = cdi_name->rfind('=');
+    if (separator != std::string::npos &&
+        cdi_name->substr(separator + 1).starts_with("GPU-"))
+      visibility_id = cdi_name->substr(separator + 1);
   }
   return true;
 }
@@ -179,6 +237,99 @@ DeviceManager::GetDevEnvMapByResInNode(
   }
 
   return env_map;
+}
+
+std::expected<void, std::string> DeviceManager::DiscoverSharedDevices(
+    SharedDeviceMap* devices, const std::filesystem::path& capacity_file) {
+  const auto capacities = CgroupV2FsBackend::ReadDmemValues(capacity_file);
+  std::set<std::string> physical_pci;
+  std::set<std::string> regions;
+  for (auto& [slot, shared] : *devices) {
+    const auto it = g_this_node_device.find(slot);
+    if (it == g_this_node_device.end() || it->second->name != "gpu")
+      return std::unexpected("shard references a missing GPU: " + slot);
+    const auto& dev = *it->second;
+    shared.set_pci_addr(dev.pci_addr);
+    if (shared.region() == "off" ||
+        shared.discovery_state() == crane::grpc::SHARED_DEVICE_EXCLUDED) {
+      shared.set_discovery_state(crane::grpc::SHARED_DEVICE_EXCLUDED);
+      shared.set_reason("DmemRegion=off");
+      continue;
+    }
+    if (shared.region().empty())
+      return std::unexpected(
+          "Explicit DmemRegion required; automatic discovery is unsupported");
+    if (!capacities || !capacities->contains(shared.region()))
+      return std::unexpected("Explicit DmemRegion does not exist: " +
+                             shared.region());
+    if (dev.pci_addr.empty()) {
+      shared.set_discovery_state(crane::grpc::SHARED_DEVICE_NONE);
+      shared.set_reason("Physical PCI identity unavailable");
+      continue;
+    }
+    if (!physical_pci.insert(dev.pci_addr).second)
+      return std::unexpected("GPU aliases provide duplicate shard capacity: " +
+                             dev.pci_addr);
+    if (!regions.insert(shared.region()).second)
+      return std::unexpected(
+          "Multiple shared GPUs bind the same dmem region: " + shared.region());
+    shared.set_capacity_bytes(capacities->at(shared.region()));
+    shared.set_quota_bytes(
+        shared.shard_total() == 0
+            ? 0
+            : shared.shard_count() *
+                  (shared.capacity_bytes() / shared.shard_total()));
+    if (shared.shard_total() &&
+        shared.capacity_bytes() / shared.shard_total() == 0) {
+      shared.set_discovery_state(crane::grpc::SHARED_DEVICE_NONE);
+      shared.set_reason("Capacity per shard is zero");
+      continue;
+    }
+    shared.set_discovery_state(crane::grpc::SHARED_DEVICE_USABLE);
+    shared.set_reason(
+        shared.enforce_device_memory()
+            ? ""
+            : "Scheduling-only sharing; dmem enforcement disabled");
+#ifndef CRANE_ENABLE_BPF
+    if (shared.enforce_device_memory()) {
+      shared.set_discovery_state(crane::grpc::SHARED_DEVICE_NONE);
+      shared.set_reason("Device ACL unavailable: built without BPF");
+    }
+#endif
+  }
+  return {};
+}
+
+std::expected<void, std::string> DeviceManager::ValidateSharedAllocation(
+    const crane::grpc::ResourceInNodeV3& resource) {
+  for (const auto& [slot, allocation] : resource.shared_devices()) {
+    auto found = g_this_node_shared_devices.find(slot);
+    if (found == g_this_node_shared_devices.end())
+      return std::unexpected("Unknown shared GPU slot: " + slot);
+    const auto& inventory = found->second;
+    if (allocation.slot_id() != slot || allocation.shard_count() == 0 ||
+        allocation.shard_count() > inventory.shard_total() ||
+        allocation.shard_total() != inventory.shard_total() ||
+        allocation.type() != inventory.type() ||
+        allocation.pci_addr() != inventory.pci_addr() ||
+        allocation.config_generation() != inventory.config_generation() ||
+        allocation.region() != inventory.region() ||
+        allocation.capacity_bytes() != inventory.capacity_bytes() ||
+        allocation.enforce_device_memory() != inventory.enforce_device_memory())
+      return std::unexpected(
+          "Shared allocation/configuration snapshot mismatch: " + slot);
+    if (allocation.enforce_device_memory() &&
+        (inventory.discovery_state() != crane::grpc::SHARED_DEVICE_USABLE ||
+         inventory.capacity_bytes() / inventory.shard_total() == 0))
+      return std::unexpected("Shared device enforcement unavailable: " +
+                             inventory.reason());
+    if (inventory.capacity_bytes() &&
+        allocation.quota_bytes() !=
+            allocation.shard_count() *
+                (inventory.capacity_bytes() / inventory.shard_total()))
+      return std::unexpected("Shared device byte quota mismatch: " + slot);
+  }
+  return {};
 }
 
 }  // namespace Craned::Common

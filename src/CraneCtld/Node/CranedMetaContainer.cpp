@@ -174,6 +174,87 @@ void CranedMetaContainer::NodeStateFlushLoop_() {
   }
 }
 
+std::string CranedMetaContainer::ValidateSharedDeviceRegistration(
+    const CranedId& node_id, const crane::grpc::CranedRemoteMeta& remote) {
+  auto node = craned_meta_map_[node_id];
+  if (!node) return "Unknown node";
+  auto fail = [&](const std::string& reason) {
+    node->drain = true;
+    node->state_reason = reason;
+    return reason;
+  };
+  if (remote.shard_protocol_version() != kShardProtocolVersion) {
+    for (const auto& [job, allocation] : node->rn_job_res_map)
+      if (!allocation.GetSharedDevices().empty())
+        return fail("Node lacks shard protocol support for live allocations");
+    return {};
+  }
+  std::set<std::string> physical_devices;
+  std::set<std::string> usable_regions;
+  for (const auto& [slot, reported] : remote.shared_devices()) {
+    const auto configured = node->static_meta.res.GetSharedDevices().find(slot);
+    if (configured == node->static_meta.res.GetSharedDevices().end() ||
+        reported.slot_id() != slot ||
+        configured->second.type() != reported.type() ||
+        configured->second.shard_total() != reported.shard_total() ||
+        configured->second.config_generation() !=
+            reported.config_generation() ||
+        configured->second.enforce_device_memory() !=
+            reported.enforce_device_memory())
+      return fail(
+          "Shared GPU configuration differs between controller and node: " +
+          slot);
+    if (!configured->second.region().empty() &&
+        configured->second.region() != reported.region())
+      return fail("Explicit shared GPU region differs on node: " + slot);
+    if (!reported.pci_addr().empty() &&
+        !physical_devices.insert(reported.pci_addr()).second)
+      return fail("Multiple shared slots advertise the same physical GPU: " +
+                  slot);
+    if (reported.discovery_state() == crane::grpc::SHARED_DEVICE_USABLE &&
+        !reported.region().empty() &&
+        !usable_regions.insert(reported.region()).second)
+      return fail(
+          "Multiple shared GPUs advertise the same usable memory region: " +
+          slot);
+    if (configured->second.discovery_state() ==
+            crane::grpc::SHARED_DEVICE_EXCLUDED &&
+        reported.discovery_state() != crane::grpc::SHARED_DEVICE_EXCLUDED)
+      return fail("Node enabled an explicitly excluded shared GPU: " + slot);
+    if (reported.shard_count() != reported.shard_total())
+      return fail(
+          "Node must register total shard capacity, not available capacity: " +
+          slot);
+    const auto expected_quota = reported.shard_total() == 0
+                                    ? 0
+                                    : reported.capacity_bytes() /
+                                          reported.shard_total() *
+                                          reported.shard_total();
+    if (reported.quota_bytes() != expected_quota)
+      return fail("Node shared quota differs from physical capacity: " + slot);
+    if (reported.enforce_device_memory() &&
+        reported.discovery_state() == crane::grpc::SHARED_DEVICE_USABLE &&
+        (reported.region().empty() || reported.pci_addr().empty() ||
+         reported.shard_total() == 0 ||
+         reported.capacity_bytes() / reported.shard_total() == 0))
+      return fail("Invalid enforced shard capacity: " + slot);
+  }
+  for (const auto& [job, allocation] : node->rn_job_res_map) {
+    for (const auto& [slot, snapshot] : allocation.GetSharedDevices()) {
+      const auto reported = remote.shared_devices().find(slot);
+      if (reported == remote.shared_devices().end() ||
+          !SameSharedDeviceSnapshot(snapshot, reported->second) ||
+          (snapshot.enforce_device_memory() &&
+           reported->second.discovery_state() !=
+               crane::grpc::SHARED_DEVICE_USABLE))
+        return fail(
+            "Live shard allocation no longer matches device discovery: " +
+            slot);
+    }
+  }
+  return {};
+}
+
 std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
     const CranedId& craned_id,
     const crane::grpc::CranedRemoteMeta& remote_meta) {
@@ -231,6 +312,33 @@ std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
       }
       SyncNodeRuntimeState_(*node_meta);
 
+      auto total = node_meta->res_total;
+      auto& shared = total.GetSharedDevices();
+      shared = node_meta->static_meta.res.GetSharedDevices();
+      for (auto& [slot, device] : shared) {
+        const auto reported = remote_meta.shared_devices().find(slot);
+        if (remote_meta.shard_protocol_version() == kShardProtocolVersion &&
+            reported != remote_meta.shared_devices().end()) {
+          device = reported->second;
+        } else {
+          device.set_discovery_state(crane::grpc::SHARED_DEVICE_EXCLUDED);
+          device.set_reason(
+              "Node has not advertised shard protocol/device capability");
+        }
+      }
+      total.SetSharedInventory();
+      auto available = total;
+      for (const auto& [job, allocation] : node_meta->rn_job_res_map) {
+        if (!(allocation <= available)) {
+          node_meta->drain = true;
+          node_meta->state_reason = "Discovery conflicts with live allocation";
+          return nullptr;
+        }
+        available -= allocation;
+      }
+      const auto old_total = node_meta->res_total.ToResourceView();
+      node_meta->res_total = std::move(total);
+      node_meta->res_avail = std::move(available);
       node_meta->remote_meta = CranedRemoteMeta(remote_meta);
       if (remote_meta.has_node_topo_info() &&
           remote_meta.node_topo_info().sockets() != 0) {
@@ -249,6 +357,8 @@ std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
       for (auto& partition_meta : part_meta_ptrs) {
         PartitionGlobalMeta& part_global_meta =
             partition_meta->partition_global_meta;
+        part_global_meta.res_total -= old_total;
+        part_global_meta.res_total += node_meta->res_total.ToResourceView();
         part_global_meta.res_avail += node_meta->res_avail;
         part_global_meta.alive_craned_cnt++;
       }
@@ -632,6 +742,9 @@ void CranedMetaContainer::InitFromConfig(const Config& config) {
         config.Nodes.at(craned_name)->memory_bytes);
     static_meta.res.GetGres() =
         config.Nodes.at(craned_name)->dedicated_resource;
+    static_meta.res.GetSharedDevices() =
+        config.Nodes.at(craned_name)->shared_devices;
+    static_meta.res.SetSharedInventory();
     static_meta.node_topo_info.sockets =
         config.Nodes.at(craned_name)->node_topo_info.sockets;
     static_meta.hostname = craned_name;

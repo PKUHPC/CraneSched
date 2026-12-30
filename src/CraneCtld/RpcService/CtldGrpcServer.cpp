@@ -257,6 +257,14 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
     return grpc::Status::OK;
   }
 
+  if (auto error = g_meta_container->ValidateSharedDeviceRegistration(
+          request->craned_id(), request->remote_meta());
+      !error.empty()) {
+    CRANE_ERROR("Reject node {} registration: {}", request->craned_id(), error);
+    response->set_ok(false);
+    return grpc::Status::OK;
+  }
+
   std::unordered_map<job_id_t, std::set<step_id_t>> orphaned_steps;
 
   // Some job or step lost, terminate them with orphaned status

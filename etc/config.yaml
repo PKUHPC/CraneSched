@@ -100,6 +100,9 @@ CranedCforedSockPath: craned/cfored.sock
 # whether the craned is running in the background
 CranedForeground: true
 Craned:
+  # Crane field mapping: require cgroup v2 dmem and device ACL before shard tasks start.
+  # false means scheduling-only sharing, NOT device-memory isolation.
+  ConstrainDeviceMemory: false
   # ping interval in seconds
   PingInterval: 15
   # register operation timeout in seconds

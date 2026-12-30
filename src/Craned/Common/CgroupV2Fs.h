@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -42,6 +43,10 @@ class CgroupV2FsBackend {
   CgroupV2FsBackend& operator=(CgroupV2FsBackend&&) = delete;
 
   bool Probe(ControllerFlags mounted_controllers);
+
+  // Shared by the fast and libcgroup paths. Never creates controller files.
+  static std::optional<std::map<std::string, uint64_t>> ReadDmemValues(
+      const std::filesystem::path& file);
 
   CraneExpected<CgroupV2CreateResult> CreateOrOpen(
       const std::string& cgroup_name, ControllerFlags required_controllers,

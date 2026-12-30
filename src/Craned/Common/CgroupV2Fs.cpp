@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <cstring>
 #include <fstream>
@@ -312,6 +313,30 @@ CgroupV2FsBackend::~CgroupV2FsBackend() {
     }
     janitor_->Stop();
   }
+}
+
+std::optional<std::map<std::string, uint64_t>>
+CgroupV2FsBackend::ReadDmemValues(const std::filesystem::path& file) {
+  auto contents = ReadSmallFile(file, nullptr);
+  if (!contents) return std::nullopt;
+  std::map<std::string, uint64_t> values;
+  std::istringstream lines(*contents);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (line.empty()) continue;
+    std::istringstream fields(line);
+    std::string region, text, extra;
+    if (!(fields >> region >> text) || (fields >> extra)) return std::nullopt;
+    uint64_t value{};
+    auto [end, error] =
+        std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size()) {
+      if (text != "max") return std::nullopt;
+      value = UINT64_MAX;
+    }
+    if (!values.emplace(std::move(region), value).second) return std::nullopt;
+  }
+  return values;
 }
 
 bool CgroupV2FsBackend::Probe(ControllerFlags mounted_controllers) {

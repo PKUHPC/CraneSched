@@ -13,6 +13,7 @@
 #include <set>
 
 #include "CgroupV2Fs.h"
+#include "DeviceManager.h"
 
 namespace {
 
@@ -510,6 +511,50 @@ TEST(CgroupSwapLimitTest,
   EXPECT_EQ(ReadText(cg_dir / "memory.max"), "max");
   EXPECT_EQ(ReadText(cg_dir / "memory.swap.max"), "max");
   EXPECT_EQ(ReadText(cg_dir / "memory.high"), "max");
+}
+
+TEST(SharedDeviceDiscoveryTest, ExplicitRegionProbeAndFailClosed) {
+  using namespace Craned::Common;
+  FakeCgroupFs fs;
+  auto saved_devices = std::move(g_this_node_device);
+  auto saved_shared = std::move(g_this_node_shared_devices);
+  struct Restore {
+    decltype(g_this_node_device)& devices;
+    decltype(g_this_node_shared_devices)& shared;
+    ~Restore() {
+      g_this_node_device = std::move(devices);
+      g_this_node_shared_devices = std::move(shared);
+    }
+  } restore{saved_devices, saved_shared};
+
+  auto dev =
+      DeviceManager::ConstructDevice("gpu", "a100", {"/dev/nvidia5"}, Nvidia);
+  dev->slot_id = "/dev/nvidia5";
+  dev->pci_addr = "0000:05:00.0";
+  dev->visibility_id = "5";
+  g_this_node_device.emplace(dev->slot_id, std::move(dev));
+  WriteText(fs.Root() / "dmem.capacity", "gpu/0000:05:00.0/vidmem 65536\n");
+
+  auto inventory = NormalizeSharedDevices(
+      {{"/dev/nvidia5", "a100", "gpu/0000:05:00.0/vidmem"}},
+      {{"", {"/dev/nvidia5"}, 16}}, true);
+  ASSERT_TRUE(DeviceManager::DiscoverSharedDevices(
+      &inventory, fs.Root() / "dmem.capacity"));
+  EXPECT_EQ(inventory.begin()->second.discovery_state(),
+            crane::grpc::SHARED_DEVICE_USABLE);
+  EXPECT_EQ(inventory.begin()->second.capacity_bytes(), 65536);
+  EXPECT_EQ(inventory.begin()->second.quota_bytes(), 65536);
+
+  inventory.begin()->second.set_region("missing/region");
+  EXPECT_FALSE(DeviceManager::DiscoverSharedDevices(
+      &inventory, fs.Root() / "dmem.capacity"));
+
+  auto excluded = NormalizeSharedDevices({{"/dev/nvidia5", "a100", "off"}},
+                                         {{"", {"/dev/nvidia5"}, 16}}, true);
+  ASSERT_TRUE(DeviceManager::DiscoverSharedDevices(
+      &excluded, fs.Root() / "dmem.capacity"));
+  EXPECT_EQ(excluded.begin()->second.discovery_state(),
+            crane::grpc::SHARED_DEVICE_EXCLUDED);
 }
 
 }  // namespace

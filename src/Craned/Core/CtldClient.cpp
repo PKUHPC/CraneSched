@@ -1244,6 +1244,9 @@ bool CtldClient::CranedRegister_(
   ready_request.set_session_id(session.session_id);
 
   auto* grpc_meta = ready_request.mutable_remote_meta();
+  grpc_meta->set_shard_protocol_version(kShardProtocolVersion);
+  for (const auto& [slot, device] : Common::g_this_node_shared_devices)
+    (*grpc_meta->mutable_shared_devices())[slot] = device;
   if (auto sample = ReadNodeTelemetry()) {
     grpc_meta->set_cpu_load(sample->cpu_load);
     grpc_meta->set_free_memory_mb(sample->free_memory_mb);

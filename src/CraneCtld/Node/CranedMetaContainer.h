@@ -162,6 +162,9 @@ class CranedMetaContainer final {
   void MallocResourceFromNode(CranedId node_id, job_id_t job_id,
                               const ResourceV3& resources);
 
+  std::string ValidateSharedDeviceRegistration(
+      const CranedId& node_id, const crane::grpc::CranedRemoteMeta& remote);
+
   void FreeResourceFromNode(CranedId craned_id, uint32_t job_id);
 
   // TODO: Move to Reservation Mini-Scheduler. Craned only use LogicalPartition.

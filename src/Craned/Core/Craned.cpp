@@ -26,6 +26,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cxxopts.hpp>
 #include <limits>
@@ -291,6 +292,8 @@ void ParseCranedConfig(const YAML::Node& config) {
 
   if (config["Craned"]) {
     auto craned_config = config["Craned"];
+    conf.ConstrainDeviceMemory =
+        YamlValueOr<bool>(craned_config["ConstrainDeviceMemory"], false);
     if (craned_config["PingInterval"])
       conf.PingIntervalSec = craned_config["PingInterval"].as<uint32_t>();
     if (craned_config["CraneCtldTimeout"])
@@ -996,13 +999,48 @@ void ParseConfig(int argc, char** argv) {
             node_res->GetCpuSet().core_ids.insert(i);
 
           std::vector<DeviceMetaInConfig> devices;
+          std::vector<SharedShardConfig> shard_configs;
           if (node["gres"]) {
             std::set<std::pair<std::string, std::string>> seen_gres_types;
             for (auto gres_it = node["gres"].begin();
                  gres_it != node["gres"].end(); ++gres_it) {
               const auto& gres_node = gres_it->as<YAML::Node>();
               const auto& device_name = gres_node["name"].as<std::string>();
-              const auto& device_type = gres_node["type"].as<std::string>();
+              const auto device_type = gres_node["type"].as<std::string>("");
+              if (device_name == "shard") {
+                if (!gres_node["Count"] || !gres_node["Count"].IsScalar())
+                  throw std::invalid_argument(
+                      "shard requires an unsigned integer Count");
+                const auto count_text = gres_node["Count"].Scalar();
+                uint64_t count{};
+                const auto [end, error] = std::from_chars(
+                    count_text.data(), count_text.data() + count_text.size(),
+                    count);
+                if (error != std::errc{} ||
+                    end != count_text.data() + count_text.size())
+                  throw std::invalid_argument(
+                      "shard Count must be an unsigned integer");
+                SharedShardConfig shared{device_type, {}, count};
+                auto expand = [&](const std::string& pattern) {
+                  std::list<std::string> paths;
+                  if (!util::ParseHostList(pattern, &paths) || paths.empty())
+                    throw std::invalid_argument(
+                        "Invalid shard DeviceFile expansion");
+                  shared.device_files.insert(shared.device_files.end(),
+                                             paths.begin(), paths.end());
+                };
+                if (gres_node["DeviceFileRegex"])
+                  expand(gres_node["DeviceFileRegex"].as<std::string>());
+                if (gres_node["DeviceFileList"]) {
+                  if (!gres_node["DeviceFileList"].IsSequence())
+                    throw std::invalid_argument(
+                        "shard DeviceFileList must be a sequence");
+                  for (const auto& item : gres_node["DeviceFileList"])
+                    expand(item.as<std::string>());
+                }
+                shard_configs.push_back(std::move(shared));
+                continue;
+              }
 
               auto [_, inserted] =
                   seen_gres_types.emplace(device_name, device_type);
@@ -1106,16 +1144,28 @@ void ParseConfig(int argc, char** argv) {
                         device_name, device_type);
                     std::exit(1);
                   }
-                  devices.push_back({device_name, device_type,
-                                     std::vector(device_path_list.begin(),
-                                                 device_path_list.end()),
-                                     !env_injector.empty()
-                                         ? std::optional(env_injector)
-                                         : std::nullopt,
-                                     std::nullopt, cni_pipeline});
+                  if (device_name == "gpu") {
+                    for (const auto& path : device_path_list)
+                      devices.push_back(
+                          {device_name, device_type, std::vector{path},
+                           !env_injector.empty() ? std::optional(env_injector)
+                                                 : std::nullopt,
+                           std::nullopt, cni_pipeline});
+                  } else {
+                    devices.push_back({device_name, device_type,
+                                       std::vector(device_path_list.begin(),
+                                                   device_path_list.end()),
+                                       !env_injector.empty()
+                                           ? std::optional(env_injector)
+                                           : std::nullopt,
+                                       std::nullopt, cni_pipeline});
+                  }
                 }
               }
 
+              for (size_t i = device_count_before; i < devices.size(); ++i)
+                devices[i].DmemRegion =
+                    gres_node["DmemRegion"].as<std::string>("");
               // Assign CDI names to the devices just added (same-index mapping)
               size_t new_device_count = devices.size() - device_count_before;
               if (!cdi_names.empty()) {
@@ -1139,6 +1189,21 @@ void ParseConfig(int argc, char** argv) {
                 std::exit(1);
               }
             }
+          }
+
+          std::vector<SharedGpuConfig> gpu_configs;
+          for (const auto& dev : devices)
+            if (dev.name == "gpu")
+              gpu_configs.push_back(
+                  {dev.path.front(), dev.type, dev.DmemRegion});
+          try {
+            node_res->GetSharedDevices() = NormalizeSharedDevices(
+                gpu_configs, shard_configs,
+                g_config.CranedConf.ConstrainDeviceMemory);
+          } catch (const std::exception& e) {
+            CRANE_ERROR("Invalid shared GPU configuration for node '{}': {}",
+                        node["name"].Scalar(), e.what());
+            std::exit(1);
           }
 
           auto hostname_it = node_hostname_list.begin();
@@ -1261,9 +1326,11 @@ void ParseConfig(int argc, char** argv) {
               tracing_config["Level"].as<std::string>());
       }
 
-    } catch (YAML::BadFile& e) {
-      CRANE_CRITICAL("Can't open config file {}: {}", kDefaultConfigPath,
-                     e.what());
+    } catch (const YAML::Exception& e) {
+      CRANE_CRITICAL("Invalid config file {}: {}", config_path, e.what());
+      std::exit(1);
+    } catch (const std::invalid_argument& e) {
+      CRANE_CRITICAL("Invalid GPU/shard configuration: {}", e.what());
       std::exit(1);
     }
   } else {
@@ -1377,8 +1444,8 @@ void ParseConfig(int argc, char** argv) {
       auto node_res = g_config.CranedRes.at(g_config.CranedIdOfThisNode);
       auto& devices = each_node_device[g_config.CranedIdOfThisNode];
       for (auto& dev_arg : devices) {
-        auto& [name, type, path_vec, env_injector, cdi_name, cni_pipeline] =
-            dev_arg;
+        auto& [name, type, path_vec, env_injector, cdi_name, cni_pipeline,
+               dmem_region] = dev_arg;
         auto env_injector_enum = GetDeviceEnvInjectorFromStr(env_injector);
         if (env_injector_enum == InvalidInjector) {
           CRANE_ERROR("Invalid injector type:{} for device {}.",
@@ -1398,9 +1465,22 @@ void ParseConfig(int argc, char** argv) {
         node_res->GetGres().name_type_slots_map[dev->name][dev->type].emplace(
             dev->slot_id);
 
+        if (g_this_node_device.contains(dev->slot_id)) {
+          CRANE_ERROR("Duplicate physical device slot: {}", dev->slot_id);
+          std::exit(1);
+        }
         g_this_node_device[dev->slot_id] = std::move(dev);
       }
       each_node_device.clear();
+      g_this_node_shared_devices = node_res->GetSharedDevices();
+      if (auto discovered =
+              DeviceManager::DiscoverSharedDevices(&g_this_node_shared_devices);
+          !discovered) {
+        CRANE_ERROR("Invalid shared GPU configuration: {}", discovered.error());
+        std::exit(1);
+      }
+      node_res->GetSharedDevices() = g_this_node_shared_devices;
+      node_res->SetSharedInventory();
 
       // Validate CDI consistency: for each (name, type), either ALL slots
       // have CDI names or NONE do. Partial CDI is a config error.
