@@ -1811,6 +1811,10 @@ crane::grpc::StepInfo ProjectStep(const crane::grpc::StepInfo& source,
   if (source.has_allocated_res_view())
     CopyResource(source.allocated_res_view(),
                  result.mutable_allocated_res_view());
+  if (source.has_allocated_res()) {
+    *result.mutable_allocated_res() = source.allocated_res();
+    result.mutable_allocated_res()->DiscardUnknownFields();
+  }
   *result.mutable_req_nodes() = source.req_nodes();
   *result.mutable_exclude_nodes() = source.exclude_nodes();
   result.set_held(source.held());
@@ -1885,6 +1889,10 @@ crane::grpc::JobInfo ProjectJobForQuery(
     if (source.has_allocated_res_view())
       CopyResource(source.allocated_res_view(),
                    result.mutable_allocated_res_view());
+    if (source.has_allocated_res()) {
+      *result.mutable_allocated_res() = source.allocated_res();
+      result.mutable_allocated_res()->DiscardUnknownFields();
+    }
     if (source.has_requested_licenses()) {
       auto* request = result.mutable_requested_licenses();
       request->set_any_of(source.requested_licenses().any_of());

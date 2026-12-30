@@ -700,7 +700,8 @@ bool ResourceView::GetFeasibleResourceInNode(
 
   for (const auto& [dev_name, gres_req] : m_gres_map_) {
     if (gres_req.IsZero()) continue;
-    if (dev_name == "shard") {
+    if (dev_name == "shard" &&
+        !avail_res.GetGres().name_type_slots_map.contains("shard")) {
       auto gpu = m_gres_map_.find("gpu");
       if (gpu != m_gres_map_.end() && !gpu->second.IsZero()) return false;
       if (!SelectShared(gres_req, avail_res.GetSharedDevices(),
@@ -793,7 +794,8 @@ ResourceView operator-(const ResourceView& lhs, const ResourceView& rhs) {
 bool operator<=(const ResourceView& lhs, const ResourceInNodeV3& rhs) {
   if (!(lhs <= rhs.ToResourceView())) return false;
   auto shard = lhs.GetGresMap().find("shard");
-  if (shard != lhs.GetGresMap().end() && !shard->second.IsZero()) {
+  if (shard != lhs.GetGresMap().end() && !shard->second.IsZero() &&
+      !rhs.GetGres().name_type_slots_map.contains("shard")) {
     auto gpu = lhs.GetGresMap().find("gpu");
     if (gpu != lhs.GetGresMap().end() && !gpu->second.IsZero()) return false;
     SharedDeviceMap selected;

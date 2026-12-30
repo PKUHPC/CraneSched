@@ -68,6 +68,30 @@ class ShardLifecycleTest : public ::testing::Test {
                : ResourceInNodeV3{};
   }
 
+  ResourceInNodeV3 PlanWholeGpu() {
+    ResourceView request;
+    request.SetCpuCount(cpu_t{1});
+    request.SetMemoryBytes(1ULL << 20);
+    request.SetMemorySwBytes(1ULL << 20);
+    request.GetGresMap()["gpu"] = GresCount(1);
+    ResourceInNodeV3 selected;
+    auto node = g_meta_container->GetCranedMetaPtr("shard-n1");
+    return request.GetFeasibleResourceInNode(node->res_avail, &selected)
+               ? selected
+               : ResourceInNodeV3{};
+  }
+
+  ResourceV3 Wrap(ResourceInNodeV3 resource) {
+    ResourceV3 result;
+    if (!resource.IsZero()) result.AddResourceInNode("shard-n1", resource);
+    return result;
+  }
+
+  uint64_t FreeSlots() {
+    auto node = g_meta_container->GetCranedMetaPtr("shard-n1");
+    return node->res_avail.GetSharedDevices().at("/dev/nvidia3").shard_count();
+  }
+
  private:
   decltype(g_config.Nodes) nodes_;
   decltype(g_config.Partitions) partitions_;
@@ -130,4 +154,87 @@ TEST_F(ShardLifecycleTest, RegistrationRejectsZeroByteEnforcementQuota) {
       g_meta_container->ValidateSharedDeviceRegistration("shard-n1", remote)
           .empty());
 }
+TEST_F(ShardLifecycleTest, SharedJobsFillCapacityAndReleaseIdempotently) {
+  auto remote = Remote();
+  ASSERT_TRUE(
+      g_meta_container->ValidateSharedDeviceRegistration("shard-n1", remote)
+          .empty());
+  g_meta_container->CranedUp("shard-n1", remote);
+
+  auto first = Wrap(Plan(10));
+  ASSERT_FALSE(first.IsZero());
+  ASSERT_TRUE(g_meta_container->MallocResources(1, first));
+  EXPECT_EQ(FreeSlots(), 6);
+  EXPECT_TRUE(g_meta_container->MallocResources(1, first));
+
+  auto over = first;
+  auto& over_device = over.At("shard-n1").GetSharedDevices().at("/dev/nvidia3");
+  over_device.set_shard_count(7);
+  over_device.set_quota_bytes(7 * (over_device.capacity_bytes() / 16));
+  EXPECT_FALSE(g_meta_container->MallocResources(2, over));
+  EXPECT_EQ(FreeSlots(), 6);
+
+  g_meta_container->FreeResourceFromNode("shard-n1", 1);
+  EXPECT_EQ(FreeSlots(), 16);
+  ASSERT_TRUE(g_meta_container->MallocResources(2, first));
+  EXPECT_EQ(FreeSlots(), 6);
+  g_meta_container->FreeResourceFromNode("shard-n1", 2);
+  EXPECT_EQ(FreeSlots(), 16);
+  g_meta_container->FreeResourceFromNode("shard-n1", 2);
+  EXPECT_EQ(FreeSlots(), 16);
+}
+
+TEST_F(ShardLifecycleTest, WholeGpuAndShardsExcludeEachOtherBothWays) {
+  auto remote = Remote();
+  g_meta_container->CranedUp("shard-n1", remote);
+
+  auto whole = Wrap(PlanWholeGpu());
+  ASSERT_FALSE(whole.IsZero());
+  ASSERT_TRUE(g_meta_container->MallocResources(11, whole));
+  EXPECT_EQ(FreeSlots(), 0);
+  EXPECT_TRUE(Plan(1).IsZero());
+  g_meta_container->FreeResourceFromNode("shard-n1", 11);
+  EXPECT_EQ(FreeSlots(), 16);
+
+  auto shard = Wrap(Plan(1));
+  ASSERT_FALSE(shard.IsZero());
+  ASSERT_TRUE(g_meta_container->MallocResources(12, shard));
+  EXPECT_EQ(FreeSlots(), 15);
+  EXPECT_TRUE(PlanWholeGpu().IsZero());
+  g_meta_container->FreeResourceFromNode("shard-n1", 12);
+  EXPECT_EQ(FreeSlots(), 16);
+  EXPECT_FALSE(PlanWholeGpu().IsZero());
+}
+
+TEST_F(ShardLifecycleTest, RecoveryRestoresInventoryFromSnapshot) {
+  auto remote = Remote();
+  ResourceInNodeV3 snapshot;
+  auto device = remote.shared_devices().at("/dev/nvidia3");
+  device.set_shard_count(4);
+  device.set_quota_bytes(4 * (device.capacity_bytes() / 16));
+  snapshot.GetCpuSet().cpu_count = cpu_t{1};
+  snapshot.SetMemoryBytes(1);
+  snapshot.SetMemorySwBytes(1);
+  snapshot.GetSharedDevices().emplace("/dev/nvidia3", device);
+  ResourceV3 allocation;
+  allocation.AddResourceInNode("shard-n1", snapshot);
+
+  ASSERT_TRUE(g_meta_container->MallocResources(21, allocation, true));
+  EXPECT_EQ(FreeSlots(), 12);
+  EXPECT_TRUE(g_meta_container->MallocResources(21, allocation, true));
+  EXPECT_EQ(FreeSlots(), 12);
+
+  EXPECT_TRUE(
+      g_meta_container->ValidateSharedDeviceRegistration("shard-n1", remote)
+          .empty());
+  g_meta_container->CranedUp("shard-n1", remote);
+  EXPECT_EQ(FreeSlots(), 12);
+  {
+    auto node = g_meta_container->GetCranedMetaPtr("shard-n1");
+    EXPECT_EQ(
+        node->res_in_use.GetSharedDevices().at("/dev/nvidia3").shard_count(),
+        4);
+  }
+}
+
 }  // namespace

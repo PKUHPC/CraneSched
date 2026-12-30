@@ -470,6 +470,143 @@ CranedMetaContainer::GetResvMetaMapExclusivePtr() {
   return resv_meta_map_.GetMapExclusivePtr();
 }
 
+bool CranedMetaContainer::MallocResources(job_id_t job_id,
+                                          const ResourceV3& resources,
+                                          bool recovering) {
+  std::set<PartitionId> partition_ids;
+  std::set<CranedId> node_ids;
+  for (const auto& [node_id, resource] : resources.EachNodeResMap()) {
+    if (!craned_meta_map_.Contains(node_id)) return false;
+    node_ids.insert(node_id);
+    for (const auto& part : GetNodePartitions_(node_id))
+      partition_ids.insert(part);
+  }
+  auto partitions = partition_meta_map_.GetMapSharedPtr();
+  std::map<PartitionId, util::Synchronized<PartitionMeta>::ExclusivePtr>
+      part_locks;
+  for (const auto& id : partition_ids)
+    part_locks.emplace(id, partitions->at(id).GetExclusivePtr());
+  std::map<CranedId, CranedMetaPtr> nodes;
+  for (const auto& id : node_ids) {
+    auto node = craned_meta_map_[id];
+    if (!node) return false;
+    nodes.emplace(id, std::move(node));
+  }
+
+  bool any_existing = false;
+  bool all_existing = true;
+  std::map<CranedId, ResourceInNodeV3> staged_total;
+  std::map<CranedId, ResourceInNodeV3> staged_avail;
+  for (const auto& [id, node] : nodes) {
+    const auto& allocation = resources.At(id);
+    if (allocation.IsSharedInventory()) return false;
+    for (const auto& [slot, device] : allocation.GetSharedDevices()) {
+      if (slot != device.slot_id() || device.shard_total() == 0 ||
+          device.shard_count() == 0 ||
+          device.shard_count() > device.shard_total() ||
+          device.quota_bytes() !=
+              device.shard_count() *
+                  (device.capacity_bytes() / device.shard_total()) ||
+          (device.enforce_device_memory() &&
+           (device.region().empty() || device.pci_addr().empty() ||
+            device.capacity_bytes() / device.shard_total() == 0 ||
+            device.discovery_state() != crane::grpc::SHARED_DEVICE_USABLE))) {
+        if (recovering) {
+          node->drain = true;
+          node->state_reason = "Invalid persisted shared GPU allocation";
+        }
+        return false;
+      }
+      const auto configured =
+          node->static_meta.res.GetSharedDevices().find(slot);
+      if (configured == node->static_meta.res.GetSharedDevices().end() ||
+          configured->second.type() != device.type() ||
+          configured->second.shard_total() != device.shard_total() ||
+          configured->second.config_generation() !=
+              device.config_generation() ||
+          configured->second.enforce_device_memory() !=
+              device.enforce_device_memory() ||
+          (!configured->second.region().empty() &&
+           configured->second.region() != device.region())) {
+        if (recovering) {
+          node->drain = true;
+          node->state_reason =
+              "Shared GPU configuration changed with live allocation";
+        }
+        return false;
+      }
+    }
+    auto existing = node->rn_job_res_map.find(job_id);
+    any_existing |= existing != node->rn_job_res_map.end();
+    all_existing &= existing != node->rn_job_res_map.end();
+    if (existing != node->rn_job_res_map.end()) {
+      if (!(allocation <= existing->second && existing->second <= allocation))
+        return false;
+      continue;
+    }
+    if (!recovering && (!node->alive || node->drain)) return false;
+
+    auto total_it = staged_total.try_emplace(id, node->res_total).first;
+    auto avail_it = staged_avail.try_emplace(id, node->res_avail).first;
+    if (recovering) {
+      for (const auto& [slot, device] : allocation.GetSharedDevices()) {
+        auto& inventory = total_it->second.GetSharedDevices()[slot];
+        const bool need_inventory = inventory.slot_id().empty() ||
+                                    inventory.capacity_bytes() == 0 ||
+                                    inventory.pci_addr().empty();
+        if (need_inventory) {
+          inventory = device;
+          inventory.set_shard_count(device.shard_total());
+          inventory.set_quota_bytes(device.capacity_bytes() /
+                                    device.shard_total() *
+                                    device.shard_total());
+        }
+        total_it->second.SetSharedInventory();
+        auto& available = avail_it->second.GetSharedDevices()[slot];
+        if (available.slot_id().empty() || available.capacity_bytes() == 0 ||
+            available.pci_addr().empty())
+          available = inventory;
+        avail_it->second.SetSharedInventory();
+      }
+    }
+    if (!(allocation <= avail_it->second)) {
+      if (recovering) {
+        node->drain = true;
+        node->state_reason = "Recovered allocation exceeds available resources";
+      }
+      return false;
+    }
+  }
+  if (any_existing && !all_existing) return false;
+  if (all_existing) return true;
+
+  for (auto& [id, node] : nodes) {
+    const auto& allocation = resources.At(id);
+    auto total_it = staged_total.find(id);
+    auto avail_it = staged_avail.find(id);
+    if (total_it == staged_total.end() || avail_it == staged_avail.end())
+      continue;
+    const auto old_available = node->res_avail.ToResourceView();
+    node->res_total = std::move(total_it->second);
+    node->res_avail = std::move(avail_it->second);
+    node->rn_job_res_map.emplace(job_id, allocation);
+    node->res_avail -= allocation;
+    node->res_in_use += allocation;
+    const auto new_available = node->res_avail.ToResourceView();
+    for (const auto& partition : node->static_meta.partition_ids) {
+      auto lock_it = part_locks.find(partition);
+      if (lock_it == part_locks.end()) continue;
+      auto& global = lock_it->second->partition_global_meta;
+      if (node->alive) {
+        global.res_avail -= old_available;
+        global.res_avail += new_available;
+      }
+      global.res_in_use += allocation;
+    }
+  }
+  return true;
+}
+
 void CranedMetaContainer::MallocResourceFromNode(CranedId node_id,
                                                  job_id_t job_id,
                                                  const ResourceV3& resources) {
@@ -560,13 +697,16 @@ void CranedMetaContainer::FreeResourceFromNode(CranedId node_id,
       static_cast<double>(node_meta->res_in_use.GetCpuSet().cpu_count),
       static_cast<double>(resources.GetCpuSet().cpu_count));
 
+  const auto old_available = node_meta->res_avail.ToResourceView();
   node_meta->res_avail += resources;
   node_meta->res_in_use -= resources;
   for (auto& partition_meta : part_meta_ptrs) {
     PartitionGlobalMeta& part_global_meta =
         partition_meta->partition_global_meta;
-
-    if (node_meta->alive) part_global_meta.res_avail += resources;
+    if (node_meta->alive) {
+      part_global_meta.res_avail -= old_available;
+      part_global_meta.res_avail += node_meta->res_avail.ToResourceView();
+    }
     part_global_meta.res_in_use -= resources;
   }
 
@@ -755,8 +895,8 @@ void CranedMetaContainer::InitFromConfig(const Config& config) {
     static_meta.flags = config.Nodes.at(craned_name)->flags;
     static_meta.features = config.Nodes.at(craned_name)->features;
 
-    craned_meta.res_total += static_meta.res;
-    craned_meta.res_avail += static_meta.res;
+    craned_meta.res_total = static_meta.res;
+    craned_meta.res_avail = static_meta.res;
     craned_meta.res_in_use.SetToZero();
   }
 

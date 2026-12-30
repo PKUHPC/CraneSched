@@ -583,6 +583,8 @@ void StepInCtld::SetFieldsOfStepInfo(
 
   step_info->mutable_execution_node()->Assign(m_execute_nodes_.begin(),
                                               m_execute_nodes_.end());
+  *step_info->mutable_allocated_res() =
+      static_cast<crane::grpc::ResourceV3>(AllocatedRes());
   // ResourceView allocated_res_view = 40;
 }
 
@@ -2867,6 +2869,8 @@ void JobInCtld::SetFieldsOfJobInfo(crane::grpc::JobInfo* job_info) const {
 
   *job_info->mutable_allocated_res_view() =
       static_cast<crane::grpc::ResourceView>(allocated_res_view);
+  *job_info->mutable_allocated_res() =
+      static_cast<crane::grpc::ResourceV3>(AllocatedRes());
 
   std::string wckey_info;
   if (using_default_wckey) wckey_info += "*";

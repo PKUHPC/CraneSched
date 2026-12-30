@@ -59,13 +59,14 @@ CraneExpectedRich<void> ValidateGresRequest_(GresMap& gres, uint32_t node_count,
   constexpr auto max_count = std::numeric_limits<uint64_t>::max();
   for (const auto& [name, count] : gres) {
     if (!allow_legacy_request && name == "shard" &&
-        (count.total != 0 ||
-         std::ranges::any_of(count.specified, [](const auto& entry) {
-           return entry.second != 0;
-         }))) {
-      return std::unexpected(
-          FormatRichErr(CraneErrCode::ERR_INVALID_RESOURCE,
-                        "GRES 'shard' execution is not supported"));
+        (count.total != 0 || std::ranges::any_of(count.specified,
+                                                 [](const auto& entry) {
+                                                   return entry.second != 0;
+                                                 })) &&
+        node_count > 1) {
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_INVALID_RESOURCE,
+          "GRES 'shard' requests on multiple nodes are not supported"));
     }
     uint64_t typed_total = 0;
     for (const auto& [type, value] : count.specified) {
@@ -931,6 +932,18 @@ bool JobScheduler::Init() {
     auto& records = it->second;
     std::vector<step_db_id_t> rejected;
     const bool outcome_changed = RecoverJobSteps(*job, records, rejected);
+    if (!IsFinishedStepStatus(job->Status()) && HasDaemonStep(*job) &&
+        !g_meta_container->MallocResources(job->JobId(), job->AllocatedRes(),
+                                           true)) {
+      CRANE_ERROR(
+          "Failed to reconcile persisted shared allocation for recovered job "
+          "#{}",
+          job_id);
+      job_it = mark_job_invalid(job.get());
+      if (mark_job_invalid_db_failed) return false;
+      step_snapshot.steps.erase(it);
+      continue;
+    }
     orphaned_recovered_step_db_ids.insert(orphaned_recovered_step_db_ids.end(),
                                           rejected.begin(), rejected.end());
     if (outcome_changed && !g_embedded_db_client->UpdateRuntimeAttrOfJob(
@@ -1752,9 +1765,6 @@ void JobScheduler::PutRecoveredJobIntoRunningQueueLock_(
   // already been evaluated, which is the same as before the restart.
   g_account_meta_container->MallocMetaResourceToRecoveredRunningJob(*job);
 
-  for (const CranedId& craned_id : job->CranedIds())
-    g_meta_container->MallocResourceFromNode(craned_id, job->JobId(),
-                                             job->AllocatedRes());
   if (!job->reservation.empty()) {
     std::optional<ResourceV3> resv_allocated_res;
     {
@@ -2280,6 +2290,15 @@ void JobScheduler::ScheduleThread_() {
           launch_job = child_holder.get();
         }
 
+        if (!g_meta_container->MallocResources(
+                launch_job->JobId(), job_in_scheduler->allocated_res, false)) {
+          if (!job_in_scheduler->actual_licenses.empty())
+            g_license_manager->FreeLicense(job_in_scheduler->actual_licenses);
+          g_account_meta_container->FreeMetaResource(*job_in_scheduler);
+          job->pending_reason = "Resources changed before allocation commit";
+          continue;
+        }
+
         launch_job->SetCachedPriority(job_in_scheduler->priority);
         launch_job->SetStartTime(job_in_scheduler->start_time);
         launch_job->SetEndTime(end_time);
@@ -2321,9 +2340,6 @@ void JobScheduler::ScheduleThread_() {
         launch_job->allocated_craneds_regex =
             util::HostNameListToStr(launch_job->CranedIds());
 
-        for (CranedId const& craned_id : launch_job->CranedIds())
-          g_meta_container->MallocResourceFromNode(
-              craned_id, launch_job->JobId(), launch_job->AllocatedRes());
         if (launch_job->reservation != "") {
           g_meta_container->MallocResourceFromResv(
               launch_job->reservation, launch_job->ReservationCreationOrder(),
@@ -8475,9 +8491,24 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
 
     const auto& affinity =
         trial_affinity ? *trial_affinity : node_state->affinity_manager;
+    const ResourceView* selection = &planned_res;
+    std::optional<ResourceView> exclusive_selection;
+    if (job->exclusive) {
+      exclusive_selection = planned_res;
+      auto& gres = exclusive_selection->GetGresMap();
+      const auto shard = job->req_node_res_view.GetGresMap().find("shard");
+      if (shard != job->req_node_res_view.GetGresMap().end() &&
+          !shard->second.IsZero()) {
+        gres.erase("gpu");
+        gres["shard"] = shard->second;
+      } else {
+        gres.erase("shard");
+      }
+      selection = &*exclusive_selection;
+    }
     ResourceInNodeV3 feasible_res;
-    if (!planned_res.GetFeasibleResourceInNode(available_res, &feasible_res,
-                                               &affinity)) {
+    if (!selection->GetFeasibleResourceInNode(available_res, &feasible_res,
+                                              &affinity)) {
       CRANE_ERROR(
           "Failed to materialize planned resources for job #{} on craned {}; "
           "resource view and concrete resource state are inconsistent",
@@ -9461,6 +9492,29 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
         job->partition_id));
   }
 
+  if (!is_recovery) {
+    auto shard = job->req_node_res_view.GetGresMap().find("shard");
+    if (shard != job->req_node_res_view.GetGresMap().end() &&
+        !shard->second.IsZero()) {
+      const bool has_explicit_shared = std::ranges::any_of(
+          part_it->second.nodes, [&](const std::string& craned_id) {
+            auto node = g_config.Nodes.find(craned_id);
+            if (node == g_config.Nodes.end()) return false;
+            return std::ranges::any_of(
+                node->second->shared_devices, [](const auto& entry) {
+                  return entry.second.shard_total() > 0 &&
+                         entry.second.discovery_state() !=
+                             crane::grpc::SHARED_DEVICE_EXCLUDED;
+                });
+          });
+      if (!has_explicit_shared)
+        return std::unexpected(FormatRichErr(
+            CraneErrCode::ERR_INVALID_RESOURCE,
+            "GRES 'shard' requests require an explicitly configured shared "
+            "GPU"));
+    }
+  }
+
   job->partition_priority = part_it->second.priority;
 
   const auto& part_meta = part_it->second;
@@ -9774,6 +9828,28 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
         "range"));
 
   const auto& job_to_ctld = job->JobToCtld();
+  const auto& job_gres = job->req_node_res_view.GetGresMap();
+  const auto shard_it = job_gres.find("shard");
+  const bool wants_shard =
+      shard_it != job_gres.end() && !shard_it->second.IsZero();
+  if (!recovering && wants_shard) {
+    if (job->node_num_max > 1 || job->node_num > 1)
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_INVALID_RESOURCE,
+          "GRES 'shard' requests on multiple nodes are not supported"));
+    if (job_to_ctld.has_array_spec())
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                        "GRES 'shard' requests do not support job arrays"));
+    if (!job->reservation.empty())
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                        "GRES 'shard' requests do not support reservations"));
+    if (job->IsContainer())
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_RESOURCE,
+                        "GRES 'shard' requests do not support container jobs"));
+  }
   if (job_to_ctld.has_cpu_binding()) {
     const auto& binding = job_to_ctld.cpu_binding();
     if (binding.mode() != crane::grpc::CpuBinding::NONE &&
@@ -10089,6 +10165,10 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
         }
       }
 
+      if (!recovering && wants_shard && selected_node_num > 1)
+        return std::unexpected(FormatRichErr(
+            CraneErrCode::ERR_INVALID_RESOURCE,
+            "GRES 'shard' requests on multiple nodes are not supported"));
       job->node_num = selected_node_num;
       if (job->node_num == 0) {
         job->SetReqTotalResView(job->req_node_res_view * job->node_num_min +
@@ -10159,7 +10239,14 @@ bool JobScheduler::RecoverJobSteps(
       step = std::make_unique<DaemonStepInCtld>();
     else
       step = std::make_unique<CommonStepInCtld>();
-    step->RecoverFromDb(job, record);
+    try {
+      step->RecoverFromDb(job, record);
+    } catch (const std::overflow_error& e) {
+      CRANE_ERROR("[Step #{}.{}] Cannot recover step: {}", job.JobId(),
+                  attr.step_id(), e.what());
+      rejected.push_back(attr.step_db_id());
+      return true;
+    }
     if (!terminal) {
       auto result = AcquireStepAttributes(step.get(), true);
       if (result) result = CheckStepValidity(step.get());
@@ -10237,9 +10324,25 @@ CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
     step->req_node_res_view.GetGresMap() =
         FromGrpcGresMap(step->StepToCtld().gres_per_node());
   }
-  auto gres_result =
-      ValidateGresRequest_(step->req_node_res_view.GetGresMap(), step->node_num,
-                           is_recovery || inherits_parent_gres);
+  const auto& step_gres = step->req_node_res_view.GetGresMap();
+  const auto shard_it = step_gres.find("shard");
+  const bool wants_shard =
+      shard_it != step_gres.end() && !shard_it->second.IsZero();
+  const bool parent_has_shared = std::ranges::any_of(
+      step->job->AllocatedRes().EachNodeResMap(), [](const auto& entry) {
+        return !entry.second.GetSharedDevices().empty();
+      });
+  if (!is_recovery && !inherits_parent_gres && wants_shard &&
+      (!parent_has_shared || step->node_num > 1)) {
+    CRANE_ERROR(
+        "Invalid GRES request for step #{}.{}: shard step requires a single "
+        "node with a shared parent allocation",
+        step->job_id, step->StepId());
+    return std::unexpected(CraneErrCode::ERR_INVALID_RESOURCE);
+  }
+  auto gres_result = ValidateGresRequest_(
+      step->req_node_res_view.GetGresMap(), step->node_num,
+      is_recovery || inherits_parent_gres || parent_has_shared);
   if (!gres_result) {
     CRANE_ERROR("Invalid GRES request for step #{}.{}: {}", step->job_id,
                 step->StepId(), gres_result.error().description());

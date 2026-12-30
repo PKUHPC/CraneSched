@@ -162,6 +162,9 @@ class CranedMetaContainer final {
   void MallocResourceFromNode(CranedId node_id, job_id_t job_id,
                               const ResourceV3& resources);
 
+  bool MallocResources(job_id_t job_id, const ResourceV3& resources,
+                       bool recovering = false);
+
   std::string ValidateSharedDeviceRegistration(
       const CranedId& node_id, const crane::grpc::CranedRemoteMeta& remote);
 
