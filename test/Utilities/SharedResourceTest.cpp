@@ -207,6 +207,8 @@ TEST_F(SharedResourceTest, LargeCountsRejectOverflowWithoutCorruptingLedger) {
 }
 
 TEST_F(SharedResourceTest, ExplicitSingleGpuConfigValidation) {
+  EXPECT_TRUE(
+      NormalizeSharedDevices({{"gpu0", "a100", ""}}, {}, false).empty());
   const auto devices =
       NormalizeSharedDevices({{"gpu0", "actual_gpu_type", "region0"}},
                              {{"legacy_shard_type", {"gpu0"}, 4}}, false);

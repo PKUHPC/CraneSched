@@ -101,6 +101,8 @@ bool SameSharedDeviceSnapshot(const crane::grpc::SharedDeviceResource& lhs,
 SharedDeviceMap NormalizeSharedDevices(
     const std::vector<SharedGpuConfig>& gpus,
     const std::vector<SharedShardConfig>& shards, bool enforce_device_memory) {
+  SharedDeviceMap result;
+  if (shards.empty()) return result;
   std::map<SlotId, const SharedGpuConfig*> physical;
   std::set<std::string> regions;
   for (const auto& gpu : gpus) {
@@ -112,8 +114,6 @@ SharedDeviceMap NormalizeSharedDevices(
     if (gpu.region != "off" && !regions.insert(gpu.region).second)
       throw std::invalid_argument("Duplicate explicit dmem region");
   }
-  SharedDeviceMap result;
-  if (shards.empty()) return result;
   if (shards.size() != 1)
     throw std::invalid_argument(
         "PR2 supports exactly one explicit shard mapping per node");
