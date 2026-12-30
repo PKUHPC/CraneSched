@@ -339,6 +339,60 @@ CgroupV2FsBackend::ReadDmemValues(const std::filesystem::path& file) {
   return values;
 }
 
+bool CgroupV2FsBackend::PrepareDmemAncestors(
+    const std::filesystem::path& root, const std::filesystem::path& target) {
+  const auto relative = target.lexically_relative(root);
+  if (relative.empty() || relative.is_absolute()) return false;
+  auto current = root;
+  for (const auto& component : relative) {
+    if (component == ".." || component == ".") return false;
+    auto enabled = ReadSmallFile(current / "cgroup.subtree_control", nullptr);
+    if (!enabled) return false;
+    auto contains = [](const std::string& text) {
+      std::istringstream tokens(text);
+      std::string token;
+      while (tokens >> token)
+        if (token == "dmem" || token == "+dmem") return true;
+      return false;
+    };
+    if (!contains(*enabled)) {
+      auto available = ReadSmallFile(current / "cgroup.controllers", nullptr);
+      if (!available || !contains(*available) ||
+          !WriteFile(current / "cgroup.subtree_control", "+dmem", nullptr))
+        return false;
+      enabled = ReadSmallFile(current / "cgroup.subtree_control", nullptr);
+      if (!enabled || !contains(*enabled)) return false;
+    }
+    current /= component;
+  }
+  return true;
+}
+
+bool CgroupV2FsBackend::ApplyDmem(const std::filesystem::path& target,
+                                  const std::map<std::string, uint64_t>& quotas,
+                                  bool recover) {
+  for (const auto& [region, quota] : quotas) {
+    if (region.empty() ||
+        region.find_first_of(" \t\r\n") != std::string::npos || quota == 0 ||
+        quota == UINT64_MAX)
+      return false;
+    // These are two separate kernel operations, not an atomic transaction.
+    // A failed min or readback must never release a task's launch barrier.
+    if (!recover) {
+      const auto value = std::format("{} {}", region, quota);
+      if (!WriteFile(target / "dmem.max", value, nullptr) ||
+          !WriteFile(target / "dmem.min", value, nullptr))
+        return false;
+    }
+    const auto max = ReadDmemValues(target / "dmem.max");
+    const auto min = ReadDmemValues(target / "dmem.min");
+    if (!max || !min || !max->contains(region) || !min->contains(region) ||
+        max->at(region) != quota || min->at(region) != quota)
+      return false;
+  }
+  return true;
+}
+
 bool CgroupV2FsBackend::Probe(ControllerFlags mounted_controllers) {
   int err = 0;
   auto controllers_text =

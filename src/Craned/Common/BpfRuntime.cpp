@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstring>
 #include <memory>
 #include <system_error>
 #include <tuple>
@@ -295,11 +296,51 @@ std::expected<bool, std::string> BpfRuntimeInfo::Attached_(
   if (bpf_prog_query(cgroup_fd, BPF_CGROUP_DEVICE, 0, &flags, ids.data(),
                      &count) < 0)
     return Error("Read device program attachment");
-  if (count != 1 || ids.front() != m_program_id_ ||
-      flags != BPF_F_ALLOW_OVERRIDE)
+  if (count != 1 || ids.front() != m_program_id_ || flags != BPF_F_ALLOW_MULTI)
     return std::unexpected(
         "Cgroup has a different device program or attach mode");
   return true;
+}
+
+BpfResult BpfRuntimeInfo::VerifyDeviceAccess(
+    const std::filesystem::path& cgroup,
+    const std::unordered_set<std::string>& slots) {
+  std::lock_guard lock(m_mutex_);
+  if (m_program_fd_ < 0)
+    return std::unexpected("BPF runtime is not initialized");
+  util::FileDescriptor fd(
+      open(cgroup.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (fd.Get() < 0) return Error("Open recovered policy cgroup");
+  auto attached = Attached_(fd.Get());
+  if (!attached) return std::unexpected(attached.error());
+  if (!*attached)
+    return std::unexpected("Recovered cgroup has no device program");
+  struct stat statbuf{};
+  if (fstat(fd.Get(), &statbuf) < 0)
+    return Error("Stat recovered policy cgroup");
+  bpf_cgroup_storage_key key{};
+  key.cgroup_inode_id = statbuf.st_ino;
+  key.attach_type = BPF_CGROUP_DEVICE;
+  DevicePolicy actual{}, expected{};
+  if (bpf_map_lookup_elem(m_policies_fd_, &key, &actual) < 0)
+    return Error("Read recovered device policy");
+  expected.ready = 1;
+  for (const auto& slot : slots) {
+    const auto it = m_device_indices_by_slot_.find(slot);
+    if (it == m_device_indices_by_slot_.end())
+      return std::unexpected("Unknown recovered device slot: " + slot);
+    for (const auto index : it->second) {
+      const auto word = index >> 6;
+      const auto bit = 1ULL << (index & 63);
+      expected.read_bits[word] |= bit;
+      expected.write_bits[word] |= bit;
+      expected.mknod_bits[word] |= bit;
+    }
+  }
+  if (memcmp(&actual, &expected, sizeof(actual)) != 0)
+    return std::unexpected(
+        "Recovered cgroup device policy differs from allocation");
+  return {};
 }
 
 BpfResult BpfRuntimeInfo::SetDeviceAccess(
@@ -349,7 +390,7 @@ BpfResult BpfRuntimeInfo::SetDeviceAccess(
   auto attached = Attached_(fd.Get());
   if (!attached) return std::unexpected(attached.error());
   if (!*attached && bpf_prog_attach(m_program_fd_, fd.Get(), BPF_CGROUP_DEVICE,
-                                    BPF_F_ALLOW_OVERRIDE) < 0)
+                                    BPF_F_ALLOW_MULTI) < 0)
     return Error("Attach device program");
 
   // Attach allocates zeroed storage (ready=0). Publish the complete value with

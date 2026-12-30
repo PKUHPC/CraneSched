@@ -20,7 +20,9 @@
 
 #include <sys/sysmacros.h>
 
+#include <filesystem>
 #include <fstream>
+#include <map>
 #include <regex>
 
 #include "CgroupV2Fs.h"
@@ -237,6 +239,51 @@ DeviceManager::GetDevEnvMapByResInNode(
   }
 
   return env_map;
+}
+
+Common::EnvMap DeviceManager::GetDevEnvMapByResInNode(
+    const crane::grpc::ResourceInNodeV3& res_in_node) {
+  auto physical = res_in_node.gres();
+  for (const auto& [slot, allocation] : res_in_node.shared_devices()) {
+    if (allocation.shard_count() == 0) continue;
+    auto* types = &(*physical.mutable_name_type_map())["gpu"];
+    (*types->mutable_type_slots_map())[allocation.type()].add_slots(slot);
+  }
+  return GetDevEnvMapByResInNode(physical);
+}
+
+std::unordered_set<SlotId> DeviceManager::AllocatedSlots(
+    const crane::grpc::ResourceInNodeV3& resource) {
+  std::unordered_set<SlotId> slots;
+  for (const auto& [name, types] : resource.gres().name_type_map())
+    for (const auto& [type, allocation] : types.type_slots_map())
+      slots.insert(allocation.slots().begin(), allocation.slots().end());
+  for (const auto& [slot, allocation] : resource.shared_devices())
+    if (allocation.shard_count() != 0) slots.insert(slot);
+  return slots;
+}
+
+void DeviceManager::SetShardEnv(const crane::grpc::ResourceInNodeV3& resource,
+                                bool slurm_compatible, Common::EnvMap* env) {
+  env->erase("SLURM_SHARDS_ON_NODE");
+  env->erase("SLURM_SHARD_MEM_PER_GPU");
+  if (!slurm_compatible) return;
+  uint64_t count = 0;
+  std::map<std::string, uint64_t> memory;
+  for (const auto& [slot, allocation] : resource.shared_devices()) {
+    count += allocation.shard_count();
+    if (allocation.shard_count() && !allocation.pci_addr().empty() &&
+        allocation.quota_bytes())
+      memory[allocation.pci_addr()] = allocation.quota_bytes() / (1024 * 1024);
+  }
+  if (!count) return;
+  env->insert_or_assign("SLURM_SHARDS_ON_NODE", std::to_string(count));
+  std::vector<std::string> fields;
+  for (const auto& [pci, mib] : memory)
+    fields.emplace_back(std::format("{}={}M", pci, mib));
+  if (!fields.empty())
+    env->insert_or_assign("SLURM_SHARD_MEM_PER_GPU",
+                          absl::StrJoin(fields, ","));
 }
 
 std::expected<void, std::string> DeviceManager::DiscoverSharedDevices(

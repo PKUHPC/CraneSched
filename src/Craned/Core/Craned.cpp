@@ -32,6 +32,7 @@
 #include <limits>
 
 #include "CgroupManager.h"
+#include "CgroupV2Fs.h"
 #include "CranedForPamServer.h"
 #include "CranedServer.h"
 #include "CtldClient.h"
@@ -218,18 +219,27 @@ CraneErrCode RecoverCgForJobSteps(
         // Step is found in both ctld and cgroup
         auto& step_instance = rn_step_from_ctld.at({job_id, step_id});
 
-        // For common step cgroup, craned only cares about system cgroup
-        // For daemon step cgroup, craned cares about both system and user
-        // cgroup
-        if (!step_instance->IsDaemonStep() &&
+        const bool shared =
+            !step_instance->step_to_d.res().shared_devices().empty();
+        // For common step cgroup, craned only cares about system cgroup unless
+        // the step owns shared device resources. Daemon steps own both.
+        if (!step_instance->IsDaemonStep() && !shared &&
             subgroup != StepSubgroup::System) {
           continue;
         }
         CRANE_DEBUG("Recover existing cgroup for step {} of job #{}", step_id,
                     job_id);
         std::string step_cg_str = CgroupManager::CgroupStrByParsedIds(ids);
-        auto cg_expt = CgroupManager::AllocateAndGetCgroup(
-            step_cg_str, step_instance->step_to_d.res(), true);
+        step_instance->job_path_info = job_path_info;
+        step_instance->cg_str = CgroupManager::CgroupStrByStepId(
+            job_path_info.cg_str, step_id, StepSubgroup::System);
+        // A lost shared supervisor is recovered for cleanup, not execution.
+        // Partial deletion or changed policy must not discard its owner.
+        auto cg_expt =
+            shared && step_instance->supv_pid <= 0
+                ? CgroupManager::CreateOrOpenCgroup(step_cg_str, true)
+                : CgroupManager::AllocateAndGetCgroup(
+                      step_cg_str, step_instance->step_to_d.res(), true);
         if (cg_expt.has_value()) {
           if (subgroup == StepSubgroup::System) {
             step_instance->cg_str = step_cg_str;
@@ -270,12 +280,33 @@ CraneErrCode RecoverCgForJobSteps(
         }
       } else {
         CRANE_ERROR("Cgroup for job #{} not recoverable.", job_id);
+        if (!job.job_to_d.res().shared_devices().empty()) {
+          CgroupManager::BlockShardLaunches(
+              "Shared job cgroup recovery failed; retaining cleanup owner");
+          auto cleanup =
+              CgroupManager::CreateOrOpenCgroup(job_path_info.cg_str, true);
+          if (cleanup) job.cgroup = std::move(*cleanup);
+          job.path_info = job_path_info;
+        }
       }
       continue;
     }
     // Job is found in cgroup but not in ctld. Cleaning up.
     CRANE_DEBUG("Removing cgroup for job #{} not in Ctld.", job_id);
     clean_invalid_cg(ids);
+  }
+
+  for (const auto& [key, step] : rn_step_from_ctld) {
+    if (step->step_to_d.res().shared_devices().empty() || step->supv_pid <= 0)
+      continue;
+    const auto user_name = CgroupManager::CgroupStrByStepId(
+        step->job_path_info.cg_str, step->step_id, StepSubgroup::User);
+    auto user = CgroupManager::AllocateAndGetCgroup(
+        user_name, step->step_to_d.res(), true);
+    if (!user)
+      CgroupManager::BlockShardLaunches(
+          "Recovered shared workload subtree is absent or has different "
+          "policy/snapshot");
   }
 
   if (has_int_recovery) CgroupManager::WriteOverflowCpuset();
@@ -1720,6 +1751,24 @@ void Recover(const crane::grpc::ConfigureCranedRequest& config_from_ctld) {
     job_map.emplace(job_id, std::move(job_in_d));
   }
 
+  // Shared allocations without a surviving supervisor remain cleanup owners.
+  for (const auto& [job_id, job_steps] : lost_steps) {
+    const auto& persisted = config_from_ctld.job_steps().at(job_id);
+    for (const auto step_id : job_steps) {
+      const auto& spec = persisted.steps().at(step_id);
+      if (spec.res().shared_devices().empty()) continue;
+      auto step = std::make_unique<StepInstance>(
+          spec, 0, crane::grpc::JobStatus::Completing, nullptr);
+      ResourceInNodeV3 resource(persisted.job().res());
+      step->job_path_info =
+          CgroupManager::MakeCgroupPathInfo(job_id, resource.GetCpuSet());
+      step->cg_str = CgroupManager::CgroupStrByStepId(
+          step->job_path_info.cg_str, step_id, StepSubgroup::System);
+      step_map[std::make_pair(job_id, step_id)] = std::move(step);
+      job_map.try_emplace(job_id, persisted.job());
+    }
+  }
+
   /******************* Recover job cgroup info *******************/
   RecoverCgForJobSteps(job_map, step_map);
 
@@ -1762,6 +1811,20 @@ void GlobalVariableInit() {
       .allowed_swap_space_percent = g_config.CranedConf.AllowedSwapSpace,
   });
   CgroupManager::Init(StrToLogLevel(g_config.CranedDebugLevel).value());
+  CgroupManager::shard_failure_marker =
+      g_config.CraneBaseDir / "shard-launch-blocked";
+  CgroupManager::shard_snapshot_validator = [](const auto& resource) {
+    auto valid = DeviceManager::ValidateSharedAllocation(resource);
+    if (!valid) CRANE_ERROR("{}", valid.error());
+    return valid.has_value();
+  };
+  CgroupManager::shard_failure_handler = [](const std::string& reason) {
+    if (g_ctld_client) g_ctld_client->UpdateNodeDrainState(true, reason);
+  };
+  if (g_config.CranedConf.ConstrainDeviceMemory && !CgroupManager::IsCgV2()) {
+    CRANE_ERROR("ConstrainDeviceMemory requires cgroup v2; v1 is unsupported");
+    std::exit(1);
+  }
   CgroupManager::ConfigureCgroupOpConcurrency(
       g_config.CranedConf.CgroupOpConcurrency);
   if (g_config.Container.Enabled && CgroupManager::GetCgroupVersion() !=
@@ -1794,6 +1857,22 @@ void GlobalVariableInit() {
 #ifdef CRANE_ENABLE_BPF
   if (!CgroupManager::InitializeDeviceControl()) std::exit(1);
 #endif
+
+  if (!g_config.FutureMode && g_config.CranedConf.ConstrainDeviceMemory) {
+    const auto root = Craned::Common::CgConstant::kSystemCgPathPrefix;
+    if (!Craned::Common::CgroupV2FsBackend::PrepareDmemAncestors(
+            root, root / Craned::Common::CgConstant::kRootCgNamePrefix)) {
+      for (auto& [slot, device] : Craned::Common::g_this_node_shared_devices) {
+        if (device.discovery_state() != crane::grpc::SHARED_DEVICE_USABLE)
+          continue;
+        device.set_discovery_state(crane::grpc::SHARED_DEVICE_NONE);
+        device.set_reason(
+            "dmem controller unavailable or ancestor subtree is not writable");
+      }
+      g_config.CranedRes.at(g_config.CranedIdOfThisNode)->GetSharedDevices() =
+          Craned::Common::g_this_node_shared_devices;
+    }
+  }
 
   g_config.CpuAffinityMaskBytes = ProbeCpuAffinityMaskBytes_();
 

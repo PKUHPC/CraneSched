@@ -48,7 +48,7 @@ StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d,
       status(status),
       supervisor_stub(supervisor_stub) {}
 
-void StepInstance::CleanUp(bool async) {
+bool StepInstance::CleanUp(bool async) {
   if (this->status != StepStatus::Completing &&
       !IsFinishedStepStatus(this->status)) {
     CRANE_WARN(
@@ -58,10 +58,12 @@ void StepInstance::CleanUp(bool async) {
   }
 
   auto* cgroup = crane_cgroup.release();
-  if (cgroup == nullptr) return;
+  if (cgroup == nullptr && !HasSharedAllocation()) return true;
 
   auto clean_step_cgroup = [job_id = job_id, step_id = step_id, cgroup,
-                            step_cg_str = this->cg_str] {
+                            step_cg_str = this->cg_str,
+                            shared = HasSharedAllocation()]() -> bool {
+    bool cleaned = true;
     // step_cg_str is e.g. "overflow/job_1/step_0/system"
     // Clean up any surviving sibling user cgroup before tearing down the step
     // system cgroup and step_N directory so frozen orphaned children are always
@@ -87,6 +89,7 @@ void StepInstance::CleanUp(bool async) {
           CgroupManager::KillAndDestroyCgroup(std::move(user_cg_expt.value()));
         } else {
           CgroupManager::ThawCgroupTreeBestEffort(user_cg_path);
+          cleaned = false;
         }
       }
     }
@@ -100,6 +103,7 @@ void StepInstance::CleanUp(bool async) {
       if (ec) {
         CRANE_ERROR("[Step #{}.{}] Failed to remove step cgroup dir {}: {}",
                     job_id, step_id, step_cg_path, ec.message());
+        cleaned = false;
       } else {
         CRANE_DEBUG("[Step #{}.{}] Step cgroup dir {} removed.", job_id,
                     step_id, step_cg_path);
@@ -109,24 +113,37 @@ void StepInstance::CleanUp(bool async) {
         CRANE_ERROR(
             "[Step #{}.{}] Failed to check existence of step cgroup dir {}: {}",
             job_id, step_id, step_cg_path, ec.message());
+        cleaned = false;
       } else {
         CRANE_DEBUG(
             "[Step #{}.{}] Step cgroup dir {} does not exist, skip clean.",
             job_id, step_id, step_cg_path);
       }
     }
+    if (!cleaned && shared)
+      CgroupManager::BlockShardLaunches(
+          "Shared step cleanup incomplete; allocation retained");
+    return cleaned;
   };
 
   if (async) {
-    g_thread_pool->detach_task(std::move(clean_step_cgroup));
-  } else {
-    clean_step_cgroup();
+    g_thread_pool->detach_task(
+        [clean = std::move(clean_step_cgroup)]() mutable { (void)clean(); });
+    return true;
   }
+  return clean_step_cgroup();
 }
 
 CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
   prepare_failure_kind = PrepareFailureKind::kNone;
   prepare_error_reason.clear();
+  if (step_to_d.has_container_meta() && HasSharedAllocation()) {
+    prepare_failure_kind = PrepareFailureKind::kCgroupError;
+    prepare_error_reason =
+        "Shared container steps are unsupported without an independent sandbox";
+    CRANE_ERROR("[Step #{}.{}] {}", job_id, step_id, prepare_error_reason);
+    return CraneErrCode::ERR_INVALID_PARAM;
+  }
   // Validate the original request before filtering groups against node NSS.
   if (step_to_d.has_pod_meta()) {
     const auto& pod = step_to_d.pod_meta();
@@ -198,13 +215,30 @@ CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
   }
 
   this->crane_cgroup = std::move(cg_expt.value());
-  auto* cg = this->crane_cgroup.get();
+  if (HasSharedAllocation()) {
+    // Complete the actual workload subtree before spawning the supervisor.
+    // The supervisor only reopens/verifies this cgroup for shared allocations.
+    auto user_cg = CgroupManager::AllocateAndGetCgroup(
+        CgroupManager::CgroupStrByStepId(path_info.cg_str, step_id,
+                                         Common::StepSubgroup::User),
+        step_to_d.res(), false, Common::CgConstant::kCgMinMem);
+    if (!user_cg) {
+      prepare_failure_kind = PrepareFailureKind::kCgroupError;
+      prepare_error_reason =
+          "Shared step user cgroup ACL/dmem preparation failed";
+      return user_cg.error();
+    }
+  }
   return CraneErrCode::SUCCESS;
 }
 
 CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
                                            bool initially_suspended) {
   spawn_failure_kind = SpawnFailureKind::kNone;
+  if (CgroupManager::ShardLaunchBlocked() &&
+      (HasSharedAllocation() ||
+       step_to_d.res().gres().name_type_map().contains("gpu")))
+    return CraneErrCode::ERR_CGROUP;
   CRANE_TRACE_SCOPE_FROM_REMOTE(spawn_span, "step/supervisor_spawn",
                                 this->traceparent);
   spawn_span.SetAttribute("job_id", job_id);

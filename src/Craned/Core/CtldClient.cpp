@@ -1300,7 +1300,13 @@ bool CtldClient::CranedRegister_(
     return false;
   }
 
-  return g_ctld_client_sm->EvGetRegisterReply(ready_reply, session);
+  const bool registered =
+      g_ctld_client_sm->EvGetRegisterReply(ready_reply, session);
+  if (registered && Common::CgroupManager::ShardLaunchBlocked())
+    UpdateNodeDrainState_(session, true,
+                          "Shared allocation reconciliation failed; local "
+                          "shard launch latch closed");
+  return registered;
 }
 
 void CtldClient::AsyncSendThread_() {
@@ -1625,6 +1631,10 @@ bool CtldClient::Ping_() {
     req.set_cpu_load(sample->cpu_load);
     req.set_free_memory_mb(sample->free_memory_mb);
   }
+  if (Common::CgroupManager::ShardLaunchBlocked())
+    UpdateNodeDrainState_(
+        session, true,
+        "Shared device execution failure; reconciliation required");
   crane::grpc::CranedPingReply reply;
   CRANE_LOGGER_DEBUG(g_runtime_status.conn_logger,
                      "Sending CranedPing request to CraneCtlD.");

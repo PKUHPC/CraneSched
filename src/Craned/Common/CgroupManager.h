@@ -30,6 +30,9 @@
 #include <libcgroup.h>
 #include <semaphore.h>
 
+#include <atomic>
+#include <filesystem>
+#include <functional>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -598,6 +601,22 @@ class CgroupManager {
   static CraneErrCode SetCgroupResource(
       CgroupInterface* cg, const crane::grpc::ResourceInNodeV3& resource,
       std::uint64_t min_mem = 0U);
+
+  // Configured only by Craned; supervisors validate the trusted snapshot and
+  // pre-created limits. The local latch closes before attempting a drain RPC.
+  inline static std::atomic_bool shard_launch_blocked{false};
+  inline static std::filesystem::path shard_failure_marker;
+  static bool ShardLaunchBlocked();
+  inline static std::function<void(const std::string&)> shard_failure_handler;
+  inline static std::function<bool(const crane::grpc::ResourceInNodeV3&)>
+      shard_snapshot_validator;
+  static void BlockShardLaunches(const std::string& reason);
+  static bool VerifySharedCgroup(CgroupInterface* cg,
+                                 const crane::grpc::ResourceInNodeV3& resource);
+  static bool SharedCgroupSnapshot(
+      CgroupInterface* cg, const crane::grpc::ResourceInNodeV3& resource,
+      bool recover);
+  static void RemoveSharedCgroupSnapshot(const std::string& cgroup_name);
 
   /**
    * \brief Job-level cgroup allocation with INT/overflow CPU pool routing.

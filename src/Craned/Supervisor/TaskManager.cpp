@@ -46,6 +46,7 @@
 #include "CgroupManager.h"
 #include "CranedClient.h"
 #include "CrashLogHandler.h"
+#include "DeviceManager.h"
 #include "SupervisorPublicDefs.h"
 #include "SupervisorServer.h"
 #include "crane/CriClient.h"
@@ -801,6 +802,8 @@ EnvMap StepInstance::GetStepProcessEnv() const {
     }
   }
 
+  Common::DeviceManager::SetShardEnv(
+      m_step_to_supv_.res(), g_config.EnableSlurmCompatibleEnv, &env_map);
   return env_map;
 }
 
@@ -1195,6 +1198,9 @@ void ITaskInstance::InitEnvMap() {
   for (const auto& [name, value] : m_parent_step_inst_->GetStepProcessEnv()) {
     m_env_.insert_or_assign(name, value);
   }
+  Common::DeviceManager::SetShardEnv(m_parent_step_inst_->GetStep().res(),
+                                     g_config.EnableSlurmCompatibleEnv,
+                                     &m_env_);
   const auto local_task_id =
       std::to_string(GetLocalTaskId_(m_parent_step_inst_->GetStep(), task_id));
   m_env_.insert_or_assign("CRANE_LOCALID", local_task_id);
@@ -4085,6 +4091,14 @@ CraneErrCode TaskManager::LaunchExecution_(ITaskInstance* task) {
     }
   }
 
+  if (CgroupManager::ShardLaunchBlocked() &&
+      (!m_step_.GetStep().res().shared_devices().empty() ||
+       m_step_.GetStep().res().gres().name_type_map().contains("gpu"))) {
+    FinalizeTaskAsync(
+        task->task_id, TaskFinalizeCause::STEP_CGROUP_FAILED,
+        "Shared workload launch blocked pending node reconciliation");
+    return CraneErrCode::ERR_CGROUP;
+  }
   CRANE_INFO("[Task #{}] Spawning in task", task->task_id);
   {
     CRANE_TRACE_CHILD_NAMED(spawn_span, m_step_.ExecuteSpan(), "task/spawn");
@@ -5572,7 +5586,9 @@ void TaskManager::EvGrpcExecuteStepCb_() {
       auto cg_expt = CgroupManager::AllocateAndGetCgroup(
           CgroupManager::CgroupStrByStepId(g_config.JobCgStr, m_step_.step_id,
                                            Common::StepSubgroup::User),
-          m_step_.GetStep().res(), false, Common::CgConstant::kCgMinMem);
+          m_step_.GetStep().res(),
+          !m_step_.GetStep().res().shared_devices().empty(),
+          Common::CgConstant::kCgMinMem);
       if (!cg_expt.has_value()) {
         CRANE_ERROR("[Step #{}.{}] Failed to allocate cgroup", m_step_.job_id,
                     m_step_.step_id);
@@ -5691,7 +5707,9 @@ void TaskManager::EvGrpcMigrateSshProcToCgroupCb_() {
       auto cg_expt = CgroupManager::AllocateAndGetCgroup(
           CgroupManager::CgroupStrByStepId(g_config.JobCgStr, m_step_.step_id,
                                            Common::StepSubgroup::User),
-          m_step_.GetStep().res(), false, Common::CgConstant::kCgMinMem);
+          m_step_.GetStep().res(),
+          !m_step_.GetStep().res().shared_devices().empty(),
+          Common::CgConstant::kCgMinMem);
       if (!cg_expt.has_value()) {
         CRANE_ERROR("[Step #{}.{}] Failed to allocate cgroup", m_step_.job_id,
                     m_step_.step_id);

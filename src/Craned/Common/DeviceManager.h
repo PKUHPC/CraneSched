@@ -122,6 +122,12 @@ class DeviceManager {
 
   static Common::EnvMap GetDevEnvMapByResInNode(
       const crane::grpc::DedicatedResourceInNode& res_in_node);
+  static Common::EnvMap GetDevEnvMapByResInNode(
+      const crane::grpc::ResourceInNodeV3& res_in_node);
+  static std::unordered_set<SlotId> AllocatedSlots(
+      const crane::grpc::ResourceInNodeV3& resource);
+  static void SetShardEnv(const crane::grpc::ResourceInNodeV3& resource,
+                          bool slurm_compatible, Common::EnvMap* env);
 
   static std::expected<void, std::string> DiscoverSharedDevices(
       SharedDeviceMap* devices, const std::filesystem::path& capacity_file =

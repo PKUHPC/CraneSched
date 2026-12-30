@@ -227,9 +227,9 @@ class BpfDeviceKernel : public testing::Test {
     int cg_fd = open(group.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     EXPECT_GE(prog_fd, 0);
     EXPECT_GE(cg_fd, 0);
-    EXPECT_EQ(bpf_prog_attach(prog_fd, cg_fd, BPF_CGROUP_DEVICE,
-                              BPF_F_ALLOW_OVERRIDE),
-              0);
+    EXPECT_EQ(
+        bpf_prog_attach(prog_fd, cg_fd, BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI),
+        0);
     if (cg_fd >= 0) close(cg_fd);
     if (prog_fd >= 0) close(prog_fd);
   }
@@ -463,6 +463,18 @@ TEST_F(BpfDeviceKernel, ReusesLargerMapsWithCompatibleFlags) {
   ASSERT_TRUE(result) << result.error();
   EXPECT_EQ(OpenIn(task, "/dev/null", O_RDWR), 0);
   EXPECT_EQ(OpenIn(task, "/dev/zero", O_RDONLY), EPERM);
+}
+
+TEST_F(BpfDeviceKernel, ChildPolicyCannotExpandParentAndRecoveryIsReadOnly) {
+  auto job = Group(cgroup_, "shard_job");
+  auto step = Group(job, "shard_step");
+  ASSERT_TRUE(runtime_->SetDeviceAccess(job, {"null"}, true, true, true));
+  ASSERT_TRUE(runtime_->SetDeviceAccess(step, {"pair"}, true, true, true));
+  EXPECT_EQ(OpenIn(step, "/dev/null", O_RDWR), 0);
+  EXPECT_EQ(OpenIn(step, "/dev/zero", O_RDONLY), EPERM);
+  EXPECT_TRUE(runtime_->VerifyDeviceAccess(job, {"null"}));
+  EXPECT_FALSE(runtime_->VerifyDeviceAccess(job, {"pair"}));
+  EXPECT_EQ(OpenIn(step, "/dev/zero", O_RDONLY), EPERM);
 }
 
 TEST_F(BpfDeviceKernel, InheritanceUpdatesRestartAndReclamation) {

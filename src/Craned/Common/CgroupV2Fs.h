@@ -45,6 +45,12 @@ class CgroupV2FsBackend {
   bool Probe(ControllerFlags mounted_controllers);
 
   // Shared by the fast and libcgroup paths. Never creates controller files.
+  // Recovery is read-only: a running allocation must retain its exact limits.
+  static bool PrepareDmemAncestors(const std::filesystem::path& root,
+                                   const std::filesystem::path& target);
+  static bool ApplyDmem(const std::filesystem::path& target,
+                        const std::map<std::string, uint64_t>& quotas,
+                        bool recover);
   static std::optional<std::map<std::string, uint64_t>> ReadDmemValues(
       const std::filesystem::path& file);
 

@@ -62,6 +62,8 @@ class BpfRuntimeInfo {
   BpfResult SetDeviceAccess(const std::filesystem::path& cgroup,
                             const std::unordered_set<std::string>& slots,
                             bool read, bool write, bool mknod);
+  BpfResult VerifyDeviceAccess(const std::filesystem::path& cgroup,
+                               const std::unordered_set<std::string>& slots);
 
  private:
   BpfResult Open_();

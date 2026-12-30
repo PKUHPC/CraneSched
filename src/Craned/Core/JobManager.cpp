@@ -32,6 +32,7 @@
 
 #include "CranedPublicDefs.h"
 #include "CtldClient.h"
+#include "DeviceManager.h"
 #include "crane/PluginClient.h"
 #include "crane/String.h"
 #include "crane/Tracing.h"
@@ -58,7 +59,17 @@ bool CheckSupervisorCompletion_(CompletingStepState& state,
   const step_id_t step_id = step->step_id;
   const auto timeout =
       std::chrono::seconds{g_config.CranedConf.SupervisorCompletionTimeoutSec};
-  if (kill(step->supv_pid, 0) == 0) {
+  if (step->supv_pid > 0 && kill(step->supv_pid, 0) == 0) {
+    if (step->HasSharedAllocation()) {
+      // The shared supervisor still owns cgroup/task cleanup. Never kill it
+      // for taking too long; quarantine new shared work instead.
+      if (now - state.completion_started_at >= timeout &&
+          !CgroupManager::ShardLaunchBlocked())
+        CgroupManager::BlockShardLaunches(
+            "Shared supervisor cleanup exceeded completion timeout; "
+            "allocation and cleanup owner retained");
+      return false;
+    }
     if (!state.sigkill_sent && now - state.completion_started_at >= timeout) {
       CRANE_WARN(
           "[Step #{}.{}] Supervisor is still running after {} seconds of "
@@ -131,6 +142,8 @@ BuildUnexpectedSupervisorExitInfo_(pid_t pid, int status) {
 
 EnvMap JobInD::GetJobEnvMap() {
   auto env_map = CgroupManager::GetResourceEnvMapByResInNode(job_to_d.res());
+  Common::DeviceManager::SetShardEnv(
+      job_to_d.res(), g_config.EnableSlurmCompatibleEnv, &env_map);
 
   auto& daemon_step_to_d = step_map.at(kDaemonStepId)->step_to_d;
   auto nodelist = daemon_step_to_d.nodelist();
@@ -420,6 +433,11 @@ CraneErrCode JobManager::Recover(
   for (auto&& job : job_map | std::views::values) {
     job_id_t job_id = job.job_id;
     uid_t uid = job.Uid();
+    if (!CgroupManager::VerifySharedCgroup(job.cgroup.get(),
+                                           job.job_to_d.res()))
+      CRANE_ERROR(
+          "Job #{} failed shared recovery; allocation remains quarantined",
+          job_id);
     if (!job.ctrl_ctx) job.ctrl_ctx = std::make_shared<JobControlContext>();
     m_job_map_.Emplace(job_id, std::move(job));
 
@@ -431,15 +449,50 @@ CraneErrCode JobManager::Recover(
     }
   }
 
+  std::unordered_map<job_id_t, std::unordered_set<step_id_t>> recovered_cleanup;
   for (auto&& elem : step_map) {
     job_id_t job_id = elem.first.first;
     step_id_t step_id = elem.first.second;
     auto job = m_job_map_.GetValueExclusivePtr(job_id);
     CRANE_ASSERT(job);
-    absl::MutexLock lk(job->step_map_mtx.get());
-    job->step_map.emplace(step_id, std::move(elem.second));
+    StepInstance* recovered_step = elem.second.get();
+    const bool shared = recovered_step->HasSharedAllocation();
+    const bool lost_shared = shared && recovered_step->supv_pid <= 0;
+    if (!lost_shared && shared &&
+        !CgroupManager::VerifySharedCgroup(elem.second->crane_cgroup.get(),
+                                           elem.second->step_to_d.res()))
+      CRANE_ERROR("Step #{}.{} failed shared allocation recovery", job_id,
+                  step_id);
+    if (lost_shared) {
+      const auto now = google::protobuf::util::TimeUtil::GetCurrentTime();
+      elem.second->pending_terminal_status =
+          StepInstance::PendingTerminalStatus{
+              .final_status = StepStatus::Failed,
+              .exit_code = ExitCode::EC_RPC_ERR,
+              .reason = "Supervisor lost during shared allocation recovery",
+              .timestamp = now,
+              .node_launch_fault = false,
+              .node_drain_reason = ""};
+      recovered_cleanup[job_id].insert(step_id);
+    } else if (shared && (elem.second->status == StepStatus::Completing ||
+                          IsFinishedStepStatus(elem.second->status))) {
+      recovered_cleanup[job_id].insert(step_id);
+    }
+    {
+      absl::MutexLock lk(job->step_map_mtx.get());
+      job->step_map.emplace(step_id, std::move(elem.second));
+    }
+    if (lost_shared) {
+      const auto& status = recovered_step->pending_terminal_status;
+      if (status.has_value())
+        ActivateStepStatusChangeAsync_(
+            job_id, step_id, StepStatus::Completing, ExitCode::EC_RPC_ERR,
+            status->reason, StepStatus::Failed, status->timestamp,
+            /*mpi_failure=*/false, /*node_launch_fault=*/false, "");
+    }
     CRANE_TRACE("[Step #{}.{}] was recovered.", job_id, step_id);
   }
+  if (!recovered_cleanup.empty()) (void)FreeSteps(std::move(recovered_cleanup));
   std::vector<job_id_t> invalid_jobs;
   for (auto& [job_id, job] : *m_job_map_.GetMapExclusivePtr()) {
     if (job.RawPtr()->step_map.empty()) {
@@ -1696,7 +1749,18 @@ void JobManager::FreeStepAllocation_(
   for (auto& step : steps) {
     job_id_t job_id = step->job_id;
     step_id_t step_id = step->step_id;
-    step->CleanUp();
+    const bool shared = step->HasSharedAllocation();
+    const bool cleaned = shared ? step->CleanUp(false) : true;
+    if (!shared) step->CleanUp();
+    if (!cleaned) {
+      CgroupManager::BlockShardLaunches(
+          std::format("Shared step {}.{} cleanup incomplete; allocation "
+                      "retained pending reconciliation",
+                      job_id, step_id));
+      // No terminal acknowledgement: CraneCtld keeps the allocation until a
+      // healthy node can prove cleanup completed.
+      continue;
+    }
     std::optional<StepInstance::PendingTerminalStatus> terminal_status =
         std::nullopt;
     if (step->pending_terminal_status.has_value() && !step->silent_cleanup) {
@@ -1859,6 +1923,17 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
   // Check if the step is acceptable.
   // We keep this container check here in case we support enabling/disabling
   // container functionality on parts of nodes in the future.
+  if (step_ptr->IsContainer() && step_ptr->HasSharedAllocation()) {
+    CRANE_ERROR("Shared container step #{} of job {} is unsupported.", step_id,
+                job_id);
+    step_ptr->err_before_supv_start = true;
+    SendCompletingAndTerminal_(
+        job_id, step_id, crane::grpc::JobStatus::Failed,
+        ExitCode::EC_CGROUP_ERR,
+        "Shared container steps are unsupported without an independent "
+        "sandbox");
+    return;
+  }
   if (step_ptr->IsContainer() && !g_config.Container.Enabled) {
     CRANE_ERROR("Container support is disabled but job #{} requires it.",
                 job_id);
@@ -1867,6 +1942,49 @@ void JobManager::LaunchStepMt_(std::unique_ptr<StepInstance> step) {
                                ExitCode::EC_EXEC_ERR,
                                "Container is not enabled in this craned.");
     return;
+  }
+
+  if (step_ptr->HasSharedAllocation()) {
+    bool valid = true;
+    for (const auto& [slot, child] :
+         step_ptr->step_to_d.res().shared_devices()) {
+      const auto parent = job->job_to_d.res().shared_devices().find(slot);
+      valid &= parent != job->job_to_d.res().shared_devices().end() &&
+               SameSharedDeviceSnapshot(parent->second, child) &&
+               child.shard_count() <= parent->second.shard_count();
+    }
+    if (step_ptr->step_to_d.step_type() == crane::grpc::COMMON) {
+      absl::MutexLock lock(job->step_map_mtx.get());
+      for (const auto& [slot, child] :
+           step_ptr->step_to_d.res().shared_devices()) {
+        const auto parent = job->job_to_d.res().shared_devices().find(slot);
+        if (parent == job->job_to_d.res().shared_devices().end()) {
+          valid = false;
+          continue;
+        }
+        uint64_t remaining = parent->second.shard_count();
+        for (const auto& [other_id, other] : job->step_map) {
+          if (other_id == step_id ||
+              other->step_to_d.step_type() != crane::grpc::COMMON)
+            continue;
+          const auto held = other->step_to_d.res().shared_devices().find(slot);
+          if (held == other->step_to_d.res().shared_devices().end()) continue;
+          if (held->second.shard_count() > remaining) {
+            valid = false;
+            break;
+          }
+          remaining -= held->second.shard_count();
+        }
+        if (child.shard_count() > remaining) valid = false;
+      }
+    }
+    if (!valid || CgroupManager::ShardLaunchBlocked()) {
+      SendCompletingAndTerminal_(
+          job_id, step_id, crane::grpc::JobStatus::Failed,
+          ExitCode::EC_CGROUP_ERR,
+          "Shared step exceeds its job allocation or node is quarantined");
+      return;
+    }
   }
 
   // Create job cgroup first.
@@ -2005,6 +2123,10 @@ void JobManager::EvCleanStepStatusChangeQueueCb_() {
 
     // Lambda to update step fields once we have the pointer.
     auto update_step = [&](StepInstance* step) {
+      if (step->HasSharedAllocation() &&
+          status_change.exit_code == ExitCode::EC_CGROUP_ERR)
+        CgroupManager::BlockShardLaunches(
+            "Supervisor reported shared cgroup preparation/recovery failure");
       step->GotNewStatus(status_change.new_status);
       if (pending_terminal) step->pending_terminal_status = *pending_terminal;
       should_forward = !step->silent_cleanup &&
