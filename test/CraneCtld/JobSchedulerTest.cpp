@@ -7052,6 +7052,34 @@ TEST_F(RunningDeadlineUpdateTest,
   EXPECT_FALSE(got_expired.has_dispatch_origin_time());
 }
 
+TEST_F(
+    RunningDeadlineUpdateTest,
+    SuspendedTimeLimitUpdateOmitsRemainingMsWhileKeepingDeadlineRemainingMs) {
+  ScopedSingleNodeConfig single_node;
+
+  const absl::Time now = absl::Now();
+  const absl::Time start = now - absl::Seconds(45);
+  JobInCtld* job = InstallAllocatedJobOnN1(
+      start, 120, absl::FromUnixSeconds(kJobMaxTimeStampSec));
+  job->SetStatus(crane::grpc::Suspended);
+  job->SetSuspendTime(now - absl::Seconds(40));
+
+  const int64_t new_deadline_sec = absl::ToUnixSeconds(now + absl::Seconds(60));
+  auto err = g_job_scheduler->ChangeJobTimeConstraint(
+      job->JobId(), /*time_limit=*/30, new_deadline_sec);
+  ASSERT_EQ(err.code(), CraneErrCode::SUCCESS) << err.DebugString();
+
+  const auto reqs = fake_craned_.Requests();
+  ASSERT_EQ(reqs.size(), 1U);
+  EXPECT_TRUE(reqs[0].has_time_limit_seconds());
+  EXPECT_EQ(reqs[0].time_limit_seconds(), 30);
+  EXPECT_FALSE(reqs[0].has_time_limit_remaining_ms());
+  EXPECT_TRUE(reqs[0].has_deadline_time());
+  EXPECT_EQ(reqs[0].deadline_time(), new_deadline_sec);
+  EXPECT_TRUE(reqs[0].has_deadline_remaining_ms());
+  EXPECT_GT(reqs[0].deadline_remaining_ms(), 50000);
+}
+
 TEST_F(AccountMetaWallTimeTest, QueryJobsInfoReturnsZeroElapsedForPendingJobs) {
   auto pending_unset = MakeJob(9001, absl::Minutes(5), cpu_t{1}, 256);
   pending_unset->SetStatus(crane::grpc::Pending);

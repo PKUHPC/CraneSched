@@ -1394,6 +1394,7 @@ CraneExpected<void> JobManager::ChangeStepTimeConstraint(
     std::optional<int64_t> deadline_time, grpc::ServerContext* context,
     std::optional<int64_t> time_limit_remaining_ms,
     std::optional<int64_t> deadline_remaining_ms) {
+  const auto received_at = std::chrono::steady_clock::now();
   auto is_step_missing_or_finished = [this, job_id, step_id]() {
     auto job = m_job_map_.GetValueExclusivePtr(job_id);
     if (!job) return true;
@@ -1426,6 +1427,7 @@ CraneExpected<void> JobManager::ChangeStepTimeConstraint(
   }
 
   std::shared_ptr<SupervisorStub> stub;
+  bool job_suspended = false;
   {
     auto job = m_job_map_.GetValueExclusivePtr(job_id);
     if (!job || job->ctrl_ctx != ctrl_ctx) {
@@ -1433,6 +1435,7 @@ CraneExpected<void> JobManager::ChangeStepTimeConstraint(
                   step_id);
       return std::unexpected{CraneErrCode::ERR_NON_EXISTENT};
     }
+    job_suspended = job->suspended;
 
     absl::MutexLock lock(job->step_map_mtx.get());
     auto step_it = job->step_map.find(step_id);
@@ -1459,6 +1462,26 @@ CraneExpected<void> JobManager::ChangeStepTimeConstraint(
         job_id, step_id, StepStatus::Failed, ExitCode::EC_RPC_ERR,
         "Supervisor stub is null when changing time constraint");
     return std::unexpected{CraneErrCode::ERR_RPC_FAILURE};
+  }
+
+  const int64_t wait_ms = std::max<int64_t>(
+      0, std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - received_at)
+             .count());
+  if (deadline_remaining_ms.has_value()) {
+    deadline_remaining_ms =
+        std::max<int64_t>(0, *deadline_remaining_ms - wait_ms);
+  }
+  if (time_limit_remaining_ms.has_value()) {
+    if (job_suspended && time_limit_seconds.has_value()) {
+      // A concurrent SuspendJobs may have frozen the job while we waited for
+      // op_mtx; omit wall-clock time_limit_remaining_ms so csupervisor keeps
+      // pure active-elapsed accounting (new_time_limit - active_elapsed).
+      time_limit_remaining_ms.reset();
+    } else if (!job_suspended) {
+      time_limit_remaining_ms =
+          std::max<int64_t>(0, *time_limit_remaining_ms - wait_ms);
+    }
   }
 
   const std::optional<std::chrono::system_clock::time_point> rpc_deadline =

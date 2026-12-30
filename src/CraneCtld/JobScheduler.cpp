@@ -3389,8 +3389,15 @@ CraneRichError JobScheduler::ChangeJobTimeConstraint(
         // constraint is actually being updated/resynced, so a time-limit-only
         // edit cannot overwrite a newer concurrent deadline edit (and vice
         // versa).
+        // While a job is Suspended, omit wall-clock-derived
+        // time_limit_remaining_ms because the ongoing suspend interval is not
+        // yet reflected in accumulated_suspended_duration; csupervisor keeps
+        // authoritative active-elapsed accounting and computes
+        // new_time_limit - active_elapsed upon resume. Deadline still runs
+        // during suspend, so deadline_end remains populated.
         std::optional<absl::Time> tl_end;
         if (node_time_limit_seconds.has_value() &&
+            target->Status() != crane::grpc::Suspended &&
             target->StartTime() > absl::UnixEpoch()) {
           tl_end = target->StartTime() + new_time_limit + suspended_duration;
         }

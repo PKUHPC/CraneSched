@@ -2244,6 +2244,78 @@ TEST_F(SuspendTimerTest,
 
     EXPECT_FALSE(fired);
   }
+
+  // Editing TimeLimit while suspended (with time_limit_remaining_ms omitted,
+  // matching cranectld's suspended update) must compute remaining time from
+  // new_time_limit - active_elapsed upon resume:
+  // (a) 5s active elapsed + 120s -> 30s keeps ~25s remaining after resume;
+  // (b) 5s active elapsed + 120s -> 3s expires immediately with TIMEOUT on
+  //     resume.
+  {
+    const int64_t now_sec = absl::ToUnixSeconds(absl::Now());
+    g_config.StepSpec.mutable_start_time()->set_seconds(now_sec - 45);
+    g_config.StepSpec.mutable_time_limit()->set_seconds(120);
+    g_config.StepSpec.clear_deadline_time();
+    TerminationObs obs;
+    absl::Cleanup stop_sub_mgr = [&] { ShutdownAndResetManager(); };
+    manager_ = std::make_unique<TaskManager>();
+    AttachObservingTask(&obs);
+    Step().GotNewStatus(StepStatus::Starting);
+    Step().GotNewStatus(StepStatus::Running);
+    StartActiveClock(std::chrono::steady_clock::now() - 5s);
+
+    auto suspend_fut = manager_->SetStepSuspendedAsync(true);
+    ASSERT_EQ(suspend_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(suspend_fut.get(), CraneErrCode::SUCCESS);
+
+    auto edit_fut = manager_->ChangeStepTimeConstraintAsync(
+        /*time_limit=*/30, /*deadline_time=*/std::nullopt,
+        /*context=*/nullptr,
+        /*time_limit_remaining_ms=*/std::nullopt,
+        /*deadline_remaining_ms=*/std::nullopt);
+    ASSERT_EQ(edit_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(edit_fut.get(), CraneErrCode::SUCCESS);
+
+    auto resume_fut = manager_->SetStepSuspendedAsync(false);
+    ASSERT_EQ(resume_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(resume_fut.get(), CraneErrCode::SUCCESS);
+
+    bool fired = false;
+    {
+      std::unique_lock lock(obs.mu);
+      fired = obs.cv.wait_for(lock, 250ms, [&] { return obs.fired; });
+    }
+    EXPECT_FALSE(fired);
+
+    // Now suspend again and shorten time_limit below active_elapsed (5s -> 3s):
+    // resume must immediately trigger TIMEOUT.
+    auto suspend2_fut = manager_->SetStepSuspendedAsync(true);
+    ASSERT_EQ(suspend2_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(suspend2_fut.get(), CraneErrCode::SUCCESS);
+
+    auto shrink_fut = manager_->ChangeStepTimeConstraintAsync(
+        /*time_limit=*/3, /*deadline_time=*/std::nullopt,
+        /*context=*/nullptr,
+        /*time_limit_remaining_ms=*/std::nullopt,
+        /*deadline_remaining_ms=*/std::nullopt);
+    ASSERT_EQ(shrink_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(shrink_fut.get(), CraneErrCode::SUCCESS);
+
+    auto resume2_fut = manager_->SetStepSuspendedAsync(false);
+    ASSERT_EQ(resume2_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(resume2_fut.get(), CraneErrCode::SUCCESS);
+
+    TaskFinalizeCause cause = TaskFinalizeCause::NORMAL;
+    {
+      std::unique_lock lock(obs.mu);
+      fired = obs.cv.wait_for(lock, 2000ms, [&] { return obs.fired; });
+      cause = obs.cause;
+    }
+    ShutdownAndResetManager();
+
+    ASSERT_TRUE(fired);
+    EXPECT_EQ(cause, TaskFinalizeCause::TIMEOUT);
+  }
 }
 
 TEST(StepTerminationPlanTest,
