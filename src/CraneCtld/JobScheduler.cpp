@@ -5287,12 +5287,10 @@ CraneExpectedRich<void> JobScheduler::CreateResv_(
   g_meta_container->LockResReduceEvents();
   auto unlock_res_reduce_events =
       absl::MakeCleanup([&] { g_meta_container->UnlockResReduceEvents(); });
-  std::optional<CranedMetaContainer::CranedMetaMapPtr> craned_meta_map;
-  std::vector<util::Synchronized<CranedMeta>::ExclusivePtr> craned_meta_vec;
+  std::vector<CranedMetaContainer::CranedMetaPtr> craned_meta_vec;
   ResourceV3 allocated_res;
   {
     LockGuard running_guard(&m_running_job_map_mtx_);
-    craned_meta_map.emplace(g_meta_container->GetCranedMetaMapPtr());
     std::vector<CranedId> nodes_not_found;
     std::vector<CranedId> nodes_conflicted;
     std::list<CranedId> selected_craned_ids;
@@ -5316,12 +5314,11 @@ CraneExpectedRich<void> JobScheduler::CreateResv_(
     };
 
     for (CranedId const& craned_id : craned_ids) {
-      auto it = (*craned_meta_map)->find(craned_id);
-      if (it == (*craned_meta_map)->end()) {
+      auto craned_meta = g_meta_container->GetCranedMetaPtr(craned_id);
+      if (!craned_meta) {
         nodes_not_found.emplace_back(craned_id);
         continue;
       }
-      auto craned_meta = it->second.GetExclusivePtr();
 
       if (!check_node(craned_id, *craned_meta)) continue;
 
@@ -5356,7 +5353,11 @@ CraneExpectedRich<void> JobScheduler::CreateResv_(
     // selected members are reordered before retaining their node locks.
     OrderCranedIdListByNodeOrder(&selected_craned_ids);
     for (const CranedId& craned_id : selected_craned_ids) {
-      auto craned_meta = (*craned_meta_map)->at(craned_id).GetExclusivePtr();
+      auto craned_meta = g_meta_container->GetCranedMetaPtr(craned_id);
+      if (!craned_meta) {
+        nodes_not_found.emplace_back(craned_id);
+        continue;
+      }
 
       if (!check_node(craned_id, *craned_meta)) continue;
 
@@ -5433,7 +5434,6 @@ CraneExpectedRich<void> JobScheduler::CreateResv_(
       }
     }
     craned_meta_vec.clear();
-    craned_meta_map.reset();
 
     g_meta_container->AddResReduceEventsAndUnlock(
         {{.reduce_time = start_time,
