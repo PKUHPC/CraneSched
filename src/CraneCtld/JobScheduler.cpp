@@ -284,6 +284,11 @@ absl::Time EffectiveJobEndTimeAfterTimeConstraintChange_(
   return end_time;
 }
 
+bool IsPendingJobDeadlineExpired(const JobInCtld& job, absl::Time now) {
+  return job.deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec) &&
+         job.deadline_time <= now;
+}
+
 void SnapshotPreemptionRules(SchedulerAlgo::QosPreemptMap& rules) {
   if (rules.empty()) return;
   auto qos = g_account_manager->GetAllQosInfo();
@@ -2037,6 +2042,11 @@ void JobScheduler::ScheduleThread_() {
           continue;
         }
 
+        if (IsPendingJobDeadlineExpired(*job, now)) {
+          job->pending_reason = "Deadline";
+          continue;
+        }
+
         pending_jobs.emplace_back(
             std::make_unique<PdJobInScheduler>(job.get()));
       }
@@ -2167,6 +2177,10 @@ void JobScheduler::ScheduleThread_() {
                 job_in_scheduler->reservation_creation_order ||
             job->time_limit != job_in_scheduler->time_limit)
           continue;
+        if (IsPendingJobDeadlineExpired(*job, absl::Now())) {
+          job->pending_reason = "Deadline";
+          continue;
+        }
         job->SetCachedPriority(job_in_scheduler->priority);
         if (!job_in_scheduler->materializes_array_child ||
             !job->IsArrayParentStarted()) {
@@ -3083,9 +3097,11 @@ std::future<CraneExpected<step_id_t>> JobScheduler::SubmitStepAsync(
 }
 
 void JobScheduler::CreateDeadlineTimerCb_() {
+  uvw_deadline_loop->update();
   absl::Time now = absl::Now();
   using DeadlineTimerQueueElem = std::pair<job_id_t, int64_t>;
   DeadlineTimerQueueElem elem;
+  bool enqueued_expired = false;
   while (m_job_deadline_timer_create_queue_.try_dequeue(elem)) {
     job_id_t job_id = elem.first;
     int64_t deadline_time = elem.second;
@@ -3100,8 +3116,8 @@ void JobScheduler::CreateDeadlineTimerCb_() {
     if (deadline_time <= absl::ToUnixSeconds(now)) {
       CRANE_ERROR("Job #{}'s deadline is earlier than now", job_id);
       m_job_deadline_timer_queue_.enqueue(job_id);
-      m_job_deadline_timer_async_handle_->send();
-      return;
+      enqueued_expired = true;
+      continue;
     }
 
     auto deadline_timer = uvw_deadline_loop->resource<uvw::timer_handle>();
@@ -3119,6 +3135,7 @@ void JobScheduler::CreateDeadlineTimerCb_() {
 
     m_deadline_timer_map_.emplace(job_id, deadline_timer);
   }
+  if (enqueued_expired) m_job_deadline_timer_async_handle_->send();
 }
 
 void JobScheduler::DelDeadlineTimer_(job_id_t job_id) {
@@ -3139,24 +3156,42 @@ void JobScheduler::DelDeadlineTimerCb_() {
 
 void JobScheduler::CancelDeadlineJobCb_() {
   job_id_t job_id;
-  m_pending_job_map_mtx_.Lock();
-  while (m_job_deadline_timer_queue_.try_dequeue(job_id)) {
-    if (m_array_manager_->IsRegisteredParent(job_id)) {
-      CancelArrayParentNoLock_(job_id, crane::grpc::Deadline,
-                               ExitCode::EC_REACHED_DEADLINE, false);
-      continue;
-    }
+  std::vector<DeadlineTimerQueueElem> timers_to_rearm;
+  {
+    LockGuard pending_guard(&m_pending_job_map_mtx_);
+    while (m_job_deadline_timer_queue_.try_dequeue(job_id)) {
+      auto pd_it = m_pending_job_map_.find(job_id);
+      if (pd_it == m_pending_job_map_.end()) continue;
+      if (!IsPendingJobDeadlineExpired(*pd_it->second, absl::Now())) {
+        if (pd_it->second->deadline_time !=
+                absl::FromUnixSeconds(kJobMaxTimeStampSec) &&
+            !m_deadline_timer_map_.contains(job_id)) {
+          timers_to_rearm.emplace_back(
+              job_id, absl::ToUnixSeconds(pd_it->second->deadline_time));
+        }
+        continue;
+      }
 
-    auto pd_it = m_pending_job_map_.find(job_id);
-    if (pd_it != m_pending_job_map_.end()) {
+      if (m_array_manager_->IsRegisteredParent(job_id)) {
+        CancelArrayParentNoLock_(job_id, crane::grpc::Deadline,
+                                 ExitCode::EC_REACHED_DEADLINE, false);
+        continue;
+      }
+
       auto& job = pd_it->second;
       m_cancel_job_queue_.enqueue(CancelPendingJobQueueElem{
           .job = std::move(job),
           .finish_status = crane::grpc::JobStatus::Deadline});
       m_pending_job_map_.erase(pd_it);
     }
+    if (!timers_to_rearm.empty()) {
+      m_job_deadline_timer_create_queue_.enqueue_bulk(timers_to_rearm.data(),
+                                                      timers_to_rearm.size());
+    }
   }
-  m_pending_job_map_mtx_.Unlock();
+  if (!timers_to_rearm.empty() && m_job_deadline_timer_create_async_handle_) {
+    m_job_deadline_timer_create_async_handle_->send();
+  }
   m_cancel_job_async_handle_->send();
 }
 
@@ -6113,6 +6148,10 @@ void JobScheduler::CleanSubmitJobQueueCb_() {
 
     m_pending_map_cached_size_.store(m_pending_job_map_.size(),
                                      std::memory_order_release);
+    if (!deadline_timer_vec.empty()) {
+      m_job_deadline_timer_create_queue_.enqueue_bulk(
+          deadline_timer_vec.data(), deadline_timer_vec.size());
+    }
     m_pending_job_map_mtx_.Unlock();
 
     if (!jobs_to_purge.empty()) {
@@ -6125,8 +6164,6 @@ void JobScheduler::CleanSubmitJobQueueCb_() {
     }
 
     if (!deadline_timer_vec.empty()) {
-      m_job_deadline_timer_create_queue_.enqueue_bulk(
-          deadline_timer_vec.data(), deadline_timer_vec.size());
       m_job_deadline_timer_create_async_handle_->send();
     }
   } while (false);
@@ -9342,19 +9379,8 @@ JobScheduler::ResetAndRequeueJobs_(
   if (!drop_ids.empty()) g_embedded_db_client->PurgeEndedJobs(drop_ids);
   if (!dropped_jobs.empty()) CallPluginHookForFinalJobs_(dropped_jobs);
 
+  std::vector<DeadlineTimerQueueElem> deadline_timer_vec;
   if (!requeued.empty()) {
-    std::vector<DeadlineTimerQueueElem> deadline_timer_vec;
-    for (auto& job : requeued) {
-      if (job->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec))
-        deadline_timer_vec.emplace_back(
-            job->JobId(), absl::ToUnixSeconds(job->deadline_time));
-    }
-    if (!deadline_timer_vec.empty()) {
-      m_job_deadline_timer_create_queue_.enqueue_bulk(
-          deadline_timer_vec.data(), deadline_timer_vec.size());
-      m_job_deadline_timer_create_async_handle_->send();
-    }
-
     LockGuard pending_guard(&m_pending_job_map_mtx_);
     for (auto& job : requeued) {
       if (auto rq_it = m_requeuing_jobs_.find(job->JobId());
@@ -9384,8 +9410,18 @@ JobScheduler::ResetAndRequeueJobs_(
           }
         }
       }
+      if (job->deadline_time != absl::FromUnixSeconds(kJobMaxTimeStampSec))
+        deadline_timer_vec.emplace_back(
+            job->JobId(), absl::ToUnixSeconds(job->deadline_time));
       m_pending_job_map_.emplace(job->JobId(), std::move(job));
     }
+    if (!deadline_timer_vec.empty()) {
+      m_job_deadline_timer_create_queue_.enqueue_bulk(
+          deadline_timer_vec.data(), deadline_timer_vec.size());
+    }
+  }
+  if (!deadline_timer_vec.empty()) {
+    m_job_deadline_timer_create_async_handle_->send();
   }
   return final_parents;
 }
