@@ -70,8 +70,37 @@ class ImportSlurmAcctConverterTest(unittest.TestCase):
         self.assertEqual(len(warnings), 2)
 
         w2: list[str] = []
-        self.assertEqual(imp.convert_slurm_tres("mem=2P", w2), "mem:2048T")
+        self.assertEqual(imp.convert_slurm_tres("mem=2T", w2), "mem:2048G")
+        self.assertEqual(imp.convert_slurm_tres("mem=1.5T", w2), "mem:1536G")
+        self.assertEqual(imp.convert_slurm_tres("mem=2P", w2), "mem:2097152G")
         self.assertEqual(w2, [])
+
+        w3: list[str] = []
+        self.assertIsNone(imp.convert_slurm_tres("cpu=nan,cpu=inf,cpu=-inf", w3))
+        self.assertEqual(len(w3), 3)
+
+    def test_parse_qos_list_field_skips_revocations_with_warning(self):
+        warnings: list[str] = []
+        self.assertEqual(
+            imp.parse_qos_list_field("+high,-restricted", warnings=warnings),
+            ["high"],
+        )
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("-restricted", warnings[0])
+
+        w2: list[str] = []
+        self.assertEqual(
+            imp.parse_qos_list_field("-restricted", warnings=w2),
+            [],
+        )
+        self.assertEqual(len(w2), 1)
+
+        w3: list[str] = []
+        self.assertEqual(
+            imp.parse_qos_list_field("normal,restricted,-restricted", warnings=w3),
+            ["normal"],
+        )
+        self.assertEqual(len(w3), 1)
 
     def test_description_formatting_quotes_for_cacctmgr_lexer(self):
         warnings: list[str] = []
@@ -206,12 +235,28 @@ class ImportSlurmAcctPipelineTest(unittest.TestCase):
             self.assertIn('Description="生物计算"', dept_add.args)
 
             # Narrowing user AllowedQos passes --force so backend accepts excluding
-            # the account's default_qos.
+            # the account's default_qos, and skips redundant DefaultQos when it
+            # already matches the account's default_qos.
             alice_qos_mods = [
                 op for op in ops if op.target == f"alice@{long_acct}:AllowedQos"
             ]
             self.assertEqual(len(alice_qos_mods), 1)
             self.assertIn("--force", alice_qos_mods[0].args)
+            alice_defqos_mods = [
+                op
+                for op in ops
+                if op.target.startswith(f"alice@{long_acct}")
+                and op.target.endswith(":DefaultQos")
+            ]
+            self.assertEqual(alice_defqos_mods, [])
+
+            # bob overrides DefaultQos on dept_bio -> emitted per partition.
+            bob_defqos_mods = [
+                op for op in ops if op.target == "bob@dept_bio@CPU:DefaultQos"
+            ]
+            self.assertEqual(len(bob_defqos_mods), 1)
+            self.assertIn("Partition=CPU", bob_defqos_mods[0].args)
+            self.assertIn("DefaultQos=high", bob_defqos_mods[0].args)
 
             # alice's default account (38-char) is added before dept_bio with compacted partitions.
             alice_adds = [
@@ -231,16 +276,21 @@ class ImportSlurmAcctPipelineTest(unittest.TestCase):
             self.assertIn("MaxTresPerJob=cpu:16,mem:32G", acct_lim_ops[0].args)
             self.assertIn("MaxWallPerJob=43200", acct_lim_ops[0].args)
 
-    def test_dump_file_parsing_with_quoted_colons_and_none_defqos(self):
+    def test_dump_file_parsing_with_quoted_colons_typed_gres_and_maxwall(self):
         with tempfile.TemporaryDirectory() as tmp:
             dump = Path(tmp) / "cluster.cfg"
             dump.write_text(
                 "Cluster - 'cluster1':Fairshare=1:QOS='normal'\n"
                 "Parent - 'root'\n"
-                "Account - 'acct_main':Description='Lab: Bio & AI':Organization='Org':QOS='normal,high':DefaultQOS='none'\n"
+                "Account - 'acct_main':Description='Lab: Bio & AI':Organization='Org':"
+                "GrpTRES=cpu=64,gres/gpu:a100=2,gres/gpu:v100=4:"
+                "MaxTRESPerJob=gres/gpu:a100=2:MaxWallDurationPerJob=720:"
+                "QOS='normal,high':DefaultQOS='none'\n"
                 "Parent - 'acct_main'\n"
-                "User - 'u1':DefaultAccount='acct_main':AdminLevel='Operator':Partition='CPU':MaxJobs=5\n"
-                "User - 'u1':DefaultAccount='acct_main':Partition='GPU':MaxJobs=2\n",
+                "User - 'u1':DefaultAccount='acct_main':AdminLevel='Operator':"
+                "Partition='CPU':MaxJobs=5:MaxWallDurationPerJob=120\n"
+                "User - 'u1':DefaultAccount='acct_main':Partition='GPU':MaxJobs=2:"
+                "GrpTRES=gres/gpu:a100=1,mem=2T\n",
                 encoding="utf-8",
             )
             model = imp.ImportModel()
@@ -253,6 +303,18 @@ class ImportSlurmAcctPipelineTest(unittest.TestCase):
                 keep_root_account=False,
             )
             self.assertEqual(model.accounts["acct_main"].default_qos, "")
+            self.assertEqual(
+                model.accounts["acct_main"].default_limits.max_tres,
+                "cpu:64,gres/gpu:a100:2,gres/gpu:v100:4",
+            )
+            self.assertEqual(
+                model.accounts["acct_main"].default_limits.max_tres_per_job,
+                "gres/gpu:a100:2",
+            )
+            self.assertEqual(
+                model.accounts["acct_main"].default_limits.max_wall_per_job_sec,
+                720 * 60,
+            )
             levels = imp.normalize_model(
                 model, default_partitions=[], default_qos="normal"
             )
@@ -265,10 +327,105 @@ class ImportSlurmAcctPipelineTest(unittest.TestCase):
                 model.user_accounts[("u1", "acct_main")].admin_level, "operator"
             )
             self.assertEqual(
+                model.user_accounts[("u1", "acct_main")]
+                .partition_limits["CPU"]
+                .max_wall_per_job_sec,
+                120 * 60,
+            )
+            self.assertEqual(
                 model.user_accounts[("u1", "acct_main")].partition_limits["GPU"].max_jobs,
                 2,
             )
+            self.assertEqual(
+                model.user_accounts[("u1", "acct_main")].partition_limits["GPU"].max_tres,
+                "gres/gpu:a100:1,mem:2048G",
+            )
             self.assertEqual(len(levels), 1)
+
+    def test_user_allowed_qos_ordering_per_partition_default_qos_and_update_flags(self):
+        model = imp.ImportModel()
+        model.qos["low"] = imp.QosSpec(name="low")
+        model.qos["mid"] = imp.QosSpec(name="mid")
+        model.qos["high"] = imp.QosSpec(
+            name="high", preempt=["low", "preexisting_qos", "missing_qos"]
+        )
+        model.accounts["acct_a"] = imp.AccountSpec(
+            name="acct_a",
+            partitions={"CPU", "GPU"},
+            qos_list={"low", "mid", "high"},
+            default_qos="low",
+        )
+        # User narrows away acct_a's default_qos ("low") and chooses "mid" as DefaultQos.
+        model.user_accounts[("u_narrow", "acct_a")] = imp.UserAccountSpec(
+            user="u_narrow",
+            account="acct_a",
+            partitions={"CPU", "GPU"},
+            qos_list={"high", "mid"},
+            default_qos="mid",
+        )
+        # User keeps acct_a's default_qos in AllowedQos but overrides DefaultQos to "mid".
+        model.user_accounts[("u_keep", "acct_a")] = imp.UserAccountSpec(
+            user="u_keep",
+            account="acct_a",
+            partitions={"CPU", "GPU"},
+            qos_list={"low", "mid"},
+            default_qos="mid",
+        )
+        model.user_default_account["u_narrow"] = "acct_a"
+        model.user_admin_level["u_narrow"] = "operator"
+
+        levels = imp.sort_accounts_by_depth(model.accounts)
+        existing = imp.ExistingState(qos={"preexisting_qos"})
+        ops = imp.build_plan(
+            model,
+            levels,
+            existing,
+            skip_existing=True,
+            update_existing=False,
+        )
+
+        # Preempt keeps targets present in model.qos or existing.qos and warns on missing_qos.
+        preempt_ops = [op for op in ops if op.phase == "2_qos_preempt"]
+        self.assertEqual(len(preempt_ops), 1)
+        self.assertIn("Preempt=low,preexisting_qos", preempt_ops[0].args)
+        self.assertTrue(any("missing_qos" in w for w in model.warnings))
+
+        # u_narrow puts default_qos ("mid") first in AllowedQos and skips redundant DefaultQos.
+        narrow_allowed = [
+            op for op in ops if op.target == "u_narrow@acct_a:AllowedQos"
+        ]
+        self.assertEqual(len(narrow_allowed), 1)
+        self.assertIn("AllowedQos=mid,high", narrow_allowed[0].args)
+        narrow_def = [
+            op for op in ops if op.target.startswith("u_narrow@acct_a") and op.target.endswith(":DefaultQos")
+        ]
+        self.assertEqual(narrow_def, [])
+
+        # u_keep retains "low" in AllowedQos so per-partition DefaultQos=mid is emitted.
+        keep_def = [
+            op for op in ops if op.target.startswith("u_keep@acct_a") and op.target.endswith(":DefaultQos")
+        ]
+        self.assertEqual(
+            [op.target for op in keep_def],
+            ["u_keep@acct_a@CPU:DefaultQos", "u_keep@acct_a@GPU:DefaultQos"],
+        )
+        self.assertIn("Partition=CPU", keep_def[0].args)
+        self.assertIn("Partition=GPU", keep_def[1].args)
+
+        # Combining --no-skip-existing (skip_existing=False) with --update-existing still emits
+        # AdminLevel, DefaultAccount, and per-partition DefaultQos updates.
+        ops_no_skip_update = imp.build_plan(
+            model,
+            levels,
+            imp.ExistingState(),
+            skip_existing=False,
+            update_existing=True,
+        )
+        targets = {op.target for op in ops_no_skip_update}
+        self.assertIn("u_narrow:AdminLevel", targets)
+        self.assertIn("u_narrow:DefaultAccount", targets)
+        self.assertIn("u_narrow@acct_a@CPU:DefaultQos", targets)
+        self.assertIn("u_narrow@acct_a@GPU:DefaultQos", targets)
 
     def test_preflight_rejects_and_skip_invalid_filters(self):
         model = imp.ImportModel()
@@ -331,6 +488,11 @@ class ImportSlurmAcctPipelineTest(unittest.TestCase):
                     "",
                 )
             elif cmd[1:3] == ["modify", "user"]:
+                code = (
+                    "ERR_DUPLICATE_DEFAULT_QOS"
+                    if any(a.startswith("Partition=") for a in cmd)
+                    else "ERR_SET_DEFAULT_QOS"
+                )
                 return subprocess.CompletedProcess(
                     cmd,
                     1,
@@ -338,7 +500,7 @@ class ImportSlurmAcctPipelineTest(unittest.TestCase):
                         {
                             "ok": False,
                             "rich_error_list": [
-                                {"code": "ERR_DUPLICATE_DEFAULT_QOS", "description": "same"}
+                                {"code": code, "description": "same"}
                             ],
                         }
                     ),
@@ -367,6 +529,23 @@ class ImportSlurmAcctPipelineTest(unittest.TestCase):
                     phase="6_user_modify",
                     kind="modify",
                     entity="user",
+                    target="alice@acct1@CPU:DefaultQos",
+                    args=[
+                        "modify",
+                        "user",
+                        "where",
+                        "Name=alice",
+                        "Account=acct1",
+                        "Partition=CPU",
+                        "set",
+                        "DefaultQos=normal",
+                        "--json",
+                    ],
+                ),
+                imp.PlannedOp(
+                    phase="6_user_modify",
+                    kind="modify",
+                    entity="user",
                     target="alice@acct1:DefaultQos",
                     args=[
                         "modify",
@@ -382,7 +561,8 @@ class ImportSlurmAcctPipelineTest(unittest.TestCase):
             ]
             res = imp.execute_plan(ops, runner, workers=2, skip_existing=True)
             self.assertEqual(res.skipped, 2)
-            self.assertEqual(res.failed, 0)
+            self.assertEqual(res.failed, 1)
+            self.assertEqual(res.failures[0]["code"], "ERR_SET_DEFAULT_QOS")
 
     def test_timeout_and_oserror_recorded_without_aborting_batch(self):
         def flaky_run(cmd, **kwargs):

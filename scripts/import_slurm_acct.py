@@ -48,6 +48,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import shlex
@@ -308,11 +309,15 @@ def _normalize_mem_value(raw: str) -> Optional[str]:
     if not m:
         return None
     num_str, unit = m.group(1), m.group(2)
-    if unit in ("P", "p"):
-        tb = float(num_str) * 1024.0
-        if tb.is_integer():
-            return f"{int(tb)}T"
-        return f"{tb:.3f}".rstrip("0").rstrip(".") + "T"
+    # CraneCtld's util::ParseMemStringAsByte accepts [KkMmGgB] (no T/P).
+    if unit in ("T", "t", "P", "p"):
+        scale = 1024.0 if unit in ("T", "t") else 1024.0 * 1024.0
+        gb = float(num_str) * scale
+        if not math.isfinite(gb):
+            return None
+        if gb.is_integer():
+            return f"{int(gb)}G"
+        return f"{gb:.3f}".rstrip("0").rstrip(".") + "G"
     if unit == "":
         return f"{num_str}M"
     return f"{num_str}{unit.upper()}"
@@ -339,7 +344,7 @@ def convert_slurm_tres(value: str, warnings: list[str]) -> Optional[str]:
         if key_lower == "cpu":
             try:
                 num = float(val)
-                if num < 0:
+                if not math.isfinite(num) or num < 0:
                     raise ValueError
             except ValueError:
                 warnings.append(f"Ignoring invalid TRES cpu value {item!r}")
@@ -402,15 +407,33 @@ def map_preempt_mode(raw: str, warnings: list[str]) -> Optional[str]:
     return "OFF"
 
 
-def parse_qos_list_field(raw: str) -> list[str]:
-    """Parse Slurm QOS list, stripping leading +/- modifiers if present."""
+def parse_qos_list_field(
+    raw: str, warnings: Optional[list[str]] = None
+) -> list[str]:
+    """Parse Slurm QOS list, honoring '+' grants and skipping '-' revocations."""
     if _is_unset(raw):
         return []
     out: list[str] = []
-    for item in raw.split(","):
-        cleaned = item.strip().lstrip("+-")
+    revoked_names: set[str] = set()
+    for raw_item in raw.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if item.startswith("-"):
+            revoked = item[1:].strip()
+            if revoked and revoked.lower() != "none":
+                revoked_names.add(revoked)
+                if warnings is not None:
+                    warnings.append(
+                        f"Skipping Slurm QoS revocation modifier {item!r} "
+                        "(not granted in CraneSched)"
+                    )
+            continue
+        cleaned = item[1:].strip() if item.startswith("+") else item
         if cleaned and cleaned.lower() != "none":
             out.append(cleaned)
+    if revoked_names:
+        out = [q for q in out if q not in revoked_names]
     return out
 
 
@@ -459,8 +482,19 @@ def parse_psv_file(path: Path) -> list[dict[str, str]]:
     return rows
 
 
+def _is_colon_typed_tres(current_field: str) -> bool:
+    """Return True if ':' separates a typed TRES name like gres/gpu:a100=2."""
+    if "=" not in current_field:
+        return False
+    key, val = current_field.split("=", 1)
+    if "tres" not in key.strip().lower():
+        return False
+    last_item = val.rsplit(",", 1)[-1].strip()
+    return "/" in last_item and "=" not in last_item and ":" not in last_item
+
+
 def _split_dump_fields(line: str) -> list[str]:
-    """Split a Slurm sacctmgr dump line by ':' outside single quotes."""
+    """Split a Slurm sacctmgr dump line by ':' outside single quotes and typed TRES."""
     parts: list[str] = []
     buf: list[str] = []
     in_quote = False
@@ -469,8 +503,12 @@ def _split_dump_fields(line: str) -> list[str]:
             in_quote = not in_quote
             buf.append(ch)
         elif ch == ":" and not in_quote:
-            parts.append("".join(buf).strip())
-            buf = []
+            current = "".join(buf)
+            if _is_colon_typed_tres(current):
+                buf.append(ch)
+            else:
+                parts.append(current.strip())
+                buf = []
         else:
             buf.append(ch)
     if buf:
@@ -517,17 +555,19 @@ def _extract_limits_from_kv(kv: dict[str, str], warnings: list[str]) -> Resource
         kv.get("maxjobs", ""), "MaxJobs", warnings
     )
     limits.max_submit_jobs = parse_non_negative_int(
-        kv.get("maxsubmit", kv.get("maxsubmitjobs", "")), "MaxSubmit", warnings
+        kv.get("maxsubmit") or kv.get("maxsubmitjobs", ""), "MaxSubmit", warnings
     )
     limits.max_tres = convert_slurm_tres(kv.get("grptres", ""), warnings)
     limits.max_tres_per_job = convert_slurm_tres(
-        kv.get("maxtres", kv.get("maxtresperjob", "")), warnings
+        kv.get("maxtres") or kv.get("maxtresperjob", ""), warnings
     )
     limits.max_wall_sec = parse_slurm_duration_to_seconds(
         kv.get("grpwall", ""), bare_unit="minutes", warnings=warnings
     )
     limits.max_wall_per_job_sec = parse_slurm_duration_to_seconds(
-        kv.get("maxwall", ""), bare_unit="minutes", warnings=warnings
+        kv.get("maxwall") or kv.get("maxwalldurationperjob", ""),
+        bare_unit="minutes",
+        warnings=warnings,
     )
     return limits
 
@@ -580,8 +620,8 @@ def _apply_assoc_entry(
     mapped_part = _map_partition(
         kv.get("partition", ""), partition_map, allowed_partitions, model.warnings
     )
-    qos_list = parse_qos_list_field(kv.get("qos", ""))
-    def_qos = _normalize_single_qos(kv.get("defqos", kv.get("defaultqos", "")))
+    qos_list = parse_qos_list_field(kv.get("qos", ""), warnings=model.warnings)
+    def_qos = _normalize_single_qos(kv.get("defqos") or kv.get("defaultqos", ""))
     limits = _extract_limits_from_kv(kv, model.warnings)
 
     if not user_name:
@@ -661,7 +701,9 @@ def load_qos_file(path: Path, model: ImportModel) -> None:
                     break
 
         max_wall_job = parse_slurm_duration_to_seconds(
-            row.get("maxwall", ""), bare_unit="minutes", warnings=model.warnings
+            row.get("maxwall") or row.get("maxwalldurationperjob", ""),
+            bare_unit="minutes",
+            warnings=model.warnings,
         )
         if max_wall_job is not None:
             if max_wall_job < MIN_JOB_TIME_LIMIT_SEC:
@@ -677,7 +719,9 @@ def load_qos_file(path: Path, model: ImportModel) -> None:
         if grp_wall is not None:
             spec.max_wall_sec = grp_wall
 
-        preempt_list = parse_qos_list_field(row.get("preempt", ""))
+        preempt_list = parse_qos_list_field(
+            row.get("preempt", ""), warnings=model.warnings
+        )
         if preempt_list:
             spec.preempt = [p for p in preempt_list if p != name]
         pm = map_preempt_mode(row.get("preemptmode", ""), model.warnings)
@@ -695,7 +739,7 @@ def load_account_file(
     keep_root_account: bool,
 ) -> None:
     for row in parse_psv_file(path):
-        name = row.get("account", row.get("name", "")).strip()
+        name = (row.get("account") or row.get("name", "")).strip()
         if not name or (not keep_root_account and name == root_account_name):
             continue
         acct = model.accounts.setdefault(name, AccountSpec(name=name))
@@ -712,13 +756,13 @@ def load_user_file(
     keep_root_account: bool,
 ) -> None:
     for row in parse_psv_file(path):
-        user = row.get("user", row.get("name", "")).strip()
+        user = (row.get("user") or row.get("name", "")).strip()
         if not user:
             continue
-        def_acct = row.get("defaultaccount", row.get("defacct", "")).strip()
+        def_acct = (row.get("defaultaccount") or row.get("defacct", "")).strip()
         if def_acct and (keep_root_account or def_acct != root_account_name):
             model.user_default_account[user] = def_acct
-        lvl_raw = row.get("adminlevel", row.get("admin", "")).strip()
+        lvl_raw = (row.get("adminlevel") or row.get("admin", "")).strip()
         if lvl_raw:
             model.user_admin_level[user] = map_admin_level(lvl_raw, model.warnings)
 
@@ -742,7 +786,7 @@ def load_assoc_file(
             model,
             acct_name=row.get("account", "").strip(),
             user_name=row.get("user", "").strip(),
-            parent_name=row.get("parentname", row.get("parent", "")).strip(),
+            parent_name=(row.get("parentname") or row.get("parent", "")).strip(),
             kv=row,
             partition_map=partition_map,
             allowed_partitions=allowed_partitions,
@@ -1067,7 +1111,18 @@ def _plan_qos_ops(
                 )
             )
 
-        preempt_targets = [p for p in q.preempt if p in model.qos and p != q_name]
+        known_qos = set(model.qos) | existing.qos
+        preempt_targets: list[str] = []
+        for p in q.preempt:
+            if p == q_name:
+                continue
+            if p in known_qos:
+                preempt_targets.append(p)
+            else:
+                model.warnings.append(
+                    f"Skipping unknown Preempt target {p!r} on QoS {q_name!r} "
+                    "(not in --qos-file or existing CraneSched QoS)"
+                )
         set_args: list[str] = []
         if preempt_targets:
             set_args.append(f"Preempt={','.join(preempt_targets)}")
@@ -1218,6 +1273,14 @@ def _plan_account_ops(
     return ops
 
 
+def _ordered_qos_list(qos_list: set[str], default_qos: str) -> list[str]:
+    """Return deterministic QoS list with default_qos first when present."""
+    ordered = sorted(qos_list)
+    if default_qos and default_qos in qos_list:
+        return [default_qos] + [q for q in ordered if q != default_qos]
+    return ordered
+
+
 def _plan_user_ops(
     model: ImportModel,
     existing: ExistingState,
@@ -1287,9 +1350,12 @@ def _plan_user_ops(
             if exists and skip_existing and not update_existing:
                 continue
             # Pass --force on AllowedQos so narrowing away the inherited account
-            # default_qos succeeds, then set explicit DefaultQos separately.
+            # default_qos succeeds. Placing ua.default_qos first lets cranectld's
+            # CheckSetUserAllowedQosNoLock_ adopt it directly when the previous
+            # default is removed.
             allowed_qos_changed = bool(ua.qos_list and ua.qos_list != acct.qos_list)
             if allowed_qos_changed:
+                ordered_qos = _ordered_qos_list(ua.qos_list, ua.default_qos)
                 user_modify_ops.append(
                     PlannedOp(
                         phase="6_user_modify",
@@ -1303,35 +1369,74 @@ def _plan_user_ops(
                             f"Name={user_name}",
                             f"Account={ua.account}",
                             "set",
-                            f"AllowedQos={','.join(sorted(ua.qos_list))}",
+                            f"AllowedQos={','.join(ordered_qos)}",
                             "--force",
                             "--json",
                         ],
                         group_key=f"user:{user_name}",
                     )
                 )
-            if ua.default_qos and (
-                ua.default_qos != acct.default_qos or allowed_qos_changed
-            ):
-                user_modify_ops.append(
-                    PlannedOp(
-                        phase="6_user_modify",
-                        kind="modify",
-                        entity="user",
-                        target=f"{user_name}@{ua.account}:DefaultQos",
-                        args=[
-                            "modify",
-                            "user",
-                            "where",
-                            f"Name={user_name}",
-                            f"Account={ua.account}",
-                            "set",
-                            f"DefaultQos={ua.default_qos}",
-                            "--json",
-                        ],
-                        group_key=f"user:{user_name}",
-                    )
+            # Emit DefaultQos per partition (Partition=<p>) so cranectld cleanly
+            # distinguishes ERR_DUPLICATE_DEFAULT_QOS (idempotent) from
+            # ERR_QOS_MISSING (real error), avoiding partitionless
+            # ERR_SET_DEFAULT_QOS ambiguity.
+            set_by_allowed_qos = (
+                skip_existing
+                and not exists
+                and allowed_qos_changed
+                and acct.default_qos not in ua.qos_list
+                and ua.default_qos in ua.qos_list
+            )
+            need_user_default_qos = bool(
+                ua.default_qos
+                and (
+                    update_existing
+                    or (ua.default_qos != acct.default_qos and not set_by_allowed_qos)
                 )
+            )
+            if need_user_default_qos:
+                if eff_parts:
+                    for p in eff_parts:
+                        user_modify_ops.append(
+                            PlannedOp(
+                                phase="6_user_modify",
+                                kind="modify",
+                                entity="user",
+                                target=f"{user_name}@{ua.account}@{p}:DefaultQos",
+                                args=[
+                                    "modify",
+                                    "user",
+                                    "where",
+                                    f"Name={user_name}",
+                                    f"Account={ua.account}",
+                                    f"Partition={p}",
+                                    "set",
+                                    f"DefaultQos={ua.default_qos}",
+                                    "--json",
+                                ],
+                                group_key=f"user:{user_name}",
+                            )
+                        )
+                else:
+                    user_modify_ops.append(
+                        PlannedOp(
+                            phase="6_user_modify",
+                            kind="modify",
+                            entity="user",
+                            target=f"{user_name}@{ua.account}:DefaultQos",
+                            args=[
+                                "modify",
+                                "user",
+                                "where",
+                                f"Name={user_name}",
+                                f"Account={ua.account}",
+                                "set",
+                                f"DefaultQos={ua.default_qos}",
+                                "--json",
+                            ],
+                            group_key=f"user:{user_name}",
+                        )
+                    )
 
             merged = _expand_partition_limits(
                 ua.default_limits, ua.partition_limits, eff_parts
@@ -1360,7 +1465,7 @@ def _plan_user_ops(
                         )
                     )
 
-        if user_name in existing.users and update_existing:
+        if update_existing and (user_name in existing.users or not skip_existing):
             lvl = model.user_admin_level.get(user_name)
             if lvl:
                 user_modify_ops.append(
