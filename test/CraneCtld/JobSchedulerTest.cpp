@@ -7489,13 +7489,18 @@ class ReservationUpdateTest : public ::testing::Test {
   }
 
   void RecoverRunning(crane::grpc::CreateReservationRequest reservation,
-                      const std::string& node, uint64_t order = 7) {
+                      const std::string& node, uint64_t order = 7,
+                      std::optional<job_id_t> parent_id = std::nullopt) {
     reservation.set_creation_order(7);
     ASSERT_TRUE(
         g_embedded_db_client->UpdateReservationInfo(0, "r", reservation));
     auto req = Submission(node);
     JobInCtld job;
     job.SetFieldsByJobToCtld(req);
+    if (parent_id) {
+      job.SetArrayTaskIdentity(*parent_id, 1);
+      job.SetArrayChildStarted(true);
+    }
     job.SetReservationCreationOrder(order);
     job.SetStatus(crane::grpc::Running);
     job.SetStartTime(absl::FromUnixSeconds(m_now_ - 60));
@@ -7703,6 +7708,30 @@ TEST_F(ReservationUpdateTest, ShorteningChecksRunningEndAndKeepsBinding) {
   request.set_craned_regex("n2");
   EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
   EXPECT_EQ(Stored().craned_regex(), "n1");
+}
+
+TEST_F(ReservationUpdateTest, FullyMaterializedArrayChecksOnlyItsRunningChild) {
+  auto req = Submission("n1");
+  req.mutable_array_spec()->set_start(1);
+  req.mutable_array_spec()->set_end(1);
+  JobInCtld parent;
+  parent.SetFieldsByJobToCtld(req);
+  parent.SetReservationCreationOrder(7);
+  parent.SetStatus(crane::grpc::Pending);
+  parent.SetArrayParentStarted(true);
+  parent.SetStartTime(absl::FromUnixSeconds(m_now_ - 60));
+  parent.SetArrayMaterializationComplete(true);
+  ASSERT_TRUE(
+      g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({&parent}));
+  ASSERT_NO_FATAL_FAILURE(RecoverRunning(Reservation(false, -120, 7200, "n1"),
+                                         "n1", 7, parent.JobId()));
+  ASSERT_TRUE(g_job_scheduler->GetPendingJobIncludedNodes().contains("n1"));
+
+  auto request = Request();
+  request.set_end_time_unix_seconds(m_now_ + 1739);
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  request.set_end_time_unix_seconds(m_now_ + 1740);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
 }
 
 TEST_F(ReservationUpdateTest, DisablingFlexChecksPendingCapacity) {

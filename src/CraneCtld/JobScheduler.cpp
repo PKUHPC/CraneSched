@@ -5796,6 +5796,7 @@ CraneExpectedRich<void> JobScheduler::CheckResvJobsForUpdate_(
                         updated.end_time < old_end);
   if (restrict_window) {
     for (const auto& [_, job] : m_pending_job_map_) {
+      if (job->IsArrayParent() && job->ArrayMaterializationComplete()) continue;
       if (auto result =
               CheckResvJobForUpdate_(updated, *job, true, old_flex, now);
           !result)
