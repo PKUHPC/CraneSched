@@ -381,6 +381,31 @@ CraneErrCode CranedStub::ChangeJobTimeConstraint(
   return CraneErrCode::ERR_GENERIC_FAILURE;
 }
 
+namespace {
+
+template <typename ReplyT>
+CraneErrCode ParseControlReplyError(std::string_view rpc_name,
+                                    const CranedId &craned_id,
+                                    const ReplyT &reply) {
+  if (reply.ok()) return CraneErrCode::SUCCESS;
+  CraneErrCode err_code = reply.has_code()
+                              ? static_cast<CraneErrCode>(reply.code())
+                              : CraneErrCode::ERR_GENERIC_FAILURE;
+  if (err_code == CraneErrCode::SUCCESS) {
+    err_code = CraneErrCode::ERR_GENERIC_FAILURE;
+  }
+  if (!reply.reason().empty()) {
+    CRANE_ERROR("{} to Craned {} failed: {}", rpc_name, craned_id,
+                reply.reason());
+  } else {
+    CRANE_ERROR("{} to Craned {} failed with no reason provided", rpc_name,
+                craned_id);
+  }
+  return err_code;
+}
+
+}  // namespace
+
 CraneErrCode CranedStub::SuspendJobs(const std::vector<task_id_t> &job_ids) {
   using crane::grpc::SuspendJobsReply;
   using crane::grpc::SuspendJobsRequest;
@@ -402,29 +427,7 @@ CraneErrCode CranedStub::SuspendJobs(const std::vector<task_id_t> &job_ids) {
     return CraneErrCode::ERR_RPC_FAILURE;
   }
   UpdateLastActiveTime();
-  if (reply.ok()) return CraneErrCode::SUCCESS;
-
-  // Log the detailed reason from Craned and parse error code
-  CraneErrCode err_code = CraneErrCode::ERR_GENERIC_FAILURE;
-  if (!reply.reason().empty()) {
-    CRANE_ERROR("SuspendJobs to Craned {} failed: {}", m_craned_id_,
-                reply.reason());
-
-    // Parse error code from reason string
-    const std::string &reason = reply.reason();
-    if (reason.find("CGroup error") != std::string::npos ||
-        reason.find("Failed to freeze") != std::string::npos) {
-      err_code = CraneErrCode::ERR_CGROUP;
-    } else if (reason.find("not found") != std::string::npos ||
-               reason.find("does not exist") != std::string::npos) {
-      err_code = CraneErrCode::ERR_NON_EXISTENT;
-    }
-  } else {
-    CRANE_ERROR("SuspendJobs to Craned {} failed with no reason provided",
-                m_craned_id_);
-  }
-
-  return err_code;
+  return ParseControlReplyError("SuspendJobs", m_craned_id_, reply);
 }
 
 CraneErrCode CranedStub::ResumeJobs(const std::vector<task_id_t> &job_ids) {
@@ -448,29 +451,7 @@ CraneErrCode CranedStub::ResumeJobs(const std::vector<task_id_t> &job_ids) {
     return CraneErrCode::ERR_RPC_FAILURE;
   }
   UpdateLastActiveTime();
-  if (reply.ok()) return CraneErrCode::SUCCESS;
-
-  // Log the detailed reason from Craned and parse error code
-  CraneErrCode err_code = CraneErrCode::ERR_GENERIC_FAILURE;
-  if (!reply.reason().empty()) {
-    CRANE_ERROR("ResumeJobs to Craned {} failed: {}", m_craned_id_,
-                reply.reason());
-
-    // Parse error code from reason string
-    const std::string &reason = reply.reason();
-    if (reason.find("CGroup error") != std::string::npos ||
-        reason.find("Failed to thaw") != std::string::npos) {
-      err_code = CraneErrCode::ERR_CGROUP;
-    } else if (reason.find("not found") != std::string::npos ||
-               reason.find("does not exist") != std::string::npos) {
-      err_code = CraneErrCode::ERR_NON_EXISTENT;
-    }
-  } else {
-    CRANE_ERROR("ResumeJobs to Craned {} failed with no reason provided",
-                m_craned_id_);
-  }
-
-  return err_code;
+  return ParseControlReplyError("ResumeJobs", m_craned_id_, reply);
 }
 
 crane::grpc::AttachContainerStepReply CranedStub::AttachContainerStep(

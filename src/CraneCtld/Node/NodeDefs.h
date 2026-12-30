@@ -53,6 +53,7 @@ struct CranedRemoteMeta {
   std::string craned_version;
   std::optional<uint32_t> cpu_load;
   std::optional<uint64_t> free_memory_mb;
+  std::optional<bool> cgroup_freezer_supported;
   absl::Time craned_start_time;
   absl::Time system_boot_time;
 

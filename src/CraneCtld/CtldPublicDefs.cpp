@@ -2360,6 +2360,7 @@ void JobInCtld::ResetForRequeue() {
   if (IsArrayChild()) {
     SetArrayChildStarted(false);
   }
+  m_control_broadcast_incomplete_ = false;
 }
 
 bool JobInCtld::ArrayMaterializationComplete() const {
@@ -2935,7 +2936,8 @@ uint32_t JobInCtld::SchedulePendingSteps(
   uint32_t popped_count = 0;
   auto now = absl::Now();
   const bool can_schedule =
-      IsAcceptingNewSteps() && m_daemon_step_ != nullptr &&
+      Status() != crane::grpc::JobStatus::Suspended && IsAcceptingNewSteps() &&
+      m_daemon_step_ != nullptr &&
       m_daemon_step_->Status() == crane::grpc::JobStatus::Running;
   while (!pending_step_ids_.empty()) {
     const step_id_t& step_id = pending_step_ids_.front();

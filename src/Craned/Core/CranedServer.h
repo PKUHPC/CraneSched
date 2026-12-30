@@ -107,11 +107,6 @@ class CranedServiceImpl : public Craned::Service {
                           const crane::grpc::ResumeJobsRequest *request,
                           crane::grpc::ResumeJobsReply *response) override;
 
-  grpc::Status PrepareStepTermination(
-      grpc::ServerContext *context,
-      const crane::grpc::PrepareStepTerminationRequest *request,
-      crane::grpc::PrepareStepTerminationReply *response) override;
-
   grpc::Status StepStatusChange(
       grpc::ServerContext *context,
       const crane::grpc::StepStatusChangeRequest *request,

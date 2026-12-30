@@ -23,6 +23,7 @@
 
 #include "CgroupManager.h"
 
+#include <absl/cleanup/cleanup.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -33,6 +34,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <sstream>
 
@@ -968,6 +970,11 @@ std::unique_ptr<CgroupInterface> CgroupManager::CreateOrOpen_(
     create_span.SetStatus(crane::StatusCode::kError, "new_cgroup_failed");
     return nullptr;
   }
+  absl::Cleanup free_native_on_err = [&] {
+    if (native_cgroup != nullptr) {
+      cgroup_free(&native_cgroup);
+    }
+  };
 
   // Make sure all required controllers are in preferred controllers:
   preferred_controllers |= required_controllers;
@@ -976,7 +983,6 @@ std::unique_ptr<CgroupInterface> CgroupManager::CreateOrOpen_(
   bool has_cgroup = retrieve;
   // FIXME: Might have problem here for remaining cgroups.
   if (retrieve && ECGROUPNOTEXIST == cgroup_get_cgroup(native_cgroup)) {
-    cgroup_free(&native_cgroup);
     return nullptr;
   }
   // Work through the various controllers.
@@ -1107,7 +1113,8 @@ std::unique_ptr<CgroupInterface> CgroupManager::CreateOrOpen_(
 
   if (GetCgroupVersion() == CgConstant::CgroupVersion::CGROUP_V1) {
     create_span.SetAttribute("elapsed_ms", MsSince(op_begin));
-    return std::make_unique<CgroupV1>(full_cg_name, native_cgroup);
+    return std::make_unique<CgroupV1>(full_cg_name,
+                                      std::exchange(native_cgroup, nullptr));
   }
 
   if (GetCgroupVersion() == CgConstant::CgroupVersion::CGROUP_V2) {
@@ -1125,7 +1132,8 @@ std::unique_ptr<CgroupInterface> CgroupManager::CreateOrOpen_(
     }
 
     create_span.SetAttribute("elapsed_ms", MsSince(op_begin));
-    return std::make_unique<CgroupV2>(full_cg_name, native_cgroup,
+    return std::make_unique<CgroupV2>(full_cg_name,
+                                      std::exchange(native_cgroup, nullptr),
                                       cgroup_stat.st_ino);
   }
 
@@ -1425,6 +1433,11 @@ void CgroupManager::KillAndDestroyCgroup(
   const auto cgroup_path = cgroup->CgroupPath().string();
   CRANE_TRACE("Destroying cgroup {}.", cgroup_path);
 
+  // Queue fatal SIGKILL first, then unconditionally thaw root and descendants
+  // so frozen processes can never survive unkillable or wedge node cleanup.
+  (void)cgroup->KillAllProcesses(SIGKILL);
+  ThawCgroupTreeBestEffort(cgroup->CgroupPath());
+
   int cnt = 0;
   while (true) {
     if (cgroup->Empty()) break;
@@ -1492,121 +1505,235 @@ std::filesystem::path CgroupManager::MemoryCgroupPath(
   return root / cgroup_name;
 }
 
+std::filesystem::path CgroupManager::FreezerCgroupPath(
+    const std::string& cg_path) {
+  if (IsCgV2()) return std::filesystem::path(cg_path);
+  std::error_code ec;
+  auto rel =
+      std::filesystem::relative(cg_path, CgConstant::kSystemCgPathPrefix, ec);
+  if (ec || rel.empty() || rel.native().starts_with("..")) {
+    return std::filesystem::path(cg_path);
+  }
+  return CgConstant::kSystemCgPathPrefix /
+         CgConstant::GetControllerStringView(
+             CgConstant::Controller::FREEZE_CONTROLLER) /
+         rel;
+}
+
+bool CgroupManager::IsFreezerSupported() {
+  if (!IsCgV2()) {
+    return IsMounted(CgConstant::Controller::FREEZE_CONTROLLER);
+  }
+  std::error_code ec;
+  const auto crane_root =
+      CgConstant::kSystemCgPathPrefix / CgConstant::kRootCgNamePrefix;
+  if (std::filesystem::exists(crane_root, ec) && !ec) {
+    return std::filesystem::exists(crane_root / "cgroup.freeze", ec) && !ec;
+  }
+  return std::filesystem::exists(
+             CgConstant::kSystemCgPathPrefix / "cgroup.controllers", ec) &&
+         !ec;
+}
+
 namespace {
 bool WriteFreezerValue(const std::filesystem::path& file_path,
-                       const std::string& value) {
-  std::ofstream ofs(file_path);
-  if (!ofs.is_open()) {
-    CRANE_ERROR("Failed to open freezer file: {}", file_path.string());
+                       std::string_view value, int* out_errno) {
+  int fd = -1;
+  while (true) {
+    fd = ::open(file_path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) break;
+    if (errno == EINTR) continue;
+    const int saved_errno = errno;
+    if (out_errno) *out_errno = saved_errno;
+    CRANE_ERROR("Failed to open freezer file '{}': {}", file_path.string(),
+                std::strerror(saved_errno));
     return false;
   }
-  ofs << value;
-  if (ofs.fail()) {
-    CRANE_ERROR("Failed to write '{}' to freezer file: {}", value,
-                file_path.string());
+
+  size_t written = 0;
+  while (written < value.size()) {
+    const ssize_t n =
+        ::write(fd, value.data() + written, value.size() - written);
+    if (n > 0) {
+      written += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    const int saved_errno = (n < 0) ? errno : EIO;
+    if (out_errno) *out_errno = saved_errno;
+    ::close(fd);
+    CRANE_ERROR("Failed to write '{}' to freezer file '{}': {}", value,
+                file_path.string(), std::strerror(saved_errno));
     return false;
   }
+
+  ::close(fd);
+  if (out_errno) *out_errno = 0;
   return true;
 }
 
-bool ChangeFreezerStateByPath(const std::string& cg_path, bool freeze) {
-  std::error_code ec;
+bool IsFreezerInTargetState(const std::filesystem::path& freezer_dir,
+                            bool freeze) {
   if (CgroupManager::IsCgV2()) {
-    if (!std::filesystem::exists(cg_path, ec)) {
-      CRANE_ERROR("Cgroup path '{}' does not exist: {}", cg_path, ec.message());
-      return false;
+    std::ifstream ifs(freezer_dir / "cgroup.events");
+    if (!ifs.is_open()) return false;
+    std::string line;
+    const std::string target = freeze ? "frozen 1" : "frozen 0";
+    while (std::getline(ifs, line)) {
+      if (line == target) return true;
     }
-
-    // cgroup v2: write "1" to freeze, "0" to thaw via cgroup.freeze
-    auto freeze_file = std::filesystem::path(cg_path) / "cgroup.freeze";
-    return WriteFreezerValue(freeze_file, freeze ? "1" : "0");
-  }
-
-  // cgroup v1: write "FROZEN"/"THAWED" to freezer.state under the freezer
-  // controller hierarchy
-  auto memory_cgroup_path =
-      CgConstant::kSystemCgPathPrefix /
-      CgConstant::GetControllerStringView(
-          CgConstant::Controller::MEMORY_CONTROLLER) /
-      std::filesystem::relative(cg_path, CgConstant::kSystemCgPathPrefix);
-
-  if (!std::filesystem::exists(memory_cgroup_path, ec)) {
-    CRANE_ERROR("Cgroup path '{}' does not exist: {}",
-                memory_cgroup_path.string(), ec.message());
     return false;
   }
+  std::ifstream ifs(freezer_dir / "freezer.state");
+  if (!ifs.is_open()) return false;
+  std::string state;
+  if (!std::getline(ifs, state)) return false;
+  return state == (freeze ? "FROZEN" : "THAWED");
+}
 
-  auto freezer_path =
-      CgConstant::kSystemCgPathPrefix /
-      CgConstant::GetControllerStringView(
-          CgConstant::Controller::FREEZE_CONTROLLER) /
-      std::filesystem::relative(cg_path, CgConstant::kSystemCgPathPrefix);
+bool IsFreezerLatchConfirmed(const std::filesystem::path& freezer_dir) {
+  if (CgroupManager::IsCgV2()) {
+    std::ifstream ifs(freezer_dir / "cgroup.freeze");
+    if (!ifs.is_open()) return false;
+    std::string val;
+    if (!std::getline(ifs, val)) return false;
+    return val == "1";
+  }
+  std::ifstream ifs(freezer_dir / "freezer.state");
+  if (!ifs.is_open()) return false;
+  std::string state;
+  if (!std::getline(ifs, state)) return false;
+  return state == "FROZEN" || state == "FREEZING";
+}
 
+bool WaitFreezerStateBounded(const std::filesystem::path& freezer_dir,
+                             bool freeze) {
+  constexpr int kMaxAttempts = 15;
+  for (int i = 0; i < kMaxAttempts; ++i) {
+    if (IsFreezerInTargetState(freezer_dir, freeze)) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(i < 5 ? 1 : 5));
+  }
+  if (IsFreezerInTargetState(freezer_dir, freeze)) return true;
+  if (freeze && IsFreezerLatchConfirmed(freezer_dir)) {
+    // Tasks blocked in uninterruptible kernel I/O (e.g. NFS/Lustre D-state)
+    // keep the cgroup in FREEZING / frozen=0 until I/O returns, while the
+    // kernel has already latched the freeze request. Treat latched freeze as
+    // accepted so supervisor timers pause consistently with kernel state.
+    CRANE_DEBUG(
+        "Freezer '{}' latched freeze request (still transitioning due to "
+        "in-kernel wait)",
+        freezer_dir.string());
+    return true;
+  }
+  CRANE_WARN("Freezer '{}' did not reach {} within bounded poll",
+             freezer_dir.string(), freeze ? "FROZEN" : "THAWED");
+  return false;
+}
+
+bool ChangeFreezerStateByPath(const std::string& cg_path, bool freeze,
+                              bool ignore_vanished_dir = false) {
+  const auto freezer_path = CgroupManager::FreezerCgroupPath(cg_path);
+  std::error_code ec;
   if (!std::filesystem::exists(freezer_path, ec)) {
+    if (ignore_vanished_dir && !ec) return true;
     CRANE_ERROR("Freezer cgroup path '{}' does not exist: {}",
                 freezer_path.string(), ec.message());
     return false;
   }
 
-  auto state_file = freezer_path / "freezer.state";
-  return WriteFreezerValue(state_file, freeze ? "FROZEN" : "THAWED");
-}
+  const auto control_file = CgroupManager::IsCgV2()
+                                ? (freezer_path / "cgroup.freeze")
+                                : (freezer_path / "freezer.state");
+  const std::string_view value = CgroupManager::IsCgV2()
+                                     ? (freeze ? "1" : "0")
+                                     : (freeze ? "FROZEN" : "THAWED");
 
-bool ChangeChildCgroupsFreezerState(const std::string& cg_path, bool freeze) {
-  std::filesystem::path cg_iter_path = cg_path;
-  std::error_code ec;
-  if (!CgroupManager::IsCgV2()) {
-    cg_iter_path =
-        CgConstant::kSystemCgPathPrefix /
-        CgConstant::GetControllerStringView(
-            CgConstant::Controller::MEMORY_CONTROLLER) /
-        std::filesystem::relative(cg_path, CgConstant::kSystemCgPathPrefix);
+  int saved_errno = 0;
+  if (!WriteFreezerValue(control_file, value, &saved_errno)) {
+    if (ignore_vanished_dir && saved_errno == ENOENT) {
+      std::error_code check_ec;
+      if (!std::filesystem::exists(freezer_path, check_ec) && !check_ec) {
+        return true;
+      }
+    }
+    return false;
   }
 
+  if (WaitFreezerStateBounded(freezer_path, freeze)) return true;
+  if (ignore_vanished_dir) {
+    std::error_code check_ec;
+    if (!std::filesystem::exists(freezer_path, check_ec) && !check_ec) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ThawChildCgroupsFreezerState(const std::string& cg_path) {
+  const auto cg_iter_path = CgroupManager::FreezerCgroupPath(cg_path);
+  std::error_code ec;
   if (!std::filesystem::exists(cg_iter_path, ec)) {
-    CRANE_ERROR("Cgroup path '{}' does not exist: {}", cg_iter_path.string(),
+    if (!ec) return true;
+    CRANE_ERROR("Cgroup path '{}' stat failed: {}", cg_iter_path.string(),
                 ec.message());
     return false;
   }
 
+  const std::string_view control_name =
+      CgroupManager::IsCgV2() ? "cgroup.freeze" : "freezer.state";
+  const std::string_view thaw_value = CgroupManager::IsCgV2() ? "0" : "THAWED";
   bool all_ok = true;
-  std::vector<std::filesystem::path> child_paths;
-  std::filesystem::recursive_directory_iterator dir_it(cg_iter_path, ec);
-  if (ec) {
-    CRANE_ERROR("Failed to create recursive directory iterator for '{}': {}",
-                cg_iter_path.string(), ec.message());
-    return false;
-  }
+  std::deque<std::filesystem::path> dir_queue{cg_iter_path};
+  while (!dir_queue.empty()) {
+    auto current_dir = std::move(dir_queue.front());
+    dir_queue.pop_front();
 
-  for (auto& entry : dir_it) {
-    bool is_directory = entry.is_directory(ec);
-    if (ec) {
-      CRANE_ERROR("Failed to inspect child cgroup under '{}': {}",
-                  cg_iter_path.string(), ec.message());
-      return false;
+    std::error_code iter_ec;
+    std::filesystem::directory_iterator dir_it(current_dir, iter_ec);
+    if (iter_ec) {
+      if (iter_ec != std::errc::no_such_file_or_directory) {
+        CRANE_ERROR("Failed to iterate cgroup directory '{}': {}",
+                    current_dir.string(), iter_ec.message());
+        all_ok = false;
+      }
+      continue;
     }
-    if (!is_directory) continue;
 
-    auto rel_path = std::filesystem::relative(entry.path(), cg_iter_path, ec);
-    if (ec) {
-      CRANE_ERROR("Failed to compute relative cgroup path for '{}': {}",
-                  entry.path().string(), ec.message());
-      return false;
-    }
-    child_paths.emplace_back(std::filesystem::path(cg_path) / rel_path);
-  }
-
-  std::ranges::sort(child_paths, [freeze](const auto& lhs, const auto& rhs) {
-    auto lhs_depth = std::ranges::distance(lhs.begin(), lhs.end());
-    auto rhs_depth = std::ranges::distance(rhs.begin(), rhs.end());
-    return freeze ? lhs_depth > rhs_depth : lhs_depth < rhs_depth;
-  });
-
-  for (const auto& child_path : child_paths) {
-    if (!ChangeFreezerStateByPath(child_path.string(), freeze)) {
-      CRANE_ERROR("Failed to {} descendant cgroup: {}",
-                  freeze ? "freeze" : "thaw", child_path.string());
-      all_ok = false;
+    const std::filesystem::directory_iterator end_it;
+    while (dir_it != end_it) {
+      std::error_code entry_ec;
+      const auto st = dir_it->symlink_status(entry_ec);
+      if (entry_ec) {
+        if (entry_ec != std::errc::no_such_file_or_directory) {
+          CRANE_WARN("Failed to inspect directory entry '{}': {}",
+                     dir_it->path().string(), entry_ec.message());
+          all_ok = false;
+        }
+      } else if (std::filesystem::is_directory(st)) {
+        const auto subdir = dir_it->path();
+        dir_queue.push_back(subdir);
+        int saved_errno = 0;
+        if (!WriteFreezerValue(subdir / control_name, thaw_value,
+                               &saved_errno)) {
+          std::error_code check_ec;
+          if (!(saved_errno == ENOENT &&
+                !std::filesystem::exists(subdir, check_ec) && !check_ec)) {
+            CRANE_ERROR("Failed to thaw descendant cgroup: {}",
+                        subdir.string());
+            all_ok = false;
+          }
+        }
+      }
+      std::error_code inc_ec;
+      dir_it.increment(inc_ec);
+      if (inc_ec) {
+        if (inc_ec != std::errc::no_such_file_or_directory) {
+          CRANE_WARN("Directory iteration error under '{}': {}",
+                     current_dir.string(), inc_ec.message());
+          all_ok = false;
+        }
+        break;
+      }
     }
   }
   return all_ok;
@@ -1616,22 +1743,31 @@ bool ChangeChildCgroupsFreezerState(const std::string& cg_path, bool freeze) {
 
 bool CgroupManager::FreezeCgroupByPath(const std::string& cg_path) {
   CRANE_DEBUG("Freezing cgroup: {}", cg_path);
-  return ChangeFreezerStateByPath(cg_path, true);
+  return ChangeFreezerStateByPath(cg_path, /*freeze=*/true);
 }
 
 bool CgroupManager::ThawCgroupByPath(const std::string& cg_path) {
   CRANE_DEBUG("Thawing cgroup: {}", cg_path);
-  return ChangeFreezerStateByPath(cg_path, false);
-}
-
-bool CgroupManager::FreezeChildCgroupsByPath(const std::string& cg_path) {
-  CRANE_DEBUG("Freezing child cgroups under: {}", cg_path);
-  return ChangeChildCgroupsFreezerState(cg_path, true);
+  return ChangeFreezerStateByPath(cg_path, /*freeze=*/false);
 }
 
 bool CgroupManager::ThawChildCgroupsByPath(const std::string& cg_path) {
   CRANE_DEBUG("Thawing child cgroups under: {}", cg_path);
-  return ChangeChildCgroupsFreezerState(cg_path, false);
+  return ThawChildCgroupsFreezerState(cg_path);
+}
+
+void CgroupManager::ThawCgroupTreeBestEffort(
+    const std::filesystem::path& cg_path) {
+  if (cg_path.empty()) return;
+  if (!IsCgV2() && !IsMounted(CgConstant::Controller::FREEZE_CONTROLLER)) {
+    return;
+  }
+  const auto freezer_path = FreezerCgroupPath(cg_path.string());
+  std::error_code ec;
+  if (!std::filesystem::exists(freezer_path, ec) || ec) return;
+  (void)ChangeFreezerStateByPath(cg_path.string(), /*freeze=*/false,
+                                 /*ignore_vanished_dir=*/true);
+  (void)ThawChildCgroupsFreezerState(cg_path.string());
 }
 
 bool Cgroup::SetControllerValue(CgConstant::Controller controller,
@@ -1788,6 +1924,15 @@ bool Cgroup::SetControllerStrs(CgConstant::Controller controller,
   return true;
 }
 
+Cgroup::~Cgroup() { ReleaseHandle(); }
+
+void Cgroup::ReleaseHandle() {
+  if (m_cgroup_ != nullptr) {
+    cgroup_free(&m_cgroup_);
+    m_cgroup_ = nullptr;
+  }
+}
+
 void Cgroup::Destroy() {
   if (m_cgroup_ != nullptr) {
     auto begin_time = std::chrono::steady_clock::now();
@@ -1806,8 +1951,7 @@ void Cgroup::Destroy() {
     }
     remove_span.SetAttribute("elapsed_ms", MsSince(begin_time));
 
-    cgroup_free(&m_cgroup_);
-    m_cgroup_ = nullptr;
+    ReleaseHandle();
   }
 }
 

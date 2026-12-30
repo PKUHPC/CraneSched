@@ -7,7 +7,6 @@
 
 #include <grpcpp/server_builder.h>
 #include <gtest/gtest.h>
-#include <poll.h>
 #include <spdlog/sinks/null_sink.h>
 
 // Exercise the same polling path as JobManager without starting its event
@@ -183,23 +182,31 @@ TEST_F(JobManagerTest, UnreportedResultStillFailsOnSupervisorTimeout) {
   EXPECT_EQ(step_->pending_terminal_status->exit_code, ExitCode::EC_RPC_ERR);
 }
 
-// Regular files stand in for cgroup controls. Exercise the actual locking,
-// RPC handshake and freezer writes without freezing the test process.
+// Exercise JobManager's per-step SetStepSuspended forwarding and PAM filtering
+// against fake Supervisor gRPC servers.
 class TerminationSuspendTest : public ::testing::Test {
  protected:
   class SupervisorService
       : public crane::grpc::supervisor::Supervisor::Service {
    public:
-    grpc::Status ChangeStepTimeConstraint(
+    grpc::Status SetStepSuspended(
         grpc::ServerContext*,
-        const crane::grpc::supervisor::ChangeStepTimeConstraintRequest* request,
-        crane::grpc::supervisor::ChangeStepTimeConstraintReply* reply)
-        override {
-      EXPECT_FALSE(request->has_time_limit_seconds());
-      EXPECT_FALSE(request->has_deadline_time());
-      suspended_timer = request->suspend_timer();
-      if (request->suspend_timer() && before_suspend_ack) before_suspend_ack();
-      reply->set_ok(true);
+        const crane::grpc::supervisor::SetStepSuspendedRequest* req,
+        crane::grpc::supervisor::SetStepSuspendedReply* reply) override {
+      if (req->suspended()) {
+        ++suspend_calls;
+        if (on_suspend) on_suspend();
+        if (suspend_result == CraneErrCode::SUCCESS) {
+          suspended = true;
+        }
+        reply->set_code(suspend_result);
+      } else {
+        ++resume_calls;
+        if (resume_result == CraneErrCode::SUCCESS) {
+          suspended = false;
+        }
+        reply->set_code(resume_result);
+      }
       return grpc::Status::OK;
     }
     grpc::Status CheckStatus(
@@ -207,42 +214,72 @@ class TerminationSuspendTest : public ::testing::Test {
         const crane::grpc::supervisor::CheckStatusRequest*,
         crane::grpc::supervisor::CheckStatusReply* reply) override {
       reply->set_ok(true);
-      reply->set_job_id(42);
-      reply->set_step_id(2);
+      reply->set_job_id(job_id);
+      reply->set_step_id(step_id);
       reply->set_supervisor_pid(getpid());
       reply->set_status(StepStatus::Running);
-      reply->set_termination_started(true);
       return grpc::Status::OK;
     }
-    std::function<void()> before_suspend_ack;
-    bool suspended_timer{false};
-  } service_;
+    grpc::Status QueryEnvMap(
+        grpc::ServerContext*,
+        const crane::grpc::supervisor::QueryStepEnvRequest*,
+        crane::grpc::supervisor::QueryStepEnvReply* reply) override {
+      reply->set_ok(query_env_ok);
+      if (query_env_ok) {
+        auto* env = reply->mutable_env();
+        for (const auto& [k, v] : query_env_map) {
+          (*env)[k] = v;
+        }
+      }
+      return grpc::Status::OK;
+    }
+    job_id_t job_id{42};
+    step_id_t step_id{1};
+    bool suspended{false};
+    bool query_env_ok{true};
+    EnvMap query_env_map;
+    std::atomic<int> suspend_calls{0};
+    std::atomic<int> resume_calls{0};
+    CraneErrCode suspend_result{CraneErrCode::SUCCESS};
+    CraneErrCode resume_result{CraneErrCode::SUCCESS};
+    std::function<void()> on_suspend;
+  };
+
+  std::pair<std::unique_ptr<grpc::Server>, std::shared_ptr<SupervisorStub>>
+  StartSupervisorServer(SupervisorService& svc, const std::string& name) {
+    grpc::ServerBuilder builder;
+    const auto endpoint = "unix:" + (directory_ / name).string();
+    builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials());
+    builder.RegisterService(&svc);
+    auto server = builder.BuildAndStart();
+    EXPECT_NE(server, nullptr);
+    return std::make_pair(std::move(server),
+                          std::make_shared<SupervisorStub>(endpoint));
+  }
 
   void SetUp() override {
-    old_version_ = CgroupManager::GetCgroupVersion();
-    CgroupManager::SetCgroupVersion(
-        Common::CgConstant::CgroupVersion::CGROUP_V2);
     std::string pattern = "/tmp/crane-suspend-test-XXXXXX";
     ASSERT_NE(mkdtemp(pattern.data()), nullptr);
     directory_ = pattern;
-    group_ = directory_ / "job";
-    std::filesystem::create_directories(group_ / "step");
-    std::ofstream(group_ / "cgroup.freeze") << "0";
-    std::ofstream(group_ / "step/cgroup.freeze") << "0";
-    grpc::ServerBuilder builder;
-    const auto endpoint = "unix:" + (directory_ / "supv.sock").string();
-    builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials());
-    builder.RegisterService(&service_);
-    server_ = builder.BuildAndStart();
-    ASSERT_NE(server_, nullptr);
-    stub_ = std::make_shared<SupervisorStub>(endpoint);
+
+    service1_.step_id = 1;
+    service2_.step_id = 2;
+
+    std::tie(server1_, stub1_) = StartSupervisorServer(service1_, "supv1.sock");
+    std::tie(server2_, stub2_) = StartSupervisorServer(service2_, "supv2.sock");
+
     manager_ = std::make_unique<JobManager>();
     crane::grpc::JobToD job_spec;
     job_spec.set_job_id(42);
+    job_spec.set_uid(1001);
+    crane::grpc::JobToD sibling_spec;
+    sibling_spec.set_job_id(43);
+    sibling_spec.set_uid(1001);
+
     std::unordered_map<job_id_t, JobInD> jobs;
     jobs.emplace(42, JobInD(job_spec));
-    jobs.at(42).cgroup =
-        std::make_unique<Common::CgroupV2>(group_.string(), nullptr, 0);
+    jobs.emplace(43, JobInD(sibling_spec));
+
     absl::flat_hash_map<StepKey, std::unique_ptr<StepInstance>> steps;
     for (step_id_t id : {1, 2}) {
       crane::grpc::StepToD spec;
@@ -251,7 +288,16 @@ class TerminationSuspendTest : public ::testing::Test {
       spec.set_step_type(id == 1 ? crane::grpc::PRIMARY : crane::grpc::COMMON);
       steps.emplace(StepKey{42, id}, std::make_unique<StepInstance>(
                                          spec, getpid(), StepStatus::Running,
-                                         id == 1 ? stub_ : nullptr));
+                                         id == 1 ? stub1_ : stub2_));
+    }
+    {
+      crane::grpc::StepToD spec;
+      spec.set_job_id(43);
+      spec.set_step_id(1);
+      spec.set_step_type(crane::grpc::PRIMARY);
+      steps.emplace(StepKey{43, 1},
+                    std::make_unique<StepInstance>(
+                        spec, getpid(), StepStatus::Running, nullptr));
     }
     ASSERT_EQ(manager_->Recover(std::move(jobs), std::move(steps)),
               CraneErrCode::SUCCESS);
@@ -259,136 +305,148 @@ class TerminationSuspendTest : public ::testing::Test {
 
   void TearDown() override {
     manager_.reset();
-    if (pending_child_ > 0) {
-      kill(pending_child_, SIGKILL);
-      while (waitpid(pending_child_, nullptr, 0) < 0 && errno == EINTR) {}
-    }
-    if (server_) server_->Shutdown();
-    stub_.reset();
-    CgroupManager::SetCgroupVersion(old_version_);
+    if (server1_) server1_->Shutdown();
+    if (server2_) server2_->Shutdown();
+    stub1_.reset();
+    stub2_.reset();
     if (!directory_.empty()) std::filesystem::remove_all(directory_);
   }
 
-  std::string FreezeState(const std::filesystem::path& relative) {
-    std::ifstream stream(group_ / relative / "cgroup.freeze");
-    std::string value;
-    stream >> value;
-    return value;
-  }
-
-  void StartPendingSignalChild() {
-    int ready[2];
-    ASSERT_EQ(pipe(ready), 0);
-    pending_child_ = fork();
-    if (pending_child_ == 0) {
-      close(ready[0]);
-      sigset_t mask;
-      sigemptyset(&mask);
-      sigaddset(&mask, SIGCHLD);
-      if (sigprocmask(SIG_BLOCK, &mask, nullptr) != 0) _exit(1);
-      if (kill(getpid(), SIGCHLD) != 0) _exit(2);
-      if (write(ready[1], "1", 1) != 1) _exit(3);
-      close(ready[1]);
-      for (;;) pause();
-    }
-    close(ready[1]);
-    pollfd fd{.fd = ready[0], .events = POLLIN};
-    const int result = poll(&fd, 1, 2000);
-    char byte = 0;
-    if (result > 0) EXPECT_EQ(read(ready[0], &byte, 1), 1);
-    close(ready[0]);
-    ASSERT_GT(pending_child_, 0);
-    ASSERT_GT(result, 0);
-    ASSERT_EQ(byte, '1');
-  }
-
-  pid_t pending_child_{-1};
-  Common::CgConstant::CgroupVersion old_version_{};
-  std::filesystem::path directory_, group_;
+  SupervisorService service1_;
+  SupervisorService service2_;
+  std::filesystem::path directory_;
   std::unique_ptr<JobManager> manager_;
-  std::unique_ptr<grpc::Server> server_;
-  std::shared_ptr<SupervisorStub> stub_;
+  std::unique_ptr<grpc::Server> server1_;
+  std::unique_ptr<grpc::Server> server2_;
+  std::shared_ptr<SupervisorStub> stub1_;
+  std::shared_ptr<SupervisorStub> stub2_;
 };
 
 TEST_F(TerminationSuspendTest,
-       RegistrationBetweenAckAndFreezeRestoresPrimaryTimer) {
-  service_.before_suspend_ack = [this] {
-    EXPECT_EQ(manager_->PrepareStepTermination(42, 2), CraneErrCode::SUCCESS);
-  };
-  EXPECT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::ERR_INVALID_PARAM);
-  EXPECT_EQ(FreezeState("."), "0");
-  EXPECT_EQ(FreezeState("step"), "0");
-  EXPECT_FALSE(service_.suspended_timer);
-}
-
-TEST_F(TerminationSuspendTest,
-       CompletedSuspendDefersLocalTerminationUntilResume) {
+       SuspendAndResumeForwardToAllLiveStepsWithoutRootFreeze) {
   ASSERT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::SUCCESS);
-  EXPECT_EQ(FreezeState("."), "1");
-  EXPECT_EQ(FreezeState("step"), "1");
-  ASSERT_EQ(manager_->PrepareStepTermination(42, 2),
-            CraneErrCode::ERR_INVALID_PARAM);
-  EXPECT_EQ(FreezeState("."), "1");
-  EXPECT_EQ(FreezeState("step"), "1");
-  ASSERT_EQ(manager_->ResumeJobByCgroup(42), CraneErrCode::SUCCESS);
-  ASSERT_EQ(manager_->PrepareStepTermination(42, 2), CraneErrCode::SUCCESS);
-  EXPECT_EQ(FreezeState("."), "0");
-  EXPECT_EQ(FreezeState("step"), "0");
-  EXPECT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::ERR_INVALID_PARAM);
-}
+  EXPECT_EQ(service1_.suspend_calls, 1);
+  EXPECT_EQ(service2_.suspend_calls, 1);
+  EXPECT_TRUE(service1_.suspended);
+  EXPECT_TRUE(service2_.suspended);
 
-TEST_F(TerminationSuspendTest,
-       FailedThawKeepsRegistrationUntilSuccessfulRetry) {
-  std::filesystem::remove_all(group_);
-  EXPECT_EQ(manager_->PrepareStepTermination(42, 2), CraneErrCode::ERR_CGROUP);
-  EXPECT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::ERR_INVALID_PARAM);
-  std::filesystem::create_directories(group_ / "step");
-  std::ofstream(group_ / "cgroup.freeze") << "1";
-  std::ofstream(group_ / "step/cgroup.freeze") << "1";
-  EXPECT_EQ(manager_->PrepareStepTermination(42, 2), CraneErrCode::SUCCESS);
-  EXPECT_EQ(FreezeState("step"), "0");
-}
-
-TEST_F(TerminationSuspendTest, V1WithoutFreezerStillRegistersTermination) {
-  CgroupManager::SetCgroupVersion(Common::CgConstant::CgroupVersion::CGROUP_V1);
-  ASSERT_FALSE(CgroupManager::IsMounted(
-      Common::CgConstant::Controller::FREEZE_CONTROLLER));
-  EXPECT_EQ(manager_->PrepareStepTermination(42, 2), CraneErrCode::SUCCESS);
-  EXPECT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::ERR_INVALID_PARAM);
-  auto job = manager_->QueryJob(42);
-  absl::MutexLock lock(job->step_map_mtx.get());
-  EXPECT_TRUE(job->step_map.at(2)->termination_started);
-}
-
-TEST_F(TerminationSuspendTest, AutomaticThawAllowsTerminationRegistration) {
-  ASSERT_NO_FATAL_FAILURE(StartPendingSignalChild());
-  ASSERT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::SUCCESS);
   {
     auto job = manager_->QueryJob(42);
-    absl::MutexLock lock(job->step_map_mtx.get());
-    ASSERT_TRUE(job->suspended);
-    std::ofstream(group_ / "step/cgroup.procs") << pending_child_;
-    ThawFrozenJobWithPendingSigkill_(*job);
-    EXPECT_FALSE(job->suspended);
-    EXPECT_EQ(FreezeState("."), "0");
-    EXPECT_EQ(FreezeState("step"), "0");
+    ASSERT_TRUE(static_cast<bool>(job));
+    EXPECT_TRUE(job->suspended);
   }
-  EXPECT_EQ(manager_->PrepareStepTermination(42, 2), CraneErrCode::SUCCESS);
+  {
+    const auto status = stub1_->CheckStatus();
+    ASSERT_TRUE(status.has_value());
+    EXPECT_EQ(status->job_id, 42U);
+    EXPECT_EQ(status->step_id, 1U);
+    EXPECT_EQ(status->status, StepStatus::Running);
+  }
+
+  ASSERT_EQ(manager_->ResumeJobByCgroup(42), CraneErrCode::SUCCESS);
+  EXPECT_EQ(service1_.resume_calls, 1);
+  EXPECT_EQ(service2_.resume_calls, 1);
+  EXPECT_FALSE(service1_.suspended);
+  EXPECT_FALSE(service2_.suspended);
+  {
+    auto job = manager_->QueryJob(42);
+    ASSERT_TRUE(static_cast<bool>(job));
+    EXPECT_FALSE(job->suspended);
+  }
+
+  // Sequential dispatch continues best-effort across remaining steps on
+  // single-step failure and returns the first error encountered.
+  service1_.suspend_result = CraneErrCode::ERR_CGROUP;
+  EXPECT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::ERR_CGROUP);
+  EXPECT_EQ(service1_.suspend_calls, 2);
+  EXPECT_EQ(service2_.suspend_calls, 2);
+  EXPECT_FALSE(service1_.suspended);
+  EXPECT_TRUE(service2_.suspended);
+  EXPECT_FALSE(manager_->MigrateProcToCgroupOfJob(getpid(), 42));
 }
 
-TEST_F(TerminationSuspendTest, RecoveredTerminationStillBlocksSuspend) {
-  const auto recovered = stub_->CheckStatus();
-  ASSERT_TRUE(recovered.has_value());
-  const auto [job_id, step_id, pid, status, terminating] = *recovered;
-  EXPECT_TRUE(terminating);
+TEST_F(TerminationSuspendTest, PamQuerySkipsSuspendedJobAndSelectsRunningJob) {
+  ASSERT_EQ(manager_->SuspendJobByCgroup(42), CraneErrCode::SUCCESS);
+  auto info = manager_->QueryJobInfoOfUid(1001);
+  ASSERT_TRUE(info.has_value());
+  EXPECT_EQ(info->job_cnt, 1U);
+  EXPECT_EQ(info->first_job_id, 43U);
+
+  ASSERT_EQ(manager_->SuspendJobByCgroup(43), CraneErrCode::SUCCESS);
+  EXPECT_FALSE(manager_->QueryJobInfoOfUid(1001).has_value());
+}
+
+TEST_F(TerminationSuspendTest, QueryStepEnvPropagatesFalseReplyOkAsError) {
+  service1_.query_env_ok = true;
+  service1_.query_env_map = {{"CRANE_TEST_KEY", "ok"}};
+  auto ok_env = stub1_->QueryStepEnv();
+  ASSERT_TRUE(ok_env.has_value());
+  EXPECT_EQ(ok_env->at("CRANE_TEST_KEY"), "ok");
+
+  // SupervisorServiceImpl::QueryEnvMap returns grpc::Status::OK with
+  // reply.ok() == false when shutting down; SupervisorStub must surface that
+  // as an error rather than returning an empty EnvMap.
+  service1_.query_env_ok = false;
+  auto fail_env = stub1_->QueryStepEnv();
+  ASSERT_FALSE(fail_env.has_value());
+  EXPECT_EQ(fail_env.error(), CraneErrCode::ERR_NON_EXISTENT);
+}
+
+TEST(CgroupFreezerSemanticsTest,
+     AcceptsLatchedFreezeUnderUninterruptibleIoAndRejectsStuckThaw) {
+  const auto old_ver = CgroupManager::GetCgroupVersion();
+  CgroupManager::SetCgroupVersion(Common::CgConstant::CgroupVersion::CGROUP_V2);
+  std::string pattern = "/tmp/crane-freezer-sem-XXXXXX";
+  ASSERT_NE(mkdtemp(pattern.data()), nullptr);
+  const std::filesystem::path cg_dir(pattern);
+  absl::Cleanup cleanup = [&] {
+    CgroupManager::SetCgroupVersion(old_ver);
+    std::error_code ec;
+    std::filesystem::remove_all(cg_dir, ec);
+  };
+
   {
-    auto job = manager_->QueryJob(job_id);
-    absl::MutexLock lock(job->step_map_mtx.get());
-    job->step_map.at(step_id)->termination_started = terminating;
+    std::ofstream(cg_dir / "cgroup.freeze") << "0\n";
+    std::ofstream(cg_dir / "cgroup.events") << "populated 1\nfrozen 0\n";
   }
-  EXPECT_EQ(manager_->SuspendJobByCgroup(job_id),
-            CraneErrCode::ERR_INVALID_PARAM);
-  EXPECT_EQ(FreezeState("."), "0");
+  // Freeze latches "1" in cgroup.freeze while cgroup.events stays frozen 0
+  // (kernel FREEZING with D-state task): FreezeCgroupByPath must accept it.
+  EXPECT_TRUE(CgroupManager::FreezeCgroupByPath(cg_dir.string()));
+
+  // Thaw writes "0" to cgroup.freeze, but if cgroup.events remains frozen 1,
+  // ThawCgroupByPath must fail instead of returning a false positive.
+  {
+    std::ofstream(cg_dir / "cgroup.events", std::ios::trunc)
+        << "populated 1\nfrozen 1\n";
+  }
+  EXPECT_FALSE(CgroupManager::ThawCgroupByPath(cg_dir.string()));
+
+  // Once cgroup.events reports frozen 0, ThawCgroupByPath succeeds immediately.
+  {
+    std::ofstream(cg_dir / "cgroup.events", std::ios::trunc)
+        << "populated 1\nfrozen 0\n";
+  }
+  EXPECT_TRUE(CgroupManager::ThawCgroupByPath(cg_dir.string()));
+
+  // ThawChildCgroupsByPath must continue thawing surviving siblings and nested
+  // leaves even when one sibling's freeze control file is missing/unwritable.
+  const auto bad_child = cg_dir / "a_bad";
+  const auto ok_child1 = cg_dir / "b_ok";
+  const auto ok_leaf = ok_child1 / "leaf";
+  const auto ok_child2 = cg_dir / "c_ok";
+  std::filesystem::create_directories(bad_child);
+  std::filesystem::create_directories(ok_leaf);
+  std::filesystem::create_directories(ok_child2);
+  for (const auto& p : {ok_child1, ok_leaf, ok_child2}) {
+    std::ofstream(p / "cgroup.freeze") << "1\n";
+    std::ofstream(p / "cgroup.events") << "populated 1\nfrozen 0\n";
+  }
+  EXPECT_FALSE(CgroupManager::ThawChildCgroupsByPath(cg_dir.string()));
+  for (const auto& p : {ok_child1, ok_leaf, ok_child2}) {
+    std::string val;
+    std::ifstream(p / "cgroup.freeze") >> val;
+    EXPECT_EQ(val, "0") << p;
+  }
 }
 
 }  // namespace

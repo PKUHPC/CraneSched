@@ -261,15 +261,13 @@ performs graceful stop and forced termination. The login-node shell started by
 `calloc` retains its existing local cancellation behavior. Normal completion and
 frontend-disconnection handling are unchanged. Configure the same value on all
 compute nodes; restart Craned to apply it to newly started Supervisors. Existing
-Supervisors retain the value received at startup. A terminating step prevents
-its job from being suspended until cleanup completes. Failed termination is
-retried without restarting the grace period.
+Supervisors retain the value received at startup. When a step enters
+termination, its Supervisor thaws the step's own user workload cgroup locally
+before signalling tasks. Failed termination is retried without restarting the
+grace period.
 
-Deploy Craned and csupervisor from the same release; mixed versions are
-unsupported. Let existing jobs finish before upgrading both together.
-Supervisors require the Craned termination-registration RPC before signalling
-tasks. If registration fails, the Supervisor keeps the first termination cause
-and retries before starting the grace period.
+Deploy CraneCtld, Craned, and csupervisor from the same release; mixed versions
+are unsupported. Let existing jobs finish before upgrading them together.
 
 `Craned.SupervisorCompletionTimeout` is the time Craned waits for a completing
 Supervisor before sending `SIGKILL`. Use a positive integer in seconds (default

@@ -56,6 +56,11 @@ class SupervisorServiceImpl : public Supervisor::Service {
       crane::grpc::supervisor::ChangeStepTimeConstraintReply* response)
       override;
 
+  grpc::Status SetStepSuspended(
+      grpc::ServerContext* context,
+      const crane::grpc::supervisor::SetStepSuspendedRequest* request,
+      crane::grpc::supervisor::SetStepSuspendedReply* response) override;
+
   grpc::Status TerminateStep(
       grpc::ServerContext* context,
       const crane::grpc::supervisor::TerminateStepRequest* request,

@@ -25,6 +25,20 @@ std::filesystem::path SupervisorUnixSockDir() {
   return Craned::g_config.CraneBaseDir / kDefaultSupervisorUnixSockDir;
 }
 
+void ConfigureRpcContext(grpc::ClientContext& context,
+                         std::optional<std::chrono::system_clock::time_point>
+                             deadline = std::nullopt,
+                         bool wait_for_ready = true) {
+  if (wait_for_ready) {
+    context.set_wait_for_ready(true);
+  }
+  const auto default_deadline =
+      std::chrono::system_clock::now() +
+      std::chrono::seconds(Craned::kCranedRpcTimeoutSeconds);
+  context.set_deadline(deadline ? std::min(*deadline, default_deadline)
+                                : default_deadline);
+}
+
 }  // namespace
 
 namespace Craned {
@@ -70,9 +84,8 @@ SupervisorStub::InitAndGetRecoveredMap() {
         auto sock_path = fmt::format("unix://{}", file.string());
         std::shared_ptr stub = std::make_shared<SupervisorStub>(sock_path);
 
-        CraneExpected<std::tuple<job_id_t, step_id_t, pid_t, StepStatus, bool>>
-            supv_ids = stub->CheckStatus();
-        if (!supv_ids) {
+        auto supv_status = stub->CheckStatus();
+        if (!supv_status) {
           CRANE_ERROR("CheckStepStatus for {} failed, removing it.",
                       file.string());
           std::error_code ec;
@@ -84,13 +97,13 @@ SupervisorStub::InitAndGetRecoveredMap() {
           latch.count_down();
           return;
         }
-        auto [job_id, step_id, pid, status, terminating] = supv_ids.value();
         CRANE_DEBUG("[Step #{}.{}] Supervisor socket {} recovered, pid: {}",
-                    job_id, step_id, file.string(), pid);
+                    supv_status->job_id, supv_status->step_id, file.string(),
+                    supv_status->pid);
         absl::MutexLock lock(&mtx);
         supervisor_status_map.emplace(
-            std::make_pair(job_id, step_id),
-            SupervisorRecoverInfo{pid, status, stub, terminating});
+            std::make_pair(supv_status->job_id, supv_status->step_id),
+            SupervisorRecoverInfo{supv_status->pid, supv_status->status, stub});
 
         latch.count_down();
       });
@@ -111,9 +124,7 @@ CraneErrCode SupervisorStub::ExecuteStep() {
 
 ExecuteStepRpcResult SupervisorStub::ExecuteStepWithStatus() {
   ClientContext context;
-  context.set_wait_for_ready(true);
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
+  ConfigureRpcContext(context);
   crane::grpc::supervisor::StepExecutionRequest request;
   crane::grpc::supervisor::StepExecutionReply reply;
 
@@ -132,14 +143,12 @@ ExecuteStepRpcResult SupervisorStub::ExecuteStepWithStatus() {
 
 CraneExpected<EnvMap> SupervisorStub::QueryStepEnv() {
   ClientContext context;
-  context.set_wait_for_ready(true);
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
+  ConfigureRpcContext(context);
   crane::grpc::supervisor::QueryStepEnvRequest request;
   crane::grpc::supervisor::QueryStepEnvReply reply;
 
   auto ok = m_stub_->QueryEnvMap(&context, request, &reply);
-  if (ok.ok()) {
+  if (ok.ok() && reply.ok()) {
     return std::unordered_map(reply.env().begin(), reply.env().end());
   }
 
@@ -148,20 +157,20 @@ CraneExpected<EnvMap> SupervisorStub::QueryStepEnv() {
   return std::unexpected(CraneErrCode::ERR_NON_EXISTENT);
 }
 
-CraneExpected<std::tuple<job_id_t, step_id_t, pid_t, StepStatus, bool>>
-SupervisorStub::CheckStatus() {
+CraneExpected<SupervisorStub::DetailedStatus> SupervisorStub::CheckStatus() {
   ClientContext context;
-  context.set_wait_for_ready(true);
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
+  ConfigureRpcContext(context);
   crane::grpc::supervisor::CheckStatusRequest request;
   crane::grpc::supervisor::CheckStatusReply reply;
 
   auto ok = m_stub_->CheckStatus(&context, request, &reply);
   if (ok.ok() && reply.ok()) {
-    return std::make_tuple(reply.job_id(), reply.step_id(),
-                           reply.supervisor_pid(), reply.status(),
-                           reply.termination_started());
+    return DetailedStatus{
+        .job_id = reply.job_id(),
+        .step_id = reply.step_id(),
+        .pid = reply.supervisor_pid(),
+        .status = reply.status(),
+    };
   }
 
   CRANE_WARN("CheckStatus failed: reply {},{}", reply.ok(), ok.error_message());
@@ -171,9 +180,7 @@ SupervisorStub::CheckStatus() {
 CraneErrCode SupervisorStub::TerminateStep(
     crane::grpc::TerminateSource terminate_source) {
   ClientContext context;
-  context.set_wait_for_ready(true);
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
+  ConfigureRpcContext(context);
   crane::grpc::supervisor::TerminateStepRequest request;
   crane::grpc::supervisor::TerminateStepReply reply;
 
@@ -193,16 +200,12 @@ CraneErrCode SupervisorStub::TerminateStep(
 
 CraneErrCode SupervisorStub::ChangeStepTimeConstraint(
     std::optional<int64_t> time_limit_seconds,
-    std::optional<int64_t> deadline_time, bool suspend_timer,
-    const std::string& suspend_token) {
+    std::optional<int64_t> deadline_time,
+    std::optional<std::chrono::system_clock::time_point> deadline) {
   ClientContext context;
-  context.set_wait_for_ready(true);
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
+  ConfigureRpcContext(context, deadline);
   crane::grpc::supervisor::ChangeStepTimeConstraintRequest request;
   crane::grpc::supervisor::ChangeStepTimeConstraintReply reply;
-  request.set_suspend_timer(suspend_timer);
-  request.set_suspend_token(suspend_token);
 
   if (time_limit_seconds) {
     request.set_time_limit_seconds(time_limit_seconds.value());
@@ -220,11 +223,27 @@ CraneErrCode SupervisorStub::ChangeStepTimeConstraint(
   return CraneErrCode::ERR_RPC_FAILURE;
 }
 
+CraneErrCode SupervisorStub::SetStepSuspended(
+    bool suspended,
+    std::optional<std::chrono::system_clock::time_point> deadline) {
+  ClientContext context;
+  ConfigureRpcContext(context, deadline);
+  crane::grpc::supervisor::SetStepSuspendedRequest request;
+  request.set_suspended(suspended);
+  crane::grpc::supervisor::SetStepSuspendedReply reply;
+
+  auto ok = m_stub_->SetStepSuspended(&context, request, &reply);
+  if (!ok.ok()) {
+    CRANE_WARN("SetStepSuspended(suspended={}) RPC failed: {}", suspended,
+               ok.error_message());
+    return CraneErrCode::ERR_RPC_FAILURE;
+  }
+  return static_cast<CraneErrCode>(reply.code());
+}
+
 CraneErrCode SupervisorStub::MigrateSshProcToCg(pid_t pid) {
   ClientContext context;
-  context.set_wait_for_ready(true);
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
+  ConfigureRpcContext(context);
   crane::grpc::supervisor::MigrateSshProcToCgroupRequest request;
   crane::grpc::supervisor::MigrateSshProcToCgroupReply reply;
   request.set_pid(pid);
@@ -239,9 +258,7 @@ CraneErrCode SupervisorStub::MigrateSshProcToCg(pid_t pid) {
 
 CraneErrCode SupervisorStub::ShutdownSupervisor() {
   ClientContext context;
-  context.set_wait_for_ready(true);
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
+  ConfigureRpcContext(context);
   crane::grpc::supervisor::ShutdownSupervisorRequest request;
   crane::grpc::supervisor::ShutdownSupervisorReply reply;
 
@@ -255,8 +272,7 @@ CraneErrCode SupervisorStub::ShutdownSupervisor() {
 CraneErrCode SupervisorStub::ReceiveMpiEndpoints(
     const crane::grpc::mpi::ReceiveMpiEndpointsRequest& request) {
   ClientContext context;
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
+  ConfigureRpcContext(context, std::nullopt, /*wait_for_ready=*/false);
   crane::grpc::mpi::ReceiveMpiEndpointsReply reply;
   auto status = m_stub_->ReceiveMpiEndpoints(&context, request, &reply);
   return status.ok() && reply.ok() ? CraneErrCode::SUCCESS

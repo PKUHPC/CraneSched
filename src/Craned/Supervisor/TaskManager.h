@@ -85,6 +85,10 @@ class StepInstance {
 
   uid_t uid{};
   std::vector<gid_t> gids;
+  const crane::grpc::StepType step_type;
+  const bool is_pod;
+  const bool is_container;
+  const std::string mpi_type;
 
   // TODO: Move these into ProcInstance
   std::optional<crane::grpc::InteractiveJobType> interactive_type;
@@ -128,7 +132,12 @@ class StepInstance {
         task_ids(step.task_res_map() | std::views::keys |
                  std::ranges::to<std::vector<task_id_t>>()),
         uid(step.uid()),
-        gids(step.gids().begin(), step.gids().end()) {
+        gids(step.gids().begin(), step.gids().end()),
+        step_type(step.step_type()),
+        is_pod(step.step_type() == crane::grpc::StepType::DAEMON &&
+               step.has_pod_meta()),
+        is_container(step.has_container_meta()),
+        mpi_type(step.interactive_meta().mpi()) {
     interactive_type =
         step.type() == crane::grpc::JobType::Interactive
             ? std::optional(step.interactive_meta().interactive_type())
@@ -261,10 +270,15 @@ class StepInstance {
 
   // Event-loop owned. Keep the termination cause and deadline across retries.
   TaskFinalizeCause RequestTermination(TaskFinalizeCause cause);
+  void MarkTerminationIntent() { m_termination_intent_recorded_ = true; }
+  bool HasTerminationIntent() const {
+    return m_termination_intent_recorded_ || m_termination_cause_.has_value();
+  }
   bool HasStartedTermination() const { return m_termination_started_; }
   bool BeginTermination(TaskFinalizeCause cause, uint32_t kill_wait_seconds,
                         std::chrono::steady_clock::time_point now);
   void CheckTermination(std::chrono::steady_clock::time_point now);
+  void RetrySignalsAfterDelayedThaw(std::chrono::steady_clock::time_point now);
   bool IsTerminating() const { return m_termination_cause_.has_value(); }
   bool IsWaitingForTermination() const { return m_kill_deadline_.has_value(); }
 
@@ -291,6 +305,7 @@ class StepInstance {
 
   bool m_residual_processes_cleaned_{false};
   std::optional<TaskFinalizeCause> m_termination_cause_;
+  bool m_termination_intent_recorded_{false};
   bool m_termination_started_{false};
   std::optional<std::chrono::steady_clock::time_point> m_kill_deadline_;
   std::unordered_set<task_id_t> m_termination_killed_tasks_;
@@ -534,16 +549,16 @@ struct CrunInstanceMeta final : ProcInstanceMeta {
   CrunInstanceMeta& operator=(const CrunInstanceMeta&) = delete;
   CrunInstanceMeta& operator=(CrunInstanceMeta&&) = delete;
 
-  int stdin_write;
-  int stdout_write;
-  int stderr_write;
-  int stdin_read;
-  int stdout_read;
-  int stderr_read;
+  int stdin_write{-1};
+  int stdout_write{-1};
+  int stderr_write{-1};
+  int stdin_read{-1};
+  int stdout_read{-1};
+  int stderr_read{-1};
 
-  bool fwd_stdin;
-  bool fwd_stdout;
-  bool fwd_stderr;
+  bool fwd_stdin{false};
+  bool fwd_stdout{false};
+  bool fwd_stderr{false};
 };
 
 class ProcInstance : public ITaskInstance {
@@ -656,22 +671,20 @@ class TaskManager {
       uint32_t exit_code = 0, std::string reason = "");
 
   // NOLINTBEGIN(readability-identifier-naming)
-  template <typename Duration>
-  void AddTerminationTimer_(Duration duration, bool is_deadline) {
+  void AddTerminationTimer_(std::chrono::milliseconds wait_ms, bool is_deadline,
+                            bool poll_wall_clock) {
     auto termination_handle = m_uvw_loop_->resource<uvw::timer_handle>();
     termination_handle->on<uvw::timer_event>(
-        [this, is_deadline](const uvw::timer_event&, uvw::timer_handle& h) {
-          EvStepTimerCb_(is_deadline);
+        [this, is_deadline, poll_wall_clock](const uvw::timer_event&,
+                                             uvw::timer_handle& h) {
+          EvStepTimerCb_(is_deadline, poll_wall_clock);
         });
     m_uvw_loop_->update();
-    termination_handle->start(
-        std::chrono::duration_cast<std::chrono::milliseconds>(duration),
-        std::chrono::seconds(0));
+    if (poll_wall_clock && wait_ms > std::chrono::milliseconds(1000)) {
+      wait_ms = std::chrono::milliseconds(1000);
+    }
+    termination_handle->start(wait_ms, std::chrono::seconds(0));
     m_step_.termination_timer = termination_handle;
-  }
-
-  void AddTerminationTimer_(int64_t secs, bool is_deadline) {
-    AddTerminationTimer_(std::chrono::seconds(secs), is_deadline);
   }
 
   void DelTerminationTimer_() {
@@ -722,12 +735,17 @@ class TaskManager {
   // Just like a SIGCHLD sig handler (implictly set by uvw).
   // Will be called in CliClient thread.
   void HandleCriEvents(std::vector<cri::api::ContainerStatus>&& events) {
+    std::lock_guard<std::mutex> lk(m_control_.mtx);
+    if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load()) return;
     m_cri_event_queue_.enqueue_bulk(std::make_move_iterator(events.begin()),
                                     events.size());
     m_cri_event_handle_->send();
   }
 
   StepStatus GetStepStatus() const { return m_step_.GetStatus(); }
+  bool IsExiting() const {
+    return m_supervisor_exit_.load(std::memory_order_acquire);
+  }
   StepInstance::TerminationStatus GetFinalTerminationStatus() const {
     return m_step_.final_termination_status;
   }
@@ -744,7 +762,10 @@ class TaskManager {
 
   std::future<CraneErrCode> ChangeStepTimeConstraintAsync(
       std::optional<int64_t> time_limit, std::optional<int64_t> deadline_time,
-      bool suspend_timer = false, std::string suspend_token = {});
+      grpc::ServerContext* context = nullptr);
+
+  std::future<CraneErrCode> SetStepSuspendedAsync(
+      bool suspended, grpc::ServerContext* context = nullptr);
 
   void TerminateStepAsync(TaskFinalizeCause cause);
 
@@ -753,8 +774,6 @@ class TaskManager {
   // Route daemon init failures (e.g. node Prolog failure or disabled container
   // support) through Completing + Failed, cleaning up any started Pod first.
   void FailDaemonInitAsync(uint32_t exit_code, std::string reason);
-
-  void CheckStatusAsync(crane::grpc::supervisor::CheckStatusReply* response);
 
   std::future<CraneErrCode> MigrateSshProcToCgroupAsync(pid_t pid);
 
@@ -785,12 +804,59 @@ class TaskManager {
     std::string reason;
   };
 
-  struct ChangeStepTimeConstraintQueueElem {
-    std::promise<CraneErrCode> ok_prom;
+  struct StepControlQueueElem {
+    enum class Kind : uint8_t {
+      kSuspend = 0,
+      kResume,
+      kChangeTimeConstraint,
+    };
+    Kind kind{Kind::kSuspend};
     std::optional<int64_t> time_limit{std::nullopt};
     std::optional<int64_t> deadline_time{std::nullopt};
-    bool suspend_timer{false};
-    std::string suspend_token;
+    std::optional<std::chrono::system_clock::time_point> rpc_deadline{
+        std::nullopt};
+    std::promise<CraneErrCode> ok_prom;
+  };
+
+  struct ControlRpcState {
+    std::mutex mtx;
+    bool closing_sync_rpcs{false};
+    std::deque<StepControlQueueElem> queue;
+    std::shared_ptr<uvw::async_handle> async_handle;
+    std::atomic_bool termination_requested{false};
+    std::optional<TaskFinalizeCause> first_graceful_cause;
+  };
+
+  struct WorkloadFreezeState {
+    bool suspended{false};
+    bool teardown_thaw_pending{false};
+
+    [[nodiscard]] bool IsSuspended() const noexcept { return suspended; }
+  };
+
+  struct TimeAccountingState {
+    absl::Duration active_elapsed{absl::ZeroDuration()};
+    std::optional<std::chrono::steady_clock::time_point> active_since;
+
+    void StartAt(std::chrono::steady_clock::time_point now) noexcept {
+      active_since = now;
+    }
+    void PauseAt(std::chrono::steady_clock::time_point now) noexcept {
+      active_elapsed = ActiveElapsedAt(now);
+      active_since.reset();
+    }
+    void Reset() noexcept {
+      active_elapsed = absl::ZeroDuration();
+      active_since.reset();
+    }
+    [[nodiscard]] absl::Duration ActiveElapsedAt(
+        std::chrono::steady_clock::time_point now) const noexcept {
+      if (!active_since.has_value()) return active_elapsed;
+      const absl::Duration delta = now >= *active_since
+                                       ? absl::FromChrono(now - *active_since)
+                                       : absl::ZeroDuration();
+      return active_elapsed + delta;
+    }
   };
   void EvShutdownSupervisorCb_();
 
@@ -811,13 +877,30 @@ class TaskManager {
   void EvCleanFinalizingTaskQueueCb_();
 
   // Handle step termination requests
-  void EvStepTimerCb_(bool is_deadline);
+  static CraneErrCode StepControlShutdownErrCode_(
+      StepControlQueueElem::Kind kind);
+  std::future<CraneErrCode> EnqueueStepControlOp_(StepControlQueueElem elem,
+                                                  grpc::ServerContext* context);
+  void EnqueueTimerExpiryTermination_(bool is_deadline);
+  void EvStepTimerCb_(bool is_deadline, bool poll_wall_clock);
   void EvCleanTerminateStepQueueCb_();
-  void EvCleanChangeStepTimeConstraintQueueCb_();
+  void EvCleanStepControlQueueCb_();
+  void HandleChangeStepTimeConstraint_(StepControlQueueElem& elem);
+  void HandleSuspendStep_(std::promise<CraneErrCode>& prom);
+  void HandleResumeStep_(std::promise<CraneErrCode>& prom);
+  std::optional<absl::Time> CurrentDeadlineTime_() const;
+  std::optional<absl::Duration> TimeLimitRemainingAt_(
+      std::chrono::steady_clock::time_point steady_now) const;
+  void RearmStepTimers_(std::chrono::steady_clock::time_point steady_now,
+                        absl::Time wall_now);
+  bool ApplySuspendToRunningStep_();
+  [[nodiscard]] bool HasPendingStepTermination_() const;
+  TaskFinalizeCause LatchGracefulTerminationCause_(TaskFinalizeCause candidate);
+  void ThawUserWorkloadForStepTeardown_();
+  void DrainSyncRpcQueuesOnShutdown_();
 
   void EvGrpcExecuteStepCb_();
   void EvGrpcQueryStepEnvCb_();
-  void EvGrpcCheckStatusCb_();
   void EvGrpcMigrateSshProcToCgroupCb_();
 
   void CompleteStepBeforeTaskStart_(
@@ -865,13 +948,6 @@ class TaskManager {
   std::shared_ptr<uvw::timer_handle> m_terminate_step_timer_handle_;
   ConcurrentQueue<StepTerminateQueueElem> m_step_terminate_queue_;
 
-  std::shared_ptr<uvw::async_handle>
-      m_change_step_time_constraint_async_handle_;
-  std::shared_ptr<uvw::timer_handle>
-      m_change_step_time_constraint_timer_handle_;
-  ConcurrentQueue<ChangeStepTimeConstraintQueueElem>
-      m_step_time_constraint_change_queue_;
-
   std::shared_ptr<uvw::async_handle> m_grpc_execute_step_async_handle_;
   ConcurrentQueue<ExecuteStepElem> m_grpc_execute_step_queue_;
 
@@ -879,14 +955,15 @@ class TaskManager {
   ConcurrentQueue<std::promise<CraneExpected<EnvMap>>>
       m_grpc_query_step_env_queue_;
 
-  std::shared_ptr<uvw::async_handle> m_grpc_check_status_async_handle_;
-  ConcurrentQueue<std::promise<std::pair<StepStatus, bool>>>
-      m_grpc_check_status_queue_;
-
   std::shared_ptr<uvw::async_handle>
       m_grpc_migrate_ssh_proc_to_cgroup_async_handle_;
   ConcurrentQueue<std::pair<pid_t, std::promise<CraneErrCode>>>
       m_grpc_migrate_ssh_proc_to_cgroup_queue_;
+
+  ControlRpcState m_control_;
+  WorkloadFreezeState m_freeze_;
+  TimeAccountingState m_time_;
+  bool m_execution_started_{false};
 
   std::atomic_bool m_supervisor_exit_;
   std::thread m_uvw_thread_;
@@ -897,7 +974,6 @@ class TaskManager {
   std::atomic_bool m_allow_daemon_shutdown_{false};
 
   StepInstance m_step_;
-  std::unordered_set<std::string> m_aborted_suspend_tokens_;
   std::unordered_map<TaskExecId, task_id_t> m_exec_id_task_id_map_;
 };
 

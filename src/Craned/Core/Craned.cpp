@@ -175,15 +175,17 @@ CraneErrCode RecoverCgForJobSteps(
       std::unreachable();
     }
 
+    const auto invalid_cg_path =
+        kSystemCgPathPrefix / kRootCgNamePrefix / cg_str;
     if (!cg_ptr) {
+      CgroupManager::ThawCgroupTreeBestEffort(invalid_cg_path);
       // FIXME: Clean incomplete cgroups!
       CRANE_ERROR("Failed to reopen cgroup of job #{}.",
                   std::get<kParsedJobIdIdx>(ids).value());
       return;
     }
 
-    cg_ptr->KillAllProcesses(SIGKILL);
-    cg_ptr->Destroy();
+    CgroupManager::KillAndDestroyCgroup(std::move(cg_ptr));
   };
 
   bool has_int_recovery = false;
@@ -1619,11 +1621,10 @@ void Recover(const crane::grpc::ConfigureCranedRequest& config_from_ctld) {
   for (const auto& [job_id, job_steps] : valid_steps) {
     const auto& proto_job_steps = config_from_ctld.job_steps().at(job_id);
     for (const auto& step_id : job_steps) {
-      auto& [pid, status, stub, terminating] =
+      auto& [pid, status, stub] =
           step_supv_map.at(std::make_pair(job_id, step_id));
       auto step_inst = std::make_unique<StepInstance>(
           proto_job_steps.steps().at(step_id), pid, status, stub);
-      step_inst->termination_started = terminating;
       step_map.emplace(std::make_pair(job_id, step_id), std::move(step_inst));
     }
   }
@@ -1631,8 +1632,12 @@ void Recover(const crane::grpc::ConfigureCranedRequest& config_from_ctld) {
   std::unordered_map<job_id_t, JobInD> job_map;
   job_map.reserve(valid_jobs.size());
   for (const auto& job_id : valid_jobs) {
-    job_map.emplace(job_id,
-                    JobInD{config_from_ctld.job_steps().at(job_id).job()});
+    const auto& proto_job_steps = config_from_ctld.job_steps().at(job_id);
+    JobInD job_in_d{proto_job_steps.job()};
+    const bool want_suspended =
+        proto_job_steps.has_job_suspended() && proto_job_steps.job_suspended();
+    job_in_d.suspended = want_suspended;
+    job_map.emplace(job_id, std::move(job_in_d));
   }
 
   /******************* Recover job cgroup info *******************/
@@ -1824,8 +1829,9 @@ void WaitForStopAndDoGvarFini() {
   g_server->Wait();
 
   g_craned_for_pam_server->Wait();
-  g_ctld_client_sm->Shutdown();
   g_job_mgr->Wait();
+  g_ctld_client_sm->WaitForConfigCleanups();
+  g_ctld_client_sm->Shutdown();
 
   // Let queued callbacks finish reporting step status before the final send.
   g_thread_pool->wait();

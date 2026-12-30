@@ -62,15 +62,37 @@ void StepInstance::CleanUp(bool async) {
 
   auto clean_step_cgroup = [job_id = job_id, step_id = step_id, cgroup,
                             step_cg_str = this->cg_str] {
-    CgroupManager::KillAndDestroyCgroup(
-        std::unique_ptr<CgroupInterface>{cgroup});
-
     // step_cg_str is e.g. "overflow/job_1/step_0/system"
-    // We want to remove the step_N directory (parent of system/user).
-    auto step_cg_path =
+    // Clean up any surviving sibling user cgroup before tearing down the step
+    // system cgroup and step_N directory so frozen orphaned children are always
+    // thawed and terminated cleanly without blocking the event loop on async
+    // cleanup.
+    const auto step_cg_path =
         (std::filesystem::path{Common::CgConstant::kSystemCgPathPrefix} /
          Common::CgConstant::kRootCgNamePrefix / step_cg_str)
             .parent_path();
+    const auto user_cg_path = step_cg_path / "user";
+    {
+      std::error_code user_ec;
+      if (std::filesystem::exists(
+              CgroupManager::FreezerCgroupPath(user_cg_path.string()),
+              user_ec) ||
+          std::filesystem::exists(user_cg_path, user_ec)) {
+        const auto user_cg_str =
+            (std::filesystem::path{step_cg_str}.parent_path() / "user")
+                .string();
+        auto user_cg_expt =
+            CgroupManager::CreateOrOpenCgroup(user_cg_str, true);
+        if (user_cg_expt.has_value() && user_cg_expt.value()) {
+          CgroupManager::KillAndDestroyCgroup(std::move(user_cg_expt.value()));
+        } else {
+          CgroupManager::ThawCgroupTreeBestEffort(user_cg_path);
+        }
+      }
+    }
+
+    CgroupManager::KillAndDestroyCgroup(
+        std::unique_ptr<CgroupInterface>{cgroup});
 
     std::error_code ec;
     if (std::filesystem::exists(step_cg_path, ec)) {
@@ -180,7 +202,8 @@ CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
   return CraneErrCode::SUCCESS;
 }
 
-CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
+CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
+                                           bool initially_suspended) {
   spawn_failure_kind = SpawnFailureKind::kNone;
   CRANE_TRACE_SCOPE_FROM_REMOTE(spawn_span, "step/supervisor_spawn",
                                 this->traceparent);
@@ -450,6 +473,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map) {
     init_req.set_enable_slurm_compatible_env(g_config.EnableSlurmCompatibleEnv);
     init_req.set_thread_pool_size(g_config.Supervisor.ThreadPoolSize);
     init_req.set_kill_wait_seconds(g_config.CranedConf.KillWaitSec);
+    init_req.set_initially_suspended(initially_suspended);
 
     init_req.set_tracing_enabled(g_config.Tracing.Enabled);
     init_req.set_trace_level(
@@ -687,7 +711,7 @@ void StepInstance::ExecuteStepAsync() {
         std::this_thread::sleep_for(1s);
         auto status = stub->CheckStatus();
         if (status.has_value()) {
-          auto step_status = std::get<3>(*status);
+          auto step_status = status->status;
           if (step_status == StepStatus::Running ||
               step_status == StepStatus::Completing ||
               IsFinishedStepStatus(step_status)) {

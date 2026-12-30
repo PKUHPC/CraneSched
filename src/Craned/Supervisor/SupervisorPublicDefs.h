@@ -125,6 +125,7 @@ struct Config {
   uint64_t SupervisorMaxLogFileNum;
   uint32_t ThreadPoolSize{kDefaultSupervisorThreadPoolSize};
   uint32_t KillWaitSec{30};
+  bool InitiallySuspended{false};
   CranedId CranedIdOfThisNode;
   uint32_t CpuAffinityMaskBytes{};
   std::unordered_map<CranedId, std::string> CranedIdToNodeHostname;

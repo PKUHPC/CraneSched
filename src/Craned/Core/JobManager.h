@@ -49,6 +49,10 @@ struct CompletingStepState {
 
 using StepToD = crane::grpc::StepToD;
 
+struct JobControlContext {
+  absl::Mutex op_mtx;
+};
+
 // Job allocation info, where allocation = job spec + execution info
 struct JobInD {
   JobInD() = default;
@@ -82,6 +86,8 @@ struct JobInD {
 
   bool is_prolog_run{false};
   bool suspended{false};
+  std::shared_ptr<JobControlContext> ctrl_ctx{
+      std::make_shared<JobControlContext>()};
 
   EnvMap GetJobEnvMap();
 };
@@ -132,10 +138,9 @@ class JobManager {
   CraneExpected<void> ChangeStepTimeConstraint(
       job_id_t job_id, step_id_t step_id,
       std::optional<int64_t> time_limit_seconds,
-      std::optional<int64_t> deadline_time);
+      std::optional<int64_t> deadline_time,
+      grpc::ServerContext* context = nullptr);
 
-  CraneExpected<void> ChangeAllStepsTimelimit(job_id_t job_id,
-                                              int64_t new_timelimit_sec);
   std::optional<JobInfoOfUid> QueryJobInfoOfUid(uid_t uid);
 
   bool MigrateProcToCgroupOfJob(pid_t pid, job_id_t job_id);
@@ -151,11 +156,13 @@ class JobManager {
 
   std::vector<step_id_t> GetAllocatedJobSteps(job_id_t job_id);
 
-  CraneErrCode PrepareStepTermination(job_id_t job_id, step_id_t step_id);
+  CraneErrCode SuspendJobByCgroup(job_id_t job_id,
+                                  grpc::ServerContext* context = nullptr);
 
-  CraneErrCode SuspendJobByCgroup(job_id_t job_id);
+  CraneErrCode ResumeJobByCgroup(job_id_t job_id,
+                                 grpc::ServerContext* context = nullptr);
 
-  CraneErrCode ResumeJobByCgroup(job_id_t job_id);
+  static CraneErrCode WaitStepCleanupFutures(StepCleanupFutureMap&& futures);
 
   std::shared_ptr<SupervisorStub> GetSupervisorStub(job_id_t job_id,
                                                     step_id_t step_id);
@@ -191,6 +198,9 @@ class JobManager {
   bool IsEnding() { return m_is_ending_now_; }
 
  private:
+  CraneErrCode SetJobSuspendedByCgroup_(job_id_t job_id, bool suspended,
+                                        grpc::ServerContext* context);
+
   template <class T>
   using ConcurrentQueue = moodycamel::ConcurrentQueue<T>;
   using JobMap = util::AtomicHashMap<absl::flat_hash_map, job_id_t, JobInD>;
@@ -320,6 +330,10 @@ class JobManager {
   using StepCleanupPromise = std::shared_ptr<std::promise<CraneErrCode>>;
   absl::flat_hash_map<StepKey, std::vector<StepCleanupPromise>>
       m_step_cleanup_waiters_ ABSL_GUARDED_BY(m_free_job_step_mtx_);
+  bool m_cleanup_waiters_closed_ ABSL_GUARDED_BY(m_free_job_step_mtx_){false};
+  size_t m_active_invalid_job_cleanups_ ABSL_GUARDED_BY(m_free_job_step_mtx_){
+      0};
+  void AbortPendingCleanupWaitersOnShutdown_();
 
   absl::Mutex m_unexpected_supervisor_exit_mtx_;
   absl::flat_hash_map<std::pair<job_id_t, step_id_t>,

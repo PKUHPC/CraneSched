@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <google/protobuf/util/delimited_message_util.h>
 #include <grp.h>
+#include <poll.h>
 #include <pty.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -139,13 +140,17 @@ bool UsesKillWait_(TaskFinalizeCause cause) {
   return cause == TaskFinalizeCause::CANCELLED_BY_USER ||
          cause == TaskFinalizeCause::TIMEOUT ||
          cause == TaskFinalizeCause::DEADLINE ||
-         cause == TaskFinalizeCause::MPI_FAILURE;
+         cause == TaskFinalizeCause::MPI_FAILURE ||
+         cause == TaskFinalizeCause::CFORED_DISCONNECTED;
 }
 
 StepInstance::TerminationStatus TerminationBeforeLaunch_(
     const StepInstance& step, TaskFinalizeCause cause) {
   if (cause == TaskFinalizeCause::MPI_FAILURE)
     return {ExitCode::EC_MPI_ERR, StepStatus::Failed, "MPI runtime failure"};
+  if (cause == TaskFinalizeCause::CFORED_DISCONNECTED)
+    return {ExitCode::EC_TERMINATED, StepStatus::Failed,
+            "Cfored connection failure"};
 
   // The MPI runtime is created only after Starting. Use the step spec here
   // so an unlaunched node cannot mask a running peer's process exit status.
@@ -602,6 +607,8 @@ void StepInstance::CleanUp() {
   }
 
   if (step_user_cg) {
+    step_user_cg->KillAllProcesses(SIGKILL);
+    CgroupManager::ThawCgroupTreeBestEffort(step_user_cg->CgroupPath());
     int cnt = 0;
 
     while (true) {
@@ -647,19 +654,15 @@ bool StepInstance::IsCalloc() const noexcept {
          interactive_type.value() == crane::grpc::Calloc;
 }
 
-bool StepInstance::IsPod() const noexcept {
-  return IsDaemon() && m_step_to_supv_.has_pod_meta();
-}
+bool StepInstance::IsPod() const noexcept { return is_pod; }
 
-bool StepInstance::IsContainer() const noexcept {
-  return m_step_to_supv_.has_container_meta();
-}
+bool StepInstance::IsContainer() const noexcept { return is_container; }
 
 bool StepInstance::IsDaemon() const noexcept {
-  return m_step_to_supv_.step_type() == crane::grpc::StepType::DAEMON;
+  return step_type == crane::grpc::StepType::DAEMON;
 }
 bool StepInstance::IsPrimary() const noexcept {
-  return m_step_to_supv_.step_type() == crane::grpc::StepType::PRIMARY;
+  return step_type == crane::grpc::StepType::PRIMARY;
 }
 
 EnvMap StepInstance::GetStepProcessEnv() const {
@@ -955,9 +958,12 @@ void StepInstance::CleanResidualProcesses() {
       AllTaskFinished() || !AllTaskMainProcessesExited())
     return;
 
-  if (step_user_cg && step_user_cg->KillSubtree()) {
-    m_residual_processes_cleaned_ = true;
-    return;
+  if (step_user_cg) {
+    CgroupManager::ThawCgroupTreeBestEffort(step_user_cg->CgroupPath());
+    if (step_user_cg->KillSubtree()) {
+      m_residual_processes_cleaned_ = true;
+      return;
+    }
   }
 
   bool success = true;
@@ -971,14 +977,35 @@ void StepInstance::CleanResidualProcesses() {
   m_residual_processes_cleaned_ = success;
 }
 
+namespace {
+constexpr bool IsPreSpawnFailureCause_(TaskFinalizeCause cause) noexcept {
+  switch (cause) {
+  case TaskFinalizeCause::STEP_PWD_LOOKUP_FAILED:
+  case TaskFinalizeCause::STEP_PREPARE_FAILED:
+  case TaskFinalizeCause::STEP_CGROUP_FAILED:
+  case TaskFinalizeCause::TASK_PREPARE_FAILED:
+  case TaskFinalizeCause::TASK_SPAWN_FAILED:
+  case TaskFinalizeCause::DAEMON_PROLOG_FAILED:
+    return true;
+  default:
+    return false;
+  }
+}
+}  // namespace
+
 TaskFinalizeCause StepInstance::RequestTermination(TaskFinalizeCause cause) {
   if (!m_termination_cause_) {
     CRANE_ASSERT(UsesKillWait_(cause));
     m_termination_cause_ = cause;
     if (mpi_runtime && cause != TaskFinalizeCause::MPI_FAILURE)
       mpi_runtime->BeginTermination();
-    for (const auto& [task_id, task] : m_task_map_)
+    for (const auto& [task_id, task] : m_task_map_) {
+      if (!task->GetExecId().has_value() &&
+          IsPreSpawnFailureCause_(task->GetFinalInfo()->cause)) {
+        continue;
+      }
       task->GetFinalInfo()->cause = cause;
+    }
   }
   return *m_termination_cause_;
 }
@@ -988,24 +1015,14 @@ bool StepInstance::BeginTermination(TaskFinalizeCause cause,
                                     std::chrono::steady_clock::time_point now) {
   if (HasStartedTermination()) return false;
   cause = RequestTermination(cause);
+  m_termination_intent_recorded_ = true;
   m_termination_started_ = true;
 
-  // SIGCONT does not thaw a freezer cgroup. Craned thaws suspended jobs before
-  // cancellation; the local time-limit/deadline path must do the same for any
-  // frozen task descendants before allowing their TERM handlers to run.
-  if (!g_config.JobCgStr.empty()) {
-    const auto job_cg_path =
-        (Common::CgConstant::kSystemCgPathPrefix /
-         Common::CgConstant::kRootCgNamePrefix / g_config.JobCgStr)
-            .string();
-    const bool root_ok = CgroupManager::ThawCgroupByPath(job_cg_path);
-    const bool children_ok = CgroupManager::ThawChildCgroupsByPath(job_cg_path);
-    if (!root_ok || !children_ok)
-      CRANE_WARN("[Step #{}.{}] Could not fully thaw job before termination.",
-                 job_id, step_id);
-  }
-
   for (const auto& [task_id, task] : m_task_map_) {
+    if (!task->GetExecId().has_value() &&
+        IsPreSpawnFailureCause_(task->GetFinalInfo()->cause)) {
+      continue;
+    }
     task->GetFinalInfo()->cause = cause;
     auto exec_id = task->GetExecId();
     if (!exec_id || !task->HasLiveProcesses()) continue;
@@ -1017,7 +1034,11 @@ bool StepInstance::BeginTermination(TaskFinalizeCause cause,
         m_termination_killed_tasks_.insert(task_id);
       continue;
     }
-    for (int signal : {SIGCONT, SIGTERM}) {
+    const int graceful_sig =
+        (cause == TaskFinalizeCause::CFORED_DISCONNECTED && IsInteractive())
+            ? SIGHUP
+            : SIGTERM;
+    for (int signal : {SIGCONT, graceful_sig}) {
       if (task->Kill(signal) != CraneErrCode::SUCCESS) {
         CRANE_WARN("[Task #{}] Failed to send termination signal {}.", task_id,
                    signal);
@@ -1032,6 +1053,36 @@ bool StepInstance::BeginTermination(TaskFinalizeCause cause,
                 job_id, step_id, KillWaitDuration_(kill_wait_seconds).count());
   }
   return true;
+}
+
+void StepInstance::RetrySignalsAfterDelayedThaw(
+    std::chrono::steady_clock::time_point now) {
+  const bool in_grace_window =
+      !m_termination_started_ ||
+      (m_kill_deadline_.has_value() && now < *m_kill_deadline_);
+  const int follow_up_sig =
+      (m_termination_cause_ == TaskFinalizeCause::CFORED_DISCONNECTED &&
+       IsInteractive())
+          ? SIGHUP
+          : SIGTERM;
+  for (const auto& [task_id, task] : m_task_map_) {
+    auto exec_id = task->GetExecId();
+    if (!exec_id || !task->HasLiveProcesses()) continue;
+    if (std::holds_alternative<std::string>(*exec_id)) continue;
+
+    if (in_grace_window) {
+      for (int signal : {SIGCONT, follow_up_sig}) {
+        (void)task->Kill(signal);
+      }
+    } else {
+      m_termination_killed_tasks_.erase(task_id);
+      if (task->Kill(SIGKILL) == CraneErrCode::SUCCESS) {
+        m_termination_killed_tasks_.insert(task_id);
+      } else if (!m_kill_deadline_.has_value()) {
+        m_kill_deadline_ = now;
+      }
+    }
+  }
 }
 
 void StepInstance::CheckTermination(std::chrono::steady_clock::time_point now) {
@@ -1171,9 +1222,11 @@ ProcInstance::~ProcInstance() {
   if (m_parent_step_inst_->IsCrun()) {
     auto* crun_meta = GetCrunMeta_();
 
-    // For crun non pty job, close out fd in CforedClient
-    // For crun pty job, close tty fd in CforedClient
-    if (crun_meta && !m_parent_step_inst_->pty) close(crun_meta->stdin_write);
+    // Non-PTY stdin_write ownership transfers to CforedClient on handoff;
+    // only close here if setup failed before handoff.
+    if (crun_meta && !m_parent_step_inst_->pty && crun_meta->stdin_write >= 0) {
+      close(std::exchange(crun_meta->stdin_write, -1));
+    }
   }
 }
 
@@ -1557,6 +1610,12 @@ CraneExpected<pid_t> ProcInstance::ForkCrunAndInitIOfd_() {
       for (int fd : opened_fd) {
         close(fd);
       }
+      meta->stdin_write = -1;
+      meta->stdout_write = -1;
+      meta->stderr_write = -1;
+      meta->stdin_read = -1;
+      meta->stdout_read = -1;
+      meta->stderr_read = -1;
     }
   }
 
@@ -1578,8 +1637,11 @@ bool ProcInstance::SetupCrunFwdAtParent_() {
 
   auto* parent_cfored_client = m_parent_step_inst_->GetCforedClient();
 
+  const int stdin_fd = m_parent_step_inst_->pty
+                           ? meta->stdin_write
+                           : std::exchange(meta->stdin_write, -1);
   auto ok = parent_cfored_client->InitFwdMetaAndUvStdoutFwdHandler(
-      task_id, meta->stdin_write, meta->stdout_read, meta->stderr_read,
+      task_id, stdin_fd, meta->stdout_read, meta->stderr_read,
       m_parent_step_inst_->pty);
   if (!ok) return false;
   CRANE_INFO("Task #{} fwd ready.", task_id);
@@ -3445,7 +3507,7 @@ CraneErrCode ProcInstance::Spawn() {
     if (m_mpi_launch_ && m_mpi_launch_->fd >= 0) {
       if (!util::os::CloseFdFromExcept(3, {m_mpi_launch_->fd})) {
         fmt::print(stderr,
-                   "Cannot preserve the PMI-2 channel during fd cleanup\n");
+                   "Cannot preserve internal channels during fd cleanup\n");
         _exit(EXIT_FAILURE);
       }
     } else {
@@ -3623,6 +3685,7 @@ std::optional<const TaskExitInfo> ProcInstance::HandleSigchld(pid_t pid,
 
 TaskManager::TaskManager()
     : m_supervisor_exit_(false), m_step_(g_config.StepSpec) {
+  m_freeze_.suspended = g_config.InitiallySuspended;
   m_uvw_loop_ = uvw::loop::create();
 
   m_shutdown_supervisor_handle_ = m_uvw_loop_->resource<uvw::async_handle>();
@@ -3693,22 +3756,6 @@ TaskManager::TaskManager()
       std::chrono::milliseconds(kStepRequestCheckIntervalMs * 3),
       std::chrono::milliseconds(kStepRequestCheckIntervalMs));
 
-  m_change_step_time_constraint_async_handle_ =
-      m_uvw_loop_->resource<uvw::async_handle>();
-  m_change_step_time_constraint_async_handle_->on<uvw::async_event>(
-      [this](const uvw::async_event&, uvw::async_handle&) {
-        EvCleanChangeStepTimeConstraintQueueCb_();
-      });
-  m_change_step_time_constraint_timer_handle_ =
-      m_uvw_loop_->resource<uvw::timer_handle>();
-  m_change_step_time_constraint_timer_handle_->on<uvw::timer_event>(
-      [this](const uvw::timer_event&, uvw::timer_handle&) {
-        m_change_step_time_constraint_async_handle_->send();
-      });
-  m_change_step_time_constraint_timer_handle_->start(
-      std::chrono::milliseconds(kStepRequestCheckIntervalMs * 3),
-      std::chrono::milliseconds(kStepRequestCheckIntervalMs));
-
   m_grpc_execute_step_async_handle_ =
       m_uvw_loop_->resource<uvw::async_handle>();
   m_grpc_execute_step_async_handle_->on<uvw::async_event>(
@@ -3723,18 +3770,17 @@ TaskManager::TaskManager()
         EvGrpcQueryStepEnvCb_();
       });
 
-  m_grpc_check_status_async_handle_ =
-      m_uvw_loop_->resource<uvw::async_handle>();
-  m_grpc_check_status_async_handle_->on<uvw::async_event>(
-      [this](const uvw::async_event&, uvw::async_handle&) {
-        EvGrpcCheckStatusCb_();
-      });
-
   m_grpc_migrate_ssh_proc_to_cgroup_async_handle_ =
       m_uvw_loop_->resource<uvw::async_handle>();
   m_grpc_migrate_ssh_proc_to_cgroup_async_handle_->on<uvw::async_event>(
       [this](const uvw::async_event&, uvw::async_handle&) {
         EvGrpcMigrateSshProcToCgroupCb_();
+      });
+
+  m_control_.async_handle = m_uvw_loop_->resource<uvw::async_handle>();
+  m_control_.async_handle->on<uvw::async_event>(
+      [this](const uvw::async_event&, uvw::async_handle&) {
+        EvCleanStepControlQueueCb_();
       });
 
   m_uvw_thread_ = std::thread([this]() {
@@ -3743,7 +3789,11 @@ TaskManager::TaskManager()
     idle_handle->on<uvw::idle_event>(
         [this](const uvw::idle_event&, uvw::idle_handle& h) {
           if (m_supervisor_exit_) {
-            h.parent().walk([](auto&& h) { h.close(); });
+            {
+              std::lock_guard<std::mutex> lk(m_control_.mtx);
+              m_control_.closing_sync_rpcs = true;
+              h.parent().walk([](auto&& h) { h.close(); });
+            }
             h.parent().stop();
             CRANE_TRACE("Stopping supervisor.");
           }
@@ -3753,10 +3803,7 @@ TaskManager::TaskManager()
       CRANE_ERROR("Failed to start the idle event in TaskManager loop.");
     }
     m_uvw_loop_->run();
-    ExecuteStepElem pending_exec;
-    while (m_grpc_execute_step_queue_.try_dequeue(pending_exec)) {
-      pending_exec.ok_prom.set_value(CraneErrCode::ERR_SHUTTING_DOWN);
-    }
+    DrainSyncRpcQueuesOnShutdown_();
   });
 }
 
@@ -3813,10 +3860,10 @@ void TaskManager::SupervisorFinishInit(StepStatus status) {
 
 bool TaskManager::ReceiveMpiEndpoints(
     const crane::grpc::mpi::ReceiveMpiEndpointsRequest& request) {
-  const auto& step = m_step_.GetStep();
-  if (request.job_id() != step.job_id() || request.step_id() != step.step_id())
+  if (request.job_id() != m_step_.job_id ||
+      request.step_id() != m_step_.step_id)
     return false;
-  const auto& protocol = step.interactive_meta().mpi();
+  const auto& protocol = m_step_.mpi_type;
   if (!((request.protocol() == crane::grpc::mpi::PROTOCOL_PMI &&
          protocol == kMpiTypePmi2) ||
         (request.protocol() == crane::grpc::mpi::PROTOCOL_PMIX &&
@@ -3838,6 +3885,8 @@ void TaskManager::Wait() {
 void TaskManager::ShutdownSupervisorAsync(crane::grpc::JobStatus new_status,
                                           uint32_t exit_code,
                                           std::string reason) {
+  std::lock_guard<std::mutex> lk(m_control_.mtx);
+  if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load()) return;
   CRANE_INFO("All tasks finished, exiting...");
   m_shutdown_status_queue_.enqueue(
       std::make_tuple(new_status, exit_code, std::move(reason)));
@@ -3881,6 +3930,9 @@ void TaskManager::ResolveFinishedTask_(task_id_t task_id, StepStatus new_status,
   }
 
   if (m_step_.mpi_runtime) m_step_.mpi_runtime->TaskExited(task_id);
+  if (m_step_.AllTaskFinished()) {
+    ThawUserWorkloadForStepTeardown_();
+  }
 
   // One-shot model: nothing to stop, just proceed to cleanup.
   CraneErrCode err;
@@ -3997,10 +4049,16 @@ std::future<CraneErrCode> TaskManager::ExecuteStepAsync() {
   std::promise<CraneErrCode> ok_promise;
   std::future ok_future = ok_promise.get_future();
 
-  auto elem = ExecuteStepElem{.ok_prom = std::move(ok_promise)};
-
-  m_grpc_execute_step_queue_.enqueue(std::move(elem));
-  m_grpc_execute_step_async_handle_->send();
+  {
+    std::lock_guard<std::mutex> lk(m_control_.mtx);
+    if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load()) {
+      ok_promise.set_value(CraneErrCode::ERR_SHUTTING_DOWN);
+      return ok_future;
+    }
+    auto elem = ExecuteStepElem{.ok_prom = std::move(ok_promise)};
+    m_grpc_execute_step_queue_.enqueue(std::move(elem));
+    m_grpc_execute_step_async_handle_->send();
+  }
   return ok_future;
 }
 
@@ -4125,56 +4183,110 @@ std::future<CraneErrCode> TaskManager::ExecutePodInDaemonStepAsync() {
   std::promise<CraneErrCode> ok_promise;
   std::future ok_future = ok_promise.get_future();
 
-  if (m_supervisor_exit_.load() || m_allow_daemon_shutdown_.load()) {
-    ok_promise.set_value(CraneErrCode::ERR_SHUTTING_DOWN);
-    return ok_future;
-  }
-
-  auto elem = ExecuteStepElem{.ok_prom = std::move(ok_promise)};
-  m_grpc_execute_step_queue_.enqueue(std::move(elem));
-  if (m_supervisor_exit_.load()) {
-    ExecuteStepElem pending_exec;
-    while (m_grpc_execute_step_queue_.try_dequeue(pending_exec)) {
-      pending_exec.ok_prom.set_value(CraneErrCode::ERR_SHUTTING_DOWN);
+  {
+    std::lock_guard<std::mutex> lk(m_control_.mtx);
+    if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load() ||
+        m_allow_daemon_shutdown_.load()) {
+      ok_promise.set_value(CraneErrCode::ERR_SHUTTING_DOWN);
+      return ok_future;
     }
-    return ok_future;
+    auto elem = ExecuteStepElem{.ok_prom = std::move(ok_promise)};
+    m_grpc_execute_step_queue_.enqueue(std::move(elem));
+    m_execute_daemon_pod_async_handle_->send();
   }
-  m_execute_daemon_pod_async_handle_->send();
-
   return ok_future;
 }
 
 std::future<CraneExpected<EnvMap>> TaskManager::QueryStepEnvAsync() {
   std::promise<CraneExpected<EnvMap>> env_promise;
   auto env_future = env_promise.get_future();
-  m_grpc_query_step_env_queue_.enqueue(std::move(env_promise));
-  m_grpc_query_step_env_async_handle_->send();
+  {
+    std::lock_guard<std::mutex> lk(m_control_.mtx);
+    if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load()) {
+      env_promise.set_value(std::unexpected(CraneErrCode::ERR_SHUTTING_DOWN));
+      return env_future;
+    }
+    m_grpc_query_step_env_queue_.enqueue(std::move(env_promise));
+    m_grpc_query_step_env_async_handle_->send();
+  }
   return env_future;
+}
+
+CraneErrCode TaskManager::StepControlShutdownErrCode_(
+    StepControlQueueElem::Kind kind) {
+  return kind == StepControlQueueElem::Kind::kSuspend
+             ? CraneErrCode::ERR_NON_EXISTENT
+             : CraneErrCode::SUCCESS;
+}
+
+std::future<CraneErrCode> TaskManager::EnqueueStepControlOp_(
+    StepControlQueueElem elem, grpc::ServerContext* context) {
+  auto ok_future = elem.ok_prom.get_future();
+  std::lock_guard<std::mutex> lk(m_control_.mtx);
+  if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load()) {
+    elem.ok_prom.set_value(StepControlShutdownErrCode_(elem.kind));
+    return ok_future;
+  }
+  if (context != nullptr && context->IsCancelled()) {
+    elem.ok_prom.set_value(CraneErrCode::ERR_RPC_FAILURE);
+    return ok_future;
+  }
+  if (context != nullptr) {
+    elem.rpc_deadline = context->deadline();
+  }
+  m_control_.queue.push_back(std::move(elem));
+  m_control_.async_handle->send();
+  return ok_future;
 }
 
 std::future<CraneErrCode> TaskManager::ChangeStepTimeConstraintAsync(
     std::optional<int64_t> time_limit, std::optional<int64_t> deadline_time,
-    bool suspend_timer, std::string suspend_token) {
-  std::promise<CraneErrCode> ok_promise;
-  auto ok_future = ok_promise.get_future();
+    grpc::ServerContext* context) {
+  return EnqueueStepControlOp_(
+      StepControlQueueElem{
+          .kind = StepControlQueueElem::Kind::kChangeTimeConstraint,
+          .time_limit = time_limit,
+          .deadline_time = deadline_time},
+      context);
+}
 
-  ChangeStepTimeConstraintQueueElem elem{
-      .ok_prom = std::move(ok_promise),
-      .time_limit = time_limit,
-      .deadline_time = deadline_time,
-      .suspend_timer = suspend_timer,
-      .suspend_token = std::move(suspend_token)};
-
-  m_step_time_constraint_change_queue_.enqueue(std::move(elem));
-  m_change_step_time_constraint_async_handle_->send();
-  return ok_future;
+std::future<CraneErrCode> TaskManager::SetStepSuspendedAsync(
+    bool suspended, grpc::ServerContext* context) {
+  return EnqueueStepControlOp_(
+      StepControlQueueElem{.kind = suspended
+                                       ? StepControlQueueElem::Kind::kSuspend
+                                       : StepControlQueueElem::Kind::kResume},
+      context);
 }
 
 void TaskManager::TerminateStepAsync(TaskFinalizeCause cause) {
+  std::lock_guard<std::mutex> lk(m_control_.mtx);
+  if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load()) return;
+  if (!m_step_.IsDaemon()) {
+    m_control_.termination_requested.store(true, std::memory_order_release);
+    if (UsesKillWait_(cause) && !m_control_.first_graceful_cause.has_value()) {
+      m_control_.first_graceful_cause = cause;
+    }
+  }
   m_step_terminate_queue_.enqueue(StepTerminateQueueElem{
       .cause = cause,
   });
   m_terminate_step_async_handle_->send();
+}
+
+bool TaskManager::HasPendingStepTermination_() const {
+  return (!m_step_.IsDaemon() &&
+          m_control_.termination_requested.load(std::memory_order_acquire)) ||
+         m_step_.HasTerminationIntent();
+}
+
+TaskFinalizeCause TaskManager::LatchGracefulTerminationCause_(
+    TaskFinalizeCause candidate) {
+  std::lock_guard<std::mutex> lk(m_control_.mtx);
+  if (!m_control_.first_graceful_cause.has_value()) {
+    m_control_.first_graceful_cause = candidate;
+  }
+  return *m_control_.first_graceful_cause;
 }
 
 void TaskManager::TerminatePodInDaemonStepAsync() {
@@ -4184,6 +4296,8 @@ void TaskManager::TerminatePodInDaemonStepAsync() {
     if (m_supervisor_exit_.load()) return;
     m_daemon_pod_terminate_requested_.store(true);
   }
+  std::lock_guard<std::mutex> sync_lk(m_control_.mtx);
+  if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load()) return;
   m_terminate_daemon_pod_async_handle_->send();
 }
 
@@ -4207,25 +4321,13 @@ void TaskManager::FailDaemonInitAsync(uint32_t exit_code, std::string reason) {
     }
   }
   if (is_pod) {
-    m_terminate_daemon_pod_async_handle_->send();
+    std::lock_guard<std::mutex> sync_lk(m_control_.mtx);
+    if (!m_control_.closing_sync_rpcs && !m_supervisor_exit_.load()) {
+      m_terminate_daemon_pod_async_handle_->send();
+    }
     return;
   }
   ShutdownSupervisorAsync(StepStatus::Failed, exit_code, std::move(reason));
-}
-
-void TaskManager::CheckStatusAsync(
-    crane::grpc::supervisor::CheckStatusReply* response) {
-  std::promise<std::pair<StepStatus, bool>> status_promise;
-  auto status_future = status_promise.get_future();
-  m_grpc_check_status_queue_.enqueue(std::move(status_promise));
-  m_grpc_check_status_async_handle_->send();
-  response->set_job_id(g_config.JobId);
-  response->set_step_id(g_config.StepId);
-  response->set_supervisor_pid(getpid());
-  const auto [status, terminating] = status_future.get();
-  response->set_status(status);
-  response->set_termination_started(terminating);
-  response->set_ok(true);
 }
 
 std::future<CraneErrCode> TaskManager::MigrateSshProcToCgroupAsync(pid_t pid) {
@@ -4233,10 +4335,16 @@ std::future<CraneErrCode> TaskManager::MigrateSshProcToCgroupAsync(pid_t pid) {
   std::promise<CraneErrCode> ok_promise;
   auto ok_future = ok_promise.get_future();
 
-  std::pair elem{pid, std::move(ok_promise)};
-
-  m_grpc_migrate_ssh_proc_to_cgroup_queue_.enqueue(std::move(elem));
-  m_grpc_migrate_ssh_proc_to_cgroup_async_handle_->send();
+  {
+    std::lock_guard<std::mutex> lk(m_control_.mtx);
+    if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load()) {
+      ok_promise.set_value(CraneErrCode::ERR_NON_EXISTENT);
+      return ok_future;
+    }
+    std::pair elem{pid, std::move(ok_promise)};
+    m_grpc_migrate_ssh_proc_to_cgroup_queue_.enqueue(std::move(elem));
+    m_grpc_migrate_ssh_proc_to_cgroup_async_handle_->send();
+  }
   return ok_future;
 }
 
@@ -4244,10 +4352,7 @@ void TaskManager::EvShutdownSupervisorCb_() {
   if (m_supervisor_exit_.load()) return;
 
   std::tuple<crane::grpc::JobStatus, uint32_t, std::string> final_status;
-  bool got_final_status = false;
-  do {
-    got_final_status = m_shutdown_status_queue_.try_dequeue(final_status);
-    if (!got_final_status) continue;
+  while (m_shutdown_status_queue_.try_dequeue(final_status)) {
     if (m_step_.IsDaemon() && !m_allow_daemon_shutdown_.load()) {
       CRANE_WARN("Daemon step not shutting down unless explicitly requested.");
       continue;
@@ -4271,12 +4376,15 @@ void TaskManager::EvShutdownSupervisorCb_() {
     }
 
     // Non-daemon step don't need to report the status change in shutting down.
+    DrainSyncRpcQueuesOnShutdown_();
     m_step_.CleanUp();
 
     g_craned_client->Shutdown();
-    if (g_server) g_server->Shutdown();
+    // Server shutdown runs on main() after TaskManager::Wait() returns so
+    // draining in-flight RPC threads can never block on the uvw loop thread.
     this->Shutdown();
-  } while (!got_final_status);
+    return;
+  }
 }
 
 void TaskManager::EvSigchldCb_() {
@@ -4393,18 +4501,59 @@ void TaskManager::EvCleanCriEventQueueCb_() {
   }
 }
 
-void TaskManager::EvStepTimerCb_(bool is_deadline) {
+void TaskManager::EnqueueTimerExpiryTermination_(bool is_deadline) {
+  const auto cause = LatchGracefulTerminationCause_(
+      is_deadline ? TaskFinalizeCause::DEADLINE : TaskFinalizeCause::TIMEOUT);
+  m_control_.termination_requested.store(true, std::memory_order_release);
+  m_step_.RequestTermination(cause);
+  m_step_.MarkTerminationIntent();
+  DelTerminationTimer_();
+  DelSignalTimers_();
+  m_step_terminate_queue_.enqueue(StepTerminateQueueElem{.cause = cause});
+  m_terminate_step_async_handle_->send();
+}
+
+void TaskManager::EvStepTimerCb_(bool is_deadline, bool poll_wall_clock) {
+  if (poll_wall_clock) {
+    const absl::Time now = absl::Now();
+    const auto deadline_time = CurrentDeadlineTime_();
+    if (!m_freeze_.IsSuspended()) {
+      const auto steady_now = std::chrono::steady_clock::now();
+      const auto tl_remaining = TimeLimitRemainingAt_(steady_now);
+      const absl::Time tl_end_wall = tl_remaining.has_value()
+                                         ? (now + *tl_remaining)
+                                         : absl::InfiniteFuture();
+      if (!tl_remaining.has_value() && !deadline_time.has_value()) {
+        DelTerminationTimer_();
+        return;
+      }
+      const StepTerminationPlan plan =
+          ComputeStepTerminationPlan(now, tl_end_wall, deadline_time);
+      if (!plan.expired) {
+        DelTerminationTimer_();
+        AddTerminationTimer_(plan.remaining, plan.is_deadline,
+                             deadline_time.has_value());
+        return;
+      }
+      is_deadline = plan.is_deadline;
+    } else {
+      if (!deadline_time.has_value()) {
+        DelTerminationTimer_();
+        return;
+      }
+      if (now < *deadline_time) {
+        RearmStepTimers_(std::chrono::steady_clock::now(), now);
+        return;
+      }
+      is_deadline = true;
+    }
+  }
+
   std::string log_reason =
       is_deadline ? "reached its deadline" : "exceeded its time limit";
   CRANE_TRACE("Step #{}.{} {}. Terminating it...", g_config.JobId,
               g_config.StepId, log_reason);
-  DelTerminationTimer_();
-  DelSignalTimers_();
-
-  m_step_terminate_queue_.enqueue(StepTerminateQueueElem{
-      .cause = is_deadline ? TaskFinalizeCause::DEADLINE
-                           : TaskFinalizeCause::TIMEOUT});
-  m_terminate_step_async_handle_->send();
+  EnqueueTimerExpiryTermination_(is_deadline);
 }
 
 void TaskManager::EvCleanFinalizingTaskQueueCb_() {
@@ -4725,6 +4874,12 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
       CRANE_DEBUG(
           "Terminating step at Starting state, completing without launching "
           "tasks...");
+      if (UsesKillWait_(elem.cause)) {
+        elem.cause = LatchGracefulTerminationCause_(elem.cause);
+      }
+      m_step_.MarkTerminationIntent();
+      m_freeze_.suspended = false;
+      m_time_.Reset();
       m_step_.GotNewStatus(StepStatus::Completing);
 
       auto& final_status = m_step_.final_termination_status;
@@ -4746,19 +4901,20 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
     CRANE_ASSERT(!m_step_.AllTaskFinished());
 
     if (m_step_.HasStartedTermination()) continue;
+    m_control_.termination_requested.store(true, std::memory_order_release);
+    m_step_.MarkTerminationIntent();
     const bool graceful = m_step_.IsTerminating() || UsesKillWait_(elem.cause);
+    if (graceful && UsesKillWait_(elem.cause)) {
+      elem.cause = LatchGracefulTerminationCause_(elem.cause);
+    }
+    ThawUserWorkloadForStepTeardown_();
+    const auto teardown_steady_now = std::chrono::steady_clock::now();
     if (graceful) {
       elem.cause = m_step_.RequestTermination(elem.cause);
-      // Register before starting the grace clock so Craned serializes it
-      // against suspend, including locally triggered time limits/deadlines.
-      if (g_craned_client->PrepareStepTermination() != CraneErrCode::SUCCESS) {
-        not_ready_elems.emplace_back(elem);
-        break;  // Bound registration to one attempt per event-loop turn.
-      }
       DelTerminationTimer_();
       DelSignalTimers_();
       m_step_.BeginTermination(elem.cause, g_config.KillWaitSec,
-                               std::chrono::steady_clock::now());
+                               teardown_steady_now);
     }
     const int sig = graceful || !m_step_.IsInteractive() ? SIGTERM : SIGHUP;
 
@@ -4767,6 +4923,10 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
 
     for (task_id_t task_id : m_step_.GetTaskIds()) {
       auto* task = m_step_.GetTaskInstance(task_id);
+      if (!task->GetExecId().has_value() &&
+          IsPreSpawnFailureCause_(task->GetFinalInfo()->cause)) {
+        continue;
+      }
       // Closing channels while cancelling or timing out a task can report an
       // MPI failure. Preserve the cause that initiated that shutdown.
       if (elem.cause == TaskFinalizeCause::MPI_FAILURE &&
@@ -4776,7 +4936,12 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
 
       if (auto exec_id = task->GetExecId(); exec_id.has_value()) {
         // BeginTermination owns graceful stop and retries for both task kinds.
-        if (!graceful) task->Kill(sig);
+        if (!graceful) {
+          if (std::holds_alternative<pid_t>(*exec_id)) {
+            (void)task->Kill(SIGCONT);
+          }
+          task->Kill(sig);
+        }
       } else if (m_step_.IsInteractive()) {
         // Interactive steps such as calloc may have no local process to kill.
         // Preserve external termination causes (timeout/deadline/cancel) and
@@ -4797,8 +4962,24 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
       std::make_move_iterator(not_ready_elems.begin()), not_ready_elems.size());
 
   // This callback is also driven by the existing periodic termination poll.
+  if (m_freeze_.teardown_thaw_pending) {
+    if (!m_step_.step_user_cg) {
+      m_freeze_.teardown_thaw_pending = false;
+    } else {
+      const auto cg_path = m_step_.step_user_cg->CgroupPath().string();
+      const bool root_ok = CgroupManager::ThawCgroupByPath(cg_path);
+      const bool children_ok = CgroupManager::ThawChildCgroupsByPath(cg_path);
+      std::error_code ec;
+      const auto freezer_path = CgroupManager::FreezerCgroupPath(cg_path);
+      const bool vanished = !std::filesystem::exists(freezer_path, ec) && !ec;
+      if ((root_ok && children_ok) || vanished) {
+        m_freeze_.teardown_thaw_pending = false;
+        m_step_.RetrySignalsAfterDelayedThaw(std::chrono::steady_clock::now());
+      }
+    }
+  }
   m_step_.CheckTermination(std::chrono::steady_clock::now());
-  if (m_step_.IsTerminating() && m_step_.AllTaskMainProcessesExited())
+  if (m_step_.HasTerminationIntent() && m_step_.AllTaskMainProcessesExited())
     m_task_finalizing_async_handle_->send();
 }
 
@@ -4824,7 +5005,8 @@ StepTerminationPlan ComputeStepTerminationPlan(
   // Round sub-millisecond remainders up so the timer never fires strictly
   // before target_end_time.
   int64_t remaining_ms = absl::ToInt64Milliseconds(remaining);
-  if (absl::Milliseconds(remaining_ms) < remaining) {
+  if (remaining_ms < std::numeric_limits<int64_t>::max() &&
+      absl::Milliseconds(remaining_ms) < remaining) {
     ++remaining_ms;
   }
   plan.remaining =
@@ -4841,112 +5023,356 @@ void TaskManager::AddSignalTimersForRemaining_(
     if (signal.signal_flag() != crane::grpc::Signal_SignalFlag_BATCH_ONLY &&
         m_step_.IsPrimary())
       continue;
-    const auto lead = std::chrono::seconds(signal.signal_time());
-    if (lead >= remaining) {
+    const int64_t lead_ms =
+        absl::ToInt64Milliseconds(absl::Seconds(signal.signal_time()));
+    if (lead_ms >= remaining.count()) {
       CRANE_TRACE(
           "signal {} time of {}s >= remaining {}ms, ignore this signal.",
           signal.signal_number(), signal.signal_time(), remaining.count());
       continue;
     }
-    AddSignalTimer_(remaining - lead, signal.signal_number());
+    AddSignalTimer_(std::chrono::milliseconds(remaining.count() - lead_ms),
+                    signal.signal_number());
     CRANE_INFO("Add a signal time of {}s for signal {}", signal.signal_time(),
                signal.signal_number());
   }
 }
 
-void TaskManager::EvCleanChangeStepTimeConstraintQueueCb_() {
+void TaskManager::HandleChangeStepTimeConstraint_(StepControlQueueElem& elem) {
   const absl::Time now = absl::Now();
+  const auto steady_now = std::chrono::steady_clock::now();
+  auto status = m_step_.GetStatus();
+  if (HasPendingStepTermination_() || status == StepStatus::Completing ||
+      IsFinishedStepStatus(status)) {
+    CRANE_DEBUG(
+        "Change time constraint for a finished or completing step, ignored.");
+    elem.ok_prom.set_value(CraneErrCode::SUCCESS);
+    return;
+  }
 
-  ChangeStepTimeConstraintQueueElem elem;
-  std::vector<ChangeStepTimeConstraintQueueElem> not_ready_elems;
-  while (m_step_time_constraint_change_queue_.try_dequeue(elem)) {
-    auto status = m_step_.GetStatus();
-    if (m_step_.IsTerminating() || status == StepStatus::Completing ||
-        IsFinishedStepStatus(status)) {
-      CRANE_DEBUG(
-          "Change time constraint for a finished or completing step, ignored.");
-      elem.ok_prom.set_value(CraneErrCode::SUCCESS);
+  const bool is_prelaunch =
+      !m_execution_started_ &&
+      (status == StepStatus::Configuring || status == StepStatus::Starting);
+  if (!is_prelaunch && status != StepStatus::Running) {
+    elem.ok_prom.set_value(CraneErrCode::SUCCESS);
+    return;
+  }
+
+  auto& step = m_step_.GetMutableStep();
+  if (elem.time_limit) {
+    step.mutable_time_limit()->set_seconds(elem.time_limit.value());
+  }
+
+  // Resolve omitted fields here, after earlier queued changes have been
+  // applied. The RPC thread cannot safely observe the event-loop-owned step.
+  std::optional<int64_t> effective_deadline_time = elem.deadline_time;
+  if (!effective_deadline_time && step.has_deadline_time())
+    effective_deadline_time = step.deadline_time().seconds();
+  if (effective_deadline_time &&
+      *effective_deadline_time == kJobMaxTimeStampSec) {
+    step.clear_deadline_time();
+  } else if (effective_deadline_time) {
+    step.mutable_deadline_time()->set_seconds(*effective_deadline_time);
+  }
+
+  if (!is_prelaunch) {
+    RearmStepTimers_(steady_now, now);
+  }
+  elem.ok_prom.set_value(CraneErrCode::SUCCESS);
+}
+
+std::optional<absl::Time> TaskManager::CurrentDeadlineTime_() const {
+  const auto& step = m_step_.GetStep();
+  if (step.has_deadline_time() &&
+      step.deadline_time().seconds() != kJobMaxTimeStampSec) {
+    return absl::FromUnixSeconds(step.deadline_time().seconds());
+  }
+  return std::nullopt;
+}
+
+std::optional<absl::Duration> TaskManager::TimeLimitRemainingAt_(
+    std::chrono::steady_clock::time_point steady_now) const {
+  const int64_t limit_sec = m_step_.GetStep().time_limit().seconds();
+  if (limit_sec >= kJobMaxTimeLimitSec) return std::nullopt;
+  return absl::Seconds(limit_sec) - m_time_.ActiveElapsedAt(steady_now);
+}
+
+void TaskManager::RearmStepTimers_(
+    std::chrono::steady_clock::time_point steady_now, absl::Time wall_now) {
+  DelTerminationTimer_();
+  DelSignalTimers_();
+  if (m_step_.IsDaemon() || m_step_.GetStatus() != StepStatus::Running ||
+      HasPendingStepTermination_()) {
+    return;
+  }
+
+  const auto deadline_time = CurrentDeadlineTime_();
+  const auto tl_remaining = m_freeze_.IsSuspended()
+                                ? std::nullopt
+                                : TimeLimitRemainingAt_(steady_now);
+  if (!tl_remaining.has_value() && !deadline_time.has_value()) {
+    return;
+  }
+
+  const absl::Time tl_end_wall = tl_remaining.has_value()
+                                     ? (wall_now + *tl_remaining)
+                                     : absl::InfiniteFuture();
+  const StepTerminationPlan plan =
+      ComputeStepTerminationPlan(wall_now, tl_end_wall, deadline_time);
+  if (plan.expired) {
+    EnqueueTimerExpiryTermination_(plan.is_deadline);
+    return;
+  }
+
+  AddTerminationTimer_(plan.remaining, plan.is_deadline,
+                       deadline_time.has_value());
+  if (!m_freeze_.IsSuspended()) {
+    AddSignalTimersForRemaining_(m_step_.GetStep(), plan.remaining);
+  }
+}
+
+void TaskManager::DrainSyncRpcQueuesOnShutdown_() {
+  std::deque<StepControlQueueElem> pending_ctrl;
+  {
+    std::lock_guard<std::mutex> lk(m_control_.mtx);
+    m_control_.closing_sync_rpcs = true;
+    pending_ctrl.swap(m_control_.queue);
+  }
+  for (auto& elem : pending_ctrl) {
+    elem.ok_prom.set_value(StepControlShutdownErrCode_(elem.kind));
+  }
+
+  std::promise<CraneExpected<EnvMap>> pending_env;
+  while (m_grpc_query_step_env_queue_.try_dequeue(pending_env)) {
+    pending_env.set_value(std::unexpected(CraneErrCode::ERR_SHUTTING_DOWN));
+  }
+
+  std::pair<pid_t, std::promise<CraneErrCode>> pending_ssh;
+  while (m_grpc_migrate_ssh_proc_to_cgroup_queue_.try_dequeue(pending_ssh)) {
+    pending_ssh.second.set_value(CraneErrCode::ERR_NON_EXISTENT);
+  }
+
+  ExecuteStepElem pending_exec;
+  while (m_grpc_execute_step_queue_.try_dequeue(pending_exec)) {
+    pending_exec.ok_prom.set_value(CraneErrCode::ERR_SHUTTING_DOWN);
+  }
+}
+
+void TaskManager::ThawUserWorkloadForStepTeardown_() {
+  const bool had_freeze_activity =
+      m_freeze_.IsSuspended() || m_freeze_.teardown_thaw_pending;
+  m_freeze_.suspended = false;
+  m_time_.Reset();
+  if (m_step_.step_user_cg) {
+    if (!had_freeze_activity && !CgroupManager::IsCgV2() &&
+        !CgroupManager::IsMounted(
+            Common::CgConstant::Controller::FREEZE_CONTROLLER)) {
+      m_freeze_.teardown_thaw_pending = false;
+      return;
+    }
+    const auto cg_path = m_step_.step_user_cg->CgroupPath().string();
+    const bool root_ok = CgroupManager::ThawCgroupByPath(cg_path);
+    const bool children_ok = CgroupManager::ThawChildCgroupsByPath(cg_path);
+    m_freeze_.teardown_thaw_pending = !(root_ok && children_ok);
+  } else {
+    m_freeze_.teardown_thaw_pending = false;
+  }
+}
+
+void TaskManager::EvCleanStepControlQueueCb_() {
+  std::deque<StepControlQueueElem> elems;
+  {
+    std::lock_guard<std::mutex> lk(m_control_.mtx);
+    elems.swap(m_control_.queue);
+  }
+  for (auto& elem : elems) {
+    if (elem.rpc_deadline.has_value() &&
+        std::chrono::system_clock::now() >= *elem.rpc_deadline) {
+      CRANE_WARN(
+          "[Step #{}.{}] Dropping timed-out step control operation (kind={}) "
+          "to preserve ordering with newer control updates.",
+          m_step_.job_id, m_step_.step_id, static_cast<int>(elem.kind));
+      elem.ok_prom.set_value(CraneErrCode::ERR_RPC_FAILURE);
       continue;
     }
-
-    if (status != StepStatus::Running) {
-      not_ready_elems.emplace_back(std::move(elem));
-      CRANE_DEBUG(
-          "Step is not ready to change time constraint will check next time.");
-      continue;
+    switch (elem.kind) {
+    case StepControlQueueElem::Kind::kSuspend:
+      HandleSuspendStep_(elem.ok_prom);
+      break;
+    case StepControlQueueElem::Kind::kResume:
+      HandleResumeStep_(elem.ok_prom);
+      break;
+    case StepControlQueueElem::Kind::kChangeTimeConstraint:
+      HandleChangeStepTimeConstraint_(elem);
+      break;
     }
+  }
+}
 
-    if (!elem.suspend_token.empty()) {
-      if (!elem.suspend_timer) {
-        m_aborted_suspend_tokens_.insert(elem.suspend_token);
-      } else if (m_aborted_suspend_tokens_.contains(elem.suspend_token)) {
-        elem.ok_prom.set_value(CraneErrCode::SUCCESS);
-        continue;
+void TaskManager::HandleSuspendStep_(std::promise<CraneErrCode>& prom) {
+  const auto status = m_step_.GetStatus();
+  if (HasPendingStepTermination_() || status == StepStatus::Completing ||
+      IsFinishedStepStatus(status) ||
+      (!m_step_.IsDaemon() && m_execution_started_ &&
+       m_step_.AllTaskFinished())) {
+    CRANE_DEBUG(
+        "[Step #{}.{}] Rejecting SuspendStep in status {} (terminating={}).",
+        m_step_.job_id, m_step_.step_id, status, HasPendingStepTermination_());
+    prom.set_value(CraneErrCode::ERR_INVALID_PARAM);
+    return;
+  }
+
+  if (m_step_.step_user_cg) {
+    const auto cg_path = m_step_.step_user_cg->CgroupPath().string();
+    if (!CgroupManager::FreezeCgroupByPath(cg_path)) {
+      CRANE_ERROR("[Step #{}.{}] Failed to freeze step user cgroup '{}'.",
+                  m_step_.job_id, m_step_.step_id, cg_path);
+      prom.set_value(CraneErrCode::ERR_CGROUP);
+      return;
+    }
+  }
+
+  if (!m_freeze_.IsSuspended()) {
+    // Re-sample clocks after FreezeCgroupByPath succeeds so freeze polling time
+    // is accounted accurately against pre-freeze execution.
+    const auto steady_now = std::chrono::steady_clock::now();
+    const absl::Time wall_now = absl::Now();
+    m_time_.PauseAt(steady_now);
+    m_freeze_.suspended = true;
+
+    if (!m_step_.IsDaemon() && status == StepStatus::Running &&
+        !HasPendingStepTermination_()) {
+      const auto tl_remaining = TimeLimitRemainingAt_(steady_now);
+      const absl::Time tl_end_wall = tl_remaining.has_value()
+                                         ? (wall_now + *tl_remaining)
+                                         : absl::InfiniteFuture();
+      const auto deadline_time = CurrentDeadlineTime_();
+      if (tl_end_wall != absl::InfiniteFuture() || deadline_time.has_value()) {
+        const StepTerminationPlan plan =
+            ComputeStepTerminationPlan(wall_now, tl_end_wall, deadline_time);
+        if (plan.expired) {
+          EnqueueTimerExpiryTermination_(plan.is_deadline);
+          CRANE_INFO(
+              "[Step #{}.{}] Time constraint expired before freeze completed; "
+              "initiating termination (is_deadline={}).",
+              m_step_.job_id, m_step_.step_id, plan.is_deadline);
+          prom.set_value(CraneErrCode::SUCCESS);
+          return;
+        }
       }
     }
 
-    if (elem.suspend_timer) {
-      // Suspend is reversible: retain the authoritative constraints so a
-      // failed freeze can rearm them without overwriting concurrent updates.
-      DelTerminationTimer_();
-      DelSignalTimers_();
-      elem.ok_prom.set_value(CraneErrCode::SUCCESS);
-      continue;
-    }
+    RearmStepTimers_(steady_now, wall_now);
+    CRANE_INFO("[Step #{}.{}] Suspended step workload and paused time limit.",
+               m_step_.job_id, m_step_.step_id);
+  }
+  prom.set_value(CraneErrCode::SUCCESS);
+}
 
-    auto& step = m_step_.GetMutableStep();
-    if (elem.time_limit)
-      step.mutable_time_limit()->set_seconds(elem.time_limit.value());
-
-    // Resolve omitted fields here, after earlier queued changes have been
-    // applied. The RPC thread cannot safely observe the event-loop-owned step.
-    std::optional<int64_t> effective_deadline_time = elem.deadline_time;
-    if (!effective_deadline_time && step.has_deadline_time())
-      effective_deadline_time = step.deadline_time().seconds();
-    if (effective_deadline_time &&
-        *effective_deadline_time == kJobMaxTimeStampSec) {
-      step.clear_deadline_time();
-      effective_deadline_time.reset();
-    } else if (effective_deadline_time) {
-      step.mutable_deadline_time()->set_seconds(*effective_deadline_time);
-    }
-
-    // Delete the old timer.
-    DelTerminationTimer_();
-    DelSignalTimers_();
-    CRANE_TRACE("Delete the old timer.");
-
-    // Use the controller's authoritative start_time + time_limit endpoint so
-    // live constraint updates enforce the exact bound validated against future
-    // reservations on cranectld.
-    const absl::Time start_time =
-        absl::FromUnixSeconds(step.start_time().seconds());
-    const absl::Duration new_time_limit =
-        absl::Seconds(step.time_limit().seconds());
-    const absl::Time time_limit_end_time = start_time + new_time_limit;
-    std::optional<absl::Time> deadline_time;
-    if (effective_deadline_time) {
-      deadline_time = absl::FromUnixSeconds(*effective_deadline_time);
-    }
-
-    const StepTerminationPlan plan =
-        ComputeStepTerminationPlan(now, time_limit_end_time, deadline_time);
-    if (plan.expired) {
-      StepTerminateQueueElem ev_step_terminate{
-          .cause = plan.is_deadline ? TaskFinalizeCause::DEADLINE
-                                    : TaskFinalizeCause::TIMEOUT};
-      m_step_terminate_queue_.enqueue(ev_step_terminate);
-      m_terminate_step_async_handle_->send();
-    } else {
-      AddTerminationTimer_(plan.remaining, plan.is_deadline);
-      AddSignalTimersForRemaining_(step, plan.remaining);
-    }
-
-    elem.ok_prom.set_value(CraneErrCode::SUCCESS);
+void TaskManager::HandleResumeStep_(std::promise<CraneErrCode>& prom) {
+  const auto status = m_step_.GetStatus();
+  if (status == StepStatus::Completing || IsFinishedStepStatus(status) ||
+      HasPendingStepTermination_()) {
+    prom.set_value(CraneErrCode::SUCCESS);
+    return;
   }
 
-  m_step_time_constraint_change_queue_.enqueue_bulk(
-      std::make_move_iterator(not_ready_elems.begin()), not_ready_elems.size());
+  const bool was_suspended = m_freeze_.IsSuspended();
+  const auto deadline_time = CurrentDeadlineTime_();
+  auto check_expiry = [&](std::chrono::steady_clock::time_point s_now,
+                          absl::Time w_now) -> std::optional<bool> {
+    if (m_step_.IsDaemon() || status != StepStatus::Running ||
+        HasPendingStepTermination_()) {
+      return std::nullopt;
+    }
+    const auto tl_rem = TimeLimitRemainingAt_(s_now);
+    const absl::Time tl_end_wall =
+        tl_rem.has_value() ? (w_now + *tl_rem) : absl::InfiniteFuture();
+    if (tl_end_wall == absl::InfiniteFuture() && !deadline_time.has_value()) {
+      return std::nullopt;
+    }
+    const StepTerminationPlan plan =
+        ComputeStepTerminationPlan(w_now, tl_end_wall, deadline_time);
+    return plan.expired ? std::optional<bool>(plan.is_deadline) : std::nullopt;
+  };
+
+  // Evaluate expiration BEFORE thawing so an already-expired deadline or time
+  // limit transitions straight into termination without running thawed tasks.
+  if (const auto expired_is_deadline =
+          check_expiry(std::chrono::steady_clock::now(), absl::Now());
+      expired_is_deadline.has_value()) {
+    m_freeze_.suspended = false;
+    m_time_.Reset();
+    EnqueueTimerExpiryTermination_(*expired_is_deadline);
+    prom.set_value(CraneErrCode::SUCCESS);
+    return;
+  }
+
+  bool thaw_ok = true;
+  if (m_step_.step_user_cg) {
+    const auto cg_path = m_step_.step_user_cg->CgroupPath().string();
+    // Clear descendant freeze state while the parent remains frozen so a
+    // partial descendant failure never wakes running tasks with paused timers.
+    const bool children_ok = CgroupManager::ThawChildCgroupsByPath(cg_path);
+    const bool root_ok =
+        children_ok && CgroupManager::ThawCgroupByPath(cg_path);
+    thaw_ok = root_ok;
+  }
+  const auto thaw_steady = std::chrono::steady_clock::now();
+  const absl::Time thaw_wall = absl::Now();
+  if (!thaw_ok && was_suspended) {
+    CRANE_ERROR("[Step #{}.{}] Failed to thaw step user cgroup '{}'.",
+                m_step_.job_id, m_step_.step_id,
+                m_step_.step_user_cg->CgroupPath().string());
+    prom.set_value(CraneErrCode::ERR_CGROUP);
+    return;
+  }
+
+  if (HasPendingStepTermination_()) {
+    prom.set_value(CraneErrCode::SUCCESS);
+    return;
+  }
+
+  if (const auto post_expired = check_expiry(thaw_steady, thaw_wall);
+      post_expired.has_value()) {
+    m_freeze_.suspended = false;
+    m_time_.Reset();
+    EnqueueTimerExpiryTermination_(*post_expired);
+    prom.set_value(CraneErrCode::SUCCESS);
+    return;
+  }
+
+  if (was_suspended) {
+    m_freeze_.suspended = false;
+    if (!m_step_.IsDaemon() && status == StepStatus::Running &&
+        m_execution_started_) {
+      m_time_.StartAt(thaw_steady);
+    }
+    CRANE_INFO("[Step #{}.{}] Resumed step workload.", m_step_.job_id,
+               m_step_.step_id);
+    RearmStepTimers_(thaw_steady, thaw_wall);
+  }
+  prom.set_value(thaw_ok ? CraneErrCode::SUCCESS : CraneErrCode::ERR_CGROUP);
+}
+
+bool TaskManager::ApplySuspendToRunningStep_() {
+  if (!m_freeze_.IsSuspended()) return true;
+
+  if (m_step_.step_user_cg) {
+    const auto cg_path = m_step_.step_user_cg->CgroupPath().string();
+    if (!CgroupManager::FreezeCgroupByPath(cg_path)) {
+      CRANE_ERROR(
+          "[Step #{}.{}] Failed to freeze step user cgroup '{}' during "
+          "suspended launch.",
+          m_step_.job_id, m_step_.step_id, cg_path);
+      return false;
+    }
+  }
+
+  RearmStepTimers_(std::chrono::steady_clock::now(), absl::Now());
+  CRANE_INFO("[Step #{}.{}] Launched step into frozen user cgroup.",
+             m_step_.job_id, m_step_.step_id);
+  return true;
 }
 
 void TaskManager::EvGrpcExecuteStepCb_() {
@@ -4956,14 +5382,17 @@ void TaskManager::EvGrpcExecuteStepCb_() {
   ExecuteStepElem elem;
   while (m_grpc_execute_step_queue_.try_dequeue(elem)) {
     auto step_status = m_step_.GetStatus();
-    if (step_status == StepStatus::Completing ||
+    if (HasPendingStepTermination_() || m_execution_started_ ||
+        step_status == StepStatus::Completing ||
         IsFinishedStepStatus(step_status)) {
       CRANE_DEBUG(
-          "[Step #{}.{}] ExecuteStep ignored because step status is {}.",
-          m_step_.job_id, m_step_.step_id, step_status);
+          "[Step #{}.{}] ExecuteStep ignored because step status is {} "
+          "(started={}).",
+          m_step_.job_id, m_step_.step_id, step_status, m_execution_started_);
       elem.ok_prom.set_value(CraneErrCode::SUCCESS);
       continue;
     }
+    m_execution_started_ = true;
 
     // ExecuteTaskAsync is only used for executable steps. Reaching here with an
     // empty task list is a fatal error.
@@ -4998,7 +5427,7 @@ void TaskManager::EvGrpcExecuteStepCb_() {
     exec_span.SetAttribute("task_count",
                            static_cast<int64_t>(m_step_.task_ids.size()));
     exec_span.SetAttribute("step_type",
-                           static_cast<int64_t>(m_step_.GetStep().step_type()));
+                           static_cast<int64_t>(m_step_.step_type));
     m_step_.ExecuteSpan() = std::move(exec_span);
 
     for (auto task_id : m_step_.task_ids) {
@@ -5058,43 +5487,68 @@ void TaskManager::EvGrpcExecuteStepCb_() {
       }
     }
 
-    // Add a timer to limit the execution time of a task.
-    // Initial launch keeps the full configured time_limit window from actual
-    // launch start so preparation latency does not shorten tight time-limit
-    // jobs. If an absolute deadline already expired during preparation, finish
-    // immediately without launching user tasks.
+    // Initialize pure active-elapsed accounting from actual launch start
+    // (including infinite TimeLimit steps so a later finite cchange subtracts
+    // elapsed active runtime). If an absolute deadline or zero time limit
+    // already expired during preparation, finish immediately without launching.
     const absl::Time now = absl::Now();
-    const auto& step = m_step_.GetStep();
-    const absl::Time time_limit_end_time =
-        now + absl::Seconds(step.time_limit().seconds());
-    std::optional<absl::Time> deadline_time;
-    if (step.has_deadline_time() &&
-        step.deadline_time().seconds() != kJobMaxTimeStampSec) {
-      deadline_time = absl::FromUnixSeconds(step.deadline_time().seconds());
-    }
-    const StepTerminationPlan plan =
-        ComputeStepTerminationPlan(now, time_limit_end_time, deadline_time);
-    if (plan.expired) {
-      const StepStatus final_status_val =
-          plan.is_deadline ? StepStatus::Deadline : StepStatus::ExceedTimeLimit;
-      const uint32_t exit_code = plan.is_deadline
-                                     ? ExitCode::EC_REACHED_DEADLINE
-                                     : ExitCode::EC_EXCEED_TIME_LIMIT;
-      std::string reason = plan.is_deadline
-                               ? "Step deadline expired before launch"
-                               : "Step time limit expired before launch";
-      CRANE_INFO("[Step #{}.{}] {} before task launch; skipping execution.",
-                 m_step_.job_id, m_step_.step_id, reason);
-      CompleteStepBeforeTaskStart_(exit_code, std::move(reason),
-                                   final_status_val);
-      elem.ok_prom.set_value(CraneErrCode::SUCCESS);
-      continue;
+    const auto steady_now = std::chrono::steady_clock::now();
+    const std::optional<absl::Time> deadline_time = CurrentDeadlineTime_();
+    m_time_.Reset();
+    if (!m_freeze_.IsSuspended()) {
+      m_time_.StartAt(steady_now);
     }
 
-    const std::string log_timer = plan.is_deadline ? "deadline" : "time_limit";
-    AddTerminationTimer_(plan.remaining, plan.is_deadline);
-    CRANE_TRACE("Add a {} timer of {} ms", log_timer, plan.remaining.count());
-    AddSignalTimersForRemaining_(step, plan.remaining);
+    const auto tl_remaining = m_freeze_.IsSuspended()
+                                  ? std::nullopt
+                                  : TimeLimitRemainingAt_(steady_now);
+    if (tl_remaining.has_value() || deadline_time.has_value()) {
+      const absl::Time tl_end_wall = tl_remaining.has_value()
+                                         ? (now + *tl_remaining)
+                                         : absl::InfiniteFuture();
+      const StepTerminationPlan plan =
+          ComputeStepTerminationPlan(now, tl_end_wall, deadline_time);
+      if (plan.expired) {
+        const auto cause = LatchGracefulTerminationCause_(
+            plan.is_deadline ? TaskFinalizeCause::DEADLINE
+                             : TaskFinalizeCause::TIMEOUT);
+        m_control_.termination_requested.store(true, std::memory_order_release);
+        m_step_.RequestTermination(cause);
+        m_step_.MarkTerminationIntent();
+        m_freeze_.suspended = false;
+        m_time_.Reset();
+
+        StepStatus final_status_val = StepStatus::ExceedTimeLimit;
+        uint32_t exit_code = ExitCode::EC_EXCEED_TIME_LIMIT;
+        std::string reason = "Step time limit expired before launch";
+        if (cause == TaskFinalizeCause::DEADLINE) {
+          final_status_val = StepStatus::Deadline;
+          exit_code = ExitCode::EC_REACHED_DEADLINE;
+          reason = "Step deadline expired before launch";
+        } else if (cause == TaskFinalizeCause::CANCELLED_BY_USER) {
+          final_status_val = StepStatus::Cancelled;
+          exit_code = ExitCode::EC_TERMINATED;
+          reason = "Step cancelled before launch";
+        } else if (cause == TaskFinalizeCause::MPI_FAILURE) {
+          final_status_val = StepStatus::Failed;
+          exit_code = ExitCode::EC_MPI_ERR;
+          reason = "MPI runtime failure";
+        } else if (cause == TaskFinalizeCause::CFORED_DISCONNECTED) {
+          final_status_val = StepStatus::Failed;
+          exit_code = ExitCode::EC_TERMINATED;
+          reason = "Cfored connection failure";
+        }
+        CRANE_INFO("[Step #{}.{}] {} before task launch; skipping execution.",
+                   m_step_.job_id, m_step_.step_id, reason);
+        CompleteStepBeforeTaskStart_(exit_code, std::move(reason),
+                                     final_status_val);
+        elem.ok_prom.set_value(CraneErrCode::SUCCESS);
+        continue;
+      }
+      if (!m_freeze_.IsSuspended()) {
+        RearmStepTimers_(steady_now, now);
+      }
+    }
 
     // TODO: We dont need to exec task for a calloc job
     // Calloc tasks have no scripts to run. Just return.
@@ -5104,6 +5558,9 @@ void TaskManager::EvGrpcExecuteStepCb_() {
       // get short-circuited by the "no running task" fast path before the
       // interactive no-process finalization logic can run.
       m_exec_id_task_id_map_[0] = 0;
+      if (m_freeze_.IsSuspended()) {
+        ApplySuspendToRunningStep_();
+      }
       elem.ok_prom.set_value(CraneErrCode::SUCCESS);
       continue;
     }
@@ -5146,6 +5603,7 @@ void TaskManager::EvGrpcExecuteStepCb_() {
                              static_cast<int64_t>(m_step_.task_ids.size()));
 
     CraneErrCode err = CraneErrCode::SUCCESS;
+    size_t healthy_launched_tasks = 0;
     for (auto task_id : m_step_.task_ids) {
       auto* task = m_step_.GetTaskInstance(task_id);
       // TODO: Maybe we can launch tasks in parallel
@@ -5154,6 +5612,9 @@ void TaskManager::EvGrpcExecuteStepCb_() {
         CRANE_WARN("[task #{}] Failed to launch process.", task_id);
         err = task_err;
       } else {
+        if (task->GetFinalInfo()->cause == TaskFinalizeCause::NORMAL) {
+          ++healthy_launched_tasks;
+        }
         auto exec_id = task->GetExecId().value();
         CRANE_INFO("[task #{}] Launched exection, id: {}.", task_id,
                    std::visit([](auto&& arg) { return std::format("{}", arg); },
@@ -5164,6 +5625,32 @@ void TaskManager::EvGrpcExecuteStepCb_() {
     launch_span.End();
 
     if (m_step_.IsCrun()) m_step_.StartCforedClient();
+
+    if (m_freeze_.IsSuspended() && healthy_launched_tasks > 0) {
+      if (!ApplySuspendToRunningStep_()) {
+        m_freeze_.suspended = false;
+        m_time_.Reset();
+        for (auto task_id : m_step_.task_ids) {
+          auto* task = m_step_.GetTaskInstance(task_id);
+          if (task == nullptr) continue;
+          if (task->GetFinalInfo()->cause == TaskFinalizeCause::NORMAL) {
+            task->GetFinalInfo()->cause = TaskFinalizeCause::STEP_CGROUP_FAILED;
+            task->GetFinalInfo()->reason =
+                "Failed to freeze step user cgroup during suspended launch";
+          }
+          if (task->GetExecId().has_value()) {
+            (void)task->Kill(SIGKILL);
+          }
+        }
+        if (m_step_.step_user_cg) {
+          m_step_.step_user_cg->KillAllProcesses(SIGKILL);
+          CgroupManager::ThawCgroupTreeBestEffort(
+              m_step_.step_user_cg->CgroupPath());
+        }
+        elem.ok_prom.set_value(CraneErrCode::ERR_CGROUP);
+        continue;
+      }
+    }
 
     elem.ok_prom.set_value(err);
   }
@@ -5176,13 +5663,6 @@ void TaskManager::EvGrpcQueryStepEnvCb_() {
   }
 }
 
-void TaskManager::EvGrpcCheckStatusCb_() {
-  std::promise<std::pair<StepStatus, bool>> elem;
-  while (m_grpc_check_status_queue_.try_dequeue(elem)) {
-    elem.set_value({m_step_.GetStatus(), m_step_.IsTerminating()});
-  }
-}
-
 void TaskManager::EvGrpcMigrateSshProcToCgroupCb_() {
   std::pair<pid_t, std::promise<CraneErrCode>> elem;
   while (m_grpc_migrate_ssh_proc_to_cgroup_queue_.try_dequeue(elem)) {
@@ -5190,6 +5670,20 @@ void TaskManager::EvGrpcMigrateSshProcToCgroupCb_() {
     auto& prom = elem.second;
     if (!m_step_.IsDaemon()) {
       CRANE_ERROR("Trying to move pid {} to no daemon step", pid);
+      prom.set_value(CraneErrCode::ERR_INVALID_PARAM);
+      continue;
+    }
+    if (pid <= 0 || pid == ::getpid()) {
+      CRANE_WARN("Rejecting invalid SSH pid {} migration into daemon step.",
+                 pid);
+      prom.set_value(CraneErrCode::ERR_INVALID_PARAM);
+      continue;
+    }
+    if (m_freeze_.IsSuspended()) {
+      CRANE_INFO(
+          "[Step #{}.{}] Rejecting SSH pid {} migration while job is "
+          "suspended.",
+          m_step_.job_id, m_step_.step_id, pid);
       prom.set_value(CraneErrCode::ERR_INVALID_PARAM);
       continue;
     }

@@ -47,9 +47,6 @@ grpc::Status SupervisorServiceImpl::QueryEnvMap(
     for (auto& [key, value] : env_expt.value()) {
       (*grep_env)[key] = value;
     }
-  } else {
-    // For now, the action never fail
-    std::unreachable();
   }
   return Status::OK;
 }
@@ -58,7 +55,15 @@ grpc::Status SupervisorServiceImpl::CheckStatus(
     grpc::ServerContext* context,
     const crane::grpc::supervisor::CheckStatusRequest* request,
     crane::grpc::supervisor::CheckStatusReply* response) {
-  g_task_mgr->CheckStatusAsync(response);
+  response->set_job_id(g_config.JobId);
+  response->set_step_id(g_config.StepId);
+  response->set_supervisor_pid(getpid());
+  if (g_task_mgr->IsExiting()) {
+    response->set_ok(false);
+    return Status::OK;
+  }
+  response->set_status(g_task_mgr->GetStepStatus());
+  response->set_ok(true);
   return Status::OK;
 }
 
@@ -75,14 +80,21 @@ grpc::Status SupervisorServiceImpl::ChangeStepTimeConstraint(
           ? std::optional<int64_t>(request->deadline_time())
           : std::nullopt;
 
-  auto ok = g_task_mgr->ChangeStepTimeConstraintAsync(
-      time_limit_seconds, deadline_time, request->suspend_timer(),
-      request->suspend_token());
-  ok.wait();
-  if (ok.get() != CraneErrCode::SUCCESS) {
-    response->set_ok(false);
-  } else {
-    response->set_ok(true);
+  auto ok = g_task_mgr->ChangeStepTimeConstraintAsync(time_limit_seconds,
+                                                      deadline_time, context);
+  response->set_ok(ok.get() == CraneErrCode::SUCCESS);
+  return Status::OK;
+}
+
+grpc::Status SupervisorServiceImpl::SetStepSuspended(
+    grpc::ServerContext* context,
+    const crane::grpc::supervisor::SetStepSuspendedRequest* request,
+    crane::grpc::supervisor::SetStepSuspendedReply* response) {
+  auto fut = g_task_mgr->SetStepSuspendedAsync(request->suspended(), context);
+  auto code = fut.get();
+  response->set_code(code);
+  if (code != CraneErrCode::SUCCESS) {
+    response->set_reason(CraneErrStr(code));
   }
   return Status::OK;
 }

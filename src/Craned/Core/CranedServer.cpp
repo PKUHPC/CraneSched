@@ -444,7 +444,8 @@ grpc::Status CranedServiceImpl::ChangeJobTimeConstraint(
           : std::nullopt;
 
   auto err = g_job_mgr->ChangeStepTimeConstraint(
-      request->job_id(), kPrimaryStepId, time_limit_seconds, deadline_time);
+      request->job_id(), kPrimaryStepId, time_limit_seconds, deadline_time,
+      context);
   if (!err) {
     CRANE_ERROR("[Step #{}.{}] Failed to change job time constraint",
                 request->job_id(), kPrimaryStepId);
@@ -465,14 +466,16 @@ grpc::Status CranedServiceImpl::SuspendJobs(
   }
 
   bool all_ok = true;
+  CraneErrCode first_err = CraneErrCode::SUCCESS;
   std::vector<std::string> failure_reasons;
   for (auto job_id : request->job_id_list()) {
-    auto err = g_job_mgr->SuspendJobByCgroup(job_id);
+    auto err = g_job_mgr->SuspendJobByCgroup(job_id, context);
     if (err != CraneErrCode::SUCCESS) {
       std::string reason = fmt::format("[Job #{}] Failed to suspend: {}",
                                        job_id, CraneErrStr(err));
       CRANE_ERROR("{}", reason);
       failure_reasons.push_back(reason);
+      if (first_err == CraneErrCode::SUCCESS) first_err = err;
       all_ok = false;
     }
   }
@@ -480,6 +483,7 @@ grpc::Status CranedServiceImpl::SuspendJobs(
   response->set_ok(all_ok);
   if (!all_ok) {
     response->set_reason(absl::StrJoin(failure_reasons, "; "));
+    response->set_code(first_err);
   }
   return Status::OK;
 }
@@ -494,14 +498,16 @@ grpc::Status CranedServiceImpl::ResumeJobs(
   }
 
   bool all_ok = true;
+  CraneErrCode first_err = CraneErrCode::SUCCESS;
   std::vector<std::string> failure_reasons;
   for (auto job_id : request->job_id_list()) {
-    auto err = g_job_mgr->ResumeJobByCgroup(job_id);
+    auto err = g_job_mgr->ResumeJobByCgroup(job_id, context);
     if (err != CraneErrCode::SUCCESS) {
       std::string reason = fmt::format("[Job #{}] Failed to resume: {}", job_id,
                                        CraneErrStr(err));
       CRANE_ERROR("{}", reason);
       failure_reasons.push_back(reason);
+      if (first_err == CraneErrCode::SUCCESS) first_err = err;
       all_ok = false;
     }
   }
@@ -509,6 +515,7 @@ grpc::Status CranedServiceImpl::ResumeJobs(
   response->set_ok(all_ok);
   if (!all_ok) {
     response->set_reason(absl::StrJoin(failure_reasons, "; "));
+    response->set_code(first_err);
   }
   return Status::OK;
 }
@@ -668,17 +675,6 @@ grpc::Status CranedServiceImpl::ExecInContainerStep(
   response->set_ok(true);
   response->set_url(url_expt.value());
 
-  return Status::OK;
-}
-
-grpc::Status CranedServiceImpl::PrepareStepTermination(
-    grpc::ServerContext *context,
-    const crane::grpc::PrepareStepTerminationRequest *request,
-    crane::grpc::PrepareStepTerminationReply *response) {
-  if (!g_server->ReadyFor(RequestSource::SUPERVISOR))
-    return Status{grpc::StatusCode::UNAVAILABLE, "CranedServer is not ready"};
-  response->set_code(
-      g_job_mgr->PrepareStepTermination(request->job_id(), request->step_id()));
   return Status::OK;
 }
 
