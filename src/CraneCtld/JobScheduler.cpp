@@ -5935,8 +5935,10 @@ CraneExpectedRich<void> JobScheduler::UpdateResv(
   if (auto result = PersistResvUpdate_(updated); !result) return result;
 
   {
-    auto meta = g_meta_container->GetResvMetaPtr(name);
-    CRANE_ASSERT(meta && meta->creation_order == updated.creation_order);
+    // Keep NodeSelect's view of all reservation windows and nodes consistent.
+    auto reservations = g_meta_container->GetResvMetaMapExclusivePtr();
+    auto meta = reservations->at(name).GetExclusivePtr();
+    CRANE_ASSERT(meta->creation_order == updated.creation_order);
     meta->start_time = updated.start_time;
     meta->end_time = updated.end_time;
     meta->flex = updated.flex;
