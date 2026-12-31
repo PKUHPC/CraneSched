@@ -1722,6 +1722,70 @@ TEST_F(
   EXPECT_TRUE(Step().HasStartedTermination());
 }
 
+TEST_F(SuspendTimerTest, ExplicitTerminationSupersedesStartedCforedDisconnect) {
+  struct SignalRecord {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<int> sigs;
+  } rec;
+  class StubbornCrunTask final : public ResidualTask {
+   public:
+    StubbornCrunTask(StepInstance* step, SignalRecord* r)
+        : ResidualTask(step, 0), r_(r) {}
+    CraneErrCode Kill(int sig) override {
+      {
+        std::lock_guard<std::mutex> lk(r_->mu);
+        r_->sigs.push_back(sig);
+      }
+      r_->cv.notify_all();
+      return CraneErrCode::SUCCESS;
+    }
+
+   private:
+    SignalRecord* r_;
+  };
+
+  absl::Cleanup stop_mgr = [&] { ShutdownAndResetManager(); };
+  ShutdownAndResetManager();
+  g_config.StepSpec.set_type(crane::grpc::Interactive);
+  g_config.StepSpec.set_step_type(crane::grpc::COMMON);
+  g_config.StepSpec.mutable_interactive_meta()->set_interactive_type(
+      crane::grpc::Crun);
+  g_config.StepSpec.mutable_time_limit()->set_seconds(300);
+  g_config.StepSpec.clear_deadline_time();
+
+  manager_ = std::make_unique<TaskManager>();
+  auto task = std::make_unique<StubbornCrunTask>(&Step(), &rec);
+  auto* task_ptr = task.get();
+  Step().AddTaskInstance(0, std::move(task));
+  Step().GotNewStatus(StepStatus::Starting);
+  Step().GotNewStatus(StepStatus::Running);
+
+  manager_->TerminateStepAsync(TaskFinalizeCause::CFORED_DISCONNECTED);
+  {
+    std::unique_lock<std::mutex> lk(rec.mu);
+    ASSERT_TRUE(rec.cv.wait_for(lk, 2s, [&] { return rec.sigs.size() >= 2U; }));
+    EXPECT_EQ(rec.sigs, (std::vector<int>{SIGCONT, SIGHUP}));
+  }
+  EXPECT_TRUE(Step().HasStartedTermination());
+  EXPECT_TRUE(Step().IsWaitingForTermination());
+  EXPECT_EQ(task_ptr->GetFinalInfo()->cause,
+            TaskFinalizeCause::CFORED_DISCONNECTED);
+  task_ptr->GetFinalInfo()->reason =
+      std::string(kCforedConnectionFailureReason);
+
+  manager_->TerminateStepAsync(TaskFinalizeCause::CANCELLED_BY_USER);
+  {
+    std::unique_lock<std::mutex> lk(rec.mu);
+    ASSERT_TRUE(rec.cv.wait_for(lk, 2s, [&] { return rec.sigs.size() >= 4U; }));
+    EXPECT_EQ(rec.sigs, (std::vector<int>{SIGCONT, SIGHUP, SIGCONT, SIGTERM}));
+  }
+  EXPECT_EQ(task_ptr->GetFinalInfo()->cause,
+            TaskFinalizeCause::CANCELLED_BY_USER);
+  EXPECT_FALSE(task_ptr->GetFinalInfo()->reason.has_value());
+  EXPECT_TRUE(Step().IsWaitingForTermination());
+}
+
 TEST_F(SuspendTimerTest,
        AddingRunningDeadlinePreservesTimeLimitAndFiresOnTime) {
   const auto dir = CreateTempDir("crane-timer-cause");
@@ -2227,6 +2291,28 @@ TEST(StepTermination, ExplicitTerminationOverridesCforedDisconnect) {
         step.BeginTermination(TaskFinalizeCause::CANCELLED_BY_USER, 30, start));
     EXPECT_EQ(proc.GetFinalInfo()->cause, TaskFinalizeCause::CANCELLED_BY_USER);
     EXPECT_FALSE(proc.GetFinalInfo()->reason.has_value());
+  }
+
+  {
+    StepInstance step(spec);
+    auto task = std::make_unique<ResidualTask>(&step, 0);
+    auto& proc = *task;
+    step.AddTaskInstance(0, std::move(task));
+
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(step.BeginTermination(TaskFinalizeCause::CFORED_DISCONNECTED,
+                                      30, start));
+    EXPECT_EQ(proc.GetFinalInfo()->cause,
+              TaskFinalizeCause::CFORED_DISCONNECTED);
+    proc.GetFinalInfo()->reason = std::string(kCforedConnectionFailureReason);
+
+    EXPECT_TRUE(step.CanSupersedeTerminationWith(TaskFinalizeCause::TIMEOUT));
+    EXPECT_EQ(step.RequestTermination(TaskFinalizeCause::TIMEOUT),
+              TaskFinalizeCause::TIMEOUT);
+    EXPECT_EQ(proc.GetFinalInfo()->cause, TaskFinalizeCause::TIMEOUT);
+    EXPECT_FALSE(proc.GetFinalInfo()->reason.has_value());
+    EXPECT_FALSE(
+        step.CanSupersedeTerminationWith(TaskFinalizeCause::CANCELLED_BY_USER));
   }
 
   // RecordTaskResult: explicit controller termination overrides prior

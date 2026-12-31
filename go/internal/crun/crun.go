@@ -134,6 +134,7 @@ type StateMachineOfCrun struct {
 	stopWriteCb             context.CancelFunc
 	inputWg                 sync.WaitGroup
 	writerWg                sync.WaitGroup
+	outputForwardingStarted bool
 	chanInputFromLocal      chan []byte
 	chanOutputFromRemote    chan []byte
 	chanErrOutputFromRemote chan []byte
@@ -1001,12 +1002,18 @@ func (m *StateMachineOfCrun) StateWaitAck() {
 
 	switch cforedReply.Type {
 	case protos.StreamCrunReply_TASK_IO_FORWARD:
+		if !m.outputForwardingStarted {
+			return
+		}
 		select {
 		case m.chanOutputFromRemote <- cforedReply.GetPayloadTaskIoForwardReply().Msg:
 		case <-m.stopWriteCtx.Done():
 		}
 		return // Still in WaitAck state
 	case protos.StreamCrunReply_TASK_ERR_OUTPUT_FORWARD:
+		if !m.outputForwardingStarted {
+			return
+		}
 		select {
 		case m.chanErrOutputFromRemote <- cforedReply.GetPayloadTaskIoErrOutputForwardReply().Msg:
 		case <-m.stopWriteCtx.Done():
@@ -1668,6 +1675,10 @@ func (m *StateMachineOfCrun) classifyOutputTarget(flag string) resolvedOutputTar
 }
 
 func (m *StateMachineOfCrun) startOutputForwarding() {
+	if m.outputForwardingStarted {
+		return
+	}
+	m.outputForwardingStarted = true
 	startWriter := func(f func()) {
 		m.writerWg.Add(1)
 		go func() {
@@ -1763,7 +1774,7 @@ func (m *StateMachineOfCrun) RunCommand(runCommandArgs RunCommandArgs) int {
 	}
 
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigCh)
 
 	cmd := exec.CommandContext(ctx, runCommandArgs.Program, runCommandArgs.Args...)

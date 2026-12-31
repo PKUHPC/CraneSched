@@ -276,8 +276,10 @@ class StepInstance {
     return m_termination_intent_recorded_ || m_termination_cause_.has_value();
   }
   bool HasStartedTermination() const { return m_termination_started_; }
+  bool CanSupersedeTerminationWith(TaskFinalizeCause cause) const;
   bool BeginTermination(TaskFinalizeCause cause, uint32_t kill_wait_seconds,
                         std::chrono::steady_clock::time_point now);
+  void SendSupersedingTerminationSignals();
   void CheckTermination(std::chrono::steady_clock::time_point now);
   void RetrySignalsAfterDelayedThaw(std::chrono::steady_clock::time_point now);
   bool IsTerminating() const { return m_termination_cause_.has_value(); }

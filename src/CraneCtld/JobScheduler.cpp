@@ -4414,7 +4414,7 @@ CraneErrCode JobScheduler::TerminateRunningStepNoLock_(
                                     .step_id = step->StepId(),
                                     .craned_id = craned_id,
                                     .terminate_source = terminate_source});
-      m_cancel_job_async_handle_->send();
+      if (m_cancel_job_async_handle_) m_cancel_job_async_handle_->send();
     }
   }
 
@@ -5977,12 +5977,20 @@ void JobScheduler::CleanCancelJobQueueCb_() {
       // ask them to exit
       if (!meta.has_been_cancelled_on_front_end) {
         meta.has_been_cancelled_on_front_end = true;
-        if (meta.cb_step_cancel) {
-          g_thread_pool->detach_task([cb = meta.cb_step_cancel,
+        if (meta.cb_step_cancel || meta.cb_step_completed) {
+          g_thread_pool->detach_task([cancel_cb = meta.cb_step_cancel,
+                                      complete_cb = meta.cb_step_completed,
+                                      cfored = meta.cfored_name,
                                       job_id = step->job_id,
                                       step_id = step->StepId()] {
-            cb({job_id, step_id, crane::grpc::Cancelled,
-                ExitCode::EC_TERMINATED});
+            if (cancel_cb) {
+              cancel_cb({job_id, step_id, crane::grpc::Cancelled,
+                         ExitCode::EC_TERMINATED});
+            }
+            if (complete_cb) {
+              complete_cb({job_id, step_id, false, cfored,
+                           crane::grpc::Cancelled, ExitCode::EC_TERMINATED});
+            }
           });
         }
       } else if (meta.cb_step_completed) {

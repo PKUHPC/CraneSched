@@ -1306,3 +1306,102 @@ func TestCrunWaitAckIgnoresConcurrentStepCancelRequest(t *testing.T) {
 		t.Fatalf("state after completion ack = %v err=%v, want End/ErrorSuccess", m.state, m.err)
 	}
 }
+
+func TestCrunWaitAckDiscardsOutputWhenForwardingNotStarted(t *testing.T) {
+	const chunks = 25 // exceeds chanOutputFromRemote / chanErrOutputFromRemote buffer (20)
+	replyCh := make(chan ReplyReceiveItem, chunks*2+1)
+	m := &StateMachineOfCrun{
+		state:               WaitAck,
+		cforedReplyReceiver: &CforedReplyReceiver{replyChannel: replyCh},
+	}
+	m.initIOForwarding()
+	defer func() {
+		m.stopReadCb()
+		m.stopWriteCb()
+	}()
+
+	for i := 0; i < chunks; i++ {
+		replyCh <- ReplyReceiveItem{
+			reply: &protos.StreamCrunReply{
+				Type: protos.StreamCrunReply_TASK_IO_FORWARD,
+				Payload: &protos.StreamCrunReply_PayloadTaskIoForwardReply{
+					PayloadTaskIoForwardReply: &protos.StreamCrunReply_TaskIOForwardReply{
+						Msg: []byte("stdout-chunk\n"),
+					},
+				},
+			},
+		}
+		replyCh <- ReplyReceiveItem{
+			reply: &protos.StreamCrunReply{
+				Type: protos.StreamCrunReply_TASK_ERR_OUTPUT_FORWARD,
+				Payload: &protos.StreamCrunReply_PayloadTaskIoErrOutputForwardReply{
+					PayloadTaskIoErrOutputForwardReply: &protos.StreamCrunReply_TaskIOErrOutputForwardReply{
+						Msg: []byte("stderr-chunk\n"),
+					},
+				},
+			},
+		}
+	}
+	cancelled := protos.JobStatus_Cancelled
+	replyCh <- ReplyReceiveItem{
+		reply: &protos.StreamCrunReply{
+			Type: protos.StreamCrunReply_STEP_COMPLETION_ACK_REPLY,
+			Payload: &protos.StreamCrunReply_PayloadStepCompletionAckReply{
+				PayloadStepCompletionAckReply: &protos.StreamCrunReply_StepCompletionAckReply{
+					Ok:     true,
+					Status: &cancelled,
+				},
+			},
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for m.state == WaitAck {
+			m.StateWaitAck()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("StateWaitAck deadlocked on unread output chunks when output forwarding was never started")
+	}
+	if m.state != End || m.err != util.ErrorSuccess {
+		t.Fatalf("final state = %v err = %v, want End/ErrorSuccess", m.state, m.err)
+	}
+}
+
+func TestCrunRunCommandHandlesSIGHUP(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "started")
+	m := &StateMachineOfCrun{}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- m.RunCommand(RunCommandArgs{
+			Program: "/bin/sh",
+			Args:    []string{"-c", `touch "$1"; exec sleep 30`, "_", marker},
+		})
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for RunCommand child to start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatalf("failed to send SIGHUP: %v", err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunCommand did not return promptly after SIGHUP")
+	}
+}

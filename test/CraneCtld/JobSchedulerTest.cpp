@@ -6647,6 +6647,15 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
     g_job_scheduler->m_node_to_jobs_map_[craned_id].insert(job_id);
   }
 
+  static void CancelRunningJob(JobInCtld* job,
+                               crane::grpc::TerminateSource terminate_source) {
+    g_job_scheduler->CancelRunningJobNoLock_(job, terminate_source);
+  }
+
+  static void DrainCancelJobQueue() {
+    g_job_scheduler->CleanCancelJobQueueCb_();
+  }
+
   struct ScopedSingleNodeConfig {
     decltype(g_config.Nodes) saved_nodes;
     decltype(g_config.NodeOrder) saved_node_order;
@@ -7359,5 +7368,79 @@ TEST_F(RunningDeadlineUpdateTest,
   ASSERT_EQ(r3.size(), 1U);
   EXPECT_EQ(r3[0].code(), CraneErrCode::ERR_INVALID_PARAM);
   EXPECT_EQ(fake_craned_.ResumeRequests().size(), 2U);
+}
+
+TEST_F(RunningDeadlineUpdateTest,
+       CancelRunningJobNotifiesCancelAndCompletionForPendingInteractiveChild) {
+  ScopedSingleNodeConfig single_node(/*freezer_supported=*/true);
+  g_db_client = TakeSharedTestMongodbClient();
+  absl::Cleanup restore_db = [] {
+    ReturnSharedTestMongodbClient(std::move(g_db_client));
+  };
+
+  const absl::Time start =
+      absl::FromUnixSeconds(absl::ToUnixSeconds(absl::Now()) - 5);
+  JobInCtld* job = InstallAllocatedJobOnN1(start, 60);
+  const job_id_t job_id = job->JobId();
+
+  auto primary = std::make_unique<CommonStepInCtld>();
+  primary->InitPrimaryStepFromJob(*job);
+  primary->SetStepId(kPrimaryStepId);
+  primary->SetStatus(crane::grpc::Running);
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({primary.get()}));
+  job->SetPrimaryStep(std::move(primary));
+
+  std::mutex cb_mu;
+  std::condition_variable cb_cv;
+  std::vector<std::string> events;
+  bool got_send_ack = true;
+  std::optional<crane::grpc::JobStatus> completed_status;
+  uint32_t completed_exit_code = 0;
+
+  auto child = std::make_unique<CommonStepInCtld>();
+  child->job_id = job_id;
+  child->job = job;
+  child->SetStepId(2);
+  child->SetStepType(crane::grpc::StepType::COMMON);
+  child->type = crane::grpc::Interactive;
+  child->SetStatus(crane::grpc::Pending);
+  ASSERT_TRUE(g_embedded_db_client->AppendSteps({child.get()}));
+  StepInteractiveMeta ia_meta;
+  ia_meta.cfored_name = "cfored-test";
+  ia_meta.has_been_cancelled_on_front_end = false;
+  ia_meta.cb_step_cancel = [&](const StepInteractiveMeta::StepCancelArgs& arg) {
+    std::lock_guard<std::mutex> lk(cb_mu);
+    EXPECT_EQ(arg.job_id, job_id);
+    EXPECT_EQ(arg.step_id, 2U);
+    events.emplace_back("cancel");
+    cb_cv.notify_all();
+  };
+  ia_meta.cb_step_completed =
+      [&](const StepInteractiveMeta::StepCompeteArgs& arg) {
+        std::lock_guard<std::mutex> lk(cb_mu);
+        EXPECT_EQ(arg.job_id, job_id);
+        EXPECT_EQ(arg.step_id, 2U);
+        EXPECT_EQ(arg.cfored_name, "cfored-test");
+        got_send_ack = arg.send_completion_ack;
+        completed_status = arg.final_status;
+        completed_exit_code = arg.final_exit_code;
+        events.emplace_back("completed");
+        cb_cv.notify_all();
+      };
+  child->ia_meta = std::move(ia_meta);
+  job->AddStep(std::move(child));
+
+  CancelRunningJob(job, crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+  DrainCancelJobQueue();
+
+  {
+    std::unique_lock<std::mutex> lk(cb_mu);
+    ASSERT_TRUE(cb_cv.wait_for(lk, std::chrono::seconds(2),
+                               [&] { return events.size() == 2U; }));
+  }
+  EXPECT_EQ(events, (std::vector<std::string>{"cancel", "completed"}));
+  EXPECT_FALSE(got_send_ack);
+  EXPECT_EQ(completed_status, crane::grpc::Cancelled);
+  EXPECT_EQ(completed_exit_code, ExitCode::EC_TERMINATED);
 }
 }  // namespace Ctld

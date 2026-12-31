@@ -2376,6 +2376,19 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
     absl::MutexLock lk(&m_free_job_step_mtx_);
     return m_completing_step_retry_map_.contains(StepKey{job_id, step_id});
   };
+  auto is_step_resolved = [this, &is_in_completing_map](job_id_t job_id,
+                                                        step_id_t step_id) {
+    if (is_in_completing_map(job_id, step_id)) return true;
+    auto map_ptr = m_job_map_.GetMapExclusivePtr();
+    if (!map_ptr->contains(job_id)) return true;
+    auto job_instance = map_ptr->at(job_id).RawPtr();
+    absl::MutexLock lk(job_instance->step_map_mtx.get());
+    auto it = job_instance->step_map.find(step_id);
+    return it == job_instance->step_map.end() ||
+           it->second->pending_terminal_status.has_value() ||
+           it->second->status == StepStatus::Completing ||
+           IsFinishedStepStatus(it->second->status);
+  };
 
   while (m_step_terminate_queue_.try_dequeue(elem)) {
     CRANE_TRACE(
@@ -2387,30 +2400,7 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
     // failure: check whether an in-flight Completing status has arrived without
     // re-invoking the blocking 5s TerminateStep RPC.
     if (elem.status_wait_deadline.has_value()) {
-      if (is_in_completing_map(elem.job_id, elem.step_id)) {
-        CRANE_DEBUG(
-            "[Step #{}.{}] Deferred status wait found step already completing.",
-            elem.job_id, elem.step_id);
-        continue;
-      }
-      bool already_resolved = false;
-      {
-        auto map_ptr = m_job_map_.GetMapExclusivePtr();
-        if (!map_ptr->contains(elem.job_id)) {
-          already_resolved = true;
-        } else {
-          auto job_instance = map_ptr->at(elem.job_id).RawPtr();
-          absl::MutexLock lk(job_instance->step_map_mtx.get());
-          auto it = job_instance->step_map.find(elem.step_id);
-          if (it == job_instance->step_map.end() ||
-              it->second->pending_terminal_status.has_value() ||
-              it->second->status == StepStatus::Completing ||
-              IsFinishedStepStatus(it->second->status)) {
-            already_resolved = true;
-          }
-        }
-      }
-      if (already_resolved) {
+      if (is_step_resolved(elem.job_id, elem.step_id)) {
         CRANE_DEBUG(
             "[Step #{}.{}] Deferred status wait observed supervisor completion "
             "or cleanup; preserving reported result.",
@@ -2550,25 +2540,7 @@ void JobManager::EvCleanTerminateStepQueueCb_() {
       const auto deadline =
           std::chrono::steady_clock::now() + kTerminateStatusWaitGrace;
       for (auto& failed : failed_rpc_steps) {
-        if (is_in_completing_map(failed.job_id, failed.step_id)) continue;
-        bool resolved = false;
-        {
-          auto map_ptr = m_job_map_.GetMapExclusivePtr();
-          if (!map_ptr->contains(failed.job_id)) {
-            resolved = true;
-          } else {
-            auto job_instance = map_ptr->at(failed.job_id).RawPtr();
-            absl::MutexLock lk(job_instance->step_map_mtx.get());
-            auto it = job_instance->step_map.find(failed.step_id);
-            if (it == job_instance->step_map.end() ||
-                it->second->pending_terminal_status.has_value() ||
-                it->second->status == StepStatus::Completing ||
-                IsFinishedStepStatus(it->second->status)) {
-              resolved = true;
-            }
-          }
-        }
-        if (resolved) {
+        if (is_step_resolved(failed.job_id, failed.step_id)) {
           CRANE_DEBUG(
               "[Step #{}.{}] Supervisor status arrived during TerminateStep "
               "RPC; preserving reported result.",

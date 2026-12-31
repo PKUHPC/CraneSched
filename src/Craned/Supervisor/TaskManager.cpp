@@ -150,13 +150,21 @@ bool IsExplicitTermination_(TaskFinalizeCause cause) {
          cause == TaskFinalizeCause::DEADLINE;
 }
 
+void ApplyTaskTerminationCause_(TaskFinalInfo* fi, TaskFinalizeCause cause) {
+  if (fi->cause == TaskFinalizeCause::CFORED_DISCONNECTED &&
+      IsExplicitTermination_(cause)) {
+    fi->reason.reset();
+  }
+  fi->cause = cause;
+}
+
 StepInstance::TerminationStatus TerminationBeforeLaunch_(
     const StepInstance& step, TaskFinalizeCause cause) {
   if (cause == TaskFinalizeCause::MPI_FAILURE)
     return {ExitCode::EC_MPI_ERR, StepStatus::Failed, "MPI runtime failure"};
   if (cause == TaskFinalizeCause::CFORED_DISCONNECTED)
     return {ExitCode::EC_TERMINATED, StepStatus::Failed,
-            "Cfored connection failure"};
+            std::string(kCforedConnectionFailureReason)};
 
   // The MPI runtime is created only after Starting. Use the step spec here
   // so an unlaunched node cannot mask a running peer's process exit status.
@@ -1011,11 +1019,18 @@ constexpr bool IsPreSpawnFailureCause_(TaskFinalizeCause cause) noexcept {
 }
 }  // namespace
 
+bool StepInstance::CanSupersedeTerminationWith(TaskFinalizeCause cause) const {
+  return m_termination_cause_ == TaskFinalizeCause::CFORED_DISCONNECTED &&
+         IsExplicitTermination_(cause);
+}
+
 TaskFinalizeCause StepInstance::RequestTermination(TaskFinalizeCause cause) {
-  if (!m_termination_cause_) {
+  const bool first_termination = !m_termination_cause_.has_value();
+  if (first_termination || CanSupersedeTerminationWith(cause)) {
     CRANE_ASSERT(UsesKillWait_(cause));
     m_termination_cause_ = cause;
-    if (mpi_runtime && cause != TaskFinalizeCause::MPI_FAILURE)
+    if (first_termination && mpi_runtime &&
+        cause != TaskFinalizeCause::MPI_FAILURE)
       mpi_runtime->BeginTermination();
     for (const auto& [task_id, task] : m_task_map_) {
       auto* fi = task->GetFinalInfo();
@@ -1023,11 +1038,7 @@ TaskFinalizeCause StepInstance::RequestTermination(TaskFinalizeCause cause) {
           IsPreSpawnFailureCause_(fi->cause)) {
         continue;
       }
-      if (fi->cause == TaskFinalizeCause::CFORED_DISCONNECTED &&
-          IsExplicitTermination_(cause)) {
-        fi->reason.reset();
-      }
-      fi->cause = cause;
+      ApplyTaskTerminationCause_(fi, cause);
     }
   }
   return *m_termination_cause_;
@@ -1046,11 +1057,7 @@ bool StepInstance::BeginTermination(TaskFinalizeCause cause,
     if (!task->GetExecId().has_value() && IsPreSpawnFailureCause_(fi->cause)) {
       continue;
     }
-    if (fi->cause == TaskFinalizeCause::CFORED_DISCONNECTED &&
-        IsExplicitTermination_(cause)) {
-      fi->reason.reset();
-    }
-    fi->cause = cause;
+    ApplyTaskTerminationCause_(fi, cause);
     auto exec_id = task->GetExecId();
     if (!exec_id || !task->HasLiveProcesses()) continue;
     // CRI owns its graceful stop. While the task remains live, failures are
@@ -1080,6 +1087,20 @@ bool StepInstance::BeginTermination(TaskFinalizeCause cause,
                 job_id, step_id, KillWaitDuration_(kill_wait_seconds).count());
   }
   return true;
+}
+
+void StepInstance::SendSupersedingTerminationSignals() {
+  for (const auto& [task_id, task] : m_task_map_) {
+    auto exec_id = task->GetExecId();
+    if (!exec_id || !task->HasLiveProcesses()) continue;
+    if (std::holds_alternative<std::string>(*exec_id)) continue;
+    for (int signal : {SIGCONT, SIGTERM}) {
+      if (task->Kill(signal) != CraneErrCode::SUCCESS) {
+        CRANE_WARN("[Task #{}] Failed to send superseding signal {}.", task_id,
+                   signal);
+      }
+    }
+  }
 }
 
 void StepInstance::RetrySignalsAfterDelayedThaw(
@@ -4313,7 +4334,10 @@ void TaskManager::TerminateStepAsync(TaskFinalizeCause cause) {
   if (m_control_.closing_sync_rpcs || m_supervisor_exit_.load()) return;
   if (!m_step_.IsDaemon()) {
     m_control_.termination_requested.store(true, std::memory_order_release);
-    if (UsesKillWait_(cause) && !m_control_.first_graceful_cause.has_value()) {
+    if (UsesKillWait_(cause) && (!m_control_.first_graceful_cause.has_value() ||
+                                 (*m_control_.first_graceful_cause ==
+                                      TaskFinalizeCause::CFORED_DISCONNECTED &&
+                                  IsExplicitTermination_(cause)))) {
       m_control_.first_graceful_cause = cause;
     }
   }
@@ -4332,7 +4356,10 @@ bool TaskManager::HasPendingStepTermination_() const {
 TaskFinalizeCause TaskManager::LatchGracefulTerminationCause_(
     TaskFinalizeCause candidate) {
   std::lock_guard<std::mutex> lk(m_control_.mtx);
-  if (!m_control_.first_graceful_cause.has_value()) {
+  if (!m_control_.first_graceful_cause.has_value() ||
+      (*m_control_.first_graceful_cause ==
+           TaskFinalizeCause::CFORED_DISCONNECTED &&
+       IsExplicitTermination_(candidate))) {
     m_control_.first_graceful_cause = candidate;
   }
   return *m_control_.first_graceful_cause;
@@ -4741,7 +4768,9 @@ void TaskManager::EvCleanFinalizingTaskQueueCb_() {
                                ? raw_exit_code(*fi->raw_exit)
                                : ExitCode::EC_TERMINATED;
       auto reason = fi->reason;
-      if (!reason.has_value()) reason = "Cfored connection failure";
+      if (!reason.has_value()) {
+        reason = std::string(kCforedConnectionFailureReason);
+      }
       ResolveFinishedTask_(task_id, crane::grpc::JobStatus::Failed, exit_code,
                            std::move(reason));
       continue;
@@ -4949,7 +4978,14 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
 
     CRANE_ASSERT(!m_step_.AllTaskFinished());
 
-    if (m_step_.HasStartedTermination()) continue;
+    if (m_step_.HasStartedTermination()) {
+      if (m_step_.CanSupersedeTerminationWith(elem.cause)) {
+        elem.cause = LatchGracefulTerminationCause_(elem.cause);
+        elem.cause = m_step_.RequestTermination(elem.cause);
+        m_step_.SendSupersedingTerminationSignals();
+      }
+      continue;
+    }
     if (!m_step_.IsTerminating() && m_step_.AllTasksNaturallyExited()) {
       CRANE_DEBUG(
           "[Step #{}.{}] All tasks already exited naturally; ignoring late "
@@ -4988,12 +5024,7 @@ void TaskManager::EvCleanTerminateStepQueueCb_() {
       if (elem.cause == TaskFinalizeCause::MPI_FAILURE &&
           task->GetFinalInfo()->cause != TaskFinalizeCause::NORMAL)
         continue;
-      if (task->GetFinalInfo()->cause ==
-              TaskFinalizeCause::CFORED_DISCONNECTED &&
-          IsExplicitTermination_(elem.cause)) {
-        task->GetFinalInfo()->reason.reset();
-      }
-      task->GetFinalInfo()->cause = elem.cause;
+      ApplyTaskTerminationCause_(task->GetFinalInfo(), elem.cause);
 
       if (auto exec_id = task->GetExecId(); exec_id.has_value()) {
         // BeginTermination owns graceful stop and retries for both task kinds.
@@ -5597,7 +5628,7 @@ void TaskManager::EvGrpcExecuteStepCb_() {
         } else if (cause == TaskFinalizeCause::CFORED_DISCONNECTED) {
           final_status_val = StepStatus::Failed;
           exit_code = ExitCode::EC_TERMINATED;
-          reason = "Cfored connection failure";
+          reason = std::string(kCforedConnectionFailureReason);
         }
         CRANE_INFO("[Step #{}.{}] {} before task launch; skipping execution.",
                    m_step_.job_id, m_step_.step_id, reason);

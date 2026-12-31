@@ -3128,6 +3128,57 @@ TEST(CtldStepStateMachineTest,
     EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
     EXPECT_EQ(step->PendingFinalExitCode(), 1U);
   }
+  {
+    // 3-node step: provisional Cfored disconnect followed by genuine Failed(1)
+    // and then Cancelled(271) must preserve the genuine Failed(1).
+    Ctld::JobInCtld job;
+    job.SetJobId(751);
+    auto step = MakePrimaryStep(&job, {"node-a", "node-b", "node-c"});
+    step->SetStatus(crane::grpc::Running);
+    Ctld::StepStatusChangeContext ctx;
+
+    step->StepStatusChange(
+        crane::grpc::Completing, ExitCode::kTerminationSignalBase + SIGHUP,
+        std::string(kCforedConnectionFailureReason), "node-a", TimestampAt(107),
+        &ctx, crane::grpc::Failed);
+    EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
+    EXPECT_EQ(step->PendingFinalExitCode(),
+              ExitCode::kTerminationSignalBase + SIGHUP);
+
+    step->StepStatusChange(crane::grpc::Completing, 1U, "user error", "node-b",
+                           TimestampAt(108), &ctx, crane::grpc::Failed);
+    EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
+    EXPECT_EQ(step->PendingFinalExitCode(), 1U);
+
+    step->StepStatusChange(
+        crane::grpc::Completing, ExitCode::kTerminationSignalBase + SIGTERM, "",
+        "node-c", TimestampAt(109), &ctx, crane::grpc::Cancelled);
+    EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
+    EXPECT_EQ(step->PendingFinalExitCode(), 1U);
+  }
+  {
+    // Duplicate Completing from the same node must still reconcile a newly
+    // carried final_status (e.g. reconnecting node Failed/EC_CRANED_DOWN)
+    // without re-triggering FreeSteps.
+    Ctld::JobInCtld job;
+    job.SetJobId(752);
+    auto step = MakePrimaryStep(&job, {"node-a", "node-b"});
+    step->SetStatus(crane::grpc::Running);
+    Ctld::StepStatusChangeContext ctx1;
+
+    step->StepStatusChange(crane::grpc::Completing, 0U, "", "node-a",
+                           TimestampAt(110), &ctx1, std::nullopt);
+    EXPECT_FALSE(step->PendingFinalStatus().has_value());
+
+    Ctld::StepStatusChangeContext ctx2;
+    step->StepStatusChange(crane::grpc::Completing, ExitCode::EC_CRANED_DOWN,
+                           "craned down", "node-a", TimestampAt(111), &ctx2,
+                           crane::grpc::Failed);
+    EXPECT_EQ(step->PendingFinalStatus(), crane::grpc::Failed);
+    EXPECT_EQ(step->PendingFinalExitCode(), ExitCode::EC_CRANED_DOWN);
+    EXPECT_TRUE(ctx2.rn_step_raw_ptrs.contains(step.get()));
+    EXPECT_TRUE(ctx2.craned_step_free_map.empty());
+  }
 }
 
 TEST(CtldStepStateMachineTest,
@@ -3183,7 +3234,10 @@ TEST(CtldStepStateMachineTest,
   {
     Ctld::JobInCtld job;
     job.SetJobId(762);
-    auto step = make_pmix_step(&job);
+    auto step_uptr = MakePrimaryStep(&job, {"node-a", "node-b"});
+    auto* step = step_uptr.get();
+    step->SetStatus(crane::grpc::Running);
+    job.SetPrimaryStep(std::move(step_uptr));
     Ctld::StepStatusChangeContext ctx;
     step->StepStatusChange(crane::grpc::Completing, 0U, "", "node-a",
                            TimestampAt(210), &ctx, crane::grpc::Completed);
@@ -3200,6 +3254,15 @@ TEST(CtldStepStateMachineTest,
                            "Terminated non-existent step.", "node-a",
                            TimestampAt(213), &ctx);
     EXPECT_FALSE(step->PendingFinalStatus().has_value());
+
+    // Even if the last completing node (node-b) delivers a late synthetic
+    // terminal Cancelled(320) after already confirming Completed(0), the step
+    // must finalize as Completed with exit code 0 (not 320).
+    step->StepStatusChange(crane::grpc::Cancelled, ExitCode::EC_TERMINATED,
+                           "Terminated non-existent step.", "node-b",
+                           TimestampAt(214), &ctx);
+    EXPECT_EQ(step->Status(), crane::grpc::Completed);
+    EXPECT_EQ(step->ExitCode(), 0U);
   }
 
   // If a peer hits MPI failure while another is cancelled, Cancelled survives.

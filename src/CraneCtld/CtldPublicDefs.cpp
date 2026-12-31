@@ -84,16 +84,10 @@ void SetStepToDNodelist(const std::vector<CranedId>& craned_ids,
   }
 }
 
-bool IsExplicitTerminationStatus_(crane::grpc::JobStatus status) {
-  return status == crane::grpc::JobStatus::Cancelled ||
-         status == crane::grpc::JobStatus::ExceedTimeLimit ||
-         status == crane::grpc::JobStatus::Deadline;
-}
-
 bool IsCforedDisconnectFailure_(crane::grpc::JobStatus status,
                                 std::string_view reason) {
   return status == crane::grpc::JobStatus::Failed &&
-         reason == "Cfored connection failure";
+         reason == kCforedConnectionFailureReason;
 }
 
 }  // namespace
@@ -1603,15 +1597,8 @@ CommonStepInCtld::StepStatusChange(
     return std::nullopt;
   }
 
-  if ((this->Status() == crane::grpc::JobStatus::Running ||
-       this->Status() == crane::grpc::JobStatus::Completing) &&
-      new_status == crane::grpc::JobStatus::Completing &&
-      m_completing_nodes_.contains(craned_id)) {
-    CRANE_DEBUG(
-        "[Step #{}.{}] Ignoring duplicate Completing status from node {}.",
-        job_id, this->StepId(), craned_id);
-    return std::nullopt;
-  }
+  const auto prev_pending_status = this->PendingFinalStatus();
+  const auto prev_pending_exit_code = this->PendingFinalExitCode();
 
   /**
    * Step final status
@@ -1669,9 +1656,7 @@ CommonStepInCtld::StepStatusChange(
             (job->CancelRequested() || job->IsAllocationCleaningUp())) {
           reported_status = crane::grpc::JobStatus::Cancelled;
         }
-        if (!is_cfored_disconnect &&
-            IsExplicitTerminationStatus_(reported_status) &&
-            pending_final_from_cfored_disconnect) {
+        if (!is_cfored_disconnect && pending_final_from_cfored_disconnect) {
           this->SetPendingFinalStatus(reported_status);
           this->SetPendingFinalExitCode(reported_exit_code);
           pending_final_from_cfored_disconnect = false;
@@ -1686,6 +1671,20 @@ CommonStepInCtld::StepStatusChange(
   if (new_status == crane::grpc::JobStatus::Completing &&
       final_status.has_value() && IsFinishedStepStatus(*final_status)) {
     record_reported_final_status(*final_status, exit_code);
+  }
+
+  if ((this->Status() == crane::grpc::JobStatus::Running ||
+       this->Status() == crane::grpc::JobStatus::Completing) &&
+      new_status == crane::grpc::JobStatus::Completing &&
+      m_completing_nodes_.contains(craned_id)) {
+    if (this->PendingFinalStatus() != prev_pending_status ||
+        this->PendingFinalExitCode() != prev_pending_exit_code) {
+      context->rn_step_raw_ptrs.insert(this);
+    }
+    CRANE_DEBUG(
+        "[Step #{}.{}] Ignoring duplicate Completing status from node {}.",
+        job_id, this->StepId(), craned_id);
+    return std::nullopt;
   }
 
   bool step_finished{false};
@@ -1940,7 +1939,7 @@ CommonStepInCtld::StepStatusChange(
       this->SetExitCode(this->PendingFinalExitCode());
     } else {
       this->SetStatus(crane::grpc::JobStatus::Completed);
-      this->SetExitCode(exit_code);
+      this->SetExitCode(0U);
     }
     CRANE_INFO("[Step #{}.{}] FINISHED with status {}.", job_id, step_id,
                this->Status());
