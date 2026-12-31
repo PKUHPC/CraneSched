@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/PKUHPC/CraneSched/go/compat/utils"
 	pb "github.com/PKUHPC/CraneSched/go/generated/protos"
 )
 
@@ -108,7 +109,7 @@ func exportEnv(j *pb.JobToCtld, o options, env map[string]string) error {
 				if fileEnv != nil {
 					maps.Copy(j.Env, fileEnv)
 				}
-				for _, item := range exportList(value) {
+				for _, item := range utils.SplitSlurmExportList(value) {
 					if strings.EqualFold(item, "ALL") {
 						maps.Copy(j.Env, source)
 						continue
@@ -158,36 +159,4 @@ func exportEnv(j *pb.JobToCtld, o options, env map[string]string) error {
 		j.Env["SLURM_ARRAY_TASK_STEP"] = strconv.Itoa(step)
 	}
 	return nil
-}
-
-func exportList(value string) []string {
-	var items []string
-	start := 0
-	var quote byte
-	for i := 0; i <= len(value); i++ {
-		if i < len(value) {
-			switch c := value[i]; c {
-			case '\'', '"':
-				if quote == 0 {
-					quote = c
-				} else if quote == c {
-					quote = 0
-				}
-				continue
-			case ',':
-				if quote != 0 {
-					continue
-				}
-			default:
-				continue
-			}
-		}
-		item := value[start:i]
-		if len(item) >= 2 && (item[0] == '\'' || item[0] == '"') && item[len(item)-1] == item[0] {
-			item = item[1 : len(item)-1]
-		}
-		items = append(items, item)
-		start = i + 1
-	}
-	return items
 }

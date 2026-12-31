@@ -28,7 +28,6 @@ import (
 	"regexp"
 	"strconv"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/spf13/cobra"
 
 	"golang.org/x/sys/unix"
@@ -49,7 +48,9 @@ import (
 	log "github.com/sirupsen/logrus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"gopkg.in/yaml.v3"
 )
 
 type StateOfCrun int
@@ -74,8 +75,6 @@ const (
 )
 
 type GlobalVariables struct {
-	cwd string
-
 	globalCtx       context.Context
 	globalCtxCancel context.CancelFunc
 
@@ -99,13 +98,15 @@ type StateMachineOfCrun struct {
 	cranedTaskMap map[string][]uint32 // craned to task ids map
 	ntasksTotal   uint32
 
-	inputFlag  string // Crun --input flag, used to determine how to read input from stdin
-	outputFlag string // Crun --output flag, used to determine how to write output to stdout
-	errorFlag  string // Crun --err flag, used to determine how to write error to stderr
+	exec ExecutionSettings
 
-	state        StateOfCrun
-	err          util.ExitCode // Hold the final Crane error of the state machine if any
-	taskExitCode util.ExitCode // Hold the exit status reported by the user task
+	state            StateOfCrun
+	err              util.ExitCode // Hold the final Crane error of the state machine if any
+	errMsg           string        // Optional diagnostic for non-exiting callers
+	localIOErr       atomic.Bool   // Whether a local output writer failed to open/write/flush/close
+	taskExitCode     util.ExitCode // Hold the exit status reported by the user task
+	taskExitSignaled bool          // Whether taskExitCode came from a signal termination
+	closed           bool
 
 	// Hold grpc resources and will be freed in Close.
 	conn   *grpc.ClientConn
@@ -207,6 +208,10 @@ func (m *StateMachineOfCrun) Init(job *protos.JobToCtld, step *protos.StepToCtld
 }
 
 func (m *StateMachineOfCrun) Close() {
+	if m.closed {
+		return
+	}
+	m.closed = true
 	if m.stopReadCb != nil {
 		m.stopReadCb()
 	}
@@ -255,7 +260,7 @@ func (m *StateMachineOfCrun) sendRequest(
 }
 
 func (m *StateMachineOfCrun) configureTerminal() error {
-	if !FlagPty || m.terminalConfigured {
+	if !m.exec.Pty || m.terminalConfigured {
 		return nil
 	}
 	flags, err := unix.FcntlInt(os.Stdin.Fd(), unix.F_GETFL, 0)
@@ -272,8 +277,51 @@ func (m *StateMachineOfCrun) configureTerminal() error {
 	return nil
 }
 
+func loadCrunConfig(configFilePath string) (*util.Config, error) {
+	confFile, err := os.ReadFile(configFilePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read config file %s: %w", configFilePath, err)
+	}
+	config := &util.Config{
+		Container: util.ContainerConfig{
+			UserNsEnabledByDefault: util.DefaultUserNsEnabledByDefault,
+		},
+	}
+	if err := yaml.Unmarshal(confFile, config); err != nil {
+		return nil, fmt.Errorf("config syntax error in %s: %w", configFilePath, err)
+	}
+	if config.CraneBaseDir == "" {
+		config.CraneBaseDir = util.DefaultCraneBaseDir
+	}
+	if config.CranedCforedSockPath == "" {
+		config.CranedCforedSockPath = filepath.Join(config.CraneBaseDir, util.DefaultCforedSocketPath)
+	} else {
+		config.CranedCforedSockPath = filepath.Join(config.CraneBaseDir, config.CranedCforedSockPath)
+	}
+	if config.CraneCtldForInternalListenPort == "" {
+		return nil, fmt.Errorf("CraneCtldForInternalListenPort is not set in config file %s", configFilePath)
+	}
+	return config, nil
+}
+
 func (m *StateMachineOfCrun) StateConnectCfored() {
-	config := util.ParseConfig(FlagConfigFilePath)
+	configPath := m.exec.ConfigFilePath
+	if !m.exec.ConfigFilePathSet && configPath == "" {
+		configPath = util.DefaultConfigPath
+	}
+	var config *util.Config
+	if m.exec.ReturnConfigError {
+		var err error
+		config, err = loadCrunConfig(configPath)
+		if err != nil {
+			m.err = util.ErrorBackend
+			m.errMsg = err.Error()
+			m.state = End
+			return
+		}
+	} else {
+		config = util.ParseConfig(configPath)
+	}
 
 	var opts []grpc.DialOption
 	opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -298,11 +346,11 @@ func (m *StateMachineOfCrun) StateConnectCfored() {
 	m.jobLifecycleHook.EpilogTimeout = config.JobLifecycleHook.EpilogTimeout
 	m.jobLifecycleHook.PrologEpilogTimeout = config.JobLifecycleHook.PrologEpilogTimeout
 
-	if FlagProlog != "" {
-		m.jobLifecycleHook.CrunProlog = FlagProlog
+	if m.exec.Prolog != "" {
+		m.jobLifecycleHook.CrunProlog = m.exec.Prolog
 	}
-	if FlagEpilog != "" {
-		m.jobLifecycleHook.CrunEpilog = FlagEpilog
+	if m.exec.Epilog != "" {
+		m.jobLifecycleHook.CrunEpilog = m.exec.Epilog
 	}
 
 	if len(m.jobLifecycleHook.CrunProlog) > 0 {
@@ -413,7 +461,13 @@ func (m *StateMachineOfCrun) StateReqJobId() {
 		if payload.Ok {
 			m.jobId = payload.JobId
 			m.stepId = payload.StepId
-			if !FlagQuiet {
+			if m.exec.SuppressProgress {
+				if m.step == nil {
+					log.Debugf("Job id allocated: %d, waiting resources.", m.jobId)
+				} else {
+					log.Debugf("Job %d step %d allocated, waiting resources.", m.jobId, m.stepId)
+				}
+			} else if !m.exec.Quiet {
 				if m.step == nil {
 					fmt.Printf("Job id allocated: %d, waiting resources.\n", m.jobId)
 				} else {
@@ -466,7 +520,9 @@ func (m *StateMachineOfCrun) StateWaitRes() {
 			Ok := cforedPayload.Ok
 
 			if Ok {
-				if !FlagQuiet {
+				if m.exec.SuppressProgress {
+					log.Debugf("Allocated nodes: %s", cforedPayload.AllocatedCranedRegex)
+				} else if !m.exec.Quiet {
 					nodeLabel := "craned nodes"
 					if util.IsSlurmOutputMode() {
 						nodeLabel = "nodes"
@@ -525,7 +581,9 @@ func (m *StateMachineOfCrun) StateWaitForward() {
 			cforedPayload := cforedReply.GetPayloadTaskIoForwardReadyReply()
 			Ok := cforedPayload.Ok
 			if Ok {
-				if !FlagQuiet {
+				if m.exec.SuppressProgress {
+					log.Debug("Job io forward ready, waiting input.")
+				} else if !m.exec.Quiet {
 					fmt.Println("Job io forward ready, waiting input.")
 				}
 				m.state = Forwarding
@@ -541,7 +599,11 @@ func (m *StateMachineOfCrun) StateWaitForward() {
 			m.state = JobKilling
 		case protos.StreamCrunReply_STEP_COMPLETION_ACK_REPLY:
 			// Job launch failed !
-			fmt.Println("Job failed ")
+			if m.exec.SuppressProgress {
+				fmt.Fprintln(os.Stderr, "srun: error: Job failed")
+			} else {
+				fmt.Println("Job failed ")
+			}
 			m.state = End
 			m.err = util.ErrorBackend
 			return
@@ -576,7 +638,7 @@ func (m *StateMachineOfCrun) StateForwarding() {
 	m.startInputForwarding()
 	m.startOutputForwarding()
 
-	parsedId, err := strconv.ParseUint(m.inputFlag, 10, 32)
+	parsedId, err := strconv.ParseUint(m.exec.Input, 10, 32)
 	if err == nil {
 		if parsedId < uint64(m.ntasksTotal) {
 			taskIdWithInput = new(uint32)
@@ -588,7 +650,7 @@ func (m *StateMachineOfCrun) StateForwarding() {
 	}
 
 	m.startInputRoutine(func() { m.forwardLocalRequests(taskIdWithInput) })
-	if FlagPty {
+	if m.exec.Pty {
 		m.startInputRoutine(m.forwardTerminalResize)
 	}
 
@@ -795,14 +857,35 @@ func validTerminalSize(rows, columns int) bool {
 }
 
 func (m *StateMachineOfCrun) handleTaskExitStatus(exitStatus *protos.StreamCrunReply_TaskExitStatusReply) {
-	if exitStatus.ExitCode != 0 {
-		if exitStatus.Signaled {
-			fmt.Fprintf(os.Stderr, "error: task %d: Terminated\n", exitStatus.TaskId)
-		} else {
-			fmt.Fprintf(os.Stderr, "error: task %d: Exited with exit code %d\n",
-				exitStatus.TaskId, exitStatus.ExitCode)
+	if exitStatus.ExitCode == 0 && !exitStatus.Signaled {
+		return
+	}
+	if exitStatus.Signaled {
+		fmt.Fprintf(os.Stderr, "error: task %d: Terminated\n", exitStatus.TaskId)
+	} else {
+		fmt.Fprintf(os.Stderr, "error: task %d: Exited with exit code %d\n",
+			exitStatus.TaskId, exitStatus.ExitCode)
+	}
+	code := int(exitStatus.ExitCode)
+	if !m.exec.SlurmExitAggregation {
+		m.taskExitCode = code
+		return
+	}
+	// Match Slurm src/srun/launch.c:391-421 and srun(1): signaled exits
+	// (128+sig) take precedence over ordinary exits, and within each class
+	// the highest exit status / signal number wins regardless of arrival order.
+	if exitStatus.Signaled {
+		if code < 128 {
+			code += 128
 		}
-		m.taskExitCode = int(exitStatus.ExitCode)
+		if !m.taskExitSignaled || code > m.taskExitCode {
+			m.taskExitCode = code
+			m.taskExitSignaled = true
+		}
+		return
+	}
+	if !m.taskExitSignaled && code > m.taskExitCode {
+		m.taskExitCode = code
 	}
 }
 
@@ -815,21 +898,36 @@ func (m *StateMachineOfCrun) applyStepCompletionAck(ack *protos.StreamCrunReply_
 	// Preserve the main process's zero exit code when a job ends due to
 	// signal-based termination (Cancelled / ExceedTimeLimit / Deadline) whose
 	// main task handled SIGTERM cleanly. Only step-level runtime failures
-	// (JobStatus_Failed) override an all-zero task exit code.
-	if ack.Status != nil && ack.GetStatus() == protos.JobStatus_Failed {
-		if m.taskExitCode == 0 {
-			log.Errorf("Step ended with status %s (exit code %d).",
-				ack.GetStatus().String(), ack.GetExitCode())
-			m.err = util.ErrorBackend
+	// (JobStatus_Failed) override an all-zero task exit code; in Slurm exit
+	// aggregation mode, confirmed OutOfMemory takes terminal precedence and
+	// maps to process exit 1 (Slurm src/srun/launch.c:374, src/srun/srun.c:238).
+	if ack.Status != nil {
+		switch ack.GetStatus() {
+		case protos.JobStatus_OutOfMemory:
+			if m.exec.SlurmExitAggregation {
+				fmt.Fprintln(os.Stderr, "error: Out Of Memory")
+				m.taskExitCode = 1
+				m.taskExitSignaled = false
+				return
+			}
+		case protos.JobStatus_Failed:
+			if m.taskExitCode == 0 {
+				log.Errorf("Step ended with status %s (exit code %d).",
+					ack.GetStatus().String(), ack.GetExitCode())
+				m.err = util.ErrorBackend
+			}
+			return
 		}
-		return
 	}
 	log.Debug("Job completed.")
 }
 
 func (m *StateMachineOfCrun) resultError() error {
 	if m.err != util.ErrorSuccess {
-		return &util.CraneError{Code: m.err}
+		return &util.CraneError{Code: m.err, Message: m.errMsg}
+	}
+	if m.localIOErr.Load() && m.exec.FailOnLocalIOError {
+		return &util.CraneError{Code: util.ErrorSystem}
 	}
 	if m.taskExitCode != 0 {
 		return &util.CommandExitError{Code: m.taskExitCode}
@@ -917,6 +1015,10 @@ func (m *StateMachineOfCrun) StateWaitAck() {
 		return // Still in WaitAck state
 
 	case protos.StreamCrunReply_STEP_CANCEL_REQUEST:
+		if m.exec.FailOnLocalIOError || m.exec.SlurmExitAggregation {
+			log.Warningf("Received STEP_CANCEL_REQUEST in WaitAck state, ignoring.")
+			return
+		}
 		log.Fatalf("Received JOB_CANCEL_REQUEST in WaitAck state, ignored.")
 		return
 
@@ -1009,13 +1111,21 @@ loop:
 			*/
 			case syscall.SIGINT:
 				log.Tracef("Recv signal: %v", sig)
+				if m.exec.QuitOnInterrupt {
+					m.stopStepCb()
+					break loop
+				}
 				now := time.Now()
 				if lastSigint.Add(time.Second).After(now) {
 					m.stopStepCb()
 					break loop
 				} else {
 					lastSigint = now
-					fmt.Println("Send interrupt once more in 1s to abort.")
+					if m.exec.SuppressProgress {
+						fmt.Fprintln(os.Stderr, "Send interrupt once more in 1s to abort.")
+					} else {
+						fmt.Println("Send interrupt once more in 1s to abort.")
+					}
 				}
 
 			default:
@@ -1026,31 +1136,45 @@ loop:
 	log.Tracef("Signal processing goroutine exit.")
 }
 
-func (m *StateMachineOfCrun) StdoutWriterRoutine() {
-	log.Trace("Starting StdoutWriterRoutine")
-	writer := bufio.NewWriter(os.Stdout)
+func (m *StateMachineOfCrun) writeStandardStream(dst *os.File, name string, src <-chan []byte) {
+	writer := bufio.NewWriter(dst)
+	writeAndFlush := func(msg []byte) bool {
+		if _, err := writer.Write(msg); err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to write to %s: %v\n", name, err)
+			return false
+		}
+		if err := writer.Flush(); err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to flush to %s: %v\n", name, err)
+			return false
+		}
+		return true
+	}
 
-writing:
 	for {
 		select {
-		case msg := <-m.chanOutputFromRemote:
-			if _, err := writer.Write(msg); err != nil {
-				fmt.Printf("Failed to write to fd: %v\n", err)
-				break writing
+		case msg := <-src:
+			if !writeAndFlush(msg) {
+				if m.exec.FailOnLocalIOError {
+					m.failLocalOutputWriter(src, nil)
+				} else {
+					m.DiscardRoutine(src, name)
+				}
+				return
 			}
-			if err := writer.Flush(); err != nil {
-				fmt.Printf("Failed to flush to fd: %v\n", err)
-				break writing
-			}
-
 		case <-m.stopWriteCtx.Done():
 			// Drain remaining messages before exiting
 			for {
 				select {
-				case msg := <-m.chanOutputFromRemote:
-					writer.Write(msg)
+				case msg := <-src:
+					if !writeAndFlush(msg) {
+						m.localIOErr.Store(true)
+						return
+					}
 				default:
-					writer.Flush()
+					if err := writer.Flush(); err != nil {
+						fmt.Fprintf(os.Stderr, "Failed to flush to %s: %v\n", name, err)
+						m.localIOErr.Store(true)
+					}
 					return
 				}
 			}
@@ -1058,35 +1182,14 @@ writing:
 	}
 }
 
+func (m *StateMachineOfCrun) StdoutWriterRoutine() {
+	log.Trace("Starting StdoutWriterRoutine")
+	m.writeStandardStream(os.Stdout, "stdout", m.chanOutputFromRemote)
+}
+
 func (m *StateMachineOfCrun) StderrWriterRoutine() {
 	log.Trace("Starting StderrWriterRoutine")
-	writer := bufio.NewWriter(os.Stderr)
-
-writing:
-	for {
-		select {
-		case msg := <-m.chanErrOutputFromRemote:
-			if _, err := writer.Write(msg); err != nil {
-				fmt.Fprintf(os.Stderr, "Failed to write to stderr: %v\n", err)
-				break writing
-			}
-			if err := writer.Flush(); err != nil {
-				fmt.Fprintf(os.Stderr, "Failed to flush to stderr: %v\n", err)
-				break writing
-			}
-		case <-m.stopWriteCtx.Done():
-			// Drain remaining messages before exiting
-			for {
-				select {
-				case msg := <-m.chanErrOutputFromRemote:
-					writer.Write(msg)
-				default:
-					writer.Flush()
-					return
-				}
-			}
-		}
-	}
+	m.writeStandardStream(os.Stderr, "stderr", m.chanErrOutputFromRemote)
 }
 
 func (m *StateMachineOfCrun) DiscardRoutine(src <-chan []byte, name string) {
@@ -1100,42 +1203,77 @@ func (m *StateMachineOfCrun) DiscardRoutine(src <-chan []byte, name string) {
 	}
 }
 
-func (m *StateMachineOfCrun) FileWriterRoutine(filePath string, src <-chan []byte) {
-	if filePath == "" {
-		return
-	}
-
+func (m *StateMachineOfCrun) openLocalOutputFile(filePath string) (*os.File, error) {
 	if dir := filepath.Dir(filePath); dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			log.Errorf("Failed to create output dir %s: %s", dir, err)
-			m.stopStepCb()
+			return nil, fmt.Errorf("create output dir %s: %w", dir, err)
+		}
+	}
+	openFlags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	if m.exec.LocalFileAppend {
+		openFlags = os.O_WRONLY | os.O_CREATE | os.O_APPEND
+	}
+	return os.OpenFile(filePath, openFlags, 0o644)
+}
+
+func (m *StateMachineOfCrun) FileWriterRoutine(filePath string, src <-chan []byte) {
+	m.CombinedFileWriterRoutine(filePath, src, nil)
+}
+
+// failLocalOutputWriter records a local output failure, cancels the step, and
+// drains the output channels until stopWriteCtx is cancelled so forwarding in
+// StateForwarding / StateWaitAck cannot deadlock on full channels.
+func (m *StateMachineOfCrun) failLocalOutputWriter(stdoutSrc, stderrSrc <-chan []byte) {
+	m.localIOErr.Store(true)
+	if m.stopStepCb != nil {
+		m.stopStepCb()
+	}
+	if m.stopWriteCtx == nil {
+		return
+	}
+	for stdoutSrc != nil || stderrSrc != nil {
+		select {
+		case _, ok := <-stdoutSrc:
+			if !ok {
+				stdoutSrc = nil
+			}
+		case _, ok := <-stderrSrc:
+			if !ok {
+				stderrSrc = nil
+			}
+		case <-m.stopWriteCtx.Done():
 			return
 		}
 	}
+}
 
-	file, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+// CombinedFileWriterRoutine writes both stdout and stderr to a single open file
+// handle so shared output/error paths do not race on O_TRUNC or file offsets.
+func (m *StateMachineOfCrun) CombinedFileWriterRoutine(filePath string, stdoutSrc, stderrSrc <-chan []byte) {
+	if filePath == "" {
+		return
+	}
+	file, err := m.openLocalOutputFile(filePath)
 	if err != nil {
 		log.Errorf("Failed to open file %s: %s", filePath, err)
-		m.stopStepCb()
+		m.failLocalOutputWriter(stdoutSrc, stderrSrc)
 		return
 	}
 	defer func() {
 		if err := file.Close(); err != nil {
 			log.Errorf("Failed to close file %s: %s", filePath, err)
+			m.localIOErr.Store(true)
 		}
 	}()
 
 	writer := bufio.NewWriter(file)
-
 	writeMessage := func(msg []byte) bool {
 		if _, err := writer.Write(msg); err != nil {
 			log.Errorf("Failed to write to file %s: %s", filePath, err)
-			m.stopStepCb()
 			return false
 		}
 		if err := writer.Flush(); err != nil {
 			log.Errorf("Failed to flush file %s: %s", filePath, err)
-			m.stopStepCb()
 			return false
 		}
 		return true
@@ -1143,15 +1281,27 @@ func (m *StateMachineOfCrun) FileWriterRoutine(filePath string, src <-chan []byt
 
 	for {
 		select {
-		case msg := <-src:
+		case msg := <-stdoutSrc:
 			if !writeMessage(msg) {
+				m.failLocalOutputWriter(stdoutSrc, stderrSrc)
+				return
+			}
+		case msg := <-stderrSrc:
+			if !writeMessage(msg) {
+				m.failLocalOutputWriter(stdoutSrc, stderrSrc)
 				return
 			}
 		case <-m.stopWriteCtx.Done():
 			for {
 				select {
-				case msg := <-src:
+				case msg := <-stdoutSrc:
 					if !writeMessage(msg) {
+						m.localIOErr.Store(true)
+						return
+					}
+				case msg := <-stderrSrc:
+					if !writeMessage(msg) {
+						m.localIOErr.Store(true)
 						return
 					}
 				default:
@@ -1162,34 +1312,19 @@ func (m *StateMachineOfCrun) FileWriterRoutine(filePath string, src <-chan []byt
 	}
 }
 
-func (m *StateMachineOfCrun) StdoutFileWriterRoutine(filePattern string) {
-	parsedFilePath, isLocalFile, err := m.ParseFilePattern(filePattern)
-	if err != nil {
-		log.Errorf("Failed to parse file pattern %s: %s", filePattern, err)
+// failLocalInputReader records a local input failure and immediately cancels
+// the step without blocking on chanInputFromLocal backpressure.
+func (m *StateMachineOfCrun) failLocalInputReader() {
+	m.localIOErr.Store(true)
+	if m.stopStepCb != nil {
 		m.stopStepCb()
-		return
 	}
-	if !isLocalFile {
-		log.Debugf("Output file pattern is remote-only, skip: %s", filePattern)
-		return
+	if m.chanInputFromLocal != nil {
+		select {
+		case m.chanInputFromLocal <- nil:
+		default:
+		}
 	}
-	log.Debugf("Writing stdout to file %s", parsedFilePath)
-	m.FileWriterRoutine(parsedFilePath, m.chanOutputFromRemote)
-}
-
-func (m *StateMachineOfCrun) StderrFileWriterRoutine(filePattern string) {
-	parsedFilePath, isLocalFile, err := m.ParseFilePattern(filePattern)
-	if err != nil {
-		log.Errorf("Failed to parse file pattern %s: %s", filePattern, err)
-		m.stopStepCb()
-		return
-	}
-	if !isLocalFile {
-		log.Debugf("Error file pattern is remote-only, skip: %s", filePattern)
-		return
-	}
-	log.Debugf("Writing stderr to file %s", parsedFilePath)
-	m.FileWriterRoutine(parsedFilePath, m.chanErrOutputFromRemote)
 }
 
 func setFileNonblocking(fd int) (int, error) {
@@ -1383,57 +1518,78 @@ func (m *StateMachineOfCrun) FileReaderRoutine(filePattern string) {
 	parsedFilePath, isLocalFile, err := m.ParseFilePattern(filePattern)
 	if err != nil {
 		log.Errorf("Failed to parse file pattern %s: %s", filePattern, err)
-		m.chanInputFromLocal <- nil
-		m.stopStepCb()
+		m.failLocalInputReader()
 		return
 	}
 	if !isLocalFile {
 		log.Debugf("Input file is not a local file: %s", filePattern)
-		m.chanInputFromLocal <- nil
-		m.stopStepCb()
+		if m.stopStepCb != nil {
+			m.stopStepCb()
+		}
+		select {
+		case m.chanInputFromLocal <- nil:
+		default:
+		}
 		return
 	}
-	file, err := os.Open(parsedFilePath)
+	// Open with O_NONBLOCK so an unopened FIFO cannot block Close()/inputWg.Wait().
+	fd, err := unix.Open(parsedFilePath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		log.Errorf("Failed to open file %s: %s", parsedFilePath, err)
-		m.chanInputFromLocal <- nil
-		m.stopStepCb()
+		m.failLocalInputReader()
 		return
 	}
-	log.Debugf("Reading from file %s", parsedFilePath)
-	reader := bufio.NewReader(file)
-	buffer := make([]byte, 4096)
-	defer func(file *os.File) {
-		err := file.Close()
-		if err != nil {
+	defer func() {
+		if err := unix.Close(fd); err != nil {
 			log.Errorf("Failed to close stdin file: %s.", err)
 		}
-	}(file)
-reading:
+	}()
+	log.Debugf("Reading from file %s", parsedFilePath)
+
+	events := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	buf := make([]byte, 4096)
 	for {
 		select {
 		case <-m.stopReadCtx.Done():
-			break reading
+			return
 		default:
-			n, err := reader.Read(buffer)
-			if err != nil {
-				if err == io.EOF {
-					data := append([]byte(nil), buffer[:n]...)
-					select {
-					case m.chanInputFromLocal <- data:
-					case <-m.stopReadCtx.Done():
-					}
-					break reading
-				}
-				log.Errorf("Failed to read from fd: %v", err)
-				break reading
+		}
+
+		_, err := unix.Poll(events, 100)
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
 			}
-			data := append([]byte(nil), buffer[:n]...)
-			select {
-			case m.chanInputFromLocal <- data:
-			case <-m.stopReadCtx.Done():
-				break reading
+			log.Errorf("Failed to poll file %s: %v", parsedFilePath, err)
+			m.failLocalInputReader()
+			return
+		}
+		if events[0].Revents&unix.POLLNVAL != 0 {
+			log.Errorf("Input file fd for %s is no longer valid", parsedFilePath)
+			m.failLocalInputReader()
+			return
+		}
+		if events[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) == 0 {
+			continue
+		}
+
+		nr, err := syscall.Read(fd, buf)
+		if err != nil {
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR) {
+				continue
 			}
+			log.Errorf("Failed to read from file %s: %v", parsedFilePath, err)
+			m.failLocalInputReader()
+			return
+		}
+		if nr == 0 {
+			return
+		}
+		data := append([]byte(nil), buf[:nr]...)
+		select {
+		case m.chanInputFromLocal <- data:
+		case <-m.stopReadCtx.Done():
+			return
 		}
 	}
 }
@@ -1454,6 +1610,42 @@ func (m *StateMachineOfCrun) initIOForwarding() {
 	m.chanErrOutputFromRemote = make(chan []byte, 20)
 }
 
+type outputTargetKind uint8
+
+const (
+	outputTargetStream outputTargetKind = iota
+	outputTargetDiscard
+	outputTargetLocalFile
+	outputTargetRemoteOnly
+	outputTargetError
+)
+
+type resolvedOutputTarget struct {
+	kind outputTargetKind
+	path string
+	err  error
+}
+
+func (m *StateMachineOfCrun) classifyOutputTarget(flag string) resolvedOutputTarget {
+	if strings.EqualFold(flag, FlagIOForwardALL) {
+		return resolvedOutputTarget{kind: outputTargetStream}
+	}
+	if strings.EqualFold(flag, FlagIOForwardNONE) {
+		return resolvedOutputTarget{kind: outputTargetDiscard}
+	}
+	if taskId, err := strconv.ParseUint(flag, 10, 32); err == nil && taskId < uint64(m.ntasksTotal) {
+		return resolvedOutputTarget{kind: outputTargetStream}
+	}
+	parsedPath, isLocal, err := m.ParseFilePattern(flag)
+	if err != nil {
+		return resolvedOutputTarget{kind: outputTargetError, err: err}
+	}
+	if !isLocal {
+		return resolvedOutputTarget{kind: outputTargetRemoteOnly}
+	}
+	return resolvedOutputTarget{kind: outputTargetLocalFile, path: parsedPath}
+}
+
 func (m *StateMachineOfCrun) startOutputForwarding() {
 	startWriter := func(f func()) {
 		m.writerWg.Add(1)
@@ -1463,71 +1655,58 @@ func (m *StateMachineOfCrun) startOutputForwarding() {
 		}()
 	}
 
-	if strings.ToLower(m.outputFlag) == FlagIOForwardALL {
-		log.Debugf("Output to stdout")
-		startWriter(m.StdoutWriterRoutine)
-	} else if strings.ToLower(m.outputFlag) == FlagIOForwardNONE {
-		log.Debugf("Output discarded")
-		startWriter(func() { m.DiscardRoutine(m.chanOutputFromRemote, "stdout") })
-	} else {
-		taskId, err := strconv.ParseUint(m.outputFlag, 10, 32)
-		if err != nil {
-			log.Debugf("Output to file %s", m.outputFlag)
-			startWriter(func() { m.StdoutFileWriterRoutine(m.outputFlag) })
-		} else {
-			if taskId < uint64(m.ntasksTotal) {
-				log.Debugf("Output to stdout (filtered by sender task %d)", taskId)
-				startWriter(m.StdoutWriterRoutine)
-			} else {
-				log.Debugf("Output to file %s (task id %d >= ntasksTotal %d)", m.outputFlag, taskId, m.ntasksTotal)
-				startWriter(func() { m.StdoutFileWriterRoutine(m.outputFlag) })
-			}
+	outTarget := m.classifyOutputTarget(m.exec.Output)
+	errTarget := m.classifyOutputTarget(m.exec.Err)
+	// Match Slurm src/srun/launch.c:1259 (!xstrcmp(ofname, efname)): share one
+	// file handle when expanded output and error paths are identical strings.
+	if outTarget.kind == outputTargetLocalFile && errTarget.kind == outputTargetLocalFile && outTarget.path == errTarget.path {
+		log.Debugf("Combined stdout and stderr to local file %s", outTarget.path)
+		startWriter(func() { m.CombinedFileWriterRoutine(outTarget.path, m.chanOutputFromRemote, m.chanErrOutputFromRemote) })
+		return
+	}
+
+	dispatchSingle := func(name, flag string, target resolvedOutputTarget, ch <-chan []byte, streamWriter func()) {
+		switch target.kind {
+		case outputTargetStream:
+			log.Debugf("%s forwarded to terminal stream", name)
+			startWriter(streamWriter)
+		case outputTargetDiscard:
+			log.Debugf("%s discarded", name)
+			startWriter(func() { m.DiscardRoutine(ch, name) })
+		case outputTargetLocalFile:
+			log.Debugf("Writing %s to file %s", name, target.path)
+			startWriter(func() { m.FileWriterRoutine(target.path, ch) })
+		case outputTargetRemoteOnly:
+			log.Debugf("%s file pattern is remote-only, skip: %s", name, flag)
+		case outputTargetError:
+			log.Errorf("Failed to parse %s file pattern %s: %s", name, flag, target.err)
+			startWriter(func() { m.failLocalOutputWriter(ch, nil) })
 		}
 	}
 
-	if strings.ToLower(m.errorFlag) == FlagIOForwardALL {
-		log.Debugf("Stderr output to stderr")
-		startWriter(m.StderrWriterRoutine)
-	} else if strings.EqualFold(m.errorFlag, "none") {
-		log.Debugf("Stderr output discarded")
-		startWriter(func() { m.DiscardRoutine(m.chanErrOutputFromRemote, "stderr") })
-	} else {
-		taskId, err := strconv.ParseUint(m.errorFlag, 10, 32)
-		if err != nil {
-			log.Debugf("Stderr output to file %s", m.errorFlag)
-			startWriter(func() { m.StderrFileWriterRoutine(m.errorFlag) })
-		} else {
-			if taskId < uint64(m.ntasksTotal) {
-				log.Debugf("Stderr output to stderr (filtered by sender task %d)", taskId)
-				startWriter(m.StderrWriterRoutine)
-			} else {
-				log.Debugf("Stderr output to file %s (task id %d >= ntasksTotal %d)", m.errorFlag, taskId, m.ntasksTotal)
-				startWriter(func() { m.StderrFileWriterRoutine(m.errorFlag) })
-			}
-		}
-	}
+	dispatchSingle("stdout", m.exec.Output, outTarget, m.chanOutputFromRemote, m.StdoutWriterRoutine)
+	dispatchSingle("stderr", m.exec.Err, errTarget, m.chanErrOutputFromRemote, m.StderrWriterRoutine)
 }
 
 func (m *StateMachineOfCrun) startInputForwarding() {
 	go m.forwardingSigHandlerRoutine()
-	if strings.ToLower(m.inputFlag) == FlagIOForwardALL {
+	if strings.ToLower(m.exec.Input) == FlagIOForwardALL {
 		log.Debugf("Input from stdin to all tasks")
 		m.startStdinReader()
-	} else if strings.ToLower(m.inputFlag) == FlagIOForwardNONE {
+	} else if strings.ToLower(m.exec.Input) == FlagIOForwardNONE {
 		log.Debugf("No input forwarding")
 	} else {
-		taskId, err := strconv.ParseUint(m.inputFlag, 10, 32)
+		taskId, err := strconv.ParseUint(m.exec.Input, 10, 32)
 		if err != nil {
-			log.Debugf("Input from file %s, filepath is not a number", m.inputFlag)
-			go m.FileReaderRoutine(m.inputFlag)
+			log.Debugf("Input from file %s, filepath is not a number", m.exec.Input)
+			m.startInputRoutine(func() { m.FileReaderRoutine(m.exec.Input) })
 		} else {
 			if taskId < uint64(m.ntasksTotal) {
 				log.Debugf("Input from stdin to %d", taskId)
 				m.startStdinReader()
 			} else {
-				log.Debugf("Input from file %s, num but greater than ntasksTotal %d", m.inputFlag, m.ntasksTotal)
-				go m.FileReaderRoutine(m.inputFlag)
-
+				log.Debugf("Input from file %s, num but greater than ntasksTotal %d", m.exec.Input, m.ntasksTotal)
+				m.startInputRoutine(func() { m.FileReaderRoutine(m.exec.Input) })
 			}
 		}
 	}
@@ -1665,10 +1844,61 @@ func gresRequestFromCommand(cmd *cobra.Command) (*protos.GresMap, error) {
 func MainCrun(cmd *cobra.Command, args []string) error {
 	util.InitDiagLogger(FlagDebugLevel)
 
-	var err error
-	var cpuBinding *protos.CpuBinding
+	defaultRemoteAppend := true
+	opts := RunOptions{
+		ExecutionSettings: ExecutionSettings{
+			ConfigFilePath:    FlagConfigFilePath,
+			ConfigFilePathSet: cmd.Flags().Changed("config"),
+			Input:             FlagInput,
+			Output:            FlagOutput,
+			Err:               FlagErr,
+			Pty:               FlagPty,
+			Prolog:            FlagProlog,
+			Epilog:            FlagEpilog,
+			Quiet:             FlagQuiet,
+		},
+		DebugLevel:       FlagDebugLevel,
+		NodesMin:         FlagNodes,
+		NodesMax:         FlagNodes,
+		NodesSet:         cmd.Flags().Changed(NodesOptionStr),
+		CpusPerTask:      FlagCpuPerTask,
+		CpusPerTaskSet:   cmd.Flags().Changed(CpuPerTaskOptionStr),
+		Ntasks:           FlagNtasks,
+		NtasksSet:        cmd.Flags().Changed(NtasksOptionStr),
+		NtasksPerNode:    FlagNtasksPerNode,
+		NtasksPerNodeSet: cmd.Flags().Changed(NtasksPerNodeOptionStr),
+		Partition:        FlagPartition,
+		JobName:          FlagJob,
+		Account:          FlagAccount,
+		Qos:              FlagQos,
+		Cwd:              FlagCwd,
+		Nodelist:         FlagNodelist,
+		Excludes:         FlagExcludes,
+		Reservation:      FlagReservation,
+		GetUserEnv:       FlagGetUserEnv,
+		Export:           FlagExport,
+		ExternalLauncher: FlagExternalLauncher,
+		InputSet:         cmd.Flags().Changed("input"),
+		OutputSet:        cmd.Flags().Changed("output"),
+		ErrSet:           cmd.Flags().Changed("err"),
+		IoOpenModeAppend: &defaultRemoteAppend,
+		X11:              FlagX11,
+		X11Fwd:           FlagX11Fwd,
+		ExtraAttr:        FlagExtraAttr,
+		MailType:         FlagMailType,
+		MailTypeSet:      cmd.Flags().Changed("mail-type") || FlagMailType != "",
+		MailUser:         FlagMailUser,
+		MailUserSet:      cmd.Flags().Changed("mail-user") || FlagMailUser != "",
+		Comment:          FlagComment,
+		Exclusive:        FlagExclusive,
+		Hold:             FlagHold,
+		Mpi:              FlagMpi,
+		TaskProlog:       FlagTaskProlog,
+		TaskEpilog:       FlagTaskEpilog,
+	}
+
 	if cmd.Flags().Changed("cpu-bind") {
-		cpuBinding, err = parseCpuBinding(FlagCpuBind)
+		cpuBinding, err := parseCpuBinding(FlagCpuBind)
 		if err != nil {
 			return util.WrapCraneErr(util.ErrorCmdArg, "%v", err)
 		}
@@ -1677,155 +1907,28 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 				return util.NewCraneErr(util.ErrorCmdArg, "--cpu-bind is not supported with --"+flag)
 			}
 		}
+		opts.CpuBinding = cpuBinding
 	}
-	var signals []*protos.Signal
 	if cmd.Flags().Changed("signal") {
-		signals, err = util.ParseInteractiveSignalParamString(FlagSignal)
+		signals, err := util.ParseInteractiveSignalParamString(FlagSignal)
 		if err != nil {
 			return util.WrapCraneErr(util.ErrorCmdArg, "invalid argument: --signal: %v", err)
 		}
+		opts.Signals = signals
 	}
-
-	gVars.globalCtx, gVars.globalCtxCancel = context.WithCancel(context.Background())
-
-	if gVars.cwd, err = os.Getwd(); err != nil {
-		return util.WrapCraneErr(util.ErrorSystem, "Failed to get working directory: %s.", err)
-	}
-
-	if len(args) == 0 {
-		return util.NewCraneErr(util.ErrorCmdArg, "Please specify program to run")
-	}
-
-	jobId, stepMode, err := util.ParseJobNestedEnv()
+	prep, err := prepareSubmissionEnv(opts, args)
 	if err != nil {
-		return util.WrapCraneErr(util.ErrorSystem, "Failed to parse env: %s.", err)
+		return err
 	}
-	jobMode := !stepMode
-
-	var job *protos.JobToCtld
-	var step *protos.StepToCtld
-	gids, err := util.CollectEffectiveGroups()
-	if err != nil {
-		return util.WrapCraneErr(util.ErrorSystem, "%s", err)
+	jobMode := !prep.stepMode
+	if opts.NodesSet && opts.NodesMin == 0 {
+		return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --nodes must be > 0")
 	}
-
-	if jobMode {
-		job = &protos.JobToCtld{
-			Name:            "Interactive",
-			TimeLimit:       util.InvalidDuration(),
-			PartitionName:   "",
-			Type:            protos.JobType_Interactive,
-			Uid:             uint32(os.Getuid()),
-			Gids:            gids,
-			NodeNumMin:      0,
-			NodeNumMax:      0,
-			NtasksPerNode:   0,
-			Ntasks:          0,
-			RequeueIfFailed: false,
-			Payload: &protos.JobToCtld_InteractiveMeta{
-				InteractiveMeta: &protos.InteractiveJobAdditionalMeta{},
-			},
-			ShScript:   shellJoinArgs(args),
-			IoMeta:     &protos.IoMeta{},
-			CmdLine:    strings.Join(args, " "),
-			Cwd:        gVars.cwd,
-			Signals:    signals,
-			CpuBinding: cpuBinding,
-
-			Env: make(map[string]string), TaskProlog: FlagTaskProlog,
-			TaskEpilog: FlagTaskEpilog,
-		}
-	} else {
-		// Initialize step with default values
-		step = &protos.StepToCtld{
-			Name:            "InteractiveStep",
-			TimeLimit:       util.InvalidDuration(),
-			JobId:           jobId,
-			Type:            protos.JobType_Interactive,
-			Uid:             uint32(os.Getuid()),
-			Gids:            gids,
-			NodeNum:         0,
-			NtasksPerNode:   0,
-			Ntasks:          0,
-			RequeueIfFailed: false,
-			Payload: &protos.StepToCtld_InteractiveMeta{
-				InteractiveMeta: &protos.InteractiveJobAdditionalMeta{},
-			},
-			ShScript: shellJoinArgs(args),
-			IoMeta:   &protos.IoMeta{},
-			CmdLine:  strings.Join(args, " "),
-			Cwd:      gVars.cwd,
-
-			Env: make(map[string]string), TaskProlog: FlagTaskProlog,
-			TaskEpilog: FlagTaskEpilog,
-		}
-		step.ExternalLauncher = FlagExternalLauncher
-		step.CpuBinding = cpuBinding
-		if err := setInheritedStepFieldsFromEnv(step); err != nil {
-			return err
-		}
+	if opts.NtasksPerNodeSet && opts.NtasksPerNode == 0 {
+		return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --ntasks-per-node must be > 0")
 	}
-	structExtraFromCli := &util.JobExtraAttrs{}
-
-	if jobMode {
-		if cmd.Flags().Changed(NodesOptionStr) {
-			if FlagNodes == 0 {
-				return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --nodes must be > 0")
-			}
-			job.NodeNumMin = FlagNodes
-			job.NodeNumMax = FlagNodes
-		}
-		if cmd.Flags().Changed(NtasksPerNodeOptionStr) {
-			if FlagNtasksPerNode == 0 {
-				return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --ntasks-per-node must be > 0")
-			}
-			job.NtasksPerNode = FlagNtasksPerNode
-		}
-		if cmd.Flags().Changed(NtasksOptionStr) {
-			if FlagNtasks == 0 {
-				return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --ntasks must be > 0")
-			}
-			job.Ntasks = FlagNtasks
-		}
-		if cmd.Flags().Changed(CpuPerTaskOptionStr) {
-			cpuPerTask := float64(FlagCpuPerTask)
-			job.CpusPerTask = &cpuPerTask
-		}
-		job.Name = util.ExtractExecNameFromArgs(args)
-		SubmitDir, err := os.Getwd()
-		if err != nil {
-			return util.WrapCraneErr(util.ErrorSystem, "Get submit dir err: %s.", err)
-		}
-		job.SubmitDir = SubmitDir
-		submitHostname, err := os.Hostname()
-		if err != nil {
-			return util.WrapCraneErr(util.ErrorSystem, "Get submit hostname err: %s.", err)
-		}
-		job.SubmitHostname = submitHostname
-	} else {
-		if cmd.Flags().Changed(NodesOptionStr) {
-			if FlagNodes == 0 {
-				return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --nodes must be > 0")
-			}
-			step.NodeNum = FlagNodes
-		}
-		if cmd.Flags().Changed(NtasksPerNodeOptionStr) {
-			if FlagNtasksPerNode == 0 {
-				return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --ntasks-per-node must be > 0")
-			}
-			step.NtasksPerNode = FlagNtasksPerNode
-		}
-		if cmd.Flags().Changed(NtasksOptionStr) {
-			if FlagNtasks == 0 {
-				return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --ntasks must be > 0")
-			}
-			step.Ntasks = FlagNtasks
-		}
-		if cmd.Flags().Changed(CpuPerTaskOptionStr) {
-			cpuPerTask := float64(FlagCpuPerTask)
-			step.CpusPerTask = &cpuPerTask
-		}
-		step.Name = util.ExtractExecNameFromArgs(args)
+	if opts.NtasksSet && opts.Ntasks == 0 {
+		return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --ntasks must be > 0")
 	}
 
 	if FlagTime != "" {
@@ -1833,180 +1936,68 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --time value '%s'.", FlagTime))
 		}
-		if jobMode {
-			job.TimeLimit.Seconds = seconds
-		} else {
-			step.TimeLimit.Seconds = seconds
-		}
+		opts.TimeLimit = &durationpb.Duration{Seconds: seconds}
 	}
 	if FlagMem != "" {
 		memInByte, err := util.ParseMemStringAsByte(FlagMem)
 		if err != nil {
 			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --mem value '%s'.", FlagMem))
 		}
-		// Explicit CLI memory selects one dimension over inherited memory.
-		// Clear the other dimension before mutual-exclusion validation.
-		if jobMode {
-			job.MemPerCpu = nil
-			job.MemPerNode = &memInByte
-		} else {
-			step.MemPerCpu = nil
-			step.MemPerNode = &memInByte
-		}
+		opts.MemPerNode = &memInByte
 	}
 	if FlagMemPerCpu != "" {
 		memInBytePerCpu, err := util.ParseMemStringAsByte(FlagMemPerCpu)
 		if err != nil {
 			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --mem-per-cpu value '%s'.", FlagMemPerCpu))
 		}
-		// Explicit CLI memory selects one dimension over inherited memory.
-		// Clear the other dimension before mutual-exclusion validation.
-		if jobMode {
-			job.MemPerNode = nil
-			job.MemPerCpu = &memInBytePerCpu
-		} else {
-			step.MemPerNode = nil
-			step.MemPerCpu = &memInBytePerCpu
-		}
+		opts.MemPerCpu = &memInBytePerCpu
 	}
 	gresRequest, gresErr := gresRequestFromCommand(cmd)
 	if gresErr != nil {
 		return util.NewCraneErr(util.ErrorCmdArg, gresErr.Error())
 	}
-	if jobMode {
-		job.GresPerNode = gresRequest
-	} else {
-		step.GresPerNode = gresRequest
-	}
-	if FlagPartition != "" {
-		if jobMode {
-			job.PartitionName = FlagPartition
-		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --partition is not supported in step."))
+	opts.Gres = gresRequest
+	if !jobMode {
+		if FlagPartition != "" {
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --partition is not supported in step.")
 		}
-	}
-
-	if FlagJob != "" {
-		if jobMode {
-			job.Name = FlagJob
-		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --job is not supported in step."))
-
+		if FlagJob != "" {
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --job is not supported in step.")
 		}
-	}
-
-	if FlagQos != "" {
-		if jobMode {
-			job.Qos = FlagQos
-		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --qos is not supported in step."))
-
+		if FlagQos != "" {
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --qos is not supported in step.")
 		}
-	}
-
-	if FlagCwd != "" {
-		if jobMode {
-			job.Cwd = FlagCwd
-		} else {
-			step.Cwd = FlagCwd
+		if FlagAccount != "" {
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --account is not supported in step.")
 		}
-	}
-	if FlagAccount != "" {
-		if jobMode {
-			job.Account = FlagAccount
-		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --account is not supported in step."))
+		if FlagReservation != "" {
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --reservation is not supported in step.")
 		}
-
-	}
-
-	if FlagNodelist != "" {
-		if jobMode {
-			job.Nodelist = FlagNodelist
-		} else {
-			step.Nodelist = FlagNodelist
+		if FlagExclusive {
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --exclusive is not supported in step.")
 		}
-	}
-	if FlagExcludes != "" {
-		if jobMode {
-			job.Excludes = FlagExcludes
-		} else {
-			step.Excludes = FlagExcludes
+		if FlagHold {
+			return util.NewCraneErr(util.ErrorCmdArg, "Invalid argument: --hold is not supported in step.")
 		}
-	}
-	if FlagGetUserEnv {
-		if jobMode {
-			job.GetUserEnv = true
-		} else {
-			step.GetUserEnv = true
-		}
-	}
-	if FlagExport != "" {
-		if jobMode {
-			job.Env["CRANE_EXPORT_ENV"] = FlagExport
-		} else {
-			step.Env["CRANE_EXPORT_ENV"] = FlagExport
-		}
-	}
-	if FlagReservation != "" {
-		if jobMode {
-			job.Reservation = FlagReservation
-		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --reservation is not supported in step."))
-		}
-	}
-
-	if FlagExtraAttr != "" {
-		structExtraFromCli.ExtraAttr = FlagExtraAttr
-	}
-	if cmd.Flags().Changed("mail-type") || FlagMailType != "" {
-		structExtraFromCli.MailType = FlagMailType
-		structExtraFromCli.MailTypeSet = true
-	}
-	if cmd.Flags().Changed("mail-user") || FlagMailUser != "" {
-		structExtraFromCli.MailUser = FlagMailUser
-		structExtraFromCli.MailUserSet = true
-	}
-	if FlagComment != "" {
-		structExtraFromCli.Comment = FlagComment
-	}
-	if FlagExclusive {
-		if jobMode {
-			job.Exclusive = true
-		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --exclusive is not supported in step."))
-
-		}
-	}
-	if FlagHold {
-		if jobMode {
-			job.Hold = true
-		} else {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: --hold is not supported in step."))
-		}
-
 	}
 	if cmd.Flags().Changed("wckey") {
-		if jobMode {
-			job.Wckey = &FlagWckey
-		}
+		wckey := FlagWckey
+		opts.Wckey = &wckey
 	}
-	if FlagDependency != "" {
-		if jobMode {
-			err := util.SetJobDependencies(job, FlagDependency)
-			if err != nil {
-				return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: %s.", err))
-			}
+	if FlagDependency != "" && jobMode {
+		tmp := &protos.JobToCtld{}
+		if err := util.SetJobDependencies(tmp, FlagDependency); err != nil {
+			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: %s.", err))
 		}
+		opts.Dependencies = tmp.Dependencies
 	}
-
 	if FlagLicenses != "" {
 		licCount, isLicenseOr, err := util.ParseLicensesString(FlagLicenses)
 		if err != nil {
 			return util.WrapCraneErr(util.ErrorCmdArg, "Invalid argument: %s.", err)
 		}
-		job.LicensesCount = licCount
-		job.IsLicensesOr = isLicenseOr
+		opts.Licenses = licCount
+		opts.IsLicensesOr = isLicenseOr
 	}
 	if FlagDeadlineTime != "" {
 		deadlineTime, err := util.ParseTime(FlagDeadlineTime)
@@ -2016,138 +2007,7 @@ func MainCrun(cmd *cobra.Command, args []string) error {
 				Message: fmt.Sprintf("Invalid argument: --deadline: %s", err),
 			}
 		}
-		job.DeadlineTime = timestamppb.New(deadlineTime)
+		opts.DeadlineTime = timestamppb.New(deadlineTime)
 	}
-	// Marshal extra attributes
-	if jobMode {
-		if err := structExtraFromCli.Marshal(&job.ExtraAttr); err != nil {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: %s.", err))
-		}
-	} else {
-		if err := structExtraFromCli.Marshal(&step.ExtraAttr); err != nil {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: %s.", err))
-		}
-	}
-
-	if jobMode {
-		util.SetPropagatedEnviron(&job.Env, &job.GetUserEnv)
-	} else {
-		util.SetPropagatedEnviron(&step.Env, &step.GetUserEnv)
-	}
-
-	// Check the validity of the parameters
-	if jobMode {
-		if err := util.CheckJobArgs(job); err != nil {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: %s.", err))
-		}
-	} else {
-		if err := util.CheckStepArgs(step); err != nil {
-			return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: %s.", err))
-		}
-	}
-
-	var iaMeta *protos.InteractiveJobAdditionalMeta
-	if jobMode {
-		iaMeta = job.GetInteractiveMeta()
-	} else {
-		iaMeta = step.GetInteractiveMeta()
-	}
-	iaMeta.Pty = FlagPty
-	if FlagPty {
-		columns, rows, err := term.GetSize(int(os.Stdin.Fd()))
-		if err != nil {
-			return util.NewCraneErr(
-				util.ErrorSystem,
-				fmt.Sprintf("Failed to read terminal size: %s.", err),
-			)
-		}
-		if !validTerminalSize(rows, columns) {
-			return util.NewCraneErr(
-				util.ErrorSystem,
-				fmt.Sprintf("Invalid terminal size %dx%d.", rows, columns),
-			)
-		}
-		iaMeta.TerminalSize = &protos.TerminalSize{
-			Rows:    uint32(rows),
-			Columns: uint32(columns),
-		}
-	}
-
-	if FlagX11 {
-		target, port, err := util.GetX11DisplayEx(!FlagX11Fwd)
-		if err != nil {
-			return util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("Error in reading X11 $DISPLAY: %s.", err))
-		}
-
-		if !FlagX11Fwd && (target == "" || target == "localhost") {
-			if target, err = os.Hostname(); err != nil {
-				return util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("failed to get hostname: %s.", err))
-			}
-			log.Debugf("Host in $DISPLAY (%v) is invalid, using hostname: %s",
-				port-util.X11TcpPortOffset, target)
-		}
-
-		cookie, err := util.GetX11AuthCookie()
-		if err != nil {
-			return util.NewCraneErr(util.ErrorSystem, fmt.Sprintf("Error in reading X11 xauth cookies: %s.", err))
-		}
-
-		iaMeta.X11 = true
-		iaMeta.X11Meta = &protos.X11Meta{
-			Cookie:           cookie,
-			Target:           target,
-			Port:             uint32(port),
-			EnableForwarding: FlagX11Fwd,
-		}
-
-		log.Debugf("X11 forwarding enabled (%v:%d). ", target, port)
-	}
-
-	if FlagMpi != "" && FlagMpi != MpiTypePmix && FlagMpi != MpiTypePmi2 {
-		return util.NewCraneErr(util.ErrorCmdArg, fmt.Sprintf("Invalid argument: unsupported MPI type %s.", FlagMpi))
-	}
-
-	iaMeta.Mpi = FlagMpi
-
-	termEnv, exits := syscall.Getenv("TERM")
-	if exits {
-		iaMeta.TermEnv = termEnv
-	}
-	iaMeta.InteractiveType = protos.InteractiveJobType_Crun
-
-	m := new(StateMachineOfCrun)
-	m.inputFlag = FlagInput
-	m.outputFlag = FlagOutput
-	m.errorFlag = FlagErr
-
-	if FlagPty {
-		if cmd.Flags().Changed("input") || cmd.Flags().Changed("output") || cmd.Flags().Changed("err") {
-			return util.NewCraneErr(util.ErrorCmdArg, "--input/--output/--err are incompatible with --pty.")
-		} else {
-			log.Debugf("Crun with pty, set input/output/error to 0/0/none")
-			//For pty, we always set inputFlag to "0", only fwd for task 0
-			m.inputFlag = "0"
-			m.outputFlag = "0"
-			m.errorFlag = "none"
-		}
-	}
-
-	var ioMeta *protos.IoMeta
-	if jobMode {
-		ioMeta = job.IoMeta
-	} else {
-		ioMeta = step.IoMeta
-	}
-	ioMeta.OpenModeAppend = proto.Bool(true)
-	ioMeta.InputFilePattern = m.inputFlag
-	ioMeta.OutputFilePattern = m.outputFlag
-	ioMeta.ErrorFilePattern = m.errorFlag
-
-	util.WarnMailType(os.Stderr, "Warning: ", util.EffectiveMailType(structExtraFromCli.MailType, structExtraFromCli.ExtraAttr))
-
-	m.Init(job, step)
-	defer m.Close()
-	m.Run()
-
-	return m.resultError()
+	return runPreparedOptions(opts, args, prep)
 }

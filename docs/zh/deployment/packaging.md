@@ -237,9 +237,9 @@ cranesched-slurm-compat_2.0.0_amd64.deb
 
 #### cranesched-slurm-compat 软件包
 
-在需要使用独立 Slurm 兼容命令的节点上，可单独安装 `cranesched-slurm-compat`（RPM 或 DEB）。该包提供 `/usr/bin/sinfo`、`/usr/bin/squeue` 和 `/usr/bin/sbatch` 三个独立命令，版本与同次构建的 `cranesched-client` 一致。
+在需要使用独立 Slurm 兼容命令的节点上，可单独安装 `cranesched-slurm-compat`（RPM 或 DEB）。该包提供 `/usr/bin/sinfo`、`/usr/bin/squeue`、`/usr/bin/sbatch` 和 `/usr/bin/srun` 四个独立命令，版本与同次构建的 `cranesched-client` 一致。
 
-如果升级的节点曾在 `/etc/profile.d/cwrapper.sh` 中为已迁移命令（`sinfo`、`squeue`、`sbatch`）配置旧的 `cwrapper` 别名，请删除对应行，然后重新登录或在现有 shell 中执行 `unalias sinfo squeue sbatch`，以直接调用 `/usr/bin/` 下的独立命令。
+如果升级的节点曾在 `/etc/profile.d/cwrapper.sh` 中为已迁移命令（`sinfo`、`squeue`、`sbatch`、`srun`）配置旧的 `cwrapper` 别名，请删除对应行，然后重新登录或在现有 shell 中执行 `unalias sinfo squeue sbatch srun`，以直接调用 `/usr/bin/` 下的独立命令。
 
 生成软件包后，请按照[前端组件部署指南](./frontend/frontend.md)将软件包安装到相应节点，并启用 `cfored` 和 `cplugind` 服务。
 

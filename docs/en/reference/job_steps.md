@@ -110,7 +110,7 @@ Within an existing allocation, `crun --external-launcher` creates a COMMON step 
 - This mode uses the parent's full node allocation; ordinary step task-count options should not be used to set the MPI rank count. The parent's lifetime and deadline still apply.
 - With `EnableSlurmCompatibleEnv` enabled, the step exports `SLURM_EXTERNAL_LAUNCHER=1`. The frontend can also detect the mode from this variable; see [crun](../command/crun.md) for accepted values.
 
-The launcher should pass the option through the deployed Slurm compatibility entry point, such as `cwrapper srun`. Both frontend and backend must include this feature. The actual MPI launch method still depends on the MPI runtime and cluster configuration.
+The launcher should pass the option through the deployed Slurm-compatible `srun` command. Both frontend and backend must include this feature. The actual MPI launch method still depends on the MPI runtime and cluster configuration.
 
 ## Step ID Format
 

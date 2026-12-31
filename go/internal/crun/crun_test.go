@@ -17,11 +17,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/PKUHPC/CraneSched/go/generated/protos"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
+	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/proto"
 )
@@ -450,5 +452,679 @@ func TestApplyStepCompletionAckPropagatesRuntimeFailure(t *testing.T) {
 		if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != util.ErrorBackend {
 			t.Fatalf("resultError() = %v, want CraneError(%d)", err, util.ErrorBackend)
 		}
+	})
+}
+
+func TestFileWriterRoutineHonorsLocalFileAppend(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "out.log")
+	if err := os.WriteFile(path, []byte("initial\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeOnce := func(appendMode bool, payload string) string {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		src := make(chan []byte, 1)
+		m := &StateMachineOfCrun{
+			stopWriteCtx: ctx,
+			exec:         ExecutionSettings{LocalFileAppend: appendMode},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.FileWriterRoutine(path, src)
+		}()
+		src <- []byte(payload)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("FileWriterRoutine did not exit")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	if got := writeOnce(true, "appended\n"); got != "initial\nappended\n" {
+		t.Fatalf("append mode content = %q, want %q", got, "initial\nappended\n")
+	}
+	if got := writeOnce(false, "truncated\n"); got != "truncated\n" {
+		t.Fatalf("truncate mode content = %q, want %q", got, "truncated\n")
+	}
+}
+
+func TestForwardingSigHandlerQuitOnInterrupt(t *testing.T) {
+	stepCtx, stepCancel := context.WithCancel(context.Background())
+	readCtx, readCancel := context.WithCancel(stepCtx)
+	defer readCancel()
+
+	m := &StateMachineOfCrun{
+		stopStepCtx: stepCtx,
+		stopStepCb:  stepCancel,
+		stopReadCtx: readCtx,
+		sigs:        make(chan os.Signal, 1),
+		exec:        ExecutionSettings{QuitOnInterrupt: true},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.forwardingSigHandlerRoutine()
+	}()
+
+	m.sigs <- syscall.SIGINT
+	select {
+	case <-stepCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("single SIGINT did not cancel step with quitOnInterrupt=true")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("signal handler did not exit")
+	}
+}
+
+func TestStartOutputForwardingSharedLocalFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "combined.log")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	m := &StateMachineOfCrun{
+		job:                     &protos.JobToCtld{Name: "test"},
+		stopWriteCtx:            ctx,
+		chanOutputFromRemote:    make(chan []byte, 4),
+		chanErrOutputFromRemote: make(chan []byte, 4),
+		exec: ExecutionSettings{
+			Output: path,
+			Err:    path,
+		},
+	}
+	m.startOutputForwarding()
+	m.chanOutputFromRemote <- []byte("stdout-line\n")
+	m.chanErrOutputFromRemote <- []byte("stderr-line\n")
+	cancel()
+	m.writerWg.Wait()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if !strings.Contains(got, "stdout-line\n") || !strings.Contains(got, "stderr-line\n") {
+		t.Fatalf("combined local output lost data: %q", got)
+	}
+}
+
+func TestMainCrunPreservesNativeValidationOrder(t *testing.T) {
+	oldTime, oldNodes, oldPty, oldX11, oldMpi := FlagTime, FlagNodes, FlagPty, FlagX11, FlagMpi
+	t.Cleanup(func() {
+		FlagTime = oldTime
+		FlagNodes = oldNodes
+		FlagPty = oldPty
+		FlagX11 = oldX11
+		FlagMpi = oldMpi
+	})
+
+	cmd := &cobra.Command{}
+	cmd.Flags().StringVar(&FlagTime, "time", "", "")
+	cmd.Flags().Uint32VarP(&FlagNodes, NodesOptionStr, "N", 0, "")
+	cmd.Flags().BoolVar(&FlagPty, "pty", false, "")
+	cmd.Flags().BoolVar(&FlagX11, "x11", false, "")
+	cmd.Flags().StringVar(&FlagMpi, "mpi", "", "")
+	if err := cmd.ParseFlags([]string{"--time=bad"}); err != nil {
+		t.Fatal(err)
+	}
+	err := MainCrun(cmd, nil)
+	argErr, ok := errors.AsType[*util.CraneError](err)
+	if !ok || argErr.Code != util.ErrorCmdArg || argErr.Message != "Please specify program to run" {
+		t.Fatalf("MainCrun(--time=bad, no args) = %v, want missing-program error", err)
+	}
+
+	// Native step env validation (exit 5) runs before --time parsing (exit 2).
+	t.Setenv("CRANE_JOB_ID", "10")
+	t.Setenv("CRANE_NTASKS", "bad")
+	err = MainCrun(cmd, []string{"true"})
+	fmtErr, ok := errors.AsType[*util.CraneError](err)
+	if !ok || fmtErr.Code != util.ErrorInvalidFormat || !strings.Contains(fmtErr.Message, "CRANE_NTASKS") {
+		t.Fatalf("MainCrun(CRANE_NTASKS=bad --time=bad) = %v, want ErrorInvalidFormat for CRANE_NTASKS", err)
+	}
+
+	// Native -N0 validation runs before --time parsing.
+	if err := os.Unsetenv("CRANE_JOB_ID"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Unsetenv("CRANE_NTASKS"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.ParseFlags([]string{"-N", "0", "--time=bad"}); err != nil {
+		t.Fatal(err)
+	}
+	err = MainCrun(cmd, []string{"true"})
+	nodeErr, ok := errors.AsType[*util.CraneError](err)
+	if !ok || nodeErr.Code != util.ErrorCmdArg || !strings.Contains(nodeErr.Message, "--nodes must be > 0") {
+		t.Fatalf("MainCrun(-N0 --time=bad) = %v, want --nodes must be > 0", err)
+	}
+
+	// Native PTY and X11 runtime checks (exit 6) run before --mpi validation (exit 2).
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origStdin := os.Stdin
+	os.Stdin = devNull
+	t.Cleanup(func() {
+		os.Stdin = origStdin
+		_ = devNull.Close()
+	})
+	FlagTime, FlagNodes, FlagPty, FlagX11, FlagMpi = "", 0, false, false, ""
+	ptyCmd := &cobra.Command{}
+	ptyCmd.Flags().BoolVar(&FlagPty, "pty", false, "")
+	ptyCmd.Flags().StringVar(&FlagMpi, "mpi", "", "")
+	if err := ptyCmd.ParseFlags([]string{"--pty", "--mpi=bogus"}); err != nil {
+		t.Fatal(err)
+	}
+	err = MainCrun(ptyCmd, []string{"true"})
+	if ce, ok := errors.AsType[*util.CraneError](err); !ok || ce.Code != util.ErrorSystem || !strings.Contains(ce.Message, "terminal size") {
+		t.Fatalf("MainCrun(--pty --mpi=bogus on /dev/null) = %v, want ErrorSystem (terminal size)", err)
+	}
+
+	t.Setenv("DISPLAY", "")
+	if err := os.Unsetenv("DISPLAY"); err != nil {
+		t.Fatal(err)
+	}
+	FlagPty, FlagX11, FlagMpi = false, false, ""
+	x11Cmd := &cobra.Command{}
+	x11Cmd.Flags().BoolVar(&FlagX11, "x11", false, "")
+	x11Cmd.Flags().StringVar(&FlagMpi, "mpi", "", "")
+	if err := x11Cmd.ParseFlags([]string{"--x11", "--mpi=bogus"}); err != nil {
+		t.Fatal(err)
+	}
+	err = MainCrun(x11Cmd, []string{"true"})
+	if ce, ok := errors.AsType[*util.CraneError](err); !ok || ce.Code != util.ErrorSystem || !strings.Contains(ce.Message, "DISPLAY") {
+		t.Fatalf("MainCrun(--x11 --mpi=bogus without DISPLAY) = %v, want ErrorSystem (DISPLAY)", err)
+	}
+}
+
+func TestLoadCrunConfigErrors(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := loadCrunConfig(filepath.Join(dir, "missing.yaml")); err == nil {
+		t.Error("loadCrunConfig(missing.yaml) = nil, want error")
+	}
+	badPath := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(badPath, []byte(":\n\t[broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadCrunConfig(badPath); err == nil {
+		t.Error("loadCrunConfig(bad.yaml) = nil, want error")
+	}
+}
+
+func TestHandleTaskExitStatusSlurmAggregation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		slurmMode bool
+		events    []*protos.StreamCrunReply_TaskExitStatusReply
+		want      util.ExitCode
+	}{
+		{
+			name:      "Slurm ordinary 17->3",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 17},
+				{TaskId: 1, ExitCode: 3},
+			},
+			want: 17,
+		},
+		{
+			name:      "Slurm ordinary 3->17",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 3},
+				{TaskId: 1, ExitCode: 17},
+			},
+			want: 17,
+		},
+		{
+			name:      "Slurm ordinary 200->raw sig 9",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 200},
+				{TaskId: 1, ExitCode: 9, Signaled: true},
+			},
+			want: 137,
+		},
+		{
+			name:      "Slurm sig 137->ordinary 200",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 137, Signaled: true},
+				{TaskId: 1, ExitCode: 200},
+			},
+			want: 137,
+		},
+		{
+			name:      "Slurm sig 143->sig 137",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 143, Signaled: true},
+				{TaskId: 1, ExitCode: 137, Signaled: true},
+			},
+			want: 143,
+		},
+		{
+			name:      "Slurm sig 9->sig 15",
+			slurmMode: true,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 9, Signaled: true},
+				{TaskId: 1, ExitCode: 15, Signaled: true},
+			},
+			want: 143,
+		},
+		{
+			name:      "native crun 17->3 preserves last nonzero",
+			slurmMode: false,
+			events: []*protos.StreamCrunReply_TaskExitStatusReply{
+				{TaskId: 0, ExitCode: 17},
+				{TaskId: 1, ExitCode: 3},
+			},
+			want: 3,
+		},
+	} {
+		m := &StateMachineOfCrun{exec: ExecutionSettings{SlurmExitAggregation: tc.slurmMode}}
+		for _, ev := range tc.events {
+			m.handleTaskExitStatus(ev)
+		}
+		if m.taskExitCode != tc.want {
+			t.Errorf("%s = %d, want %d", tc.name, m.taskExitCode, tc.want)
+		}
+	}
+}
+
+func TestApplyStepCompletionAckOutOfMemory(t *testing.T) {
+	oom := protos.JobStatus_OutOfMemory
+	ack := &protos.StreamCrunReply_StepCompletionAckReply{Ok: true, Status: &oom}
+
+	t.Run("standalone srun OOM overrides zero and signaled exits with exit 1", func(t *testing.T) {
+		mZero := &StateMachineOfCrun{exec: ExecutionSettings{SlurmExitAggregation: true}}
+		mZero.applyStepCompletionAck(ack)
+		var cmdErr *util.CommandExitError
+		if !errors.As(mZero.resultError(), &cmdErr) || cmdErr.Code != 1 {
+			t.Fatalf("OOM after zero exit: err=%v, want CommandExitError(1)", mZero.resultError())
+		}
+
+		mSig := &StateMachineOfCrun{exec: ExecutionSettings{SlurmExitAggregation: true}}
+		mSig.handleTaskExitStatus(&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 0, ExitCode: 137, Signaled: true})
+		mSig.applyStepCompletionAck(ack)
+		if !errors.As(mSig.resultError(), &cmdErr) || cmdErr.Code != 1 {
+			t.Fatalf("OOM after signal 137: err=%v, want CommandExitError(1)", mSig.resultError())
+		}
+	})
+
+	t.Run("native crun preserves existing behavior on OOM completion", func(t *testing.T) {
+		mZero := &StateMachineOfCrun{}
+		mZero.applyStepCompletionAck(ack)
+		if err := mZero.resultError(); err != nil {
+			t.Fatalf("native crun OOM after zero exit: err=%v, want nil", err)
+		}
+
+		mSig := &StateMachineOfCrun{}
+		mSig.handleTaskExitStatus(&protos.StreamCrunReply_TaskExitStatusReply{TaskId: 0, ExitCode: 137, Signaled: true})
+		mSig.applyStepCompletionAck(ack)
+		var cmdErr *util.CommandExitError
+		if !errors.As(mSig.resultError(), &cmdErr) || cmdErr.Code != 137 {
+			t.Fatalf("native crun OOM after signal 137: err=%v, want CommandExitError(137)", mSig.resultError())
+		}
+	})
+}
+
+func TestMainCrunInvalidDebugLevelLogsOnce(t *testing.T) {
+	oldDebug, oldMem, oldMemPerCpu := FlagDebugLevel, FlagMem, FlagMemPerCpu
+	oldOut := log.StandardLogger().Out
+	oldFmt := log.StandardLogger().Formatter
+	oldLevel := log.GetLevel()
+	oldCaller := log.StandardLogger().ReportCaller
+	t.Cleanup(func() {
+		FlagDebugLevel = oldDebug
+		FlagMem = oldMem
+		FlagMemPerCpu = oldMemPerCpu
+		log.SetOutput(oldOut)
+		log.SetFormatter(oldFmt)
+		log.SetLevel(oldLevel)
+		log.SetReportCaller(oldCaller)
+	})
+
+	t.Setenv("CRANE_JOB_ID", "")
+	if err := os.Unsetenv("CRANE_JOB_ID"); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	log.SetFormatter(&log.TextFormatter{})
+
+	cmd := &cobra.Command{}
+	cmd.Flags().StringVar(&FlagDebugLevel, "debug-level", "info", "")
+	cmd.Flags().StringVar(&FlagMem, "mem", "", "")
+	cmd.Flags().StringVar(&FlagMemPerCpu, "mem-per-cpu", "", "")
+	if err := cmd.ParseFlags([]string{"--debug-level=中文", "--mem=1G", "--mem-per-cpu=1G"}); err != nil {
+		t.Fatal(err)
+	}
+	err := MainCrun(cmd, []string{"true"})
+	if argErr, ok := errors.AsType[*util.CraneError](err); !ok || argErr.Code != util.ErrorCmdArg || !strings.Contains(argErr.Message, "mutually exclusive") {
+		t.Fatalf("MainCrun(--debug-level=中文 --mem=1G --mem-per-cpu=1G) = %v, want mutual-exclusion ErrorCmdArg after reaching runPreparedOptions", err)
+	}
+	if count := strings.Count(buf.String(), "Invalid log level 中文"); count != 1 {
+		t.Fatalf("logged %d invalid debug-level warnings, want 1:\n%s", count, buf.String())
+	}
+}
+
+func TestCombinedFileWriterRoutineErrorDrainsAndReportsSystemError(t *testing.T) {
+	unwritableDir := t.TempDir()
+	stepCtx, stepCancel := context.WithCancel(context.Background())
+	writeCtx, writeCancel := context.WithCancel(context.Background())
+
+	stdoutCh := make(chan []byte, 1)
+	stderrCh := make(chan []byte, 1)
+	m := &StateMachineOfCrun{
+		stopStepCtx:  stepCtx,
+		stopStepCb:   stepCancel,
+		stopWriteCtx: writeCtx,
+		stopWriteCb:  writeCancel,
+		exec:         ExecutionSettings{FailOnLocalIOError: true},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.CombinedFileWriterRoutine(unwritableDir, stdoutCh, stderrCh)
+	}()
+
+	select {
+	case <-stepCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("open error did not cancel step context")
+	}
+
+	// Send well past channel capacity on both streams to prove the failed writer drains without deadlocking.
+	for i := range 32 {
+		select {
+		case stdoutCh <- []byte("stdout-chunk\n"):
+		case <-time.After(time.Second):
+			t.Fatalf("deadlocked sending stdout chunk %d after open error", i)
+		}
+		select {
+		case stderrCh <- []byte("stderr-chunk\n"):
+		case <-time.After(time.Second):
+			t.Fatalf("deadlocked sending stderr chunk %d after open error", i)
+		}
+	}
+
+	writeCancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("CombinedFileWriterRoutine did not exit after stopWriteCtx cancellation")
+	}
+
+	var craneErr *util.CraneError
+	if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != util.ErrorSystem {
+		t.Fatalf("resultError() = %v, want CraneError(%d)", err, util.ErrorSystem)
+	}
+}
+
+func TestWriteStandardStreamErrorPolicy(t *testing.T) {
+	fullDev, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("/dev/full unavailable: %v", err)
+	}
+	defer fullDev.Close()
+
+	for _, tc := range []struct {
+		name           string
+		failOnLocalIO  bool
+		wantStepCancel bool
+		wantErrCode    util.ExitCode
+	}{
+		{
+			name:           "native drain-only does not cancel step or fail result",
+			failOnLocalIO:  false,
+			wantStepCancel: false,
+			wantErrCode:    util.ErrorSuccess,
+		},
+		{
+			name:           "standalone srun cancels step and reports system error",
+			failOnLocalIO:  true,
+			wantStepCancel: true,
+			wantErrCode:    util.ErrorSystem,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stepCtx, stepCancel := context.WithCancel(context.Background())
+			defer stepCancel()
+			writeCtx, writeCancel := context.WithCancel(context.Background())
+
+			ch := make(chan []byte, 1)
+			m := &StateMachineOfCrun{
+				stopStepCtx:  stepCtx,
+				stopStepCb:   stepCancel,
+				stopWriteCtx: writeCtx,
+				stopWriteCb:  writeCancel,
+				exec:         ExecutionSettings{FailOnLocalIOError: tc.failOnLocalIO},
+			}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				m.writeStandardStream(fullDev, "stdout", ch)
+			}()
+
+			// Send well past channel capacity so both policies must keep draining.
+			for i := range 32 {
+				select {
+				case ch <- []byte("chunk\n"):
+				case <-time.After(time.Second):
+					t.Fatalf("deadlocked sending chunk %d", i)
+				}
+			}
+
+			if tc.wantStepCancel {
+				select {
+				case <-stepCtx.Done():
+				case <-time.After(time.Second):
+					t.Fatal("expected step cancellation on write failure")
+				}
+			} else if stepCtx.Err() != nil {
+				t.Fatal("native drain-only unexpectedly cancelled step context")
+			}
+
+			writeCancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("writeStandardStream did not exit after stopWriteCtx cancellation")
+			}
+
+			if tc.wantErrCode == util.ErrorSuccess {
+				if err := m.resultError(); err != nil {
+					t.Fatalf("resultError() = %v, want nil", err)
+				}
+			} else {
+				var craneErr *util.CraneError
+				if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != tc.wantErrCode {
+					t.Fatalf("resultError() = %v, want CraneError(%d)", err, tc.wantErrCode)
+				}
+			}
+		})
+	}
+}
+
+func TestFileReaderRoutineErrorsReportLocalIOErr(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"missing file", filepath.Join(dir, "absent.in")},
+		{"directory read error", dir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stepCtx, stepCancel := context.WithCancel(context.Background())
+			readCtx, readCancel := context.WithCancel(stepCtx)
+			defer readCancel()
+
+			m := &StateMachineOfCrun{
+				job:                &protos.JobToCtld{Name: "test"},
+				stopStepCtx:        stepCtx,
+				stopStepCb:         stepCancel,
+				stopReadCtx:        readCtx,
+				stopReadCb:         readCancel,
+				chanInputFromLocal: make(chan []byte, 4),
+				exec:               ExecutionSettings{FailOnLocalIOError: true},
+			}
+			m.startInputRoutine(func() { m.FileReaderRoutine(tc.path) })
+			m.inputWg.Wait()
+
+			if stepCtx.Err() == nil {
+				t.Fatal("input failure did not cancel step context")
+			}
+			var craneErr *util.CraneError
+			if err := m.resultError(); !errors.As(err, &craneErr) || craneErr.Code != util.ErrorSystem {
+				t.Fatalf("resultError() = %v, want CraneError(%d)", err, util.ErrorSystem)
+			}
+			// Native mode preserves historical exit 0 behavior when FailOnLocalIOError is false.
+			m.exec.FailOnLocalIOError = false
+			if err := m.resultError(); err != nil {
+				t.Fatalf("native mode resultError() = %v, want nil", err)
+			}
+		})
+	}
+
+	t.Run("full input channel does not block step cancellation on read failure", func(t *testing.T) {
+		stepCtx, stepCancel := context.WithCancel(context.Background())
+		readCtx, readCancel := context.WithCancel(stepCtx)
+		defer readCancel()
+
+		ch := make(chan []byte, 1)
+		ch <- []byte("buffered")
+		m := &StateMachineOfCrun{
+			stopStepCtx:        stepCtx,
+			stopStepCb:         stepCancel,
+			stopReadCtx:        readCtx,
+			stopReadCb:         readCancel,
+			chanInputFromLocal: ch,
+			exec:               ExecutionSettings{FailOnLocalIOError: true},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.failLocalInputReader()
+		}()
+		select {
+		case <-stepCtx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("failLocalInputReader blocked on full chanInputFromLocal before cancelling step")
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("failLocalInputReader did not return promptly")
+		}
+	})
+
+	t.Run("FIFO input stops promptly on cancellation (unopened and idle-open) and forwards ordinary EOF", func(t *testing.T) {
+		// 1. Unopened FIFO must not block open() or inputWg.Wait() after cancellation.
+		unopenedFifo := filepath.Join(dir, "unopened.fifo")
+		if err := syscall.Mkfifo(unopenedFifo, 0600); err != nil {
+			t.Fatal(err)
+		}
+		readCtx1, cancel1 := context.WithCancel(context.Background())
+		m1 := &StateMachineOfCrun{
+			job:                &protos.JobToCtld{Name: "test"},
+			stopReadCtx:        readCtx1,
+			chanInputFromLocal: make(chan []byte, 4),
+		}
+		m1.startInputRoutine(func() { m1.FileReaderRoutine(unopenedFifo) })
+		time.Sleep(30 * time.Millisecond)
+		cancel1()
+		done1 := make(chan struct{})
+		go func() { m1.inputWg.Wait(); close(done1) }()
+		select {
+		case <-done1:
+		case <-time.After(time.Second):
+			t.Fatal("unopened FIFO FileReaderRoutine hung after stopReadCtx cancellation")
+		}
+
+		// 2. Open-but-idle FIFO forwards marker and exits promptly when cancelled while writer stays open.
+		idleFifo := filepath.Join(dir, "idle.fifo")
+		if err := syscall.Mkfifo(idleFifo, 0600); err != nil {
+			t.Fatal(err)
+		}
+		readCtx2, cancel2 := context.WithCancel(context.Background())
+		m2 := &StateMachineOfCrun{
+			job:                &protos.JobToCtld{Name: "test"},
+			stopReadCtx:        readCtx2,
+			chanInputFromLocal: make(chan []byte, 4),
+		}
+		m2.startInputRoutine(func() { m2.FileReaderRoutine(idleFifo) })
+		writer, err := os.OpenFile(idleFifo, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Close()
+		if _, err := writer.Write([]byte("marker\n")); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-m2.chanInputFromLocal:
+			if string(got) != "marker\n" {
+				t.Fatalf("idle FIFO chunk = %q, want marker\\n", got)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("idle FIFO did not forward marker")
+		}
+		cancel2()
+		done2 := make(chan struct{})
+		go func() { m2.inputWg.Wait(); close(done2) }()
+		select {
+		case <-done2:
+		case <-time.After(time.Second):
+			t.Fatal("idle open FIFO FileReaderRoutine hung after stopReadCtx cancellation")
+		}
+
+		// 3. Ordinary FIFO forwards payload and closes channel cleanly on writer EOF.
+		eofFifo := filepath.Join(dir, "eof.fifo")
+		if err := syscall.Mkfifo(eofFifo, 0600); err != nil {
+			t.Fatal(err)
+		}
+		readCtx3, cancel3 := context.WithCancel(context.Background())
+		defer cancel3()
+		m3 := &StateMachineOfCrun{
+			job:                &protos.JobToCtld{Name: "test"},
+			stopReadCtx:        readCtx3,
+			chanInputFromLocal: make(chan []byte, 4),
+		}
+		m3.startInputRoutine(func() { m3.FileReaderRoutine(eofFifo) })
+		eofWriter, err := os.OpenFile(eofFifo, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eofWriter.Write([]byte("eof-data\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := eofWriter.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var received []byte
+		for chunk := range m3.chanInputFromLocal {
+			received = append(received, chunk...)
+		}
+		if string(received) != "eof-data\n" {
+			t.Fatalf("ordinary FIFO received %q, want eof-data\\n", received)
+		}
+		m3.inputWg.Wait()
 	})
 }

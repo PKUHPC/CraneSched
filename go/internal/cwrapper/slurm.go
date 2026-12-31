@@ -27,7 +27,6 @@ import (
 	"github.com/PKUHPC/CraneSched/go/internal/ccontrol"
 	"github.com/PKUHPC/CraneSched/go/internal/ceff"
 	"github.com/PKUHPC/CraneSched/go/internal/creport"
-	"github.com/PKUHPC/CraneSched/go/internal/crun"
 	"github.com/PKUHPC/CraneSched/go/internal/util"
 	"os"
 	"regexp"
@@ -83,14 +82,13 @@ func (w SlurmWrapper) SubCommands() []*cobra.Command {
 		scontrol(),
 		seff(),
 		sreport(),
-		srun(),
 	}
 }
 
 func (w SlurmWrapper) HasCommand(cmd string) bool {
 	return slices.Contains([]string{
 		"sacct", "sacctmgr", "salloc", "scancel",
-		"scontrol", "seff", "sreport", "srun",
+		"scontrol", "seff", "sreport",
 	}, cmd)
 }
 
@@ -1130,65 +1128,6 @@ func sreport() *cobra.Command {
 	return cmd
 }
 
-func srun() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:                "srun",
-		Short:              "Run a job step",
-		Long:               "",
-		GroupID:            "slurm",
-		DisableFlagParsing: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			crun.RootCmd.Use = "srun [flags] executable"
-			crun.RootCmd.InitDefaultHelpFlag()
-			// Slurm uses -V for version and -v for verbose.
-			crun.RootCmd.Flags().BoolP("version", "V", false, "version for srun")
-			for i, arg := range args {
-				if isSlurmVerboseArg(arg) {
-					args[i] = "--verbose"
-				}
-			}
-
-			if err := crun.RootCmd.ParseFlags(args); err != nil {
-				log.Errorf("srun: error: %v", err)
-				os.Exit(util.ErrorCmdArg)
-			}
-			args = crun.RootCmd.Flags().Args()
-			if help, err := crun.RootCmd.Flags().GetBool("help"); err != nil || help {
-				return crun.RootCmd.Help()
-			}
-			if version, err := crun.RootCmd.Flags().GetBool("version"); err == nil && version {
-				fmt.Println(util.Version())
-				return nil
-			}
-			PrintSrunIgnoreDummyArgsMessage()
-			crun.RootCmd.PersistentPreRun(cmd, args)
-			if err := Validate(crun.RootCmd, args); err != nil {
-				log.Errorf("srun: error: %v", err)
-				os.Exit(util.ErrorCmdArg)
-			}
-
-			return crun.RootCmd.RunE(crun.RootCmd, args)
-		},
-	}
-	cmd.Flags().StringVar(&crun.FlagCpuBind, "cpu-bind", "", "CPU affinity: threads or none, optionally with quiet or verbose")
-	// not implement features:
-	cmd.Flags().StringVarP(&crun.FlagNTasks, "ntasks", "n", "", "")
-	cmd.Flags().StringVar(&crun.FlagMultiProg, "multi-prog", "", "")
-	cmd.Flags().StringVarP(&crun.FlagOversubscribe, "oversubscribe", "s", "", "")
-	cmd.Flags().StringVarP(&crun.FlagWait, "wait", "w", "", "")
-	cmd.Flags().StringVar(&crun.FlagMpi, "mpi", "", "")
-	cmd.Flags().StringVarP(&crun.FlagDependency, "dependency", "d", "", "")
-	cmd.Flags().BoolVarP(&crun.FlagVerbose, "verbose", "v", false, "")
-	cmd.Flags().StringVarP(&crun.FlagError, "error", "e", "", "")
-	cmd.Flags().StringVarP(&crun.FlagKillOnBadExit, "kill-on-bad-exit", "k", "", "")
-	cmd.Flags().StringVarP(&crun.FlagExtraNodeInfo, "extra-node-info", "B", "", "")
-	cmd.Flags().StringVar(&crun.FlagNTasksPerCore, "ntasks-per-core", "", "")
-	cmd.Flags().StringVarP(&crun.FlagConstraint, "constraint", "C", "", "")
-	cmd.Flags().StringVar(&crun.FlagDistribution, "distribution", "", "")
-	cmd.Flags().BoolVar(&crun.FlagLabel, "label", false, "")
-	return cmd
-}
-
 func Validate(c *cobra.Command, args []string) error {
 	if err := c.ValidateArgs(args); err != nil {
 		return err
@@ -1200,51 +1139,6 @@ func Validate(c *cobra.Command, args []string) error {
 		return err
 	}
 	return nil
-}
-
-func PrintSrunIgnoreDummyArgsMessage() {
-	if crun.FlagNTasks != "" {
-		log.Warning("The feature --ntasks/-n is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagMultiProg != "" {
-		log.Warning("The feature --multi-prog is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagOversubscribe != "" {
-		log.Warning("The feature --oversubscribe/-s is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagWait != "" {
-		log.Warning("The feature --wait/-w is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagMpi != "" {
-		log.Warning("The feature --mpi is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagDependency != "" {
-		log.Warning("The feature --dependency/-d is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagVerbose {
-		log.Warning("The feature --verbose/-v is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagError != "" {
-		log.Warning("The feature --error/-e is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagKillOnBadExit != "" {
-		log.Warning("The feature --kill-on-bad-exit/-k is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagExtraNodeInfo != "" {
-		log.Warning("The feature --extra-node-info/-B is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagNTasksPerCore != "" {
-		log.Warning("The feature --ntasks-per-core is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagConstraint != "" {
-		log.Warning("The feature --constraint/-C is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagDistribution != "" {
-		log.Warning("The feature --distribution is not yet supported by Crane, the use is ignored.")
-	}
-	if crun.FlagLabel {
-		log.Warning("The feature --label is not yet supported by Crane, the use is ignored.")
-	}
 }
 
 func PrintSallocIgnoreDummyArgsMessage() {

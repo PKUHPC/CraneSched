@@ -110,7 +110,7 @@ CraneSched区分三种类型的作业步:
 - 该模式按父作业的完整节点分配执行，不应依靠普通步骤的任务数参数控制 MPI rank 数；仍受父作业生命周期和截止时间约束。
 - 启用 `EnableSlurmCompatibleEnv` 后，步骤环境会包含 `SLURM_EXTERNAL_LAUNCHER=1`。前端也可从该变量识别外部启动器模式，取值规则见[crun](../command/crun.md)。
 
-启动器应通过部署好的 Slurm 兼容入口（如 `cwrapper srun`）传递该选项。前端与后端均需包含此功能；实际 MPI 启动方式仍取决于所用 MPI 运行时和集群配置。
+启动器应通过部署好的独立 Slurm 兼容命令 `srun` 传递该选项。前端与后端均需包含此功能；实际 MPI 启动方式仍取决于所用 MPI 运行时和集群配置。
 
 ## 作业步ID格式
 

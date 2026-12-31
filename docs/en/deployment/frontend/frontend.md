@@ -88,22 +88,35 @@ systemctl status cplugind
 
 ## Optional: Slurm Command Compatibility
 
-!!! tip
-    To make it easier for users familiar with Slurm to migrate to CraneSched, we provide the cwrapper tool. Administrators can follow the instructions below to set up aliases for Slurm commands.
+To help users familiar with Slurm transition to CraneSched, two compatibility mechanisms are provided:
 
-```bash
-cat > /etc/profile.d/cwrapper.sh << 'EOCWRAPPER'
-alias sacct='cwrapper sacct'
-alias sacctmgr='cwrapper sacctmgr'
-alias scancel='cwrapper scancel'
-alias scontrol='cwrapper scontrol'
-alias srun='cwrapper srun'
-alias salloc='cwrapper salloc'
-EOCWRAPPER
+1. **Standalone compatibility binaries (`sinfo`, `squeue`, `sbatch`, `srun`)**: These four commands are provided as standalone binaries under `/usr/bin/` via the optional `cranesched-slurm-compat` package (see the [Packaging Guide](../packaging.md#slurm-compatible-commands) for build and package details):
 
-pdcp -w login01,crane[01-04] /etc/profile.d/cwrapper.sh /etc/profile.d/cwrapper.sh
-pdsh -w login01,crane[01-04] chmod 644 /etc/profile.d/cwrapper.sh
-```
+    ```bash
+    # RPM systems
+    sudo dnf install /tmp/cranesched-slurm-compat_*.rpm
+
+    # DEB systems
+    sudo apt install ./cranesched-slurm-compat_*.deb
+    ```
+
+    !!! warning "Do not configure cwrapper aliases for standalone commands"
+        `sinfo`, `squeue`, `sbatch`, and `srun` have been retired from `cwrapper` in favor of standalone binaries. Do not define aliases for them in `/etc/profile.d/cwrapper.sh`. On upgraded hosts that previously configured legacy aliases, remove those lines and start a new login shell (or run `unalias sinfo squeue sbatch srun`).
+
+2. **`cwrapper` aliases for remaining commands (`sacct`, `sacctmgr`, `scancel`, `scontrol`, `salloc`)**: For Slurm commands without standalone binaries yet, configure aliases via `/etc/profile.d/cwrapper.sh`:
+
+    ```bash
+    cat > /etc/profile.d/cwrapper.sh << 'EOCWRAPPER'
+    alias sacct='cwrapper sacct'
+    alias sacctmgr='cwrapper sacctmgr'
+    alias scancel='cwrapper scancel'
+    alias scontrol='cwrapper scontrol'
+    alias salloc='cwrapper salloc'
+    EOCWRAPPER
+
+    pdcp -w login01,crane[01-04] /etc/profile.d/cwrapper.sh /etc/profile.d/cwrapper.sh
+    pdsh -w login01,crane[01-04] chmod 644 /etc/profile.d/cwrapper.sh
+    ```
 
 Note: cwrapper aliases only offer **basic compatibility**. To access advanced features, please use CraneSched’s command-line tools directly.
 
