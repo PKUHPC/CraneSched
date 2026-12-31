@@ -113,12 +113,14 @@ type StateMachineOfCrun struct {
 	stream grpc.BidiStreamingClient[protos.StreamCrunRequest, protos.StreamCrunReply]
 	sender *crunStreamSender
 
-	sigs               chan os.Signal
-	savedTerminalState *term.State
-	savedStdinFlags    int
-	terminalConfigured bool
-	stdinFd            int
-	stdinFlagsSaved    bool
+	sigs                    chan os.Signal
+	savedTerminalState      *term.State
+	savedStdinFlags         int
+	terminalConfigured      bool
+	inputStoppedForWaitAck  bool
+	outputForwardingStarted bool
+	stdinFd                 int
+	stdinFlagsSaved         bool
 
 	cforedReplyReceiver *CforedReplyReceiver
 
@@ -130,6 +132,7 @@ type StateMachineOfCrun struct {
 	stopReadCb              context.CancelFunc
 	stopWriteCtx            context.Context
 	stopWriteCb             context.CancelFunc
+	sigHandlerWg            sync.WaitGroup
 	inputWg                 sync.WaitGroup
 	writerWg                sync.WaitGroup
 	chanInputFromLocal      chan []byte
@@ -210,21 +213,14 @@ func (m *StateMachineOfCrun) Close() {
 	if m.stopReadCb != nil {
 		m.stopReadCb()
 	}
+	m.sigHandlerWg.Wait()
 	m.inputWg.Wait()
 	if m.stopWriteCb != nil {
 		m.stopWriteCb()
 	}
 	m.writerWg.Wait()
 
-	if m.terminalConfigured {
-		if err := term.Restore(int(os.Stdin.Fd()), m.savedTerminalState); err != nil {
-			log.Errorf("Failed to restore stdin terminal state: %s", err)
-		}
-		if _, err := unix.FcntlInt(os.Stdin.Fd(), unix.F_SETFL, m.savedStdinFlags); err != nil {
-			log.Errorf("Failed to restore stdin flags: %s", err)
-		}
-		m.terminalConfigured = false
-	}
+	m.restoreTerminal()
 
 	if m.cforedReplyReceiver != nil {
 		m.cforedReplyReceiver.MarkExpectedClose()
@@ -270,6 +266,42 @@ func (m *StateMachineOfCrun) configureTerminal() error {
 	m.savedTerminalState = state
 	m.terminalConfigured = true
 	return nil
+}
+
+func (m *StateMachineOfCrun) restoreTerminal() {
+	if !m.terminalConfigured {
+		return
+	}
+	if err := term.Restore(int(os.Stdin.Fd()), m.savedTerminalState); err != nil {
+		log.Errorf("Failed to restore stdin terminal state: %s", err)
+	}
+	if _, err := unix.FcntlInt(os.Stdin.Fd(), unix.F_SETFL, m.savedStdinFlags); err != nil {
+		log.Errorf("Failed to restore stdin flags: %s", err)
+	}
+	m.terminalConfigured = false
+}
+
+func (m *StateMachineOfCrun) drainPendingSignals() {
+	for {
+		select {
+		case <-m.sigs:
+		default:
+			return
+		}
+	}
+}
+
+func (m *StateMachineOfCrun) stopInputForWaitAck() {
+	if m.inputStoppedForWaitAck {
+		return
+	}
+	if m.stopReadCb != nil {
+		m.stopReadCb()
+	}
+	m.sigHandlerWg.Wait()
+	m.drainPendingSignals()
+	m.restoreTerminal()
+	m.inputStoppedForWaitAck = true
 }
 
 func (m *StateMachineOfCrun) StateConnectCfored() {
@@ -867,8 +899,21 @@ func (m *StateMachineOfCrun) StateJobKilling() {
 }
 
 func (m *StateMachineOfCrun) StateWaitAck() {
+	m.stopInputForWaitAck()
 	log.Debug("Waiting Ctld JOB_COMPLETION_ACK_REPLY")
-	item := <-m.cforedReplyReceiver.replyChannel
+
+	var item ReplyReceiveItem
+	select {
+	case item = <-m.cforedReplyReceiver.replyChannel:
+	case sig := <-m.sigs:
+		if sig != syscall.SIGINT {
+			return
+		}
+		fmt.Fprintln(os.Stderr, "Interrupted while waiting for completion acknowledgement; cfored will finish cleanup in the background.")
+		m.err = util.ErrorNetwork
+		m.state = End
+		return
+	}
 	cforedReply, err := item.reply, item.err
 
 	if err != nil {
@@ -887,29 +932,28 @@ func (m *StateMachineOfCrun) StateWaitAck() {
 
 	switch cforedReply.Type {
 	case protos.StreamCrunReply_TASK_IO_FORWARD:
+		if !m.outputForwardingStarted {
+			return
+		}
 		select {
 		case m.chanOutputFromRemote <- cforedReply.GetPayloadTaskIoForwardReply().Msg:
 		case <-m.stopWriteCtx.Done():
 		}
 		return // Still in WaitAck state
 	case protos.StreamCrunReply_TASK_ERR_OUTPUT_FORWARD:
+		if !m.outputForwardingStarted {
+			return
+		}
 		select {
 		case m.chanErrOutputFromRemote <- cforedReply.GetPayloadTaskIoErrOutputForwardReply().Msg:
 		case <-m.stopWriteCtx.Done():
 		}
 		return
 
-	case protos.StreamCrunReply_STEP_X11_CONN:
-		fallthrough
-	case protos.StreamCrunReply_STEP_X11_FORWARD:
-		fallthrough
-	case protos.StreamCrunReply_STEP_X11_EOF:
-		if m.X11SessionMgr != nil {
-			m.X11SessionMgr.X11ReplyChan <- cforedReply
-		} else {
-			log.Warningf("Received %s but X11 forwarding is not enabled, ignoring.",
-				cforedReply.Type.String())
-		}
+	case protos.StreamCrunReply_STEP_X11_CONN,
+		protos.StreamCrunReply_STEP_X11_FORWARD,
+		protos.StreamCrunReply_STEP_X11_EOF:
+		log.Debugf("Ignoring late %s in WaitAck state.", cforedReply.Type.String())
 		return // Still in WaitAck state
 
 	case protos.StreamCrunReply_TASK_EXIT_STATUS:
@@ -917,7 +961,7 @@ func (m *StateMachineOfCrun) StateWaitAck() {
 		return // Still in WaitAck state
 
 	case protos.StreamCrunReply_STEP_CANCEL_REQUEST:
-		log.Fatalf("Received JOB_CANCEL_REQUEST in WaitAck state, ignored.")
+		log.Debug("Ignoring duplicate STEP_CANCEL_REQUEST in WaitAck state.")
 		return
 
 	case protos.StreamCrunReply_STEP_COMPLETION_ACK_REPLY:
@@ -1455,6 +1499,7 @@ func (m *StateMachineOfCrun) initIOForwarding() {
 }
 
 func (m *StateMachineOfCrun) startOutputForwarding() {
+	m.outputForwardingStarted = true
 	startWriter := func(f func()) {
 		m.writerWg.Add(1)
 		go func() {
@@ -1509,7 +1554,11 @@ func (m *StateMachineOfCrun) startOutputForwarding() {
 }
 
 func (m *StateMachineOfCrun) startInputForwarding() {
-	go m.forwardingSigHandlerRoutine()
+	m.sigHandlerWg.Add(1)
+	go func() {
+		defer m.sigHandlerWg.Done()
+		m.forwardingSigHandlerRoutine()
+	}()
 	if strings.ToLower(m.inputFlag) == FlagIOForwardALL {
 		log.Debugf("Input from stdin to all tasks")
 		m.startStdinReader()
