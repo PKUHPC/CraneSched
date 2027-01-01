@@ -1302,10 +1302,12 @@ bool CtldClient::CranedRegister_(
 
   const bool registered =
       g_ctld_client_sm->EvGetRegisterReply(ready_reply, session);
-  if (registered && Common::CgroupManager::ShardLaunchBlocked())
-    UpdateNodeDrainState_(session, true,
-                          "Shared allocation reconciliation failed; local "
-                          "shard launch latch closed");
+  if (registered && Common::CgroupManager::ShardLaunchBlocked()) {
+    (void)Common::CgroupManager::RetryPersistShardQuarantine();
+    const bool reported = UpdateNodeDrainState_(
+        session, true, Common::CgroupManager::ShardQuarantineReason());
+    Common::CgroupManager::shard_drain_pending.store(!reported);
+  }
   return registered;
 }
 
@@ -1629,10 +1631,19 @@ bool CtldClient::Ping_() {
     req.set_cpu_load(sample->cpu_load);
     req.set_free_memory_mb(sample->free_memory_mb);
   }
-  if (Common::CgroupManager::ShardLaunchBlocked())
-    UpdateNodeDrainState_(
-        session, true,
-        "Shared device execution failure; reconciliation required");
+  if (Common::CgroupManager::ShardLaunchBlocked()) {
+    (void)Common::CgroupManager::RetryPersistShardQuarantine();
+    if (Common::CgroupManager::shard_drain_pending.load()) {
+      const bool reported = UpdateNodeDrainState_(
+          session, true, Common::CgroupManager::ShardQuarantineReason());
+      if (reported)
+        Common::CgroupManager::shard_drain_pending.store(false);
+      else
+        CRANE_LOGGER_ERROR(g_runtime_status.conn_logger,
+                           "Failed to report pending shard quarantine drain; "
+                           "will retry");
+    }
+  }
   context.set_deadline(std::chrono::system_clock::now() +
                        std::chrono::seconds(kCranedRpcTimeoutSeconds));
   crane::grpc::CranedPingReply reply;

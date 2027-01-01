@@ -304,4 +304,43 @@ TEST_F(ShardLifecycleTest, LegacyDedicatedShardRecoveryBlocksSharedInventory) {
   EXPECT_FALSE(PlanWholeGpu().IsZero());
 }
 
+TEST_F(ShardLifecycleTest, RejectsEmptyAllocationAndRecomputesReleaseOrder) {
+  EXPECT_FALSE(g_meta_container->MallocResources(60, ResourceV3{}, false));
+  EXPECT_FALSE(g_meta_container->MallocResources(60, ResourceV3{}, true));
+
+  for (const bool release_whole_first : {true, false}) {
+    SCOPED_TRACE(release_whole_first ? "whole-first" : "legacy-first");
+    ResourceInNodeV3 whole;
+    whole.GetCpuSet().cpu_count = cpu_t{1};
+    whole.SetMemoryBytes(1ULL << 20);
+    whole.SetMemorySwBytes(1ULL << 20);
+    whole.GetGres()["gpu"]["a100"].insert("/dev/nvidia3");
+    ResourceInNodeV3 legacy;
+    legacy.GetCpuSet().cpu_count = cpu_t{1};
+    legacy.SetMemoryBytes(1ULL << 20);
+    legacy.SetMemorySwBytes(1ULL << 20);
+    legacy.GetGres()["shard"]["generic"].insert("/dev/shard0");
+    ResourceV3 whole_allocation;
+    whole_allocation.AddResourceInNode("shard-n1", whole);
+    ResourceV3 legacy_allocation;
+    legacy_allocation.AddResourceInNode("shard-n1", legacy);
+    ASSERT_TRUE(g_meta_container->MallocResources(70, whole_allocation, true));
+    ASSERT_TRUE(g_meta_container->MallocResources(71, legacy_allocation, true));
+    EXPECT_EQ(FreeSlots(), 0);
+    EXPECT_TRUE(PlanWholeGpu().IsZero());
+
+    if (release_whole_first) {
+      g_meta_container->FreeResourceFromNode("shard-n1", 70);
+      EXPECT_EQ(FreeSlots(), 0);
+      g_meta_container->FreeResourceFromNode("shard-n1", 71);
+    } else {
+      g_meta_container->FreeResourceFromNode("shard-n1", 71);
+      EXPECT_EQ(FreeSlots(), 0);
+      g_meta_container->FreeResourceFromNode("shard-n1", 70);
+    }
+    EXPECT_EQ(FreeSlots(), 16);
+    EXPECT_FALSE(PlanWholeGpu().IsZero());
+  }
+}
+
 }  // namespace

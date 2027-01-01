@@ -707,10 +707,11 @@ bool JobScheduler::Init() {
       }
 
       bool defer_purge_for_array_tracking = false;
-      const bool is_legitimate_requeued_array_child =
-          job->IsArrayChild() && job->RequeueCount() > 0 &&
+      const bool is_legitimate_pending_array_child =
+          job->IsArrayChild() &&
+          (job->RequeueCount() > 0 || !job->IsArrayChildStarted()) &&
           job->ArrayJobId().has_value() && job->ArrayTaskId().has_value();
-      if (job->IsArrayChild() && !is_legitimate_requeued_array_child) {
+      if (job->IsArrayChild() && !is_legitimate_pending_array_child) {
         if (!mark_job_as_failed) {
           CRANE_ERROR(
               "Recovered array child #{} from pending queue, but array "
@@ -747,9 +748,11 @@ bool JobScheduler::Init() {
       }
 
       if (!mark_job_as_failed) {
-        if (is_legitimate_requeued_array_child) {
-          // Defer enqueueing requeued pending array children until all array
-          // parents are registered and parent/task validation succeeds.
+        if (is_legitimate_pending_array_child) {
+          // Defer enqueueing pending array children until all array parents are
+          // registered and parent/task validation succeeds. This includes
+          // requeued children and never-started children retained when an
+          // allocation commit failed.
           recovered_requeued_pending_array_children.push_back(
               {.parent_id = job->ArrayJobId().value(),
                .task_id = job->ArrayTaskId().value(),
@@ -8179,9 +8182,10 @@ void SchedulerAlgo::NodeState::UpdateResource(absl::Time start_time,
   CRANE_ASSERT(part_node_state == nullptr);
   auto update = [&](NodeState* owner, absl::Time start, absl::Time end) {
     if (start >= end) return;
-    owner->UpdateResourceInNode(start, end, res, is_release);
+    const ResourceView effective = owner->EffectiveAllocationView(res);
+    owner->UpdateResourceInNode(start, end, effective, is_release);
     for (auto* selector : owner->selectors)
-      selector->UpdateCost(craned_id, start, end, res, is_release);
+      selector->UpdateCost(craned_id, start, end, effective, is_release);
     if (owner == this) {
       for (auto* reservation : resv_node_states) {
         if (!reservation->flex) continue;
@@ -8208,7 +8212,9 @@ bool SchedulerAlgo::LocalScheduler::CalculateRunningNodesAndStartTime_(
     const absl::flat_hash_set<job_id_t>& preempting_set) {
   std::vector<NodeState*> nodes_to_sched;
   if (GetNodesAndTrySchedule_(now, job, &nodes_to_sched)) {
-    return MaterializeResource_(job);
+    if (!MaterializeResource_(job)) return false;
+    job->start_time = now;
+    return true;
   }
   if (nodes_to_sched.size() < job->node_num) {
     CRANE_TRACE(
@@ -8247,14 +8253,16 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
   std::priority_queue<node_info> topk_nodes_avail;
   int topk_ntasks_sum_avail = 0;
 
-  auto get_max_tasks = [&](const ResourceView& res_on_node) {
-    if (!(min_res_view <= res_on_node)) return 0;
+  auto get_max_tasks = [&](const NodeState* node_state,
+                           const ResourceView& res_on_node) {
+    const ResourceView required =
+        node_state->EffectiveRequirement(min_res_view);
+    if (!(required <= res_on_node)) return 0;
     if (job->req_task_res_view.IsZero()) {
       return static_cast<int>(job->ntasks_per_node_max);
     }
 
-    uint64_t extra_capacity =
-        (res_on_node - min_res_view) / job->req_task_res_view;
+    uint64_t extra_capacity = (res_on_node - required) / job->req_task_res_view;
     uint64_t max_extra = job->ntasks_per_node_max - job->ntasks_per_node_min;
     return static_cast<int>(job->ntasks_per_node_min +
                             std::min(extra_capacity, max_extra));
@@ -8294,7 +8302,7 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
       continue;
     }
 
-    int ntasks_on_node_total = get_max_tasks(node_state->res_total);
+    int ntasks_on_node_total = get_max_tasks(node_state, node_state->res_total);
     if (ntasks_on_node_total == 0) {
       if constexpr (kAlgoTraceOutput) {
         CRANE_TRACE(
@@ -8365,7 +8373,7 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
         break;
       }
     } else {
-      if (get_max_tasks(node_state->res_avail) == 0) {
+      if (get_max_tasks(node_state, node_state->res_avail) == 0) {
         continue;
       }
 
@@ -8376,7 +8384,7 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
         min_res_on_node = ResourceView::Min(min_res_on_node, res);
       }
 
-      int ntasks_on_node_avail = get_max_tasks(min_res_on_node);
+      int ntasks_on_node_avail = get_max_tasks(node_state, min_res_on_node);
       if (ntasks_on_node_avail) {
         topk_ntasks_sum_avail += ntasks_on_node_avail;
         topk_nodes_avail.push(
@@ -8417,7 +8425,6 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
       topk_nodes_avail.pop();
     }
     CRANE_ASSERT(rest_ntasks == 0);
-    job->start_time = now;
     job->craned_ids.clear();
     job->craned_ids.reserve(job->craned_id_to_task_num.size());
     for (const auto& [craned_id, _] : job->craned_id_to_task_num) {
@@ -8466,13 +8473,25 @@ bool SchedulerAlgo::LocalScheduler::Backfill_(
     const std::vector<NodeState*>& nodes_to_sched) {
   EarliestStartSubsetSelector scheduler(job, nodes_to_sched);
   if (!scheduler.CalcEarliestStartTime(now, job)) return false;
-  return job->start_time != now || MaterializeResource_(job);
+  if (job->start_time != now) return true;
+  return MaterializeResource_(job);
 }
 
 bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
     PdJobInScheduler* job,
     const std::vector<std::variant<PdJobInScheduler*, RnJobInScheduler*>>*
         resources_to_release) const {
+  auto clear_failed_plan = [&]() {
+    job->allocated_res.SetToZero();
+    job->resv_allocated_res.SetToZero();
+    job->node_affinities.clear();
+    job->planned_res.clear();
+    job->craned_id_to_task_num.clear();
+    job->craned_ids.clear();
+    job->start_time = absl::UnixEpoch();
+    return false;
+  };
+  if (job->planned_res.empty()) return clear_failed_plan();
   ResourceV3 allocated_res;
   ResourceV3 resv_allocated_res;
   JobInCtld::NodeAffinityMap node_affinities;
@@ -8490,7 +8509,9 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
               auto it =
                   released->allocated_res.EachNodeResMap().find(craned_id);
               if (it != released->allocated_res.EachNodeResMap().end()) {
-                available_res += it->second;
+                const ResourceInNodeV3 effective =
+                    node_state->EffectiveConcreteAllocation(it->second);
+                available_res += effective;
                 trial_affinity->ReleaseCpus(it->second.GetCpuSet().core_ids);
               }
             },
@@ -8522,7 +8543,7 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
           "Failed to materialize planned resources for job #{} on craned {}; "
           "resource view and concrete resource state are inconsistent",
           job->job_id, craned_id);
-      return false;
+      return clear_failed_plan();
     }
     allocated_res.AddResourceInNode(craned_id, feasible_res);
     if (node->part_node_state)
@@ -8534,6 +8555,7 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
           craned_id, std::make_unique<AffinityManager>(cpu_numa_map, cpu_ids));
   }
 
+  if (allocated_res.IsZero()) return clear_failed_plan();
   job->allocated_res = std::move(allocated_res);
   job->resv_allocated_res = std::move(resv_allocated_res);
   job->node_affinities = std::move(node_affinities);
@@ -8637,16 +8659,18 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
   const ResourceView min_res_required =
       job->req_node_res_view +
       job->req_task_res_view * job->ntasks_per_node_min;
-  auto get_capacity = [&](const ResourceView& available) -> uint32_t {
-    if (!(min_res_required <= available)) return 0;
+  auto get_capacity = [&](const NodeState* node_state,
+                          const ResourceView& available) -> uint32_t {
+    const ResourceView required =
+        node_state->EffectiveRequirement(min_res_required);
+    if (!(required <= available)) return 0;
     if (job->req_task_res_view.IsZero()) {
       return job->ntasks_per_node_max;
     }
 
-    uint64_t capacity =
-        (available - job->req_node_res_view) / job->req_task_res_view;
-    return static_cast<uint32_t>(
-        std::min<uint64_t>(capacity, job->ntasks_per_node_max));
+    const uint64_t extra = (available - required) / job->req_task_res_view;
+    return static_cast<uint32_t>(std::min<uint64_t>(
+        job->ntasks_per_node_min + extra, job->ntasks_per_node_max));
   };
 
   std::vector<uint32_t> node_capacity(nodes_to_sched.size());
@@ -8656,8 +8680,9 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
     const ResourceView& available = seg_trees[index].MinResource();
     if (job->exclusive && !(nodes_to_sched[index]->res_total <= available))
       return 0;
-    return get_capacity(job->exclusive ? nodes_to_sched[index]->res_total
-                                       : available);
+    return get_capacity(
+        nodes_to_sched[index],
+        job->exclusive ? nodes_to_sched[index]->res_total : available);
   };
   for (size_t i = 0; i < nodes_to_sched.size(); ++i) {
     node_capacity[i] = get_node_capacity(i);
@@ -8702,7 +8727,10 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
               absl::Time st = std::max(pj->start_time, seg_start);
               absl::Time ed = std::min(pj->end_time, seg_end);
               if (st >= ed) continue;
-              apply_to_tree(ni->second, st, ed, res, add);
+              apply_to_tree(
+                  ni->second, st, ed,
+                  nodes_to_sched[ni->second]->EffectiveAllocationView(res),
+                  add);
             }
           } else {
             for (const auto& [cid, res] : pj->allocated_res.EachNodeResMap()) {
@@ -8711,7 +8739,13 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
               absl::Time st = std::max(pj->start_time, seg_start);
               absl::Time ed = std::min(pj->end_time, seg_end);
               if (st >= ed) continue;
-              apply_to_tree(ni->second, st, ed, res.ToResourceView(), add);
+              const auto* node = nodes_to_sched[ni->second]->PhysicalNode();
+              const ResourceInNodeV3 effective =
+                  node->EffectiveConcreteAllocation(res);
+              apply_to_tree(
+                  ni->second, st, ed,
+                  node->EffectiveAllocationView(effective.ToResourceView()),
+                  add);
             }
           }
         },
@@ -8760,11 +8794,11 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
     remaining_tasks -= task_num - job->ntasks_per_node_min;
   }
   CRANE_ASSERT(remaining_tasks == 0);
-  job->start_time = now;
   if (!MaterializeResource_(job, &job->preempted_jobs)) {
     job->preempted_jobs.clear();
     return false;
   }
+  job->start_time = now;
   return true;
 }
 
@@ -8876,6 +8910,7 @@ void SchedulerAlgo::NodeSelect(
   }
 
   for (auto& [craned_id, node_state] : node_state_map) {
+    node_state.FinalizeSharedReplay();
     node_state.InitTimeAvailResMap(now);
     node_state.affinity_manager.ReleaseCpus(
         node_state.res_avail_v3.GetCpuSet().core_ids);
@@ -9032,10 +9067,13 @@ void SchedulerAlgo::NodeSelect(
     bool ok = scheduler->CalculateRunningNodesAndStartTime_(
         now, job, pending.qos_preempt_map, m_preempting_set_);
 
-    if (job->start_time == now) {
+    if (ok && job->start_time == now) {
       job->reason.clear();
     } else {
-      if (job->reason.empty()) {
+      if (!ok) {
+        job->start_time = absl::UnixEpoch();
+        if (job->reason.empty()) job->reason = "Resource";
+      } else if (job->reason.empty()) {
         job->reason = scheduler->has_blocked_job ? "Priority" : "Resource";
       }
       scheduler->has_blocked_job = true;

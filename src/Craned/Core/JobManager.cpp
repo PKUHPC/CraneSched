@@ -1181,6 +1181,7 @@ bool JobManager::EvCheckSupervisorRunning_() {
   std::vector<DaemonCleanupRequest> daemon_cleanup_requests;
   // Step is completing, get ownership here.
   std::vector<std::unique_ptr<StepInstance>> steps_to_clean;
+  std::vector<StepKey> cleanup_keys;
   {
     HandleUnexpectedSupervisorExits_();
 
@@ -1198,6 +1199,7 @@ bool JobManager::EvCheckSupervisorRunning_() {
       if (step == nullptr) step = owned_step.get();
       m_completing_step_retry_map_.erase(completing_it);
       if (step == nullptr) continue;
+      if (!step->IsDaemonStep()) m_cleanup_in_progress_keys_.insert(step_key);
       if (step->IsDaemonStep()) {
         std::optional<StepStatusChangeQueueElem> terminal = std::nullopt;
         if (step->pending_terminal_status.has_value() &&
@@ -1224,6 +1226,7 @@ bool JobManager::EvCheckSupervisorRunning_() {
         steps_to_clean.emplace_back(std::move(owned_step));
       else
         steps_to_clean.emplace_back(step);
+      cleanup_keys.push_back(step_key);
     }
   }
 
@@ -1322,11 +1325,14 @@ bool JobManager::EvCheckSupervisorRunning_() {
                                       }),
                               ","));
     FreeStepAllocation_(std::move(steps_to_clean));
+    absl::MutexLock lk(&m_free_job_step_mtx_);
+    for (const auto& key : cleanup_keys) m_cleanup_in_progress_keys_.erase(key);
   }
 
   {
     absl::MutexLock lk(&m_free_job_step_mtx_);
-    return m_completing_step_retry_map_.empty();
+    return m_completing_step_retry_map_.empty() &&
+           m_cleanup_in_progress_keys_.empty();
   }
 }
 
@@ -2340,6 +2346,15 @@ JobManager::GetAllocatedJobSteps() {
     for (auto& [step_id, step] : job_ptr->step_map) {
       step_status_map[step_id] = step->status;
     }
+    {
+      absl::MutexLock retry_lk(&m_free_job_step_mtx_);
+      for (const auto& [key, state] : m_completing_step_retry_map_)
+        if (key.first == job_id)
+          step_status_map[key.second] = StepStatus::Completing;
+      for (const auto& key : m_cleanup_in_progress_keys_)
+        if (key.first == job_id)
+          step_status_map[key.second] = StepStatus::Completing;
+    }
     job_steps[job_id] = std::move(step_status_map);
   }
   return job_steps;
@@ -2769,6 +2784,10 @@ void JobManager::EvCleanFreeStepsQueueCb_() {
 
       auto owned = std::move(step);
       job->step_map.erase(elem.step_id);
+      {
+        absl::MutexLock retry_lk(&m_free_job_step_mtx_);
+        m_cleanup_in_progress_keys_.insert(key);
+      }
       steps_to_free.push_back({.non_daemon = std::move(owned)});
       steps_to_free_keys.insert(key);
     }
@@ -2781,6 +2800,7 @@ void JobManager::EvCleanFreeStepsQueueCb_() {
                                ? candidate.daemon
                                : candidate.non_daemon.get();
       const StepKey key{step->job_id, step->step_id};
+      m_cleanup_in_progress_keys_.erase(key);
       if (m_completing_step_retry_map_.contains(key)) {
         CRANE_DEBUG("[Step #{}.{}] is already cleaning, ignore clean up.",
                     step->job_id, step->step_id);

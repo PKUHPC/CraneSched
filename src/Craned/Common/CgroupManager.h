@@ -34,6 +34,8 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -605,9 +607,15 @@ class CgroupManager {
   // Configured only by Craned; supervisors validate the trusted snapshot and
   // pre-created limits. The local latch closes before attempting a drain RPC.
   inline static std::atomic_bool shard_launch_blocked{false};
+  inline static std::atomic_bool shard_drain_pending{false};
   inline static std::filesystem::path shard_failure_marker;
+  inline static std::mutex shard_quarantine_mutex;
+  inline static std::string shard_quarantine_reason;
   static bool ShardLaunchBlocked();
-  inline static std::function<void(const std::string&)> shard_failure_handler;
+  static std::string ShardQuarantineReason();
+  static void SetShardLaunchBlockedFromController();
+  static bool RetryPersistShardQuarantine();
+  inline static std::function<bool(const std::string&)> shard_failure_handler;
   inline static std::function<bool(const crane::grpc::ResourceInNodeV3&)>
       shard_snapshot_validator;
   static void BlockShardLaunches(const std::string& reason);

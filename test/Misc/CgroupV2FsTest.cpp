@@ -704,7 +704,7 @@ TEST(SharedLaunchGuardTest, DurableMarkerBlocksAfterProcessLatchReset) {
   struct Restore {
     std::filesystem::path marker;
     bool latch;
-    std::function<void(const std::string&)> handler;
+    std::function<bool(const std::string&)> handler;
     ~Restore() {
       CgroupManager::shard_failure_marker = std::move(marker);
       CgroupManager::shard_launch_blocked.store(latch);
@@ -718,12 +718,55 @@ TEST(SharedLaunchGuardTest, DurableMarkerBlocksAfterProcessLatchReset) {
     blocked_before_rpc =
         CgroupManager::ShardLaunchBlocked() &&
         std::filesystem::exists(CgroupManager::shard_failure_marker);
+    return true;
   };
   CgroupManager::BlockShardLaunches("partial min write");
   EXPECT_TRUE(blocked_before_rpc);
   CgroupManager::shard_launch_blocked.store(false);  // Another daemon process.
   EXPECT_TRUE(CgroupManager::ShardLaunchBlocked());
-  EXPECT_EQ(ReadText(CgroupManager::shard_failure_marker), "partial min write");
+  EXPECT_EQ(ReadText(CgroupManager::shard_failure_marker),
+            std::string(kShardQuarantineReasonPrefix) + "partial min write");
+}
+
+TEST(SharedLaunchGuardTest,
+     FailedMarkerWriteRetainsLatchAndControllerQuarantineAcrossRestart) {
+  FakeCgroupFs fs;
+  const auto old_marker = CgroupManager::shard_failure_marker;
+  const bool old_latch = CgroupManager::shard_launch_blocked.load();
+  const bool old_pending = CgroupManager::shard_drain_pending.load();
+  auto old_handler = std::move(CgroupManager::shard_failure_handler);
+  struct Restore {
+    std::filesystem::path marker;
+    bool latch;
+    bool pending;
+    std::function<bool(const std::string&)> handler;
+    ~Restore() {
+      CgroupManager::shard_failure_marker = std::move(marker);
+      CgroupManager::shard_launch_blocked.store(latch);
+      CgroupManager::shard_drain_pending.store(pending);
+      CgroupManager::shard_failure_handler = std::move(handler);
+    }
+  } restore{old_marker, old_latch, old_pending, std::move(old_handler)};
+  CgroupManager::shard_failure_marker =
+      fs.Root() / "missing-dir" / "shard-launch-blocked";
+  CgroupManager::shard_launch_blocked.store(false);
+  CgroupManager::shard_drain_pending.store(false);
+  bool handler_called = false;
+  CgroupManager::shard_failure_handler = [&](const std::string&) {
+    handler_called = true;
+    return false;
+  };
+  CgroupManager::BlockShardLaunches("local marker write failed");
+  EXPECT_TRUE(handler_called);
+  EXPECT_TRUE(CgroupManager::ShardLaunchBlocked());
+  EXPECT_TRUE(CgroupManager::shard_drain_pending.load());
+  EXPECT_FALSE(std::filesystem::exists(CgroupManager::shard_failure_marker));
+
+  // Simulate a restarted Craned receiving the controller-held quarantine state.
+  CgroupManager::shard_launch_blocked.store(false);
+  CgroupManager::SetShardLaunchBlockedFromController();
+  EXPECT_TRUE(CgroupManager::ShardLaunchBlocked());
+  EXPECT_FALSE(CgroupManager::shard_drain_pending.load());
 }
 
 }  // namespace

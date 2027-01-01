@@ -644,6 +644,8 @@ inline std::string NodeResourceError(uint32_t cpu, uint64_t memory_bytes,
 }
 
 inline constexpr uint32_t kShardProtocolVersion = 1;
+inline constexpr std::string_view kShardQuarantineReasonPrefix =
+    "[crane-shard-quarantine] ";
 using SharedDeviceMap = std::map<SlotId, crane::grpc::SharedDeviceResource>;
 
 struct SharedGpuConfig {

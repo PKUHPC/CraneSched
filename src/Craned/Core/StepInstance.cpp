@@ -83,11 +83,20 @@ StepInstance::CleanupResult StepInstance::CleanUp(bool async) {
 
     bool emptied = true;
     bool open_failed = false;
+    auto cgroup_exists = [](const std::filesystem::path& path,
+                            std::error_code& ec) {
+      if (CgroupManager::IsCgV2()) return std::filesystem::exists(path, ec);
+      if (std::filesystem::exists(
+              CgroupManager::FreezerCgroupPath(path.string()), ec) ||
+          ec)
+        return !ec;
+      return std::filesystem::exists(path, ec);
+    };
     auto destroy_child = [&](const std::string& cg_name,
                              const std::filesystem::path& path,
                              std::unique_ptr<CgroupInterface> owned) {
       std::error_code exists_ec;
-      const bool exists = std::filesystem::exists(path, exists_ec);
+      const bool exists = cgroup_exists(path, exists_ec);
       if (exists_ec) {
         open_failed = true;
         return;
@@ -101,7 +110,7 @@ StepInstance::CleanupResult StepInstance::CleanUp(bool async) {
         auto reopened = CgroupManager::CreateOrOpenCgroup(cg_name, true);
         if (!reopened.has_value() || !reopened.value()) {
           std::error_code recheck_ec;
-          if (!std::filesystem::exists(path, recheck_ec) && !recheck_ec) return;
+          if (!cgroup_exists(path, recheck_ec) && !recheck_ec) return;
           CgroupManager::ThawCgroupTreeBestEffort(path);
           open_failed = true;
           return;
@@ -117,9 +126,8 @@ StepInstance::CleanupResult StepInstance::CleanUp(bool async) {
 
     std::error_code user_ec;
     std::error_code system_ec;
-    const bool user_exists = std::filesystem::exists(user_cg_path, user_ec);
-    const bool system_exists =
-        std::filesystem::exists(system_cg_path, system_ec);
+    const bool user_exists = cgroup_exists(user_cg_path, user_ec);
+    const bool system_exists = cgroup_exists(system_cg_path, system_ec);
     if (user_ec || system_ec) {
       CRANE_ERROR(
           "[Step #{}.{}] Failed to inspect step cgroup children: {} / {}",

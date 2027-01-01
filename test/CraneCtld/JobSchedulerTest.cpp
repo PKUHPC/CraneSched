@@ -2939,7 +2939,6 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
 
     ResetSchedulerForFreshInit();
 
-    int64_t pending_child_end_sec = 0;
     if (inject_parent_write_failure) {
       auto* fault = static_cast<FailingStore*>(g_embedded_db_client.get());
       fault->fail_update_if_exists_for_id = parent_db_id;
@@ -2956,10 +2955,9 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       EXPECT_FALSE(stored.runtime_attr().array_parent_started());
       ASSERT_TRUE(g_embedded_db_client->FetchJobDataInDb(0, pending_child_db_id,
                                                          &stored));
-      EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Failed);
+      EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Pending);
       EXPECT_EQ(stored.runtime_attr().start_time().seconds(), 0);
-      pending_child_end_sec = stored.runtime_attr().end_time().seconds();
-      EXPECT_GT(pending_child_end_sec, 0);
+      EXPECT_EQ(stored.runtime_attr().end_time().seconds(), 0);
 
       g_job_scheduler->Shutdown();
       g_account_meta_container = std::make_unique<AccountMetaContainer>();
@@ -2980,8 +2978,9 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
       EXPECT_EQ(stored.runtime_attr().start_time().seconds(),
                 absl::ToUnixSeconds(first_start));
       if (inject_parent_write_failure) {
-        EXPECT_FALSE(g_embedded_db_client->FetchJobDataInDb(
+        ASSERT_TRUE(g_embedded_db_client->FetchJobDataInDb(
             0, pending_child_db_id, &stored));
+        EXPECT_EQ(stored.runtime_attr().status(), crane::grpc::Pending);
         ASSERT_TRUE(g_embedded_db_client->FetchJobDataInDb(
             0, unstarted_parent_db_id, &stored));
         EXPECT_FALSE(stored.runtime_attr().array_parent_started());
@@ -2990,13 +2989,7 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
         const auto& archived =
             static_cast<SharedTestMongodbClient*>(g_db_client.get())
                 ->ArchivedJobStatus();
-        auto archived_it = archived.find(pending_child_id);
-        ASSERT_NE(archived_it, archived.end());
-        const auto& [archived_status, archived_exit, archived_end,
-                     archived_start] = archived_it->second;
-        EXPECT_EQ(archived_status, crane::grpc::Failed);
-        EXPECT_EQ(archived_end, pending_child_end_sec);
-        EXPECT_EQ(archived_start, pending_child_end_sec);
+        EXPECT_EQ(archived.find(pending_child_id), archived.end());
       }
     }
 
@@ -3012,23 +3005,28 @@ class ArrayRequeueCancellationTest : public ::testing::Test {
           EXPECT_EQ(it->second->Dependencies().ready_time,
                     first_start + absl::Seconds(60));
         }
-        if (!child_dep_updated) {
-          auto child_dep_it = g_job_scheduler->m_pending_job_map_.find(
-              pending_child_dependent_id);
-          ASSERT_NE(child_dep_it, g_job_scheduler->m_pending_job_map_.end());
-          if (child_dep_it->second->Dependencies().deps.empty()) {
-            child_dep_updated = true;
-            EXPECT_EQ(child_dep_it->second->Dependencies().ready_time,
-                      absl::FromUnixSeconds(pending_child_end_sec) +
-                          absl::Seconds(60));
-          }
-        }
-        if (dep_updated && child_dep_updated) break;
+        if (dep_updated && (inject_parent_write_failure || child_dep_updated))
+          break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_TRUE(dep_updated);
-    EXPECT_TRUE(child_dep_updated);
+    if (inject_parent_write_failure) {
+      EXPECT_FALSE(child_dep_updated);
+      absl::MutexLock guard(&g_job_scheduler->m_pending_job_map_mtx_);
+      auto child_it =
+          g_job_scheduler->m_pending_job_map_.find(pending_child_id);
+      ASSERT_NE(child_it, g_job_scheduler->m_pending_job_map_.end());
+      EXPECT_EQ(child_it->second->RequeueCount(), 0);
+      EXPECT_FALSE(child_it->second->IsArrayChildStarted());
+      auto dep_it =
+          g_job_scheduler->m_pending_job_map_.find(pending_child_dependent_id);
+      ASSERT_NE(dep_it, g_job_scheduler->m_pending_job_map_.end());
+      EXPECT_TRUE(
+          dep_it->second->Dependencies().deps.contains(pending_child_id));
+    } else {
+      EXPECT_TRUE(child_dep_updated);
+    }
 
     g_job_scheduler->Shutdown();
 

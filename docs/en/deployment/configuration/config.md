@@ -461,12 +461,14 @@ Nodes:
   the cgroup policy, allocation snapshot, and quotas before its own launch.
   Recovery verifies existing limits read-only and never rewrites them. If a
   cgroup ACL, dmem write/readback, snapshot, or cleanup check fails, Craned
-  creates `CraneBaseDir/shard-launch-blocked` containing the reason, blocks new
-  shared or whole-GPU workload launches, and requests node drain during
-  registration/heartbeats. The marker persists across restarts: drain the node,
-  wait for affected allocations to finish or clean up, remove the marker, and
-  restart Craned. Do not manually delete snapshots under
-  `CraneBaseDir/shared-cgroup-snapshots` while allocations are running.
+  blocks new shared or whole-GPU workload launches, creates
+  `CraneBaseDir/shard-launch-blocked` when writable, and requests node drain
+  during registration/heartbeats, retrying failed drain requests. The marker
+  and controller-held drain reason persist quarantine across restarts even when
+  the local marker cannot be written. To reconcile, drain the node, wait for
+  affected allocations to finish or clean up, clear the node drain and remove
+  the marker if present, then restart Craned. Do not manually delete snapshots
+  under `CraneBaseDir/shared-cgroup-snapshots` while allocations are running.
 
 ### Queue Limits
 

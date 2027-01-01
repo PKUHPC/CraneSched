@@ -1184,24 +1184,85 @@ bool CgroupManager::ShardLaunchBlocked() {
   return blocked || bool(ec);
 }
 
-void CgroupManager::BlockShardLaunches(const std::string& reason) {
-  const bool first_failure = !shard_launch_blocked.exchange(true);
-  if (!shard_failure_marker.empty()) {
-    const int fd =
-        open(shard_failure_marker.c_str(),
-             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd >= 0) {
-      if (write(fd, reason.data(), reason.size()) < 0)
-        CRANE_ERROR("Failed to record shared launch quarantine reason");
-      close(fd);
-    } else if (errno != EEXIST) {
-      CRANE_ERROR("Cannot persist shared launch quarantine: {}",
-                  strerror(errno));
+std::string CgroupManager::ShardQuarantineReason() {
+  std::lock_guard lock(shard_quarantine_mutex);
+  if (!shard_quarantine_reason.empty()) return shard_quarantine_reason;
+  return std::string(kShardQuarantineReasonPrefix) +
+         "Shared device quarantine requires reconciliation";
+}
+
+namespace {
+bool PersistShardMarker(const std::filesystem::path& marker,
+                        const std::string& reason) {
+  if (marker.empty()) return false;
+  const int fd =
+      open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+           0600);
+  if (fd >= 0) {
+    size_t written = 0;
+    while (written < reason.size()) {
+      const ssize_t n =
+          write(fd, reason.data() + written, reason.size() - written);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        CRANE_ERROR("Failed to record shared launch quarantine reason: {}",
+                    strerror(errno));
+        break;
+      }
+      written += static_cast<size_t>(n);
     }
+    close(fd);
+    // The created file itself is the durable latch even if the disk ran out
+    // of space while recording the diagnostic reason.
+    return true;
   }
-  if (first_failure) {
+  if (errno == EEXIST) return true;
+  CRANE_ERROR("Cannot persist shared launch quarantine: {}", strerror(errno));
+  return false;
+}
+}  // namespace
+
+bool CgroupManager::RetryPersistShardQuarantine() {
+  if (!shard_launch_blocked.load()) return true;
+  if (shard_failure_marker.empty()) return false;
+  std::error_code ec;
+  if (std::filesystem::exists(shard_failure_marker, ec) && !ec) return true;
+  if (ec) return false;
+  return PersistShardMarker(shard_failure_marker, ShardQuarantineReason());
+}
+
+void CgroupManager::SetShardLaunchBlockedFromController() {
+  shard_launch_blocked.store(true);
+  shard_drain_pending.store(false);
+  std::lock_guard lock(shard_quarantine_mutex);
+  if (shard_quarantine_reason.empty())
+    shard_quarantine_reason = std::string(kShardQuarantineReasonPrefix) +
+                              "Controller holds the shared-device quarantine";
+}
+
+void CgroupManager::BlockShardLaunches(const std::string& reason) {
+  const std::string prefixed_reason =
+      std::string(kShardQuarantineReasonPrefix) + reason;
+  {
+    std::lock_guard lock(shard_quarantine_mutex);
+    shard_quarantine_reason = prefixed_reason;
+  }
+  const bool first_failure = !shard_launch_blocked.exchange(true);
+  const bool marker_persisted =
+      RetryPersistShardQuarantine() || shard_failure_marker.empty();
+  const bool needs_report =
+      first_failure || !marker_persisted || shard_drain_pending.load();
+  if (needs_report) {
     CRANE_ERROR("Blocking new shard launches: {}", reason);
-    if (shard_failure_handler) shard_failure_handler(reason);
+    if (shard_failure_handler) {
+      const bool reported = shard_failure_handler(prefixed_reason);
+      shard_drain_pending.store(!reported);
+      if (!reported)
+        CRANE_ERROR(
+            "Failed to report shard quarantine drain to CraneCtld; will retry");
+    } else {
+      shard_drain_pending.store(true);
+    }
   }
 }
 
@@ -1336,7 +1397,14 @@ CgroupManager::AllocateAndGetCgroup(
     const std::string& cgroup_str,
     const crane::grpc::ResourceInNodeV3& resource, bool recover,
     std::uint64_t min_mem, CgroupLevel level) {
-  if (resource.gres().name_type_map().contains("shard")) {
+  const bool legacy_shard = resource.gres().name_type_map().contains("shard") &&
+                            resource.shared_devices().empty();
+  if (resource.gres().name_type_map().contains("shard") && !legacy_shard) {
+    BlockShardLaunches(
+        "Shared allocation cannot also carry dedicated shard devices");
+    return std::unexpected(CraneErrCode::ERR_CGROUP);
+  }
+  if (legacy_shard && !recover) {
     BlockShardLaunches(
         "Legacy controller sent shard as an exclusive device slot");
     return std::unexpected(CraneErrCode::ERR_CGROUP);

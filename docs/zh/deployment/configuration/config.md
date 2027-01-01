@@ -402,7 +402,7 @@ Nodes:
 - 共享分配与整卡 GPU 分配互斥：只要该 GPU 仍有 shard 被占用，整卡请求就不会被调度；分配整卡后也不会再分配该 GPU 的 shard。释放会幂等恢复库存。
 - 作业可用 `--gres=shard:a100:4`（或 `--gres=shard:4`）请求 shard，必须是单节点；`shard` 请求不支持数组作业、reservation 或共享容器步骤，多节点请求和单个 `shard` 映射绑定多个 GPU 文件会被拒绝。普通 GPU 节点不配置 `shard` 时无需设置 `DmemRegion`，原有整卡行为不变。
 - 启用 `EnableSlurmCompatibleEnv` 时，共享分配还会生成 `SLURM_SHARDS_ON_NODE` 和 `SLURM_SHARD_MEM_PER_GPU`（每项为 `PCI=<MiB>M`，逗号分隔，例如 `0000:03:00.0=1024M`）；无论开关是否启用，都会清除继承的同名旧变量。详见[作业环境变量](../../reference/job_env_vars.md)。
-- 启用 `ConstrainDeviceMemory` 时，Craned 在启动工作负载前写入并回读 `dmem.max`/`dmem.min`；Supervisor 启动前重新校验 cgroup 策略、分配快照和配额，恢复只读校验且不回写运行中配额。若 cgroup ACL、dmem 写入/回读、快照或清理失败，Craned 会创建 `CraneBaseDir/shard-launch-blocked`（内容为原因），阻止新的共享或整卡 GPU 工作负载启动，并在注册/心跳时请求节点 drain。该标记跨重启保留；处理时先 drain 节点、等待相关分配清理或结束后删除标记并重启 Craned。不要在运行中手动删除 `CraneBaseDir/shared-cgroup-snapshots` 下的快照。
+- 启用 `ConstrainDeviceMemory` 时，Craned 在启动工作负载前写入并回读 `dmem.max`/`dmem.min`；Supervisor 启动前重新校验 cgroup 策略、分配快照和配额，恢复只读校验且不回写运行中配额。若 cgroup ACL、dmem 写入/回读、快照或清理失败，Craned 会阻止新的共享或整卡 GPU 工作负载启动，在可写时创建 `CraneBaseDir/shard-launch-blocked`（内容为原因），并在注册/心跳时请求节点 drain、重试失败的 drain 请求。即使本地标记无法写入，控制器侧保存的 drain 原因仍会在重启后维持隔离。处理时先 drain 节点、等待相关分配清理或结束，清除节点 drain 并在标记仍存在时删除标记，然后重启 Craned。不要在运行中手动删除 `CraneBaseDir/shared-cgroup-snapshots` 下的快照。
 
 ### 队列限制
 

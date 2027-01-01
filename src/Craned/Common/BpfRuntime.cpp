@@ -252,6 +252,21 @@ BpfResult BpfRuntimeInfo::ResolveIndices_(
   }
   if (m_indices_.size() + missing > MAX_MANAGED_DEVICES)
     return std::unexpected("Too many managed device files (maximum 4096)");
+  if (missing > 0) {
+    bpf_cgroup_storage_key key{}, next{};
+    const bpf_cgroup_storage_key* previous = nullptr;
+    size_t active_policies = 0;
+    while (bpf_map_get_next_key(m_policies_fd_, previous, &next) == 0) {
+      ++active_policies;
+      key = next;
+      previous = &key;
+    }
+    if (errno != ENOENT) return Error("Enumerate device policies");
+    if (active_policies > 0)
+      return std::unexpected(
+          "Cannot add managed device keys while device policies are active; "
+          "drain all jobs before changing device configuration");
+  }
 
   std::vector<std::pair<DeviceKey, uint32_t>> added;
   uint32_t next = 0;

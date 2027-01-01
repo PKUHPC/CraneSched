@@ -24,6 +24,8 @@
 
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
 
 #include "JobScheduler.h"
 #include "RpcService/CranedKeeper.h"
@@ -69,12 +71,6 @@ ResourceInNodeV3 WithoutLegacyDedicatedShard(
   return effective;
 }
 
-bool NodeHasLegacyDedicatedShard(const CranedMeta& node) {
-  for (const auto& [job, allocation] : node.rn_job_res_map)
-    if (HasLegacyDedicatedShard(allocation)) return true;
-  return false;
-}
-
 void SetSharedDeviceCount(crane::grpc::SharedDeviceResource* device,
                           uint64_t count) {
   device->set_shard_count(count);
@@ -96,14 +92,47 @@ void BlockSharedInventoryForLegacy(ResourceInNodeV3* available) {
     SetSharedDeviceCount(&device, 0);
 }
 
-void RestoreSharedInventoryFromTotal(ResourceInNodeV3* available,
-                                     const ResourceInNodeV3& total) {
-  for (const auto& [slot, device] : total.GetSharedDevices()) {
-    auto& target = available->GetSharedDevices()[slot];
-    target = device;
-    SetSharedDeviceCount(&target, target.shard_total());
+void RecomputeSharedAvailability(CranedMeta& node) {
+  if (node.res_total.GetSharedDevices().empty()) return;
+
+  bool legacy_owner = false;
+  std::map<SlotId, uint64_t> shard_usage;
+  std::set<SlotId> whole_gpu_usage;
+  for (const auto& [job, allocation] : node.rn_job_res_map) {
+    if (HasLegacyDedicatedShard(allocation)) {
+      legacy_owner = true;
+      continue;
+    }
+    for (const auto& [slot, device] : allocation.GetSharedDevices()) {
+      if (device.shard_count() == 0) continue;
+      auto [it, inserted] = shard_usage.emplace(slot, device.shard_count());
+      if (!inserted) it->second += device.shard_count();
+    }
+    const auto gpu = allocation.GetGres().name_type_slots_map.find("gpu");
+    if (gpu != allocation.GetGres().name_type_slots_map.end())
+      for (const auto& [type, slots] : gpu->second.type_slots_map)
+        whole_gpu_usage.insert(slots.begin(), slots.end());
   }
-  available->SetSharedInventory(true);
+
+  auto& available = node.res_avail.GetSharedDevices();
+  for (auto it = available.begin(); it != available.end();) {
+    if (!node.res_total.GetSharedDevices().contains(it->first))
+      it = available.erase(it);
+    else
+      ++it;
+  }
+  for (const auto& [slot, total_device] : node.res_total.GetSharedDevices()) {
+    auto& device = available[slot];
+    device = total_device;
+    uint64_t count = total_device.shard_total();
+    if (legacy_owner || whole_gpu_usage.contains(slot)) {
+      count = 0;
+    } else if (auto it = shard_usage.find(slot); it != shard_usage.end()) {
+      count = it->second >= count ? 0 : count - it->second;
+    }
+    SetSharedDeviceCount(&device, count);
+  }
+  node.res_avail.SetSharedInventory(true);
 }
 
 bool HasNonDefaultRuntimeState(const CranedMeta& node) {
@@ -410,6 +439,7 @@ std::shared_ptr<const CpuNumaMap> CranedMetaContainer::CranedUp(
       const auto old_total = node_meta->res_total.ToResourceView();
       node_meta->res_total = std::move(total);
       node_meta->res_avail = std::move(available);
+      RecomputeSharedAvailability(*node_meta);
       node_meta->remote_meta = CranedRemoteMeta(remote_meta);
       if (remote_meta.has_node_topo_info() &&
           remote_meta.node_topo_info().sockets() != 0) {
@@ -544,6 +574,7 @@ CranedMetaContainer::GetResvMetaMapExclusivePtr() {
 bool CranedMetaContainer::MallocResources(job_id_t job_id,
                                           const ResourceV3& resources,
                                           bool recovering) {
+  if (resources.EachNodeResMap().empty()) return false;
   std::set<PartitionId> partition_ids;
   std::set<CranedId> node_ids;
   for (const auto& [node_id, resource] : resources.EachNodeResMap()) {
@@ -570,7 +601,7 @@ bool CranedMetaContainer::MallocResources(job_id_t job_id,
   std::map<CranedId, ResourceInNodeV3> staged_avail;
   for (const auto& [id, node] : nodes) {
     const auto& allocation = resources.At(id);
-    if (allocation.IsSharedInventory()) return false;
+    if (allocation.IsSharedInventory() || allocation.IsZero()) return false;
     for (const auto& [slot, device] : allocation.GetSharedDevices()) {
       if (slot != device.slot_id() || device.shard_total() == 0 ||
           device.shard_count() == 0 ||
@@ -674,7 +705,7 @@ bool CranedMetaContainer::MallocResources(job_id_t job_id,
     node->rn_job_res_map.emplace(job_id, allocation);
     node->res_avail -= effective;
     node->res_in_use += allocation;
-    if (legacy_shard) BlockSharedInventoryForLegacy(&node->res_avail);
+    RecomputeSharedAvailability(*node);
     const auto new_available = node->res_avail.ToResourceView();
     for (const auto& partition : node->static_meta.partition_ids) {
       auto lock_it = part_locks.find(partition);
@@ -787,13 +818,7 @@ void CranedMetaContainer::FreeResourceFromNode(CranedId node_id,
   node_meta->rn_job_res_map.erase(resource_iter);
   node_meta->res_avail += effective;
   node_meta->res_in_use -= resources;
-  if (legacy_shard) {
-    if (NodeHasLegacyDedicatedShard(*node_meta))
-      BlockSharedInventoryForLegacy(&node_meta->res_avail);
-    else
-      RestoreSharedInventoryFromTotal(&node_meta->res_avail,
-                                      node_meta->res_total);
-  }
+  RecomputeSharedAvailability(*node_meta);
   for (auto& partition_meta : part_meta_ptrs) {
     PartitionGlobalMeta& part_global_meta =
         partition_meta->partition_global_meta;
@@ -1431,9 +1456,14 @@ bool CranedMetaContainer::UpdateNodeDrainState(const std::string& craned_id,
       return false;
     }
 
-    if (craned_meta->drain == is_drain) {
+    const bool update_quarantine_reason =
+        is_drain &&
+        std::string_view(reason).starts_with(kShardQuarantineReasonPrefix) &&
+        craned_meta->state_reason != reason;
+    if (craned_meta->drain == is_drain && !update_quarantine_reason) {
       if (is_drain) UnlockResReduceEvents();
     } else {
+      const bool newly_drained = is_drain && !craned_meta->drain;
       craned_meta->drain = is_drain;
       craned_meta->state_reason = reason;
       craned_meta->state_reason_uid.reset();
@@ -1442,9 +1472,11 @@ bool CranedMetaContainer::UpdateNodeDrainState(const std::string& craned_id,
       craned_meta->outage.reset();
       SyncNodeRuntimeState_(*craned_meta);
 
-      if (is_drain) {
+      if (newly_drained) {
         AddResReduceEventsAndUnlock({std::make_pair(
             absl::InfinitePast(), std::vector<CranedId>{craned_id})});
+      } else if (is_drain) {
+        UnlockResReduceEvents();
       }
     }
   }

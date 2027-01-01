@@ -53,8 +53,9 @@ class BpfRuntimeInfo {
   BpfRuntimeInfo& operator=(const BpfRuntimeInfo&) = delete;
 
   // Craned bootstraps once or reuses the existing program/maps. Existing
-  // device indices are preserved while newly configured device keys are
-  // appended. Program or map-layout changes still require drained pin reset.
+  // device indices are preserved; adding newly configured keys is only allowed
+  // after all device policies are drained. Program or map-layout changes still
+  // require drained pin reset.
   BpfResult Initialize(const ManagedDeviceKeysBySlot& device_keys_by_slot);
   // A supervisor only opens existing state and installs Craned's slot indices.
   BpfResult Connect(const ManagedDeviceIndicesBySlot& indices_by_slot);

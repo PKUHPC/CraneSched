@@ -69,6 +69,9 @@ void CranedStub::ConfigureCraned(const CranedId &craned_id,
     {
       auto node = g_meta_container->GetCranedMetaPtr(craned_id);
       is_future = node && node->static_meta.flags[NodeFlags::Future];
+      if (node && node->drain &&
+          node->state_reason.starts_with(kShardQuarantineReasonPrefix))
+        request.set_shard_launch_blocked(true);
     }
     if (is_future)
       *request.mutable_definition() =

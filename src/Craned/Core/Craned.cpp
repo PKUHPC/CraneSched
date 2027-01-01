@@ -1810,7 +1810,7 @@ void GlobalVariableInit() {
     return valid.has_value();
   };
   CgroupManager::shard_failure_handler = [](const std::string& reason) {
-    if (g_ctld_client) g_ctld_client->UpdateNodeDrainState(true, reason);
+    return g_ctld_client && g_ctld_client->UpdateNodeDrainState(true, reason);
   };
   if (g_config.CranedConf.ConstrainDeviceMemory && !CgroupManager::IsCgV2()) {
     CRANE_ERROR("ConstrainDeviceMemory requires cgroup v2; v1 is unsupported");
@@ -1916,6 +1916,8 @@ void GlobalVariableInit() {
                 crane::TraceLevelToString(applied_config.effective_level));
           }
         }
+        if (arg.req.shard_launch_blocked())
+          CgroupManager::SetShardLaunchBlockedFromController();
         // Recover jobs and steps
         // Status synchronization is handled in CtldClient.cpp
         Recover(arg.req);

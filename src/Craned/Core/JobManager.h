@@ -331,6 +331,10 @@ class JobManager {
   // only tracks cleanup polling state.
   absl::flat_hash_map<StepKey, CompletingStepState> m_completing_step_retry_map_
       ABSL_GUARDED_BY(m_free_job_step_mtx_);
+  // Keys moved into a cleanup caller but not yet proven complete. Reconnect
+  // snapshots report them as Completing while cleanup is in flight.
+  absl::flat_hash_set<StepKey> m_cleanup_in_progress_keys_
+      ABSL_GUARDED_BY(m_free_job_step_mtx_);
   using StepCleanupPromise = std::shared_ptr<std::promise<CraneErrCode>>;
   absl::flat_hash_map<StepKey, std::vector<StepCleanupPromise>>
       m_step_cleanup_waiters_ ABSL_GUARDED_BY(m_free_job_step_mtx_);
