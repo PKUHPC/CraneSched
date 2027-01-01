@@ -1180,7 +1180,9 @@ bool CgroupManager::ShardLaunchBlocked() {
   if (shard_failure_marker.empty()) return false;
   std::error_code ec;
   const bool blocked = std::filesystem::exists(shard_failure_marker, ec);
-  if (blocked || ec) shard_launch_blocked.store(true);
+  if (blocked || ec) {
+    if (!shard_launch_blocked.exchange(true)) shard_drain_pending.store(true);
+  }
   return blocked || bool(ec);
 }
 

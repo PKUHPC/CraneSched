@@ -700,17 +700,20 @@ TEST(SharedLaunchGuardTest, DurableMarkerBlocksAfterProcessLatchReset) {
   FakeCgroupFs fs;
   const auto old_marker = CgroupManager::shard_failure_marker;
   const bool old_latch = CgroupManager::shard_launch_blocked.load();
+  const bool old_pending = CgroupManager::shard_drain_pending.load();
   auto old_handler = std::move(CgroupManager::shard_failure_handler);
   struct Restore {
     std::filesystem::path marker;
     bool latch;
+    bool pending;
     std::function<bool(const std::string&)> handler;
     ~Restore() {
       CgroupManager::shard_failure_marker = std::move(marker);
       CgroupManager::shard_launch_blocked.store(latch);
+      CgroupManager::shard_drain_pending.store(pending);
       CgroupManager::shard_failure_handler = std::move(handler);
     }
-  } restore{old_marker, old_latch, std::move(old_handler)};
+  } restore{old_marker, old_latch, old_pending, std::move(old_handler)};
   CgroupManager::shard_failure_marker = fs.Root() / "shard-launch-blocked";
   CgroupManager::shard_launch_blocked.store(false);
   bool blocked_before_rpc = false;
@@ -724,6 +727,7 @@ TEST(SharedLaunchGuardTest, DurableMarkerBlocksAfterProcessLatchReset) {
   EXPECT_TRUE(blocked_before_rpc);
   CgroupManager::shard_launch_blocked.store(false);  // Another daemon process.
   EXPECT_TRUE(CgroupManager::ShardLaunchBlocked());
+  EXPECT_TRUE(CgroupManager::shard_drain_pending.load());
   EXPECT_EQ(ReadText(CgroupManager::shard_failure_marker),
             std::string(kShardQuarantineReasonPrefix) + "partial min write");
 }
