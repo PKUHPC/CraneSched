@@ -24,6 +24,7 @@
 #include <expected>
 #include <format>
 #include <fpm/fixed.hpp>
+#include <string_view>
 #include <unordered_map>
 
 #include "protos/Crane.pb.h"
@@ -170,6 +171,8 @@ constexpr uint64_t kEraseResvIntervalSec = 5;
 
 constexpr const char* const kCrunFwdALL = "all";
 constexpr const char* const kCrunFwdNONE = "none";
+inline constexpr std::string_view kCforedConnectionFailureReason =
+    "Cfored connection failure";
 
 constexpr uint32_t kMaxReconnectAttempts = 1000;
 constexpr uint32_t kMaxReconnectIntervalSec = 60;

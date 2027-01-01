@@ -84,6 +84,12 @@ void SetStepToDNodelist(const std::vector<CranedId>& craned_ids,
   }
 }
 
+bool IsCforedDisconnectFailure_(crane::grpc::JobStatus status,
+                                std::string_view reason) {
+  return status == crane::grpc::JobStatus::Failed &&
+         reason == kCforedConnectionFailureReason;
+}
+
 }  // namespace
 
 PodMetaInJob::PodMetaInJob(const crane::grpc::PodJobAdditionalMeta& rhs)
@@ -1565,9 +1571,13 @@ crane::grpc::StepToD CommonStepInCtld::GetStepToD(
 bool CommonStepInCtld::RecordMpiCancellation() {
   // Cancelling one node may break another node's Fence before it receives
   // its own cancellation. Preserve whichever cause the controller saw first.
-  return Status() == crane::grpc::Running && (IsPmi2() || IsPmix()) &&
-         SetPendingFinalResultIfUnset(crane::grpc::Cancelled,
-                                      ExitCode::EC_TERMINATED);
+  if (Status() == crane::grpc::Running && (IsPmi2() || IsPmix()) &&
+      SetPendingFinalResultIfUnset(crane::grpc::Cancelled,
+                                   ExitCode::EC_TERMINATED)) {
+    provisional_mpi_cancel = true;
+    return true;
+  }
+  return false;
 }
 
 std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
@@ -1586,6 +1596,9 @@ CommonStepInCtld::StepStatusChange(
                craned_id);
     return std::nullopt;
   }
+
+  const auto prev_pending_status = this->PendingFinalStatus();
+  const auto prev_pending_exit_code = this->PendingFinalExitCode();
 
   /**
    * Step final status
@@ -1622,10 +1635,56 @@ CommonStepInCtld::StepStatusChange(
     }
   }
 
+  auto record_reported_final_status =
+      [&](crane::grpc::JobStatus reported_status, uint32_t reported_exit_code) {
+        if (reported_status == crane::grpc::JobStatus::Completed) {
+          confirmed_completed_nodes.insert(craned_id);
+          return;
+        }
+        // A node that already reported natural Completed (0) may still emit a
+        // late synthetic Cancelled/EC_TERMINATED if FreeSteps removed the step
+        // before a reordered TerminateStep arrived. Do not let that overwrite
+        // the step's final status.
+        if (confirmed_completed_nodes.contains(craned_id) &&
+            reported_status == crane::grpc::JobStatus::Cancelled &&
+            reported_exit_code == ExitCode::EC_TERMINATED) {
+          return;
+        }
+        const bool is_cfored_disconnect =
+            IsCforedDisconnectFailure_(reported_status, reason);
+        if (is_cfored_disconnect && job != nullptr &&
+            (job->CancelRequested() || job->IsAllocationCleaningUp())) {
+          reported_status = crane::grpc::JobStatus::Cancelled;
+        }
+        if (!is_cfored_disconnect && pending_final_from_cfored_disconnect) {
+          this->SetPendingFinalStatus(reported_status);
+          this->SetPendingFinalExitCode(reported_exit_code);
+          pending_final_from_cfored_disconnect = false;
+          return;
+        }
+        if (this->SetPendingFinalResultIfUnset(reported_status,
+                                               reported_exit_code)) {
+          pending_final_from_cfored_disconnect = is_cfored_disconnect;
+        }
+      };
+
   if (new_status == crane::grpc::JobStatus::Completing &&
-      final_status.has_value() && IsFinishedStepStatus(*final_status) &&
-      *final_status != crane::grpc::JobStatus::Completed) {
-    this->SetPendingFinalResultIfUnset(*final_status, exit_code);
+      final_status.has_value() && IsFinishedStepStatus(*final_status)) {
+    record_reported_final_status(*final_status, exit_code);
+  }
+
+  if ((this->Status() == crane::grpc::JobStatus::Running ||
+       this->Status() == crane::grpc::JobStatus::Completing) &&
+      new_status == crane::grpc::JobStatus::Completing &&
+      m_completing_nodes_.contains(craned_id)) {
+    if (this->PendingFinalStatus() != prev_pending_status ||
+        this->PendingFinalExitCode() != prev_pending_exit_code) {
+      context->rn_step_raw_ptrs.insert(this);
+    }
+    CRANE_DEBUG(
+        "[Step #{}.{}] Ignoring duplicate Completing status from node {}.",
+        job_id, this->StepId(), craned_id);
+    return std::nullopt;
   }
 
   bool step_finished{false};
@@ -1644,9 +1703,7 @@ CommonStepInCtld::StepStatusChange(
       this->NodeConfiguredWithCleanupIntent(craned_id);
       context->rn_step_raw_ptrs.insert(this);
     } else if (IsFinishedStepStatus(new_status)) {
-      if (new_status != crane::grpc::JobStatus::Completed) {
-        this->SetPendingFinalResultIfUnset(new_status, exit_code);
-      }
+      record_reported_final_status(new_status, exit_code);
       this->NodeConfiguredWithTerminal(craned_id, timestamp, is_synthetic);
       context->rn_step_raw_ptrs.insert(this);
     } else {
@@ -1742,9 +1799,7 @@ CommonStepInCtld::StepStatusChange(
             craned_id, util::StepStatusToString(new_status));
         return std::nullopt;
       }
-      if (new_status != crane::grpc::JobStatus::Completed) {
-        this->SetPendingFinalResultIfUnset(new_status, exit_code);
-      }
+      record_reported_final_status(new_status, exit_code);
       if (this->Status() == crane::grpc::JobStatus::Running) {
         // Terminal before CTLD observes Completing means the final result is
         // known, but step-level cleanup has not been requested yet.
@@ -1799,6 +1854,14 @@ CommonStepInCtld::StepStatusChange(
   // User proc stopped but step is NOT released — terminal will arrive after
   // cleanup.
   if (step_all_completing) {
+    // If every execution node explicitly reported Completed before a
+    // provisional MPI cancellation took effect, preserve Completed (0:0).
+    if (provisional_mpi_cancel &&
+        confirmed_completed_nodes.size() == this->ExecutionNodes().size()) {
+      this->SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
+      this->SetPendingFinalExitCode(0U);
+      provisional_mpi_cancel = false;
+    }
     CRANE_INFO("[Step #{}.{}] Status :{},last status:{}, triggering cleanup.",
                job_id, step_id, crane::grpc::JobStatus::Completing,
                this->Status());
@@ -1876,7 +1939,7 @@ CommonStepInCtld::StepStatusChange(
       this->SetExitCode(this->PendingFinalExitCode());
     } else {
       this->SetStatus(crane::grpc::JobStatus::Completed);
-      this->SetExitCode(exit_code);
+      this->SetExitCode(0U);
     }
     CRANE_INFO("[Step #{}.{}] FINISHED with status {}.", job_id, step_id,
                this->Status());

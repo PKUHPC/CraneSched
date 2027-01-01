@@ -961,6 +961,12 @@ struct CommonStepInCtld : StepInCtld {
   // A failed frontend completion write must not be ACKed by a later status
   // callback. The frontend retries until its cleanup intent is durable.
   bool completion_persistence_pending{false};
+  // Tracks whether PendingFinalStatus was populated provisionally by
+  // RecordMpiCancellation() or by a Cfored disconnect failure so natural
+  // all-node completion / explicit controller termination can reconcile it.
+  bool provisional_mpi_cancel{false};
+  std::unordered_set<CranedId> confirmed_completed_nodes;
+  bool pending_final_from_cfored_disconnect{false};
   // TODO: Schedule thread should fill in following job map
   std::unordered_map<task_id_t, ResourceInNodeV3> task_res_map;
   std::unordered_map<CranedId, std::set<task_id_t>> craned_task_map;

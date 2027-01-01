@@ -237,6 +237,7 @@ class JobManager {
     crane::grpc::TerminateSource terminate_source{
         crane::grpc::TERMINATE_SOURCE_USER_CANCEL};
     bool mark_as_orphaned{false};
+    std::optional<std::chrono::steady_clock::time_point> status_wait_deadline;
     std::promise<void> terminate_prom;
   };
 

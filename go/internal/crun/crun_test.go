@@ -1128,3 +1128,280 @@ func TestFileReaderRoutineErrorsReportLocalIOErr(t *testing.T) {
 		m3.inputWg.Wait()
 	})
 }
+
+func TestCrunSignalTransitionsToJobKillingAndSendsCancelled(t *testing.T) {
+	oldGlobalCtx := gVars.globalCtx
+	gVars.globalCtx = context.Background()
+	t.Cleanup(func() {
+		gVars.globalCtx = oldGlobalCtx
+		gVars.connectionBroken.Store(false)
+	})
+
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP} {
+		t.Run("StateWaitRes_"+sig.String(), func(t *testing.T) {
+			m := &StateMachineOfCrun{
+				state:               WaitRes,
+				sigs:                make(chan os.Signal, 2),
+				cforedReplyReceiver: &CforedReplyReceiver{replyChannel: make(chan ReplyReceiveItem, 1)},
+			}
+			m.sigs <- sig
+			m.StateWaitRes()
+			if m.state != JobKilling || !m.cancelRequested.Load() {
+				t.Fatalf("after %s in WaitRes: state=%v cancelRequested=%v, want JobKilling/true",
+					sig, m.state, m.cancelRequested.Load())
+			}
+		})
+
+		t.Run("StateReqJobId_defers_until_id_allocated_"+sig.String(), func(t *testing.T) {
+			oldQuiet := FlagQuiet
+			FlagQuiet = true
+			t.Cleanup(func() { FlagQuiet = oldQuiet })
+
+			replyCh := make(chan ReplyReceiveItem, 1)
+			m := &StateMachineOfCrun{
+				state:               ReqJobId,
+				sigs:                make(chan os.Signal, 2),
+				cforedReplyReceiver: &CforedReplyReceiver{replyChannel: replyCh},
+			}
+			m.sigs <- sig
+			m.StateReqJobId()
+			if m.state != ReqJobId || !m.cancelRequested.Load() {
+				t.Fatalf("after %s in ReqJobId: state=%v cancelRequested=%v, want ReqJobId/true",
+					sig, m.state, m.cancelRequested.Load())
+			}
+			replyCh <- ReplyReceiveItem{
+				reply: &protos.StreamCrunReply{
+					Type: protos.StreamCrunReply_STEP_ID_REPLY,
+					Payload: &protos.StreamCrunReply_PayloadStepIdReply{
+						PayloadStepIdReply: &protos.StreamCrunReply_StepIdReply{
+							Ok:     true,
+							JobId:  101,
+							StepId: 2,
+						},
+					},
+				},
+			}
+			m.StateReqJobId()
+			if m.state != JobKilling {
+				t.Fatalf("after STEP_ID_REPLY with pending cancel: state=%v, want JobKilling", m.state)
+			}
+		})
+
+		t.Run("Forwarding_sends_cancelled_"+sig.String(), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stream := &stdinTestStream{requests: make(chan *protos.StreamCrunRequest, 4)}
+			sender := newCrunStreamSender(ctx, stream)
+			defer sender.Close()
+
+			m := &StateMachineOfCrun{
+				step: &protos.StepToCtld{
+					Payload: &protos.StepToCtld_InteractiveMeta{
+						InteractiveMeta: &protos.InteractiveJobAdditionalMeta{},
+					},
+				},
+				state:               Forwarding,
+				sigs:                make(chan os.Signal, 2),
+				sender:              sender,
+				cforedReplyReceiver: &CforedReplyReceiver{replyChannel: make(chan ReplyReceiveItem, 1)},
+				exec: ExecutionSettings{
+					Input:  FlagIOForwardNONE,
+					Output: FlagIOForwardNONE,
+					Err:    FlagIOForwardNONE,
+				},
+			}
+			m.initIOForwarding()
+			defer func() {
+				m.stopReadCb()
+				m.inputWg.Wait()
+				m.stopWriteCb()
+				m.writerWg.Wait()
+			}()
+
+			// Drive StateForwarding directly so forwardingSigHandlerRoutine and
+			// the cancelRequested -> JobKilling transition are exercised end-to-end.
+			forwardingDone := make(chan struct{})
+			go func() {
+				defer close(forwardingDone)
+				m.StateForwarding()
+			}()
+			m.sigs <- sig
+			select {
+			case <-forwardingDone:
+			case <-time.After(time.Second):
+				t.Fatalf("StateForwarding did not exit on %s", sig)
+			}
+			if !m.cancelRequested.Load() {
+				t.Fatalf("cancelRequested = false after %s", sig)
+			}
+			if m.state != JobKilling {
+				t.Fatalf("StateForwarding state = %v, want JobKilling", m.state)
+			}
+			m.StateJobKilling()
+			if m.state != WaitAck {
+				t.Fatalf("StateJobKilling state = %v, want WaitAck", m.state)
+			}
+			select {
+			case req := <-stream.requests:
+				if req.Type != protos.StreamCrunRequest_STEP_COMPLETION_REQUEST ||
+					req.GetPayloadStepCompleteReq().GetStatus() != protos.JobStatus_Cancelled {
+					t.Fatalf("sent request = %+v, want STEP_COMPLETION_REQUEST(Cancelled)", req)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for STEP_COMPLETION_REQUEST")
+			}
+		})
+	}
+
+	t.Run("SIGTTOU_in_WaitRes_does_not_cancel", func(t *testing.T) {
+		m := &StateMachineOfCrun{
+			state:               WaitRes,
+			sigs:                make(chan os.Signal, 2),
+			cforedReplyReceiver: &CforedReplyReceiver{replyChannel: make(chan ReplyReceiveItem, 1)},
+		}
+		m.sigs <- syscall.SIGTTOU
+		m.StateWaitRes()
+		if m.state != WaitRes || m.cancelRequested.Load() {
+			t.Fatalf("SIGTTOU in WaitRes changed state=%v cancelRequested=%v", m.state, m.cancelRequested.Load())
+		}
+	})
+}
+
+func TestCrunWaitAckIgnoresConcurrentStepCancelRequest(t *testing.T) {
+	replyCh := make(chan ReplyReceiveItem, 4)
+	m := &StateMachineOfCrun{
+		state:               WaitAck,
+		cforedReplyReceiver: &CforedReplyReceiver{replyChannel: replyCh},
+	}
+	for _, msgType := range []protos.StreamCrunReply_CforedCrunReplyType{
+		protos.StreamCrunReply_STEP_CANCEL_REQUEST,
+		protos.StreamCrunReply_STEP_RES_ALLOC_REPLY,
+		protos.StreamCrunReply_TASK_IO_FORWARD_READY,
+	} {
+		replyCh <- ReplyReceiveItem{
+			reply: &protos.StreamCrunReply{Type: msgType},
+		}
+		m.StateWaitAck()
+		if m.state != WaitAck || m.err != util.ErrorSuccess {
+			t.Fatalf("after %s in WaitAck: state=%v err=%v, want WaitAck/ErrorSuccess",
+				msgType, m.state, m.err)
+		}
+	}
+	cancelled := protos.JobStatus_Cancelled
+	code := uint32(271)
+	replyCh <- ReplyReceiveItem{
+		reply: &protos.StreamCrunReply{
+			Type: protos.StreamCrunReply_STEP_COMPLETION_ACK_REPLY,
+			Payload: &protos.StreamCrunReply_PayloadStepCompletionAckReply{
+				PayloadStepCompletionAckReply: &protos.StreamCrunReply_StepCompletionAckReply{
+					Ok:       true,
+					Status:   &cancelled,
+					ExitCode: &code,
+				},
+			},
+		},
+	}
+	m.StateWaitAck()
+	if m.state != End || m.err != util.ErrorSuccess {
+		t.Fatalf("state after completion ack = %v err=%v, want End/ErrorSuccess", m.state, m.err)
+	}
+}
+
+func TestCrunWaitAckDiscardsOutputWhenForwardingNotStarted(t *testing.T) {
+	const chunks = 25 // exceeds chanOutputFromRemote / chanErrOutputFromRemote buffer (20)
+	replyCh := make(chan ReplyReceiveItem, chunks*2+1)
+	m := &StateMachineOfCrun{
+		state:               WaitAck,
+		cforedReplyReceiver: &CforedReplyReceiver{replyChannel: replyCh},
+	}
+	m.initIOForwarding()
+	defer func() {
+		m.stopReadCb()
+		m.stopWriteCb()
+	}()
+
+	for i := 0; i < chunks; i++ {
+		replyCh <- ReplyReceiveItem{
+			reply: &protos.StreamCrunReply{
+				Type: protos.StreamCrunReply_TASK_IO_FORWARD,
+				Payload: &protos.StreamCrunReply_PayloadTaskIoForwardReply{
+					PayloadTaskIoForwardReply: &protos.StreamCrunReply_TaskIOForwardReply{
+						Msg: []byte("stdout-chunk\n"),
+					},
+				},
+			},
+		}
+		replyCh <- ReplyReceiveItem{
+			reply: &protos.StreamCrunReply{
+				Type: protos.StreamCrunReply_TASK_ERR_OUTPUT_FORWARD,
+				Payload: &protos.StreamCrunReply_PayloadTaskIoErrOutputForwardReply{
+					PayloadTaskIoErrOutputForwardReply: &protos.StreamCrunReply_TaskIOErrOutputForwardReply{
+						Msg: []byte("stderr-chunk\n"),
+					},
+				},
+			},
+		}
+	}
+	cancelled := protos.JobStatus_Cancelled
+	replyCh <- ReplyReceiveItem{
+		reply: &protos.StreamCrunReply{
+			Type: protos.StreamCrunReply_STEP_COMPLETION_ACK_REPLY,
+			Payload: &protos.StreamCrunReply_PayloadStepCompletionAckReply{
+				PayloadStepCompletionAckReply: &protos.StreamCrunReply_StepCompletionAckReply{
+					Ok:     true,
+					Status: &cancelled,
+				},
+			},
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for m.state == WaitAck {
+			m.StateWaitAck()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("StateWaitAck deadlocked on unread output chunks when output forwarding was never started")
+	}
+	if m.state != End || m.err != util.ErrorSuccess {
+		t.Fatalf("final state = %v err = %v, want End/ErrorSuccess", m.state, m.err)
+	}
+}
+
+func TestCrunRunCommandHandlesSIGHUP(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "started")
+	m := &StateMachineOfCrun{}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- m.RunCommand(RunCommandArgs{
+			Program: "/bin/sh",
+			Args:    []string{"-c", `touch "$1"; exec sleep 30`, "_", marker},
+		})
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for RunCommand child to start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatalf("failed to send SIGHUP: %v", err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunCommand did not return promptly after SIGHUP")
+	}
+}

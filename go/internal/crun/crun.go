@@ -115,6 +115,7 @@ type StateMachineOfCrun struct {
 	sender *crunStreamSender
 
 	sigs               chan os.Signal
+	cancelRequested    atomic.Bool
 	savedTerminalState *term.State
 	savedStdinFlags    int
 	terminalConfigured bool
@@ -133,6 +134,7 @@ type StateMachineOfCrun struct {
 	stopWriteCb             context.CancelFunc
 	inputWg                 sync.WaitGroup
 	writerWg                sync.WaitGroup
+	outputForwardingStarted bool
 	chanInputFromLocal      chan []byte
 	chanOutputFromRemote    chan []byte
 	chanErrOutputFromRemote chan []byte
@@ -203,8 +205,8 @@ func (m *StateMachineOfCrun) Init(job *protos.JobToCtld, step *protos.StepToCtld
 	m.taskExitCode = 0
 	m.initIOForwarding()
 
-	m.sigs = make(chan os.Signal, 1)
-	signal.Notify(m.sigs, syscall.SIGINT, syscall.SIGTTOU)
+	m.sigs = make(chan os.Signal, 2)
+	signal.Notify(m.sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGTTOU)
 }
 
 func (m *StateMachineOfCrun) Close() {
@@ -474,7 +476,11 @@ func (m *StateMachineOfCrun) StateReqJobId() {
 					fmt.Printf("Job %d step %d allocated, waiting resources.\n", m.jobId, m.stepId)
 				}
 			}
-			m.state = WaitRes
+			if m.cancelRequested.Load() {
+				m.state = JobKilling
+			} else {
+				m.state = WaitRes
+			}
 		} else {
 			if m.step == nil {
 				_, _ = fmt.Fprintf(os.Stderr, "Failed to allocate job id: %s\n", payload.FailureReason)
@@ -486,10 +492,14 @@ func (m *StateMachineOfCrun) StateReqJobId() {
 			return
 		}
 	case sig := <-m.sigs:
-		if sig == syscall.SIGINT {
+		switch sig {
+		case syscall.SIGINT:
 			log.Tracef("SIGINT Received. Not allowed to cancel job when ReqJobId")
-		} else {
-			log.Tracef("Unhanled sig %s", sig.String())
+		case syscall.SIGTERM, syscall.SIGHUP:
+			log.Debugf("%s received while requesting job id; will cancel once allocated.", sig)
+			m.cancelRequested.Store(true)
+		default:
+			log.Tracef("Unhandled sig %s", sig.String())
 		}
 	}
 }
@@ -549,12 +559,13 @@ func (m *StateMachineOfCrun) StateWaitRes() {
 		}
 
 	case sig := <-m.sigs:
-		if sig == syscall.SIGINT {
-			log.Tracef("SIGINT Received. Cancelling the job...")
+		switch sig {
+		case syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP:
+			log.Debugf("%s received while waiting for resources. Cancelling the job...", sig)
+			m.cancelRequested.Store(true)
 			m.state = JobKilling
-		} else {
-			log.Tracef("Unhandled sig %s", sig.String())
-			m.state = JobKilling
+		default:
+			log.Tracef("Ignored signal %s in WaitRes", sig.String())
 		}
 	}
 }
@@ -614,12 +625,14 @@ func (m *StateMachineOfCrun) StateWaitForward() {
 		}
 
 	case sig := <-m.sigs:
-		m.startOutputForwarding()
-		if sig == syscall.SIGINT {
+		switch sig {
+		case syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP:
+			log.Debugf("%s received while waiting for I/O forwarding. Cancelling the job...", sig)
+			m.cancelRequested.Store(true)
+			m.startOutputForwarding()
 			m.state = JobKilling
-		} else {
-			log.Tracef("Unhanled sig %s", sig.String())
-			m.state = JobKilling
+		default:
+			log.Tracef("Ignored signal %s in WaitForward", sig.String())
 		}
 	}
 }
@@ -657,6 +670,10 @@ func (m *StateMachineOfCrun) StateForwarding() {
 	for m.state == Forwarding {
 		select {
 		case <-m.stopStepCtx.Done():
+			if m.cancelRequested.Load() {
+				m.state = JobKilling
+				break
+			}
 			request = &protos.StreamCrunRequest{
 				Type: protos.StreamCrunRequest_STEP_COMPLETION_REQUEST,
 				Payload: &protos.StreamCrunRequest_PayloadStepCompleteReq{
@@ -985,12 +1002,18 @@ func (m *StateMachineOfCrun) StateWaitAck() {
 
 	switch cforedReply.Type {
 	case protos.StreamCrunReply_TASK_IO_FORWARD:
+		if !m.outputForwardingStarted {
+			return
+		}
 		select {
 		case m.chanOutputFromRemote <- cforedReply.GetPayloadTaskIoForwardReply().Msg:
 		case <-m.stopWriteCtx.Done():
 		}
 		return // Still in WaitAck state
 	case protos.StreamCrunReply_TASK_ERR_OUTPUT_FORWARD:
+		if !m.outputForwardingStarted {
+			return
+		}
 		select {
 		case m.chanErrOutputFromRemote <- cforedReply.GetPayloadTaskIoErrOutputForwardReply().Msg:
 		case <-m.stopWriteCtx.Done():
@@ -1014,12 +1037,10 @@ func (m *StateMachineOfCrun) StateWaitAck() {
 		m.handleTaskExitStatus(cforedReply.GetPayloadTaskExitStatusReply())
 		return // Still in WaitAck state
 
-	case protos.StreamCrunReply_STEP_CANCEL_REQUEST:
-		if m.exec.FailOnLocalIOError || m.exec.SlurmExitAggregation {
-			log.Warningf("Received STEP_CANCEL_REQUEST in WaitAck state, ignoring.")
-			return
-		}
-		log.Fatalf("Received JOB_CANCEL_REQUEST in WaitAck state, ignored.")
+	case protos.StreamCrunReply_STEP_CANCEL_REQUEST,
+		protos.StreamCrunReply_STEP_RES_ALLOC_REPLY,
+		protos.StreamCrunReply_TASK_IO_FORWARD_READY:
+		log.Debugf("Received %s in WaitAck state, ignoring.", cforedReply.Type.String())
 		return
 
 	case protos.StreamCrunReply_STEP_COMPLETION_ACK_REPLY:
@@ -1117,6 +1138,7 @@ loop:
 				}
 				now := time.Now()
 				if lastSigint.Add(time.Second).After(now) {
+					m.cancelRequested.Store(true)
 					m.stopStepCb()
 					break loop
 				} else {
@@ -1127,6 +1149,12 @@ loop:
 						fmt.Println("Send interrupt once more in 1s to abort.")
 					}
 				}
+
+			case syscall.SIGTERM, syscall.SIGHUP:
+				log.Debugf("Recv signal: %v; cancelling step.", sig)
+				m.cancelRequested.Store(true)
+				m.stopStepCb()
+				break loop
 
 			default:
 				log.Tracef("Ignored signal: %v", sig)
@@ -1647,6 +1675,10 @@ func (m *StateMachineOfCrun) classifyOutputTarget(flag string) resolvedOutputTar
 }
 
 func (m *StateMachineOfCrun) startOutputForwarding() {
+	if m.outputForwardingStarted {
+		return
+	}
+	m.outputForwardingStarted = true
 	startWriter := func(f func()) {
 		m.writerWg.Add(1)
 		go func() {
@@ -1742,7 +1774,7 @@ func (m *StateMachineOfCrun) RunCommand(runCommandArgs RunCommandArgs) int {
 	}
 
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigCh)
 
 	cmd := exec.CommandContext(ctx, runCommandArgs.Program, runCommandArgs.Args...)
