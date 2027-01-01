@@ -478,7 +478,14 @@ bool JobScheduler::Init() {
       recovered_requeued_pending_array_children;
   std::unordered_map<job_id_t, job_db_id_t> deferred_ended_job_db_ids_to_purge;
   std::vector<job_id_t> failed_recovered_running_job_ids;
-  auto fail_recovered_running_job = [this, &recovered_running_jobs](
+  absl::flat_hash_set<job_id_t> reconciled_recovered_job_ids;
+  auto release_recovered_allocation = [&](JobInCtld* job) {
+    if (reconciled_recovered_job_ids.erase(job->JobId()) == 0) return;
+    for (const auto& [craned_id, _] : job->AllocatedRes().EachNodeResMap())
+      g_meta_container->FreeResourceFromNode(craned_id, job->JobId());
+  };
+  auto fail_recovered_running_job = [this, &recovered_running_jobs,
+                                     &release_recovered_allocation](
                                         job_id_t job_id, const char* reason) {
     auto job_it = recovered_running_jobs.find(job_id);
     if (job_it == recovered_running_jobs.end()) return true;
@@ -514,6 +521,7 @@ bool JobScheduler::Init() {
           "PurgeEndedJobs failed for recovered running job #{} fallback.",
           job_id);
     }
+    release_recovered_allocation(job);
     recovered_running_jobs.erase(job_it);
     return true;
   };
@@ -863,7 +871,8 @@ bool JobScheduler::Init() {
   std::vector<step_db_id_t> orphaned_recovered_step_db_ids;
   bool mark_job_invalid_db_failed = false;
   auto mark_job_invalid = [this, &recovered_running_jobs,
-                           &mark_job_invalid_db_failed](JobInCtld* job) {
+                           &mark_job_invalid_db_failed,
+                           &release_recovered_allocation](JobInCtld* job) {
     job_id_t job_id = job->JobId();
     CRANE_ERROR(
         "[Job #{}] Running job without a valid daemon step, mark the job as "
@@ -919,6 +928,7 @@ bool JobScheduler::Init() {
           "pending queue.",
           job_id);
     }
+    release_recovered_allocation(job);
     auto it = recovered_running_jobs.find(job_id);
     return recovered_running_jobs.erase(it);
   };
@@ -947,6 +957,7 @@ bool JobScheduler::Init() {
       step_snapshot.steps.erase(it);
       continue;
     }
+    reconciled_recovered_job_ids.insert(job->JobId());
     orphaned_recovered_step_db_ids.insert(orphaned_recovered_step_db_ids.end(),
                                           rejected.begin(), rejected.end());
     if (outcome_changed && !g_embedded_db_client->UpdateRuntimeAttrOfJob(
@@ -8175,17 +8186,16 @@ void JobScheduler::TerminateStepsOnOtherNodes(
   }
 }
 
-void SchedulerAlgo::NodeState::UpdateResource(absl::Time start_time,
-                                              absl::Time end_time,
-                                              const ResourceView& res,
-                                              bool is_release) {
+void SchedulerAlgo::NodeState::UpdateEffectiveResource(absl::Time start_time,
+                                                       absl::Time end_time,
+                                                       const ResourceView& res,
+                                                       bool is_release) {
   CRANE_ASSERT(part_node_state == nullptr);
   auto update = [&](NodeState* owner, absl::Time start, absl::Time end) {
     if (start >= end) return;
-    const ResourceView effective = owner->EffectiveAllocationView(res);
-    owner->UpdateResourceInNode(start, end, effective, is_release);
+    owner->UpdateResourceInNode(start, end, res, is_release);
     for (auto* selector : owner->selectors)
-      selector->UpdateCost(craned_id, start, end, effective, is_release);
+      selector->UpdateCost(craned_id, start, end, res, is_release);
     if (owner == this) {
       for (auto* reservation : resv_node_states) {
         if (!reservation->flex) continue;
@@ -8255,14 +8265,15 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
 
   auto get_max_tasks = [&](const NodeState* node_state,
                            const ResourceView& res_on_node) {
-    const ResourceView required =
-        node_state->EffectiveRequirement(min_res_view);
-    if (!(required <= res_on_node)) return 0;
+    const ResourceView available =
+        node_state->AdjustedAvailableResourceView(res_on_node);
+    if (!(min_res_view <= available)) return 0;
     if (job->req_task_res_view.IsZero()) {
       return static_cast<int>(job->ntasks_per_node_max);
     }
 
-    uint64_t extra_capacity = (res_on_node - required) / job->req_task_res_view;
+    uint64_t extra_capacity =
+        (available - min_res_view) / job->req_task_res_view;
     uint64_t max_extra = job->ntasks_per_node_max - job->ntasks_per_node_min;
     return static_cast<int>(job->ntasks_per_node_min +
                             std::min(extra_capacity, max_extra));
@@ -8509,6 +8520,13 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
                 const ResourceInNodeV3 effective =
                     node_state->EffectiveConcreteAllocation(it->second);
                 available_res += effective;
+                if (node_state->has_legacy_owner_) {
+                  for (auto& [slot, device] :
+                       available_res.GetSharedDevices()) {
+                    device.set_shard_count(0);
+                    device.set_quota_bytes(0);
+                  }
+                }
                 trial_affinity->ReleaseCpus(it->second.GetCpuSet().core_ids);
               }
             },
@@ -8658,14 +8676,15 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
       job->req_task_res_view * job->ntasks_per_node_min;
   auto get_capacity = [&](const NodeState* node_state,
                           const ResourceView& available) -> uint32_t {
-    const ResourceView required =
-        node_state->EffectiveRequirement(min_res_required);
-    if (!(required <= available)) return 0;
+    const ResourceView adjusted =
+        node_state->AdjustedAvailableResourceView(available);
+    if (!(min_res_required <= adjusted)) return 0;
     if (job->req_task_res_view.IsZero()) {
       return job->ntasks_per_node_max;
     }
 
-    const uint64_t extra = (available - required) / job->req_task_res_view;
+    const uint64_t extra =
+        (adjusted - min_res_required) / job->req_task_res_view;
     return static_cast<uint32_t>(std::min<uint64_t>(
         job->ntasks_per_node_min + extra, job->ntasks_per_node_max));
   };
@@ -8737,12 +8756,8 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
               absl::Time ed = std::min(pj->end_time, seg_end);
               if (st >= ed) continue;
               const auto* node = nodes_to_sched[ni->second]->PhysicalNode();
-              const ResourceInNodeV3 effective =
-                  node->EffectiveConcreteAllocation(res);
-              apply_to_tree(
-                  ni->second, st, ed,
-                  node->EffectiveAllocationView(effective.ToResourceView()),
-                  add);
+              apply_to_tree(ni->second, st, ed,
+                            node->EffectiveReleaseAllocationView(res), add);
             }
           }
         },

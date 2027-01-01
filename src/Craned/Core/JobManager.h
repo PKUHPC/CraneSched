@@ -262,6 +262,9 @@ class JobManager {
   void FreeStepAllocation_(std::vector<std::unique_ptr<StepInstance>>&& steps);
 
   void ResolveStepCleanupWaiters_(const StepKey& key, CraneErrCode result);
+  void FinishStepCleanupWaiters_(const StepKey& key, CraneErrCode result);
+  void MoveStepToCleanupRetry_(const StepKey& key, CompletingStepState state,
+                               bool failed);
 
   bool RunPrologWhenAllocSteps_(job_id_t job_id, step_id_t step_id,
                                 const EnvMap& job_env);

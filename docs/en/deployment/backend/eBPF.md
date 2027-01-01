@@ -211,6 +211,7 @@ The pinned program and maps under `/sys/fs/bpf/crane_devices` are a deployment-o
 `crane_devices` directory, then install the new BPF object and start the
 daemon. Ordinary daemon restarts reuse these pins. A configuration change that
 adds GPU or DRM device keys requires all device policies to be drained first:
-finish all GPU/shared jobs before restarting Craned, then Craned appends the new
-keys to `managed_devices` while preserving existing device indices. Startup
-refuses to add keys while any device policy is still active.
+finish all affected job cgroups, including CPU-only jobs, before restarting
+Craned. Then Craned appends the new keys to `managed_devices` while preserving
+existing device indices. Startup refuses to add keys while any device policy is
+still active.

@@ -899,6 +899,7 @@ JobCleanupFutureMap JobManager::FreeInvalidJobs(std::set<job_id_t>&& job_ids) {
   for (job_id_t job_id : job_ids) {
     auto promise = std::make_shared<std::promise<CraneErrCode>>();
     futures.emplace(job_id, promise->get_future());
+    std::vector<std::future<CraneErrCode>> in_progress_futures;
 
     {
       absl::MutexLock lk(&m_free_job_step_mtx_);
@@ -910,9 +911,17 @@ JobCleanupFutureMap JobManager::FreeInvalidJobs(std::set<job_id_t>&& job_ids) {
         continue;
       }
       ++m_active_invalid_job_cleanups_;
+      for (const auto& key : m_cleanup_in_progress_keys_) {
+        if (key.first != job_id) continue;
+        auto waiter = std::make_shared<std::promise<CraneErrCode>>();
+        in_progress_futures.emplace_back(waiter->get_future());
+        m_step_cleanup_waiters_[key].emplace_back(std::move(waiter));
+      }
     }
 
-    auto cleanup_job = [this, job_id, promise = std::move(promise)]() mutable {
+    auto cleanup_job = [this, job_id, promise = std::move(promise),
+                        in_progress_futures =
+                            std::move(in_progress_futures)]() mutable {
       util::SetCurrentThreadName("InvJobCleanup");
       absl::Cleanup end_inv_cleanup = [this] {
         absl::MutexLock lk(&m_free_job_step_mtx_);
@@ -920,6 +929,25 @@ JobCleanupFutureMap JobManager::FreeInvalidJobs(std::set<job_id_t>&& job_ids) {
           --m_active_invalid_job_cleanups_;
         }
       };
+
+      CraneErrCode in_progress_result = CraneErrCode::SUCCESS;
+      for (auto& future : in_progress_futures) {
+        try {
+          const CraneErrCode result = future.get();
+          if (result != CraneErrCode::SUCCESS &&
+              in_progress_result == CraneErrCode::SUCCESS)
+            in_progress_result = result;
+        } catch (const std::exception& ex) {
+          CRANE_ERROR("[Job #{}] In-flight cleanup future failed: {}", job_id,
+                      ex.what());
+          if (in_progress_result == CraneErrCode::SUCCESS)
+            in_progress_result = CraneErrCode::ERR_SYSTEM_ERR;
+        }
+      }
+      if (in_progress_result != CraneErrCode::SUCCESS) {
+        promise->set_value(in_progress_result);
+        return;
+      }
 
       std::unordered_set<step_id_t> non_daemon_steps;
       std::unordered_set<step_id_t> daemon_steps;
@@ -1181,7 +1209,6 @@ bool JobManager::EvCheckSupervisorRunning_() {
   std::vector<DaemonCleanupRequest> daemon_cleanup_requests;
   // Step is completing, get ownership here.
   std::vector<std::unique_ptr<StepInstance>> steps_to_clean;
-  std::vector<StepKey> cleanup_keys;
   {
     HandleUnexpectedSupervisorExits_();
 
@@ -1199,7 +1226,7 @@ bool JobManager::EvCheckSupervisorRunning_() {
       if (step == nullptr) step = owned_step.get();
       m_completing_step_retry_map_.erase(completing_it);
       if (step == nullptr) continue;
-      if (!step->IsDaemonStep()) m_cleanup_in_progress_keys_.insert(step_key);
+      m_cleanup_in_progress_keys_.insert(step_key);
       if (step->IsDaemonStep()) {
         std::optional<StepStatusChangeQueueElem> terminal = std::nullopt;
         if (step->pending_terminal_status.has_value() &&
@@ -1226,7 +1253,6 @@ bool JobManager::EvCheckSupervisorRunning_() {
         steps_to_clean.emplace_back(std::move(owned_step));
       else
         steps_to_clean.emplace_back(step);
-      cleanup_keys.push_back(step_key);
     }
   }
 
@@ -1264,16 +1290,17 @@ bool JobManager::EvCheckSupervisorRunning_() {
       if (step != nullptr) step_cleanup = step->CleanUp(false);
       if (step != nullptr &&
           step_cleanup != StepInstance::CleanupResult::kSuccess) {
-        if (step->HasSharedAllocation() &&
-            step_cleanup == StepInstance::CleanupResult::kFailed)
-          CgroupManager::BlockShardLaunches(
-              "Shared daemon step cleanup failed; allocation retained pending "
-              "retry");
         const StepKey key{request.job_id, request.step_id};
+        if (step_cleanup == StepInstance::CleanupResult::kFailed &&
+            step->HasSharedAllocation())
+          CgroupManager::BlockShardLaunches(
+              "Shared daemon step cleanup failed; allocation retained "
+              "pending retry");
         CompletingStepState state{.step = step};
         state.cleanup_retry_only = true;
-        absl::MutexLock lk(&m_free_job_step_mtx_);
-        m_completing_step_retry_map_[key] = std::move(state);
+        MoveStepToCleanupRetry_(
+            key, std::move(state),
+            step_cleanup == StepInstance::CleanupResult::kFailed);
         return;
       }
 
@@ -1311,8 +1338,8 @@ bool JobManager::EvCheckSupervisorRunning_() {
             std::move(request.terminal.value()));
       }
 
-      ResolveStepCleanupWaiters_(StepKey{request.job_id, request.step_id},
-                                 cleanup_result);
+      FinishStepCleanupWaiters_(StepKey{request.job_id, request.step_id},
+                                cleanup_result);
     });
   }
 
@@ -1325,8 +1352,6 @@ bool JobManager::EvCheckSupervisorRunning_() {
                                       }),
                               ","));
     FreeStepAllocation_(std::move(steps_to_clean));
-    absl::MutexLock lk(&m_free_job_step_mtx_);
-    for (const auto& key : cleanup_keys) m_cleanup_in_progress_keys_.erase(key);
   }
 
   {
@@ -1787,6 +1812,42 @@ void JobManager::ResolveStepCleanupWaiters_(const StepKey& key,
   }
 }
 
+void JobManager::FinishStepCleanupWaiters_(const StepKey& key,
+                                           CraneErrCode result) {
+  std::vector<StepCleanupPromise> waiters;
+  {
+    absl::MutexLock lk(&m_free_job_step_mtx_);
+    m_cleanup_in_progress_keys_.erase(key);
+    auto it = m_step_cleanup_waiters_.find(key);
+    if (it != m_step_cleanup_waiters_.end()) {
+      waiters = std::move(it->second);
+      m_step_cleanup_waiters_.erase(it);
+    }
+  }
+  for (auto& waiter : waiters) waiter->set_value(result);
+}
+
+void JobManager::MoveStepToCleanupRetry_(const StepKey& key,
+                                         CompletingStepState state,
+                                         bool failed) {
+  std::vector<StepCleanupPromise> waiters;
+  {
+    absl::MutexLock lk(&m_free_job_step_mtx_);
+    m_completing_step_retry_map_[key] = std::move(state);
+    m_cleanup_in_progress_keys_.erase(key);
+    if (failed) {
+      auto it = m_step_cleanup_waiters_.find(key);
+      if (it != m_step_cleanup_waiters_.end()) {
+        waiters = std::move(it->second);
+        m_step_cleanup_waiters_.erase(it);
+      }
+    }
+  }
+  if (failed) {
+    for (auto& waiter : waiters) waiter->set_value(CraneErrCode::ERR_CGROUP);
+  }
+}
+
 void JobManager::FreeStepAllocation_(
     std::vector<std::unique_ptr<StepInstance>>&& steps) {
   for (auto& step : steps) {
@@ -1800,17 +1861,18 @@ void JobManager::FreeStepAllocation_(
     else
       step->CleanUp();
     if (shared && cleanup_result != StepInstance::CleanupResult::kSuccess) {
+      const StepKey key{job_id, step_id};
       if (cleanup_result == StepInstance::CleanupResult::kFailed)
         CgroupManager::BlockShardLaunches(
             std::format("Shared step {}.{} cleanup failed; allocation "
                         "retained pending retry",
                         job_id, step_id));
-      const StepKey key{job_id, step_id};
       CompletingStepState state{.step = step.get()};
       state.owned_step = std::move(step);
       state.cleanup_retry_only = true;
-      absl::MutexLock lk(&m_free_job_step_mtx_);
-      m_completing_step_retry_map_[key] = std::move(state);
+      MoveStepToCleanupRetry_(
+          key, std::move(state),
+          cleanup_result == StepInstance::CleanupResult::kFailed);
       // No terminal acknowledgement: CraneCtld keeps the allocation until a
       // healthy node can prove cleanup completed.
       continue;
@@ -1837,7 +1899,7 @@ void JobManager::FreeStepAllocation_(
                                     .node_launch_fault = pt.node_launch_fault,
                                     .node_drain_reason = pt.node_drain_reason});
     }
-    ResolveStepCleanupWaiters_(StepKey{job_id, step_id}, CraneErrCode::SUCCESS);
+    FinishStepCleanupWaiters_(StepKey{job_id, step_id}, CraneErrCode::SUCCESS);
   }
 }
 
@@ -2747,7 +2809,8 @@ void JobManager::EvCleanFreeStepsQueueCb_() {
         bool step_is_cleaning = false;
         {
           absl::MutexLock retry_lk(&m_free_job_step_mtx_);
-          step_is_cleaning = m_completing_step_retry_map_.contains(key);
+          step_is_cleaning = m_completing_step_retry_map_.contains(key) ||
+                             m_cleanup_in_progress_keys_.contains(key);
         }
         if (step_is_cleaning || steps_to_free_keys.contains(key)) {
           CRANE_DEBUG("[Step #{}.{}] is already cleaning, wait for cleanup.",
@@ -2766,9 +2829,10 @@ void JobManager::EvCleanFreeStepsQueueCb_() {
       auto& step = job->step_map.at(elem.step_id);
       if (step->IsDaemonStep()) {
         if (step->daemon_job_cleanup.has_value()) {
-          CRANE_DEBUG("[Step #{}.{}] Daemon step is already cleaning.",
-                      elem.job_id, elem.step_id);
-          ResolveStepCleanupWaiters_(key, CraneErrCode::SUCCESS);
+          CRANE_DEBUG(
+              "[Step #{}.{}] Daemon step is already cleaning; "
+              "wait for cleanup completion.",
+              elem.job_id, elem.step_id);
           continue;
         }
 

@@ -416,6 +416,9 @@ class SchedulerAlgo {
     ResourceInNodeV3 res_avail_v3;
     const ResourceInNodeV3 res_total_v3;
     GresCount shared_shards_;
+    absl::flat_hash_map<std::string, uint64_t> mapped_gpu_slots_by_type_;
+    std::map<std::string, std::vector<uint64_t>> mapped_shard_totals_by_type_;
+    std::map<std::string, uint64_t> unmapped_gpu_slots_by_type_;
     bool has_legacy_owner_{false};
     absl::Time legacy_owner_end_time_{absl::UnixEpoch()};
     AffinityManager affinity_manager;
@@ -442,8 +445,9 @@ class SchedulerAlgo {
           time_avail_res_map,
           flex ? &part_node_state->time_avail_res_map : nullptr);
     }
-    void UpdateResource(absl::Time start_time, absl::Time end_time,
-                        const ResourceView& res, bool is_release = false);
+    void UpdateEffectiveResource(absl::Time start_time, absl::Time end_time,
+                                 const ResourceView& res,
+                                 bool is_release = false);
 
     absl::flat_hash_map<
         std::string,
@@ -463,6 +467,22 @@ class SchedulerAlgo {
         if (device.shard_total() == 0) continue;
         shared_shards_.total += device.shard_total();
         shared_shards_.specified[device.type()] += device.shard_total();
+        ++mapped_gpu_slots_by_type_[device.type()];
+        mapped_shard_totals_by_type_[device.type()].push_back(
+            device.shard_total());
+      }
+      if (auto gpu = res_total.GetGres().name_type_slots_map.find("gpu");
+          gpu != res_total.GetGres().name_type_slots_map.end()) {
+        for (const auto& [type, slots] : gpu->second.type_slots_map) {
+          uint64_t unmapped = 0;
+          for (const auto& slot : slots) {
+            auto shared = res_total.GetSharedDevices().find(slot);
+            if (shared == res_total.GetSharedDevices().end() ||
+                shared->second.shard_total() == 0)
+              ++unmapped;
+          }
+          if (unmapped != 0) unmapped_gpu_slots_by_type_[type] = unmapped;
+        }
       }
     }
 
@@ -475,27 +495,186 @@ class SchedulerAlgo {
       return effective;
     }
 
-    void RequireSharedShardExclusion(ResourceView* view) const {
-      const auto* physical = PhysicalNode();
-      if (physical->shared_shards_.total == 0) return;
-      auto gpu = view->GetGresMap().find("gpu");
-      if (gpu == view->GetGresMap().end() || gpu->second.IsZero()) return;
-      auto& shard = view->GetGresMap()["shard"];
-      shard.total = std::max(shard.total, physical->shared_shards_.total);
-      for (const auto& [type, count] : physical->shared_shards_.specified)
-        shard.specified[type] = std::max(shard.specified[type], count);
+    static void RemoveGpuSlotCount(ResourceView* view, const std::string& type,
+                                   uint64_t count) {
+      auto it = view->GetGresMap().find("gpu");
+      if (it == view->GetGresMap().end() || count == 0) return;
+      GresCount& gpu = it->second;
+      uint64_t type_count = 0;
+      auto type_it = gpu.specified.find(type);
+      if (type_it != gpu.specified.end()) type_count = type_it->second;
+      const uint64_t remove = std::min({count, gpu.total, type_count});
+      if (remove == 0) return;
+      gpu.total -= remove;
+      if (type_it != gpu.specified.end()) {
+        type_it->second -= remove;
+        if (type_it->second == 0) gpu.specified.erase(type_it);
+      }
+      if (gpu.IsZero()) view->GetGresMap().erase(it);
     }
 
-    ResourceView EffectiveRequirement(const ResourceView& req) const {
-      ResourceView effective = req;
-      RequireSharedShardExclusion(&effective);
-      return effective;
+    static void AddGpuSlotCount(ResourceView* view, const std::string& type,
+                                uint64_t count) {
+      if (count == 0) return;
+      GresCount& gpu = view->GetGresMap()["gpu"];
+      gpu.total += count;
+      gpu.specified[type] += count;
+    }
+
+    static void AddShardCount(ResourceView* view, const std::string& type,
+                              uint64_t count) {
+      if (count == 0) return;
+      GresCount& shard = view->GetGresMap()["shard"];
+      shard.total += count;
+      shard.specified[type] += count;
+    }
+
+    ResourceView EffectiveConcreteAllocationView(
+        const ResourceInNodeV3& allocation) const {
+      const bool legacy =
+          allocation.GetSharedDevices().empty() &&
+          allocation.GetGres().name_type_slots_map.contains("shard");
+      ResourceInNodeV3 effective = EffectiveConcreteAllocation(allocation);
+      ResourceView view = effective.ToResourceView();
+      if (legacy || !effective.GetSharedDevices().empty()) return view;
+      auto gpu = effective.GetGres().name_type_slots_map.find("gpu");
+      if (gpu == effective.GetGres().name_type_slots_map.end()) return view;
+      const auto& shared = res_total_v3.GetSharedDevices();
+      for (const auto& [type, slots] : gpu->second.type_slots_map) {
+        uint64_t mapped = 0;
+        for (const auto& slot : slots) {
+          auto shared_it = shared.find(slot);
+          if (shared_it == shared.end() || shared_it->second.shard_total() == 0)
+            continue;
+          ++mapped;
+          AddShardCount(&view, shared_it->second.type(),
+                        shared_it->second.shard_total());
+        }
+        if (mapped != 0) RemoveGpuSlotCount(&view, type, mapped);
+      }
+      return view;
+    }
+
+    ResourceView EffectiveReleaseAllocationView(
+        const ResourceInNodeV3& allocation) const {
+      ResourceView view = EffectiveConcreteAllocationView(allocation);
+      if (!has_legacy_owner_) return view;
+      const bool legacy =
+          allocation.GetSharedDevices().empty() &&
+          allocation.GetGres().name_type_slots_map.contains("shard");
+      if (!legacy && allocation.GetSharedDevices().empty()) {
+        auto shard_it = view.GetGresMap().find("shard");
+        if (shard_it != view.GetGresMap().end())
+          view.GetGresMap().erase(shard_it);
+      }
+      return view;
     }
 
     ResourceView EffectiveAllocationView(const ResourceView& res) const {
-      ResourceView effective = res;
-      RequireSharedShardExclusion(&effective);
-      return effective;
+      ResourceView view = res;
+      auto gpu_it = view.GetGresMap().find("gpu");
+      if (gpu_it == view.GetGresMap().end() || gpu_it->second.IsZero())
+        return view;
+      auto shard_it = view.GetGresMap().find("shard");
+      if (shard_it != view.GetGresMap().end() && !shard_it->second.IsZero())
+        return view;
+
+      const GresCount gpu_req = gpu_it->second;
+      uint64_t specified_sum = 0;
+      for (const auto& [_, count] : gpu_req.specified) {
+        if (count > std::numeric_limits<uint64_t>::max() - specified_sum)
+          return view;
+        specified_sum += count;
+      }
+      uint64_t untyped =
+          gpu_req.total > specified_sum ? gpu_req.total - specified_sum : 0;
+      std::map<std::string, uint64_t> unmapped_remaining =
+          unmapped_gpu_slots_by_type_;
+      std::map<std::string, uint64_t> unmapped_used;
+
+      auto take_mapped_shards = [&](const std::string& type,
+                                    uint64_t slots_needed) {
+        auto it = mapped_shard_totals_by_type_.find(type);
+        if (it == mapped_shard_totals_by_type_.end()) return;
+        for (uint64_t total : it->second) {
+          if (slots_needed == 0) break;
+          AddShardCount(&view, type, total);
+          --slots_needed;
+        }
+      };
+
+      for (const auto& [type, count] : gpu_req.specified) {
+        if (count == 0) continue;
+        uint64_t unmapped_avail = 0;
+        if (auto it = unmapped_remaining.find(type);
+            it != unmapped_remaining.end())
+          unmapped_avail = it->second;
+        const uint64_t take_unmapped = std::min(count, unmapped_avail);
+        if (take_unmapped != 0) {
+          unmapped_remaining[type] -= take_unmapped;
+          unmapped_used[type] += take_unmapped;
+        }
+        if (count > take_unmapped)
+          take_mapped_shards(type, count - take_unmapped);
+      }
+
+      for (auto& [type, remaining] : unmapped_remaining) {
+        if (untyped == 0) break;
+        const uint64_t take = std::min(untyped, remaining);
+        if (take == 0) continue;
+        remaining -= take;
+        untyped -= take;
+        unmapped_used[type] += take;
+      }
+      for (const auto& [type, totals] : mapped_shard_totals_by_type_) {
+        for (uint64_t total : totals) {
+          if (untyped == 0) break;
+          AddShardCount(&view, type, total);
+          --untyped;
+        }
+        if (untyped == 0) break;
+      }
+
+      GresCount consumed_gpu;
+      for (const auto& [type, count] : unmapped_used) {
+        consumed_gpu.total += count;
+        consumed_gpu.specified[type] += count;
+      }
+      if (consumed_gpu.IsZero())
+        view.GetGresMap().erase("gpu");
+      else
+        view.GetGresMap()["gpu"] = std::move(consumed_gpu);
+      return view;
+    }
+
+    ResourceView AdjustedAvailableResourceView(
+        const ResourceView& available) const {
+      ResourceView adjusted = available;
+      const auto* physical = PhysicalNode();
+      if (physical->shared_shards_.total == 0) return adjusted;
+      auto gpu_it = adjusted.GetGresMap().find("gpu");
+      if (gpu_it == adjusted.GetGresMap().end() || gpu_it->second.IsZero())
+        return adjusted;
+      GresCount available_shards;
+      if (auto shard_it = adjusted.GetGresMap().find("shard");
+          shard_it != adjusted.GetGresMap().end())
+        available_shards = shard_it->second;
+      for (const auto& [type, total_shards] :
+           physical->shared_shards_.specified) {
+        if (total_shards == 0) continue;
+        uint64_t shards = 0;
+        if (auto it = available_shards.specified.find(type);
+            it != available_shards.specified.end())
+          shards = it->second;
+        if (shards >= total_shards) continue;
+        uint64_t mapped_slots = 0;
+        if (auto it = physical->mapped_gpu_slots_by_type_.find(type);
+            it != physical->mapped_gpu_slots_by_type_.end())
+          mapped_slots = it->second;
+        if (mapped_slots != 0)
+          RemoveGpuSlotCount(&adjusted, type, mapped_slots);
+      }
+      return adjusted;
     }
 
     void AddAllocatedRes(const absl::Time& end_time,
@@ -504,13 +683,11 @@ class SchedulerAlgo {
                           res.GetGres().name_type_slots_map.contains("shard");
       ResourceInNodeV3 effective = EffectiveConcreteAllocation(res);
       res_avail_v3 -= effective;
+      allocated_res.emplace_back(end_time,
+                                 EffectiveConcreteAllocationView(res));
       if (legacy) {
         has_legacy_owner_ = true;
         legacy_owner_end_time_ = std::max(legacy_owner_end_time_, end_time);
-        allocated_res.emplace_back(end_time, effective.ToResourceView());
-      } else {
-        allocated_res.emplace_back(
-            end_time, EffectiveAllocationView(effective.ToResourceView()));
       }
     }
 
@@ -518,7 +695,7 @@ class SchedulerAlgo {
                         const absl::Time& end_time,
                         const ResourceInNodeV3& res) {
       reserved_res.emplace_back(start_time, end_time,
-                                EffectiveAllocationView(res.ToResourceView()));
+                                EffectiveConcreteAllocationView(res));
     }
 
     void FinalizeSharedReplay() {
@@ -527,9 +704,12 @@ class SchedulerAlgo {
 
       absl::Time block_end = legacy_owner_end_time_;
       for (auto& entry : allocated_res) {
-        if (!entry.res.GetGresMap().contains("gpu")) continue;
+        auto shard_it = entry.res.GetGresMap().find("shard");
+        if (shard_it == entry.res.GetGresMap().end() ||
+            shard_it->second.IsZero())
+          continue;
         block_end = std::max(block_end, entry.end_time);
-        entry.res.GetGresMap().erase("shard");
+        entry.res.GetGresMap().erase(shard_it);
       }
       ResourceView block;
       block.GetGresMap()["shard"] = physical->shared_shards_;
@@ -816,9 +996,16 @@ class SchedulerAlgo {
                           const NodeResourceViewMap& res,
                           const ResourceV3* concrete_res) override {
       for (const auto& [craned_id, res_in_node] : res) {
-        NodeState* node_state = m_node_info_map_.at(craned_id).node_state;
-        node_state->PhysicalNode()->UpdateResource(start_time, end_time,
-                                                   res_in_node);
+        NodeState* physical =
+            m_node_info_map_.at(craned_id).node_state->PhysicalNode();
+        ResourceView effective = physical->EffectiveAllocationView(res_in_node);
+        if (concrete_res != nullptr) {
+          auto concrete_it = concrete_res->EachNodeResMap().find(craned_id);
+          if (concrete_it != concrete_res->EachNodeResMap().end())
+            effective =
+                physical->EffectiveConcreteAllocationView(concrete_it->second);
+        }
+        physical->UpdateEffectiveResource(start_time, end_time, effective);
       }
       if (concrete_res != nullptr) {
         for (const auto& [craned_id, res_in_node] :
@@ -838,8 +1025,16 @@ class SchedulerAlgo {
       for (const auto& [craned_id, res_in_node] : res) {
         auto* node_state = GetPhysicalNodeStateOrNull(craned_id);
         if (!node_state) continue;
-        node_state->UpdateResource(start_time, end_time, res_in_node,
-                                   /*is_release=*/true);
+        ResourceView effective =
+            node_state->EffectiveAllocationView(res_in_node);
+        if (concrete_res != nullptr) {
+          auto concrete_it = concrete_res->EachNodeResMap().find(craned_id);
+          if (concrete_it != concrete_res->EachNodeResMap().end())
+            effective =
+                node_state->EffectiveReleaseAllocationView(concrete_it->second);
+        }
+        node_state->UpdateEffectiveResource(start_time, end_time, effective,
+                                            /*is_release=*/true);
       }
       if (concrete_res != nullptr) {
         for (const auto& [craned_id, res_in_node] :
@@ -847,6 +1042,13 @@ class SchedulerAlgo {
           auto* node_state = GetPhysicalNodeStateOrNull(craned_id);
           if (!node_state) continue;
           node_state->res_avail_v3 += res_in_node;
+          if (node_state->has_legacy_owner_) {
+            for (auto& [slot, device] :
+                 node_state->res_avail_v3.GetSharedDevices()) {
+              device.set_shard_count(0);
+              device.set_quota_bytes(0);
+            }
+          }
           node_state->affinity_manager.ReleaseCpus(
               res_in_node.GetCpuSet().core_ids);
         }
@@ -932,9 +1134,7 @@ class SchedulerAlgo {
           const ResourceInNodeV3 effective =
               node_state->EffectiveConcreteAllocation(res);
           effective_res.AddResourceInNode(craned_id, effective);
-          allocated_res_view.emplace(
-              craned_id,
-              node_state->EffectiveAllocationView(effective.ToResourceView()));
+          allocated_res_view.emplace(craned_id, effective.ToResourceView());
         }
         m_node_selector_->ReleaseResourceIfPresent(
             now, rn->end_time, allocated_res_view, &effective_res);
@@ -1036,9 +1236,9 @@ class SchedulerAlgo {
           m_end_(end),
           m_time_limit_(job->time_limit),
           m_req_task_res_(job->req_task_res_view),
-          m_min_req_res_(node_state->EffectiveRequirement(
-              job->req_node_res_view +
-              job->req_task_res_view * job->ntasks_per_node_min)),
+          m_min_req_res_(job->req_node_res_view +
+                         job->req_task_res_view * job->ntasks_per_node_min),
+          m_node_state_(node_state),
           m_min_capacity_(job->ntasks_per_node_min),
           m_max_capacity_(job->ntasks_per_node_max),
           m_constant_capacity_(job->ntasks_per_node_min ==
@@ -1082,13 +1282,15 @@ class SchedulerAlgo {
     }
 
     uint32_t CalculateCapacity_(const ResourceView& available_res) const {
-      if (m_exclusive_ && !(*m_node_total_res_ <= available_res)) return 0;
+      const ResourceView adjusted =
+          m_node_state_->AdjustedAvailableResourceView(available_res);
+      if (m_exclusive_ && !(*m_node_total_res_ <= adjusted)) return 0;
 
-      if (!(m_min_req_res_ <= available_res)) return 0;
+      if (!(m_min_req_res_ <= adjusted)) return 0;
       if (m_constant_capacity_) return m_max_capacity_;
 
       uint64_t capacity =
-          m_min_capacity_ + (available_res - m_min_req_res_) / m_req_task_res_;
+          m_min_capacity_ + (adjusted - m_min_req_res_) / m_req_task_res_;
       return static_cast<uint32_t>(
           std::min<uint64_t>(capacity, m_max_capacity_));
     }
@@ -1163,6 +1365,7 @@ class SchedulerAlgo {
     const absl::Duration m_time_limit_;
     const ResourceView m_req_task_res_;
     const ResourceView m_min_req_res_;
+    const NodeState* m_node_state_;
     const uint32_t m_min_capacity_;
     const uint32_t m_max_capacity_;
     const bool m_constant_capacity_;

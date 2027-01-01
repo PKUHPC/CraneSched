@@ -181,13 +181,20 @@ CraneErrCode RecoverCgForJobSteps(
         kSystemCgPathPrefix / kRootCgNamePrefix / cg_str;
     if (!cg_ptr) {
       CgroupManager::ThawCgroupTreeBestEffort(invalid_cg_path);
+      CgroupManager::BlockShardLaunches(
+          "Failed to reopen orphan cgroup during recovery; GPU capacity "
+          "reuse blocked");
       // FIXME: Clean incomplete cgroups!
       CRANE_ERROR("Failed to reopen cgroup of job #{}.",
                   std::get<kParsedJobIdIdx>(ids).value());
       return;
     }
 
-    CgroupManager::KillAndDestroyCgroup(std::move(cg_ptr));
+    if (!CgroupManager::KillAndDestroyCgroup(std::move(cg_ptr))) {
+      CgroupManager::BlockShardLaunches(
+          "Failed to clean orphan cgroup during recovery; GPU capacity "
+          "reuse blocked");
+    }
   };
 
   bool has_int_recovery = false;
@@ -287,6 +294,11 @@ CraneErrCode RecoverCgForJobSteps(
               CgroupManager::CreateOrOpenCgroup(job_path_info.cg_str, true);
           if (cleanup) job.cgroup = std::move(*cleanup);
           job.path_info = job_path_info;
+          ResourceInNodeV3 res_v3(job.job_to_d.res());
+          if (res_v3.GetCpuSet().IsInteger()) {
+            CgroupManager::ClaimCoresForIntJob(res_v3.GetCpuSet().core_ids);
+            has_int_recovery = true;
+          }
         }
       }
       continue;

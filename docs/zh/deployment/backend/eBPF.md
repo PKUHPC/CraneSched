@@ -207,4 +207,4 @@ cat /sys/kernel/debug/tracing/trace_pipe
 
 ## 升级 eBPF runtime
 
-`/sys/fs/bpf/crane_devices` 下的 program 和 map 是部署级 ABI。如果新版本修改了 BPF program、map 布局或 `DevicePolicy`，应先停止 Crane daemon 并清空所有作业，确保没有旧 cgroup attachment。然后删除三个 pin（`device_access`、`managed_devices`、`device_policies`）以及空的 `crane_devices` 目录，安装新的 BPF object 后再启动 daemon。普通 daemon 重启会复用这些 pin；配置新增 GPU 或 DRM 设备前必须先清空所有 GPU/共享作业，使所有设备 policy 都已释放，然后重启 Craned。Craned 会在保留现有设备索引的情况下把新 key 追加到 `managed_devices`；只要仍有活动设备 policy，启动就会拒绝加入新 key。
+`/sys/fs/bpf/crane_devices` 下的 program 和 map 是部署级 ABI。如果新版本修改了 BPF program、map 布局或 `DevicePolicy`，应先停止 Crane daemon 并清空所有作业，确保没有旧 cgroup attachment。然后删除三个 pin（`device_access`、`managed_devices`、`device_policies`）以及空的 `crane_devices` 目录，安装新的 BPF object 后再启动 daemon。普通 daemon 重启会复用这些 pin；配置新增 GPU 或 DRM 设备前必须先清空所有受影响的作业 cgroup（包括仅 CPU 作业），使所有设备 policy 都已释放，然后重启 Craned。Craned 会在保留现有设备索引的情况下把新 key 追加到 `managed_devices`；只要仍有活动设备 policy，启动就会拒绝加入新 key。
