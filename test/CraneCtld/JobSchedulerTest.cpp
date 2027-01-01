@@ -6971,7 +6971,8 @@ TEST(AccountEntityNameValidationTest, AcceptsAlnumUnderscoreAndRejectsDash) {
   EXPECT_TRUE(IsValidEntityName("teama"));
   EXPECT_TRUE(IsValidEntityName("team_a_1"));
   EXPECT_TRUE(IsValidEntityName("0team"));
-  EXPECT_TRUE(IsValidEntityName(std::string(kMaxEntityNameLength, 'a')));
+  EXPECT_TRUE(IsValidEntityName("xscow_" + std::string(32, 'a')));
+  EXPECT_TRUE(IsValidEntityName(std::string(255, 'a')));
 
   EXPECT_FALSE(IsValidEntityName(""));
   EXPECT_FALSE(IsValidEntityName("ALL"));
@@ -6980,7 +6981,7 @@ TEST(AccountEntityNameValidationTest, AcceptsAlnumUnderscoreAndRejectsDash) {
   EXPECT_FALSE(IsValidEntityName("_leading"));
   EXPECT_FALSE(IsValidEntityName("-leading"));
   EXPECT_FALSE(IsValidEntityName("name with space"));
-  EXPECT_FALSE(IsValidEntityName(std::string(kMaxEntityNameLength + 1, 'a')));
+  EXPECT_FALSE(IsValidEntityName(std::string(256, 'a')));
 }
 
 TEST(ResourceViewParseTest, RejectsNegativeAndNonFiniteCpuValues) {

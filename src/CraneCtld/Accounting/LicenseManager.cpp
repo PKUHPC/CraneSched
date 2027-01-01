@@ -375,10 +375,10 @@ CraneExpectedRich<void> LicenseManager::AddLicenseResource(
   if (!IsValidEntityName(name))
     return std::unexpected(FormatRichErr(
         CraneErrCode::ERR_INVALID_PARAM,
-        "Invalid resource name '{}': must be 1-30 chars, start with a letter "
+        "Invalid resource name '{}': must be 1-{} chars, start with a letter "
         "or number, contain only letters, numbers, or underscores, and not be "
         "'ALL'",
-        name));
+        name, kMaxEntityNameLength));
 
   LicenseResourceInDb new_lic_resource{.name = name, .server = server};
   bool is_exist = false;
