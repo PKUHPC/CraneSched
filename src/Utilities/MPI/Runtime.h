@@ -86,6 +86,13 @@ class Runtime {
   virtual void BeginTermination() {}
   virtual void TaskExited(uint32_t rank) = 0;
   virtual bool Failed() const = 0;
+  // Returns whether a task's natural nonzero exit code should be preserved in
+  // step accounting when the step fails via MPI_FAILURE. Returns false for
+  // collateral victims (peer abort or sibling teardown after another rank
+  // faulted) so secondary handshake errors cannot pollute the root exit code.
+  virtual bool ShouldPreserveTaskExitCode(uint32_t /*rank*/) const {
+    return true;
+  }
 };
 
 std::unique_ptr<Runtime> CreateRuntime(std::string_view protocol);

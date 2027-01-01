@@ -104,9 +104,11 @@ grpc::Status SupervisorServiceImpl::TerminateStep(
     const crane::grpc::supervisor::TerminateStepRequest* request,
     crane::grpc::supervisor::TerminateStepReply* response) {
   TaskFinalizeCause cause;
+  bool remote_mpi_termination = false;
   switch (request->terminate_source()) {
   case crane::grpc::TERMINATE_SOURCE_MPI_FAILURE:
     cause = TaskFinalizeCause::MPI_FAILURE;
+    remote_mpi_termination = true;
     break;
   case crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION:
     cause = TaskFinalizeCause::NORMAL;
@@ -119,7 +121,7 @@ grpc::Status SupervisorServiceImpl::TerminateStep(
     cause = TaskFinalizeCause::CANCELLED_BY_USER;
     break;
   }
-  g_task_mgr->TerminateStepAsync(cause);
+  g_task_mgr->TerminateStepAsync(cause, remote_mpi_termination);
   response->set_ok(true);
   return Status::OK;
 }

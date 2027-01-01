@@ -232,13 +232,21 @@ void Server::TaskExited(uint32_t rank) {
   auto& s = *impl_;
   std::lock_guard lock(s.m_mutex_);
   auto it = s.m_clients_.find(rank);
-  if (it != s.m_clients_.end() && !it->second->finalized)
-    s.Fail_("rank exited before Finalize");
+  if (it == s.m_clients_.end()) return;
+  it->second->exited = true;
+  if (!it->second->finalized && (it->second->contacted || s.m_any_contacted_))
+    s.Fail_("rank exited before Finalize", rank);
 }
 bool Server::Failed() const {
   auto& s = *impl_;
   std::lock_guard lock(s.m_mutex_);
   return s.m_failed_;
+}
+bool Server::ShouldPreserveTaskExitCode(uint32_t rank) const {
+  auto& s = *impl_;
+  std::lock_guard lock(s.m_mutex_);
+  if (!s.m_failed_) return true;
+  return s.m_faulting_rank_.has_value() && *s.m_faulting_rank_ == rank;
 }
 std::string Server::Port() const { return impl_->m_port_; }
 
@@ -269,7 +277,15 @@ void Server::Impl::Wake_() const {
   if (m_wake_fd_ >= 0) (void)write(m_wake_fd_, &one, sizeof(one));
 }
 
-void Server::Impl::Fail_(std::string_view reason) {
+std::optional<uint32_t> Server::Impl::FindUnfinalizedExitedRank_() const {
+  for (const auto& [rank, client] : m_clients_) {
+    if (client->exited && !client->finalized) return rank;
+  }
+  return std::nullopt;
+}
+
+void Server::Impl::Fail_(std::string_view reason,
+                         std::optional<uint32_t> faulting_rank) {
   if (m_failed_ || m_stopping_) return;
   if (m_terminating_) {
     // A scheduler-initiated disconnect must wake pending collectives without
@@ -283,6 +299,7 @@ void Server::Impl::Fail_(std::string_view reason) {
   CRANE_ERROR("[Step #{}.{}] PMI-2 failure: {}", m_step_.job_id(),
               m_step_.step_id(), reason);
   m_failed_ = true;
+  m_faulting_rank_ = faulting_rank;
   m_cv_.notify_all();
   Wake_();
 }
@@ -326,6 +343,13 @@ void Server::Impl::IoLoop_() {
         char buffer[8192];
         auto bytes = recv(c.fd, buffer, sizeof(buffer), 0);
         if (bytes > 0) {
+          c.contacted = true;
+          m_any_contacted_ = true;
+          if (const auto early = FindUnfinalizedExitedRank_();
+              early.has_value()) {
+            Fail_("peer rank exited before PMI initialization", *early);
+            break;
+          }
           const auto now = std::chrono::steady_clock::now();
           if (!c.initialized && c.deadline && now >= *c.deadline) {
             Fail_("client initialization timed out");
@@ -338,7 +362,9 @@ void Server::Impl::IoLoop_() {
         } else if (bytes == 0 || (errno != EINTR && errno != EAGAIN &&
                                   errno != EWOULDBLOCK)) {
           close(std::exchange(c.fd, -1));
-          if (!c.finalized) Fail_("client disconnected before Finalize");
+          c.exited = true;
+          if (!c.finalized && (c.contacted || m_any_contacted_))
+            Fail_("client disconnected before Finalize", c.rank);
         }
       }
       if (c.fd >= 0 && !c.output.empty() && (events & POLLOUT)) {
@@ -354,7 +380,8 @@ void Server::Impl::IoLoop_() {
       if ((!c.initialized || !c.input.empty() || c.waiting) && !c.closing &&
           c.deadline && std::chrono::steady_clock::now() >= *c.deadline)
         Fail_("client request timed out");
-      if (events & (POLLERR | POLLNVAL)) Fail_("client channel failed");
+      if (c.fd >= 0 && (events & (POLLERR | POLLNVAL)))
+        Fail_("client channel failed");
     }
   }
   // Invoke scheduler code outside the protocol lock. It may synchronously
@@ -412,6 +439,9 @@ class PmiRuntime final : public mpi::Runtime {
   void BeginTermination() override { m_server_.BeginTermination(); }
   void TaskExited(uint32_t rank) override { m_server_.TaskExited(rank); }
   bool Failed() const override { return m_server_.Failed(); }
+  bool ShouldPreserveTaskExitCode(uint32_t rank) const override {
+    return m_server_.ShouldPreserveTaskExitCode(rank);
+  }
 
  private:
   Server m_server_;

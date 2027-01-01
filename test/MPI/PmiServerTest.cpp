@@ -265,17 +265,92 @@ TEST(Pmi1Client, NativeApiExchangesKvsAcrossNodesWithNoncontiguousCliques) {
   EXPECT_FALSE(servers[1]->Failed());
 }
 
+TEST(Pmi2Server, NonMpiTasksExitAndDisconnectWithoutFailure) {
+  // Single-node non-MPI tasks that never contact PMI must exit cleanly.
+  {
+    auto step = Step(18);
+    step.add_task_node_list(0);
+    std::atomic<unsigned> failures{};
+    pmi::Server server;
+    ASSERT_TRUE(server.Init(Config(), step, [&] { ++failures; }, 3s));
+    auto launch0 = server.PrepareTask(0);
+    auto launch1 = server.PrepareTask(1);
+    ASSERT_TRUE(launch0);
+    ASSERT_TRUE(launch1);
+    launch0.reset();
+    launch1.reset();
+    server.TaskExited(0);
+    server.TaskExited(1);
+    std::this_thread::sleep_for(150ms);
+    EXPECT_FALSE(server.Failed());
+    EXPECT_EQ(failures.load(), 0U);
+  }
+
+  // Multi-node non-MPI step closing PMI_FD across the tree must not fail.
+  {
+    auto step = Step(20);
+    step.add_nodelist("node1");
+    step.add_nodelist("node2");
+    step.add_task_node_list(1);
+    step.add_task_node_list(2);
+    std::atomic<unsigned> failures{};
+    std::vector<std::unique_ptr<pmi::Server>> servers;
+    ASSERT_NO_FATAL_FAILURE(
+        StartCluster(step, servers, [&] { ++failures; }, 2s));
+    for (uint32_t rank = 0; rank < 3; ++rank) {
+      auto launch = servers[rank]->PrepareTask(rank);
+      ASSERT_TRUE(launch);
+      launch.reset();
+      servers[rank]->TaskExited(rank);
+    }
+    std::this_thread::sleep_for(150ms);
+    for (const auto& s : servers) EXPECT_FALSE(s->Failed());
+    EXPECT_EQ(failures.load(), 0U);
+  }
+}
+
 TEST(Pmi2Server, MarksFailedWhenTaskExitsBeforeFinalize) {
   auto step = Step(19);
+  step.add_task_node_list(0);
   std::atomic<unsigned> failures{};
   pmi::Server server;
   ASSERT_TRUE(server.Init(Config(), step, [&] { ++failures; }, 3s));
-  auto launch = server.PrepareTask(0);
-  ASSERT_TRUE(launch);
+  auto launch0 = server.PrepareTask(0);
+  auto launch1 = server.PrepareTask(1);
+  ASSERT_TRUE(launch0);
+  ASSERT_TRUE(launch1);
+  Send(launch0->fd, "cmd=init pmi_version=2 pmi_subversion=0\n");
+  ASSERT_NE(Read(launch0->fd).find("rc=0"), std::string::npos);
   EXPECT_FALSE(server.Failed());
   server.TaskExited(0);
   EXPECT_TRUE(server.Failed());
+  EXPECT_TRUE(server.ShouldPreserveTaskExitCode(0));
+  EXPECT_FALSE(server.ShouldPreserveTaskExitCode(1));
   EXPECT_TRUE(WaitFor(failures, 1));
+}
+
+TEST(Pmi2Server, EarlyExitedRankTriggersFailureWhenPeerContactsPmi) {
+  auto step = Step(21);
+  step.add_task_node_list(0);
+  std::atomic<unsigned> failures{};
+  pmi::Server server;
+  ASSERT_TRUE(server.Init(Config(), step, [&] { ++failures; }, 3s));
+  auto launch0 = server.PrepareTask(0);
+  auto launch1 = server.PrepareTask(1);
+  ASSERT_TRUE(launch0);
+  ASSERT_TRUE(launch1);
+  // Rank 0 crashes before contacting PMI; server stays healthy until rank 1
+  // initiates PMI communication.
+  launch0.reset();
+  server.TaskExited(0);
+  std::this_thread::sleep_for(100ms);
+  EXPECT_FALSE(server.Failed());
+
+  Send(launch1->fd, "cmd=init pmi_version=2 pmi_subversion=0\n");
+  EXPECT_TRUE(WaitFor(failures, 1));
+  EXPECT_TRUE(server.Failed());
+  EXPECT_TRUE(server.ShouldPreserveTaskExitCode(0));
+  EXPECT_FALSE(server.ShouldPreserveTaskExitCode(1));
 }
 
 TEST(Pmi2Server, RejectsMixedProtocolsOnOneNode) {
@@ -411,6 +486,8 @@ TEST(Pmi2Runtime, AnnouncesEndpointThroughCranedUnixSocket) {
   craned.server.reset();
   auto launch = runtime->PrepareTask(0);
   ASSERT_TRUE(launch);
+  Send(launch->fd, "cmd=init pmi_version=2 pmi_subversion=0\n");
+  ASSERT_NE(Read(launch->fd).find("rc=0"), std::string::npos);
   runtime->TaskExited(0);
   EXPECT_TRUE(runtime->Failed());
   EXPECT_TRUE(WaitFor(craned.failures, 1));
@@ -675,10 +752,19 @@ TEST(Pmi2Server, DisconnectPropagatesAcrossTree) {
   std::atomic<unsigned> failures{};
   std::vector<std::unique_ptr<pmi::Server>> servers;
   ASSERT_NO_FATAL_FAILURE(StartCluster(step, servers, [&] { ++failures; }, 2s));
+  auto launch0 = servers[0]->PrepareTask(0);
+  auto launch1 = servers[1]->PrepareTask(1);
   auto disconnected = servers[2]->PrepareTask(2);
+  ASSERT_TRUE(launch0);
+  ASSERT_TRUE(launch1);
   ASSERT_TRUE(disconnected);
+  Send(disconnected->fd, "cmd=init pmi_version=2 pmi_subversion=0\n");
+  ASSERT_NE(Read(disconnected->fd).find("rc=0"), std::string::npos);
   disconnected.reset();
   EXPECT_TRUE(WaitFor(failures, 3));
+  EXPECT_TRUE(servers[2]->ShouldPreserveTaskExitCode(2));
+  EXPECT_FALSE(servers[0]->ShouldPreserveTaskExitCode(0));
+  EXPECT_FALSE(servers[1]->ShouldPreserveTaskExitCode(1));
 }
 
 TEST(Pmi2Server, LargeUniformAllocationHasCompactProcessMapping) {

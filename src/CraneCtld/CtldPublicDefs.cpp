@@ -1605,27 +1605,61 @@ CommonStepInCtld::StepStatusChange(
       exit_code < ExitCode::kCraneExitCodeBase && (IsPmi2() || IsPmix()))
     SetPendingFinalExitCode(exit_code);
 
-  // A task-level MPI failure is a step failure. Record it once and let the
-  // scheduler dispatch the same failure cause to every execution node after
-  // the state-machine lock is released.
-  if ((exit_code == ExitCode::EC_MPI_ERR ||
-       (mpi_failure && final_status == crane::grpc::Failed)) &&
-      (new_status == crane::grpc::JobStatus::Completing ||
-       new_status == crane::grpc::JobStatus::Failed) &&
-      this->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,
-                                         exit_code)) {
-    CRANE_WARN("[Step #{}.{}] MPI failure from {}; terminating the whole step.",
-               job_id, step_id, craned_id);
-    for (const auto& node : this->ExecutionNodes()) {
-      if (node != craned_id && !m_completing_nodes_.contains(node))
-        context->craned_mpi_failure_steps[node][job->JobId()].insert(step_id);
-    }
-  }
+  // EC_MPI_ERR is a synthetic fallback code (e.g. a peer node reporting MPI
+  // termination before the originating rank's node reports its natural nonzero
+  // exit). Prefer a concrete nonzero process exit code over EC_MPI_ERR,
+  // matching TaskManager's per-node RecordTaskResult aggregation.
+  if ((new_status == crane::grpc::Failed ||
+       (new_status == crane::grpc::Completing &&
+        final_status == crane::grpc::Failed)) &&
+      PendingFinalStatus() == crane::grpc::Failed &&
+      PendingFinalExitCode() == ExitCode::EC_MPI_ERR && exit_code != 0 &&
+      exit_code < ExitCode::kCraneExitCodeBase)
+    SetPendingFinalExitCode(exit_code);
 
   if (new_status == crane::grpc::JobStatus::Completing &&
       final_status.has_value() && IsFinishedStepStatus(*final_status) &&
       *final_status != crane::grpc::JobStatus::Completed) {
     this->SetPendingFinalResultIfUnset(*final_status, exit_code);
+  }
+
+  // A task-level MPI failure is a step failure. Preserve any earlier failure or
+  // termination cause (including same-report final_status such as OutOfMemory
+  // or Cancelled), and independently dispatch step-wide MPI termination once to
+  // remaining active peers unless a step-wide termination (cancel, timeout,
+  // deadline) is already underway.
+  const bool mpi_failure_status_eligible =
+      new_status == crane::grpc::JobStatus::Failed ||
+      new_status == crane::grpc::JobStatus::OutOfMemory ||
+      final_status == crane::grpc::JobStatus::Failed ||
+      final_status == crane::grpc::JobStatus::OutOfMemory;
+  const bool is_mpi_failure_report =
+      (exit_code == ExitCode::EC_MPI_ERR ||
+       (mpi_failure && mpi_failure_status_eligible)) &&
+      (new_status == crane::grpc::JobStatus::Completing ||
+       new_status == crane::grpc::JobStatus::Failed ||
+       new_status == crane::grpc::JobStatus::OutOfMemory);
+  if (is_mpi_failure_report) {
+    const auto fallback_status =
+        new_status == crane::grpc::JobStatus::OutOfMemory
+            ? crane::grpc::JobStatus::OutOfMemory
+            : crane::grpc::JobStatus::Failed;
+    this->SetPendingFinalResultIfUnset(fallback_status, exit_code);
+    const auto pending = this->PendingFinalStatus();
+    const bool step_wide_termination_in_progress =
+        pending == crane::grpc::Cancelled ||
+        pending == crane::grpc::ExceedTimeLimit ||
+        pending == crane::grpc::Deadline;
+    if (!m_mpi_failure_dispatched_ && !step_wide_termination_in_progress) {
+      m_mpi_failure_dispatched_ = true;
+      CRANE_WARN(
+          "[Step #{}.{}] MPI failure from {}; terminating remaining peers.",
+          job_id, step_id, craned_id);
+      for (const auto& node : this->ExecutionNodes()) {
+        if (node != craned_id && !m_completing_nodes_.contains(node))
+          context->craned_mpi_failure_steps[node][job->JobId()].insert(step_id);
+      }
+    }
   }
 
   bool step_finished{false};
@@ -1692,6 +1726,7 @@ CommonStepInCtld::StepStatusChange(
         this->SetStatus(crane::grpc::JobStatus::Running);
         this->SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
         this->SetPendingFinalExitCode(0U);
+        m_mpi_failure_dispatched_ = false;
         this->SetRunningNodes(this->ExecutionNodes());
 
         // Primary: Update job status when primary step is Running.
