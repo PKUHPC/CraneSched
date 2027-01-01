@@ -52,6 +52,13 @@ class SharedTestMongodbClient final : public MongodbClient {
     overrides_ = std::move(overrides);
     fail_next_insert_job_for_id_.reset();
     fail_next_insert_recovered_job_for_id_.reset();
+    {
+      absl::MutexLock lk(&hook_mu_);
+      fail_next_insert_jobs_ = false;
+      fail_next_insert_steps_ = false;
+      on_insert_jobs_ = nullptr;
+      on_insert_steps_ = nullptr;
+    }
     archived_keys_.clear();
     archived_status_by_job_id_.clear();
   }
@@ -68,6 +75,26 @@ class SharedTestMongodbClient final : public MongodbClient {
 
   void FailNextInsertRecoveredJobFor(job_id_t job_id) {
     fail_next_insert_recovered_job_for_id_ = job_id;
+  }
+
+  void FailNextInsertJobs() {
+    absl::MutexLock lk(&hook_mu_);
+    fail_next_insert_jobs_ = true;
+  }
+
+  void FailNextInsertSteps() {
+    absl::MutexLock lk(&hook_mu_);
+    fail_next_insert_steps_ = true;
+  }
+
+  void SetOnInsertJobs(std::function<void()> hook) {
+    absl::MutexLock lk(&hook_mu_);
+    on_insert_jobs_ = std::move(hook);
+  }
+
+  void SetOnInsertSteps(std::function<void()> hook) {
+    absl::MutexLock lk(&hook_mu_);
+    on_insert_steps_ = std::move(hook);
   }
 
   bool CheckJobDbIdExisted(int64_t job_db_id, int32_t requeue_count) override {
@@ -113,6 +140,15 @@ class SharedTestMongodbClient final : public MongodbClient {
   }
 
   bool InsertJobs(const std::unordered_set<JobInCtld*>& jobs) override {
+    std::function<void()> hook;
+    bool should_fail = false;
+    {
+      absl::MutexLock lk(&hook_mu_);
+      hook = on_insert_jobs_;
+      should_fail = std::exchange(fail_next_insert_jobs_, false);
+    }
+    if (hook) hook();
+    if (should_fail) return false;
     if (overrides_.has_value() && overrides_->archive_live_inserts) {
       for (JobInCtld* job : jobs) {
         archived_keys_.emplace(job->JobDbId(), job->RequeueCount());
@@ -126,6 +162,15 @@ class SharedTestMongodbClient final : public MongodbClient {
   }
 
   bool InsertSteps(const std::unordered_set<StepInCtld*>& steps) override {
+    std::function<void()> hook;
+    bool should_fail = false;
+    {
+      absl::MutexLock lk(&hook_mu_);
+      hook = on_insert_steps_;
+      should_fail = std::exchange(fail_next_insert_steps_, false);
+    }
+    if (hook) hook();
+    if (should_fail) return false;
     if (overrides_.has_value() && overrides_->archive_live_inserts) {
       return true;
     }
@@ -218,6 +263,11 @@ class SharedTestMongodbClient final : public MongodbClient {
   std::optional<TestMongodbOverrides> overrides_;
   std::optional<job_id_t> fail_next_insert_job_for_id_;
   std::optional<job_id_t> fail_next_insert_recovered_job_for_id_;
+  absl::Mutex hook_mu_;
+  bool fail_next_insert_jobs_{false};
+  bool fail_next_insert_steps_{false};
+  std::function<void()> on_insert_jobs_;
+  std::function<void()> on_insert_steps_;
   std::set<std::pair<int64_t, int32_t>> archived_keys_;
   std::unordered_map<
       job_id_t, std::tuple<crane::grpc::JobStatus, uint32_t, int64_t, int64_t>>
@@ -7360,5 +7410,520 @@ TEST_F(RunningDeadlineUpdateTest,
   ASSERT_EQ(r3.size(), 1U);
   EXPECT_EQ(r3[0].code(), CraneErrCode::ERR_INVALID_PARAM);
   EXPECT_EQ(fake_craned_.ResumeRequests().size(), 2U);
+}
+
+TEST(PendingCancelPersistenceOrderTest,
+     PersistsPendingJobAndStepBeforeFrontendCallbacks) {
+  char path[] = "/tmp/crane-pending-cancel-order-XXXXXX";
+  ASSERT_NE(::mkdtemp(path), nullptr);
+  const std::filesystem::path tmp_dir = path;
+
+  const uid_t uid = ::getuid();
+  const gid_t gid = ::getgid();
+  PasswordEntry pw(uid);
+  ASSERT_TRUE(pw.Valid());
+
+  auto default_logger = spdlog::default_logger();
+  const auto saved_default_level =
+      default_logger ? default_logger->level() : spdlog::level::info;
+  auto saved_debug_level = std::exchange(g_config.CraneCtldDebugLevel, "off");
+  auto saved_log_to_console =
+      std::exchange(g_config.CtldConf.LogToConsole, false);
+  auto saved_partitions = std::exchange(g_config.Partitions, {});
+  auto saved_partition_order = std::exchange(g_config.PartitionOrder, {});
+  auto saved_nodes = std::exchange(g_config.Nodes, {});
+  auto saved_node_order = std::exchange(g_config.NodeOrder, {});
+  auto saved_aliases = std::exchange(g_config.CranedIdByAlias, {});
+  auto saved_wckey_valid = std::exchange(g_config.WckeyValid, false);
+  auto saved_db = std::move(g_db_client);
+
+  absl::Cleanup cleanup = [&] {
+    if (g_job_scheduler) {
+      g_job_scheduler->Shutdown();
+    }
+    if (g_craned_keeper) {
+      g_craned_keeper->Shutdown();
+    }
+    if (g_thread_pool) {
+      g_thread_pool->wait();
+    }
+    g_job_scheduler.reset();
+    g_craned_keeper.reset();
+    g_ctld_server.reset();
+    g_thread_pool.reset();
+    g_license_manager.reset();
+    g_account_manager.reset();
+    g_account_meta_container.reset();
+    g_meta_container.reset();
+    g_embedded_db_client.reset();
+    if (g_db_client) {
+      ReturnSharedTestMongodbClient(std::move(g_db_client));
+    }
+    g_db_client = std::move(saved_db);
+    spdlog::drop("conn");
+    g_runtime_status.conn_logger.reset();
+    if (default_logger) {
+      default_logger->set_level(saved_default_level);
+    }
+    g_config.Partitions = std::move(saved_partitions);
+    g_config.PartitionOrder = std::move(saved_partition_order);
+    g_config.Nodes = std::move(saved_nodes);
+    g_config.NodeOrder = std::move(saved_node_order);
+    g_config.CranedIdByAlias = std::move(saved_aliases);
+    g_config.WckeyValid = saved_wckey_valid;
+    g_config.CraneCtldDebugLevel = std::move(saved_debug_level);
+    g_config.CtldConf.LogToConsole = saved_log_to_console;
+    std::filesystem::remove_all(tmp_dir);
+  };
+
+  if (default_logger) {
+    default_logger->set_level(spdlog::level::off);
+  }
+
+  auto node_cfg = std::make_shared<Config::Node>();
+  node_cfg->node_hostname = "node0";
+  node_cfg->cpu = 4;
+  node_cfg->memory_bytes = 8ULL * 1024 * 1024 * 1024;
+  g_config.Nodes["node0"] = std::move(node_cfg);
+  g_config.NodeOrder = {"node0"};
+  g_config.CranedIdByAlias = {{"node0", "node0"}};
+
+  auto& part_cfg = g_config.Partitions["batch"];
+  part_cfg.nodes = {"node0"};
+  part_cfg.priority = 1;
+  part_cfg.default_mem_per_cpu = 1024ULL * 1024;
+  part_cfg.max_mem_per_cpu = 1024ULL * 1024 * 1024;
+  g_config.PartitionOrder = {"batch"};
+
+  g_embedded_db_client = std::make_unique<RocksDbEmbeddedStore>();
+  ASSERT_TRUE(g_embedded_db_client->Init((tmp_dir / "jobs").string()));
+  g_db_client = TakeSharedTestMongodbClient();
+  auto* test_db = dynamic_cast<SharedTestMongodbClient*>(g_db_client.get());
+  ASSERT_NE(test_db, nullptr);
+  test_db->SetOverrides(TestMongodbOverrides{
+      .username = pw.Username(),
+      .uid = uid,
+      .partition = "batch",
+      .archive_live_inserts = true,
+  });
+  g_account_manager = std::make_unique<AccountManager>();
+  g_license_manager = std::make_unique<LicenseManager>();
+  g_meta_container = std::make_unique<CranedMetaContainer>();
+  g_meta_container->InitFromConfig(g_config);
+  g_account_meta_container = std::make_unique<AccountMetaContainer>();
+  g_ctld_server = std::make_unique<CtldServer>();
+  g_craned_keeper = std::make_unique<CranedKeeper>(1);
+  g_thread_pool = std::make_unique<BS::thread_pool>(2);
+
+  // Pre-seed a Running batch job whose 4 CPUs on node0 are occupied by a
+  // Running common step so newly submitted interactive steps stay Pending.
+  job_id_t parent_job_id{0};
+  {
+    auto parent = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld req;
+    req.set_uid(uid);
+    req.add_gids(gid);
+    req.set_type(crane::grpc::Batch);
+    req.mutable_batch_meta();
+    req.set_partition_name("batch");
+    req.set_account("root");
+    req.set_qos("normal");
+    req.set_node_num_min(1);
+    req.set_node_num_max(1);
+    req.set_ntasks(4);
+    req.set_ntasks_per_node(4);
+    req.set_cpus_per_task(1);
+    req.set_mem_per_cpu(1024ULL * 1024);
+    req.mutable_time_limit()->set_seconds(300);
+    parent->SetFieldsByJobToCtld(req);
+    parent->SetUsername(pw.Username());
+    parent->account = "root";
+    parent->account_chain = {"root"};
+    parent->qos = "normal";
+    parent->partition_id = "batch";
+    parent->SetStatus(crane::grpc::Running);
+    parent->SetStartTime(absl::Now());
+    parent->SetEndTime(absl::Now() + absl::Seconds(300));
+    parent->SetCranedIds({"node0"});
+    parent->executing_craned_ids = {"node0"};
+    ASSERT_TRUE(JobScheduler::AcquireJobAttributes(parent.get()).has_value());
+    ResourceV3 job_alloc;
+    job_alloc.AddResourceInNode(
+        "node0", g_meta_container->GetCranedMetaPtr("node0")->res_total);
+    parent->SetAllocatedRes(ResourceV3(job_alloc));
+    ASSERT_TRUE(g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds(
+        {parent.get()}));
+    parent_job_id = parent->JobId();
+
+    auto daemon = std::make_unique<DaemonStepInCtld>();
+    daemon->InitFromJob(*parent);
+    daemon->SetStatus(crane::grpc::Running);
+    daemon->SetConfiguringNodes({});
+    daemon->SetRunningNodes({"node0"});
+
+    auto primary = std::make_unique<CommonStepInCtld>();
+    primary->InitPrimaryStepFromJob(*parent);
+    primary->SetStepId(kPrimaryStepId);
+    primary->SetStatus(crane::grpc::Running);
+    primary->SetConfiguringNodes({});
+    primary->SetRunningNodes({"node0"});
+
+    auto busy_step = std::make_unique<CommonStepInCtld>();
+    crane::grpc::StepToCtld busy_req;
+    busy_req.set_job_id(parent_job_id);
+    busy_req.set_uid(uid);
+    busy_req.add_gids(gid);
+    busy_req.set_type(crane::grpc::Interactive);
+    busy_req.mutable_interactive_meta()->set_interactive_type(
+        crane::grpc::Crun);
+    busy_req.mutable_interactive_meta()->set_cfored_name("cfored-test");
+    busy_req.set_node_num(1);
+    busy_req.set_ntasks(4);
+    busy_req.set_ntasks_per_node(4);
+    busy_req.set_cpus_per_task(1);
+    busy_req.set_mem_per_cpu(1024ULL * 1024);
+    busy_req.mutable_time_limit()->set_seconds(300);
+    busy_step->SetFieldsByStepToCtld(busy_req);
+    busy_step->job_id = parent_job_id;
+    busy_step->SetStepId(2);
+    busy_step->SetStepType(crane::grpc::COMMON);
+    busy_step->SetStatus(crane::grpc::Running);
+    busy_step->SetCranedIds({"node0"});
+    busy_step->SetExecutionNodes({"node0"});
+    busy_step->SetConfiguringNodes({});
+    busy_step->SetRunningNodes({"node0"});
+    busy_step->SetAllocatedRes(std::move(job_alloc));
+
+    ASSERT_TRUE(g_embedded_db_client->AppendSteps(
+        {daemon.get(), primary.get(), busy_step.get()}));
+  }
+
+  g_job_scheduler = std::make_unique<JobScheduler>();
+  ASSERT_TRUE(g_job_scheduler->Init());
+
+  struct CallbackObservation {
+    std::string kind;
+    bool send_completion_ack{false};
+    std::optional<crane::grpc::JobStatus> final_status;
+    bool exists_in_embedded_db{false};
+    crane::grpc::JobStatus db_status{crane::grpc::Invalid};
+  };
+
+  auto fetch_job_db_id = [](job_id_t job_id) -> std::optional<job_db_id_t> {
+    EmbeddedDbClient::DbSnapshot snapshot;
+    if (!g_embedded_db_client->RetrieveLastSnapshot(&snapshot)) {
+      return std::nullopt;
+    }
+    for (const auto& [db_id, entry] : snapshot.pending_queue) {
+      if (entry.runtime_attr().job_id() == job_id) {
+        return db_id;
+      }
+    }
+    return std::nullopt;
+  };
+
+  auto fetch_step_db_id = [](job_id_t job_id,
+                             step_id_t step_id) -> std::optional<step_db_id_t> {
+    EmbeddedDbClient::StepDbSnapshot snapshot;
+    if (!g_embedded_db_client->RetrieveStepInfo(&snapshot)) {
+      return std::nullopt;
+    }
+    auto it = snapshot.steps.find(job_id);
+    if (it == snapshot.steps.end()) return std::nullopt;
+    for (const auto& entry : it->second) {
+      if (entry.runtime_attr().step_id() == step_id) {
+        return entry.runtime_attr().step_db_id();
+      }
+    }
+    return std::nullopt;
+  };
+
+  struct ObsState {
+    absl::Mutex mu;
+    std::vector<CallbackObservation> obs;
+    std::atomic<EmbeddedDbClient::db_id_t> db_id{0};
+    bool insert_called{false};
+    bool insert_saw_zero_callbacks{false};
+  };
+
+  auto run_pending_job_cancel =
+      [&](bool frontend_initiated,
+          bool fail_mongo) -> std::vector<CallbackObservation> {
+    auto job = std::make_unique<JobInCtld>();
+    crane::grpc::JobToCtld req;
+    req.set_uid(uid);
+    req.add_gids(gid);
+    req.set_type(crane::grpc::Interactive);
+    req.mutable_interactive_meta()->set_interactive_type(crane::grpc::Crun);
+    req.mutable_interactive_meta()->set_cfored_name("cfored-test");
+    req.set_partition_name("batch");
+    req.set_account("root");
+    req.set_qos("normal");
+    req.set_node_num_min(1);
+    req.set_node_num_max(1);
+    req.set_ntasks(1);
+    req.set_ntasks_per_node(1);
+    req.set_cpus_per_task(1);
+    req.set_mem_per_cpu(1024ULL * 1024);
+    req.mutable_time_limit()->set_seconds(60);
+    req.set_hold(true);
+    job->SetFieldsByJobToCtld(req);
+    job->SetUsername(pw.Username());
+    job->account_chain = {"root"};
+
+    auto state = std::make_shared<ObsState>();
+
+    InteractiveMeta meta{};
+    meta.interactive_type = crane::grpc::Crun;
+    meta.cfored_name = "cfored-test";
+    meta.cb_step_cancel =
+        [state](const StepInteractiveMeta::StepCancelArgs& args) {
+          crane::grpc::JobInEmbeddedDb persisted;
+          const bool exists = g_embedded_db_client->FetchJobDataInDb(
+              0, state->db_id.load(std::memory_order_acquire), &persisted);
+          absl::MutexLock lk(&state->mu);
+          state->obs.push_back(CallbackObservation{
+              .kind = "cancel",
+              .send_completion_ack = false,
+              .final_status = args.final_status,
+              .exists_in_embedded_db = exists,
+              .db_status = exists ? persisted.runtime_attr().status()
+                                  : crane::grpc::Invalid,
+          });
+        };
+    meta.cb_step_completed =
+        [state](const StepInteractiveMeta::StepCompeteArgs& args) {
+          crane::grpc::JobInEmbeddedDb persisted;
+          const bool exists = g_embedded_db_client->FetchJobDataInDb(
+              0, state->db_id.load(std::memory_order_acquire), &persisted);
+          absl::MutexLock lk(&state->mu);
+          state->obs.push_back(CallbackObservation{
+              .kind = "complete",
+              .send_completion_ack = args.send_completion_ack,
+              .final_status = args.final_status,
+              .exists_in_embedded_db = exists,
+              .db_status = exists ? persisted.runtime_attr().status()
+                                  : crane::grpc::Invalid,
+          });
+        };
+    job->meta = std::move(meta);
+
+    auto submit_future = g_job_scheduler->SubmitJobAsync(std::move(job));
+    const auto submit_status = submit_future.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(submit_status, std::future_status::ready);
+    if (submit_status != std::future_status::ready) return {};
+    auto submitted = submit_future.get();
+    EXPECT_TRUE(submitted.has_value())
+        << (submitted ? "" : CraneErrStr(submitted.error()));
+    if (!submitted.has_value()) return {};
+    const job_id_t job_id = submitted.value_or(0);
+    auto db_id_opt = fetch_job_db_id(job_id);
+    EXPECT_TRUE(db_id_opt.has_value());
+    state->db_id.store(db_id_opt.value_or(0), std::memory_order_release);
+
+    test_db->SetOnInsertJobs([state] {
+      g_thread_pool->wait();
+      absl::MutexLock lk(&state->mu);
+      state->insert_saw_zero_callbacks = state->obs.empty();
+      state->insert_called = true;
+    });
+    absl::Cleanup clear_hook = [&] { test_db->SetOnInsertJobs(nullptr); };
+    if (fail_mongo) test_db->FailNextInsertJobs();
+
+    if (frontend_initiated) {
+      EXPECT_EQ(g_job_scheduler->TerminatePendingOrRunningIaStep(
+                    job_id, kPrimaryStepId),
+                CraneErrCode::SUCCESS);
+    } else {
+      crane::grpc::CancelJobRequest cancel_req;
+      cancel_req.set_operator_uid(uid);
+      cancel_req.add_filter_job_ids()->set_job_id(job_id);
+      auto reply = g_job_scheduler->CancelPendingOrRunningJob(cancel_req);
+      EXPECT_EQ(reply.cancelled_size(), 1);
+      EXPECT_TRUE(reply.not_cancelled().empty());
+    }
+
+    const size_t expected_count = frontend_initiated ? 1U : 2U;
+    {
+      absl::MutexLock lk(&state->mu);
+      auto done = [&] {
+        return state->insert_called && state->obs.size() >= expected_count;
+      };
+      EXPECT_TRUE(
+          state->mu.AwaitWithTimeout(absl::Condition(&done), absl::Seconds(5)));
+    }
+    g_thread_pool->wait();
+    bool insert_saw_zero_callbacks = false;
+    std::vector<CallbackObservation> obs;
+    {
+      absl::MutexLock lk(&state->mu);
+      insert_saw_zero_callbacks = state->insert_saw_zero_callbacks;
+      obs = state->obs;
+    }
+    EXPECT_TRUE(insert_saw_zero_callbacks);
+    return obs;
+  };
+
+  auto run_pending_step_cancel =
+      [&](bool fail_mongo) -> std::vector<CallbackObservation> {
+    auto step = std::make_unique<CommonStepInCtld>();
+    crane::grpc::StepToCtld req;
+    req.set_job_id(parent_job_id);
+    req.set_uid(uid);
+    req.add_gids(gid);
+    req.set_type(crane::grpc::Interactive);
+    req.mutable_interactive_meta()->set_interactive_type(crane::grpc::Crun);
+    req.mutable_interactive_meta()->set_cfored_name("cfored-test");
+    req.set_node_num(1);
+    req.set_ntasks(1);
+    req.set_ntasks_per_node(1);
+    req.set_cpus_per_task(1);
+    req.set_mem_per_cpu(1024ULL * 1024);
+    req.mutable_time_limit()->set_seconds(60);
+    step->SetFieldsByStepToCtld(req);
+    step->job_id = parent_job_id;
+    step->SetStepType(crane::grpc::COMMON);
+
+    auto state = std::make_shared<ObsState>();
+
+    StepInteractiveMeta meta{};
+    meta.interactive_type = crane::grpc::Crun;
+    meta.cfored_name = "cfored-test";
+    meta.cb_step_cancel =
+        [state](const StepInteractiveMeta::StepCancelArgs& args) {
+          crane::grpc::StepInEmbeddedDb persisted;
+          const bool exists = g_embedded_db_client->FetchStepDataInDb(
+              0, state->db_id.load(std::memory_order_acquire), &persisted);
+          absl::MutexLock lk(&state->mu);
+          state->obs.push_back(CallbackObservation{
+              .kind = "cancel",
+              .send_completion_ack = false,
+              .final_status = args.final_status,
+              .exists_in_embedded_db = exists,
+              .db_status = exists ? persisted.runtime_attr().status()
+                                  : crane::grpc::Invalid,
+          });
+        };
+    meta.cb_step_completed =
+        [state](const StepInteractiveMeta::StepCompeteArgs& args) {
+          crane::grpc::StepInEmbeddedDb persisted;
+          const bool exists = g_embedded_db_client->FetchStepDataInDb(
+              0, state->db_id.load(std::memory_order_acquire), &persisted);
+          absl::MutexLock lk(&state->mu);
+          state->obs.push_back(CallbackObservation{
+              .kind = "complete",
+              .send_completion_ack = args.send_completion_ack,
+              .final_status = args.final_status,
+              .exists_in_embedded_db = exists,
+              .db_status = exists ? persisted.runtime_attr().status()
+                                  : crane::grpc::Invalid,
+          });
+        };
+    step->ia_meta = std::move(meta);
+
+    auto submit_future = g_job_scheduler->SubmitStepAsync(std::move(step));
+    const auto submit_status = submit_future.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(submit_status, std::future_status::ready);
+    if (submit_status != std::future_status::ready) return {};
+    auto submitted = submit_future.get();
+    EXPECT_TRUE(submitted.has_value())
+        << (submitted ? "" : CraneErrStr(submitted.error()));
+    if (!submitted.has_value()) return {};
+    const step_id_t step_id = submitted.value_or(0);
+    auto db_id_opt = fetch_step_db_id(parent_job_id, step_id);
+    EXPECT_TRUE(db_id_opt.has_value());
+    state->db_id.store(db_id_opt.value_or(0), std::memory_order_release);
+
+    test_db->SetOnInsertSteps([state] {
+      g_thread_pool->wait();
+      absl::MutexLock lk(&state->mu);
+      state->insert_saw_zero_callbacks = state->obs.empty();
+      state->insert_called = true;
+    });
+    absl::Cleanup clear_hook = [&] { test_db->SetOnInsertSteps(nullptr); };
+    if (fail_mongo) test_db->FailNextInsertSteps();
+
+    EXPECT_EQ(g_job_scheduler->TerminatePendingOrRunningIaStep(parent_job_id,
+                                                               step_id),
+              CraneErrCode::SUCCESS);
+
+    {
+      absl::MutexLock lk(&state->mu);
+      auto done = [&] { return state->insert_called && !state->obs.empty(); };
+      EXPECT_TRUE(
+          state->mu.AwaitWithTimeout(absl::Condition(&done), absl::Seconds(5)));
+    }
+    g_thread_pool->wait();
+    bool insert_saw_zero_callbacks = false;
+    std::vector<CallbackObservation> obs;
+    {
+      absl::MutexLock lk(&state->mu);
+      insert_saw_zero_callbacks = state->insert_saw_zero_callbacks;
+      obs = state->obs;
+    }
+    EXPECT_TRUE(insert_saw_zero_callbacks);
+    return obs;
+  };
+
+  // 1. Frontend-cancelled pending job (MongoDB succeeds -> already purged).
+  {
+    auto obs = run_pending_job_cancel(/*frontend_initiated=*/true,
+                                      /*fail_mongo=*/false);
+    ASSERT_EQ(obs.size(), 1U);
+    EXPECT_EQ(obs[0].kind, "complete");
+    EXPECT_TRUE(obs[0].send_completion_ack);
+    EXPECT_EQ(obs[0].final_status, crane::grpc::Cancelled);
+    EXPECT_FALSE(obs[0].exists_in_embedded_db);
+  }
+
+  // 2. ccancel pending job (MongoDB succeeds -> already purged, both callbacks
+  //    fire with send_completion_ack=false).
+  {
+    auto obs = run_pending_job_cancel(/*frontend_initiated=*/false,
+                                      /*fail_mongo=*/false);
+    ASSERT_EQ(obs.size(), 2U);
+    EXPECT_EQ(obs[0].kind, "cancel");
+    EXPECT_EQ(obs[0].final_status, crane::grpc::Cancelled);
+    EXPECT_FALSE(obs[0].exists_in_embedded_db);
+    EXPECT_EQ(obs[1].kind, "complete");
+    EXPECT_FALSE(obs[1].send_completion_ack);
+    EXPECT_EQ(obs[1].final_status, crane::grpc::Cancelled);
+    EXPECT_FALSE(obs[1].exists_in_embedded_db);
+  }
+
+  // 3. Frontend-cancelled pending job (MongoDB fails -> already persisted as
+  //    Cancelled in RocksDB, never Pending).
+  {
+    auto obs = run_pending_job_cancel(/*frontend_initiated=*/true,
+                                      /*fail_mongo=*/true);
+    ASSERT_EQ(obs.size(), 1U);
+    EXPECT_EQ(obs[0].kind, "complete");
+    EXPECT_TRUE(obs[0].send_completion_ack);
+    EXPECT_EQ(obs[0].final_status, crane::grpc::Cancelled);
+    EXPECT_TRUE(obs[0].exists_in_embedded_db);
+    EXPECT_EQ(obs[0].db_status, crane::grpc::Cancelled);
+  }
+
+  // 4. Frontend-cancelled pending step (MongoDB succeeds -> already purged).
+  {
+    auto obs = run_pending_step_cancel(/*fail_mongo=*/false);
+    ASSERT_EQ(obs.size(), 1U);
+    EXPECT_EQ(obs[0].kind, "complete");
+    EXPECT_TRUE(obs[0].send_completion_ack);
+    EXPECT_EQ(obs[0].final_status, crane::grpc::Cancelled);
+    EXPECT_FALSE(obs[0].exists_in_embedded_db);
+  }
+
+  // 5. Frontend-cancelled pending step (MongoDB fails -> already persisted as
+  //    Cancelled in RocksDB, never Pending).
+  {
+    auto obs = run_pending_step_cancel(/*fail_mongo=*/true);
+    ASSERT_EQ(obs.size(), 1U);
+    EXPECT_EQ(obs[0].kind, "complete");
+    EXPECT_TRUE(obs[0].send_completion_ack);
+    EXPECT_EQ(obs[0].final_status, crane::grpc::Cancelled);
+    EXPECT_TRUE(obs[0].exists_in_embedded_db);
+    EXPECT_EQ(obs[0].db_status, crane::grpc::Cancelled);
+  }
 }
 }  // namespace Ctld

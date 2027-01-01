@@ -5876,33 +5876,6 @@ void JobScheduler::CleanCancelJobQueueCb_() {
       job->SetEndTime(cancel_time);
       g_account_meta_container->FreeMetaSubmitResource(
           *job, QosSubmitReserveCount_(*job));
-
-      job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER,
-                                   cancel_time);
-      job->TriggerTerminalDependencyEvents(cancel_time);
-
-      if (job->type == crane::grpc::Interactive) {
-        auto& meta = std::get<InteractiveMeta>(job->meta);
-        // Cancel request may not come from crun/calloc but from ccancel,
-        // ask them to exit
-        if (!meta.has_been_cancelled_on_front_end) {
-          meta.has_been_cancelled_on_front_end = true;
-          g_thread_pool->detach_task(
-              [cb = meta.cb_step_cancel, job_id = job->JobId(),
-               step_id = kPrimaryStepId, status = job->Status(),
-               exit_code = job->ExitCode()] {
-                cb({job_id, step_id, status, exit_code});
-              });
-        } else {
-          // Cancel request from crun/calloc, reply CompletionAck
-          g_thread_pool->detach_task(
-              [cb = meta.cb_step_completed, cfored = meta.cfored_name,
-               job_id = job->JobId(), step_id = kPrimaryStepId,
-               status = job->Status(), exit_code = job->ExitCode()] {
-                cb({job_id, step_id, true, cfored, status, exit_code});
-              });
-        }
-      }
     }
 
     std::unordered_set<JobInCtld*> pd_job_raw_ptrs;
@@ -5929,6 +5902,35 @@ void JobScheduler::CleanCancelJobQueueCb_() {
         std::make_move_iterator(pending_final_array_parents.end()));
 
     ProcessFinalJobs_(pd_job_raw_ptrs);
+
+    // Dispatch notifications after final persistence and archival.
+    for (auto& job : pending_job_ptr_vec) {
+      job->TriggerDependencyEvents(crane::grpc::DependencyType::AFTER,
+                                   cancel_time);
+      job->TriggerTerminalDependencyEvents(cancel_time);
+
+      if (job->type != crane::grpc::Interactive) continue;
+      auto& meta = std::get<InteractiveMeta>(job->meta);
+      const bool send_completion_ack = meta.has_been_cancelled_on_front_end;
+      meta.has_been_cancelled_on_front_end = true;
+      if (!meta.cb_step_cancel && !meta.cb_step_completed) continue;
+      g_thread_pool->detach_task(
+          [cancel = meta.cb_step_cancel, complete = meta.cb_step_completed,
+           cfored = meta.cfored_name, job_id = job->JobId(),
+           send_completion_ack, status = job->Status(),
+           exit_code = job->ExitCode()] {
+            // Cancel request may come from ccancel rather than crun/calloc;
+            // ask frontend to exit and still run cb_step_completed with
+            // send_completion_ack=false to record the result and drop tracking.
+            if (!send_completion_ack && cancel) {
+              cancel({job_id, kPrimaryStepId, status, exit_code});
+            }
+            if (complete) {
+              complete({job_id, kPrimaryStepId, send_completion_ack, cfored,
+                        status, exit_code});
+            }
+          });
+    }
   }
 
   if (!final_array_parents.empty()) {
@@ -5941,30 +5943,8 @@ void JobScheduler::CleanCancelJobQueueCb_() {
     step->SetStartTime(cancel_time);
     step->SetEndTime(cancel_time);
 
-    if (step->type == crane::grpc::Interactive) {
-      auto& meta = step->ia_meta.value();
-      // Cancel request may not come from crun/calloc but from ccancel,
-      // ask them to exit
-      if (!meta.has_been_cancelled_on_front_end) {
-        meta.has_been_cancelled_on_front_end = true;
-        if (meta.cb_step_cancel) {
-          g_thread_pool->detach_task([cb = meta.cb_step_cancel,
-                                      job_id = step->job_id,
-                                      step_id = step->StepId()] {
-            cb({job_id, step_id, crane::grpc::Cancelled,
-                ExitCode::EC_TERMINATED});
-          });
-        }
-      } else if (meta.cb_step_completed) {
-        // Cancel request from crun/calloc, reply CompletionAck
-        g_thread_pool->detach_task(
-            [cb = meta.cb_step_completed, cfored = meta.cfored_name,
-             job_id = step->job_id, step_id = step->StepId()] {
-              cb({job_id, step_id, true, cfored, crane::grpc::Cancelled,
-                  ExitCode::EC_TERMINATED});
-            });
-      }
-    } else if (step->type != crane::grpc::Container) {
+    if (step->type != crane::grpc::Interactive &&
+        step->type != crane::grpc::Container) {
       CRANE_ERROR(
           "[Step #{}.{}] Only interactive or container steps support pending "
           "step cancellation.",
@@ -5980,6 +5960,30 @@ void JobScheduler::CleanCancelJobQueueCb_() {
     std::vector<step_db_id_t> ids;
     for (const auto* step : pd_step_raw_ptrs) ids.push_back(step->StepDbId());
     PurgeFinalSteps_(ids, &result);
+  }
+
+  // Dispatch notifications after final step persistence and archival.
+  for (auto& step : pending_step_ptr_vec) {
+    if (step->type != crane::grpc::Interactive || !step->ia_meta.has_value()) {
+      continue;
+    }
+    auto& meta = step->ia_meta.value();
+    const bool send_completion_ack = meta.has_been_cancelled_on_front_end;
+    meta.has_been_cancelled_on_front_end = true;
+    if (!meta.cb_step_cancel && !meta.cb_step_completed) continue;
+    g_thread_pool->detach_task(
+        [cancel = meta.cb_step_cancel, complete = meta.cb_step_completed,
+         cfored = meta.cfored_name, job_id = step->job_id,
+         step_id = step->StepId(), send_completion_ack] {
+          if (!send_completion_ack && cancel) {
+            cancel({job_id, step_id, crane::grpc::Cancelled,
+                    ExitCode::EC_TERMINATED});
+          }
+          if (complete) {
+            complete({job_id, step_id, send_completion_ack, cfored,
+                      crane::grpc::Cancelled, ExitCode::EC_TERMINATED});
+          }
+        });
   }
 }
 
