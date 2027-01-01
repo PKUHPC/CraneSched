@@ -263,7 +263,38 @@ CraneExpected<crane::grpc::AllocStepsReply> CranedStub::AllocSteps(
   ClientContext context;
   context.set_deadline(std::chrono::system_clock::now() +
                        std::chrono::seconds(kCtldRpcTimeoutSeconds));
-  for (auto &step : steps) *request.add_steps() = step;
+  // Refresh relative remaining constraints right before sending the RPC so
+  // batch DB writes and worker-pool queueing do not inflate the node's budget.
+  const absl::Time rpc_now = absl::Now();
+  for (const auto &step : steps) {
+    auto *out = request.add_steps();
+    *out = step;
+    if (out->has_deadline_time() &&
+        out->deadline_time().seconds() != kJobMaxTimeStampSec) {
+      const absl::Time deadline =
+          absl::FromUnixSeconds(out->deadline_time().seconds());
+      out->set_deadline_remaining_ms(
+          absl::ToInt64Milliseconds(deadline - rpc_now));
+    }
+    if (out->has_start_time() && out->start_time().seconds() > 0 &&
+        out->has_time_limit()) {
+      const absl::Time tl_end =
+          absl::FromUnixSeconds(out->start_time().seconds()) +
+          absl::Seconds(out->time_limit().seconds());
+      out->set_time_limit_remaining_ms(
+          absl::ToInt64Milliseconds(tl_end - rpc_now));
+    }
+    if (out->has_dispatch_origin_time() &&
+        (out->dispatch_origin_time().seconds() > 0 ||
+         out->dispatch_origin_time().nanos() > 0)) {
+      const absl::Time origin =
+          absl::FromUnixSeconds(out->dispatch_origin_time().seconds()) +
+          absl::Nanoseconds(out->dispatch_origin_time().nanos());
+      out->set_pre_dispatch_elapsed_ms(
+          std::max<int64_t>(0, absl::ToInt64Milliseconds(rpc_now - origin)));
+      out->clear_dispatch_origin_time();
+    }
+  }
   Status status = m_stub_->AllocSteps(&context, request, &reply);
   if (!status.ok()) {
     CRANE_DEBUG("AllocSteps RPC for Node {} returned with status not ok: {}",
@@ -346,7 +377,9 @@ CraneErrCode CranedStub::FreeSteps(
 
 CraneErrCode CranedStub::ChangeJobTimeConstraint(
     uint32_t job_id, std::optional<int64_t> time_limit_seconds,
-    std::optional<int64_t> deadline_time) {
+    std::optional<int64_t> deadline_time,
+    std::optional<int64_t> time_limit_remaining_ms,
+    std::optional<int64_t> deadline_remaining_ms) {
   using crane::grpc::ChangeJobTimeConstraintReply;
   using crane::grpc::ChangeJobTimeConstraintRequest;
 
@@ -365,6 +398,14 @@ CraneErrCode CranedStub::ChangeJobTimeConstraint(
 
   if (deadline_time) {
     request.set_deadline_time(deadline_time.value());
+  }
+
+  if (time_limit_remaining_ms) {
+    request.set_time_limit_remaining_ms(time_limit_remaining_ms.value());
+  }
+
+  if (deadline_remaining_ms) {
+    request.set_deadline_remaining_ms(deadline_remaining_ms.value());
   }
 
   status = m_stub_->ChangeJobTimeConstraint(&context, request, &reply);

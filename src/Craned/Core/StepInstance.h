@@ -65,6 +65,24 @@ struct StepInstance {
   crane::ManualSpan wait_execute_span;
 
   std::atomic_bool err_before_supv_start{false};
+  std::optional<std::chrono::steady_clock::time_point> created_steady_time{
+      std::chrono::steady_clock::now()};
+  // Controller-side wait between step creation (monotonic accounting origin)
+  // and AllocSteps RPC send. Included in accounting elapsed time only; never
+  // deducted again from already-refreshed remaining time constraints.
+  int64_t pre_dispatch_elapsed_ms{0};
+  std::optional<int64_t> LocalMonotonicElapsedMs() const {
+    if (!created_steady_time.has_value()) return std::nullopt;
+    return std::max<int64_t>(
+        0, std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - *created_steady_time)
+               .count());
+  }
+  std::optional<int64_t> MonotonicElapsedMs() const {
+    const auto local_ms = LocalMonotonicElapsedMs();
+    if (!local_ms.has_value()) return std::nullopt;
+    return pre_dispatch_elapsed_ms + *local_ms;
+  }
   // Stored when Completing is received from supervisor.
   // Used to send the real terminal status after cleanup.
   struct PendingTerminalStatus {
@@ -74,6 +92,7 @@ struct StepInstance {
     google::protobuf::Timestamp timestamp;
     bool node_launch_fault{false};
     std::string node_drain_reason;
+    std::optional<int64_t> monotonic_elapsed_ms{std::nullopt};
   };
   std::optional<PendingTerminalStatus> pending_terminal_status;
 
@@ -101,7 +120,10 @@ struct StepInstance {
   };
   std::optional<DaemonJobCleanupCtx> daemon_job_cleanup;
 
-  explicit StepInstance(const crane::grpc::StepToD& step_to_d);
+  explicit StepInstance(
+      const crane::grpc::StepToD& step_to_d,
+      std::chrono::steady_clock::time_point created_steady_time =
+          std::chrono::steady_clock::now());
   // For step recovery
   explicit StepInstance(const crane::grpc::StepToD& step_to_d, pid_t supv_pid,
                         StepStatus status,

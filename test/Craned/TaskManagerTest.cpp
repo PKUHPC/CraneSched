@@ -1828,6 +1828,157 @@ TEST_F(SuspendTimerTest,
     EXPECT_LT(observed_at, expected_min + absl::Seconds(2));
   }
 
+  // Delayed-start steps go through ExecuteStepAsync (preserving the full
+  // initial time_limit window on first launch), yet a live deadline-only
+  // update (omitting time_limit / time_limit_remaining_ms, matching
+  // JobScheduler's real request) must enforce the controller-approved
+  // start_time + time_limit endpoint so the step cannot overrun a future
+  // reservation or misreport ExceedTimeLimit as Deadline.
+  {
+    auto make_calloc_spec = [&](int64_t start_sec, int64_t tl_sec,
+                                int64_t tl_remaining_ms,
+                                std::optional<int64_t> dl_sec,
+                                std::optional<int64_t> dl_remaining_ms) {
+      StepToSupv spec;
+      spec.set_type(crane::grpc::Interactive);
+      spec.set_step_type(crane::grpc::PRIMARY);
+      spec.set_uid(::getuid());
+      spec.add_gids(::getgid());
+      spec.set_cwd(dir.string());
+      spec.mutable_interactive_meta()->set_interactive_type(
+          crane::grpc::Calloc);
+      (*spec.mutable_task_res_map())[0];
+      spec.add_nodelist(g_config.CranedIdOfThisNode);
+      spec.add_task_node_list(0);
+      spec.mutable_start_time()->set_seconds(start_sec);
+      spec.mutable_time_limit()->set_seconds(tl_sec);
+      spec.set_time_limit_remaining_ms(tl_remaining_ms);
+      if (dl_sec.has_value()) {
+        spec.mutable_deadline_time()->set_seconds(*dl_sec);
+      }
+      if (dl_remaining_ms.has_value()) {
+        spec.set_deadline_remaining_ms(*dl_remaining_ms);
+      }
+      return spec;
+    };
+
+    // (a) Delayed start (time_limit=3s, controller remaining=900ms, initial
+    //     deadline=500ms) + deadline-only extension to 1800ms (strictly
+    //     between controller timelimit 900ms and full launch window 3000ms),
+    //     even under a +200s skewed compute-node wall clock: must fire
+    //     ExceedTimeLimit at ~900ms rather than Deadline at 1800ms.
+    status_service_.Clear();
+    const int64_t skewed_start_sec = absl::ToUnixSeconds(absl::Now()) - 200;
+    g_config.StepSpec = make_calloc_spec(skewed_start_sec, /*tl_sec=*/3,
+                                         /*tl_remaining_ms=*/900,
+                                         /*dl_sec=*/skewed_start_sec + 1,
+                                         /*dl_remaining_ms=*/500);
+    manager_ = std::make_unique<TaskManager>();
+    Step().GotNewStatus(StepStatus::Starting);
+    const auto launch_at = std::chrono::steady_clock::now();
+    auto exec_fut = manager_->ExecuteStepAsync();
+    ASSERT_EQ(exec_fut.wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(exec_fut.get(), CraneErrCode::SUCCESS);
+
+    auto upd_fut = manager_->ChangeStepTimeConstraintAsync(
+        /*time_limit=*/std::nullopt,
+        /*deadline_time=*/skewed_start_sec + 2,
+        /*context=*/nullptr,
+        /*time_limit_remaining_ms=*/std::nullopt,
+        /*deadline_remaining_ms=*/1800);
+    ASSERT_EQ(upd_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(upd_fut.get(), CraneErrCode::SUCCESS);
+
+    std::vector<CaptureStatusService::Report> reports;
+    const bool got_report =
+        status_service_.WaitForStatusCount(1, 3000ms, &reports);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - launch_at)
+            .count();
+    ShutdownAndResetManager();
+
+    ASSERT_TRUE(got_report);
+    EXPECT_EQ(reports.front().final_status,
+              crane::grpc::JobStatus::ExceedTimeLimit);
+    EXPECT_EQ(reports.front().exit_code, ExitCode::EC_EXCEED_TIME_LIMIT);
+    EXPECT_GE(elapsed_ms, 800);
+    EXPECT_LT(elapsed_ms, 1600);
+
+    // (b) Without any live constraint edit, initial launch preserves the full
+    //     configured time_limit window (2s) despite 400ms controller remaining.
+    status_service_.Clear();
+    g_config.StepSpec = make_calloc_spec(skewed_start_sec, /*tl_sec=*/2,
+                                         /*tl_remaining_ms=*/400,
+                                         /*dl_sec=*/std::nullopt,
+                                         /*dl_remaining_ms=*/std::nullopt);
+    manager_ = std::make_unique<TaskManager>();
+    Step().GotNewStatus(StepStatus::Starting);
+    const auto full_launch_at = std::chrono::steady_clock::now();
+    exec_fut = manager_->ExecuteStepAsync();
+    ASSERT_EQ(exec_fut.wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(exec_fut.get(), CraneErrCode::SUCCESS);
+
+    reports.clear();
+    const bool got_full =
+        status_service_.WaitForStatusCount(1, 3500ms, &reports);
+    const auto full_elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - full_launch_at)
+            .count();
+    ShutdownAndResetManager();
+
+    ASSERT_TRUE(got_full);
+    EXPECT_EQ(reports.front().final_status,
+              crane::grpc::JobStatus::ExceedTimeLimit);
+    EXPECT_GE(full_elapsed_ms, 1800);
+
+    // (c) A prior live time-limit extension must not be clobbered by a
+    //     subsequent deadline-only update.
+    status_service_.Clear();
+    g_config.StepSpec = make_calloc_spec(skewed_start_sec, /*tl_sec=*/3,
+                                         /*tl_remaining_ms=*/400,
+                                         /*dl_sec=*/std::nullopt,
+                                         /*dl_remaining_ms=*/std::nullopt);
+    manager_ = std::make_unique<TaskManager>();
+    Step().GotNewStatus(StepStatus::Starting);
+    const auto conc_launch_at = std::chrono::steady_clock::now();
+    exec_fut = manager_->ExecuteStepAsync();
+    ASSERT_EQ(exec_fut.wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(exec_fut.get(), CraneErrCode::SUCCESS);
+
+    auto tl_fut = manager_->ChangeStepTimeConstraintAsync(
+        /*time_limit=*/10, /*deadline_time=*/std::nullopt,
+        /*context=*/nullptr,
+        /*time_limit_remaining_ms=*/2500,
+        /*deadline_remaining_ms=*/std::nullopt);
+    ASSERT_EQ(tl_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(tl_fut.get(), CraneErrCode::SUCCESS);
+
+    auto dl_fut = manager_->ChangeStepTimeConstraintAsync(
+        /*time_limit=*/std::nullopt, /*deadline_time=*/skewed_start_sec + 2,
+        /*context=*/nullptr,
+        /*time_limit_remaining_ms=*/std::nullopt,
+        /*deadline_remaining_ms=*/900);
+    ASSERT_EQ(dl_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(dl_fut.get(), CraneErrCode::SUCCESS);
+
+    reports.clear();
+    const bool got_conc =
+        status_service_.WaitForStatusCount(1, 3000ms, &reports);
+    const auto conc_elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - conc_launch_at)
+            .count();
+    ShutdownAndResetManager();
+
+    ASSERT_TRUE(got_conc);
+    EXPECT_EQ(reports.front().final_status, crane::grpc::JobStatus::Deadline);
+    EXPECT_EQ(reports.front().exit_code, ExitCode::EC_REACHED_DEADLINE);
+    EXPECT_GE(conc_elapsed_ms, 800);
+    EXPECT_LT(conc_elapsed_ms, 1800);
+  }
+
   // An absolute deadline that already expired before ExecuteStep launches
   // tasks must finish immediately with Deadline/EC_REACHED_DEADLINE without
   // starting any user process.
@@ -1883,6 +2034,287 @@ TEST_F(SuspendTimerTest,
     EXPECT_EQ(reports.front().status, crane::grpc::JobStatus::Completing);
     EXPECT_EQ(reports.front().final_status, crane::grpc::JobStatus::Deadline);
     EXPECT_EQ(reports.front().exit_code, ExitCode::EC_REACHED_DEADLINE);
+  }
+
+  // Relative remaining durations must override skewed controller wall-clock
+  // start_time/deadline_time so a compute node whose wall clock is +200s fast
+  // does not prematurely kill a running job on live constraint update.
+  {
+    const int64_t skewed_start_sec = absl::ToUnixSeconds(absl::Now()) - 200;
+    g_config.StepSpec.mutable_start_time()->set_seconds(skewed_start_sec);
+    g_config.StepSpec.mutable_time_limit()->set_seconds(60);
+    g_config.StepSpec.clear_deadline_time();
+    TerminationObs obs;
+    absl::Cleanup stop_sub_mgr = [&] { ShutdownAndResetManager(); };
+    manager_ = std::make_unique<TaskManager>();
+    AttachObservingTask(&obs);
+    Step().GotNewStatus(StepStatus::Starting);
+    Step().GotNewStatus(StepStatus::Running);
+
+    const auto dispatch_at = std::chrono::steady_clock::now();
+    // Skewed absolute deadline looks 199s in the past on this fast node, yet
+    // controller-relative deadline_remaining_ms=600 (< time_limit_remaining_ms=
+    // 5000) must wait ~600ms and fire DEADLINE rather than immediately
+    // expiring.
+    auto fut = manager_->ChangeStepTimeConstraintAsync(
+        /*time_limit=*/std::nullopt,
+        /*deadline_time=*/skewed_start_sec + 1,
+        /*context=*/nullptr,
+        /*time_limit_remaining_ms=*/5000,
+        /*deadline_remaining_ms=*/600);
+    const auto wait_res = fut.wait_for(2s);
+    const CraneErrCode code = wait_res == std::future_status::ready
+                                  ? fut.get()
+                                  : CraneErrCode::ERR_RPC_FAILURE;
+
+    bool fired = false;
+    TaskFinalizeCause cause = TaskFinalizeCause::NORMAL;
+    {
+      std::unique_lock lock(obs.mu);
+      fired = obs.cv.wait_for(lock, 3000ms, [&] { return obs.fired; });
+      cause = obs.cause;
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - dispatch_at)
+            .count();
+    ShutdownAndResetManager();
+
+    ASSERT_EQ(wait_res, std::future_status::ready);
+    ASSERT_EQ(code, CraneErrCode::SUCCESS);
+    ASSERT_TRUE(fired);
+    EXPECT_EQ(cause, TaskFinalizeCause::DEADLINE);
+    EXPECT_GE(elapsed_ms, 500);
+    EXPECT_LT(elapsed_ms, 2500);
+  }
+
+  // StepToD.deadline_remaining_ms must account for preparation elapsed time
+  // before launch: if deadline_remaining_ms expires during preparation, the
+  // step must terminate immediately with Deadline even if absolute
+  // deadline_time appears far in the future on a slow node.
+  {
+    status_service_.Clear();
+    const auto old_script_dir = std::exchange(g_config.CraneScriptDir, dir);
+    struct RestoreScriptDir {
+      std::filesystem::path old_dir;
+      ~RestoreScriptDir() { g_config.CraneScriptDir = std::move(old_dir); }
+    } restore_script_dir{old_script_dir};
+    const std::filesystem::path marker = dir / "must_not_run_rel.marker";
+    const std::filesystem::path script = dir / "expired_rel_job.sh";
+    {
+      std::ofstream out(script);
+      out << "#!/bin/sh\ntouch " << marker.string() << "\n";
+    }
+    ASSERT_EQ(::chmod(script.c_str(), 0755), 0);
+
+    StepToSupv rel_spec;
+    rel_spec.set_type(crane::grpc::Batch);
+    rel_spec.set_step_type(crane::grpc::PRIMARY);
+    rel_spec.set_uid(::getuid());
+    rel_spec.add_gids(::getgid());
+    rel_spec.set_cwd(dir.string());
+    rel_spec.mutable_batch_meta()->set_script_path(script.string());
+    (*rel_spec.mutable_task_res_map())[0];
+    rel_spec.add_nodelist(g_config.CranedIdOfThisNode);
+    rel_spec.add_task_node_list(0);
+    rel_spec.mutable_start_time()->set_seconds(
+        absl::ToUnixSeconds(absl::Now()));
+    rel_spec.mutable_time_limit()->set_seconds(60);
+    // Simulate a slow compute node whose wall clock is 200s behind deadline,
+    // while controller-relative deadline_remaining_ms is only 40ms.
+    rel_spec.mutable_deadline_time()->set_seconds(
+        absl::ToUnixSeconds(absl::Now()) + 200);
+    rel_spec.set_deadline_remaining_ms(40);
+    g_config.StepSpec = rel_spec;
+
+    manager_ = std::make_unique<TaskManager>();
+    Step().GotNewStatus(StepStatus::Starting);
+    std::this_thread::sleep_for(80ms);
+    auto exec_fut = manager_->ExecuteStepAsync();
+    const auto exec_wait = exec_fut.wait_for(3s);
+    const CraneErrCode exec_code = exec_wait == std::future_status::ready
+                                       ? exec_fut.get()
+                                       : CraneErrCode::ERR_RPC_FAILURE;
+
+    std::vector<CaptureStatusService::Report> reports;
+    const bool got_report =
+        status_service_.WaitForStatusCount(1, 3000ms, &reports);
+    ShutdownAndResetManager();
+
+    ASSERT_EQ(exec_wait, std::future_status::ready);
+    ASSERT_EQ(exec_code, CraneErrCode::SUCCESS);
+    ASSERT_TRUE(got_report);
+    EXPECT_FALSE(std::filesystem::exists(marker));
+    EXPECT_EQ(reports.front().status, crane::grpc::JobStatus::Completing);
+    EXPECT_EQ(reports.front().final_status, crane::grpc::JobStatus::Deadline);
+    EXPECT_EQ(reports.front().exit_code, ExitCode::EC_REACHED_DEADLINE);
+  }
+
+  // Suspend/resume (SetStepSuspendedAsync(true) followed by
+  // SetStepSuspendedAsync(false)) must reuse the retained monotonic deadline
+  // anchor rather than falling back to skewed wall-clock timestamps.
+  {
+    const int64_t skewed_start_sec = absl::ToUnixSeconds(absl::Now()) - 200;
+    g_config.StepSpec.mutable_start_time()->set_seconds(skewed_start_sec);
+    g_config.StepSpec.mutable_time_limit()->set_seconds(60);
+    g_config.StepSpec.clear_deadline_time();
+    TerminationObs obs;
+    absl::Cleanup stop_sub_mgr = [&] { ShutdownAndResetManager(); };
+    manager_ = std::make_unique<TaskManager>();
+    AttachObservingTask(&obs);
+    Step().GotNewStatus(StepStatus::Starting);
+    Step().GotNewStatus(StepStatus::Running);
+    StartActiveClock(std::chrono::steady_clock::now());
+
+    const auto anchor_at = std::chrono::steady_clock::now();
+    auto arm_fut = manager_->ChangeStepTimeConstraintAsync(
+        /*time_limit=*/std::nullopt,
+        /*deadline_time=*/skewed_start_sec + 1,
+        /*context=*/nullptr,
+        /*time_limit_remaining_ms=*/5000,
+        /*deadline_remaining_ms=*/800);
+    ASSERT_EQ(arm_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(arm_fut.get(), CraneErrCode::SUCCESS);
+
+    auto suspend_fut = manager_->SetStepSuspendedAsync(true);
+    ASSERT_EQ(suspend_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(suspend_fut.get(), CraneErrCode::SUCCESS);
+
+    std::this_thread::sleep_for(100ms);
+    auto restore_fut = manager_->SetStepSuspendedAsync(false);
+    ASSERT_EQ(restore_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(restore_fut.get(), CraneErrCode::SUCCESS);
+
+    bool fired = false;
+    TaskFinalizeCause cause = TaskFinalizeCause::NORMAL;
+    {
+      std::unique_lock lock(obs.mu);
+      fired = obs.cv.wait_for(lock, 3000ms, [&] { return obs.fired; });
+      cause = obs.cause;
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - anchor_at)
+            .count();
+    ShutdownAndResetManager();
+
+    ASSERT_TRUE(fired);
+    EXPECT_EQ(cause, TaskFinalizeCause::DEADLINE);
+    EXPECT_GE(elapsed_ms, 650);
+    EXPECT_LT(elapsed_ms, 2500);
+  }
+
+  // Unlimited time limit (kJobMaxTimeLimitSec, ~10,000 years) must not overflow
+  // monotonic timer budgets or kill the job across suspend/resume.
+  {
+    const int64_t now_sec = absl::ToUnixSeconds(absl::Now());
+    g_config.StepSpec.mutable_start_time()->set_seconds(now_sec);
+    g_config.StepSpec.mutable_time_limit()->set_seconds(kJobMaxTimeLimitSec);
+    g_config.StepSpec.clear_deadline_time();
+    TerminationObs obs;
+    absl::Cleanup stop_sub_mgr = [&] { ShutdownAndResetManager(); };
+    manager_ = std::make_unique<TaskManager>();
+    AttachObservingTask(&obs);
+    Step().GotNewStatus(StepStatus::Starting);
+    Step().GotNewStatus(StepStatus::Running);
+    StartActiveClock(std::chrono::steady_clock::now());
+
+    auto arm_fut = manager_->ChangeStepTimeConstraintAsync(
+        /*time_limit=*/kJobMaxTimeLimitSec, /*deadline_time=*/std::nullopt,
+        /*context=*/nullptr,
+        /*time_limit_remaining_ms=*/kJobMaxTimeLimitSec * 1000LL,
+        /*deadline_remaining_ms=*/std::nullopt);
+    ASSERT_EQ(arm_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(arm_fut.get(), CraneErrCode::SUCCESS);
+
+    auto suspend_fut = manager_->SetStepSuspendedAsync(true);
+    ASSERT_EQ(suspend_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(suspend_fut.get(), CraneErrCode::SUCCESS);
+
+    auto restore_fut = manager_->SetStepSuspendedAsync(false);
+    ASSERT_EQ(restore_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(restore_fut.get(), CraneErrCode::SUCCESS);
+
+    bool fired = false;
+    {
+      std::unique_lock lock(obs.mu);
+      fired = obs.cv.wait_for(lock, 250ms, [&] { return obs.fired; });
+    }
+    ShutdownAndResetManager();
+
+    EXPECT_FALSE(fired);
+  }
+
+  // Editing TimeLimit while suspended (with time_limit_remaining_ms omitted,
+  // matching cranectld's suspended update) must compute remaining time from
+  // new_time_limit - active_elapsed upon resume:
+  // (a) 5s active elapsed + 120s -> 30s keeps ~25s remaining after resume;
+  // (b) 5s active elapsed + 120s -> 3s expires immediately with TIMEOUT on
+  //     resume.
+  {
+    const int64_t now_sec = absl::ToUnixSeconds(absl::Now());
+    g_config.StepSpec.mutable_start_time()->set_seconds(now_sec - 45);
+    g_config.StepSpec.mutable_time_limit()->set_seconds(120);
+    g_config.StepSpec.clear_deadline_time();
+    TerminationObs obs;
+    absl::Cleanup stop_sub_mgr = [&] { ShutdownAndResetManager(); };
+    manager_ = std::make_unique<TaskManager>();
+    AttachObservingTask(&obs);
+    Step().GotNewStatus(StepStatus::Starting);
+    Step().GotNewStatus(StepStatus::Running);
+    StartActiveClock(std::chrono::steady_clock::now() - 5s);
+
+    auto suspend_fut = manager_->SetStepSuspendedAsync(true);
+    ASSERT_EQ(suspend_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(suspend_fut.get(), CraneErrCode::SUCCESS);
+
+    auto edit_fut = manager_->ChangeStepTimeConstraintAsync(
+        /*time_limit=*/30, /*deadline_time=*/std::nullopt,
+        /*context=*/nullptr,
+        /*time_limit_remaining_ms=*/std::nullopt,
+        /*deadline_remaining_ms=*/std::nullopt);
+    ASSERT_EQ(edit_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(edit_fut.get(), CraneErrCode::SUCCESS);
+
+    auto resume_fut = manager_->SetStepSuspendedAsync(false);
+    ASSERT_EQ(resume_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(resume_fut.get(), CraneErrCode::SUCCESS);
+
+    bool fired = false;
+    {
+      std::unique_lock lock(obs.mu);
+      fired = obs.cv.wait_for(lock, 250ms, [&] { return obs.fired; });
+    }
+    EXPECT_FALSE(fired);
+
+    // Now suspend again and shorten time_limit below active_elapsed (5s -> 3s):
+    // resume must immediately trigger TIMEOUT.
+    auto suspend2_fut = manager_->SetStepSuspendedAsync(true);
+    ASSERT_EQ(suspend2_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(suspend2_fut.get(), CraneErrCode::SUCCESS);
+
+    auto shrink_fut = manager_->ChangeStepTimeConstraintAsync(
+        /*time_limit=*/3, /*deadline_time=*/std::nullopt,
+        /*context=*/nullptr,
+        /*time_limit_remaining_ms=*/std::nullopt,
+        /*deadline_remaining_ms=*/std::nullopt);
+    ASSERT_EQ(shrink_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(shrink_fut.get(), CraneErrCode::SUCCESS);
+
+    auto resume2_fut = manager_->SetStepSuspendedAsync(false);
+    ASSERT_EQ(resume2_fut.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(resume2_fut.get(), CraneErrCode::SUCCESS);
+
+    TaskFinalizeCause cause = TaskFinalizeCause::NORMAL;
+    {
+      std::unique_lock lock(obs.mu);
+      fired = obs.cv.wait_for(lock, 2000ms, [&] { return obs.fired; });
+      cause = obs.cause;
+    }
+    ShutdownAndResetManager();
+
+    ASSERT_TRUE(fired);
+    EXPECT_EQ(cause, TaskFinalizeCause::TIMEOUT);
   }
 }
 

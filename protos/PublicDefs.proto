@@ -448,6 +448,11 @@ message RuntimeAttrOfStep {
   // Provisional (synthetic) per-node terminal timestamps (unix seconds) for open
   // steps, replaceable if a retried real terminal report arrives before step close.
   map<string, int64> synthetic_node_end_times = 39;
+  // Controller timestamp when this step was dispatched (monotonic elapsed
+  // origin). Distinct from start_time for PRIMARY steps, which inherit job
+  // start_time for accounting while Craned starts timing after DaemonStep
+  // finishes Configuring.
+  google.protobuf.Timestamp dispatch_time = 40;
 }
 
 message StepNextIdInEmbeddedDb {
@@ -547,6 +552,19 @@ message StepToD {
   map<string, NodeEndpoint> node_endpoints = 42;
   // Requeue count of the owning job at dispatch time.
   int32 requeue_count = 43;
+  // Relative milliseconds from controller clock at dispatch to deadline_time.
+  optional int64 deadline_remaining_ms = 44;
+  // Relative milliseconds from controller clock at dispatch to
+  // start_time + time_limit.
+  optional int64 time_limit_remaining_ms = 45;
+  // Controller wall-clock monotonic origin at step creation/start. Used by
+  // CranedStub::AllocSteps to derive pre_dispatch_elapsed_ms right before RPC
+  // send and cleared before crossing the wire.
+  google.protobuf.Timestamp dispatch_origin_time = 46;
+  // Milliseconds elapsed on the controller between dispatch_origin_time and
+  // actual AllocSteps RPC send. Added to monotonic_elapsed_ms for accounting
+  // only; never subtracted from already-refreshed remaining durations.
+  optional int64 pre_dispatch_elapsed_ms = 47;
 }
 
 message NodeEndpoint {

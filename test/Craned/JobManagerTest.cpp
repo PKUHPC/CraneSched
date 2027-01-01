@@ -209,6 +209,16 @@ class TerminationSuspendTest : public ::testing::Test {
       }
       return grpc::Status::OK;
     }
+    grpc::Status ChangeStepTimeConstraint(
+        grpc::ServerContext*,
+        const crane::grpc::supervisor::ChangeStepTimeConstraintRequest* req,
+        crane::grpc::supervisor::ChangeStepTimeConstraintReply* reply)
+        override {
+      absl::MutexLock lock(&req_mtx);
+      time_constraint_requests.push_back(*req);
+      reply->set_ok(true);
+      return grpc::Status::OK;
+    }
     grpc::Status CheckStatus(
         grpc::ServerContext*,
         const crane::grpc::supervisor::CheckStatusRequest*,
@@ -243,6 +253,9 @@ class TerminationSuspendTest : public ::testing::Test {
     CraneErrCode suspend_result{CraneErrCode::SUCCESS};
     CraneErrCode resume_result{CraneErrCode::SUCCESS};
     std::function<void()> on_suspend;
+    mutable absl::Mutex req_mtx;
+    std::vector<crane::grpc::supervisor::ChangeStepTimeConstraintRequest>
+        time_constraint_requests;
   };
 
   std::pair<std::unique_ptr<grpc::Server>, std::shared_ptr<SupervisorStub>>
@@ -390,6 +403,78 @@ TEST_F(TerminationSuspendTest, QueryStepEnvPropagatesFalseReplyOkAsError) {
   auto fail_env = stub1_->QueryStepEnv();
   ASSERT_FALSE(fail_env.has_value());
   EXPECT_EQ(fail_env.error(), CraneErrCode::ERR_NON_EXISTENT);
+}
+
+TEST_F(
+    TerminationSuspendTest,
+    ChangeStepTimeConstraintDeductsLockWaitFromDeadlineAndDropsSuspendedTimeLimitHint) {
+  // (a) When ChangeStepTimeConstraint waits behind a slow SuspendJobByCgroup
+  //     holding op_mtx longer than deadline_remaining_ms, the forwarded
+  //     deadline_remaining_ms must be clamped to 0 (immediate expiry) and the
+  //     wall-clock time_limit_remaining_ms hint must be dropped once the job is
+  //     suspended.
+  std::promise<void> suspend_entered;
+  service2_.on_suspend = [&] {
+    suspend_entered.set_value();
+    std::this_thread::sleep_for(350ms);
+  };
+
+  CraneErrCode suspend_err = CraneErrCode::ERR_GENERIC_FAILURE;
+  std::thread suspend_thread(
+      [&] { suspend_err = manager_->SuspendJobByCgroup(42); });
+
+  ASSERT_EQ(suspend_entered.get_future().wait_for(2s),
+            std::future_status::ready);
+
+  auto expired_res = manager_->ChangeStepTimeConstraint(
+      42, 1, /*time_limit_seconds=*/30, /*deadline_time=*/1000,
+      /*context=*/nullptr, /*time_limit_remaining_ms=*/5000,
+      /*deadline_remaining_ms=*/200);
+  suspend_thread.join();
+  ASSERT_EQ(suspend_err, CraneErrCode::SUCCESS);
+  ASSERT_TRUE(expired_res.has_value());
+
+  {
+    absl::MutexLock lock(&service1_.req_mtx);
+    ASSERT_EQ(service1_.time_constraint_requests.size(), 1U);
+    const auto& req = service1_.time_constraint_requests[0];
+    ASSERT_TRUE(req.has_deadline_remaining_ms());
+    EXPECT_EQ(req.deadline_remaining_ms(), 0);
+    EXPECT_TRUE(req.has_time_limit_seconds());
+    EXPECT_EQ(req.time_limit_seconds(), 30);
+    EXPECT_FALSE(req.has_time_limit_remaining_ms());
+  }
+
+  // (b) A non-expired deadline_remaining_ms still has the local op_mtx wait
+  //     deducted before forwarding instead of resetting its countdown.
+  ASSERT_EQ(manager_->ResumeJobByCgroup(42), CraneErrCode::SUCCESS);
+  std::promise<void> suspend2_entered;
+  service2_.on_suspend = [&] {
+    suspend2_entered.set_value();
+    std::this_thread::sleep_for(350ms);
+  };
+
+  std::thread suspend2_thread(
+      [&] { suspend_err = manager_->SuspendJobByCgroup(42); });
+  ASSERT_EQ(suspend2_entered.get_future().wait_for(2s),
+            std::future_status::ready);
+
+  auto remaining_res = manager_->ChangeStepTimeConstraint(
+      42, 1, /*time_limit_seconds=*/std::nullopt, /*deadline_time=*/2000,
+      /*context=*/nullptr, /*time_limit_remaining_ms=*/std::nullopt,
+      /*deadline_remaining_ms=*/1500);
+  suspend2_thread.join();
+  ASSERT_EQ(suspend_err, CraneErrCode::SUCCESS);
+  ASSERT_TRUE(remaining_res.has_value());
+
+  {
+    absl::MutexLock lock(&service1_.req_mtx);
+    ASSERT_EQ(service1_.time_constraint_requests.size(), 2U);
+    const auto& req = service1_.time_constraint_requests[1];
+    ASSERT_TRUE(req.has_deadline_remaining_ms());
+    EXPECT_GT(req.deadline_remaining_ms(), 0);
+    EXPECT_LE(req.deadline_remaining_ms(), 1250);
+  }
 }
 
 TEST(CgroupFreezerSemanticsTest,
@@ -1101,6 +1186,35 @@ TEST_F(EpilogCleanupIntegrationTest,
     EXPECT_EQ(job506_changes[1].node_drain_reason(),
               "Job cgroup creation failed");
   }
+}
+
+TEST_F(JobManagerTest, StepInstanceCreatedSteadyTimeTracksPreAllocationDelay) {
+  crane::grpc::StepToD step;
+  step.set_job_id(601);
+  step.set_step_id(1);
+  step.set_uid(getuid());
+  step.add_gids(getgid());
+  step.set_deadline_remaining_ms(100);
+  step.set_pre_dispatch_elapsed_ms(5000);
+
+  const auto earlier = std::chrono::steady_clock::now() - 250ms;
+  StepInstance inst(step, earlier);
+  ASSERT_TRUE(inst.LocalMonotonicElapsedMs().has_value());
+  EXPECT_GE(*inst.LocalMonotonicElapsedMs(), 240);
+  EXPECT_LT(*inst.LocalMonotonicElapsedMs(), 2000);
+  // Remaining deadline deducts only local prep time (not pre-dispatch wait,
+  // which was already accounted for when refreshing remaining_ms at RPC send).
+  EXPECT_LT(step.deadline_remaining_ms() - *inst.LocalMonotonicElapsedMs(), 0);
+
+  // Accounting elapsed includes both pre-dispatch wait and local prep time.
+  const auto local_before = inst.LocalMonotonicElapsedMs();
+  const auto total_ms = inst.MonotonicElapsedMs();
+  const auto local_after = inst.LocalMonotonicElapsedMs();
+  ASSERT_TRUE(local_before.has_value());
+  ASSERT_TRUE(total_ms.has_value());
+  ASSERT_TRUE(local_after.has_value());
+  EXPECT_GE(*total_ms, 5000 + *local_before);
+  EXPECT_LE(*total_ms, 5000 + *local_after);
 }
 
 }  // namespace Craned

@@ -27,6 +27,7 @@
 // Precompiled header comes first!
 
 #include "Account/AccountDefs.h"
+#include "crane/AccountingTime.h"
 #include "crane/Lock.h"
 #include "protos/Crane.grpc.pb.h"
 #include "protos/Crane.pb.h"
@@ -410,7 +411,12 @@ class CtldForInternalServiceImpl final
       crane::grpc::mpi::BroadcastMpiEndpointReply* response) override;
 
  private:
+  void CheckNodeClockSkew_(const std::string& craned_id,
+                           const google::protobuf::Timestamp& node_time,
+                           const char* source, bool always_warn_if_skewed);
+
   CtldServer* m_ctld_server_;
+  util::accounting::NodeClockSkewTracker m_clock_skew_tracker_;
 };
 
 class CraneCtldServiceImpl final : public crane::grpc::CraneCtld::Service {
