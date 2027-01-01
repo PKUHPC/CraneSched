@@ -8485,9 +8485,6 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
     job->allocated_res.SetToZero();
     job->resv_allocated_res.SetToZero();
     job->node_affinities.clear();
-    job->planned_res.clear();
-    job->craned_id_to_task_num.clear();
-    job->craned_ids.clear();
     job->start_time = absl::UnixEpoch();
     return false;
   };
@@ -9071,6 +9068,13 @@ void SchedulerAlgo::NodeSelect(
       job->reason.clear();
     } else {
       if (!ok) {
+        job->allocated_res.SetToZero();
+        job->resv_allocated_res.SetToZero();
+        job->node_affinities.clear();
+        job->planned_res.clear();
+        job->craned_id_to_task_num.clear();
+        job->craned_ids.clear();
+        job->preempted_jobs.clear();
         job->start_time = absl::UnixEpoch();
         if (job->reason.empty()) job->reason = "Resource";
       } else if (job->reason.empty()) {
