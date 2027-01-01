@@ -292,8 +292,8 @@ void CranedMetaContainer::CranedDown(const CranedId& craned_id) {
         node_meta->outage = NodeOutage{getuid(), node_meta->craned_down_time};
       SyncNodeRuntimeState_(*node_meta);
 
-      AddResReduceEventsAndUnlock({std::make_pair(
-          absl::InfinitePast(), std::vector<CranedId>{craned_id})});
+      AddResReduceEventsAndUnlock(
+          {{.node_unavailable = true, .affected_nodes = {craned_id}}});
 
       for (auto& partition_meta : part_meta_ptrs) {
         PartitionGlobalMeta& part_global_meta =
@@ -344,6 +344,11 @@ CranedMetaContainer::GetAllPartitionsMetaMapConstPtr() {
 CranedMetaContainer::CranedMetaMapConstPtr
 CranedMetaContainer::GetCranedMetaMapConstPtr() {
   return craned_meta_map_.GetMapConstSharedPtr();
+}
+
+CranedMetaContainer::CranedMetaMapPtr
+CranedMetaContainer::GetCranedMetaMapPtr() {
+  return craned_meta_map_.GetMapSharedPtr();
 }
 
 CranedMetaContainer::ResvMetaMapConstPtr
@@ -1004,7 +1009,9 @@ crane::grpc::ModifyCranedStateReply CranedMetaContainer::ChangeNodeState(
             event_list.emplace_back(event);
           }
           craned_meta->drain = true;
-          affected_nodes.push_back(craned_id);
+          if (logging_enabled) {
+            affected_nodes.push_back(craned_id);
+          }
         }
 
         craned_meta->state_reason = request.reason();
@@ -1043,7 +1050,8 @@ crane::grpc::ModifyCranedStateReply CranedMetaContainer::ChangeNodeState(
   }
   if (request.new_state() == crane::grpc::CranedControlState::CRANE_DRAIN) {
     AddResReduceEventsAndUnlock(
-        {std::make_pair(absl::InfinitePast(), std::move(affected_nodes))});
+        {{.node_unavailable = true,
+          .affected_nodes = std::move(affected_nodes)}});
   }
 
   if (reply.modified_nodes_size() > 0 && !FlushNodeState_()) {
@@ -1098,8 +1106,8 @@ bool CranedMetaContainer::UpdateNodeDrainState(const std::string& craned_id,
       SyncNodeRuntimeState_(*craned_meta);
 
       if (is_drain) {
-        AddResReduceEventsAndUnlock({std::make_pair(
-            absl::InfinitePast(), std::vector<CranedId>{craned_id})});
+        AddResReduceEventsAndUnlock(
+            {{.node_unavailable = true, .affected_nodes = {craned_id}}});
       }
     }
   }
@@ -1147,8 +1155,8 @@ bool CranedMetaContainer::DrainNodeForFault(const std::string& craned_id,
       if (craned_meta->alive) {
         craned_meta->outage.reset();
         SyncNodeRuntimeState_(*craned_meta);
-        AddResReduceEventsAndUnlock({std::make_pair(
-            absl::InfinitePast(), std::vector<CranedId>{craned_id})});
+        AddResReduceEventsAndUnlock(
+            {{.node_unavailable = true, .affected_nodes = {craned_id}}});
       } else {
         SyncNodeRuntimeState_(*craned_meta);
         UnlockResReduceEvents();
@@ -1843,9 +1851,9 @@ std::vector<std::string> CranedMetaContainer::DeleteOrResetNodes_(
   if (!reset_to_future)
     for (const auto& id : changed_ids) craned_meta_map_.Erase(id);
   RefreshPartitionNodeLists_(changed_part_ids);
-  AddResReduceEventsAndUnlock({std::make_pair(
-      absl::InfinitePast(),
-      std::vector<CranedId>(changed_ids.begin(), changed_ids.end()))});
+  AddResReduceEventsAndUnlock(
+      {{.node_unavailable = true,
+        .affected_nodes = {changed_ids.begin(), changed_ids.end()}}});
   return errors;
 }
 

@@ -20,6 +20,7 @@ package cwrapper
 
 import (
 	"fmt"
+	"github.com/PKUHPC/CraneSched/go/compat/utils"
 	"github.com/PKUHPC/CraneSched/go/internal/cacct"
 	"github.com/PKUHPC/CraneSched/go/internal/cacctmgr"
 	"github.com/PKUHPC/CraneSched/go/internal/calloc"
@@ -829,6 +830,10 @@ func scontrol() *cobra.Command {
 		DisableFlagParsing: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			allArgs := normalizeScontrolArgs(args)
+			allArgs, err := normalizeScontrolReservationUpdate(allArgs)
+			if err != nil {
+				return util.NewCraneErr(util.ErrorCmdArg, err.Error())
+			}
 			ccontrol.ParseCmdArgs(allArgs)
 			return cmd.Help()
 		},
@@ -943,6 +948,47 @@ func normalizeScontrolArgs(args []string) []string {
 	}
 
 	return convertedArgs
+}
+
+func normalizeScontrolReservationUpdate(args []string) ([]string, error) {
+	update, reservation := false, false
+	for _, arg := range args {
+		if arg == "update" {
+			update = true
+		}
+		key, _, _, ok := splitWrapperAssignment(arg)
+		if !ok {
+			key = strings.ToLower(arg)
+		}
+		if key == "reservation" || key == "reservationname" {
+			reservation = true
+		}
+	}
+	if !update || !reservation {
+		return args, nil
+	}
+	for i, arg := range args {
+		key, op, value, ok := splitWrapperAssignment(arg)
+		if !ok {
+			continue
+		}
+		switch key {
+		case "flags":
+			switch {
+			case (op == "=" || op == "+=") && strings.EqualFold(value, "FLEX"), op == "=" && strings.EqualFold(value, "+FLEX"):
+				args[i] = "flex=true"
+			case op == "=" && strings.EqualFold(value, "-FLEX"), op == "-=" && strings.EqualFold(value, "FLEX"):
+				args[i] = "flex=false"
+			default:
+				return nil, fmt.Errorf("reservation updates only support Flags=FLEX or Flags=-FLEX")
+			}
+		case "duration":
+			if seconds, infinite, err := utils.ParseSlurmDuration(value); err == nil && !infinite {
+				args[i] = key + op + util.SecondTimeFormat(seconds)
+			}
+		}
+	}
+	return args, nil
 }
 
 func collectScontrolJobIDs(args []string, idx int, firstValue string) (string, int, error) {

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include <absl/cleanup/cleanup.h>
+#include <absl/time/clock.h>
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -201,6 +203,10 @@ class SharedTestMongodbClient final : public MongodbClient {
     qos.max_running_jobs_per_user = std::numeric_limits<uint32_t>::max();
     qos.max_time_limit_per_job = absl::Hours(24);
     qos.max_cpus_per_user = cpu_t{1000};
+    qos.max_tres.SetCpuCount(kUnlimitedCpu);
+    qos.max_tres.SetMemoryBytes(kMaxJobMemoryBytes);
+    qos.max_tres_per_user = qos.max_tres;
+    qos.max_tres_per_account = qos.max_tres;
     qos.max_submit_jobs_per_user = std::numeric_limits<uint32_t>::max();
     qos.max_submit_jobs_per_account = std::numeric_limits<uint32_t>::max();
     qos.max_jobs = std::numeric_limits<uint32_t>::max();
@@ -7360,5 +7366,535 @@ TEST_F(RunningDeadlineUpdateTest,
   ASSERT_EQ(r3.size(), 1U);
   EXPECT_EQ(r3[0].code(), CraneErrCode::ERR_INVALID_PARAM);
   EXPECT_EQ(fake_craned_.ResumeRequests().size(), 2U);
+}
+
+class ReservationUpdateTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    m_saved_config_ = std::exchange(g_config, Config{});
+    g_config.CtldConf.SchedulerRpcThreadPoolSize = 1;
+    g_config.CraneCtldDebugLevel = "off";
+    for (const std::string id : {"n1", "n2", "n3"}) {
+      auto node = std::make_shared<Config::Node>();
+      node->node_hostname = id;
+      node->cpu = id == "n2" ? 8 : 4;
+      node->memory_bytes = 8ULL << 30;
+      g_config.Nodes.emplace(id, node);
+      g_config.NodeOrder.push_back(id);
+      g_config.CranedIdByAlias.emplace(id, id);
+      auto& part = g_config.Partitions[id == "n3" ? "other" : "batch"];
+      part.nodes.insert(id);
+      part.priority = 1;
+      part.default_mem_per_cpu = 1ULL << 20;
+      part.max_mem_per_cpu = 1ULL << 30;
+    }
+    g_config.CranedIdByAlias["alias2"] = "n2";
+    g_config.PartitionOrder = {"batch", "other"};
+    g_meta_container = std::make_unique<CranedMetaContainer>();
+    g_meta_container->InitFromConfig(g_config);
+    g_ctld_server = std::make_unique<CtldServer>();
+    g_craned_keeper = std::make_unique<CranedKeeper>(1);
+    g_license_manager = std::make_unique<LicenseManager>();
+    g_db_client = TakeSharedTestMongodbClient();
+    static_cast<SharedTestMongodbClient*>(g_db_client.get())
+        ->SetOverrides(TestMongodbOverrides{
+            .username = PasswordEntry(::getuid()).Username(),
+            .uid = ::getuid(),
+            .partition = "batch",
+            .archive_live_inserts = true,
+        });
+    g_account_manager = std::make_unique<AccountManager>();
+    g_account_meta_container = std::make_unique<AccountMetaContainer>();
+    g_thread_pool = std::make_unique<BS::thread_pool>(2);
+    char path[] = "/tmp/crane-reservation-update-XXXXXX";
+    ASSERT_NE(::mkdtemp(path), nullptr);
+    m_db_dir_ = path;
+    g_embedded_db_client = MakeEmbeddedDbClient();
+    ASSERT_TRUE(g_embedded_db_client->Init((m_db_dir_ / "jobs").string()));
+    m_now_ = absl::ToUnixSeconds(absl::Now());
+  }
+
+  void TearDown() override {
+    if (g_job_scheduler) g_job_scheduler->Shutdown();
+    g_job_scheduler.reset();
+    if (g_craned_keeper) g_craned_keeper->Shutdown();
+    g_craned_keeper.reset();
+    g_thread_pool.reset();
+    g_ctld_server.reset();
+    spdlog::drop("conn");
+    g_runtime_status.conn_logger.reset();
+    g_license_manager.reset();
+    g_account_manager.reset();
+    g_account_meta_container.reset();
+    g_meta_container.reset();
+    ReturnSharedTestMongodbClient(std::move(g_db_client));
+    g_embedded_db_client.reset();
+    g_config = std::move(m_saved_config_);
+    if (!m_db_dir_.empty()) std::filesystem::remove_all(m_db_dir_);
+  }
+
+  crane::grpc::CreateReservationRequest Reservation(bool flex, int start,
+                                                    int end,
+                                                    const std::string& nodes) {
+    crane::grpc::CreateReservationRequest request;
+    request.set_reservation_name("r");
+    request.set_craned_regex(nodes);
+    request.set_partition("batch");
+    request.set_start_time_unix_seconds(m_now_ + start);
+    request.set_duration_seconds(end - start);
+    request.set_flex(flex);
+    request.add_allowed_accounts("root");
+    return request;
+  }
+
+  void Reserve(bool flex = false, int start = 3600, int end = 7200,
+               const std::string& name = "r", const std::string& nodes = "n1") {
+    if (!g_job_scheduler) {
+      g_job_scheduler = std::make_unique<JobScheduler>();
+      ASSERT_TRUE(g_job_scheduler->Init());
+    }
+    auto request = Reservation(flex, start, end, nodes);
+    request.set_reservation_name(name);
+    auto reply = g_job_scheduler->CreateResv(request);
+    ASSERT_TRUE(reply.ok()) << reply.reason();
+  }
+
+  crane::grpc::JobToCtld Submission(const std::string& node) {
+    crane::grpc::JobToCtld req;
+    req.set_uid(::getuid());
+    req.add_gids(::getgid());
+    req.set_type(crane::grpc::Batch);
+    req.set_partition_name("batch");
+    req.set_account("root");
+    req.set_qos("normal");
+    req.set_node_num_min(1);
+    req.set_node_num_max(1);
+    req.set_ntasks(1);
+    req.set_ntasks_per_node(1);
+    req.set_cpus_per_task(1);
+    req.mutable_time_limit()->set_seconds(1800);
+    req.set_nodelist(node);
+    req.set_reservation("r");
+    return req;
+  }
+
+  void Submit(crane::grpc::JobToCtld req) {
+    auto job = std::make_unique<JobInCtld>();
+    job->SetFieldsByJobToCtld(req);
+    auto submission = g_job_scheduler->SubmitJobToScheduler(std::move(job));
+    ASSERT_TRUE(submission) << submission.error().description();
+    ASSERT_EQ(submission->wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    ASSERT_TRUE(submission->get());
+  }
+
+  void RecoverRunning(crane::grpc::CreateReservationRequest reservation,
+                      const std::string& node, uint64_t order = 7,
+                      std::optional<job_id_t> parent_id = std::nullopt) {
+    reservation.set_creation_order(7);
+    ASSERT_TRUE(
+        g_embedded_db_client->UpdateReservationInfo(0, "r", reservation));
+    auto req = Submission(node);
+    JobInCtld job;
+    job.SetFieldsByJobToCtld(req);
+    if (parent_id) {
+      job.SetArrayTaskIdentity(*parent_id, 1);
+      job.SetArrayChildStarted(true);
+    }
+    job.SetReservationCreationOrder(order);
+    job.SetStatus(crane::grpc::Running);
+    job.SetStartTime(absl::FromUnixSeconds(m_now_ - 60));
+    job.SetEndTime(absl::FromUnixSeconds(m_now_ + 1740));
+    job.SetCranedIds({node});
+    ResourceV3 allocation;
+    ResourceInNodeV3 resource;
+    resource.GetCpuSet().cpu_count = cpu_t{1};
+    resource.GetCpuSet().core_ids = {0};
+    resource.SetMemoryBytes(1ULL << 20);
+    resource.SetMemorySwBytes(1ULL << 20);
+    allocation.AddResourceInNode(node, resource);
+    job.SetStepResAvail(allocation);
+    job.SetAllocatedRes(std::move(allocation));
+    ASSERT_TRUE(
+        g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({&job}));
+    ASSERT_TRUE(g_embedded_db_client->UpdateRuntimeAttrOfJob(
+        0, job.JobDbId(), job.RuntimeAttr()));
+    DaemonStepInCtld daemon;
+    daemon.InitFromJob(job);
+    daemon.SetStatus(crane::grpc::Running);
+    ASSERT_TRUE(g_embedded_db_client->AppendSteps({&daemon}));
+    m_running_id_ = job.JobId();
+    g_job_scheduler = std::make_unique<JobScheduler>();
+    ASSERT_TRUE(g_job_scheduler->Init());
+    ASSERT_TRUE(
+        g_meta_container->GetCranedMetaPtr(node)->rn_job_res_map.contains(
+            m_running_id_));
+  }
+
+  crane::grpc::UpdateReservationRequest Request() {
+    crane::grpc::UpdateReservationRequest request;
+    request.set_reservation_name("r");
+    return request;
+  }
+
+  crane::grpc::CreateReservationRequest Stored() {
+    std::unordered_map<ResvId, crane::grpc::CreateReservationRequest> records;
+    EXPECT_TRUE(g_embedded_db_client->RetrieveReservationInfo(&records));
+    return records.at("r");
+  }
+
+  Config m_saved_config_;
+  std::filesystem::path m_db_dir_;
+  int64_t m_now_{0};
+  job_id_t m_running_id_{0};
+};
+
+TEST_F(ReservationUpdateTest,
+       ClearingBothAccessListsLeavesReservationUnchanged) {
+  Reserve();
+  auto original = Stored();
+  auto request = Request();
+  request.mutable_accounts();
+  request.mutable_users();
+  request.set_duration_seconds(5400);
+  auto result = g_job_scheduler->UpdateResv(request);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code(), CraneErrCode::ERR_INVALID_PARAM);
+  EXPECT_EQ(Stored().SerializeAsString(), original.SerializeAsString());
+  auto meta = g_meta_container->GetResvMetaPtr("r");
+  EXPECT_EQ(meta->end_time, absl::FromUnixSeconds(m_now_ + 7200));
+  EXPECT_FALSE(meta->accounts_black_list);
+  EXPECT_EQ(meta->accounts, (std::unordered_set<std::string>{"root"}));
+}
+
+TEST_F(ReservationUpdateTest, ExtensionPreservesIdentityAndSupersedesOldTimer) {
+  Reserve(true, -60, 3);
+  const auto order = Stored().creation_order();
+  const auto old_end = absl::FromUnixSeconds(m_now_ + 3);
+  const auto new_end = absl::FromUnixSeconds(m_now_ + 6);
+  g_meta_container->StartLogging();
+  auto request = Request();
+  request.set_end_time_unix_seconds(m_now_ + 6);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  auto persisted = Stored();
+  EXPECT_EQ(persisted.creation_order(), order);
+  EXPECT_EQ(persisted.duration_seconds(), 66);
+  EXPECT_EQ(
+      g_meta_container->GetCranedMetaPtr("n1")->resv_in_node_map.at("r").second,
+      new_end);
+  absl::SleepFor(old_end + absl::Milliseconds(250) - absl::Now());
+  ASSERT_TRUE(static_cast<bool>(g_meta_container->GetResvMetaPtr("r")));
+  while (g_meta_container->GetResvMetaPtr("r") &&
+         absl::Now() < new_end + absl::Seconds(2))
+    absl::SleepFor(absl::Milliseconds(25));
+  EXPECT_GE(absl::Now(), new_end);
+  EXPECT_FALSE(g_meta_container->GetResvMetaPtr("r"));
+  std::unordered_map<ResvId, crane::grpc::CreateReservationRequest> records;
+  ASSERT_TRUE(g_embedded_db_client->RetrieveReservationInfo(&records));
+  EXPECT_FALSE(records.contains("r"));
+  const auto& events = g_meta_container->LockAndGetResReduceEvents();
+  absl::Cleanup unlock_events = [] {
+    g_meta_container->StopLoggingAndUnlock();
+  };
+  ASSERT_EQ(events.size(), 2);
+  EXPECT_FALSE(events[0].reservation.has_value());
+  EXPECT_EQ(events[0].reduce_time, old_end);
+  EXPECT_EQ(events[0].affected_nodes, (std::vector<CranedId>{"n1"}));
+  EXPECT_EQ(events[1].reservation, "r");
+  EXPECT_EQ(events[1].affected_nodes, (std::vector<CranedId>{"n1"}));
+}
+
+TEST_F(ReservationUpdateTest, MoveStartPreservesDurationAndRejectsOverlap) {
+  Reserve();
+  Reserve(false, 10000, 12000, "other");
+  g_meta_container->StartLogging();
+  auto request = Request();
+  request.set_start_time_unix_seconds(m_now_ + 9000);
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  EXPECT_EQ(Stored().start_time_unix_seconds(), m_now_ + 3600);
+  request.set_start_time_unix_seconds(m_now_ + 4000);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  EXPECT_EQ(Stored().start_time_unix_seconds(), m_now_ + 4000);
+  EXPECT_EQ(Stored().duration_seconds(), 3600);
+
+  request.set_start_time_unix_seconds(m_now_ + 2000);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  request.clear_start_time_unix_seconds();
+  request.set_end_time_unix_seconds(m_now_ + 5000);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  crane::grpc::DeleteReservationRequest remove;
+  remove.set_reservation_name("r");
+  ASSERT_TRUE(g_job_scheduler->DeleteResv(remove).ok());
+
+  const auto& events = g_meta_container->LockAndGetResReduceEvents();
+  absl::Cleanup unlock_events = [] {
+    g_meta_container->StopLoggingAndUnlock();
+  };
+  ASSERT_EQ(events.size(), 6);
+  for (const auto& event : events) {
+    EXPECT_EQ(event.affected_nodes, (std::vector<CranedId>{"n1"}));
+  }
+  for (size_t i : {0, 2}) {
+    EXPECT_FALSE(events[i].reservation.has_value());
+  }
+  for (size_t i : {1, 3, 4, 5}) {
+    EXPECT_EQ(events[i].reservation, "r");
+  }
+  EXPECT_EQ(events[0].reduce_time, absl::FromUnixSeconds(m_now_ + 7200));
+  EXPECT_EQ(events[1].reduce_time, absl::FromUnixSeconds(m_now_ + 3600));
+  EXPECT_EQ(events[2].reduce_time, absl::FromUnixSeconds(m_now_ + 2000));
+  EXPECT_EQ(events[3].reduce_time, absl::FromUnixSeconds(m_now_ + 5600));
+  EXPECT_EQ(events[4].reduce_time, absl::FromUnixSeconds(m_now_ + 5000));
+}
+
+TEST_F(ReservationUpdateTest, ShorteningChecksPendingLimitAndBeginTime) {
+  Reserve();
+  Submit(Submission("n1"));
+  auto request = Request();
+  request.set_end_time_unix_seconds(m_now_ + 5399);
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  EXPECT_EQ(Stored().duration_seconds(), 3600);
+  auto later = Submission("n1");
+  later.mutable_begin_time()->set_seconds(m_now_ + 3601);
+  Submit(later);
+  request.set_end_time_unix_seconds(m_now_ + 5400);
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  request.set_craned_regex("n2");
+  request.set_end_time_unix_seconds(m_now_ + 5401);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  EXPECT_EQ(Stored().craned_regex(), "n2");
+  EXPECT_TRUE(g_job_scheduler->GetPendingJobIncludedNodes().contains("n1"));
+}
+
+TEST_F(ReservationUpdateTest, CombinedWindowAndFlexUseFinalConstraints) {
+  Reserve();
+  Submit(Submission("n1"));
+  auto request = Request();
+  request.set_duration_seconds(900);
+  request.set_flex(true);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  const auto flex_reservation = Stored();
+  EXPECT_TRUE(flex_reservation.flex());
+  EXPECT_EQ(flex_reservation.duration_seconds(), 900);
+
+  request.set_flex(false);
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  EXPECT_EQ(Stored().SerializeAsString(), flex_reservation.SerializeAsString());
+  {
+    auto meta = g_meta_container->GetResvMetaPtr("r");
+    EXPECT_TRUE(meta->flex);
+    EXPECT_EQ(meta->end_time, absl::FromUnixSeconds(m_now_ + 4500));
+  }
+
+  request.set_duration_seconds(1800);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  EXPECT_FALSE(Stored().flex());
+  EXPECT_EQ(Stored().duration_seconds(), 1800);
+}
+
+TEST_F(ReservationUpdateTest, ShorteningChecksRunningEndAndKeepsBinding) {
+  RecoverRunning(Reservation(false, -120, 7200, "n1"), "n1");
+  auto request = Request();
+  request.set_end_time_unix_seconds(m_now_ + 1739);
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  request.set_end_time_unix_seconds(m_now_ + 1740);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  EXPECT_TRUE(g_meta_container->GetResvMetaPtr("r")->rn_job_res_map.contains(
+      m_running_id_));
+  request.clear_end_time_unix_seconds();
+  request.set_start_time_unix_seconds(m_now_ + 1);
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  request.clear_start_time_unix_seconds();
+  request.set_craned_regex("n2");
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  EXPECT_EQ(Stored().craned_regex(), "n1");
+}
+
+TEST_F(ReservationUpdateTest, FullyMaterializedArrayChecksOnlyItsRunningChild) {
+  auto req = Submission("n1");
+  req.mutable_array_spec()->set_start(1);
+  req.mutable_array_spec()->set_end(1);
+  JobInCtld parent;
+  parent.SetFieldsByJobToCtld(req);
+  parent.SetReservationCreationOrder(7);
+  parent.SetStatus(crane::grpc::Pending);
+  parent.SetArrayParentStarted(true);
+  parent.SetStartTime(absl::FromUnixSeconds(m_now_ - 60));
+  parent.SetArrayMaterializationComplete(true);
+  ASSERT_TRUE(
+      g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({&parent}));
+  ASSERT_NO_FATAL_FAILURE(RecoverRunning(Reservation(false, -120, 7200, "n1"),
+                                         "n1", 7, parent.JobId()));
+  ASSERT_TRUE(g_job_scheduler->GetPendingJobIncludedNodes().contains("n1"));
+
+  auto request = Request();
+  request.set_end_time_unix_seconds(m_now_ + 1739);
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  request.set_end_time_unix_seconds(m_now_ + 1740);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+}
+
+TEST_F(ReservationUpdateTest, DisablingFlexChecksPendingCapacity) {
+  Reserve(true);
+  auto request = Request();
+  request.set_flex(false);
+  auto large = Submission("");
+  large.set_cpus_per_task(5);
+  Submit(large);
+  auto result = g_job_scheduler->UpdateResv(request);
+  ASSERT_FALSE(result);
+  EXPECT_NE(result.error().description().find("cannot fit the nodes"),
+            std::string::npos);
+  request.set_craned_regex("n2");
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  EXPECT_FALSE(Stored().flex());
+}
+
+TEST_F(ReservationUpdateTest, DisablingFlexChecksPendingNodeList) {
+  Reserve(true);
+  Submit(Submission("n2"));
+  auto request = Request();
+  request.set_flex(false);
+  auto result = g_job_scheduler->UpdateResv(request);
+  ASSERT_FALSE(result);
+  EXPECT_NE(result.error().description().find("requests node n2 outside"),
+            std::string::npos);
+  request.set_craned_regex("n2");
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  EXPECT_FALSE(Stored().flex());
+  EXPECT_EQ(Stored().craned_regex(), "n2");
+}
+
+TEST_F(ReservationUpdateTest, DisablingFlexChecksRunningWindowAndAllocation) {
+  RecoverRunning(Reservation(true, -120, 7200, "n1"), "n1");
+  auto request = Request();
+  request.set_flex(false);
+  request.set_end_time_unix_seconds(m_now_ + 1739);
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  request.set_end_time_unix_seconds(m_now_ + 1740);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  EXPECT_FALSE(Stored().flex());
+}
+
+TEST_F(ReservationUpdateTest, NodeChangesValidateFinalSetAndPersist) {
+  Reserve();
+  const auto original = Stored();
+  auto request = Request();
+  request.set_duration_seconds(4000);
+  for (const auto& invalid : {"", "n[", "missing"}) {
+    request.set_craned_regex(invalid);
+    EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+    EXPECT_EQ(Stored().SerializeAsString(), original.SerializeAsString());
+  }
+  request.set_craned_regex("n3");
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  request.set_craned_regex("n2");
+  Reserve(false, 10000, 12000, "other", "n2");
+  request.set_start_time_unix_seconds(m_now_ + 9000);
+  const auto conflict = g_job_scheduler->UpdateResv(request);
+  ASSERT_FALSE(conflict);
+  EXPECT_NE(conflict.error().description().find("reservation other"),
+            std::string::npos);
+  EXPECT_EQ(Stored().SerializeAsString(), original.SerializeAsString());
+  request.clear_start_time_unix_seconds();
+  request.clear_duration_seconds();
+  request.set_craned_regex("n1,alias2,n2");
+  g_meta_container->StartLogging();
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  EXPECT_EQ(Stored().node_num(), 2);
+  request.set_craned_regex("alias2");
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  const auto persisted = Stored();
+  EXPECT_EQ(persisted.craned_regex(), "n2");
+  EXPECT_EQ(persisted.node_num(), 1);
+  EXPECT_EQ(persisted.creation_order(), original.creation_order());
+  EXPECT_FALSE(
+      g_meta_container->GetCranedMetaPtr("n1")->resv_in_node_map.contains("r"));
+  {
+    const auto& events = g_meta_container->LockAndGetResReduceEvents();
+    absl::Cleanup stop = [] { g_meta_container->StopLoggingAndUnlock(); };
+    ASSERT_EQ(events.size(), 2);
+    EXPECT_FALSE(events[0].reservation.has_value());
+    EXPECT_EQ(events[0].affected_nodes, (std::vector<CranedId>{"n2"}));
+    EXPECT_EQ(events[0].reduce_time, absl::FromUnixSeconds(m_now_ + 3600));
+    EXPECT_EQ(events[1].reservation, "r");
+    EXPECT_EQ(events[1].affected_nodes, (std::vector<CranedId>{"n1"}));
+    EXPECT_EQ(events[1].reduce_time, absl::FromUnixSeconds(m_now_ + 3600));
+  }
+  CranedMetaContainer restored_nodes;
+  restored_nodes.InitFromConfig(g_config);
+  ASSERT_TRUE(restored_nodes.RestoreReservation(persisted));
+  auto restored = restored_nodes.GetResvMetaPtr("r");
+  EXPECT_EQ(restored->craned_ids, (absl::flat_hash_set<CranedId>{"n2"}));
+  EXPECT_EQ(restored->res_total.View().CpuCountDouble(), 8);
+}
+
+TEST_F(ReservationUpdateTest, FlexNodeAdditionChecksPhysicalConflicts) {
+  RecoverRunning(Reservation(true, 3600, 7200, "n1"), "n2");
+  auto request = Request();
+  request.set_craned_regex("n[1-2]");
+  request.set_start_time_unix_seconds(m_now_ + 60);
+  auto conflict = g_job_scheduler->UpdateResv(request);
+  ASSERT_FALSE(conflict);
+  EXPECT_NE(conflict.error().description().find(
+                fmt::format("running job {} on node n2", m_running_id_)),
+            std::string::npos);
+  EXPECT_EQ(Stored().craned_regex(), "n1");
+  EXPECT_EQ(Stored().start_time_unix_seconds(), m_now_ + 3600);
+  request.clear_start_time_unix_seconds();
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  auto meta = g_meta_container->GetResvMetaPtr("r");
+  EXPECT_EQ(meta->res_avail.View().CpuCountDouble(), 11);
+  EXPECT_EQ(meta->rn_job_res_map.at(m_running_id_).View().CpuCountDouble(), 1);
+}
+
+TEST_F(ReservationUpdateTest, FlexNodeRemovalPreservesPhysicalAllocation) {
+  RecoverRunning(Reservation(true, -120, 7200, "n[1-2]"), "n2");
+  const auto physical = g_meta_container->GetCranedMetaPtr("n2")->res_avail;
+  auto request = Request();
+  request.set_craned_regex("n1");
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
+  const auto after_removal = Stored();
+  {
+    auto meta = g_meta_container->GetResvMetaPtr("r");
+    EXPECT_EQ(meta->res_avail.View().CpuCountDouble(), 4);
+    EXPECT_TRUE(
+        meta->rn_job_res_map.at(m_running_id_).EachNodeResMap().empty());
+  }
+  request.clear_craned_regex();
+  request.set_flex(false);
+  auto conflict = g_job_scheduler->UpdateResv(request);
+  ASSERT_FALSE(conflict);
+  EXPECT_NE(conflict.error().description().find(
+                fmt::format("Running job {} uses node n2", m_running_id_)),
+            std::string::npos);
+  EXPECT_EQ(Stored().SerializeAsString(), after_removal.SerializeAsString());
+  request.set_craned_regex("n[1-2]");
+  for (bool flex : {false, true}) {
+    request.set_flex(flex);
+    conflict = g_job_scheduler->UpdateResv(request);
+    ASSERT_FALSE(conflict);
+    EXPECT_NE(conflict.error().description().find(
+                  fmt::format("running job {} on node n2", m_running_id_)),
+              std::string::npos);
+    EXPECT_EQ(Stored().SerializeAsString(), after_removal.SerializeAsString());
+  }
+  {
+    auto node = g_meta_container->GetCranedMetaPtr("n2");
+    EXPECT_TRUE(node->res_avail <= physical);
+    EXPECT_TRUE(physical <= node->res_avail);
+    EXPECT_TRUE(node->rn_job_res_map.contains(m_running_id_));
+  }
+}
+
+TEST_F(ReservationUpdateTest, OtherInstancesCannotBypassPhysicalConflictCheck) {
+  RecoverRunning(Reservation(true, 3600, 7200, "n1"), "n1", 6);
+  auto request = Request();
+  request.set_start_time_unix_seconds(m_now_ + 600);
+  EXPECT_FALSE(g_job_scheduler->UpdateResv(request));
+  EXPECT_EQ(Stored().start_time_unix_seconds(), m_now_ + 3600);
+  request.clear_start_time_unix_seconds();
+  request.set_flex(false);
+  ASSERT_TRUE(g_job_scheduler->UpdateResv(request));
 }
 }  // namespace Ctld
