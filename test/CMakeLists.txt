@@ -53,3 +53,14 @@ if (TARGET misc_tracer_manager_test)
     list(APPEND CRANE_UNIT_TEST_TARGETS misc_tracer_manager_test)
 endif ()
 add_custom_target(crane_unit_tests DEPENDS ${CRANE_UNIT_TEST_TARGETS})
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if (Python3_Interpreter_FOUND)
+    add_test(
+        NAME import_slurm_acct_test
+        COMMAND ${Python3_EXECUTABLE} -m unittest discover
+                -s ${CMAKE_CURRENT_SOURCE_DIR}/scripts
+                -p "test_import_slurm_acct.py"
+    )
+    set_tests_properties(import_slurm_acct_test PROPERTIES TIMEOUT 30)
+endif ()
