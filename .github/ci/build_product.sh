@@ -11,40 +11,19 @@ source_sha="$CI_SOURCE_SHA"
 source_checkout="$PWD"
 golden_root="/ci/golden/native-rhel10-amd64/${CI_DEV_IMAGE##*@sha256:}/ci-debug"
 artifact_dir="/ci/attempts/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/build"
-overlay_root=/run/ci-overlay
-package_dir=
 
-mkdir -p "$(dirname "$artifact_dir")" "$overlay_root/upper" "$overlay_root/work" /workspace
+[[ -d /workspace && -z "$(find /workspace -mindepth 1 -print -quit)" ]]
+mkdir -p "$(dirname "$artifact_dir")"
 mkdir "$artifact_dir"
 git config --global --add safe.directory /workspace
 
-overlay_mounted() {
-  findmnt -rn -t fuse.fuse-overlayfs --mountpoint /workspace >/dev/null
-}
-
-cleanup_overlay() {
-  local status=$?
-  trap - EXIT
-  cd /
-  if overlay_mounted; then
-    fusermount3 -u /workspace || status=1
-  fi
-  if [[ -n "$package_dir" ]]; then
-    rm -rf -- "$package_dir"
-  fi
-  exit "$status"
-}
-trap cleanup_overlay EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-if lower=$(readlink -e "$golden_root/latest") && [[ -d "$lower/.git" ]]; then
-  fuse-overlayfs -o "lowerdir=$lower,upperdir=$overlay_root/upper,workdir=$overlay_root/work" /workspace ||
-    echo '::warning::fuse-overlayfs failed to mount the golden tree.'
-fi
-
-if overlay_mounted; then
-  echo "Using golden tree: $lower"
+if golden=$(readlink -e "$golden_root/latest") && [[ -d "$golden/.git" ]]; then
+  echo "Cloning golden tree: $golden"
+  (
+    # Include .git without applying the source directory's metadata to the mount root.
+    shopt -s dotglob nullglob
+    time cp -a --reflink=always --no-preserve=ownership -- "$golden"/* /workspace/
+  )
 else
   echo 'Using a private cold build.'
   git init /workspace
@@ -77,6 +56,9 @@ make -C go clean
 make -C go all tool PREFIX=/usr STRIP=true CHECK_GPU=0
 
 package_dir=$(mktemp -d /tmp/crane-packages.XXXXXXXX)
+trap 'rm -rf -- "$package_dir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 (cd cmake-build-ci-debug && cpack -G RPM -B "$package_dir")
 
