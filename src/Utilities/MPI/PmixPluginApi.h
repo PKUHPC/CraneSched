@@ -23,7 +23,7 @@
 
 extern "C" {
 
-constexpr uint32_t kCranePmixPluginAbiVersion = 1;
+constexpr uint32_t kCranePmixPluginAbiVersion = 2;
 
 struct CranePmixStringC {
   const char* data;
@@ -71,6 +71,7 @@ struct CranePmixConfigC {
   CranePmixLogCallback log_cb;
   void* log_user_data;
   int log_level;
+  uint32_t endpoint_wait_timeout_sec;
 };
 
 using CranePmixPluginAbiVersionFn = uint32_t (*)();
@@ -86,6 +87,7 @@ using CranePmixRuntimePrepareTaskFn = int (*)(void* handle, uint32_t rank,
 using CranePmixRuntimeReceivePeersFn = int (*)(void* handle,
                                                const CranePmixKeyValueC* peers,
                                                size_t peers_count);
+using CranePmixRuntimeBeginTerminationFn = void (*)(void* handle);
 using CranePmixRuntimeFailedFn = int (*)(const void* handle);
 
 }  // extern "C"

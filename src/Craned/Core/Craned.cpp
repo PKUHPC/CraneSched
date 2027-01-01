@@ -265,6 +265,7 @@ CraneErrCode RecoverCgForJobSteps(
         ResourceInNodeV3 res_v3(job.job_to_d.res());
         if (res_v3.GetCpuSet().IsInteger()) {
           CgroupManager::ClaimCoresForIntJob(res_v3.GetCpuSet().core_ids);
+          job.cpu_pool_claimed = true;
           has_int_recovery = true;
         }
       } else {

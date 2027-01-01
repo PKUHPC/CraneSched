@@ -411,18 +411,60 @@ void GlobalVariableInit(int grpc_output_fd) {
 
   PasswordEntry::InitializeEntrySize();
 
-  Craned::Common::CgroupManager::Init(
-      StrToLogLevel(g_config.SupervisorDebugLevel).value());
+  Craned::Common::CgroupManager::ConfigureCgroupV2CleanupMode("sync_rmdir");
+  if (Craned::Common::CgroupManager::Init(
+          StrToLogLevel(g_config.SupervisorDebugLevel).value()) !=
+      CraneErrCode::SUCCESS) {
+    CRANE_ERROR("Failed to initialize CgroupManager in supervisor.");
+    msg.set_ok(false);
+    (void)SerializeDelimitedToZeroCopyStream(msg, &ostream);
+    (void)ostream.Flush();
+    close(grpc_output_fd);
+    spdlog::shutdown();
+    _exit(1);
+  }
 #ifdef CRANE_ENABLE_BPF
   if (Craned::Common::CgroupManager::IsCgV2()) {
     auto result = Craned::Common::CgroupManager::bpf_runtime_info.Connect(
         g_config.managed_device_indices_by_slot);
     if (!result) {
       CRANE_ERROR("Connect to device control: {}", result.error());
-      std::exit(1);
+      msg.set_ok(false);
+      (void)SerializeDelimitedToZeroCopyStream(msg, &ostream);
+      (void)ostream.Flush();
+      close(grpc_output_fd);
+      spdlog::shutdown();
+      _exit(1);
     }
   }
 #endif
+  if (g_config.StepSpec.step_type() != crane::grpc::StepType::DAEMON) {
+    const std::string sys_cg_str =
+        Craned::Common::CgroupManager::CgroupStrByStepId(
+            g_config.JobCgStr, g_config.StepId,
+            Craned::Common::StepSubgroup::System);
+    auto sys_cg = Craned::Common::CgroupManager::AllocateAndGetCgroup(
+        sys_cg_str, g_config.StepSpec.res(), false,
+        Craned::Common::CgConstant::kCgMinMem);
+    bool migrated =
+        sys_cg.has_value() &&
+        Craned::Common::CgroupManager::MigrateCurrentProcessToCgroup(
+            sys_cg_str) &&
+        Craned::Common::CgroupManager::MigrateToCpuset(getpid(),
+                                                       g_config.CpusetCgStr);
+    if (!migrated) {
+      CRANE_ERROR(
+          "[Step #{}.{}] Failed to create or migrate into system "
+          "cgroup '{}' (alloc_ok={}).",
+          g_config.JobId, g_config.StepId, sys_cg_str, sys_cg.has_value());
+      msg.set_ok(false);
+      (void)SerializeDelimitedToZeroCopyStream(msg, &ostream);
+      (void)ostream.Flush();
+      close(grpc_output_fd);
+      spdlog::shutdown();
+      _exit(1);
+    }
+  }
   {
     uint32_t pool_size = g_config.ThreadPoolSize > 0
                              ? g_config.ThreadPoolSize
@@ -558,8 +600,8 @@ void StartServer(int grpc_output_fd) {
                                       std::move(init_fail_reason));
     }
   } else {
-    // Common step is Starting after supervisor is ready.
-    g_task_mgr->SupervisorFinishInit(StepStatus::Starting);
+    // Non-daemon step self-drives directly from Configuring to Running.
+    g_task_mgr->StartStepExecutionAsync();
   }
 
   g_task_mgr->Wait();

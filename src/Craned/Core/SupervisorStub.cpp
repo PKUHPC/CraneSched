@@ -118,29 +118,6 @@ SupervisorStub::InitAndGetRecoveredMap() {
   }
 }
 
-CraneErrCode SupervisorStub::ExecuteStep() {
-  return ExecuteStepWithStatus().code;
-}
-
-ExecuteStepRpcResult SupervisorStub::ExecuteStepWithStatus() {
-  ClientContext context;
-  ConfigureRpcContext(context);
-  crane::grpc::supervisor::StepExecutionRequest request;
-  crane::grpc::supervisor::StepExecutionReply reply;
-
-  auto ok = m_stub_->ExecuteStep(&context, request, &reply);
-  if (!ok.ok()) {
-    CRANE_ERROR("ExecuteStep failed: reply {},{}, code: {}", ok.ok(),
-                ok.error_message(), static_cast<int>(ok.error_code()));
-    return ExecuteStepRpcResult{.code = CraneErrCode::ERR_RPC_FAILURE,
-                                .grpc_status = ok.error_code(),
-                                .error_message = ok.error_message()};
-  }
-
-  return ExecuteStepRpcResult{.code = static_cast<CraneErrCode>(reply.code()),
-                              .grpc_status = grpc::StatusCode::OK};
-}
-
 CraneExpected<EnvMap> SupervisorStub::QueryStepEnv() {
   ClientContext context;
   ConfigureRpcContext(context);
@@ -272,7 +249,7 @@ CraneErrCode SupervisorStub::ShutdownSupervisor() {
 CraneErrCode SupervisorStub::ReceiveMpiEndpoints(
     const crane::grpc::mpi::ReceiveMpiEndpointsRequest& request) {
   ClientContext context;
-  ConfigureRpcContext(context, std::nullopt, /*wait_for_ready=*/false);
+  ConfigureRpcContext(context);
   crane::grpc::mpi::ReceiveMpiEndpointsReply reply;
   auto status = m_stub_->ReceiveMpiEndpoints(&context, request, &reply);
   return status.ok() && reply.ok() ? CraneErrCode::SUCCESS

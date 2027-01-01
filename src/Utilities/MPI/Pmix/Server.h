@@ -88,6 +88,12 @@ class PmixServer {
   PmixClient* GetPmixClient() const {
     return m_published_client_.load(std::memory_order_acquire);
   }
+  void BeginTermination() {
+    m_termination_requested_.store(true, std::memory_order_seq_cst);
+    if (auto* client = m_published_client_.load(std::memory_order_seq_cst)) {
+      client->CancelWait();
+    }
+  }
 
  private:
   void Shutdown_();
@@ -117,6 +123,7 @@ class PmixServer {
   std::unique_ptr<mpi::StepControlClient> m_step_client_;
   std::unique_ptr<PmixClient> m_pmix_client_;
   std::atomic<PmixClient*> m_published_client_{nullptr};
+  std::atomic<bool> m_termination_requested_{false};
   std::unique_ptr<PmixAsyncServer> m_pmix_async_server_;
 
   std::unique_ptr<ModexManager> m_modex_manager_;

@@ -612,7 +612,16 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
   }
 
   static void LaunchStep(JobManager& jm, std::unique_ptr<StepInstance> step) {
-    jm.LaunchStepMt_(std::move(step));
+    const job_id_t job_id = step->job_id;
+    const step_id_t step_id = step->step_id;
+    step->launch_in_progress = true;
+    {
+      auto job_ptr = jm.m_job_map_.GetValueExclusivePtr(job_id);
+      ASSERT_TRUE(static_cast<bool>(job_ptr));
+      absl::MutexLock lk(job_ptr->step_map_mtx.get());
+      job_ptr->step_map.emplace(step_id, std::move(step));
+    }
+    jm.LaunchStepMt_(job_id, step_id);
   }
 
   static void InstallJob(JobManager& jm, job_id_t job_id,
@@ -646,10 +655,6 @@ class EpilogCleanupIntegrationTest : public ::testing::Test {
 
   static void DrainStepStatusQueue(JobManager& jm) {
     jm.EvCleanStepStatusChangeQueueCb_();
-  }
-
-  static void DrainFreeStepsQueue(JobManager& jm) {
-    jm.EvCleanFreeStepsQueueCb_();
   }
 
   static bool CheckSupervisorRunning(JobManager& jm) {
@@ -911,11 +916,10 @@ TEST_F(EpilogCleanupIntegrationTest,
 
   install_job(501);
   for (int attempt = 0; attempt < 3; ++attempt) {
-    crane::grpc::AllocStepsReply reply;
-    jm.AllocSteps(
-        {make_step_spec(501, 0, std::numeric_limits<uint32_t>::max(), 0)},
+    crane::grpc::AllocateStepReply reply;
+    jm.AllocateStep(
+        {make_step_spec(501, 0, std::numeric_limits<uint32_t>::max(), 0)}, {},
         &reply);
-    EXPECT_TRUE(reply.failed_job_step_ids_map().contains(501));
     ASSERT_EQ(reply.step_failures_size(), 1);
     EXPECT_EQ(reply.step_failures(0).job_id(), 501U);
     EXPECT_EQ(reply.step_failures(0).step_id(), 0U);
@@ -927,9 +931,9 @@ TEST_F(EpilogCleanupIntegrationTest,
 
   const uint32_t unauthorized_gid = std::numeric_limits<uint32_t>::max() - 1;
   for (int attempt = 0; attempt < 3; ++attempt) {
-    crane::grpc::AllocStepsReply reply;
-    jm.AllocSteps({make_step_spec(501, 0, getuid(), unauthorized_gid)}, &reply);
-    EXPECT_TRUE(reply.failed_job_step_ids_map().contains(501));
+    crane::grpc::AllocateStepReply reply;
+    jm.AllocateStep({make_step_spec(501, 0, getuid(), unauthorized_gid)}, {},
+                    &reply);
     ASSERT_EQ(reply.step_failures_size(), 1);
     EXPECT_EQ(reply.step_failures(0).exit_code(),
               ExitCode::EC_PERMISSION_DENIED);
@@ -943,9 +947,8 @@ TEST_F(EpilogCleanupIntegrationTest,
       jm, false, "user lookup NSS error: Input/output error"));
   EXPECT_TRUE(controller_.TakeRequests().empty());
   {
-    crane::grpc::AllocStepsReply reply;
-    jm.AllocSteps({make_step_spec(501, 0, getuid(), getgid())}, &reply);
-    EXPECT_TRUE(reply.failed_job_step_ids_map().empty());
+    crane::grpc::AllocateStepReply reply;
+    jm.AllocateStep({make_step_spec(501, 0, getuid(), getgid())}, {}, &reply);
     EXPECT_TRUE(reply.step_failures().empty());
     EXPECT_TRUE(controller_.TakeRequests().empty());
   }
@@ -962,8 +965,8 @@ TEST_F(EpilogCleanupIntegrationTest,
               std::string::npos);
   }
 
-  // 2. Invalid container identity through the production AllocSteps entry point
-  //    must return EC_PERMISSION_DENIED and never drain the node.
+  // 2. Invalid container identity through the production AllocateStep entry
+  //    point must return EC_PERMISSION_DENIED and never drain the node.
   install_job(503);
   for (int attempt = 0; attempt < 3; ++attempt) {
     auto bad_pod = make_step_spec(503, 0, getuid(), getgid());
@@ -971,9 +974,8 @@ TEST_F(EpilogCleanupIntegrationTest,
     pod->set_userns(false);
     pod->set_run_as_user(getuid() + 1);
     pod->set_run_as_group(getgid());
-    crane::grpc::AllocStepsReply reply;
-    jm.AllocSteps({bad_pod}, &reply);
-    EXPECT_TRUE(reply.failed_job_step_ids_map().contains(503));
+    crane::grpc::AllocateStepReply reply;
+    jm.AllocateStep({bad_pod}, {}, &reply);
     ASSERT_EQ(reply.step_failures_size(), 1);
     EXPECT_EQ(reply.step_failures(0).exit_code(),
               ExitCode::EC_PERMISSION_DENIED);
@@ -1065,8 +1067,9 @@ TEST_F(EpilogCleanupIntegrationTest,
     DrainStepStatusQueue(jm);
     ExpectPendingStepFailure(jm, 506, 0, ExitCode::EC_CGROUP_ERR, true);
 
-    auto futures = jm.FreeSteps({{506, {0}}});
-    DrainFreeStepsQueue(jm);
+    auto futures = jm.TerminateStep(
+        {{506, {0}}}, crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION,
+        /*silent=*/false);
     EXPECT_TRUE(CheckSupervisorRunning(jm));
     ASSERT_EQ(futures.at(506).at(0).wait_for(5s), std::future_status::ready);
     EXPECT_EQ(futures.at(506).at(0).get(), CraneErrCode::SUCCESS);
@@ -1101,6 +1104,23 @@ TEST_F(EpilogCleanupIntegrationTest,
     EXPECT_EQ(job506_changes[1].node_drain_reason(),
               "Job cgroup creation failed");
   }
+}
+
+TEST(ChildExitWatcherTest, TryDeliverAndTakeReturnsExactHandleOnPidReuse) {
+  ChildExitWatcher watcher;
+  constexpr pid_t kReusedPid = 42424;
+
+  auto first = watcher.Watch(kReusedPid);
+  auto taken_first = watcher.TryDeliverAndTake(kReusedPid, 0);
+  EXPECT_EQ(taken_first, first);
+
+  auto second = watcher.Watch(kReusedPid);
+  EXPECT_NE(first, second);
+  auto taken_second = watcher.TryDeliverAndTake(kReusedPid, 0);
+  EXPECT_EQ(taken_second, second);
+  EXPECT_NE(taken_second, first);
+
+  EXPECT_EQ(watcher.TryDeliverAndTake(kReusedPid, 0), nullptr);
 }
 
 }  // namespace Craned

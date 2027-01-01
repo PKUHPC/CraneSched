@@ -491,6 +491,20 @@ CraneErrCode CgroupManager::Init(spdlog::level::level_enum debug_level) {
       CRANE_INFO("Cgroup v2 fast path disabled by configuration");
     }
 
+    // Pre-create standing pure-leaf /sys/fs/cgroup/crane/system (no
+    // subtree_control) so exiting non-daemon supervisors can migrate out before
+    // removing their own step_<id> tree.
+    {
+      std::error_code ec;
+      const auto sys_leaf = CgConstant::kSystemCgPathPrefix /
+                            CgConstant::kRootCgNamePrefix / "system";
+      std::filesystem::create_directories(sys_leaf, ec);
+      if (ec) {
+        CRANE_WARN("Failed to pre-create standing cgroup leaf '{}': {}",
+                   sys_leaf.string(), ec.message());
+      }
+    }
+
   } else {
     CRANE_WARN("Error Cgroup version is not supported");
     return CraneErrCode::ERR_CGROUP;
@@ -1456,6 +1470,234 @@ void CgroupManager::KillAndDestroyCgroup(
 
   cgroup->Destroy();
   CRANE_DEBUG("Cgroup {} destroyed.", cgroup_path);
+}
+
+namespace {
+
+bool WriteProcsFile_(const std::filesystem::path& procs_path,
+                     std::string_view pid_str) {
+  int fd = -1;
+  while (true) {
+    fd = ::open(procs_path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) break;
+    if (errno == EINTR) continue;
+    CRANE_WARN("Failed to open cgroup.procs '{}': {}", procs_path.string(),
+               std::strerror(errno));
+    return false;
+  }
+  size_t written = 0;
+  while (written < pid_str.size()) {
+    const ssize_t n =
+        ::write(fd, pid_str.data() + written, pid_str.size() - written);
+    if (n > 0) {
+      written += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    CRANE_WARN("Failed to write '{}' to '{}': {}", pid_str, procs_path.string(),
+               std::strerror(n < 0 ? errno : EIO));
+    ::close(fd);
+    return false;
+  }
+  ::close(fd);
+  return true;
+}
+
+std::vector<std::filesystem::path> CollectV1BaseMountPoints_() {
+  using CgConstant::Controller;
+  constexpr Controller kBaseControllers[] = {
+      Controller::CPU_CONTROLLER,    Controller::CPUACCT_CONTROLLER,
+      Controller::MEMORY_CONTROLLER, Controller::FREEZE_CONTROLLER,
+      Controller::BLOCK_CONTROLLER,  Controller::DEVICES_CONTROLLER,
+      Controller::PIDS_CONTROLLER,
+  };
+  std::vector<std::filesystem::path> mounts;
+  std::set<std::string> seen;
+  for (Controller ctrl : kBaseControllers) {
+    if (!CgroupManager::IsMounted(ctrl)) continue;
+    char* mount_point = nullptr;
+    if (cgroup_get_subsys_mount_point(
+            CgConstant::GetControllerStringView(ctrl).data(), &mount_point) ==
+            0 &&
+        mount_point != nullptr) {
+      std::string mp{mount_point};
+      std::free(mount_point);
+      if (seen.insert(mp).second) {
+        mounts.emplace_back(std::move(mp));
+      }
+    }
+  }
+  return mounts;
+}
+
+void KillPidsInCgroupTree_(const std::filesystem::path& root, int sig) {
+  std::set<pid_t> pids;
+  if (!CgroupManager::CollectCgroupTreeProcs(root, &pids)) return;
+  const pid_t self = getpid();
+  for (pid_t pid : pids) {
+    if (pid > 0 && pid != self) {
+      (void)::kill(pid, sig);
+    }
+  }
+}
+
+void RemoveCgroupSubtreeBottomUp_(const std::filesystem::path& root) {
+  std::error_code ec;
+  if (!std::filesystem::exists(root, ec) || ec) return;
+  std::vector<std::filesystem::path> dirs;
+  for (std::filesystem::recursive_directory_iterator
+           it(root, std::filesystem::directory_options::skip_permission_denied,
+              ec),
+       end;
+       it != end && !ec; it.increment(ec)) {
+    std::error_code dir_ec;
+    if (it->is_directory(dir_ec) && !dir_ec) {
+      dirs.push_back(it->path());
+    }
+  }
+  std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) {
+    return a.native().size() > b.native().size();
+  });
+  for (const auto& dir : dirs) {
+    std::error_code rm_ec;
+    std::filesystem::remove(dir, rm_ec);
+  }
+  std::error_code rm_ec;
+  std::filesystem::remove(root, rm_ec);
+}
+
+void CleanSingleSubgroupDir_(const std::filesystem::path& dir_path,
+                             bool kill_before_thaw,
+                             const std::filesystem::path& thaw_path = {}) {
+  std::error_code ec;
+  if (!std::filesystem::exists(dir_path, ec) || ec) return;
+
+  if (kill_before_thaw) {
+    const auto& effective_thaw = thaw_path.empty() ? dir_path : thaw_path;
+    KillPidsInCgroupTree_(dir_path, SIGKILL);
+    CgroupManager::ThawCgroupTreeBestEffort(effective_thaw);
+    for (int attempt = 0; attempt < 25; ++attempt) {
+      std::set<pid_t> pids;
+      if (CgroupManager::CollectCgroupTreeProcs(dir_path, &pids) &&
+          pids.empty()) {
+        break;
+      }
+      if (attempt > 0 && attempt % 5 == 0) {
+        KillPidsInCgroupTree_(dir_path, SIGKILL);
+        CgroupManager::ThawCgroupTreeBestEffort(effective_thaw);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+  } else {
+    // Unfrozen system subgroup: briefly poll for natural exit (e.g. bindfs
+    // FUSE daemons exiting after fusermount3 -u), then fallback SIGKILL.
+    bool empty = false;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+      std::set<pid_t> pids;
+      if (CgroupManager::CollectCgroupTreeProcs(dir_path, &pids) &&
+          pids.empty()) {
+        empty = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    if (!empty) {
+      KillPidsInCgroupTree_(dir_path, SIGKILL);
+      for (int attempt = 0; attempt < 15; ++attempt) {
+        std::set<pid_t> pids;
+        if (CgroupManager::CollectCgroupTreeProcs(dir_path, &pids) &&
+            pids.empty()) {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+      }
+    }
+  }
+
+  RemoveCgroupSubtreeBottomUp_(dir_path);
+}
+
+}  // namespace
+
+bool CgroupManager::MigrateCurrentProcessToCgroup(const std::string& cg_str) {
+  const std::string pid_str = std::to_string(getpid());
+  if (IsCgV2()) {
+    const auto procs_path = CgConstant::kSystemCgPathPrefix /
+                            CgConstant::kRootCgNamePrefix / cg_str /
+                            "cgroup.procs";
+    return WriteProcsFile_(procs_path, pid_str);
+  }
+  const auto mounts = CollectV1BaseMountPoints_();
+  bool all_ok = true;
+  for (const auto& mp : mounts) {
+    const auto procs_path =
+        mp / CgConstant::kRootCgNamePrefix / cg_str / "cgroup.procs";
+    std::error_code ec;
+    if (!std::filesystem::exists(procs_path, ec) || ec) continue;
+    if (!WriteProcsFile_(procs_path, pid_str)) {
+      all_ok = false;
+    }
+  }
+  return all_ok;
+}
+
+bool CgroupManager::MigrateCurrentProcessOutToSystemLeaf() {
+  const std::string pid_str = std::to_string(getpid());
+  if (IsCgV2()) {
+    const auto sys_leaf = CgConstant::kSystemCgPathPrefix /
+                          CgConstant::kRootCgNamePrefix / "system";
+    std::error_code ec;
+    std::filesystem::create_directories(sys_leaf, ec);
+    return WriteProcsFile_(sys_leaf / "cgroup.procs", pid_str);
+  }
+  bool all_ok = true;
+  for (const auto& mp : CollectV1BaseMountPoints_()) {
+    const auto procs_path = mp / CgConstant::kRootCgNamePrefix / "cgroup.procs";
+    std::error_code ec;
+    if (!std::filesystem::exists(procs_path, ec) || ec) continue;
+    if (!WriteProcsFile_(procs_path, pid_str)) {
+      all_ok = false;
+    }
+  }
+  if (IsMounted(CgConstant::Controller::CPUSET_CONTROLLER)) {
+    const auto cpuset_procs = CpusetHierarchyPath_("") / "cgroup.procs";
+    std::error_code ec;
+    if (std::filesystem::exists(cpuset_procs, ec) && !ec) {
+      if (!WriteProcsFile_(cpuset_procs, pid_str)) {
+        all_ok = false;
+      }
+    }
+  }
+  return all_ok;
+}
+
+void CgroupManager::CleanupStepTree(const std::string& job_cg_str,
+                                    step_id_t step_id) {
+  if (job_cg_str.empty()) return;
+  const std::string step_rel =
+      CgroupStrByStepId(job_cg_str, step_id, StepSubgroup::None);
+
+  const auto user_thaw_path = CgConstant::kSystemCgPathPrefix /
+                              CgConstant::kRootCgNamePrefix / step_rel / "user";
+
+  auto clean_root = [&](const std::filesystem::path& step_root) {
+    std::error_code ec;
+    if (!std::filesystem::exists(step_root, ec) || ec) return;
+    CleanSingleSubgroupDir_(step_root / "user", /*kill_before_thaw=*/true,
+                            user_thaw_path);
+    CleanSingleSubgroupDir_(step_root / "system", /*kill_before_thaw=*/false);
+    RemoveCgroupSubtreeBottomUp_(step_root);
+  };
+
+  if (IsCgV2()) {
+    clean_root(CgConstant::kSystemCgPathPrefix / CgConstant::kRootCgNamePrefix /
+               step_rel);
+    return;
+  }
+
+  for (const auto& mp : CollectV1BaseMountPoints_()) {
+    clean_root(mp / CgConstant::kRootCgNamePrefix / step_rel);
+  }
 }
 
 CraneExpected<CgroupStrParsedIds> CgroupManager::GetIdsByPid(pid_t pid) {
@@ -2592,6 +2834,7 @@ bool CgroupManager::MigrateToCpuset(pid_t pid,
 // --- CPU Pool Management ---
 
 bool CgroupManager::InitCpuPool(const std::set<uint32_t>& node_cpus) {
+  std::lock_guard<std::mutex> lock(m_cpu_pool_mtx_);
   m_core_count_ = node_cpus.empty() ? 0 : *node_cpus.rbegin() + 1;
   m_overflow_bits_.assign(m_core_count_, false);
   for (uint32_t c : node_cpus) m_overflow_bits_[c] = true;
@@ -2625,7 +2868,7 @@ bool CgroupManager::InitCpuPool(const std::set<uint32_t>& node_cpus) {
 
   // For v2, set overflow cpuset via the unified cgroup object
   if (IsCgV2()) {
-    WriteOverflowCpuset();
+    WriteOverflowCpusetLocked_();
   }
 
   CRANE_INFO("CPU pool initialized. node_cpus=[{}]", all_cpus_str);
@@ -2633,6 +2876,7 @@ bool CgroupManager::InitCpuPool(const std::set<uint32_t>& node_cpus) {
 }
 
 void CgroupManager::ShutdownCpuPool() {
+  std::lock_guard<std::mutex> lock(m_cpu_pool_mtx_);
   if (m_overflow_cg_) {
     m_overflow_cg_->Destroy();
     m_overflow_cg_.reset();
@@ -2647,8 +2891,11 @@ void CgroupManager::ReleaseJobCpuPool(
   const auto& cpu_set = res_v3.GetCpuSet();
 
   if (cpu_set.IsInteger()) {
-    ReleaseCoresForIntJob(cpu_set.core_ids);
-    WriteOverflowCpuset();
+    std::lock_guard<std::mutex> lock(m_cpu_pool_mtx_);
+    for (uint32_t id : cpu_set.core_ids) {
+      if (id < m_overflow_bits_.size()) m_overflow_bits_[id] = true;
+    }
+    WriteOverflowCpusetLocked_();
     CRANE_DEBUG("Released INT job #{} cpus=[{}]", job_id,
                 FormatCpusetString(cpu_set.core_ids));
   } else {
@@ -2657,15 +2904,26 @@ void CgroupManager::ReleaseJobCpuPool(
 }
 
 void CgroupManager::ClaimCoresForIntJob(const std::set<uint32_t>& core_ids) {
-  for (uint32_t id : core_ids) m_overflow_bits_[id] = false;
+  std::lock_guard<std::mutex> lock(m_cpu_pool_mtx_);
+  for (uint32_t id : core_ids) {
+    if (id < m_overflow_bits_.size()) m_overflow_bits_[id] = false;
+  }
 }
 
 void CgroupManager::ReleaseCoresForIntJob(const std::set<uint32_t>& core_ids) {
-  for (uint32_t id : core_ids) m_overflow_bits_[id] = true;
+  std::lock_guard<std::mutex> lock(m_cpu_pool_mtx_);
+  for (uint32_t id : core_ids) {
+    if (id < m_overflow_bits_.size()) m_overflow_bits_[id] = true;
+  }
 }
 
 void CgroupManager::WriteOverflowCpuset() {
-  auto cpus_str = FormatOverflowCpusetString_();
+  std::lock_guard<std::mutex> lock(m_cpu_pool_mtx_);
+  WriteOverflowCpusetLocked_();
+}
+
+void CgroupManager::WriteOverflowCpusetLocked_() {
+  auto cpus_str = FormatOverflowCpusetStringLocked_();
   if (cpus_str.empty()) {
     CRANE_TRACE("Overflow cpuset is empty — all CPUs are in INT pool");
     return;
@@ -2688,6 +2946,11 @@ void CgroupManager::WriteOverflowCpuset() {
 }
 
 std::string CgroupManager::FormatOverflowCpusetString_() {
+  std::lock_guard<std::mutex> lock(m_cpu_pool_mtx_);
+  return FormatOverflowCpusetStringLocked_();
+}
+
+std::string CgroupManager::FormatOverflowCpusetStringLocked_() {
   std::string result;
   uint32_t i = 0;
   while (i < m_core_count_) {

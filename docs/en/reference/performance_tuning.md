@@ -11,7 +11,7 @@ All parameters below are configured in `/etc/crane/config.yaml`.
 | Parameter | Default | Description |
 |---|---|---|
 | `CraneCtld.ThreadPoolSize` | 0 (auto = hardware_concurrency) | General-purpose thread pool for the control daemon. Handles gRPC requests, database operations, and internal task dispatch. Increase if the control node CPU has few cores but manages many compute nodes. |
-| `CraneCtld.SchedulerRpcThreadPoolSize` | 0 (auto) | Dedicated thread pool for scheduler-to-craned RPC dispatch (AllocSteps, ExecuteSteps, FreeJobs, etc.). Increase for large clusters to avoid scheduling RPC backlog. |
+| `CraneCtld.SchedulerRpcThreadPoolSize` | 0 (auto) | Dedicated thread pool for scheduler-to-craned RPC dispatch (AllocJobs, AllocateStep, TerminateStep, FreeJobs, etc.). Increase for large clusters to avoid scheduling RPC backlog. |
 | `CraneCtld.StatusChangeFlushTimeoutMs` | 100 | Interval (ms) at which queued status changes are batch-processed. Lower values reduce per-job latency but increase CPU usage. For high-throughput short jobs, set to 10. |
 | `CraneCtld.StatusChangeBatchNum` | 1000 | When the status change queue reaches this size, processing is triggered immediately without waiting for the timer. Lower values improve responsiveness under burst load. |
 

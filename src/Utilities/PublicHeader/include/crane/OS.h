@@ -113,15 +113,19 @@ class ChildExitWatcher {
     return h;
   }
 
-  bool TryDeliver(pid_t pid, int status) noexcept {
+  WatchHandle TryDeliverAndTake(pid_t pid, int status) noexcept {
     auto it = waiters_.find(pid);
-    if (it == waiters_.end()) return false;
+    if (it == waiters_.end()) return nullptr;
     auto slot = std::move(it->second);
     waiters_.erase(it);
     std::lock_guard<std::mutex> lock(slot->mu);
     slot->status = status;
     slot->state = State::kDelivered;
-    return true;
+    return slot;
+  }
+
+  bool TryDeliver(pid_t pid, int status) noexcept {
+    return TryDeliverAndTake(pid, status) != nullptr;
   }
 
   void DetachAll() noexcept {

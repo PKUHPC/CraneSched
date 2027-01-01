@@ -166,6 +166,7 @@ class StepInstance {
                       const mpi::Config& config);
   bool DeliverMpiEndpoints(
       const std::vector<std::pair<CranedId, std::string>>& peers);
+  void BeginMpiTermination();
 
   /*
   A Step can be classified from multiple perspectives:
@@ -320,6 +321,7 @@ class StepInstance {
   std::condition_variable m_mpi_runtime_cv_;
   size_t m_mpi_endpoint_deliveries_{0};
   bool m_mpi_runtime_closing_{false};
+  bool m_mpi_termination_requested_{false};
   std::unordered_map<task_id_t, std::unique_ptr<ITaskInstance>> m_task_map_;
 };
 
@@ -754,7 +756,7 @@ class TaskManager {
   void FinalizeTaskAsync(task_id_t task_id, TaskFinalizeCause cause,
                          std::optional<std::string> reason = std::nullopt);
 
-  std::future<CraneErrCode> ExecuteStepAsync();
+  void StartStepExecutionAsync();
 
   std::future<CraneErrCode> ExecutePodInDaemonStepAsync();
 
@@ -825,6 +827,7 @@ class TaskManager {
     std::shared_ptr<uvw::async_handle> async_handle;
     std::atomic_bool termination_requested{false};
     std::optional<TaskFinalizeCause> first_graceful_cause;
+    std::optional<TaskFinalizeCause> first_terminate_cause;
   };
 
   struct WorkloadFreezeState {
@@ -896,10 +899,12 @@ class TaskManager {
   bool ApplySuspendToRunningStep_();
   [[nodiscard]] bool HasPendingStepTermination_() const;
   TaskFinalizeCause LatchGracefulTerminationCause_(TaskFinalizeCause candidate);
+  TaskFinalizeCause FirstTerminateCauseOr_(TaskFinalizeCause fallback);
+  void ReportCompletingOnce_();
   void ThawUserWorkloadForStepTeardown_();
   void DrainSyncRpcQueuesOnShutdown_();
 
-  void EvGrpcExecuteStepCb_();
+  void EvStartStepExecutionCb_();
   void EvGrpcQueryStepEnvCb_();
   void EvGrpcMigrateSshProcToCgroupCb_();
 
@@ -931,6 +936,7 @@ class TaskManager {
 
   // Create pod for daemon step of container job.
   std::shared_ptr<uvw::async_handle> m_execute_daemon_pod_async_handle_;
+  ConcurrentQueue<ExecuteStepElem> m_execute_daemon_pod_queue_;
   bool m_daemon_pod_executed_{false};
 
   // Actively shutdown a running or configuring daemon pod.
@@ -948,8 +954,7 @@ class TaskManager {
   std::shared_ptr<uvw::timer_handle> m_terminate_step_timer_handle_;
   ConcurrentQueue<StepTerminateQueueElem> m_step_terminate_queue_;
 
-  std::shared_ptr<uvw::async_handle> m_grpc_execute_step_async_handle_;
-  ConcurrentQueue<ExecuteStepElem> m_grpc_execute_step_queue_;
+  std::shared_ptr<uvw::async_handle> m_start_step_execution_async_handle_;
 
   std::shared_ptr<uvw::async_handle> m_grpc_query_step_env_async_handle_;
   ConcurrentQueue<std::promise<CraneExpected<EnvMap>>>
@@ -964,6 +969,7 @@ class TaskManager {
   WorkloadFreezeState m_freeze_;
   TimeAccountingState m_time_;
   bool m_execution_started_{false};
+  bool m_completing_reported_{false};
 
   std::atomic_bool m_supervisor_exit_;
   std::thread m_uvw_thread_;

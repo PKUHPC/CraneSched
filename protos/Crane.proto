@@ -243,8 +243,9 @@ message AllocJobsReply {
   repeated uint32 failed_job_ids = 1;
 }
 
-message AllocStepsRequest {
+message AllocateStepRequest {
   repeated StepToD steps = 1;
+  map<uint32, string> job_traceparents = 2;  // job_id → W3C traceparent
 }
 
 message AllocStepFailure {
@@ -256,16 +257,9 @@ message AllocStepFailure {
   string node_drain_reason = 6;
 }
 
-message AllocStepsReply {
-  map<uint32, JobStepIds> failed_job_step_ids_map = 1;
-  repeated AllocStepFailure step_failures = 2;
+message AllocateStepReply {
+  repeated AllocStepFailure step_failures = 1;
 }
-
-message FreeStepsRequest {
-  map<uint32, JobStepIds> job_step_ids_map = 1;
-}
-
-message FreeStepsReply {}
 
 message FreeJobsRequest {
   repeated uint32 job_id_list = 1;
@@ -273,21 +267,12 @@ message FreeJobsRequest {
 
 message FreeJobsReply {}
 
-message ExecuteStepsRequest {
-  map<uint32, JobStepIds> job_step_ids_map = 1;
-  map<uint32, string> job_traceparents = 2;  // job_id → W3C traceparent
-}
-
-message ExecuteStepsReply {
-  map<uint32, JobStepIds> failed_job_step_ids_map = 1;
-}
-
-message TerminateStepsRequest {
+message TerminateStepRequest {
   map<uint32, JobStepIds> job_step_ids_map = 1;
   TerminateSource terminate_source = 2;
 }
 
-message TerminateStepsReply {
+message TerminateStepReply {
   bool ok = 1;
   string reason = 2;
 }
@@ -1938,11 +1923,9 @@ service Craned {
   /* ----------------------------------- Called from CraneCtld ---------------------------------------------------- */
   rpc Configure(ConfigureCranedRequest) returns (google.protobuf.Empty);
   rpc UpdateTraceConfig(UpdateTraceConfigRequest) returns (UpdateTraceConfigReply);
-  rpc ExecuteSteps(ExecuteStepsRequest) returns (ExecuteStepsReply);
 
   rpc AllocJobs(AllocJobsRequest) returns (AllocJobsReply);
-  rpc AllocSteps(AllocStepsRequest) returns (AllocStepsReply);
-  rpc FreeSteps(FreeStepsRequest) returns (FreeStepsReply);
+  rpc AllocateStep(AllocateStepRequest) returns (AllocateStepReply);
   rpc FreeJobs(FreeJobsRequest) returns (FreeJobsReply);
   rpc ReceiveMpiEndpoints(crane.grpc.mpi.ReceiveMpiEndpointsRequest) returns (crane.grpc.mpi.ReceiveMpiEndpointsReply);
   /*
@@ -1951,7 +1934,7 @@ service Craned {
    If there are processes in this interactive job, kill all the processes and deallocate resources.
   If the job is a batch job, just kill it.
   */
-  rpc TerminateSteps(TerminateStepsRequest) returns (TerminateStepsReply);
+  rpc TerminateStep(TerminateStepRequest) returns (TerminateStepReply);
   rpc SuspendJobs(SuspendJobsRequest) returns (SuspendJobsReply);
   rpc ResumeJobs(ResumeJobsRequest) returns (ResumeJobsReply);
   rpc ChangeJobTimeConstraint(ChangeJobTimeConstraintRequest) returns (ChangeJobTimeConstraintReply);

@@ -448,6 +448,8 @@ message RuntimeAttrOfStep {
   // Provisional (synthetic) per-node terminal timestamps (unix seconds) for open
   // steps, replaceable if a retried real terminal report arrives before step close.
   map<string, int64> synthetic_node_end_times = 39;
+  // Durable termination intent for TerminateStep retry and recovery.
+  optional TerminateSource terminate_source = 40;
 }
 
 message StepNextIdInEmbeddedDb {

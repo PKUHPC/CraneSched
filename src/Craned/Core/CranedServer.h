@@ -59,14 +59,14 @@ class CranedServiceImpl : public Craned::Service {
       const crane::grpc::UpdateTraceConfigRequest *request,
       crane::grpc::UpdateTraceConfigReply *response) override;
 
-  grpc::Status ExecuteSteps(grpc::ServerContext *context,
-                            const crane::grpc::ExecuteStepsRequest *request,
-                            crane::grpc::ExecuteStepsReply *response) override;
+  grpc::Status AllocateStep(grpc::ServerContext *context,
+                            const crane::grpc::AllocateStepRequest *request,
+                            crane::grpc::AllocateStepReply *response) override;
 
-  grpc::Status TerminateSteps(
+  grpc::Status TerminateStep(
       grpc::ServerContext *context,
-      const crane::grpc::TerminateStepsRequest *request,
-      crane::grpc::TerminateStepsReply *response) override;
+      const crane::grpc::TerminateStepRequest *request,
+      crane::grpc::TerminateStepReply *response) override;
 
   grpc::Status QueryStepFromPort(
       grpc::ServerContext *context,
@@ -85,14 +85,6 @@ class CranedServiceImpl : public Craned::Service {
   grpc::Status FreeJobs(grpc::ServerContext *context,
                         const crane::grpc::FreeJobsRequest *request,
                         crane::grpc::FreeJobsReply *response) override;
-
-  grpc::Status AllocSteps(grpc::ServerContext *context,
-                          const crane::grpc::AllocStepsRequest *request,
-                          crane::grpc::AllocStepsReply *response) override;
-
-  grpc::Status FreeSteps(grpc::ServerContext *context,
-                         const crane::grpc::FreeStepsRequest *request,
-                         crane::grpc::FreeStepsReply *response) override;
 
   grpc::Status ChangeJobTimeConstraint(
       grpc::ServerContext *context,

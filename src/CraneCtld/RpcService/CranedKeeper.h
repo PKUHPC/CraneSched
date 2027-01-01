@@ -75,8 +75,13 @@ class CranedStub {
   void SetReady() {
     CRANE_LOGGER_TRACE(g_runtime_status.conn_logger, "Craned {} stub ready.",
                        m_craned_id_);
+    m_terminating_replayed_.store(false, std::memory_order_release);
     m_registered_.store(true, std::memory_order_release);
     UpdateLastActiveTime();
+  }
+
+  bool TryMarkTerminatingReplayed() {
+    return !m_terminating_replayed_.exchange(true, std::memory_order_acq_rel);
   }
 
   CraneExpected<crane::grpc::AllocJobsReply> AllocJobs(
@@ -84,17 +89,11 @@ class CranedStub {
 
   CraneErrCode FreeJobs(const std::vector<job_id_t> &jobs);
 
-  CraneExpected<crane::grpc::AllocStepsReply> AllocSteps(
-      const std::vector<crane::grpc::StepToD> &steps);
-
-  CraneExpected<std::unordered_map<job_id_t, std::set<step_id_t>>> ExecuteSteps(
-      const std::unordered_map<job_id_t, std::set<step_id_t>> &steps,
+  CraneExpected<crane::grpc::AllocateStepReply> AllocateStep(
+      const std::vector<crane::grpc::StepToD> &steps,
       const std::unordered_map<job_id_t, std::string> &traceparents = {});
 
-  CraneErrCode FreeSteps(
-      const std::unordered_map<job_id_t, std::set<step_id_t>> &steps);
-
-  CraneErrCode TerminateSteps(
+  CraneErrCode TerminateStep(
       const std::unordered_map<job_id_t, std::set<step_id_t>> &steps,
       crane::grpc::TerminateSource terminate_source =
           crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
@@ -143,6 +142,7 @@ class CranedStub {
   // Set if underlying gRPC is down.
   std::atomic_bool m_disconnected_;
   std::atomic_bool m_registered_{false};
+  std::atomic_bool m_terminating_replayed_{false};
   bool m_retired_{false};  // Guarded by the keeper lifecycle mutex.
 
   static constexpr uint32_t s_maximum_retry_times_ = 2;

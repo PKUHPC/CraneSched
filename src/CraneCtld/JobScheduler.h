@@ -1437,6 +1437,7 @@ class JobScheduler {
   void TerminateStepsOnOtherNodes(
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
       const CranedId& excluded_node);
+  void ReplayTerminatingStepsForNode(const CranedId& craned_id);
 
   crane::grpc::CancelJobReply CancelPendingOrRunningJob(
       const crane::grpc::CancelJobRequest& request);
@@ -1500,24 +1501,33 @@ class JobScheduler {
           m_cancel_job_async_handle_->send();
           return CraneErrCode::SUCCESS;
         }
-        terminate_source =
-            cancelled_on_front_end
-                ? crane::grpc::TERMINATE_SOURCE_USER_CANCEL
-                : crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
-
-        if (step->Status() == crane::grpc::JobStatus::Configuring) {
-          // Resource allocation is reported before supervisors are ready.
-          // Preserve completion intent until their readiness reports arrive;
-          // the existing configuring cleanup path will skip execution.
-          const bool completed =
-              terminate_source ==
-              crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
-          step->SetPendingFinalResultIfUnset(
-              completed ? crane::grpc::Completed : crane::grpc::Cancelled,
-              completed ? 0U : ExitCode::EC_TERMINATED);
+        bool source_updated = false;
+        if (step->TerminateSource().has_value()) {
+          terminate_source = *step->TerminateSource();
+        } else {
+          terminate_source =
+              cancelled_on_front_end
+                  ? crane::grpc::TERMINATE_SOURCE_USER_CANCEL
+                  : crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
+          source_updated = step->SetTerminateSourceIfUnset(terminate_source);
         }
-        if (step->Status() == crane::grpc::Configuring ||
-            step->Status() == crane::grpc::Completing ||
+
+        bool pending_updated = false;
+        if (terminate_source ==
+            crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION) {
+          // Only pre-seed Completed/0 for calloc (which has no node-side user
+          // process). For crun (including crun inside a calloc job), let fast
+          // nodes' actual exit codes stand.
+          if (step->IsCalloc()) {
+            pending_updated =
+                step->SetPendingFinalResultIfUnset(crane::grpc::Completed, 0U);
+          }
+        } else {
+          pending_updated = step->SetPendingFinalResultIfUnset(
+              crane::grpc::Cancelled, ExitCode::EC_TERMINATED);
+        }
+
+        if (source_updated || pending_updated ||
             step->completion_persistence_pending) {
           step->completion_persistence_pending = true;
           if (!g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(
@@ -1527,13 +1537,14 @@ class JobScheduler {
             return CraneErrCode::ERR_SYSTEM_ERR;
           }
           step->completion_persistence_pending = false;
-          if (step->Status() == crane::grpc::Configuring)
-            return CraneErrCode::SUCCESS;
         }
-        if (step->Status() == crane::grpc::JobStatus::Running)
-          return TerminateRunningStepNoLock_(step, terminate_source);
-        else
-          return CraneErrCode::ERR_INVALID_PARAM;
+        if (step->Status() == crane::grpc::JobStatus::Configuring ||
+            step->Status() == crane::grpc::JobStatus::Running ||
+            step->Status() == crane::grpc::JobStatus::Completing) {
+          return TerminateRunningStepNoLock_(step, terminate_source,
+                                             /*persist_async=*/false);
+        }
+        return CraneErrCode::ERR_INVALID_PARAM;
       } else {
         return CraneErrCode::ERR_INVALID_PARAM;
       }
@@ -1546,33 +1557,51 @@ class JobScheduler {
       std::unordered_map<job_id_t, std::unordered_set<step_id_t>> job_steps,
       crane::grpc::TerminateSource terminate_source =
           crane::grpc::TERMINATE_SOURCE_USER_CANCEL) {
-    LockGuard running_guard(&m_running_job_map_mtx_);
+    std::lock_guard<std::mutex> step_runtime_guard(m_step_runtime_mtx_);
+    std::vector<std::pair<step_db_id_t, crane::grpc::RuntimeAttrOfStep>>
+        steps_to_persist;
+    {
+      LockGuard running_guard(&m_running_job_map_mtx_);
 
-    std::vector<CommonStepInCtld*> steps;
-    for (auto& [job_id, step_ids] : job_steps) {
-      auto iter = m_running_job_map_.find(job_id);
-      if (iter == m_running_job_map_.end()) {
-        if (terminate_source ==
-            crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT)
-          continue;
-        return CraneErrCode::ERR_NON_EXISTENT;
-      }
-      auto* job = iter->second.get();
-      for (auto step_id : step_ids) {
-        auto* step = job->GetStep(step_id);
-        if (!step) {
+      std::vector<CommonStepInCtld*> steps;
+      for (auto& [job_id, step_ids] : job_steps) {
+        auto iter = m_running_job_map_.find(job_id);
+        if (iter == m_running_job_map_.end()) {
           if (terminate_source ==
               crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT)
             continue;
           return CraneErrCode::ERR_NON_EXISTENT;
         }
-        steps.push_back(step);
+        auto* job = iter->second.get();
+        for (auto step_id : step_ids) {
+          auto* step = job->GetStep(step_id);
+          if (!step) {
+            if (terminate_source ==
+                crane::grpc::TERMINATE_SOURCE_FRONTEND_DISCONNECT)
+              continue;
+            return CraneErrCode::ERR_NON_EXISTENT;
+          }
+          steps.push_back(step);
+        }
+      }
+
+      for (auto* step : steps) {
+        const bool had_source = step->TerminateSource().has_value();
+        auto err = TerminateRunningStepNoLock_(step, terminate_source,
+                                               /*persist_async=*/false);
+        if (err != CraneErrCode::SUCCESS) return err;
+        if (!had_source && step->TerminateSource().has_value()) {
+          steps_to_persist.emplace_back(step->StepDbId(), step->RuntimeAttr());
+        }
       }
     }
 
-    for (auto* step : steps) {
-      auto err = TerminateRunningStepNoLock_(step, terminate_source);
-      if (err != CraneErrCode::SUCCESS) return err;
+    for (const auto& [step_db_id, attr] : steps_to_persist) {
+      if (!g_embedded_db_client->UpdateRuntimeAttrOfStepIfExists(0, step_db_id,
+                                                                 attr)) {
+        CRANE_ERROR("Failed to persist terminate_source for step_db_id={}.",
+                    step_db_id);
+      }
     }
     return CraneErrCode::SUCCESS;
   }
@@ -1705,8 +1734,10 @@ class JobScheduler {
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(m_pending_job_map_mtx_);
 
   CraneErrCode TerminateRunningStepNoLock_(
-      CommonStepInCtld* step, crane::grpc::TerminateSource terminate_source =
-                                  crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+      CommonStepInCtld* step,
+      crane::grpc::TerminateSource terminate_source =
+          crane::grpc::TERMINATE_SOURCE_USER_CANCEL,
+      bool persist_async = true);
   void CancelRunningJobNoLock_(JobInCtld* job,
                                crane::grpc::TerminateSource terminate_source =
                                    crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
@@ -1716,23 +1747,19 @@ class JobScheduler {
       const std::unordered_map<job_id_t, std::set<step_id_t>>& steps,
       crane::grpc::JobStatus new_status, uint32_t exit_code,
       const char* reason);
-  void DispatchFreeSteps_(
-      CranedId craned_id,
-      std::unordered_map<job_id_t, std::set<step_id_t>> steps);
-  void DispatchTerminateSteps_(
+  void DispatchTerminateStep_(
       CranedId craned_id,
       std::unordered_map<job_id_t, std::set<step_id_t>> steps,
       crane::grpc::TerminateSource terminate_source =
           crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
-  void HandleExecuteStepsFailure_(
-      const CranedId& failed_craned_id,
-      const std::unordered_map<job_id_t, std::set<step_id_t>>& steps);
-  void ReportAllocStepsRejected_(const CranedId& craned_id,
-                                 const crane::grpc::AllocStepsReply& reply,
-                                 uint32_t default_exit_code,
-                                 const char* default_reason,
-                                 const google::protobuf::Timestamp& timestamp);
-  void RetryCompletingSteps_();
+  void ReportAllocateStepRejected_(
+      const CranedId& craned_id, const crane::grpc::AllocateStepReply& reply,
+      uint32_t default_exit_code, const char* default_reason,
+      const google::protobuf::Timestamp& timestamp);
+  void EnqueueAllocateStepRpcFailure_(
+      const CranedId& craned_id, const std::vector<crane::grpc::StepToD>& steps,
+      const google::protobuf::Timestamp& timestamp);
+  void RetryTerminatingSteps_();
 
   CraneErrCode SetHoldForJobInRamAndDb_(job_id_t job_id, bool hold,
                                         bool by_admin, bool from_timer = false);
@@ -1770,7 +1797,7 @@ class JobScheduler {
       ABSL_GUARDED_BY(m_running_job_map_mtx_);
   Mutex m_running_job_map_mtx_ ABSL_ACQUIRED_AFTER(m_pending_job_map_mtx_);
   std::unordered_map<job_id_t, std::unordered_set<step_id_t>>
-      m_completing_step_ids_ ABSL_GUARDED_BY(m_running_job_map_mtx_);
+      m_terminating_step_ids_ ABSL_GUARDED_BY(m_running_job_map_mtx_);
 
   // Owns all array metas and drives child materialization/lifecycle.
   // Uses references to the above pending/running maps and must be
@@ -1875,6 +1902,7 @@ class JobScheduler {
     CranedId craned_id;
     crane::grpc::TerminateSource terminate_source{
         crane::grpc::TERMINATE_SOURCE_USER_CANCEL};
+    bool persist_terminate_source{false};
   };
 
   struct CancelRunningJobByIdElem {
@@ -1942,6 +1970,7 @@ class JobScheduler {
     std::optional<crane::grpc::JobStatus> final_status{std::nullopt};
     bool mpi_cancel{false};
     bool mpi_failure{false};
+    bool alloc_rpc_failed{false};
     bool clamp_to_expected_end{false};
     bool node_launch_fault{false};
     std::string node_drain_reason;

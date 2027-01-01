@@ -11,8 +11,8 @@ CraneSched jobs have the following statuses:
 | **ExceedTimeLimit** | The job was terminated because it exceeded the requested time limit. |
 | **Cancelled** | The job was cancelled by the user or an administrator. |
 | **OutOfMemory** | The workload encountered an OOM condition. A batch shell can still exit with code 0 after a child is OOM-killed. |
-| **Configuring** | The job resources are being configured (e.g. prolog script running). |
-| **Starting** | The job resources are configured and ready. |
+| **Configuring** | The job resources are being configured (e.g. prolog script or container startup running). |
+| **Starting** | Legacy status retained for historical records; active steps transition directly from `Configuring` to `Running`. |
 | **Completing** | The job is finishing up (e.g. epilog script running). |
 
 Job status and exit code are separate. OOM detection preserves the main

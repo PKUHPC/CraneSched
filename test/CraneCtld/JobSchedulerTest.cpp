@@ -6608,6 +6608,16 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
     job->executing_craned_ids = {"n1"};
     EXPECT_TRUE(
         g_embedded_db_client->AppendJobsToPendingAndAdvanceJobIds({job.get()}));
+    auto primary = std::make_unique<CommonStepInCtld>();
+    primary->job = job.get();
+    primary->job_id = job->JobId();
+    primary->type = crane::grpc::Batch;
+    primary->SetStepId(kPrimaryStepId);
+    primary->SetStepType(crane::grpc::PRIMARY);
+    primary->SetStatus(crane::grpc::Running);
+    primary->SetExecutionNodes({"n1"});
+    primary->SetRunningNodes({"n1"});
+    job->SetPrimaryStep(std::move(primary));
     auto* raw = job.get();
     g_job_scheduler->m_running_job_map_.emplace(raw->JobId(), std::move(job));
     return raw;
@@ -6634,6 +6644,16 @@ class RunningDeadlineUpdateTest : public ::testing::Test {
     reloaded->SetFieldsByJobToCtld(persisted.job_to_ctld());
     reloaded->SetFieldsByRuntimeAttrOfJob(persisted.runtime_attr());
     reloaded->account_chain = {"acct1", "root"};
+    auto primary = std::make_unique<CommonStepInCtld>();
+    primary->job = reloaded.get();
+    primary->job_id = job_id;
+    primary->type = crane::grpc::Batch;
+    primary->SetStepId(kPrimaryStepId);
+    primary->SetStepType(crane::grpc::PRIMARY);
+    primary->SetStatus(crane::grpc::Running);
+    primary->SetExecutionNodes({"n1"});
+    primary->SetRunningNodes({"n1"});
+    reloaded->SetPrimaryStep(std::move(primary));
     auto* raw = reloaded.get();
     g_job_scheduler->m_running_job_map_[job_id] = std::move(reloaded);
     return raw;

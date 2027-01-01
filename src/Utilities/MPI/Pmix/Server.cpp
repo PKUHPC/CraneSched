@@ -226,11 +226,15 @@ bool PmixServer::ConnInit_(const Config& config) {
 
   // Publish the client before registering the listening endpoint so peer
   // deliveries arriving during ConnInit_ observe initialized state safely.
-  m_published_client_.store(m_pmix_client_.get(), std::memory_order_release);
+  m_published_client_.store(m_pmix_client_.get(), std::memory_order_seq_cst);
+  if (m_termination_requested_.load(std::memory_order_seq_cst)) {
+    m_pmix_client_->CancelWait();
+    return false;
+  }
   if (!m_pmix_async_server_->Init(config)) return false;
 
   const auto timeout = std::chrono::seconds(
-      m_step_info_.pmix_direct_conn_ucx == "true" ? 10 : 5);
+      std::max<uint32_t>(30, config.EndpointWaitTimeoutSec));
   if (!m_pmix_client_->WaitForEndpoints(timeout)) {
     CRANE_ERROR("Timed out waiting for PMIx endpoints for {}",
                 m_step_info_.nspace);
@@ -402,6 +406,7 @@ class PmixRuntime final : public mpi::Runtime {
     auto* client = m_server_.GetPmixClient();
     return client && client->SetEndpoints(peers);
   }
+  void BeginTermination() override { m_server_.BeginTermination(); }
   void TaskExited(uint32_t) override {}
   bool Failed() const override { return m_server_.Failed(); }
 

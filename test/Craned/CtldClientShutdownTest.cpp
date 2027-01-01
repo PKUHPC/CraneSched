@@ -491,7 +491,9 @@ TEST_F(CtldClientShutdownTest,
       machine.EndConfigCleanup();
       cleanup_done.set_value();
     };
-    auto futures = jm->FreeSteps({{88, {1}}});
+    auto futures = jm->TerminateStep(
+        {{88, {1}}}, crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION,
+        /*silent=*/true);
     cleanup_entered.set_value();
     const CraneErrCode code = futures.at(88).at(1).get();
     EXPECT_TRUE(code == CraneErrCode::SUCCESS ||

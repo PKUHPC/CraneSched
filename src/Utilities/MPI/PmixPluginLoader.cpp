@@ -47,6 +47,7 @@ struct PmixPluginApi {
   CranePmixRuntimeInitFn init{nullptr};
   CranePmixRuntimePrepareTaskFn prepare_task{nullptr};
   CranePmixRuntimeReceivePeersFn receive_peers{nullptr};
+  CranePmixRuntimeBeginTerminationFn begin_termination{nullptr};
   CranePmixRuntimeFailedFn failed{nullptr};
 };
 
@@ -167,21 +168,8 @@ std::optional<PmixPluginApi> LoadPmixPlugin() {
   }
 
   CranePmixPluginAbiVersionFn abi_version_fn = nullptr;
-  PmixPluginApi api;
-  const bool symbols_ok =
-      LoadSymbol(handle, "crane_pmix_plugin_abi_version", &abi_version_fn,
-                 path_str) &&
-      LoadSymbol(handle, "crane_pmix_runtime_create", &api.create, path_str) &&
-      LoadSymbol(handle, "crane_pmix_runtime_destroy", &api.destroy,
-                 path_str) &&
-      LoadSymbol(handle, "crane_pmix_runtime_init", &api.init, path_str) &&
-      LoadSymbol(handle, "crane_pmix_runtime_prepare_task", &api.prepare_task,
-                 path_str) &&
-      LoadSymbol(handle, "crane_pmix_runtime_receive_peers", &api.receive_peers,
-                 path_str) &&
-      LoadSymbol(handle, "crane_pmix_runtime_failed", &api.failed, path_str);
-
-  if (!symbols_ok) {
+  if (!LoadSymbol(handle, "crane_pmix_plugin_abi_version", &abi_version_fn,
+                  path_str)) {
     ::dlclose(handle);
     return std::nullopt;
   }
@@ -190,6 +178,25 @@ std::optional<PmixPluginApi> LoadPmixPlugin() {
   if (abi_version != kCranePmixPluginAbiVersion) {
     CRANE_ERROR("PMIx plugin '{}' ABI mismatch: got {}, expected {}", path_str,
                 abi_version, kCranePmixPluginAbiVersion);
+    ::dlclose(handle);
+    return std::nullopt;
+  }
+
+  PmixPluginApi api;
+  const bool symbols_ok =
+      LoadSymbol(handle, "crane_pmix_runtime_create", &api.create, path_str) &&
+      LoadSymbol(handle, "crane_pmix_runtime_destroy", &api.destroy,
+                 path_str) &&
+      LoadSymbol(handle, "crane_pmix_runtime_init", &api.init, path_str) &&
+      LoadSymbol(handle, "crane_pmix_runtime_prepare_task", &api.prepare_task,
+                 path_str) &&
+      LoadSymbol(handle, "crane_pmix_runtime_receive_peers", &api.receive_peers,
+                 path_str) &&
+      LoadSymbol(handle, "crane_pmix_runtime_begin_termination",
+                 &api.begin_termination, path_str) &&
+      LoadSymbol(handle, "crane_pmix_runtime_failed", &api.failed, path_str);
+
+  if (!symbols_ok) {
     ::dlclose(handle);
     return std::nullopt;
   }
@@ -295,6 +302,7 @@ class PmixPluginRuntime final : public Runtime {
         .log_cb = &ForwardPluginLog,
         .log_user_data = nullptr,
         .log_level = log_level,
+        .endpoint_wait_timeout_sec = config.EndpointWaitTimeoutSec,
     };
 
     return api_.init(handle_, &config_c, step_bytes.data(),
@@ -319,6 +327,10 @@ class PmixPluginRuntime final : public Runtime {
     return api_.receive_peers(handle_,
                               peers_c.empty() ? nullptr : peers_c.data(),
                               peers_c.size()) != 0;
+  }
+
+  void BeginTermination() override {
+    if (api_.begin_termination) api_.begin_termination(handle_);
   }
 
   void TaskExited(uint32_t) override {}

@@ -48,6 +48,7 @@ struct Config {
   std::unordered_map<CranedId, std::string> CranedIdToNodeHostname;
   std::unordered_map<CranedId, std::string> CranedIdToNodeAddr;
   bool EnableSlurmCompatibleEnv{kDefaultEnableSlurmCompatibleEnv};
+  uint32_t EndpointWaitTimeoutSec{0};
   std::function<void()> OnPmiFailure;
 };
 

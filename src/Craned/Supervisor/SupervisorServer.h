@@ -35,10 +35,6 @@ using crane::grpc::supervisor::Supervisor;
 class SupervisorServiceImpl : public Supervisor::Service {
  public:
   SupervisorServiceImpl() = default;
-  grpc::Status ExecuteStep(
-      grpc::ServerContext* context,
-      const crane::grpc::supervisor::StepExecutionRequest* request,
-      crane::grpc::supervisor::StepExecutionReply* response) override;
 
   grpc::Status QueryEnvMap(
       grpc::ServerContext* context,

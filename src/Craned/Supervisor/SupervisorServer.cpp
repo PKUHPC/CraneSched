@@ -23,17 +23,6 @@
 
 namespace Craned::Supervisor {
 
-grpc::Status SupervisorServiceImpl::ExecuteStep(
-    grpc::ServerContext* context,
-    const crane::grpc::supervisor::StepExecutionRequest* request,
-    crane::grpc::supervisor::StepExecutionReply* response) {
-  CRANE_ASSERT(g_config.StepSpec.step_type() != crane::grpc::StepType::DAEMON);
-  g_task_mgr->ExecuteStepAsync();
-  response->set_code(CraneErrCode::SUCCESS);
-
-  return Status::OK;
-}
-
 grpc::Status SupervisorServiceImpl::QueryEnvMap(
     grpc::ServerContext* context,
     const crane::grpc::supervisor::QueryStepEnvRequest* request,

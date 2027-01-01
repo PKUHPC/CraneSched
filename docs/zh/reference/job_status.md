@@ -11,8 +11,8 @@ CraneSched 作业包含以下状态：
 | **ExceedTimeLimit** | 作业因超出申请的时间限制而被终止。 |
 | **Cancelled** | 作业已被用户或管理员取消。 |
 | **OutOfMemory** | 作业负载遇到 OOM。子进程被 OOM killer 终止后，批处理 shell 仍可能以退出码 0 结束。 |
-| **Configuring** | 作业资源正在配置中（例如运行 prolog 脚本）。 |
-| **Starting** | 作业资源已配置完成，准备就绪。 |
+| **Configuring** | 作业资源正在配置中（例如运行 prolog 脚本或启动容器）。 |
+| **Starting** | 历史兼容状态，保留用于旧归档记录；现行作业步直接从 `Configuring` 进入 `Running`。 |
 | **Completing** | 作业正在结束过程中（例如运行 epilog 脚本）。 |
 
 作业状态与退出码分别记录。OOM 检测保留主进程的实际退出码，包括 0，不会伪造退出码 137。

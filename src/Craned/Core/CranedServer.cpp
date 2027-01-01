@@ -74,45 +74,44 @@ grpc::Status CranedServiceImpl::UpdateTraceConfig(
   return Status::OK;
 }
 
-grpc::Status CranedServiceImpl::ExecuteSteps(
+grpc::Status CranedServiceImpl::AllocateStep(
     grpc::ServerContext *context,
-    const crane::grpc::ExecuteStepsRequest *request,
-    crane::grpc::ExecuteStepsReply *response) {
+    const crane::grpc::AllocateStepRequest *request,
+    crane::grpc::AllocateStepReply *response) {
   if (!g_server->ReadyFor(RequestSource::CTLD)) {
     CRANE_ERROR("CranedServer is not ready.");
     return Status{grpc::StatusCode::UNAVAILABLE, "CranedServer is not ready"};
   }
 
-  std::unordered_map<job_id_t, std::unordered_set<step_id_t>> job_steps_map;
-  for (const auto &[job_id, steps] : request->job_step_ids_map()) {
-    job_steps_map[job_id].insert(steps.steps().begin(), steps.steps().end());
-  }
-
-  // Mark RPC receive for latency measurement
+  std::unordered_map<job_id_t, std::string> traceparents;
   for (const auto &[job_id, tp] : request->job_traceparents()) {
     CRANE_TRACE_SCOPE_FROM_REMOTE(recv_span, "step/rpc_receive", tp);
     recv_span.SetAttribute("job_id", job_id);
-  }
-
-  // Build traceparent map for downstream tracing
-  std::unordered_map<job_id_t, std::string> traceparents;
-  for (const auto &[job_id, tp] : request->job_traceparents()) {
     traceparents[job_id] = tp;
   }
 
-  CRANE_INFO("Receive ExecuteSteps for steps [{}]",
-             util::JobStepsToString(job_steps_map));
-  g_job_mgr->ExecuteStepAsync(std::move(job_steps_map),
-                              std::move(traceparents));
-
+  g_job_mgr->AllocateStep(request->steps() | std::ranges::to<std::vector>(),
+                          std::move(traceparents), response);
+  if (!response->step_failures().empty()) {
+    std::unordered_map<job_id_t, std::unordered_set<step_id_t>> failed_steps;
+    for (const auto &failure : response->step_failures()) {
+      failed_steps[failure.job_id()].insert(failure.step_id());
+    }
+    CRANE_ERROR("Failed to allocate steps [{}].",
+                util::JobStepsToString(failed_steps));
+  }
   return Status::OK;
 }
 
-grpc::Status CranedServiceImpl::TerminateSteps(
+grpc::Status CranedServiceImpl::TerminateStep(
     grpc::ServerContext *context,
-    const crane::grpc::TerminateStepsRequest *request,
-    crane::grpc::TerminateStepsReply *response) {
-  if (!g_server->ReadyFor(RequestSource::CTLD)) {
+    const crane::grpc::TerminateStepRequest *request,
+    crane::grpc::TerminateStepReply *response) {
+  const bool is_local_supervisor =
+      context != nullptr && context->peer().starts_with("unix:");
+  const RequestSource source =
+      is_local_supervisor ? RequestSource::SUPERVISOR : RequestSource::CTLD;
+  if (!g_server->ReadyFor(source)) {
     CRANE_ERROR("CranedServer is not ready.");
     response->set_reason("CranedServer is not ready");
     return Status{grpc::StatusCode::UNAVAILABLE, "CranedServer is not ready"};
@@ -122,13 +121,10 @@ grpc::Status CranedServiceImpl::TerminateSteps(
   for (const auto &[job_id, steps] : request->job_step_ids_map()) {
     job_steps_map[job_id].insert(steps.steps().begin(), steps.steps().end());
   }
-  CRANE_TRACE("Receive TerminateSteps for steps [{}]",
+  CRANE_TRACE("Receive TerminateStep for steps [{}]",
               util::JobStepsToString(job_steps_map));
-  auto terminate_source = request->terminate_source();
-
-  for (const auto [job_id, steps] : job_steps_map)
-    for (const auto step_id : steps)
-      g_job_mgr->TerminateStepAsync(job_id, step_id, terminate_source);
+  g_job_mgr->TerminateStep(std::move(job_steps_map),
+                           request->terminate_source(), /*silent=*/false);
   response->set_ok(true);
 
   return Status::OK;
@@ -311,46 +307,6 @@ grpc::Status CranedServiceImpl::AllocJobs(
         job_count, first_job_id, last_job_id, deadline_remaining_ms,
         vector_build_ms, job_mgr_ms, total_ms);
   }
-
-  return Status::OK;
-}
-
-grpc::Status CranedServiceImpl::AllocSteps(
-    grpc::ServerContext *context, const crane::grpc::AllocStepsRequest *request,
-    crane::grpc::AllocStepsReply *response) {
-  if (!g_server->ReadyFor(RequestSource::CTLD)) {
-    CRANE_ERROR("CranedServer is not ready.");
-    return Status{grpc::StatusCode::UNAVAILABLE, "CranedServer is not ready"};
-  }
-
-  g_job_mgr->AllocSteps(request->steps() | std::ranges::to<std::vector>(),
-                        response);
-  if (!response->failed_job_step_ids_map().empty()) {
-    std::unordered_map<job_id_t, std::unordered_set<step_id_t>> failed_steps;
-    for (const auto &[job_id, steps] : response->failed_job_step_ids_map()) {
-      failed_steps[job_id].insert(steps.steps().begin(), steps.steps().end());
-    }
-    CRANE_ERROR("Failed to alloc steps [{}].",
-                util::JobStepsToString(failed_steps));
-  }
-  return Status::OK;
-}
-
-grpc::Status CranedServiceImpl::FreeSteps(
-    grpc::ServerContext *context, const crane::grpc::FreeStepsRequest *request,
-    crane::grpc::FreeStepsReply *response) {
-  if (!g_server->ReadyFor(RequestSource::CTLD)) {
-    CRANE_ERROR("CranedServer is not ready.");
-    return Status{grpc::StatusCode::UNAVAILABLE, "CranedServer is not ready"};
-  }
-
-  std::unordered_map<job_id_t, std::unordered_set<step_id_t>> job_steps_map;
-  for (const auto &[job_id, steps] : request->job_step_ids_map()) {
-    job_steps_map[job_id].insert(steps.steps().begin(), steps.steps().end());
-  }
-  CRANE_TRACE("Receive FreeSteps RPC for [{}]",
-              util::JobStepsToString(job_steps_map));
-  g_job_mgr->FreeSteps(std::move(job_steps_map));
 
   return Status::OK;
 }

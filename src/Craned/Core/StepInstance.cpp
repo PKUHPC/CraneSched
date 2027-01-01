@@ -35,7 +35,9 @@ StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d)
       supv_pid(0),
       step_to_d(step_to_d),
       requested_gids(step_to_d.gids().begin(), step_to_d.gids().end()),
-      status(StepStatus::Configuring) {}
+      status(StepStatus::Configuring),
+      supervisor_stub(std::make_shared<SupervisorStub>(step_to_d.job_id(),
+                                                       step_to_d.step_id())) {}
 
 StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d,
                            pid_t supv_pid, StepStatus status,
@@ -46,15 +48,18 @@ StepInstance::StepInstance(const crane::grpc::StepToD& step_to_d,
       step_to_d(step_to_d),
       requested_gids(step_to_d.gids().begin(), step_to_d.gids().end()),
       status(status),
-      supervisor_stub(supervisor_stub) {}
+      supervisor_stub(std::move(supervisor_stub)) {}
 
 void StepInstance::CleanUp(bool async) {
-  if (this->status != StepStatus::Completing &&
-      !IsFinishedStepStatus(this->status)) {
+  if (!IsDaemonStep()) return;
+
+  const StepStatus cur_status = this->status.load(std::memory_order_acquire);
+  if (cur_status != StepStatus::Completing &&
+      !IsFinishedStepStatus(cur_status)) {
     CRANE_WARN(
         "[Step #{}.{}] Cleaning up a step which is not in finished status, "
         "current status: {}.",
-        job_id, step_id, static_cast<int>(this->status));
+        job_id, step_id, static_cast<int>(cur_status));
   }
 
   auto* cgroup = crane_cgroup.release();
@@ -127,39 +132,20 @@ void StepInstance::CleanUp(bool async) {
 CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
   prepare_failure_kind = PrepareFailureKind::kNone;
   prepare_error_reason.clear();
-  // Validate the original request before filtering groups against node NSS.
-  if (step_to_d.has_pod_meta()) {
-    const auto& pod = step_to_d.pod_meta();
-    auto valid = util::os::ValidateContainerIdentity(
-        step_to_d.uid(), requested_gids, pod.userns(), pod.run_as_user(),
-        pod.run_as_group());
-    if (!valid) {
-      prepare_failure_kind = PrepareFailureKind::kInvalidContainerIdentity;
-      prepare_error_reason = valid.error();
-      CRANE_ERROR("[Step #{}.{}] Container identity validation failed: {}",
-                  job_id, step_id, prepare_error_reason);
+  if (resolved_gids.empty()) {
+    // Fallback for unit-test paths that invoke Prepare() directly without
+    // going through JobManager::AllocateStep().
+    auto resolved = util::os::ResolveGroups(step_to_d.uid(), requested_gids);
+    if (!resolved) {
+      prepare_failure_kind = PrepareFailureKind::kGroupResolutionFailed;
+      prepare_error_reason = resolved.error();
+      CRANE_ERROR("[Step #{}.{}] Group validation failed: {}", job_id, step_id,
+                  prepare_error_reason);
       return CraneErrCode::ERR_SYSTEM_ERR;
     }
+    resolved_gids = std::move(*resolved);
+    primary_gid = resolved_gids.front();
   }
-  auto resolved = util::os::ResolveGroups(step_to_d.uid(), requested_gids);
-  if (!resolved) {
-    prepare_failure_kind = PrepareFailureKind::kGroupResolutionFailed;
-    prepare_error_reason = resolved.error();
-    CRANE_ERROR("[Step #{}.{}] Group validation failed: {}", job_id, step_id,
-                prepare_error_reason);
-    return CraneErrCode::ERR_SYSTEM_ERR;
-  }
-  if (std::ranges::any_of(requested_gids, [&resolved](gid_t gid) {
-        return std::ranges::find(*resolved, gid) == resolved->end();
-      })) {
-    CRANE_WARN(
-        "[Step #{}.{}] Some requested supplementary groups were "
-        "removed because they are unavailable on this node.",
-        job_id, step_id);
-  }
-  resolved_gids = std::move(*resolved);
-  primary_gid = resolved_gids.front();
-  step_to_d.mutable_gids()->Assign(resolved_gids.begin(), resolved_gids.end());
 
   job_path_info = path_info;
   cg_str = CgroupManager::CgroupStrByStepId(path_info.cg_str, step_id,
@@ -190,6 +176,10 @@ CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
     dump("job", path_info.cg_str);
   }
 
+  if (!IsDaemonStep()) {
+    return CraneErrCode::SUCCESS;
+  }
+
   auto cg_expt =
       CgroupManager::AllocateAndGetCgroup(cg_str, step_to_d.res(), false);
   if (!cg_expt) {
@@ -198,12 +188,13 @@ CraneErrCode StepInstance::Prepare(const Common::CgroupPathInfo& path_info) {
   }
 
   this->crane_cgroup = std::move(cg_expt.value());
-  auto* cg = this->crane_cgroup.get();
   return CraneErrCode::SUCCESS;
 }
 
-CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
-                                           bool initially_suspended) {
+CraneErrCode StepInstance::SpawnSupervisor(
+    const EnvMap& job_env_map, bool initially_suspended,
+    const ForkAndWatchFn& fork_and_watch_fn,
+    const SignalWatchedFn& signal_watched_fn) {
   spawn_failure_kind = SpawnFailureKind::kNone;
   CRANE_TRACE_SCOPE_FROM_REMOTE(spawn_span, "step/supervisor_spawn",
                                 this->traceparent);
@@ -256,7 +247,17 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
   // in the child proc will block forever.
   // auto res_in_node = job->job_spec.cgroup_spec.res_in_node;
 
-  pid_t child_pid = fork();
+  pid_t child_pid = -1;
+  ChildExitWatcher::WatchHandle watch_handle;
+  if (fork_and_watch_fn) {
+    auto fork_res = fork_and_watch_fn([]() { return fork(); });
+    if (fork_res.has_value()) {
+      child_pid = fork_res->pid;
+      watch_handle = std::move(fork_res->watch_handle);
+    }
+  } else {
+    child_pid = fork();
+  }
 
   if (child_pid == -1) {
     CRANE_ERROR("[Step #{}.{}] fork() failed: {}", job_id, step_id,
@@ -274,6 +275,22 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
   if (child_pid > 0) {  // Parent proc
     CRANE_DEBUG("[Step #{}.{}] Subprocess was created, pid: {}", job_id,
                 step_id, child_pid);
+    this->SetSupvWatchHandle(watch_handle);
+    this->supv_pid.store(child_pid, std::memory_order_release);
+
+    auto kill_failed_spawn = [&]() {
+      auto handle = this->GetSupvWatchHandle();
+      if (signal_watched_fn && handle) {
+        signal_watched_fn(handle, SIGKILL, /*pg=*/true);
+      } else {
+        kill(-child_pid, SIGKILL);
+      }
+      if (IsDaemonStep() && crane_cgroup) {
+        crane_cgroup->KillAllProcesses(SIGKILL);
+      } else if (!IsDaemonStep()) {
+        CgroupManager::CleanupStepTree(this->job_path_info.cg_str, step_id);
+      }
+    };
 
     bool ok;
     CanStartMessage msg;
@@ -332,7 +349,12 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
     init_req.mutable_env()->clear();
     init_req.mutable_env()->insert(job_env_map.begin(), job_env_map.end());
 
-    std::string cgroup_path_str = this->crane_cgroup->CgroupPath().string();
+    std::string cgroup_path_str =
+        (IsDaemonStep() && this->crane_cgroup)
+            ? this->crane_cgroup->CgroupPath().string()
+            : (std::filesystem::path{Common::CgConstant::kSystemCgPathPrefix} /
+               Common::CgConstant::kRootCgNamePrefix / this->cg_str)
+                  .string();
     init_req.set_supv_cgroup_path(cgroup_path_str);
     init_req.set_job_cg_str(this->job_path_info.cg_str);
     init_req.set_cpuset_cg_str(this->job_path_info.cpuset_cg_str);
@@ -388,6 +410,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
     }
 
     if (g_config.JobLifecycleHook.PrologFlags & PrologFlagEnum::RunInJob ||
+        !g_config.JobLifecycleHook.Prologs.empty() ||
         !g_config.JobLifecycleHook.TaskPrologs.empty() ||
         !g_config.JobLifecycleHook.TaskEpilogs.empty()) {
       auto* job_lifecycle_hook_conf =
@@ -410,8 +433,14 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
         }
       }
 
-      job_lifecycle_hook_conf->set_prolog_timeout(
-          g_config.JobLifecycleHook.PrologTimeout);
+      if (!g_config.JobLifecycleHook.Prologs.empty() ||
+          !g_config.JobLifecycleHook.TaskPrologs.empty()) {
+        const uint32_t effective_prolog_timeout =
+            g_config.JobLifecycleHook.PrologEpilogTimeout > 0
+                ? g_config.JobLifecycleHook.PrologEpilogTimeout
+                : g_config.JobLifecycleHook.PrologTimeout;
+        job_lifecycle_hook_conf->set_prolog_timeout(effective_prolog_timeout);
+      }
       job_lifecycle_hook_conf->set_epilog_timeout(
           g_config.JobLifecycleHook.EpilogTimeout);
       job_lifecycle_hook_conf->set_prolog_epilog_timeout(
@@ -451,7 +480,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
       if (!cni_annos.has_value()) {
         CRANE_ERROR("[Step #{}.{}] {}", job_id, step_id, cni_annos.error());
         spawn_failure_kind = SpawnFailureKind::kInvalidCniGres;
-        crane_cgroup->KillAllProcesses(SIGKILL);
+        kill_failed_spawn();
         close(craned_supervisor_fd);
         close(supervisor_craned_fd);
         return CraneErrCode::ERR_INVALID_PARAM;
@@ -500,7 +529,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
       init_span.SetStatus(crane::StatusCode::kError, "init_send_failed");
       spawn_span.SetStatus(crane::StatusCode::kError, "init_send_failed");
 
-      crane_cgroup->KillAllProcesses(SIGKILL);
+      kill_failed_spawn();
 
       close(craned_supervisor_fd);
       close(supervisor_craned_fd);
@@ -531,7 +560,7 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
       spawn_failure_kind = SpawnFailureKind::kSupervisorNotReady;
       ready_span.SetStatus(crane::StatusCode::kError, "supervisor_not_ready");
       spawn_span.SetStatus(crane::StatusCode::kError, "supervisor_not_ready");
-      crane_cgroup->KillAllProcesses(SIGKILL);
+      kill_failed_spawn();
 
       close(craned_supervisor_fd);
       close(supervisor_craned_fd);
@@ -541,23 +570,22 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
     close(craned_supervisor_fd);
     close(supervisor_craned_fd);
 
-    // Migrate supervisor into the job's cgroup after it has finished
-    // initialization. This avoids throttling supervisor startup by the
-    // job's CPU quota.
-    if (!this->crane_cgroup->MigrateProcIn(child_pid)) {
-      CRANE_ERROR(
-          "[Step #{}.{}] Failed to migrate supervisor pid {} into cgroup.",
-          job_id, step_id, child_pid);
-    }
-    if (!CgroupManager::MigrateToCpuset(child_pid,
-                                        this->job_path_info.cpuset_cg_str)) {
-      CRANE_WARN("[Step #{}.{}] Failed to migrate supervisor to cpuset.",
-                 job_id, step_id);
+    // Daemon supervisors still rely on craned to migrate them after
+    // SupervisorReady; non-daemon supervisors self-migrate before sending
+    // SupervisorReady.
+    if (IsDaemonStep() && this->crane_cgroup) {
+      if (!this->crane_cgroup->MigrateProcIn(child_pid)) {
+        CRANE_ERROR(
+            "[Step #{}.{}] Failed to migrate supervisor pid {} into cgroup.",
+            job_id, step_id, child_pid);
+      }
+      if (!CgroupManager::MigrateToCpuset(child_pid,
+                                          this->job_path_info.cpuset_cg_str)) {
+        CRANE_WARN("[Step #{}.{}] Failed to migrate supervisor to cpuset.",
+                   job_id, step_id);
+      }
     }
 
-    this->supervisor_stub = std::make_shared<SupervisorStub>(job_id, step_id);
-
-    this->supv_pid = child_pid;
     return CraneErrCode::SUCCESS;
   } else {  // Child proc, NOLINT(readability-else-after-return)
     // Disable SIGABRT backtrace from child processes.
@@ -617,17 +645,20 @@ CraneErrCode StepInstance::SpawnSupervisor(const EnvMap& job_env_map,
 }
 
 void StepInstance::GotNewStatus(const StepStatus& new_status) {
+  const StepStatus cur_status = status.load(std::memory_order_acquire);
   if (IsFinishedStepStatus(new_status)) {
-    if (status != StepStatus::Running && status != StepStatus::Completing &&
-        status != StepStatus::Starting && status != StepStatus::Configuring) {
+    if (cur_status != StepStatus::Running &&
+        cur_status != StepStatus::Completing &&
+        cur_status != StepStatus::Starting &&
+        cur_status != StepStatus::Configuring) {
       CRANE_WARN(
           "[Step {}.{}] Step status is not "
           "Running/Completing/Starting/Configuring when receiving new finished "
           "status {}, current status: {}.",
-          job_id, step_id, new_status, this->status);
+          job_id, step_id, new_status, cur_status);
     }
 
-    status = new_status;
+    status.store(new_status, std::memory_order_release);
     return;
   }
 
@@ -641,48 +672,29 @@ void StepInstance::GotNewStatus(const StepStatus& new_status) {
   }
 
   case StepStatus::Running: {
-    if (this->IsDaemonStep()) {
-      if (status != StepStatus::Configuring)
-        CRANE_WARN(
-            "[Step {}.{}] Daemon step status is not 'Configuring' when "
-            "receiving new status 'Running', current status: {}.",
-            job_id, step_id, this->status);
-    } else {
-      if (status != StepStatus::Starting)
-        CRANE_WARN(
-            "[Step {}.{}] Step status is not 'Starting' when receiving new "
-            "status 'Running', current status: {}.",
-            job_id, step_id, this->status);
-    }
+    if (cur_status != StepStatus::Configuring)
+      CRANE_WARN(
+          "[Step {}.{}] Step status is not 'Configuring' when "
+          "receiving new status 'Running', current status: {}.",
+          job_id, step_id, cur_status);
     break;
   }
   case StepStatus::Starting: {
-    if (this->IsDaemonStep()) {
-      CRANE_WARN(
-          "[Step {}.{}] Daemon step got invalid status 'Starting' current "
-          "status: {}.",
-          job_id, step_id, this->status);
-    } else {
-      if (status != StepStatus::Configuring)
-        CRANE_WARN(
-            "[Step {}.{}] Step status is not 'Configuring' when "
-            "receiving new status 'Starting', current status: {}.",
-            job_id, step_id, this->status);
-    }
-    break;
+    CRANE_WARN(
+        "[Step {}.{}] Step got unexpected legacy status 'Starting', current "
+        "status: {}.",
+        job_id, step_id, cur_status);
+    return;
   }
 
   case StepStatus::Completing: {
-    // Starting -> Completing is used when a termination request reaches the
-    // supervisor before ExecuteStep gets a chance to launch tasks.
-    // Configuring -> Completing is used when a daemon step fails or is shut
-    // down during initialization.
-    if (status != StepStatus::Running && status != StepStatus::Starting &&
-        !(IsDaemonStep() && status == StepStatus::Configuring))
+    if (cur_status != StepStatus::Running &&
+        cur_status != StepStatus::Configuring &&
+        cur_status != StepStatus::Completing)
       CRANE_WARN(
-          "[Step {}.{}] Step status is not 'Running/Starting' when receiving "
-          "new status 'Completing', current status: {}.",
-          job_id, step_id, this->status);
+          "[Step {}.{}] Step status is not 'Running/Configuring' when "
+          "receiving new status 'Completing', current status: {}.",
+          job_id, step_id, cur_status);
     break;
   }
   default: {
@@ -690,73 +702,7 @@ void StepInstance::GotNewStatus(const StepStatus& new_status) {
   }
   }
 
-  status = new_status;
-}
-
-void StepInstance::ExecuteStepAsync() {
-  this->GotNewStatus(StepStatus::Running);
-
-  g_thread_pool->detach_task([job_id = job_id, step_id = step_id,
-                              stub = supervisor_stub] {
-    auto result = stub->ExecuteStepWithStatus();
-    if (result.Ok()) return;
-
-    if (result.grpc_status == grpc::StatusCode::DEADLINE_EXCEEDED) {
-      CRANE_WARN(
-          "[Step #{}.{}] Supervisor ExecuteStep ack deadline exceeded; "
-          "checking supervisor status before marking RPC failure.",
-          job_id, step_id);
-
-      for (int attempt = 1; attempt <= kCranedRpcTimeoutSeconds; ++attempt) {
-        std::this_thread::sleep_for(1s);
-        auto status = stub->CheckStatus();
-        if (status.has_value()) {
-          auto step_status = status->status;
-          if (step_status == StepStatus::Running ||
-              step_status == StepStatus::Completing ||
-              IsFinishedStepStatus(step_status)) {
-            CRANE_WARN(
-                "[Step #{}.{}] ExecuteStep ack deadline treated as accepted; "
-                "supervisor status is {}.",
-                job_id, step_id, step_status);
-            return;
-          }
-          CRANE_WARN(
-              "[Step #{}.{}] ExecuteStep ack still unknown after attempt "
-              "{}/{}; "
-              "supervisor status is {}.",
-              job_id, step_id, attempt, kCranedRpcTimeoutSeconds, step_status);
-        } else {
-          CRANE_WARN(
-              "[Step #{}.{}] ExecuteStep ack still unknown after attempt "
-              "{}/{}; "
-              "supervisor status query failed.",
-              job_id, step_id, attempt, kCranedRpcTimeoutSeconds);
-        }
-      }
-
-      CRANE_ERROR(
-          "[Step #{}.{}] ExecuteStep ack was not confirmed within {}s grace, "
-          "marking step failed.",
-          job_id, step_id, kCranedRpcTimeoutSeconds);
-    } else {
-      CRANE_ERROR(
-          "[Step #{}.{}] Supervisor failed to accept ExecuteStep, code:{}, "
-          "grpc_status:{}, error:{}.",
-          job_id, step_id, static_cast<int>(result.code),
-          static_cast<int>(result.grpc_status), result.error_message);
-    }
-
-    if (result.code != CraneErrCode::SUCCESS ||
-        result.grpc_status != grpc::StatusCode::OK) {
-      g_job_mgr->SendCompletingAndTerminal_(
-          job_id, step_id, StepStatus::Failed, ExitCode::EC_RPC_ERR,
-          "Supervisor not responding when execute step");
-      // Ctld will send ShutdownSupervisor after status change from
-      // daemon supervisor, for common step, will shut down itself when all
-      // steps finished locally.
-    }
-  });
+  status.store(new_status, std::memory_order_release);
 }
 
 }  // namespace Craned

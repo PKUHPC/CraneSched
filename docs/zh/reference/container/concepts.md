@@ -151,10 +151,8 @@ stateDiagram-v2
 
     [*] --> Pending: 提交
     Pending --> Configuring: 调度完成
-    Configuring --> Starting: Pod 启动
-    Configuring --> FailedStartup: Pod 启动失败
-    Starting --> Running: 启动容器
-    Starting --> FailedStartup: 容器启动失败
+    Configuring --> Running: Pod 与容器启动
+    Configuring --> FailedStartup: Pod / 容器启动失败
     Running --> Completing: 作业步结束
     Completing --> Completed: Pod 清理
     Running --> FailedRuntime: 执行失败
@@ -170,11 +168,10 @@ stateDiagram-v2
 **生命周期各阶段说明：**
 
 1. **Pending**：作业进入队列等待调度。
-2. **Configuring**：调度完成，节点侧正在创建 Pod 并进行必要配置（网络、挂载、命名空间等）。
-3. **Starting**：Pod 已创建，容器运行时正在拉取镜像并启动容器；镜像拉取可能需要一定时间。
-4. **Running**：资源分配完成，容器启动并开始执行，Primary Step 开始运行。
-5. **Completing**：所有作业步执行完毕，等待 Pod 清理。
-6. **Completed / Failed / Cancelled / ExceedTimeLimit**：作业终态。
+2. **Configuring**：调度完成，节点侧正在创建 Pod、拉取镜像并启动容器（网络、挂载、命名空间等）。
+3. **Running**：资源分配完成，容器启动并开始执行，Primary Step 开始运行。
+4. **Completing**：所有作业步执行完毕，等待 Pod 清理。
+5. **Completed / Failed / Cancelled / ExceedTimeLimit**：作业终态。
 
 ---
 

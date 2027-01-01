@@ -288,16 +288,24 @@ void StepInCtld::NodeConfigured(const CranedId& node) {
 }
 
 void StepInCtld::NodeConfiguredWithCleanupIntent(const CranedId& node) {
-  this->m_configuring_nodes_.erase(node);
-  this->m_runtime_attr_.mutable_configuring_nodes()->Assign(
-      m_configuring_nodes_.begin(), m_configuring_nodes_.end());
+  if (this->m_configuring_nodes_.erase(node) > 0) {
+    this->m_runtime_attr_.mutable_configuring_nodes()->Assign(
+        m_configuring_nodes_.begin(), m_configuring_nodes_.end());
+  }
   this->StepOnNodeCompleting(node);
 }
 
 bool StepInCtld::NodeConfiguredWithTerminal(
     const CranedId& node, const google::protobuf::Timestamp& timestamp,
     bool is_synthetic) {
-  this->NodeConfiguredWithCleanupIntent(node);
+  if (this->m_configuring_nodes_.erase(node) > 0) {
+    this->m_runtime_attr_.mutable_configuring_nodes()->Assign(
+        m_configuring_nodes_.begin(), m_configuring_nodes_.end());
+  }
+  if (this->m_completing_nodes_.erase(node) > 0) {
+    this->m_runtime_attr_.mutable_completing_nodes()->Assign(
+        m_completing_nodes_.begin(), m_completing_nodes_.end());
+  }
   return this->StepOnNodeFinish(node, timestamp, is_synthetic);
 }
 
@@ -308,6 +316,14 @@ void StepInCtld::SetRunningNodes(const std::unordered_set<CranedId>& nodes) {
 }
 
 bool StepInCtld::StepOnNodeFinish(const CranedId& node) {
+  if (this->m_configuring_nodes_.erase(node) > 0) {
+    this->m_runtime_attr_.mutable_configuring_nodes()->Assign(
+        m_configuring_nodes_.begin(), m_configuring_nodes_.end());
+  }
+  if (this->m_completing_nodes_.erase(node) > 0) {
+    this->m_runtime_attr_.mutable_completing_nodes()->Assign(
+        m_completing_nodes_.begin(), m_completing_nodes_.end());
+  }
   const bool removed = this->m_running_nodes_.erase(node) > 0;
   if (removed) {
     this->m_runtime_attr_.mutable_running_nodes()->Assign(
@@ -340,15 +356,25 @@ bool StepInCtld::StepOnNodeFinish(const CranedId& node,
 }
 
 void StepInCtld::StepOnNodeCompleting(const CranedId& node) {
-  this->m_completing_nodes_.insert(node);
-  this->m_runtime_attr_.mutable_completing_nodes()->Assign(
-      m_completing_nodes_.begin(), m_completing_nodes_.end());
+  if (this->m_configuring_nodes_.erase(node) > 0) {
+    this->m_runtime_attr_.mutable_configuring_nodes()->Assign(
+        m_configuring_nodes_.begin(), m_configuring_nodes_.end());
+  }
+  if (!this->m_running_nodes_.contains(node)) return;
+  if (this->m_completing_nodes_.insert(node).second) {
+    this->m_runtime_attr_.mutable_completing_nodes()->Assign(
+        m_completing_nodes_.begin(), m_completing_nodes_.end());
+  }
+}
+
+void StepInCtld::ClearCompletingNodes() {
+  this->m_completing_nodes_.clear();
+  this->m_runtime_attr_.clear_completing_nodes();
 }
 
 bool StepInCtld::AllNodesCompleting() const {
-  return !m_completing_nodes_.empty() &&
-         m_completing_nodes_.size() == m_execute_nodes_.size() &&
-         m_completing_nodes_ == m_execute_nodes_;
+  return m_configuring_nodes_.empty() && !m_running_nodes_.empty() &&
+         m_completing_nodes_.size() == m_running_nodes_.size();
 }
 
 void StepInCtld::SetSubmitTime(absl::Time submit_time) {
@@ -498,6 +524,9 @@ void StepInCtld::RecoverFromDb(
           ? absl::FromUnixSeconds(step_to_ctld.deadline_time().seconds())
           : absl::FromUnixSeconds(kJobMaxTimeStampSec);
 
+  m_step_to_ctld_ = step_to_ctld;
+  m_runtime_attr_ = runtime_attr;
+
   SetStepDbId(runtime_attr.step_db_id());
   SetStepId(runtime_attr.step_id());
   SetStepType(runtime_attr.step_type());
@@ -513,8 +542,15 @@ void StepInCtld::RecoverFromDb(
                        runtime_attr.configuring_nodes().end()});
   SetRunningNodes({runtime_attr.running_nodes().begin(),
                    runtime_attr.running_nodes().end()});
-  m_completing_nodes_ = {runtime_attr.completing_nodes().begin(),
-                         runtime_attr.completing_nodes().end()};
+  m_completing_nodes_.clear();
+  for (const auto& node : runtime_attr.completing_nodes()) {
+    if (m_running_nodes_.contains(node) &&
+        !m_configuring_nodes_.contains(node)) {
+      m_completing_nodes_.insert(node);
+    }
+  }
+  m_runtime_attr_.mutable_completing_nodes()->Assign(
+      m_completing_nodes_.begin(), m_completing_nodes_.end());
 
   SetSubmitTime(absl::FromUnixSeconds(runtime_attr.submit_time().seconds()));
   SetStartTime(absl::FromUnixSeconds(runtime_attr.start_time().seconds()));
@@ -525,9 +561,6 @@ void StepInCtld::RecoverFromDb(
   SetStatus(runtime_attr.status());
   SetExitCode(runtime_attr.exit_code());
   SetHeld(runtime_attr.held());
-
-  m_step_to_ctld_ = step_to_ctld;
-  m_runtime_attr_ = runtime_attr;
 }
 
 void StepInCtld::SetFieldsOfStepInfo(
@@ -804,6 +837,17 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
   DaemonCleanupReason cleanup_reason{DaemonCleanupReason::None};
   bool allow_release_on_terminal{false};
   bool cleanup_requested_while_configuring{false};
+  const bool cleanup_already_requested =
+      (this->Status() == crane::grpc::JobStatus::Completing ||
+       this->TerminateSource().has_value());
+
+  auto advance_job_to_completing = [&]() {
+    if (!IsFinishedStepStatus(job->Status()) &&
+        job->Status() != crane::grpc::JobStatus::Completing) {
+      job->SetStatus(crane::grpc::JobStatus::Completing);
+      context->rn_job_raw_ptrs.insert(job);
+    }
+  };
 
   CRANE_TRACE("[Step #{}.{}] current status {}, got new status {} from {}",
               job_id, this->StepId(), this->Status(), new_status, craned_id);
@@ -812,21 +856,18 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
   case crane::grpc::JobStatus::Configuring:
     cleanup_requested_while_configuring =
         new_status == crane::grpc::JobStatus::Completing;
-    // Configuring -> Running / Completing / terminal
-    if (craned_id == kCtldPrologInternalNodeIndex) [[unlikely]] {
-      // CraneCtld Prolog completion event.
-      this->SetCtldPrologPending(false);
-    }
 
     switch (new_status) {
     case crane::grpc::JobStatus::Running:
-      if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
+      if (is_ctld_prolog_event) [[unlikely]] {
+        this->SetCtldPrologPending(false);
+      } else {
         this->NodeConfigured(craned_id);
       }
       break;
 
     case crane::grpc::JobStatus::Completing:
-      if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
+      if (!is_ctld_prolog_event) [[likely]] {
         this->NodeConfiguredWithCleanupIntent(craned_id);
         context->rn_step_raw_ptrs.insert(this);
       }
@@ -837,7 +878,9 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       this->SetPendingFinalResultIfUnset(new_status, exit_code);
       [[fallthrough]];
     case crane::grpc::JobStatus::Completed:
-      if (craned_id != kCtldPrologInternalNodeIndex) [[likely]] {
+      if (is_ctld_prolog_event) [[unlikely]] {
+        this->SetCtldPrologPending(false);
+      } else {
         this->NodeConfiguredWithTerminal(craned_id, timestamp, is_synthetic);
         context->rn_step_raw_ptrs.insert(this);
       }
@@ -850,8 +893,14 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       return std::nullopt;
     }
 
-    if (this->AllNodesConfigured() && this->PrologComplete()) {
-      if (this->PendingFinalStatus()) {
+    if (this->AllNodesFinished() &&
+        (cleanup_already_requested || this->PrologComplete())) {
+      allow_release_on_terminal = true;
+      action = DaemonStepAction::ReleaseAndReturnFinalStatus;
+    } else if (this->AllNodesConfigured() && this->PrologComplete()) {
+      if (cleanup_already_requested) {
+        // Cleanup was already triggered; wait for remaining nodes to finish.
+      } else if (this->PendingFinalStatus()) {
         action = DaemonStepAction::StartCleanup;
         cleanup_reason = DaemonCleanupReason::ConfiguringFinished;
       } else if (cleanup_requested_while_configuring ||
@@ -878,36 +927,17 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
         this->SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
         this->SetPendingFinalExitCode(0U);
 
-        // After all daemon steps running, create the primary step from the
-        // submitted job.
+        // Defer PrimaryStep construction and AppendSteps until after the
+        // status-change batch loop so same-batch teardown cannot leave a
+        // zombie PrimaryStep or moved InteractiveMeta callbacks.
         context->rn_step_raw_ptrs.insert(this);
-        std::unique_ptr primary_step = std::make_unique<CommonStepInCtld>();
-        primary_step->InitPrimaryStepFromJob(*job);
-        primary_step->SetStepId(kPrimaryStepId);
-
-        if (primary_step->type == crane::grpc::Interactive) {
-          const auto& meta = primary_step->ia_meta.value();
-          auto arg = StepInteractiveMeta::StepResAllocArgs{
-              .job_id = primary_step->job_id,
-              .step_id = primary_step->StepId(),
-              .res_allocate_expt{
-                  StepInteractiveMeta::StepResAllocArgs::ResAllocInfo{
-                      .allocated_craned_regex = job->allocated_craneds_regex,
-                      .allocated_craned_ids = job->CranedIds(),
-                      .craned_task_map = primary_step->craned_task_map,
-                      .ntasks_total = static_cast<uint32_t>(
-                          primary_step->task_res_map.size())}}};
-          meta.cb_step_res_allocated(arg);
+        if (job->PrimaryStep() == nullptr &&
+            !IsFinishedStepStatus(job->PrimaryStepStatus())) {
+          context->jobs_needing_primary_step.push_back(job->JobId());
+        } else if (job->PrimaryStep() == nullptr &&
+                   job->AllNonDaemonStepsFinished()) {
+          this->RequestCleanupFromPrimaryFinish(context);
         }
-
-        job->SetPrimaryStep(std::move(primary_step));
-        for (const auto& node_id : job->PrimaryStep()->ExecutionNodes()) {
-          context->craned_step_alloc_map[node_id].emplace_back(
-              job->PrimaryStep()->GetStepToD(node_id));
-        }
-
-        // Defer DB persistence to batch after the main loop
-        context->pending_append_steps_jobs.push_back(job);
       }
     }
 
@@ -915,60 +945,63 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
   case crane::grpc::JobStatus::Running:
   case crane::grpc::JobStatus::Completing:
-    if (new_status == crane::grpc::JobStatus::Completing) {
-      // First report: processes dead, supervisor exiting.
-      // Track completing nodes and trigger daemon cleanup only after every
-      // daemon node has reached Completing.
-      this->StepOnNodeCompleting(craned_id);
-      context->rn_step_raw_ptrs.insert(this);
-      const bool cleanup_already_requested =
-          this->Status() == crane::grpc::JobStatus::Completing;
-      if (!cleanup_already_requested && this->AllNodesCompleting()) {
-        action = DaemonStepAction::StartCleanup;
-        cleanup_reason = DaemonCleanupReason::AllDaemonNodesCompleting;
+    if (is_ctld_prolog_event) [[unlikely]] {
+      if (IsFinishedStepStatus(new_status) &&
+          new_status != crane::grpc::JobStatus::Completed) {
+        this->SetPendingFinalResultIfUnset(new_status, exit_code);
       }
-      break;
-    }
-
-    if (!IsFinishedStepStatus(new_status)) {
-      CRANE_WARN("Node {} reported step status {} which is not a valid status.",
-                 craned_id, util::StepStatusToString(new_status));
-      return std::nullopt;
-    }
-    // Terminal report: cleanup done on this node.
-    if (new_status != crane::grpc::JobStatus::Completed) {
-      this->SetPendingFinalResultIfUnset(new_status, exit_code);
-    }
-
-    if (this->Status() == crane::grpc::JobStatus::Running) {
+      if (new_status == crane::grpc::JobStatus::Running ||
+          IsFinishedStepStatus(new_status)) {
+        this->SetCtldPrologPending(false);
+      }
+    } else if (new_status == crane::grpc::JobStatus::Completing) {
       this->StepOnNodeCompleting(craned_id);
-      this->StepOnNodeFinish(craned_id, timestamp, is_synthetic);
       context->rn_step_raw_ptrs.insert(this);
       if (this->AllNodesCompleting()) {
-        action = DaemonStepAction::StartCleanup;
-        cleanup_reason = DaemonCleanupReason::AllDaemonNodesCompleting;
-      } else {
-        CRANE_WARN(
-            "[Step #{}.{}] got daemon terminal {} from {} before cleanup "
-            "intent, waiting for {} more nodes to reach Completing.",
-            job_id, this->StepId(), new_status, craned_id,
-            this->ExecutionNodes().size() - m_completing_nodes_.size());
+        if (this->Status() != crane::grpc::JobStatus::Completing) {
+          this->SetStatus(crane::grpc::JobStatus::Completing);
+          advance_job_to_completing();
+        }
+        if (!cleanup_already_requested) {
+          action = DaemonStepAction::StartCleanup;
+          cleanup_reason = DaemonCleanupReason::AllDaemonNodesCompleting;
+        }
       }
     } else {
-      // Terminal report while Completing: cleanup done on this node.
+      if (!IsFinishedStepStatus(new_status)) {
+        CRANE_WARN(
+            "Node {} reported step status {} which is not a valid status.",
+            craned_id, util::StepStatusToString(new_status));
+        return std::nullopt;
+      }
+      if (new_status != crane::grpc::JobStatus::Completed) {
+        this->SetPendingFinalResultIfUnset(new_status, exit_code);
+      }
       const bool changed =
           this->StepOnNodeFinish(craned_id, timestamp, is_synthetic);
-      allow_release_on_terminal = true;
-      if (this->AllNodesFinished()) {
-        action = DaemonStepAction::ReleaseAndReturnFinalStatus;
-      } else {
-        if (changed) {
-          context->rn_step_raw_ptrs.insert(this);
-        }
-        CRANE_DEBUG(
-            "[Step #{}.{}] got a finish status, waiting for {} status change.",
-            job_id, this->StepId(), this->RunningNodes().size());
+      if (changed) {
+        context->rn_step_raw_ptrs.insert(this);
       }
+      if (!this->AllNodesFinished() && this->AllNodesCompleting()) {
+        if (this->Status() != crane::grpc::JobStatus::Completing) {
+          this->SetStatus(crane::grpc::JobStatus::Completing);
+          advance_job_to_completing();
+        }
+        if (!cleanup_already_requested) {
+          action = DaemonStepAction::StartCleanup;
+          cleanup_reason = DaemonCleanupReason::AllDaemonNodesCompleting;
+        }
+      }
+    }
+
+    if (this->AllNodesFinished() &&
+        (cleanup_already_requested || this->PrologComplete())) {
+      allow_release_on_terminal = true;
+      action = DaemonStepAction::ReleaseAndReturnFinalStatus;
+    } else if (action == DaemonStepAction::None) {
+      CRANE_DEBUG("[Step #{}.{}] got status {}, waiting for {} running nodes.",
+                  job_id, this->StepId(), new_status,
+                  this->RunningNodes().size());
     }
     break;
 
@@ -998,6 +1031,27 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
       !allow_release_on_terminal)
     return std::nullopt;
 
+  auto cascade_surviving_steps = [&]() {
+    auto cascade_step = [&](CommonStepInCtld* step) {
+      if (step == nullptr || IsFinishedStepStatus(step->Status()) ||
+          step->Status() == crane::grpc::JobStatus::Pending) {
+        return;
+      }
+      step->RecordMpiCancellation();
+      step->SetTerminateSourceIfUnset(
+          crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+      context->rn_step_raw_ptrs.insert(step);
+      for (const auto& node : step->RunningNodes()) {
+        context->AddTerminateStep(node, *step->TerminateSource(), job->JobId(),
+                                  step->StepId());
+      }
+    };
+    cascade_step(job->PrimaryStep());
+    for (const auto& comm_step : job->Steps() | std::views::values) {
+      cascade_step(comm_step.get());
+    }
+  };
+
   switch (action) {
   case DaemonStepAction::None:
     return std::nullopt;
@@ -1019,27 +1073,57 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
           job_id, this->StepId());
     }
     CancelPendingSteps_(job, cleanup_time, context);
+    // Unexpected Daemon teardown must also terminate surviving non-daemon
+    // steps immediately so Craned is not deadlocked waiting for peer steps
+    // before emitting Daemon's terminal status.
+    cascade_surviving_steps();
 
-    this->SetStatus(crane::grpc::JobStatus::Completing);
-    for (const auto& node_id : this->ExecutionNodes()) {
-      context->craned_step_free_map[node_id][job->JobId()].insert(
-          kDaemonStepId);
+    const auto term_source =
+        (cleanup_reason == DaemonCleanupReason::ConfiguringFinished)
+            ? crane::grpc::TERMINATE_SOURCE_USER_CANCEL
+            : crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION;
+    this->SetTerminateSourceIfUnset(term_source);
+    if (this->AllNodesCompleting() &&
+        this->Status() != crane::grpc::JobStatus::Completing) {
+      this->SetStatus(crane::grpc::JobStatus::Completing);
+      advance_job_to_completing();
+    }
+    for (const auto& node_id : this->RunningNodes()) {
+      context->AddTerminateStep(node_id, *this->TerminateSource(), job->JobId(),
+                                kDaemonStepId);
     }
     context->rn_step_raw_ptrs.insert(this);
-    // InteractiveMeta callbacks are moved from job->meta to the
-    // PrimaryStep during InitPrimaryStepFromJob. If PrimaryStep was
-    // created, it handles frontend notification in its own
-    // StepStatusChange before being released. Only early Configuring
-    // failures (before PrimaryStep creation) still have valid callbacks
-    // in job->meta.
+    return std::nullopt;
+  }
+
+  case DaemonStepAction::ReleaseAndReturnFinalStatus: {
+    FinalizeEndTime_(timestamp, context);
+    context->step_raw_ptrs.insert(this);
+
+    if (std::optional pending_final_status = this->PendingFinalStatus();
+        pending_final_status) {
+      this->SetStatus(pending_final_status.value());
+      this->SetExitCode(this->PendingFinalExitCode());
+    } else {
+      this->SetStatus(crane::grpc::JobStatus::Completed);
+      this->SetExitCode(0U);
+    }
+
+    CRANE_INFO("[Step #{}.{}] finished with status {}.", job_id, this->StepId(),
+               this->Status());
+    CancelPendingSteps_(job, EndTime(), context);
+
+    // Cascade termination to any surviving non-Daemon steps if Daemon exited
+    // before they finished.
+    cascade_surviving_steps();
+
+    // InteractiveMeta callbacks remain in job->meta only when Daemon failed
+    // before PrimaryStep was created. Notify frontend once here.
     if (job->IsInteractive()) {
       auto& meta = std::get<InteractiveMeta>(job->meta);
       if (meta.cb_step_cancel) {
-        const auto final_status =
-            this->PendingFinalStatus().value_or(crane::grpc::JobStatus::Failed);
-        const uint32_t final_exit_code = this->PendingFinalStatus().has_value()
-                                             ? this->PendingFinalExitCode()
-                                             : ExitCode::EC_TERMINATED;
+        const auto final_status = this->Status();
+        const uint32_t final_exit_code = this->ExitCode();
         if (!meta.has_been_cancelled_on_front_end) {
           meta.has_been_cancelled_on_front_end = true;
           meta.cb_step_cancel({.job_id = job_id,
@@ -1062,30 +1146,13 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
         }
       }
     }
-    return std::nullopt;
-  }
 
-  case DaemonStepAction::ReleaseAndReturnFinalStatus: {
-    FinalizeEndTime_(timestamp, context);
-    context->step_raw_ptrs.insert(this);
-
-    if (std::optional pending_final_status = this->PendingFinalStatus();
-        pending_final_status) {
-      this->SetStatus(pending_final_status.value());
-      this->SetExitCode(this->PendingFinalExitCode());
-    } else {
-      this->SetStatus(crane::grpc::JobStatus::Completed);
-      this->SetExitCode(0U);
-    }
-
-    CRANE_INFO("[Step #{}.{}] finished with status {}.", job_id, this->StepId(),
-               this->Status());
-    CancelPendingSteps_(job, EndTime(), context);
     // Keep the terminal daemon on the allocation while another step still
     // owns cleanup work. Its checkpoint must survive a controller restart.
-    if (IsFinishedStepStatus(job->PrimaryStepStatus()) &&
-        !job->AllStepsFinished())
+    if ((job->PrimaryStep() != nullptr || !job->Steps().empty()) &&
+        !job->AllStepsFinished()) {
       return std::nullopt;
+    }
     context->step_ptrs.emplace(job->ReleaseDaemonStep());
     if (!IsFinishedStepStatus(job->PrimaryStepStatus()))
       return std::pair{Status(), ExitCode()};
@@ -1098,7 +1165,8 @@ DaemonStepInCtld::StepStatusChange(crane::grpc::JobStatus new_status,
 
 void DaemonStepInCtld::RequestCleanupFromPrimaryFinish(
     StepStatusChangeContext* context) {
-  if (this->Status() == crane::grpc::JobStatus::Completing ||
+  if (this->TerminateSource().has_value() ||
+      this->Status() == crane::grpc::JobStatus::Completing ||
       IsFinishedStepStatus(this->Status())) {
     CRANE_DEBUG(
         "[Step #{}.{}] daemon cleanup already requested or finished, status "
@@ -1114,9 +1182,11 @@ void DaemonStepInCtld::RequestCleanupFromPrimaryFinish(
         job_id, this->StepId(), this->Status());
   }
 
-  this->SetStatus(crane::grpc::JobStatus::Completing);
-  for (const auto& node : this->ExecutionNodes()) {
-    context->craned_step_free_map[node][job->JobId()].insert(kDaemonStepId);
+  this->SetTerminateSourceIfUnset(
+      crane::grpc::TERMINATE_SOURCE_NORMAL_COMPLETION);
+  for (const auto& node : this->RunningNodes()) {
+    context->AddTerminateStep(node, *this->TerminateSource(), job->JobId(),
+                              kDaemonStepId);
   }
   context->rn_step_raw_ptrs.insert(this);
 }
@@ -1189,6 +1259,7 @@ void CommonStepInCtld::InitPrimaryStepFromJob(JobInCtld& job) {
                     std::ranges::to<std::unordered_set>());
   SetConfiguringNodes(ExecutionNodes());
   SetRunningNodes(ExecutionNodes());
+  ClearCompletingNodes();
 
   SetSubmitTime(job.SubmitTime());
   SetStartTime(job.StartTime());
@@ -1565,9 +1636,40 @@ crane::grpc::StepToD CommonStepInCtld::GetStepToD(
 bool CommonStepInCtld::RecordMpiCancellation() {
   // Cancelling one node may break another node's Fence before it receives
   // its own cancellation. Preserve whichever cause the controller saw first.
-  return Status() == crane::grpc::Running && (IsPmi2() || IsPmix()) &&
+  const auto st = Status();
+  return (st == crane::grpc::Configuring || st == crane::grpc::Running ||
+          st == crane::grpc::Completing) &&
+         (IsPmi2() || IsPmix()) &&
          SetPendingFinalResultIfUnset(crane::grpc::Cancelled,
                                       ExitCode::EC_TERMINATED);
+}
+
+void CommonStepInCtld::NotifyInteractiveStepCompletion_(
+    crane::grpc::JobStatus final_status, uint32_t final_exit_code) {
+  if (!this->ia_meta.has_value()) return;
+  auto& meta = this->ia_meta.value();
+  const auto step_id = this->StepId();
+  if (!meta.has_been_cancelled_on_front_end) {
+    meta.has_been_cancelled_on_front_end = true;
+    meta.cb_step_cancel({.job_id = job_id,
+                         .step_id = step_id,
+                         .final_status = final_status,
+                         .final_exit_code = final_exit_code});
+    meta.cb_step_completed({.job_id = job_id,
+                            .step_id = step_id,
+                            .send_completion_ack = false,
+                            .cfored_name = meta.cfored_name,
+                            .final_status = final_status,
+                            .final_exit_code = final_exit_code});
+  } else {
+    meta.cb_step_completed(
+        {.job_id = job_id,
+         .step_id = step_id,
+         .send_completion_ack = !this->completion_persistence_pending,
+         .cfored_name = meta.cfored_name,
+         .final_status = final_status,
+         .final_exit_code = final_exit_code});
+  }
 }
 
 std::optional<std::pair<crane::grpc::JobStatus, uint32_t>>
@@ -1587,205 +1689,94 @@ CommonStepInCtld::StepStatusChange(
     return std::nullopt;
   }
 
-  /**
-   * Step final status
-   * finished: step configured successfully, got all step execution status
-   * change
-   * configure_failed: step failed to configure, terminate the step
-   * For both status, job finish if primary step.
-   */
-  auto step_id = this->StepId();
+  const auto step_id = this->StepId();
 
-  // Replace the provisional cancellation code with the actual process status.
-  if ((new_status == crane::grpc::Cancelled ||
-       (new_status == crane::grpc::Completing &&
-        final_status == crane::grpc::Cancelled)) &&
-      PendingFinalStatus() == crane::grpc::Cancelled &&
-      PendingFinalExitCode() == ExitCode::EC_TERMINATED &&
-      exit_code < ExitCode::kCraneExitCodeBase && (IsPmi2() || IsPmix()))
-    SetPendingFinalExitCode(exit_code);
-
-  // A task-level MPI failure is a step failure. Record it once and let the
-  // scheduler dispatch the same failure cause to every execution node after
-  // the state-machine lock is released.
-  if ((exit_code == ExitCode::EC_MPI_ERR ||
-       (mpi_failure && final_status == crane::grpc::Failed)) &&
-      (new_status == crane::grpc::JobStatus::Completing ||
-       new_status == crane::grpc::JobStatus::Failed) &&
-      this->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,
-                                         exit_code)) {
-    CRANE_WARN("[Step #{}.{}] MPI failure from {}; terminating the whole step.",
-               job_id, step_id, craned_id);
-    for (const auto& node : this->ExecutionNodes()) {
-      if (node != craned_id && !m_completing_nodes_.contains(node))
-        context->craned_mpi_failure_steps[node][job->JobId()].insert(step_id);
+  // If this node already finished, only allow a late non-synthetic terminal
+  // report to refine synthetic_node_end_times.
+  if (!m_running_nodes_.contains(craned_id)) {
+    if (IsFinishedStepStatus(new_status) && !is_synthetic) {
+      if (this->StepOnNodeFinish(craned_id, timestamp, is_synthetic)) {
+        context->rn_step_raw_ptrs.insert(this);
+      }
     }
+    return std::nullopt;
   }
-
-  if (new_status == crane::grpc::JobStatus::Completing &&
-      final_status.has_value() && IsFinishedStepStatus(*final_status) &&
-      *final_status != crane::grpc::JobStatus::Completed) {
-    this->SetPendingFinalResultIfUnset(*final_status, exit_code);
-  }
-
-  bool step_finished{false};
-  bool step_all_completing{false};
-  bool allow_release_on_terminal{false};
 
   CRANE_TRACE("[Step #{}.{}] current status {}, got new status {} from {}",
               job_id, step_id, this->Status(), new_status, craned_id);
 
-  switch (this->Status()) {
-  case crane::grpc::JobStatus::Configuring:
-    // Configuring -> Starting / Completing / terminal
-    if (new_status == crane::grpc::JobStatus::Starting) {
-      this->NodeConfigured(craned_id);
-    } else if (new_status == crane::grpc::JobStatus::Completing) {
-      this->NodeConfiguredWithCleanupIntent(craned_id);
-      context->rn_step_raw_ptrs.insert(this);
-    } else if (IsFinishedStepStatus(new_status)) {
-      if (new_status != crane::grpc::JobStatus::Completed) {
-        this->SetPendingFinalResultIfUnset(new_status, exit_code);
-      }
-      this->NodeConfiguredWithTerminal(craned_id, timestamp, is_synthetic);
-      context->rn_step_raw_ptrs.insert(this);
-    } else {
-      CRANE_ERROR("Invalid step status transition, current: {}, new: {}",
-                  util::StepStatusToString(this->Status()),
-                  util::StepStatusToString(new_status));
-      return std::nullopt;
-    }
-    if (this->AllNodesConfigured()) {
-      if (this->PendingFinalStatus().has_value()) {
-        // Configure failed: enter completing flow.
-        // Failed node counts as completing. Cancel other nodes and wait
-        // for them to also complete.
-        CRANE_INFO("[Step #{}.{}] CONFIGURE_FAILED, entering completing flow.",
-                   job_id, step_id);
-        this->SetStatus(crane::grpc::JobStatus::Completing);
-        // Cancel nodes that have not already reported Completing/terminal.
-        for (const auto& node : this->ExecutionNodes()) {
-          if (!m_completing_nodes_.contains(node))
-            context->craned_cancel_steps[node][job->JobId()].insert(step_id);
-        }
-        step_all_completing = this->AllNodesCompleting();
-        if (step_all_completing) step_finished = this->AllNodesFinished();
-      } else if (!m_completing_nodes_.empty()) {
-        // A synthetic or recovery path can report Completing while the step is
-        // still Configuring. Treat it as cleanup intent, not as readiness to
-        // execute.
-        CRANE_INFO("[Step #{}.{}] CONFIGURE_COMPLETING, entering cleanup flow.",
-                   job_id, step_id);
-        this->SetStatus(crane::grpc::JobStatus::Completing);
-        for (const auto& node : this->ExecutionNodes()) {
-          if (!m_completing_nodes_.contains(node))
-            context->craned_cancel_steps[node][job->JobId()].insert(step_id);
-        }
-        step_all_completing = this->AllNodesCompleting();
-        if (step_all_completing) step_finished = this->AllNodesFinished();
-      } else {
-        // Configuring -> Running
-        // All supervisor ready without failure, start execution.
-        CRANE_INFO("[Step #{}.{}] is ready to run.", job_id, step_id);
-        // No need to set to Configured, make it running and process failed
-        // cases by step status change
-        this->SetStatus(crane::grpc::JobStatus::Running);
-        this->SetPendingFinalStatus(crane::grpc::JobStatus::Invalid);
-        this->SetPendingFinalExitCode(0U);
-        this->SetRunningNodes(this->ExecutionNodes());
-
-        // Primary: Update job status when primary step is Running.
-        if (this->IsPrimaryStep()) {
-          job->SetStatus(crane::grpc::JobStatus::Running);
-          context->rn_job_raw_ptrs.insert(job);
-        }
-
-        if (job->CancelRequested()) {
-          CRANE_INFO(
-              "[Step #{}.{}] Cancel was requested during Configuring. "
-              "Cancelling without launching step execution.",
-              job_id, step_id);
-          this->SetPendingFinalStatus(crane::grpc::JobStatus::Cancelled);
-          this->SetPendingFinalExitCode(ExitCode::EC_TERMINATED);
-          for (const auto& node : this->ExecutionNodes())
-            context->craned_cancel_steps[node][job_id].insert(step_id);
-        } else {
-          // Launch step execution
-          for (const auto& node : this->ExecutionNodes())
-            context->craned_step_exec_map[node][job_id].insert(step_id);
-          if (this->IsPrimaryStep() && g_config.Plugin.Enabled) {
-            crane::grpc::JobInfo info;
-            job->SetFieldsOfJobInfo(&info);
-            context->started_jobs.emplace_back(std::move(info));
-          }
-        }
-
-        context->rn_step_raw_ptrs.insert(this);
-      }
-    }
-    break;
-  case crane::grpc::JobStatus::Running:
-  case crane::grpc::JobStatus::Completing:
-    if (new_status == crane::grpc::JobStatus::Completing) {
-      this->StepOnNodeCompleting(craned_id);
-      context->rn_step_raw_ptrs.insert(this);
-      step_all_completing = this->AllNodesCompleting();
-      if (!step_all_completing) {
-        CRANE_DEBUG("[Step #{}.{}] got Completing, waiting for {} more nodes.",
-                    job_id, step_id,
-                    this->ExecutionNodes().size() - m_completing_nodes_.size());
-      }
-    } else {
-      if (!IsFinishedStepStatus(new_status)) {
-        CRANE_WARN(
-            "Node {} reported step status {} which is not a valid status.",
-            craned_id, util::StepStatusToString(new_status));
-        return std::nullopt;
-      }
-      if (new_status != crane::grpc::JobStatus::Completed) {
-        this->SetPendingFinalResultIfUnset(new_status, exit_code);
-      }
-      if (this->Status() == crane::grpc::JobStatus::Running) {
-        // Terminal before CTLD observes Completing means the final result is
-        // known, but step-level cleanup has not been requested yet.
-        this->StepOnNodeCompleting(craned_id);
-        this->StepOnNodeFinish(craned_id, timestamp, is_synthetic);
-        context->rn_step_raw_ptrs.insert(this);
-        step_all_completing = this->AllNodesCompleting();
-        if (step_all_completing) step_finished = this->AllNodesFinished();
-        if (!step_all_completing) {
-          CRANE_WARN(
-              "[Step #{}.{}] got terminal {} from {} before cleanup intent, "
-              "waiting for {} more nodes to reach Completing.",
-              job_id, step_id, new_status, craned_id,
-              this->ExecutionNodes().size() - m_completing_nodes_.size());
-        }
-      } else {
-        // Terminal report while Completing: cleanup done on this node.
-        const bool changed =
-            this->StepOnNodeFinish(craned_id, timestamp, is_synthetic);
-        step_finished = this->AllNodesFinished();
-        allow_release_on_terminal = true;
-        if (!step_finished) {
-          if (changed) {
-            context->rn_step_raw_ptrs.insert(this);
-          }
-          CRANE_DEBUG("[Step #{}.{}] got terminal, waiting for {} more nodes.",
-                      job_id, step_id, this->RunningNodes().size());
-        }
-      }
-    }
-    break;
-  default:
-    std::unreachable();
-    CRANE_ASSERT_MSG(
-        false, fmt::format("Invalid step status, current: {}, new status: {}",
-                           StepStatusToString(Status()),
-                           StepStatusToString(new_status)));
+  // Replace provisional cancellation exit code with actual process status.
+  // For non-MPI steps, ignore exit_code == 0 (reported by unlaunched nodes on
+  // pre-launch cancellation) so it does not mask EC_TERMINATED or peer signal
+  // exit codes.
+  if (new_status == crane::grpc::Cancelled &&
+      PendingFinalStatus() == crane::grpc::Cancelled &&
+      PendingFinalExitCode() == ExitCode::EC_TERMINATED &&
+      ((IsPmi2() || IsPmix()) || exit_code > 0) &&
+      exit_code < ExitCode::kCraneExitCodeBase) {
+    SetPendingFinalExitCode(exit_code);
   }
 
-  if (node_launch_fault && (new_status == crane::grpc::JobStatus::Completing ||
-                            new_status == crane::grpc::JobStatus::Failed)) {
+  auto dispatch_peer_termination = [&](crane::grpc::TerminateSource source) {
+    this->SetTerminateSourceIfUnset(source);
+    const auto effective_source = *this->TerminateSource();
+    for (const auto& node : this->RunningNodes()) {
+      context->AddTerminateStep(node, effective_source, job->JobId(), step_id);
+    }
+  };
+
+  if (new_status == crane::grpc::JobStatus::Running) {
+    if (m_completing_nodes_.contains(craned_id)) {
+      CRANE_DEBUG(
+          "[Step #{}.{}] Ignoring late Running from completing node {}.",
+          job_id, step_id, craned_id);
+      return std::nullopt;
+    }
+    this->NodeConfigured(craned_id);
+    context->rn_step_raw_ptrs.insert(this);
+  } else if (new_status == crane::grpc::JobStatus::Completing) {
+    this->NodeConfiguredWithCleanupIntent(craned_id);
+    context->rn_step_raw_ptrs.insert(this);
+  } else if (IsFinishedStepStatus(new_status)) {
+    const bool was_configuring = m_configuring_nodes_.contains(craned_id);
+    const bool failed_before_running =
+        (new_status == crane::grpc::JobStatus::Failed &&
+         (was_configuring || exit_code >= ExitCode::kCraneExitCodeBase));
+    this->StepOnNodeFinish(craned_id, timestamp, is_synthetic);
+    context->rn_step_raw_ptrs.insert(this);
+
+    if (new_status == crane::grpc::JobStatus::Completed) {
+      this->SetExitCode(std::max(this->ExitCode(), exit_code));
+    } else if (exit_code == ExitCode::EC_MPI_ERR ||
+               (mpi_failure && new_status == crane::grpc::JobStatus::Failed)) {
+      CRANE_WARN(
+          "[Step #{}.{}] MPI failure from {}; terminating remaining nodes.",
+          job_id, step_id, craned_id);
+      this->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Failed,
+                                         exit_code);
+      dispatch_peer_termination(crane::grpc::TERMINATE_SOURCE_MPI_FAILURE);
+    } else if (failed_before_running || node_launch_fault ||
+               new_status == crane::grpc::JobStatus::Cancelled ||
+               new_status == crane::grpc::JobStatus::ExceedTimeLimit ||
+               new_status == crane::grpc::JobStatus::Deadline ||
+               exit_code >= ExitCode::kCraneExitCodeBase) {
+      this->SetPendingFinalResultIfUnset(new_status, exit_code);
+      dispatch_peer_termination(crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+    } else {
+      // Post-Running ordinary user non-zero exit or OutOfMemory: preserve
+      // KillOnBadExit=0 (record pending result without killing peers).
+      this->SetPendingFinalResultIfUnset(new_status, exit_code);
+    }
+  } else {
+    CRANE_WARN(
+        "[Step #{}.{}] Ignoring unexpected step status {} from node {} "
+        "(current: {}).",
+        job_id, step_id, util::StepStatusToString(new_status), craned_id,
+        util::StepStatusToString(this->Status()));
+    return std::nullopt;
+  }
+
+  if (node_launch_fault && new_status == crane::grpc::JobStatus::Failed) {
     std::string drain_reason =
         !node_drain_reason.empty()
             ? node_drain_reason
@@ -1795,133 +1786,120 @@ CommonStepInCtld::StepStatusChange(
                                                   std::move(drain_reason));
   }
 
-  // AllNodesCompleting: trigger FreeSteps for step-level cleanup.
-  // User proc stopped but step is NOT released — terminal will arrive after
-  // cleanup.
-  if (step_all_completing) {
-    CRANE_INFO("[Step #{}.{}] Status :{},last status:{}, triggering cleanup.",
-               job_id, step_id, crane::grpc::JobStatus::Completing,
-               this->Status());
-    this->SetStatus(crane::grpc::JobStatus::Completing);
-
-    // Notify frontend (interactive steps)
-    if (this->ia_meta.has_value()) {
-      auto& meta = this->ia_meta.value();
-      const auto step_final_status = this->PendingFinalStatus().value_or(
-          crane::grpc::JobStatus::Completed);
-      const uint32_t step_final_exit_code =
-          this->PendingFinalStatus().has_value() ? this->PendingFinalExitCode()
-                                                 : 0U;
-      if (!meta.has_been_cancelled_on_front_end) {
-        meta.has_been_cancelled_on_front_end = true;
-        meta.cb_step_cancel({.job_id = job_id,
-                             .step_id = step_id,
-                             .final_status = step_final_status,
-                             .final_exit_code = step_final_exit_code});
-        // Completion ack will send in grpc server triggered by step complete
-        // req
-        meta.cb_step_completed({.job_id = job_id,
-                                .step_id = step_id,
-                                .send_completion_ack = false,
-                                .cfored_name = meta.cfored_name,
-                                .final_status = step_final_status,
-                                .final_exit_code = step_final_exit_code});
-      } else {
-        // Send Completion Ack only after the frontend's intent was persisted.
-        meta.cb_step_completed(
-            {.job_id = job_id,
-             .step_id = step_id,
-             .send_completion_ack = !this->completion_persistence_pending,
-             .cfored_name = meta.cfored_name,
-             .final_status = step_final_status,
-             .final_exit_code = step_final_exit_code});
-      }
-    }
-
-    // FreeSteps for ALL execution nodes (step-level cleanup)
-    for (const auto& node : this->ExecutionNodes()) {
-      context->craned_step_free_map[node][job_id].insert(step_id);
-    }
-
-    // Primary step: also cancel other running common steps
-    if (this->IsPrimaryStep()) {
-      CRANE_DEBUG("[Job #{}] primary step completing, terminating other steps.",
-                  job_id);
-      const absl::Time cancel_time =
-          absl::FromUnixSeconds(timestamp.seconds()) +
-          absl::Nanoseconds(timestamp.nanos());
-      CancelPendingSteps_(job, cancel_time, context);
-      for (const auto& comm_step : job->Steps() | std::views::values) {
-        if (IsFinishedStepStatus(comm_step->Status()) ||
-            comm_step->Status() == crane::grpc::JobStatus::Completing) {
-          continue;
-        }
-        if (comm_step->RecordMpiCancellation())
-          context->rn_step_raw_ptrs.insert(comm_step.get());
-        for (const auto& node : comm_step->ExecutionNodes()) {
-          context->craned_cancel_steps[node][comm_step->job_id].emplace(
-              comm_step->StepId());
-        }
-      }
-    }
-    context->rn_step_raw_ptrs.insert(this);
-  }
-
-  // AllNodesFinished (terminal from all nodes = step-level cleanup done).
-  // Release step. Primary additionally triggers daemon cleanup.
-  if (step_finished && allow_release_on_terminal) {
+  // Linear one-way state advancement:
+  // 1. AllNodesFinished -> Terminal + release + interactive notify + Daemon
+  // cleanup
+  if (this->AllNodesFinished()) {
     FinalizeEndTime_(timestamp, context);
     if (this->PendingFinalStatus().has_value()) {
       this->SetStatus(this->PendingFinalStatus().value());
       this->SetExitCode(this->PendingFinalExitCode());
     } else {
       this->SetStatus(crane::grpc::JobStatus::Completed);
-      this->SetExitCode(exit_code);
+      this->SetExitCode(std::max(this->ExitCode(), exit_code));
     }
-    CRANE_INFO("[Step #{}.{}] FINISHED with status {}.", job_id, step_id,
-               this->Status());
+    CRANE_INFO("[Step #{}.{}] FINISHED with status {} (exit_code={}).", job_id,
+               step_id, this->Status(), this->ExitCode());
 
-    // Primary step: trigger daemon FreeSteps for job-level cleanup. The daemon
-    // terminal is sent by Craned only after local job resources are gone.
-    if (this->IsPrimaryStep()) {
-      if (auto* daemon_step = job->DaemonStep(); daemon_step != nullptr) {
-        daemon_step->RequestCleanupFromPrimaryFinish(context);
-      }
-    }
+    NotifyInteractiveStepCompletion_(this->Status(), this->ExitCode());
 
-    // A crun step leaves the live query as soon as it finishes. Keep its
-    // process outcome on the allocation before releasing the step.
     if ((!IsPrimaryStep() || job->IsCrun()) &&
-        job->RecordStepExitStatus(Status(), ExitCode()))
+        job->RecordStepExitStatus(Status(), ExitCode())) {
       context->rn_job_raw_ptrs.insert(job);
+    }
 
-    // Release step
     context->step_raw_ptrs.insert(this);
     if (this->IsPrimaryStep()) {
       job->SetPrimaryStepStatus(this->Status());
       job->SetPrimaryStepExitCode(this->ExitCode());
       context->rn_job_raw_ptrs.insert(job);
+      CancelPendingSteps_(job, this->EndTime(), context);
+      for (const auto& comm_step : job->Steps() | std::views::values) {
+        if (IsFinishedStepStatus(comm_step->Status())) continue;
+        comm_step->RecordMpiCancellation();
+        comm_step->SetTerminateSourceIfUnset(
+            crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+        context->rn_step_raw_ptrs.insert(comm_step.get());
+        for (const auto& node : comm_step->RunningNodes()) {
+          context->AddTerminateStep(node, *comm_step->TerminateSource(),
+                                    comm_step->job_id, comm_step->StepId());
+        }
+      }
       context->step_ptrs.emplace(job->ReleasePrimaryStep());
     } else {
       context->step_ptrs.insert(job->EraseStep(step_id));
-    }
-    if (IsFinishedStepStatus(job->PrimaryStepStatus())) {
-      CancelPendingSteps_(job, this->EndTime(), context);
+      if (!job->IsAcceptingNewSteps()) {
+        CancelPendingSteps_(job, this->EndTime(), context);
+      }
     }
 
-    if (this->IsPmi2() || this->IsPmix())
+    if (job->AllNonDaemonStepsFinished()) {
+      if (auto* daemon_step = job->DaemonStep(); daemon_step != nullptr) {
+        daemon_step->RequestCleanupFromPrimaryFinish(context);
+      }
+    }
+
+    if (this->IsPmi2() || this->IsPmix()) {
       g_job_scheduler->GetMpiEndpointsMap().erase({job_id, step_id});
+    }
+  } else if (this->AllNodesCompleting()) {
+    // 2. All surviving nodes are genuinely in teardown -> Completing
+    if (this->Status() != crane::grpc::JobStatus::Completing) {
+      this->SetStatus(crane::grpc::JobStatus::Completing);
+      context->rn_step_raw_ptrs.insert(this);
+    }
+    if (this->IsPrimaryStep() &&
+        (job->Status() == crane::grpc::JobStatus::Configuring ||
+         job->Status() == crane::grpc::JobStatus::Running ||
+         job->Status() == crane::grpc::JobStatus::Suspended)) {
+      job->SetStatus(crane::grpc::JobStatus::Completing);
+      context->rn_job_raw_ptrs.insert(job);
+    }
+  } else if (this->Status() == crane::grpc::JobStatus::Configuring &&
+             this->AllNodesConfigured()) {
+    // 3. All nodes configured (and at least one running) -> Running
+    CRANE_INFO("[Step #{}.{}] CONFIGURING->RUNNING.", job_id, step_id);
+    this->SetStatus(crane::grpc::JobStatus::Running);
+    context->rn_step_raw_ptrs.insert(this);
+    if (this->IsPrimaryStep()) {
+      if (job->Status() == crane::grpc::JobStatus::Configuring) {
+        job->SetStatus(crane::grpc::JobStatus::Running);
+        context->rn_job_raw_ptrs.insert(job);
+      }
+      if (job->CancelRequested()) {
+        this->SetPendingFinalResultIfUnset(crane::grpc::JobStatus::Cancelled,
+                                           ExitCode::EC_TERMINATED);
+        dispatch_peer_termination(crane::grpc::TERMINATE_SOURCE_USER_CANCEL);
+      } else if (g_config.Plugin.Enabled) {
+        crane::grpc::JobInfo info;
+        job->SetFieldsOfJobInfo(&info);
+        context->started_jobs.emplace_back(std::move(info));
+      }
+    }
   }
 
-  if (job->AllStepsFinished())
+  if (job->AllStepsFinished()) {
+    if (!IsFinishedStepStatus(job->PrimaryStepStatus()) &&
+        job->DaemonStep() != nullptr) {
+      return std::make_pair(job->DaemonStep()->Status(),
+                            job->DaemonStep()->ExitCode());
+    }
     return std::make_pair(job->PrimaryStepStatus(), job->PrimaryStepExitCode());
-  else
-    return std::nullopt;
+  }
+  return std::nullopt;
 }
 
 void CommonStepInCtld::RecoverFromDb(
     const JobInCtld& job, const crane::grpc::StepInEmbeddedDb& step_in_db) {
   StepInCtld::RecoverFromDb(job, step_in_db);
+
+  if (Status() == crane::grpc::JobStatus::Completing) {
+    SetConfiguringNodes({});
+    ClearCompletingNodes();
+    for (const auto& node : m_running_nodes_) {
+      StepOnNodeCompleting(node);
+    }
+  }
 
   // Common steps inherit the job deadline. Older records may not have the
   // effective deadline copied into StepToCtld before they were persisted.
@@ -1948,10 +1926,11 @@ void CommonStepInCtld::SetFieldsOfStepInfo(
 }
 
 bool JobInCtld::IsAllocationCleaningUp() const {
-  const auto completing = [](const StepInCtld* step) {
-    return step && step->Status() == crane::grpc::Completing;
+  const auto cleaning = [](const StepInCtld* step) {
+    return step && (step->Status() == crane::grpc::Completing ||
+                    step->TerminateSource().has_value());
   };
-  return completing(PrimaryStep()) || completing(DaemonStep()) ||
+  return cleaning(PrimaryStep()) || cleaning(DaemonStep()) ||
          IsFinishedStepStatus(PrimaryStepStatus());
 }
 
@@ -2281,7 +2260,7 @@ bool JobInCtld::RecoverTerminalStepOutcomes(
   }
   if (!daemon) return changed;
   const bool primary_finished = IsFinishedStepStatus(PrimaryStepStatus());
-  if (active_peer && primary_finished) return changed;
+  if (active_peer) return changed;
 
   // The daemon reports the allocation result if the primary never finished.
   SetStatus(primary_finished ? PrimaryStepStatus() : daemon->status());
@@ -2976,6 +2955,8 @@ uint32_t JobInCtld::SchedulePendingSteps(
       const auto node_set = CranedIds() | std::ranges::to<std::unordered_set>();
       step->SetConfiguringNodes(node_set);
       step->SetExecutionNodes(node_set);
+      step->SetRunningNodes(node_set);
+      step->ClearCompletingNodes();
       step->SetStartTime(now);
       step->SetStatus(crane::grpc::JobStatus::Configuring);
       step->deadline_time = deadline_time;
@@ -3087,8 +3068,12 @@ uint32_t JobInCtld::SchedulePendingSteps(
     step->SetAllocatedRes(step_alloc_res);
     step->SetCranedIds(step_craned_ids);
     step->allocated_craneds_regex = util::HostNameListToStr(step->CranedIds());
-    step->SetConfiguringNodes({step_craned_ids.begin(), step_craned_ids.end()});
-    step->SetExecutionNodes({step_craned_ids.begin(), step_craned_ids.end()});
+    const std::unordered_set<CranedId> step_node_set{step_craned_ids.begin(),
+                                                     step_craned_ids.end()};
+    step->SetConfiguringNodes(step_node_set);
+    step->SetExecutionNodes(step_node_set);
+    step->SetRunningNodes(step_node_set);
+    step->ClearCompletingNodes();
     step->SetStartTime(now);
     step->SetStatus(crane::grpc::JobStatus::Configuring);
 
