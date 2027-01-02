@@ -238,6 +238,7 @@ Craned:
   CraneCtldTimeout: 5     # Timeout for cranectld connection
   KillWait: 30
   SupervisorCompletionTimeout: 30
+  ConstrainDeviceMemory: false
   ConstrainSwapSpace: true
   AllowedSwapSpace: 0
 ```
@@ -296,6 +297,17 @@ matching cgroup v1 `memory.memsw.limit_in_bytes == memory.limit_in_bytes`).
 Restart Craned after changing either setting. The updated policy applies only
 to newly created cgroups and newly started supervisors; existing running jobs
 retain their previous swap limits until they finish.
+
+`Craned.ConstrainDeviceMemory` (boolean, default `false`) controls device-memory
+enforcement for explicit GPU shard sharing. When `false`, Craned performs
+scheduling-only sharing and whole-GPU/shard mutual exclusion without writing
+`dmem.max`/`dmem.min` quotas. When `true`, Craned enforces both the device ACL
+and exact byte quotas in `dmem.max`/`dmem.min` before releasing a workload to
+launch; this requires cgroup v2, the dmem controller, and eBPF support. Missing
+explicit mappings, unavailable dmem capability, policy mismatch, or incomplete
+cleanup fail closed instead of publishing runnable inventory. Restart Craned
+after changing this setting; running allocations are checked read-only and a
+configuration change makes recovery fail and quarantines the node.
 
 ## Advanced Options
 
@@ -394,6 +406,70 @@ Choose one between DeviceCDIRegex and DeviceCDIList. Within the same name:type, 
 | AMD/Hygon DCU | /dev/dri/renderD128... | hip |
 | Ascend | /dev/davinci0 ... | ascend |
 | Iluvatar | /dev/iluvatar0 ... | nvidia |
+
+#### Explicit GPU Shard Sharing
+
+An NVIDIA node can divide one explicitly configured physical GPU into a fixed
+number of shards. The node configuration must contain both a `gpu` entry and a
+`shard` entry; only one `shard` mapping with a single device-file binding is
+supported:
+
+```yaml
+Nodes:
+  - name: "gpu01"
+    cpu: 16
+    memory: 64G
+    gres:
+      - name: gpu
+        type: a100
+        DeviceFileList:
+          - /dev/nvidia3
+        EnvInjector: nvidia
+        # Required explicit region from kernel dmem.capacity; off disables sharing
+        DmemRegion: gpu/0000:03:00/vidmem
+      - name: shard
+        type: a100
+        DeviceFileList:
+          - /dev/nvidia3
+        # Total shards for the physical GPU; must be a positive integer
+        Count: 16
+```
+
+- When `shard` is configured, every `gpu` entry on the node must specify a
+  non-empty `DmemRegion` or `off`. `DmemRegion` must match the kernel
+  `dmem.capacity` region; PCI addresses and regions are never discovered
+  automatically. `off` excludes that GPU from shared scheduling.
+- The `shard` `type` must match its physical GPU's `type`, and `Count` is the
+  GPU's total shard capacity (positive integer). The byte quota of an allocation
+  is `floor(capacity_bytes / Count) * allocated_shards`.
+- Shared and whole-GPU allocations are mutually exclusive: a whole-GPU request
+  cannot use a GPU while any shard is allocated there, and a shard request
+  cannot use a GPU allocated as a whole device. Release restores inventory
+  idempotently.
+- Jobs request shards with `--gres=shard:a100:4` (or `--gres=shard:4`) and must
+  use one node. Shard requests do not support job arrays, reservations, or
+  shared container steps; multi-node requests and one `shard` mapping binding
+  multiple GPU files are rejected. Ordinary GPU nodes without a `shard` entry
+  do not need `DmemRegion` and keep their existing whole-GPU behavior.
+- With `EnableSlurmCompatibleEnv`, shared allocations also produce
+  `SLURM_SHARDS_ON_NODE` and `SLURM_SHARD_MEM_PER_GPU` (comma-separated
+  `PCI=<MiB>M` items, for example `0000:03:00.0=1024M`); inherited old values
+  with those names are cleared whether the switch is enabled or disabled. See
+  [job environment variables](../../reference/job_env_vars.md).
+- When `ConstrainDeviceMemory` is enabled, Craned writes and reads back
+  `dmem.max`/`dmem.min` before launching workloads; the Supervisor revalidates
+  the cgroup policy, allocation snapshot, and quotas before its own launch.
+  Recovery verifies existing limits read-only and never rewrites them. If a
+  cgroup ACL, dmem write/readback, snapshot, or cleanup check fails, Craned
+  blocks new shared or whole-GPU workload launches, creates
+  `CraneBaseDir/shard-launch-blocked` when writable, and requests node drain
+  during registration/heartbeats, retrying failed drain requests. The marker
+  and controller-held drain reason persist quarantine across restarts even when
+  the local marker cannot be written. To reconcile, drain the node, wait for
+  affected allocations to finish or clean up, clear the node drain, stop
+  Craned before removing the marker if present, and then start Craned again.
+  Do not manually delete snapshots under
+  `CraneBaseDir/shared-cgroup-snapshots` while allocations are running.
 
 ### Queue Limits
 

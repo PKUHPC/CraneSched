@@ -97,6 +97,7 @@ struct Config {
     uint32_t KillWaitSec{30};
     uint32_t SupervisorCompletionTimeoutSec{30};
     bool CgroupV2FastPath{true};
+    bool ConstrainDeviceMemory{false};
     std::string CgroupV2CleanupMode{"sync_rmdir"};
     uint64_t PidsMaxPerCpu{1024};
     bool ConstrainSwapSpace{true};

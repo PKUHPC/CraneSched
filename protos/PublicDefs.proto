@@ -60,12 +60,41 @@ message ResourceView {
   GresMap gres_map = 4;
 }
 
+enum SharedDeviceDiscoveryState {
+  SHARED_DEVICE_UNKNOWN = 0;
+  SHARED_DEVICE_USABLE = 1;
+  SHARED_DEVICE_NONE = 2;
+  SHARED_DEVICE_EXCLUDED = 3;
+}
+
+// One physical device, never one synthetic slot per shard. For inventory,
+// available resources and allocations, shard_count is respectively total,
+// remaining and allocated. Identity and byte mapping are immutable snapshots.
+message SharedDeviceResource {
+  string slot_id = 1;
+  string type = 2;
+  string pci_addr = 3;
+  uint64 shard_total = 4;
+  uint64 shard_count = 5;
+  string region = 6;
+  uint64 capacity_bytes = 7;
+  uint64 quota_bytes = 8;
+  uint64 config_generation = 9;
+  SharedDeviceDiscoveryState discovery_state = 10;
+  bool enforce_device_memory = 11;
+  string reason = 12;
+}
+
 message ResourceInNodeV3 {
   repeated uint32 cpu_ids = 1;
   double cpu_count = 2;
   uint64 memory_bytes = 3;
   uint64 memory_sw_bytes = 4;
   DedicatedResourceInNode gres = 5;
+  map<string /*physical slot*/, SharedDeviceResource> shared_devices = 6;
+  // Inventory permits exclusive GPU acquisition/release to mask/restore its
+  // shared capacity. Allocations never count an exclusive GPU as shards.
+  bool shared_inventory = 7;
 }
 
 message ResourceV3 {
@@ -790,6 +819,7 @@ message JobInfo {
   optional double cpus_per_task = 62;
   optional uint32 max_step_wait_status = 63;
   SubmittedJobSize submitted_size = 64;
+  ResourceV3 allocated_res = 65;
 }
 
 message StepInfo {
@@ -842,6 +872,7 @@ message StepInfo {
   IoMeta io_meta = 43;
   GresMap gres_per_node = 44;
   optional double cpus_per_task = 45;
+  ResourceV3 allocated_res = 46;
 }
 
 // IDs use OS numbering; CPU membership describes topology, not an allocation.
@@ -1306,6 +1337,9 @@ message CranedRemoteMeta {
   optional uint32 cpu_load = 12;
   optional uint64 free_memory_mb = 13;
   optional bool cgroup_freezer_supported = 14;
+  map<string /*physical slot*/, SharedDeviceResource> shared_devices = 15;
+  // Version 1 requires snapshot validation before any shared GPU execution.
+  uint32 shard_protocol_version = 16;
 }
 
 enum TxnAction {

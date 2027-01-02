@@ -257,6 +257,14 @@ grpc::Status CtldForInternalServiceImpl::CranedRegister(
     return grpc::Status::OK;
   }
 
+  if (auto error = g_meta_container->ValidateSharedDeviceRegistration(
+          request->craned_id(), request->remote_meta());
+      !error.empty()) {
+    CRANE_ERROR("Reject node {} registration: {}", request->craned_id(), error);
+    response->set_ok(false);
+    return grpc::Status::OK;
+  }
+
   std::unordered_map<job_id_t, std::set<step_id_t>> orphaned_steps;
 
   // Some job or step lost, terminate them with orphaned status
@@ -1803,6 +1811,10 @@ crane::grpc::StepInfo ProjectStep(const crane::grpc::StepInfo& source,
   if (source.has_allocated_res_view())
     CopyResource(source.allocated_res_view(),
                  result.mutable_allocated_res_view());
+  if (source.has_allocated_res()) {
+    *result.mutable_allocated_res() = source.allocated_res();
+    result.mutable_allocated_res()->DiscardUnknownFields();
+  }
   *result.mutable_req_nodes() = source.req_nodes();
   *result.mutable_exclude_nodes() = source.exclude_nodes();
   result.set_held(source.held());
@@ -1877,6 +1889,10 @@ crane::grpc::JobInfo ProjectJobForQuery(
     if (source.has_allocated_res_view())
       CopyResource(source.allocated_res_view(),
                    result.mutable_allocated_res_view());
+    if (source.has_allocated_res()) {
+      *result.mutable_allocated_res() = source.allocated_res();
+      result.mutable_allocated_res()->DiscardUnknownFields();
+    }
     if (source.has_requested_licenses()) {
       auto* request = result.mutable_requested_licenses();
       request->set_any_of(source.requested_licenses().any_of());

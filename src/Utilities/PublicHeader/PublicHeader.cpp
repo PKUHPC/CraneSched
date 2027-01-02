@@ -18,11 +18,162 @@
 
 #include "crane/PublicHeader.h"
 
+#include <stdexcept>
+
 #include "crane/AffinityManager.h"
+
+namespace {
+uint64_t SharedQuota(const crane::grpc::SharedDeviceResource& device,
+                     uint64_t count) {
+  if (device.shard_total() == 0) {
+    if (count != 0) throw std::invalid_argument("Zero shard capacity");
+    return 0;
+  }
+  if (count > device.shard_total())
+    throw std::invalid_argument("Shard count exceeds physical capacity");
+  // count <= total makes the product <= capacity, without intermediate
+  // overflow.
+  return count * (device.capacity_bytes() / device.shard_total());
+}
+
+void SetSharedCount(crane::grpc::SharedDeviceResource* device, uint64_t count) {
+  const auto quota = SharedQuota(*device, count);
+  device->set_shard_count(count);
+  device->set_quota_bytes(quota);
+}
+
+bool SharedUsable(const crane::grpc::SharedDeviceResource& device) {
+  if (device.shard_count() == 0 || device.shard_total() == 0 ||
+      device.shard_count() > device.shard_total() ||
+      device.discovery_state() == crane::grpc::SHARED_DEVICE_EXCLUDED)
+    return false;
+  if (!device.enforce_device_memory()) return true;
+  return device.discovery_state() == crane::grpc::SHARED_DEVICE_USABLE &&
+         !device.region().empty() && !device.pci_addr().empty() &&
+         device.capacity_bytes() / device.shard_total() > 0;
+}
+
+bool ExclusiveSlotAvailable(const ResourceInNodeV3& resource,
+                            const std::string& name, const SlotId& slot) {
+  if (name != "gpu") return true;
+  const auto it = resource.GetSharedDevices().find(slot);
+  return it == resource.GetSharedDevices().end() ||
+         it->second.shard_count() == it->second.shard_total();
+}
+
+bool SelectShared(const GresCount& request, const SharedDeviceMap& available,
+                  SharedDeviceMap* selected) {
+  uint64_t specified = 0;
+  for (const auto& [type, count] : request.specified) {
+    if (count > std::numeric_limits<uint64_t>::max() - specified) return false;
+    specified += count;
+  }
+  const uint64_t total = std::max(request.total, specified);
+  if (total == 0) return true;
+
+  // PR2 supports one physical GPU per allocation. Multi-device policies belong
+  // to PR3.
+  for (const auto& [slot, device] : available) {
+    if (!SharedUsable(device) || device.shard_count() < total) continue;
+    bool matches = true;
+    for (const auto& [type, count] : request.specified)
+      if (count != 0 && type != device.type()) matches = false;
+    if (!matches) continue;
+    auto allocation = device;
+    SetSharedCount(&allocation, total);
+    selected->emplace(slot, std::move(allocation));
+    return true;
+  }
+  return false;
+}
+}  // namespace
+
+bool SameSharedDeviceSnapshot(const crane::grpc::SharedDeviceResource& lhs,
+                              const crane::grpc::SharedDeviceResource& rhs) {
+  return lhs.slot_id() == rhs.slot_id() && lhs.type() == rhs.type() &&
+         lhs.pci_addr() == rhs.pci_addr() && lhs.region() == rhs.region() &&
+         lhs.shard_total() == rhs.shard_total() &&
+         lhs.capacity_bytes() == rhs.capacity_bytes() &&
+         lhs.config_generation() == rhs.config_generation() &&
+         lhs.enforce_device_memory() == rhs.enforce_device_memory();
+}
+
+SharedDeviceMap NormalizeSharedDevices(
+    const std::vector<SharedGpuConfig>& gpus,
+    const std::vector<SharedShardConfig>& shards, bool enforce_device_memory) {
+  SharedDeviceMap result;
+  if (shards.empty()) return result;
+  std::map<SlotId, const SharedGpuConfig*> physical;
+  std::set<std::string> regions;
+  for (const auto& gpu : gpus) {
+    if (gpu.slot_id.empty() || !physical.emplace(gpu.slot_id, &gpu).second)
+      throw std::invalid_argument("Duplicate or empty GPU device file");
+    if (gpu.region.empty())
+      throw std::invalid_argument(
+          "Explicit DmemRegion required; automatic discovery is unsupported");
+    if (gpu.region != "off" && !regions.insert(gpu.region).second)
+      throw std::invalid_argument("Duplicate explicit dmem region");
+  }
+  if (shards.size() != 1)
+    throw std::invalid_argument(
+        "PR2 supports exactly one explicit shard mapping per node");
+  const auto& shard = shards.front();
+  if (shard.device_files.size() != 1)
+    throw std::invalid_argument(
+        "PR2 requires one explicit single-GPU shard binding");
+  if (shard.count == 0)
+    throw std::invalid_argument("Shard capacity must be positive");
+  const auto& slot = shard.device_files.front();
+  auto physical_it = physical.find(slot);
+  if (physical_it == physical.end())
+    throw std::invalid_argument("Shard references missing physical GPU");
+  const auto& gpu = *physical_it->second;
+  if (gpu.device_file_count != 1)
+    throw std::invalid_argument(
+        "Shard binding requires a single-device-file GPU");
+
+  auto& device = result[slot];
+  device.set_slot_id(slot);
+  device.set_type(gpu.type);
+  device.set_region(gpu.region == "off" ? "" : gpu.region);
+  device.set_shard_total(shard.count);
+  device.set_shard_count(shard.count);
+  device.set_enforce_device_memory(enforce_device_memory);
+  device.set_discovery_state(gpu.region == "off"
+                                 ? crane::grpc::SHARED_DEVICE_EXCLUDED
+                                 : crane::grpc::SHARED_DEVICE_UNKNOWN);
+  if (gpu.region == "off") device.set_reason("DmemRegion=off");
+  // Stable per-device FNV-1a fingerprint; no process-dependent std::hash.
+  uint64_t generation = 14695981039346656037ULL;
+  auto hash = [&](std::string_view text) {
+    for (unsigned char ch : text) {
+      generation ^= ch;
+      generation *= 1099511628211ULL;
+    }
+    generation ^= 0;
+    generation *= 1099511628211ULL;
+  };
+  hash(slot);
+  hash(gpu.type);
+  hash(gpu.region);
+  hash(std::to_string(device.shard_total()));
+  hash(enforce_device_memory ? "1" : "0");
+  device.set_config_generation(generation);
+  SetSharedCount(&device, shard.count);
+  return result;
+}
 
 // ==================== GresCount ====================
 
 GresCount& GresCount::operator+=(const GresCount& rhs) {
+  if (rhs.total > std::numeric_limits<uint64_t>::max() - total)
+    throw std::overflow_error("GRES total overflow");
+  for (const auto& [type, count] : rhs.specified) {
+    auto it = specified.find(type);
+    if (it != specified.end() &&
+        count > std::numeric_limits<uint64_t>::max() - it->second)
+      throw std::overflow_error("Typed GRES count overflow");
+  }
   total += rhs.total;
   for (const auto& [type, cnt] : rhs.specified) {
     specified[type] += cnt;
@@ -45,6 +196,12 @@ GresCount& GresCount::operator-=(const GresCount& rhs) {
 }
 
 GresCount& GresCount::operator*=(uint32_t rhs) {
+  if (rhs != 0) {
+    const auto limit = std::numeric_limits<uint64_t>::max() / rhs;
+    if (total > limit) throw std::overflow_error("GRES total overflow");
+    for (const auto& [type, count] : specified)
+      if (count > limit) throw std::overflow_error("Typed GRES count overflow");
+  }
   total *= rhs;
   for (auto& [_, cnt] : specified) {
     cnt *= rhs;
@@ -62,6 +219,7 @@ bool operator<=(const GresCount& lhs, const GresCount& rhs) {
 
   // Check each specified type
   for (const auto& [type, lhs_cnt] : lhs.specified) {
+    if (lhs_cnt == 0) continue;
     auto rhs_it = rhs.specified.find(type);
     if (rhs_it == rhs.specified.end()) return false;
     if (lhs_cnt > rhs_it->second) return false;
@@ -399,22 +557,11 @@ ResourceView& ResourceView::operator-=(const ResourceV3& rhs) {
 }
 
 ResourceView& ResourceView::operator+=(const ResourceInNodeV3& rhs) {
-  m_cpu_count_ += rhs.GetCpuSet().cpu_count;
-  m_memory_bytes_ += rhs.GetMemoryBytes();
-  m_memory_sw_bytes_ += rhs.GetMemorySwBytes();
-  *this += rhs.GetGres();
-  return *this;
+  return *this += rhs.ToResourceView();
 }
 
 ResourceView& ResourceView::operator-=(const ResourceInNodeV3& rhs) {
-  ABSL_ASSERT(rhs.GetCpuSet().cpu_count <= m_cpu_count_);
-  ABSL_ASSERT(rhs.GetMemoryBytes() <= m_memory_bytes_);
-  ABSL_ASSERT(rhs.GetMemorySwBytes() <= m_memory_sw_bytes_);
-  m_cpu_count_ -= rhs.GetCpuSet().cpu_count;
-  m_memory_bytes_ -= rhs.GetMemoryBytes();
-  m_memory_sw_bytes_ -= rhs.GetMemorySwBytes();
-  *this -= rhs.GetGres();
-  return *this;
+  return *this -= rhs.ToResourceView();
 }
 
 ResourceView& ResourceView::operator+=(const DedicatedResourceInNode& rhs) {
@@ -486,7 +633,10 @@ ResourceView& ResourceView::operator*=(uint32_t rhs) {
 
 bool ResourceView::IsZero() const {
   return m_cpu_count_ == cpu_t{0} && m_memory_bytes_ == 0 &&
-         m_memory_sw_bytes_ == 0 && m_gres_map_.empty();
+         m_memory_sw_bytes_ == 0 &&
+         std::ranges::all_of(m_gres_map_, [](const auto& entry) {
+           return entry.second.IsZero();
+         });
 }
 
 void ResourceView::SetToZero() {
@@ -554,6 +704,16 @@ bool ResourceView::GetFeasibleResourceInNode(
   auto& feasible_gres = candidate.GetGres();
 
   for (const auto& [dev_name, gres_req] : m_gres_map_) {
+    if (gres_req.IsZero()) continue;
+    if (dev_name == "shard" &&
+        !avail_res.GetGres().name_type_slots_map.contains("shard")) {
+      auto gpu = m_gres_map_.find("gpu");
+      if (gpu != m_gres_map_.end() && !gpu->second.IsZero()) return false;
+      if (!SelectShared(gres_req, avail_res.GetSharedDevices(),
+                        &candidate.GetSharedDevices()))
+        return false;
+      continue;
+    }
     auto dres_avail_it = avail_gres.name_type_slots_map.find(dev_name);
     if (dres_avail_it == avail_gres.name_type_slots_map.end()) return false;
 
@@ -561,7 +721,11 @@ bool ResourceView::GetFeasibleResourceInNode(
 
     // Calculate untyped (generic) request = total - sum(specified)
     uint64_t specified_sum = 0;
-    for (const auto& [_, cnt] : gres_req.specified) specified_sum += cnt;
+    for (const auto& [_, cnt] : gres_req.specified) {
+      if (cnt > std::numeric_limits<uint64_t>::max() - specified_sum)
+        return false;
+      specified_sum += cnt;
+    }
     uint64_t untyped_cnt =
         gres_req.total > specified_sum ? gres_req.total - specified_sum : 0;
 
@@ -569,30 +733,39 @@ bool ResourceView::GetFeasibleResourceInNode(
 
     // First allocate specified types
     for (const auto& [dev_type, typed_cnt] : gres_req.specified) {
+      if (typed_cnt == 0) continue;
       auto avail_slots_it = dres_avail.type_slots_map.find(dev_type);
       if (avail_slots_it == dres_avail.type_slots_map.end()) return false;
 
       const auto& avail_slots = avail_slots_it->second;
-      if (avail_slots.size() < typed_cnt) return false;
-
       auto& feasible_res_dev_name_type = feasible_res_dev_name[dev_type];
-      auto it = avail_slots.begin();
-      for (size_t i = 0; i < typed_cnt; ++i, ++it)
-        feasible_res_dev_name_type.emplace(*it);
-
-      // Use remaining slots of this type for untyped requests
-      for (; untyped_cnt > 0 && it != avail_slots.end(); ++it, --untyped_cnt)
-        feasible_res_dev_name_type.emplace(*it);
+      uint64_t remaining = typed_cnt;
+      for (const auto& slot : avail_slots) {
+        if (!ExclusiveSlotAvailable(avail_res, dev_name, slot)) continue;
+        if (remaining != 0) {
+          feasible_res_dev_name_type.emplace(slot);
+          --remaining;
+        } else if (untyped_cnt != 0) {
+          feasible_res_dev_name_type.emplace(slot);
+          --untyped_cnt;
+        } else
+          break;
+      }
+      if (remaining != 0) return false;
     }
 
     // Allocate remaining untyped from other types
     if (untyped_cnt > 0) {
       for (const auto& [type, slots] : dres_avail.type_slots_map) {
-        if (gres_req.specified.contains(type)) continue;
+        auto typed = gres_req.specified.find(type);
+        if (typed != gres_req.specified.end() && typed->second != 0) continue;
 
-        auto it = slots.begin();
-        for (; untyped_cnt > 0 && it != slots.end(); ++it, --untyped_cnt)
-          feasible_res_dev_name[type].emplace(*it);
+        for (const auto& slot : slots) {
+          if (untyped_cnt == 0) break;
+          if (!ExclusiveSlotAvailable(avail_res, dev_name, slot)) continue;
+          feasible_res_dev_name[type].emplace(slot);
+          --untyped_cnt;
+        }
 
         if (untyped_cnt == 0) break;
       }
@@ -624,32 +797,15 @@ ResourceView operator-(const ResourceView& lhs, const ResourceView& rhs) {
 }
 
 bool operator<=(const ResourceView& lhs, const ResourceInNodeV3& rhs) {
-  if (lhs.m_cpu_count_ > rhs.GetCpuSet().cpu_count) return false;
-  if (lhs.m_memory_bytes_ > rhs.GetMemoryBytes()) return false;
-  if (lhs.m_memory_sw_bytes_ > rhs.GetMemorySwBytes()) return false;
-
-  // Check GRES: ResourceView uses GresMap (counts), ResourceInNodeV3 uses
-  // DedicatedResourceInNode (slot IDs)
-  for (const auto& [name, lhs_gc] : lhs.m_gres_map_) {
-    auto rhs_it = rhs.GetGres().name_type_slots_map.find(name);
-    if (rhs_it == rhs.GetGres().name_type_slots_map.end()) return false;
-
-    const auto& rhs_type_slots = rhs_it->second;
-
-    // Check specified types
-    for (const auto& [type, lhs_cnt] : lhs_gc.specified) {
-      auto type_it = rhs_type_slots.type_slots_map.find(type);
-      if (type_it == rhs_type_slots.type_slots_map.end()) return false;
-      if (lhs_cnt > type_it->second.size()) return false;
-    }
-
-    // Check total
-    uint64_t rhs_total = 0;
-    for (const auto& [_, slots] : rhs_type_slots.type_slots_map)
-      rhs_total += slots.size();
-    if (lhs_gc.total > rhs_total) return false;
+  if (!(lhs <= rhs.ToResourceView())) return false;
+  auto shard = lhs.GetGresMap().find("shard");
+  if (shard != lhs.GetGresMap().end() && !shard->second.IsZero() &&
+      !rhs.GetGres().name_type_slots_map.contains("shard")) {
+    auto gpu = lhs.GetGresMap().find("gpu");
+    if (gpu != lhs.GetGresMap().end() && !gpu->second.IsZero()) return false;
+    SharedDeviceMap selected;
+    return SelectShared(shard->second, rhs.GetSharedDevices(), &selected);
   }
-
   return true;
 }
 
@@ -659,6 +815,7 @@ bool operator<=(const ResourceView& lhs, const ResourceView& rhs) {
   if (lhs.m_memory_sw_bytes_ > rhs.m_memory_sw_bytes_) return false;
 
   for (const auto& [name, lhs_gc] : lhs.m_gres_map_) {
+    if (lhs_gc.IsZero()) continue;
     auto rhs_it = rhs.m_gres_map_.find(name);
     if (rhs_it == rhs.m_gres_map_.end()) return false;
     if (!(lhs_gc <= rhs_it->second)) return false;
@@ -799,6 +956,34 @@ NumaNodeInfo::operator crane::grpc::NumaNodeInfo() const {
 // ==================== ResourceInNodeV3 ====================
 
 ResourceInNodeV3& ResourceInNodeV3::operator+=(const ResourceInNodeV3& rhs) {
+  for (const auto& [slot, device] : rhs.m_shared_devices_) {
+    if (device.shard_count() == 0) continue;
+    auto it = m_shared_devices_.find(slot);
+    if (device.shard_count() > device.shard_total() ||
+        (it != m_shared_devices_.end() &&
+         (!SameSharedDeviceSnapshot(it->second, device) ||
+          it->second.shard_count() >
+              device.shard_total() - device.shard_count())))
+      throw std::invalid_argument(
+          "Shared resource addition violates snapshot/capacity");
+  }
+  for (const auto& [slot, device] : rhs.m_shared_devices_) {
+    if (device.shard_count() == 0) continue;
+    auto [it, inserted] = m_shared_devices_.try_emplace(slot, device);
+    if (!inserted)
+      SetSharedCount(&it->second,
+                     it->second.shard_count() + device.shard_count());
+  }
+  // Only inventory restores shared capacity on exclusive GPU release. An
+  // allocation accumulator may retain zero-count metadata after its last user.
+  auto gpu = rhs.m_gres_.name_type_slots_map.find("gpu");
+  if (m_shared_inventory_ && gpu != rhs.m_gres_.name_type_slots_map.end())
+    for (const auto& [type, slots] : gpu->second.type_slots_map)
+      for (const auto& slot : slots) {
+        auto it = m_shared_devices_.find(slot);
+        if (it != m_shared_devices_.end())
+          SetSharedCount(&it->second, it->second.shard_total());
+      }
   m_cpu_set_ += rhs.m_cpu_set_;
   m_memory_bytes_ += rhs.m_memory_bytes_;
   m_memory_sw_bytes_ += rhs.m_memory_sw_bytes_;
@@ -807,6 +992,39 @@ ResourceInNodeV3& ResourceInNodeV3::operator+=(const ResourceInNodeV3& rhs) {
 }
 
 ResourceInNodeV3& ResourceInNodeV3::operator-=(const ResourceInNodeV3& rhs) {
+  for (const auto& [slot, device] : rhs.m_shared_devices_) {
+    if (device.shard_count() == 0) continue;
+    auto it = m_shared_devices_.find(slot);
+    if (it == m_shared_devices_.end() ||
+        !SameSharedDeviceSnapshot(it->second, device) ||
+        device.shard_count() > it->second.shard_count())
+      throw std::invalid_argument(
+          "Shared resource subtraction violates snapshot/capacity");
+  }
+  auto gpu = rhs.m_gres_.name_type_slots_map.find("gpu");
+  if (m_shared_inventory_ && gpu != rhs.m_gres_.name_type_slots_map.end())
+    for (const auto& [type, slots] : gpu->second.type_slots_map)
+      for (const auto& slot : slots) {
+        auto it = m_shared_devices_.find(slot);
+        if (it != m_shared_devices_.end() &&
+            it->second.shard_count() != it->second.shard_total())
+          throw std::invalid_argument(
+              "Exclusive GPU conflicts with shared allocation");
+      }
+  for (const auto& [slot, device] : rhs.m_shared_devices_)
+    if (device.shard_count() != 0) {
+      auto& available = m_shared_devices_.at(slot);
+      SetSharedCount(&available,
+                     available.shard_count() - device.shard_count());
+      if (!m_shared_inventory_ && available.shard_count() == 0)
+        m_shared_devices_.erase(slot);
+    }
+  if (m_shared_inventory_ && gpu != rhs.m_gres_.name_type_slots_map.end())
+    for (const auto& [type, slots] : gpu->second.type_slots_map)
+      for (const auto& slot : slots) {
+        auto it = m_shared_devices_.find(slot);
+        if (it != m_shared_devices_.end()) SetSharedCount(&it->second, 0);
+      }
   m_cpu_set_ -= rhs.m_cpu_set_;
   ABSL_ASSERT(m_memory_bytes_ >= rhs.m_memory_bytes_);
   ABSL_ASSERT(m_memory_sw_bytes_ >= rhs.m_memory_sw_bytes_);
@@ -818,7 +1036,10 @@ ResourceInNodeV3& ResourceInNodeV3::operator-=(const ResourceInNodeV3& rhs) {
 
 bool ResourceInNodeV3::IsZero() const {
   return m_cpu_set_.IsZero() && m_memory_bytes_ == 0 &&
-         m_memory_sw_bytes_ == 0 && m_gres_.IsZero();
+         m_memory_sw_bytes_ == 0 && m_gres_.IsZero() &&
+         std::ranges::all_of(m_shared_devices_, [](const auto& entry) {
+           return entry.second.shard_count() == 0;
+         });
 }
 
 bool ResourceInNodeV3::IsExhausted() const {
@@ -831,6 +1052,8 @@ void ResourceInNodeV3::SetToZero() {
   m_memory_bytes_ = 0;
   m_memory_sw_bytes_ = 0;
   m_gres_.SetToZero();
+  m_shared_devices_.clear();
+  m_shared_inventory_ = false;
 }
 
 void ResourceInNodeV3::Ckmin(const ResourceInNodeV3& rhs) {
@@ -845,6 +1068,15 @@ void ResourceInNodeV3::Ckmin(const ResourceInNodeV3& rhs) {
   m_memory_bytes_ = std::min(m_memory_bytes_, rhs.m_memory_bytes_);
   m_memory_sw_bytes_ = std::min(m_memory_sw_bytes_, rhs.m_memory_sw_bytes_);
   m_gres_ = Intersection(m_gres_, rhs.m_gres_);
+  for (auto& [slot, device] : m_shared_devices_) {
+    auto it = rhs.m_shared_devices_.find(slot);
+    const auto count =
+        it != rhs.m_shared_devices_.end() &&
+                SameSharedDeviceSnapshot(device, it->second)
+            ? std::min(device.shard_count(), it->second.shard_count())
+            : 0;
+    SetSharedCount(&device, count);
+  }
 }
 
 const CpuSet& ResourceInNodeV3::GetCpuSet() const { return m_cpu_set_; }
@@ -877,14 +1109,26 @@ ResourceView ResourceInNodeV3::ToResourceView() const {
   view.SetMemoryBytes(m_memory_bytes_);
   view.SetMemorySwBytes(m_memory_sw_bytes_);
 
-  // Convert GRES slots to counts
+  // Whole GPU availability is nonlinear: the first shard occupies a GPU,
+  // subsequent shards do not consume additional physical devices.
   for (const auto& [name, type_slots_map] : m_gres_.name_type_slots_map) {
-    GresCount& gc = view.GetGresMap()[name];
     for (const auto& [type, slots] : type_slots_map.type_slots_map) {
-      uint64_t cnt = slots.size();
-      gc.total += cnt;
-      gc.specified[type] += cnt;
+      uint64_t count = 0;
+      for (const auto& slot : slots)
+        if (ExclusiveSlotAvailable(*this, name, slot)) ++count;
+      if (count == 0) continue;
+      auto& gc = view.GetGresMap()[name];
+      gc.total += count;
+      gc.specified[type] += count;
     }
+  }
+  for (const auto& [slot, device] : m_shared_devices_) {
+    if (device.shard_count() == 0) continue;
+    auto& gc = view.GetGresMap()["shard"];
+    if (device.shard_count() > std::numeric_limits<uint64_t>::max() - gc.total)
+      throw std::overflow_error("Aggregate shard count overflow");
+    gc.total += device.shard_count();
+    gc.specified[device.type()] += device.shard_count();
   }
 
   return view;
@@ -908,7 +1152,27 @@ bool operator<=(const ResourceInNodeV3& lhs, const ResourceInNodeV3& rhs) {
   if (lhs.GetCpuSet().cpu_count > rhs.GetCpuSet().cpu_count) return false;
   if (lhs.GetMemoryBytes() > rhs.GetMemoryBytes()) return false;
   if (lhs.GetMemorySwBytes() > rhs.GetMemorySwBytes()) return false;
-  return lhs.GetGres() <= rhs.GetGres();
+  if (!(lhs.GetGres() <= rhs.GetGres())) return false;
+  auto gpu = lhs.GetGres().name_type_slots_map.find("gpu");
+  if (gpu != lhs.GetGres().name_type_slots_map.end())
+    for (const auto& [type, slots] : gpu->second.type_slots_map)
+      for (const auto& slot : slots) {
+        if (!ExclusiveSlotAvailable(rhs, "gpu", slot)) return false;
+        auto shared = lhs.GetSharedDevices().find(slot);
+        if (!lhs.IsSharedInventory() &&
+            shared != lhs.GetSharedDevices().end() &&
+            shared->second.shard_count() != 0)
+          return false;
+      }
+  for (const auto& [slot, device] : lhs.GetSharedDevices()) {
+    if (device.shard_count() == 0) continue;
+    auto it = rhs.GetSharedDevices().find(slot);
+    if (it == rhs.GetSharedDevices().end() ||
+        !SameSharedDeviceSnapshot(device, it->second) ||
+        device.shard_count() > it->second.shard_count())
+      return false;
+  }
+  return true;
 }
 
 // ==================== ResourceV3 ====================
@@ -965,7 +1229,7 @@ bool ResourceV3::IsZero() const { return m_each_node_res_map_.empty(); }
 
 void ResourceV3::SetToZero() { m_each_node_res_map_.clear(); }
 
-ResourceView ResourceV3::View() const noexcept {
+ResourceView ResourceV3::View() const {
   ResourceView view;
   for (const auto& [_, res_in_node] : m_each_node_res_map_) {
     view += res_in_node.ToResourceView();
@@ -998,6 +1262,14 @@ ResourceInNodeV3::ResourceInNodeV3(const crane::grpc::ResourceInNodeV3& rhs) {
 
   // GRES
   m_gres_ = DedicatedResourceInNode(rhs.gres());
+  m_shared_inventory_ = rhs.shared_inventory();
+  for (const auto& [slot, device] : rhs.shared_devices()) {
+    if (slot != device.slot_id() ||
+        device.shard_count() > device.shard_total() ||
+        device.quota_bytes() != SharedQuota(device, device.shard_count()))
+      throw std::invalid_argument("Invalid shared resource snapshot");
+    m_shared_devices_.emplace(slot, device);
+  }
 }
 
 ResourceInNodeV3::operator crane::grpc::ResourceInNodeV3() const {
@@ -1015,6 +1287,9 @@ ResourceInNodeV3::operator crane::grpc::ResourceInNodeV3() const {
   // GRES
   *val.mutable_gres() =
       static_cast<crane::grpc::DedicatedResourceInNode>(m_gres_);
+  for (const auto& [slot, device] : m_shared_devices_)
+    (*val.mutable_shared_devices())[slot] = device;
+  val.set_shared_inventory(m_shared_inventory_);
 
   return val;
 }

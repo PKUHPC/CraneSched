@@ -13,6 +13,7 @@ gtest_discover_tests(dedicated_resource_test)
 add_executable(utilities_test
         AccountingTimeTest.cpp
         AffinityManagerTest.cpp
+        SharedResourceTest.cpp
         UtilitiesTest.cpp)
 target_link_libraries(utilities_test
         GTest::gtest

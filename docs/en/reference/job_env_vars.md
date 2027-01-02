@@ -350,6 +350,8 @@ These tables describe compute-node task environments with the switch enabled. Di
 | `SLURM_CPUS_ON_NODE`, `SLURM_CPUS_PER_TASK` | Current execution unit's CPU allocation on this node, and requested CPUs per task |
 | `SLURM_MEM_PER_NODE` | Current execution unit's memory on this node, as an integer in units of 1024² bytes without an `M` suffix |
 | `SLURM_GPUS_ON_NODE` | Positive job GPU count on this node, replaced by a positive step GPU count. A zero-GPU step does not clear an inherited value, so this variable alone is not proof of a step GPU allocation. |
+| `SLURM_SHARDS_ON_NODE` | Total shard count in the current shared allocation on this node. Generated only when the compatibility switch is enabled and shared shards are allocated; otherwise an inherited variable with this name is cleared. |
+| `SLURM_SHARD_MEM_PER_GPU` | Comma-separated per-GPU byte quotas for the current shared allocation in `PCI=<MiB>M` form (quota in MiB, floored, for example `0000:03:00.0=1024M`). Generated only when the switch is enabled and a PCI identity with a positive quota is present; otherwise an inherited variable with this name is cleared. |
 | `SLURM_CPU_BIND_TYPE` | Currently `none`; this does not imply support for Slurm's `--cpu-bind` option |
 | `SLURM_EXTERNAL_LAUNCHER` | Set to `1` for external launcher steps; `crun` also reads it to enable the mode. See [crun](../command/crun.md) |
 

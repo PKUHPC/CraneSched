@@ -59,13 +59,14 @@ CraneExpectedRich<void> ValidateGresRequest_(GresMap& gres, uint32_t node_count,
   constexpr auto max_count = std::numeric_limits<uint64_t>::max();
   for (const auto& [name, count] : gres) {
     if (!allow_legacy_request && name == "shard" &&
-        (count.total != 0 ||
-         std::ranges::any_of(count.specified, [](const auto& entry) {
-           return entry.second != 0;
-         }))) {
-      return std::unexpected(
-          FormatRichErr(CraneErrCode::ERR_INVALID_RESOURCE,
-                        "GRES 'shard' execution is not supported"));
+        (count.total != 0 || std::ranges::any_of(count.specified,
+                                                 [](const auto& entry) {
+                                                   return entry.second != 0;
+                                                 })) &&
+        node_count > 1) {
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_INVALID_RESOURCE,
+          "GRES 'shard' requests on multiple nodes are not supported"));
     }
     uint64_t typed_total = 0;
     for (const auto& [type, value] : count.specified) {
@@ -477,7 +478,14 @@ bool JobScheduler::Init() {
       recovered_requeued_pending_array_children;
   std::unordered_map<job_id_t, job_db_id_t> deferred_ended_job_db_ids_to_purge;
   std::vector<job_id_t> failed_recovered_running_job_ids;
-  auto fail_recovered_running_job = [this, &recovered_running_jobs](
+  absl::flat_hash_set<job_id_t> reconciled_recovered_job_ids;
+  auto release_recovered_allocation = [&](JobInCtld* job) {
+    if (reconciled_recovered_job_ids.erase(job->JobId()) == 0) return;
+    for (const auto& [craned_id, _] : job->AllocatedRes().EachNodeResMap())
+      g_meta_container->FreeResourceFromNode(craned_id, job->JobId());
+  };
+  auto fail_recovered_running_job = [this, &recovered_running_jobs,
+                                     &release_recovered_allocation](
                                         job_id_t job_id, const char* reason) {
     auto job_it = recovered_running_jobs.find(job_id);
     if (job_it == recovered_running_jobs.end()) return true;
@@ -513,6 +521,7 @@ bool JobScheduler::Init() {
           "PurgeEndedJobs failed for recovered running job #{} fallback.",
           job_id);
     }
+    release_recovered_allocation(job);
     recovered_running_jobs.erase(job_it);
     return true;
   };
@@ -706,10 +715,11 @@ bool JobScheduler::Init() {
       }
 
       bool defer_purge_for_array_tracking = false;
-      const bool is_legitimate_requeued_array_child =
-          job->IsArrayChild() && job->RequeueCount() > 0 &&
+      const bool is_legitimate_pending_array_child =
+          job->IsArrayChild() &&
+          (job->RequeueCount() > 0 || !job->IsArrayChildStarted()) &&
           job->ArrayJobId().has_value() && job->ArrayTaskId().has_value();
-      if (job->IsArrayChild() && !is_legitimate_requeued_array_child) {
+      if (job->IsArrayChild() && !is_legitimate_pending_array_child) {
         if (!mark_job_as_failed) {
           CRANE_ERROR(
               "Recovered array child #{} from pending queue, but array "
@@ -746,9 +756,11 @@ bool JobScheduler::Init() {
       }
 
       if (!mark_job_as_failed) {
-        if (is_legitimate_requeued_array_child) {
-          // Defer enqueueing requeued pending array children until all array
-          // parents are registered and parent/task validation succeeds.
+        if (is_legitimate_pending_array_child) {
+          // Defer enqueueing pending array children until all array parents are
+          // registered and parent/task validation succeeds. This includes
+          // requeued children and never-started children retained when an
+          // allocation commit failed.
           recovered_requeued_pending_array_children.push_back(
               {.parent_id = job->ArrayJobId().value(),
                .task_id = job->ArrayTaskId().value(),
@@ -859,7 +871,8 @@ bool JobScheduler::Init() {
   std::vector<step_db_id_t> orphaned_recovered_step_db_ids;
   bool mark_job_invalid_db_failed = false;
   auto mark_job_invalid = [this, &recovered_running_jobs,
-                           &mark_job_invalid_db_failed](JobInCtld* job) {
+                           &mark_job_invalid_db_failed,
+                           &release_recovered_allocation](JobInCtld* job) {
     job_id_t job_id = job->JobId();
     CRANE_ERROR(
         "[Job #{}] Running job without a valid daemon step, mark the job as "
@@ -915,6 +928,7 @@ bool JobScheduler::Init() {
           "pending queue.",
           job_id);
     }
+    release_recovered_allocation(job);
     auto it = recovered_running_jobs.find(job_id);
     return recovered_running_jobs.erase(it);
   };
@@ -931,6 +945,19 @@ bool JobScheduler::Init() {
     auto& records = it->second;
     std::vector<step_db_id_t> rejected;
     const bool outcome_changed = RecoverJobSteps(*job, records, rejected);
+    if (!IsFinishedStepStatus(job->Status()) && HasDaemonStep(*job) &&
+        !g_meta_container->MallocResources(job->JobId(), job->AllocatedRes(),
+                                           true)) {
+      CRANE_ERROR(
+          "Failed to reconcile persisted shared allocation for recovered job "
+          "#{}",
+          job_id);
+      job_it = mark_job_invalid(job.get());
+      if (mark_job_invalid_db_failed) return false;
+      step_snapshot.steps.erase(it);
+      continue;
+    }
+    reconciled_recovered_job_ids.insert(job->JobId());
     orphaned_recovered_step_db_ids.insert(orphaned_recovered_step_db_ids.end(),
                                           rejected.begin(), rejected.end());
     if (outcome_changed && !g_embedded_db_client->UpdateRuntimeAttrOfJob(
@@ -1752,9 +1779,6 @@ void JobScheduler::PutRecoveredJobIntoRunningQueueLock_(
   // already been evaluated, which is the same as before the restart.
   g_account_meta_container->MallocMetaResourceToRecoveredRunningJob(*job);
 
-  for (const CranedId& craned_id : job->CranedIds())
-    g_meta_container->MallocResourceFromNode(craned_id, job->JobId(),
-                                             job->AllocatedRes());
   if (!job->reservation.empty()) {
     std::optional<ResourceV3> resv_allocated_res;
     {
@@ -2280,6 +2304,24 @@ void JobScheduler::ScheduleThread_() {
           launch_job = child_holder.get();
         }
 
+        if (!g_meta_container->MallocResources(
+                launch_job->JobId(), job_in_scheduler->allocated_res, false)) {
+          if (!job_in_scheduler->actual_licenses.empty())
+            g_license_manager->FreeLicense(job_in_scheduler->actual_licenses);
+          g_account_meta_container->FreeMetaResource(*job_in_scheduler);
+          const std::string reason =
+              "Resources changed before allocation commit";
+          job->pending_reason = reason;
+          if (child_holder) {
+            child_holder->pending_reason = reason;
+            m_pending_job_map_.emplace(child_holder->JobId(),
+                                       std::move(child_holder));
+            m_pending_map_cached_size_.store(m_pending_job_map_.size(),
+                                             std::memory_order_relaxed);
+          }
+          continue;
+        }
+
         launch_job->SetCachedPriority(job_in_scheduler->priority);
         launch_job->SetStartTime(job_in_scheduler->start_time);
         launch_job->SetEndTime(end_time);
@@ -2321,9 +2363,6 @@ void JobScheduler::ScheduleThread_() {
         launch_job->allocated_craneds_regex =
             util::HostNameListToStr(launch_job->CranedIds());
 
-        for (CranedId const& craned_id : launch_job->CranedIds())
-          g_meta_container->MallocResourceFromNode(
-              craned_id, launch_job->JobId(), launch_job->AllocatedRes());
         if (launch_job->reservation != "") {
           g_meta_container->MallocResourceFromResv(
               launch_job->reservation, launch_job->ReservationCreationOrder(),
@@ -8147,10 +8186,10 @@ void JobScheduler::TerminateStepsOnOtherNodes(
   }
 }
 
-void SchedulerAlgo::NodeState::UpdateResource(absl::Time start_time,
-                                              absl::Time end_time,
-                                              const ResourceView& res,
-                                              bool is_release) {
+void SchedulerAlgo::NodeState::UpdateEffectiveResource(absl::Time start_time,
+                                                       absl::Time end_time,
+                                                       const ResourceView& res,
+                                                       bool is_release) {
   CRANE_ASSERT(part_node_state == nullptr);
   auto update = [&](NodeState* owner, absl::Time start, absl::Time end) {
     if (start >= end) return;
@@ -8183,7 +8222,9 @@ bool SchedulerAlgo::LocalScheduler::CalculateRunningNodesAndStartTime_(
     const absl::flat_hash_set<job_id_t>& preempting_set) {
   std::vector<NodeState*> nodes_to_sched;
   if (GetNodesAndTrySchedule_(now, job, &nodes_to_sched)) {
-    return MaterializeResource_(job);
+    if (!MaterializeResource_(job)) return false;
+    job->start_time = now;
+    return true;
   }
   if (nodes_to_sched.size() < job->node_num) {
     CRANE_TRACE(
@@ -8222,14 +8263,17 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
   std::priority_queue<node_info> topk_nodes_avail;
   int topk_ntasks_sum_avail = 0;
 
-  auto get_max_tasks = [&](const ResourceView& res_on_node) {
-    if (!(min_res_view <= res_on_node)) return 0;
+  auto get_max_tasks = [&](const NodeState* node_state,
+                           const ResourceView& res_on_node) {
+    const ResourceView available =
+        node_state->AdjustedAvailableResourceView(res_on_node);
+    if (!(min_res_view <= available)) return 0;
     if (job->req_task_res_view.IsZero()) {
       return static_cast<int>(job->ntasks_per_node_max);
     }
 
     uint64_t extra_capacity =
-        (res_on_node - min_res_view) / job->req_task_res_view;
+        (available - min_res_view) / job->req_task_res_view;
     uint64_t max_extra = job->ntasks_per_node_max - job->ntasks_per_node_min;
     return static_cast<int>(job->ntasks_per_node_min +
                             std::min(extra_capacity, max_extra));
@@ -8269,7 +8313,7 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
       continue;
     }
 
-    int ntasks_on_node_total = get_max_tasks(node_state->res_total);
+    int ntasks_on_node_total = get_max_tasks(node_state, node_state->res_total);
     if (ntasks_on_node_total == 0) {
       if constexpr (kAlgoTraceOutput) {
         CRANE_TRACE(
@@ -8340,7 +8384,7 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
         break;
       }
     } else {
-      if (get_max_tasks(node_state->res_avail) == 0) {
+      if (get_max_tasks(node_state, node_state->res_avail) == 0) {
         continue;
       }
 
@@ -8351,7 +8395,7 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
         min_res_on_node = ResourceView::Min(min_res_on_node, res);
       }
 
-      int ntasks_on_node_avail = get_max_tasks(min_res_on_node);
+      int ntasks_on_node_avail = get_max_tasks(node_state, min_res_on_node);
       if (ntasks_on_node_avail) {
         topk_ntasks_sum_avail += ntasks_on_node_avail;
         topk_nodes_avail.push(
@@ -8392,7 +8436,6 @@ bool SchedulerAlgo::LocalScheduler::GetNodesAndTrySchedule_(
       topk_nodes_avail.pop();
     }
     CRANE_ASSERT(rest_ntasks == 0);
-    job->start_time = now;
     job->craned_ids.clear();
     job->craned_ids.reserve(job->craned_id_to_task_num.size());
     for (const auto& [craned_id, _] : job->craned_id_to_task_num) {
@@ -8441,13 +8484,22 @@ bool SchedulerAlgo::LocalScheduler::Backfill_(
     const std::vector<NodeState*>& nodes_to_sched) {
   EarliestStartSubsetSelector scheduler(job, nodes_to_sched);
   if (!scheduler.CalcEarliestStartTime(now, job)) return false;
-  return job->start_time != now || MaterializeResource_(job);
+  if (job->start_time != now) return true;
+  return MaterializeResource_(job);
 }
 
 bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
     PdJobInScheduler* job,
     const std::vector<std::variant<PdJobInScheduler*, RnJobInScheduler*>>*
         resources_to_release) const {
+  auto clear_failed_plan = [&]() {
+    job->allocated_res.SetToZero();
+    job->resv_allocated_res.SetToZero();
+    job->node_affinities.clear();
+    job->start_time = absl::UnixEpoch();
+    return false;
+  };
+  if (job->planned_res.empty()) return clear_failed_plan();
   ResourceV3 allocated_res;
   ResourceV3 resv_allocated_res;
   JobInCtld::NodeAffinityMap node_affinities;
@@ -8465,7 +8517,16 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
               auto it =
                   released->allocated_res.EachNodeResMap().find(craned_id);
               if (it != released->allocated_res.EachNodeResMap().end()) {
-                available_res += it->second;
+                const ResourceInNodeV3 effective =
+                    node_state->EffectiveConcreteAllocation(it->second);
+                available_res += effective;
+                if (node_state->has_legacy_owner_) {
+                  for (auto& [slot, device] :
+                       available_res.GetSharedDevices()) {
+                    device.set_shard_count(0);
+                    device.set_quota_bytes(0);
+                  }
+                }
                 trial_affinity->ReleaseCpus(it->second.GetCpuSet().core_ids);
               }
             },
@@ -8475,14 +8536,29 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
 
     const auto& affinity =
         trial_affinity ? *trial_affinity : node_state->affinity_manager;
+    const ResourceView* selection = &planned_res;
+    std::optional<ResourceView> exclusive_selection;
+    if (job->exclusive) {
+      exclusive_selection = planned_res;
+      auto& gres = exclusive_selection->GetGresMap();
+      const auto shard = job->req_node_res_view.GetGresMap().find("shard");
+      if (shard != job->req_node_res_view.GetGresMap().end() &&
+          !shard->second.IsZero()) {
+        gres.erase("gpu");
+        gres["shard"] = shard->second;
+      } else {
+        gres.erase("shard");
+      }
+      selection = &*exclusive_selection;
+    }
     ResourceInNodeV3 feasible_res;
-    if (!planned_res.GetFeasibleResourceInNode(available_res, &feasible_res,
-                                               &affinity)) {
+    if (!selection->GetFeasibleResourceInNode(available_res, &feasible_res,
+                                              &affinity)) {
       CRANE_ERROR(
           "Failed to materialize planned resources for job #{} on craned {}; "
           "resource view and concrete resource state are inconsistent",
           job->job_id, craned_id);
-      return false;
+      return clear_failed_plan();
     }
     allocated_res.AddResourceInNode(craned_id, feasible_res);
     if (node->part_node_state)
@@ -8494,6 +8570,7 @@ bool SchedulerAlgo::LocalScheduler::MaterializeResource_(
           craned_id, std::make_unique<AffinityManager>(cpu_numa_map, cpu_ids));
   }
 
+  if (allocated_res.IsZero()) return clear_failed_plan();
   job->allocated_res = std::move(allocated_res);
   job->resv_allocated_res = std::move(resv_allocated_res);
   job->node_affinities = std::move(node_affinities);
@@ -8597,16 +8674,19 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
   const ResourceView min_res_required =
       job->req_node_res_view +
       job->req_task_res_view * job->ntasks_per_node_min;
-  auto get_capacity = [&](const ResourceView& available) -> uint32_t {
-    if (!(min_res_required <= available)) return 0;
+  auto get_capacity = [&](const NodeState* node_state,
+                          const ResourceView& available) -> uint32_t {
+    const ResourceView adjusted =
+        node_state->AdjustedAvailableResourceView(available);
+    if (!(min_res_required <= adjusted)) return 0;
     if (job->req_task_res_view.IsZero()) {
       return job->ntasks_per_node_max;
     }
 
-    uint64_t capacity =
-        (available - job->req_node_res_view) / job->req_task_res_view;
-    return static_cast<uint32_t>(
-        std::min<uint64_t>(capacity, job->ntasks_per_node_max));
+    const uint64_t extra =
+        (adjusted - min_res_required) / job->req_task_res_view;
+    return static_cast<uint32_t>(std::min<uint64_t>(
+        job->ntasks_per_node_min + extra, job->ntasks_per_node_max));
   };
 
   std::vector<uint32_t> node_capacity(nodes_to_sched.size());
@@ -8616,8 +8696,9 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
     const ResourceView& available = seg_trees[index].MinResource();
     if (job->exclusive && !(nodes_to_sched[index]->res_total <= available))
       return 0;
-    return get_capacity(job->exclusive ? nodes_to_sched[index]->res_total
-                                       : available);
+    return get_capacity(
+        nodes_to_sched[index],
+        job->exclusive ? nodes_to_sched[index]->res_total : available);
   };
   for (size_t i = 0; i < nodes_to_sched.size(); ++i) {
     node_capacity[i] = get_node_capacity(i);
@@ -8662,7 +8743,10 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
               absl::Time st = std::max(pj->start_time, seg_start);
               absl::Time ed = std::min(pj->end_time, seg_end);
               if (st >= ed) continue;
-              apply_to_tree(ni->second, st, ed, res, add);
+              apply_to_tree(
+                  ni->second, st, ed,
+                  nodes_to_sched[ni->second]->EffectiveAllocationView(res),
+                  add);
             }
           } else {
             for (const auto& [cid, res] : pj->allocated_res.EachNodeResMap()) {
@@ -8671,7 +8755,9 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
               absl::Time st = std::max(pj->start_time, seg_start);
               absl::Time ed = std::min(pj->end_time, seg_end);
               if (st >= ed) continue;
-              apply_to_tree(ni->second, st, ed, res.ToResourceView(), add);
+              const auto* node = nodes_to_sched[ni->second]->PhysicalNode();
+              apply_to_tree(ni->second, st, ed,
+                            node->EffectiveReleaseAllocationView(res), add);
             }
           }
         },
@@ -8720,11 +8806,11 @@ bool SchedulerAlgo::LocalScheduler::TryPreempt_(
     remaining_tasks -= task_num - job->ntasks_per_node_min;
   }
   CRANE_ASSERT(remaining_tasks == 0);
-  job->start_time = now;
   if (!MaterializeResource_(job, &job->preempted_jobs)) {
     job->preempted_jobs.clear();
     return false;
   }
+  job->start_time = now;
   return true;
 }
 
@@ -8836,6 +8922,7 @@ void SchedulerAlgo::NodeSelect(
   }
 
   for (auto& [craned_id, node_state] : node_state_map) {
+    node_state.FinalizeSharedReplay();
     node_state.InitTimeAvailResMap(now);
     node_state.affinity_manager.ReleaseCpus(
         node_state.res_avail_v3.GetCpuSet().core_ids);
@@ -8992,10 +9079,20 @@ void SchedulerAlgo::NodeSelect(
     bool ok = scheduler->CalculateRunningNodesAndStartTime_(
         now, job, pending.qos_preempt_map, m_preempting_set_);
 
-    if (job->start_time == now) {
+    if (ok && job->start_time == now) {
       job->reason.clear();
     } else {
-      if (job->reason.empty()) {
+      if (!ok) {
+        job->allocated_res.SetToZero();
+        job->resv_allocated_res.SetToZero();
+        job->node_affinities.clear();
+        job->planned_res.clear();
+        job->craned_id_to_task_num.clear();
+        job->craned_ids.clear();
+        job->preempted_jobs.clear();
+        job->start_time = absl::UnixEpoch();
+        if (job->reason.empty()) job->reason = "Resource";
+      } else if (job->reason.empty()) {
         job->reason = scheduler->has_blocked_job ? "Priority" : "Resource";
       }
       scheduler->has_blocked_job = true;
@@ -9461,6 +9558,29 @@ CraneExpectedRich<void> JobScheduler::AcquireJobAttributes(JobInCtld* job,
         job->partition_id));
   }
 
+  if (!is_recovery) {
+    auto shard = job->req_node_res_view.GetGresMap().find("shard");
+    if (shard != job->req_node_res_view.GetGresMap().end() &&
+        !shard->second.IsZero()) {
+      const bool has_explicit_shared = std::ranges::any_of(
+          part_it->second.nodes, [&](const std::string& craned_id) {
+            auto node = g_config.Nodes.find(craned_id);
+            if (node == g_config.Nodes.end()) return false;
+            return std::ranges::any_of(
+                node->second->shared_devices, [](const auto& entry) {
+                  return entry.second.shard_total() > 0 &&
+                         entry.second.discovery_state() !=
+                             crane::grpc::SHARED_DEVICE_EXCLUDED;
+                });
+          });
+      if (!has_explicit_shared)
+        return std::unexpected(FormatRichErr(
+            CraneErrCode::ERR_INVALID_RESOURCE,
+            "GRES 'shard' requests require an explicitly configured shared "
+            "GPU"));
+    }
+  }
+
   job->partition_priority = part_it->second.priority;
 
   const auto& part_meta = part_it->second;
@@ -9774,6 +9894,28 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
         "range"));
 
   const auto& job_to_ctld = job->JobToCtld();
+  const auto& job_gres = job->req_node_res_view.GetGresMap();
+  const auto shard_it = job_gres.find("shard");
+  const bool wants_shard =
+      shard_it != job_gres.end() && !shard_it->second.IsZero();
+  if (!recovering && wants_shard) {
+    if (job->node_num_max > 1 || job->node_num > 1)
+      return std::unexpected(FormatRichErr(
+          CraneErrCode::ERR_INVALID_RESOURCE,
+          "GRES 'shard' requests on multiple nodes are not supported"));
+    if (job_to_ctld.has_array_spec())
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                        "GRES 'shard' requests do not support job arrays"));
+    if (!job->reservation.empty())
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_PARAM,
+                        "GRES 'shard' requests do not support reservations"));
+    if (job->IsContainer())
+      return std::unexpected(
+          FormatRichErr(CraneErrCode::ERR_INVALID_RESOURCE,
+                        "GRES 'shard' requests do not support container jobs"));
+  }
   if (job_to_ctld.has_cpu_binding()) {
     const auto& binding = job_to_ctld.cpu_binding();
     if (binding.mode() != crane::grpc::CpuBinding::NONE &&
@@ -10089,6 +10231,10 @@ CraneExpectedRich<void> JobScheduler::CheckJobValidity(JobInCtld* job,
         }
       }
 
+      if (!recovering && wants_shard && selected_node_num > 1)
+        return std::unexpected(FormatRichErr(
+            CraneErrCode::ERR_INVALID_RESOURCE,
+            "GRES 'shard' requests on multiple nodes are not supported"));
       job->node_num = selected_node_num;
       if (job->node_num == 0) {
         job->SetReqTotalResView(job->req_node_res_view * job->node_num_min +
@@ -10159,7 +10305,14 @@ bool JobScheduler::RecoverJobSteps(
       step = std::make_unique<DaemonStepInCtld>();
     else
       step = std::make_unique<CommonStepInCtld>();
-    step->RecoverFromDb(job, record);
+    try {
+      step->RecoverFromDb(job, record);
+    } catch (const std::overflow_error& e) {
+      CRANE_ERROR("[Step #{}.{}] Cannot recover step: {}", job.JobId(),
+                  attr.step_id(), e.what());
+      rejected.push_back(attr.step_db_id());
+      return true;
+    }
     if (!terminal) {
       auto result = AcquireStepAttributes(step.get(), true);
       if (result) result = CheckStepValidity(step.get());
@@ -10237,9 +10390,25 @@ CraneExpected<void> JobScheduler::AcquireStepAttributes(StepInCtld* step,
     step->req_node_res_view.GetGresMap() =
         FromGrpcGresMap(step->StepToCtld().gres_per_node());
   }
-  auto gres_result =
-      ValidateGresRequest_(step->req_node_res_view.GetGresMap(), step->node_num,
-                           is_recovery || inherits_parent_gres);
+  const auto& step_gres = step->req_node_res_view.GetGresMap();
+  const auto shard_it = step_gres.find("shard");
+  const bool wants_shard =
+      shard_it != step_gres.end() && !shard_it->second.IsZero();
+  const bool parent_has_shared = std::ranges::any_of(
+      step->job->AllocatedRes().EachNodeResMap(), [](const auto& entry) {
+        return !entry.second.GetSharedDevices().empty();
+      });
+  if (!is_recovery && !inherits_parent_gres && wants_shard &&
+      (!parent_has_shared || step->node_num > 1)) {
+    CRANE_ERROR(
+        "Invalid GRES request for step #{}.{}: shard step requires a single "
+        "node with a shared parent allocation",
+        step->job_id, step->StepId());
+    return std::unexpected(CraneErrCode::ERR_INVALID_RESOURCE);
+  }
+  auto gres_result = ValidateGresRequest_(
+      step->req_node_res_view.GetGresMap(), step->node_num,
+      is_recovery || inherits_parent_gres || parent_has_shared);
   if (!gres_result) {
     CRANE_ERROR("Invalid GRES request for step #{}.{}: {}", step->job_id,
                 step->StepId(), gres_result.error().description());

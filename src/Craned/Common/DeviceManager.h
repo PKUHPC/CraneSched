@@ -61,6 +61,7 @@ struct DeviceMetaInConfig {
   std::optional<std::string> CdiName;  // CDI fully-qualified name for this slot
   std::optional<std::string>
       CniPipeline;  // MetaCNI pipeline name for network devices
+  std::string DmemRegion;
 };
 
 struct DeviceFileMeta {
@@ -79,6 +80,8 @@ struct BasicDevice {
   std::string type;
 
   DeviceEnvInjectorEnum env_injector;
+  std::string visibility_id;
+  std::string pci_addr;
   std::vector<DeviceFileMeta> device_file_metas;
 
   // CDI fully-qualified name, e.g. "nvidia.com/gpu=0". Set only when
@@ -119,6 +122,18 @@ class DeviceManager {
 
   static Common::EnvMap GetDevEnvMapByResInNode(
       const crane::grpc::DedicatedResourceInNode& res_in_node);
+  static Common::EnvMap GetDevEnvMapByResInNode(
+      const crane::grpc::ResourceInNodeV3& res_in_node);
+  static std::unordered_set<SlotId> AllocatedSlots(
+      const crane::grpc::ResourceInNodeV3& resource);
+  static void SetShardEnv(const crane::grpc::ResourceInNodeV3& resource,
+                          bool slurm_compatible, Common::EnvMap* env);
+
+  static std::expected<void, std::string> DiscoverSharedDevices(
+      SharedDeviceMap* devices, const std::filesystem::path& capacity_file =
+                                    "/sys/fs/cgroup/dmem.capacity");
+  static std::expected<void, std::string> ValidateSharedAllocation(
+      const crane::grpc::ResourceInNodeV3& resource);
 
   // Extract the device name from a CDI fully-qualified name.
   // CDI FQN format: "<vendor>/<class>=<device-name>"
@@ -140,5 +155,6 @@ class DeviceManager {
 // read only after init
 inline std::unordered_map<SlotId, std::unique_ptr<BasicDevice>>
     g_this_node_device;
+inline SharedDeviceMap g_this_node_shared_devices;
 
 }  // namespace Craned::Common

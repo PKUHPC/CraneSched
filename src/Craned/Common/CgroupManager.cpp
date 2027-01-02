@@ -50,6 +50,7 @@
 #endif
 
 #include "DeviceManager.h"
+#include "crane/FileDescriptor.h"
 #include "crane/OS.h"
 #include "crane/PluginClient.h"
 #include "crane/String.h"
@@ -1174,11 +1175,265 @@ std::unique_ptr<CgroupInterface> CgroupManager::CreateOrOpenV2Fast_(
                                     m_v2_fs_backend_);
 }
 
+bool CgroupManager::ShardLaunchBlocked() {
+  if (shard_launch_blocked.load()) return true;
+  if (shard_failure_marker.empty()) return false;
+  std::error_code ec;
+  const bool blocked = std::filesystem::exists(shard_failure_marker, ec);
+  if (blocked || ec) {
+    if (!shard_launch_blocked.exchange(true)) shard_drain_pending.store(true);
+  }
+  return blocked || bool(ec);
+}
+
+std::string CgroupManager::ShardQuarantineReason() {
+  std::lock_guard lock(shard_quarantine_mutex);
+  if (!shard_quarantine_reason.empty()) return shard_quarantine_reason;
+  return std::string(kShardQuarantineReasonPrefix) +
+         "Shared device quarantine requires reconciliation";
+}
+
+namespace {
+bool PersistShardMarker(const std::filesystem::path& marker,
+                        const std::string& reason) {
+  if (marker.empty()) return false;
+  const int fd =
+      open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+           0600);
+  if (fd >= 0) {
+    size_t written = 0;
+    while (written < reason.size()) {
+      const ssize_t n =
+          write(fd, reason.data() + written, reason.size() - written);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        CRANE_ERROR("Failed to record shared launch quarantine reason: {}",
+                    strerror(errno));
+        break;
+      }
+      written += static_cast<size_t>(n);
+    }
+    close(fd);
+    // The created file itself is the durable latch even if the disk ran out
+    // of space while recording the diagnostic reason.
+    return true;
+  }
+  if (errno == EEXIST) return true;
+  CRANE_ERROR("Cannot persist shared launch quarantine: {}", strerror(errno));
+  return false;
+}
+}  // namespace
+
+bool CgroupManager::RetryPersistShardQuarantine() {
+  if (!shard_launch_blocked.load()) return true;
+  if (shard_failure_marker.empty()) return false;
+  std::error_code ec;
+  if (std::filesystem::exists(shard_failure_marker, ec) && !ec) return true;
+  if (ec) return false;
+  return PersistShardMarker(shard_failure_marker, ShardQuarantineReason());
+}
+
+void CgroupManager::SetShardLaunchBlockedFromController() {
+  shard_launch_blocked.store(true);
+  shard_drain_pending.store(false);
+  std::lock_guard lock(shard_quarantine_mutex);
+  if (shard_quarantine_reason.empty())
+    shard_quarantine_reason = std::string(kShardQuarantineReasonPrefix) +
+                              "Controller holds the shared-device quarantine";
+}
+
+void CgroupManager::BlockShardLaunches(const std::string& reason) {
+  const std::string prefixed_reason =
+      std::string(kShardQuarantineReasonPrefix) + reason;
+  {
+    std::lock_guard lock(shard_quarantine_mutex);
+    shard_quarantine_reason = prefixed_reason;
+  }
+  const bool first_failure = !shard_launch_blocked.exchange(true);
+  const bool marker_persisted =
+      RetryPersistShardQuarantine() || shard_failure_marker.empty();
+  const bool needs_report =
+      first_failure || !marker_persisted || shard_drain_pending.load();
+  if (needs_report) {
+    CRANE_ERROR("Blocking new shard launches: {}", reason);
+    if (shard_failure_handler) {
+      const bool reported = shard_failure_handler(prefixed_reason);
+      shard_drain_pending.store(!reported);
+      if (!reported)
+        CRANE_ERROR(
+            "Failed to report shard quarantine drain to CraneCtld; will retry");
+    } else {
+      shard_drain_pending.store(true);
+    }
+  }
+}
+
+namespace {
+bool ApplySharedDmem(CgroupInterface* cg,
+                     const crane::grpc::ResourceInNodeV3& resource,
+                     bool recover) {
+  std::map<std::string, uint64_t> quotas;
+  for (const auto& [slot, allocation] : resource.shared_devices()) {
+    if (!allocation.enforce_device_memory()) continue;
+    if (allocation.shard_total() == 0 || allocation.shard_count() == 0 ||
+        allocation.shard_count() > allocation.shard_total() ||
+        allocation.capacity_bytes() / allocation.shard_total() == 0 ||
+        allocation.quota_bytes() !=
+            allocation.shard_count() *
+                (allocation.capacity_bytes() / allocation.shard_total()) ||
+        !quotas.emplace(allocation.region(), allocation.quota_bytes()).second)
+      return false;
+  }
+  if (quotas.empty()) return true;
+  if (!CgroupManager::IsCgV2()) return false;
+  // libcgroup and the filesystem fast path deliberately use the same dmem I/O.
+  if (!recover && !CgroupV2FsBackend::PrepareDmemAncestors(
+                      CgConstant::kSystemCgPathPrefix, cg->CgroupPath()))
+    return false;
+  return CgroupV2FsBackend::ApplyDmem(cg->CgroupPath(), quotas, recover);
+}
+
+std::string SharedSnapshotFileName(const std::string& name) {
+  // Hex encoding is collision-free and does not let separators escape the
+  // service-private snapshot directory.
+  constexpr char hex[] = "0123456789abcdef";
+  std::string filename;
+  filename.reserve(name.size() * 2);
+  for (const unsigned char byte : name) {
+    filename.push_back(hex[byte >> 4]);
+    filename.push_back(hex[byte & 15]);
+  }
+  return filename;
+}
+}  // namespace
+
+bool CgroupManager::SharedCgroupSnapshot(
+    CgroupInterface* cg, const crane::grpc::ResourceInNodeV3& resource,
+    bool recover) {
+  if (resource.shared_devices().empty()) return true;
+  if (shard_failure_marker.empty()) return false;
+  const auto directory =
+      shard_failure_marker.parent_path() / "shared-cgroup-snapshots";
+  if (!recover && !util::os::EnsureServiceDirectory(directory, 0700))
+    return false;
+  auto dir = util::os::OpenServiceDirectoryFd(AT_FDCWD, directory.c_str());
+  if (!dir) return false;
+  util::FileDescriptor fd(*dir);
+  struct stat identity{};
+  const auto actual_path =
+      IsCgV2() ? cg->CgroupPath() : MemoryCgroupPath(cg->CgroupName());
+  if (stat(actual_path.c_str(), &identity) != 0) return false;
+  const auto identity_line =
+      std::format("{}:{}\n", identity.st_dev, identity.st_ino);
+  const auto filename = SharedSnapshotFileName(cg->CgroupName());
+  if (!recover) {
+    std::string snapshot = identity_line;
+    if (!resource.AppendToString(&snapshot)) return false;
+    return util::os::WritePrivateFileAt(fd.Get(), directory, filename.c_str(),
+                                        snapshot)
+        .has_value();
+  }
+  const auto stored = util::os::ReadPrivateFileAt(
+      fd.Get(), directory, filename.c_str(), 1024 * 1024);
+  if (!stored || !*stored || !(*stored)->starts_with(identity_line))
+    return false;
+  crane::grpc::ResourceInNodeV3 old;
+  if (!old.ParseFromArray((*stored)->data() + identity_line.size(),
+                          (*stored)->size() - identity_line.size()) ||
+      old.shared_devices_size() != resource.shared_devices_size())
+    return false;
+  for (const auto& [slot, allocation] : resource.shared_devices()) {
+    const auto it = old.shared_devices().find(slot);
+    if (it == old.shared_devices().end() ||
+        !SameSharedDeviceSnapshot(it->second, allocation) ||
+        it->second.shard_count() != allocation.shard_count() ||
+        it->second.quota_bytes() != allocation.quota_bytes())
+      return false;
+  }
+  return DeviceManager::AllocatedSlots(old) ==
+         DeviceManager::AllocatedSlots(resource);
+}
+
+void CgroupManager::RemoveSharedCgroupSnapshot(const std::string& name) {
+  if (shard_failure_marker.empty()) return;
+  const auto directory =
+      shard_failure_marker.parent_path() / "shared-cgroup-snapshots";
+  auto dir = util::os::OpenServiceDirectoryFd(AT_FDCWD, directory.c_str());
+  if (!dir) return;
+  util::FileDescriptor fd(*dir);
+  const auto filename = SharedSnapshotFileName(name);
+  if (unlinkat(fd.Get(), filename.c_str(), 0) != 0 && errno != ENOENT)
+    CRANE_WARN("Cannot remove shared cgroup snapshot: {}", strerror(errno));
+}
+
+bool CgroupManager::VerifySharedCgroup(
+    CgroupInterface* cg, const crane::grpc::ResourceInNodeV3& resource) {
+  if (resource.shared_devices().empty()) return true;
+  bool acl_ok = true;
+  bool enforced = false;
+  for (const auto& [slot, allocation] : resource.shared_devices())
+    enforced |= allocation.enforce_device_memory();
+  if (enforced && cg) {
+#ifdef CRANE_ENABLE_BPF
+    acl_ok = IsCgV2() &&
+             bpf_runtime_info
+                 .VerifyDeviceAccess(cg->CgroupPath(),
+                                     DeviceManager::AllocatedSlots(resource))
+                 .has_value();
+#else
+    acl_ok = false;
+#endif
+  }
+  if (!cg || !acl_ok ||
+      (shard_snapshot_validator && !shard_snapshot_validator(resource)) ||
+      !SharedCgroupSnapshot(cg, resource, true) ||
+      !ApplySharedDmem(cg, resource, true)) {
+    BlockShardLaunches("Shared allocation/cgroup recovery verification failed");
+    return false;
+  }
+  return true;
+}
+
 CraneExpected<std::unique_ptr<CgroupInterface>>
 CgroupManager::AllocateAndGetCgroup(
     const std::string& cgroup_str,
     const crane::grpc::ResourceInNodeV3& resource, bool recover,
     std::uint64_t min_mem, CgroupLevel level) {
+  const bool legacy_shard = resource.gres().name_type_map().contains("shard") &&
+                            resource.shared_devices().empty();
+  if (resource.gres().name_type_map().contains("shard") && !legacy_shard) {
+    BlockShardLaunches(
+        "Shared allocation cannot also carry dedicated shard devices");
+    return std::unexpected(CraneErrCode::ERR_CGROUP);
+  }
+  if (legacy_shard && !recover) {
+    BlockShardLaunches(
+        "Legacy controller sent shard as an exclusive device slot");
+    return std::unexpected(CraneErrCode::ERR_CGROUP);
+  }
+  const bool shared = !resource.shared_devices().empty();
+  const auto relative_target =
+      std::filesystem::path(CgConstant::kRootCgNamePrefix) / cgroup_str;
+  const auto target_path =
+      IsCgV2() ? CgConstant::kSystemCgPathPrefix / relative_target
+               : MemoryCgroupPath(relative_target.string());
+  if (shared && !recover) {
+    std::error_code ec;
+    if (std::filesystem::exists(target_path, ec) || ec) {
+      BlockShardLaunches(
+          "Refusing to overwrite an existing shared allocation cgroup");
+      return std::unexpected(CraneErrCode::ERR_CGROUP);
+    }
+  }
+  if (!recover && ShardLaunchBlocked() &&
+      (shared || resource.gres().name_type_map().contains("gpu")))
+    return std::unexpected(CraneErrCode::ERR_CGROUP);
+  if (shared && shard_snapshot_validator &&
+      !shard_snapshot_validator(resource)) {
+    BlockShardLaunches(
+        "Shared allocation snapshot does not match local inventory");
+    return std::unexpected(CraneErrCode::ERR_CGROUP);
+  }
   // NOLINTBEGIN(readability-suspicious-call-argument)
   std::unique_ptr<CgroupInterface> cg_unique_ptr{nullptr};
   if (GetCgroupVersion() == CgConstant::CgroupVersion::CGROUP_V1) {
@@ -1202,12 +1457,18 @@ CgroupManager::AllocateAndGetCgroup(
   // NOLINTEND(readability-suspicious-call-argument)
 
   // If cgroup create/open is failed, fail fast.
-  if (cg_unique_ptr == nullptr)
+  if (cg_unique_ptr == nullptr) {
+    if (shared)
+      BlockShardLaunches("Failed to create/open shared allocation cgroup");
     return std::unexpected(CraneErrCode::ERR_CGROUP);
+  }
 
-  // Recovery only reopens the cgroup. Existing resource limits and BPF
-  // attachments/storage survive the daemon and need no per-cgroup replay.
-  if (recover) return cg_unique_ptr;
+  // Recovery never rewrites a running allocation's device-memory limits.
+  if (recover) {
+    if (!VerifySharedCgroup(cg_unique_ptr.get(), resource))
+      return std::unexpected(CraneErrCode::ERR_CGROUP);
+    return cg_unique_ptr;
+  }
 
   ResourceInNodeV3 res_v3(resource);
   if (min_mem != 0) {
@@ -1236,6 +1497,12 @@ CgroupManager::AllocateAndGetCgroup(
   const bool write_cpuset = level != CgroupLevel::TASK || !IsCgV2();
   bool ok = ResourceInNodeV3Allocator::Allocate(
       res_v3, cg_unique_ptr.get(), apply_device_policy, write_cpuset);
+  if (ok && shared) ok = ApplySharedDmem(cg_unique_ptr.get(), resource, false);
+  if (ok && shared)
+    ok = SharedCgroupSnapshot(cg_unique_ptr.get(), resource, false);
+  if (!ok && shared)
+    BlockShardLaunches(
+        "Shared allocation device ACL or dmem max/min application failed");
   if (ok && level == CgroupLevel::JOB) {
     if (auto pids_max = ComputeCgroupPidsMax(
             static_cast<double>(res_v3.GetCpuSet().cpu_count),
@@ -1248,6 +1515,7 @@ CgroupManager::AllocateAndGetCgroup(
     resource_span.SetStatus(crane::StatusCode::kError, "set_resource_failed");
 
   if (ok) return std::move(cg_unique_ptr);
+  if (shared) cg_unique_ptr->Destroy();  // Only the new, never-launched target.
   return std::unexpected(CraneErrCode::ERR_CGROUP);
 }
 
@@ -1299,6 +1567,9 @@ CraneErrCode CgroupManager::SetCgroupResource(
               util::ReadableDresInNode(res_v3.GetGres()));
 
   bool ok = ResourceInNodeV3Allocator::Allocate(res_v3, cg);
+  // Updating a live allocation must not silently change its dmem snapshot.
+  if (ok && !resource.shared_devices().empty())
+    ok = VerifySharedCgroup(cg, resource);
 
   resource_span.SetAttribute("cpu_count",
                              static_cast<double>(res_v3.GetCpuSet().cpu_count));
@@ -1415,8 +1686,7 @@ std::set<CgroupStrParsedIds> CgroupManager::GetIdsFromCgroupV2_(
 
 Common::EnvMap CgroupManager::GetResourceEnvMapByResInNode(
     const crane::grpc::ResourceInNodeV3& res_in_node) {
-  std::unordered_map env_map =
-      DeviceManager::GetDevEnvMapByResInNode(res_in_node.gres());
+  auto env_map = DeviceManager::GetDevEnvMapByResInNode(res_in_node);
 
   env_map.emplace(
       "CRANE_MEM_PER_NODE",
@@ -1425,9 +1695,9 @@ Common::EnvMap CgroupManager::GetResourceEnvMapByResInNode(
   return env_map;
 }
 
-void CgroupManager::KillAndDestroyCgroup(
+bool CgroupManager::KillAndDestroyCgroup(
     std::unique_ptr<CgroupInterface> cgroup) {
-  if (cgroup == nullptr) return;
+  if (cgroup == nullptr) return true;
 
   const auto cgroup_name = cgroup->CgroupName();
   const auto cgroup_path = cgroup->CgroupPath().string();
@@ -1439,6 +1709,7 @@ void CgroupManager::KillAndDestroyCgroup(
   ThawCgroupTreeBestEffort(cgroup->CgroupPath());
 
   int cnt = 0;
+  bool emptied = true;
   while (true) {
     if (cgroup->Empty()) break;
     if (cnt >= 5) {
@@ -1446,6 +1717,7 @@ void CgroupManager::KillAndDestroyCgroup(
           "Couldn't kill the processes in cgroup {} after {} times. "
           "Skipping it.",
           cgroup_name, cnt);
+      emptied = false;
       break;
     }
 
@@ -1456,6 +1728,12 @@ void CgroupManager::KillAndDestroyCgroup(
 
   cgroup->Destroy();
   CRANE_DEBUG("Cgroup {} destroyed.", cgroup_path);
+  return emptied;
+}
+
+bool CgroupManager::CleanupMayBeDeferred() {
+  return m_v2_fs_backend_ &&
+         m_v2_fs_backend_->CleanupMode() == CgroupV2CleanupMode::ASYNC_RMDIR;
 }
 
 CraneExpected<CgroupStrParsedIds> CgroupManager::GetIdsByPid(pid_t pid) {
@@ -2146,7 +2424,10 @@ bool CgroupV1::Empty() {
   return true;
 }
 
-void CgroupV1::Destroy() { CgroupInterface::Destroy(); }
+void CgroupV1::Destroy() {
+  if (Empty()) CgroupManager::RemoveSharedCgroupSnapshot(CgroupName());
+  CgroupInterface::Destroy();
+}
 
 #ifdef CRANE_ENABLE_BPF
 
@@ -2222,6 +2503,59 @@ bool CgroupManager::InitializeDeviceControl() {
         return false;
       }
       keys.push_back({type, meta.major, meta.minor});
+    }
+  }
+  if (!g_this_node_shared_devices.empty()) {
+    // Managed data nodes must include GPUs omitted from scheduler inventory;
+    // otherwise the BPF program's unmanaged-device allowance exposes them.
+    // Driver control nodes (nvidiactl/uvm/kfd) deliberately remain common.
+    for (const auto& directory :
+         {std::filesystem::path("/dev"), std::filesystem::path("/dev/dri")}) {
+      std::error_code ec;
+      if (!std::filesystem::exists(directory, ec)) {
+        if (ec) return false;
+        continue;
+      }
+      std::filesystem::directory_iterator entries(directory, ec);
+      if (ec) return false;
+      for (const auto& entry : entries) {
+        const auto filename = entry.path().filename().string();
+        auto numeric_suffix = [&](std::string_view prefix) {
+          return filename.starts_with(prefix) &&
+                 filename.size() > prefix.size() &&
+                 filename.find_first_not_of("0123456789", prefix.size()) ==
+                     std::string::npos;
+        };
+        const bool nvidia = directory == "/dev" && numeric_suffix("nvidia");
+        const bool drm = directory == "/dev/dri" &&
+                         (numeric_suffix("card") || numeric_suffix("renderD"));
+        if (!nvidia && !drm) continue;
+        auto device = DeviceManager::ConstructDevice(
+            "gpu", "", {entry.path().string()}, nvidia ? Nvidia : CommonDevice);
+        if (!device->Init()) return false;
+        const auto& file = device->device_file_metas.front();
+        if (file.op_type != 'c') return false;
+        std::string physical_slot = file.path;
+        for (const auto& [slot, configured] : g_this_node_device) {
+          if (configured->name != "gpu") continue;
+          const bool same_pci = !device->pci_addr.empty() &&
+                                device->pci_addr == configured->pci_addr;
+          const bool same_file = std::ranges::any_of(
+              configured->device_file_metas, [&](const auto& meta) {
+                return meta.major == file.major && meta.minor == file.minor;
+              });
+          if (same_pci || same_file) {
+            physical_slot = slot;
+            break;
+          }
+        }
+        auto& keys = device_keys_by_slot[physical_slot];
+        if (std::ranges::none_of(keys, [&](const auto& key) {
+              return key.type == BPF_DEVCG_DEV_CHAR &&
+                     key.major == file.major && key.minor == file.minor;
+            }))
+          keys.push_back({BPF_DEVCG_DEV_CHAR, file.major, file.minor});
+      }
     }
   }
   auto result = bpf_runtime_info.Initialize(device_keys_by_slot);
@@ -2413,6 +2747,7 @@ bool CgroupV2::Empty() {
 }
 
 void CgroupV2::Destroy() {
+  if (Empty()) CgroupManager::RemoveSharedCgroupSnapshot(CgroupName());
   // The kernel releases attachments and policy storage with the cgroup.
   // Failed removal must leave running processes protected.
   if (m_v2_fs_backend_) {
@@ -2772,12 +3107,20 @@ bool ResourceInNodeV3Allocator::Allocate(const ResourceInNodeV3& resource,
          type_slots_map.type_slots_map | std::ranges::views::values)
       all_request_slots.insert(slots.cbegin(), slots.cend());
   }
+  for (const auto& [slot, allocation] : resource.GetSharedDevices())
+    if (allocation.shard_count()) all_request_slots.insert(slot);
 
   if (!apply_device_policy) return ok;
 #ifdef CRANE_ENABLE_BPF
   // Supervisors receive BPF indices, not Craned's device discovery table.
   if (!CgroupManager::IsCgV2() && g_this_node_device.empty()) return ok;
 #else
+  for (const auto& [slot, allocation] : resource.GetSharedDevices()) {
+    if (allocation.enforce_device_memory() && CgroupManager::IsCgV2()) {
+      CRANE_ERROR("Enforced shard allocation requires device BPF support");
+      return false;
+    }
+  }
   if (g_this_node_device.empty()) return ok;
 #endif
 

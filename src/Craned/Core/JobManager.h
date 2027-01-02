@@ -41,10 +41,14 @@ using JobCleanupFutureMap =
 
 struct CompletingStepState {
   StepInstance* step = nullptr;
+  // Non-daemon step removed from JobInD::step_map is owned here while its
+  // cleanup is pending. Daemon steps remain owned by JobInD::step_map.
+  std::unique_ptr<StepInstance> owned_step;
   std::chrono::steady_clock::time_point completion_started_at{
       std::chrono::steady_clock::now()};
   int status_wait_count = 0;
   bool sigkill_sent = false;
+  bool cleanup_retry_only = false;
 };
 
 using StepToD = crane::grpc::StepToD;
@@ -258,6 +262,9 @@ class JobManager {
   void FreeStepAllocation_(std::vector<std::unique_ptr<StepInstance>>&& steps);
 
   void ResolveStepCleanupWaiters_(const StepKey& key, CraneErrCode result);
+  void FinishStepCleanupWaiters_(const StepKey& key, CraneErrCode result);
+  void MoveStepToCleanupRetry_(const StepKey& key, CompletingStepState state,
+                               bool failed);
 
   bool RunPrologWhenAllocSteps_(job_id_t job_id, step_id_t step_id,
                                 const EnvMap& job_env);
@@ -326,6 +333,10 @@ class JobManager {
   // Step ownership remains in m_job_map_ or in the cleanup caller; this map
   // only tracks cleanup polling state.
   absl::flat_hash_map<StepKey, CompletingStepState> m_completing_step_retry_map_
+      ABSL_GUARDED_BY(m_free_job_step_mtx_);
+  // Keys moved into a cleanup caller but not yet proven complete. Reconnect
+  // snapshots report them as Completing while cleanup is in flight.
+  absl::flat_hash_set<StepKey> m_cleanup_in_progress_keys_
       ABSL_GUARDED_BY(m_free_job_step_mtx_);
   using StepCleanupPromise = std::shared_ptr<std::promise<CraneErrCode>>;
   absl::flat_hash_map<StepKey, std::vector<StepCleanupPromise>>

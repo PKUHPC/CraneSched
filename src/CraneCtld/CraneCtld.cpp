@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <yaml-cpp/yaml.h>
 
+#include <charconv>
 #include <cxxopts.hpp>
 #include <filesystem>
 
@@ -515,6 +516,10 @@ void ParseConfig(int argc, char** argv) {
         g_config.JobFileOpenModeAppend = Ctld::kDefaultJobFileOpenModeAppend;
       }
 
+      const bool constrain_device_memory =
+          config["Craned"] &&
+          YamlValueOr<bool>(config["Craned"]["ConstrainDeviceMemory"], false);
+
       if (config["Nodes"]) {
         for (auto it = config["Nodes"].begin(); it != config["Nodes"].end();
              ++it) {
@@ -634,6 +639,8 @@ void ParseConfig(int argc, char** argv) {
           }
 
           DedicatedResourceInNode resourceInNode;
+          std::vector<SharedGpuConfig> shared_gpus;
+          std::vector<SharedShardConfig> shared_shards;
           if (node["gres"]) {
             if (node_ptr->flags[Ctld::NodeFlags::Future] &&
                 !node["gres"].IsNull() &&
@@ -648,13 +655,52 @@ void ParseConfig(int argc, char** argv) {
                  gres_it != node["gres"].end(); ++gres_it) {
               const auto& gres_node = gres_it->as<YAML::Node>();
               const auto& device_name = gres_node["name"].as<std::string>();
-              const auto& device_type = gres_node["type"].as<std::string>();
+              const auto device_type =
+                  YamlValueOr<std::string>(gres_node["type"], "");
+              if (device_name == "shard") {
+                if (!gres_node["Count"] || !gres_node["Count"].IsScalar())
+                  throw std::invalid_argument(
+                      "shard GRES requires an integer Count");
+                const auto text = gres_node["Count"].Scalar();
+                uint64_t count;
+                const auto [end, error] = std::from_chars(
+                    text.data(), text.data() + text.size(), count);
+                if (error != std::errc{} || end != text.data() + text.size())
+                  throw std::invalid_argument("Invalid shard Count: " + text);
+                SharedShardConfig shared{device_type, {}, count};
+                auto expand = [&](const std::string& pattern) {
+                  std::list<std::string> paths;
+                  if (!util::ParseHostList(pattern, &paths) || paths.empty())
+                    throw std::invalid_argument(
+                        "Invalid shard DeviceFile pattern: " + pattern);
+                  shared.device_files.insert(shared.device_files.end(),
+                                             paths.begin(), paths.end());
+                };
+                if (gres_node["DeviceFileRegex"])
+                  expand(gres_node["DeviceFileRegex"].as<std::string>());
+                if (gres_node["DeviceFileList"]) {
+                  if (!gres_node["DeviceFileList"].IsSequence())
+                    throw std::invalid_argument(
+                        "shard DeviceFileList must be a sequence");
+                  for (const auto& path : gres_node["DeviceFileList"])
+                    expand(path.as<std::string>());
+                }
+                node_ptr->gres_order.push_back(
+                    {"shard", device_type, shared.device_files});
+                if (std::ranges::find(g_config.GresOrder, "shard") ==
+                    g_config.GresOrder.end())
+                  g_config.GresOrder.push_back("shard");
+                shared_shards.push_back(std::move(shared));
+                continue;
+              }
               if (std::ranges::find(g_config.GresOrder, device_name) ==
                   g_config.GresOrder.end())
                 g_config.GresOrder.push_back(device_name);
               Ctld::Config::Node::GresResource resource_order{device_name,
                                                               device_type,
                                                               {}};
+              const auto region =
+                  YamlValueOr<std::string>(gres_node["DmemRegion"], "");
               if (gres_node["DeviceFileRegex"]) {
                 std::list<std::string> device_path_list;
                 if (!util::ParseHostList(gres_node["DeviceFileRegex"].Scalar(),
@@ -668,6 +714,9 @@ void ParseConfig(int argc, char** argv) {
                   resource_order.devices.push_back(device_path);
                   resourceInNode.name_type_slots_map[device_name][device_type]
                       .emplace(device_path);
+                  if (device_name == "gpu")
+                    shared_gpus.push_back(
+                        {device_path, device_type, region, 1});
                 }
               }
 
@@ -700,10 +749,23 @@ void ParseConfig(int argc, char** argv) {
                   resourceInNode.name_type_slots_map[device_name][device_type]
                       .emplace(device_path_list.front());
                   resource_order.devices.push_back(device_path_list.front());
+                  if (device_name == "gpu")
+                    shared_gpus.push_back({device_path_list.front(),
+                                           device_type, region,
+                                           device_path_list.size()});
                 }
               }
               node_ptr->gres_order.push_back(std::move(resource_order));
             }
+          }
+
+          try {
+            node_ptr->shared_devices = NormalizeSharedDevices(
+                shared_gpus, shared_shards, constrain_device_memory);
+          } catch (const std::exception& e) {
+            CRANE_ERROR("Invalid shared GPU configuration for node '{}': {}",
+                        node["name"].Scalar(), e.what());
+            std::exit(1);
           }
 
           auto hostname_it = node_hostname_list.begin();
@@ -1012,8 +1074,11 @@ void ParseConfig(int argc, char** argv) {
         }
       }
 
-    } catch (YAML::BadFile& e) {
-      CRANE_CRITICAL("Can't open config file {}: {}", config_path, e.what());
+    } catch (const YAML::Exception& e) {
+      CRANE_CRITICAL("Invalid config file {}: {}", config_path, e.what());
+      std::exit(1);
+    } catch (const std::invalid_argument& e) {
+      CRANE_CRITICAL("Invalid GPU/shard configuration: {}", e.what());
       std::exit(1);
     }
   } else {

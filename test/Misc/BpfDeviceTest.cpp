@@ -227,9 +227,9 @@ class BpfDeviceKernel : public testing::Test {
     int cg_fd = open(group.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     EXPECT_GE(prog_fd, 0);
     EXPECT_GE(cg_fd, 0);
-    EXPECT_EQ(bpf_prog_attach(prog_fd, cg_fd, BPF_CGROUP_DEVICE,
-                              BPF_F_ALLOW_OVERRIDE),
-              0);
+    EXPECT_EQ(
+        bpf_prog_attach(prog_fd, cg_fd, BPF_CGROUP_DEVICE, BPF_F_ALLOW_MULTI),
+        0);
     if (cg_fd >= 0) close(cg_fd);
     if (prog_fd >= 0) close(prog_fd);
   }
@@ -465,6 +465,18 @@ TEST_F(BpfDeviceKernel, ReusesLargerMapsWithCompatibleFlags) {
   EXPECT_EQ(OpenIn(task, "/dev/zero", O_RDONLY), EPERM);
 }
 
+TEST_F(BpfDeviceKernel, ChildPolicyCannotExpandParentAndRecoveryIsReadOnly) {
+  auto job = Group(cgroup_, "shard_job");
+  auto step = Group(job, "shard_step");
+  ASSERT_TRUE(runtime_->SetDeviceAccess(job, {"null"}, true, true, true));
+  ASSERT_TRUE(runtime_->SetDeviceAccess(step, {"pair"}, true, true, true));
+  EXPECT_EQ(OpenIn(step, "/dev/null", O_RDWR), 0);
+  EXPECT_EQ(OpenIn(step, "/dev/zero", O_RDONLY), EPERM);
+  EXPECT_TRUE(runtime_->VerifyDeviceAccess(job, {"null"}));
+  EXPECT_FALSE(runtime_->VerifyDeviceAccess(job, {"pair"}));
+  EXPECT_EQ(OpenIn(step, "/dev/zero", O_RDONLY), EPERM);
+}
+
 TEST_F(BpfDeviceKernel, InheritanceUpdatesRestartAndReclamation) {
   auto indices = runtime_->DeviceIndicesBySlot();
   EXPECT_EQ(indices.at("null").front(), indices.at("pair").front());
@@ -522,7 +534,11 @@ TEST_F(BpfDeviceKernel, InheritanceUpdatesRestartAndReclamation) {
   EXPECT_EQ(OpenIn(leaf, "/dev/zero", O_RDWR), 0);
   auto changed = device_keys_by_slot_;
   changed["added"] = {{BPF_DEVCG_DEV_CHAR, 1, 7}};
-  EXPECT_FALSE(runtime_->Initialize(changed));
+  auto extended = runtime_->Initialize(changed);
+  ASSERT_FALSE(extended);
+  EXPECT_EQ(extended.error(),
+            "Cannot add managed device keys while device policies are active; "
+            "drain all jobs before changing device configuration");
   EXPECT_EQ(runtime_->DeviceIndicesBySlot(), indices);
 
   BpfRuntimeInfo supervisor(paths_);
@@ -532,7 +548,7 @@ TEST_F(BpfDeviceKernel, InheritanceUpdatesRestartAndReclamation) {
   EXPECT_EQ(OpenIn(leaf, "/dev/null", O_WRONLY), 0);
   EXPECT_EQ(OpenIn(leaf, "/dev/null", O_RDWR), EPERM);
 
-  // A non-ready attachment rejects managed devices before publication.
+  // Before the new catalog is installed /dev/full is still unmanaged.
   auto staging = Group(step, "staging");
   AttachUnready(staging);
   EXPECT_EQ(OpenIn(staging, "/dev/null", O_RDONLY), EPERM);
@@ -546,6 +562,26 @@ TEST_F(BpfDeviceKernel, InheritanceUpdatesRestartAndReclamation) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   EXPECT_EQ(PolicyCount(), 0);
   EXPECT_EQ(PinnedId("device_access", true), program_id);
+
+  // With all policies drained the catalog may be extended forward.
+  extended = runtime_->Initialize(changed);
+  ASSERT_TRUE(extended) << extended.error();
+  auto updated = runtime_->DeviceIndicesBySlot();
+  for (const auto& [slot, values] : indices)
+    EXPECT_EQ(updated.at(slot), values);
+  EXPECT_EQ(updated.at("added").size(), 1);
+  ASSERT_TRUE(fs::create_directory(cgroup_));
+  groups_.push_back(cgroup_);
+  auto extended_staging = Group(cgroup_, "extended_staging");
+  AttachUnready(extended_staging);
+  EXPECT_EQ(OpenIn(extended_staging, "/dev/full", O_RDONLY), EPERM);
+  EXPECT_EQ(OpenIn(extended_staging, "/dev/random", O_RDONLY), 0);
+  for (auto it = groups_.rbegin(); it != groups_.rend(); ++it)
+    ASSERT_EQ(rmdir(it->c_str()), 0) << *it << ": " << strerror(errno);
+  groups_.clear();
+  for (int i = 0; i < 200 && PolicyCount() != 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_EQ(PolicyCount(), 0);
 }
 
 TEST_F(BpfDeviceKernel, CapacityAndInvalidIndex) {

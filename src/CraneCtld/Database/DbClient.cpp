@@ -18,11 +18,14 @@
 
 #include "DbClient.h"
 
+#include <google/protobuf/util/json_util.h>
+
 #include <algorithm>
 #include <bsoncxx/exception/exception.hpp>
 #include <cstdint>
 #include <limits>
 #include <mongocxx/exception/exception.hpp>
+#include <stdexcept>
 
 #include "crane/AccountingTime.h"
 
@@ -1133,6 +1136,21 @@ bool MongodbClient::FetchJobRecords(
         auto* gres_map_ptr = mutable_allocated_res_view->mutable_gres_map();
         *gres_map_ptr = ToGrpcGresMap(
             BsonToGresMap(view["device_map"].get_document().value));
+        job_info.clear_allocated_res();
+        if (auto allocation = view["res_alloc"]; allocation) {
+          const auto nodes = allocation.get_document().value;
+          auto resources = BsonToResourceV3(nodes);
+          bool has_snapshot = nodes.empty();
+          for (auto elem : nodes) {
+            if (elem.get_value().get_document().value["allocation_snapshot"]) {
+              has_snapshot = true;
+              break;
+            }
+          }
+          if (has_snapshot)
+            *job_info.mutable_allocated_res() =
+                static_cast<crane::grpc::ResourceV3>(resources);
+        }
         if (auto env_elem = view["env"]; env_elem) {
           auto env_doc =
               bsoncxx::from_json(std::string(env_elem.get_string().value));
@@ -3146,8 +3164,13 @@ void MongodbClient::DocumentAppendItem_(document& doc, const std::string& key,
   sub_doc.append(
       kvp("memory", static_cast<std::int64_t>(value.GetMemoryBytes())));
 
-  // Store gres as GresMap (counts), not DedicatedResourceInNode (slot IDs)
+  // Store gres as GresMap (counts), not DedicatedResourceInNode (slot IDs).
   DocumentAppendItem_(sub_doc, "gres", value.ToResourceView().GetGresMap());
+  std::string snapshot;
+  const auto proto = static_cast<crane::grpc::ResourceInNodeV3>(value);
+  if (!google::protobuf::util::MessageToJsonString(proto, &snapshot).ok())
+    throw std::runtime_error("Unable to serialize allocation snapshot");
+  sub_doc.append(kvp("allocation_snapshot", snapshot));
   doc.append(kvp(key, sub_doc));
 }
 
@@ -3970,6 +3993,15 @@ ResourceInNodeV3 MongodbClient::BsonToResourceInNodeV3(
     const bsoncxx::document::view& doc) {
   ResourceInNodeV3 res;
   try {
+    if (auto snapshot = doc["allocation_snapshot"];
+        snapshot && snapshot.type() == bsoncxx::type::k_string) {
+      crane::grpc::ResourceInNodeV3 proto;
+      if (!google::protobuf::util::JsonStringToMessage(
+               std::string(snapshot.get_string().value), &proto)
+               .ok())
+        throw std::runtime_error("Invalid historical allocation snapshot");
+      return ResourceInNodeV3(proto);
+    }
     res.GetCpuSet().cpu_count =
         cpu_t::from_raw_value(doc["cpu"].get_int64().value);
     res.SetMemoryBytes(doc["memory"].get_int64().value);
@@ -4450,6 +4482,8 @@ MongodbClient::document MongodbClient::JobInEmbeddedDbToDocument_(
                                         : nullptr);
   AppendRequestFields_(doc, job_to_ctld.ntasks(), gres ? &*gres : nullptr,
                        FromGrpcGresMap(job_to_ctld.gres_per_node()));
+  DocumentAppendItem_(doc, "res_alloc",
+                      ResourceV3(runtime_attr.allocated_res()));
   return doc;
 }
 
@@ -4639,6 +4673,7 @@ MongodbClient::document MongodbClient::JobInCtldToDocument_(JobInCtld* job) {
       runtime.has_requested_gres() ? &runtime.requested_gres() : nullptr);
   AppendRequestFields_(doc, job->ntasks, gres ? &*gres : nullptr,
                        FromGrpcGresMap(request.gres_per_node()));
+  DocumentAppendItem_(doc, "res_alloc", job->AllocatedRes());
   return doc;
 }
 
@@ -4932,10 +4967,22 @@ void MongodbClient::ViewToStepInfo_(const bsoncxx::document::view& view,
       static_cast<crane::grpc::JobType>(view["type"].get_int32().value));
 
   step_info->set_extra_attr(view["extra_attr"].get_string().value.data());
-  auto allocated_res_view =
-      BsonToResourceV3(view["res_alloc"].get_document().value).View();
+  const auto allocated_res_doc = view["res_alloc"].get_document().value;
+  auto allocated_res = BsonToResourceV3(allocated_res_doc);
+  auto allocated_res_view = allocated_res.View();
   *step_info->mutable_allocated_res_view() =
       static_cast<crane::grpc::ResourceView>(allocated_res_view);
+  bool has_allocation_snapshot = false;
+  for (auto elem : allocated_res_doc) {
+    auto node = elem.get_value().get_document().value;
+    if (node["allocation_snapshot"]) {
+      has_allocation_snapshot = true;
+      break;
+    }
+  }
+  if (has_allocation_snapshot)
+    *step_info->mutable_allocated_res() =
+        static_cast<crane::grpc::ResourceV3>(allocated_res);
   step_info->mutable_allocated_res_view()->set_cpu_count(
       ConvertCpuCountForClient(allocated_res_view.GetCpuCount()));
   step_info->set_step_type(

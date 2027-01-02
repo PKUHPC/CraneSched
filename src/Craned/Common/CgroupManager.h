@@ -30,7 +30,12 @@
 #include <libcgroup.h>
 #include <semaphore.h>
 
+#include <atomic>
+#include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -599,6 +604,28 @@ class CgroupManager {
       CgroupInterface* cg, const crane::grpc::ResourceInNodeV3& resource,
       std::uint64_t min_mem = 0U);
 
+  // Configured only by Craned; supervisors validate the trusted snapshot and
+  // pre-created limits. The local latch closes before attempting a drain RPC.
+  inline static std::atomic_bool shard_launch_blocked{false};
+  inline static std::atomic_bool shard_drain_pending{false};
+  inline static std::filesystem::path shard_failure_marker;
+  inline static std::mutex shard_quarantine_mutex;
+  inline static std::string shard_quarantine_reason;
+  static bool ShardLaunchBlocked();
+  static std::string ShardQuarantineReason();
+  static void SetShardLaunchBlockedFromController();
+  static bool RetryPersistShardQuarantine();
+  inline static std::function<bool(const std::string&)> shard_failure_handler;
+  inline static std::function<bool(const crane::grpc::ResourceInNodeV3&)>
+      shard_snapshot_validator;
+  static void BlockShardLaunches(const std::string& reason);
+  static bool VerifySharedCgroup(CgroupInterface* cg,
+                                 const crane::grpc::ResourceInNodeV3& resource);
+  static bool SharedCgroupSnapshot(
+      CgroupInterface* cg, const crane::grpc::ResourceInNodeV3& resource,
+      bool recover);
+  static void RemoveSharedCgroupSnapshot(const std::string& cgroup_name);
+
   /**
    * \brief Job-level cgroup allocation with INT/overflow CPU pool routing.
    * INT jobs → crane/job_<id> (cpuset bound), overflow →
@@ -621,7 +648,10 @@ class CgroupManager {
   static Common::EnvMap GetResourceEnvMapByResInNode(
       const crane::grpc::ResourceInNodeV3& res_in_node);
 
-  static void KillAndDestroyCgroup(std::unique_ptr<CgroupInterface> cgroup);
+  // Returns false when processes remain after the bounded kill loop. Deferred
+  // cgroup-v2 directory removal is reported separately by CleanupMayBeDeferred.
+  static bool KillAndDestroyCgroup(std::unique_ptr<CgroupInterface> cgroup);
+  static bool CleanupMayBeDeferred();
 
   // --- CPU Pool Management ---
   // All state modifications below must be called from event loop only.

@@ -547,4 +547,217 @@ TEST_F(ReservationFlexTest, BackfillMatchesPerSecondFeasibility) {
       EXPECT_EQ(job.start_time, At(expected)) << duration;
   }
 }
+
+class SharedPlannerTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    saved_config_ = std::move(g_config);
+    saved_nodes_ = std::move(g_meta_container);
+    saved_licenses_ = std::move(g_license_manager);
+    g_config = Config{};
+    g_config.ScheduledBatchSize = 100;
+    g_config.DefaultPartition = "batch";
+    auto node = std::make_shared<Config::Node>();
+    node->cpu = 8;
+    node->memory_bytes = 1ULL << 30;
+    node->node_hostname = node->node_addr = "n1";
+    node->dedicated_resource["gpu"]["a100"].insert("/dev/nvidia3");
+    node->dedicated_resource["gpu"]["h100"].insert("/dev/nvidia4");
+    node->shared_devices = NormalizeSharedDevices(
+        {{"/dev/nvidia3", "a100", "nvidia/0000:03:00/vidmem"}},
+        {{"", {"/dev/nvidia3"}, 16}}, true);
+    g_config.Nodes.emplace("n1", node);
+    g_config.NodeOrder.push_back("n1");
+    g_config.Partitions["batch"].nodes.emplace("n1");
+    g_config.PartitionOrder = {"batch"};
+    g_meta_container = std::make_unique<CranedMetaContainer>();
+    g_meta_container->InitFromConfig(g_config);
+    auto remote = crane::grpc::CranedRemoteMeta{};
+    remote.set_shard_protocol_version(kShardProtocolVersion);
+    auto device = node->shared_devices.at("/dev/nvidia3");
+    device.set_pci_addr("0000:03:00.0");
+    device.set_capacity_bytes(16ULL << 30);
+    device.set_quota_bytes(16ULL << 30);
+    device.set_discovery_state(crane::grpc::SHARED_DEVICE_USABLE);
+    (*remote.mutable_shared_devices())[device.slot_id()] = device;
+    g_meta_container->CranedUp("n1", remote);
+    g_license_manager = std::make_unique<LicenseManager>();
+    pending_.reserve(8);
+    running_.reserve(4);
+  }
+
+  void TearDown() override {
+    g_meta_container = std::move(saved_nodes_);
+    g_license_manager = std::move(saved_licenses_);
+    g_config = std::move(saved_config_);
+  }
+
+  ResourceInNodeV3 SharedAllocation(uint64_t shards) {
+    ResourceInNodeV3 result;
+    result.GetCpuSet().cpu_count = cpu_t{1};
+    result.SetMemoryBytes(1ULL << 20);
+    result.SetMemorySwBytes(1ULL << 20);
+    auto device = g_meta_container->GetCranedMetaPtr("n1")
+                      ->res_total.GetSharedDevices()
+                      .at("/dev/nvidia3");
+    device.set_shard_count(shards);
+    device.set_quota_bytes(shards *
+                           (device.capacity_bytes() / device.shard_total()));
+    result.GetSharedDevices().emplace("/dev/nvidia3", device);
+    return result;
+  }
+
+  ResourceInNodeV3 WholeGpu(const std::string& type, const std::string& slot) {
+    ResourceInNodeV3 result;
+    result.GetCpuSet().cpu_count = cpu_t{1};
+    result.SetMemoryBytes(1ULL << 20);
+    result.SetMemorySwBytes(1ULL << 20);
+    result.GetGres().name_type_slots_map["gpu"].type_slots_map[type].insert(
+        slot);
+    return result;
+  }
+
+  ResourceInNodeV3 LegacyShardAllocation() {
+    ResourceInNodeV3 result;
+    result.GetCpuSet().cpu_count = cpu_t{1};
+    result.SetMemoryBytes(1ULL << 20);
+    result.SetMemorySwBytes(1ULL << 20);
+    result.GetGres()
+        .name_type_slots_map["shard"]
+        .type_slots_map["legacy"]
+        .insert("/dev/shard0");
+    return result;
+  }
+
+  void Running(job_id_t id, const absl::Time& end,
+               const ResourceInNodeV3& allocation,
+               const std::string& qos = "low") {
+    JobInCtld source;
+    source.SetJobId(id);
+    source.partition_id = "batch";
+    source.SetStartTime(At(90));
+    source.SetEndTime(end);
+    source.qos = qos;
+    ResourceV3 wrapped;
+    wrapped.AddResourceInNode("n1", allocation);
+    source.SetAllocatedRes(std::move(wrapped));
+    running_.push_back(std::make_unique<RnJobInScheduler>(&source));
+    running_.back()->qos = qos;
+  }
+
+  PdJobInScheduler& Pending(const std::string& gres_name, GresCount count,
+                            const std::string& qos = "high") {
+    JobInCtld source;
+    source.SetJobId(next_id_++);
+    source.partition_id = "batch";
+    source.time_limit = absl::Seconds(10);
+    source.node_num = 1;
+    source.ntasks = 1;
+    source.ntasks_per_node_min = 1;
+    source.ntasks_per_node_max = 1;
+    source.exclusive = false;
+    source.qos = qos;
+    source.req_node_res_view.SetCpuCount(cpu_t{1});
+    source.req_node_res_view.SetMemoryBytes(1ULL << 20);
+    source.req_node_res_view.SetMemorySwBytes(1ULL << 20);
+    source.req_node_res_view.GetGresMap()[gres_name] = std::move(count);
+    source.req_total_res_view = source.req_node_res_view;
+    source.included_nodes.insert("n1");
+    pending_.push_back(std::make_unique<PdJobInScheduler>(&source));
+    return *pending_.back();
+  }
+
+  void Schedule(bool with_preemption = false) {
+    BasicPriority priority;
+    SchedulerAlgo algo(&priority);
+    SchedulerAlgo::PendingJobGroups groups(pending_, with_preemption);
+    if (with_preemption) groups.qos_preempt_map["high"] = {"low"};
+    algo.NodeSelect(
+        At(100), running_, groups,
+        [](const PdJobInScheduler&) {
+          return std::expected<void, std::string>{};
+        },
+        [this](std::vector<job_id_t> ids) {
+          cancelled_.insert(cancelled_.end(), ids.begin(), ids.end());
+        });
+  }
+
+  std::vector<job_id_t> cancelled_;
+  Config saved_config_;
+  std::unique_ptr<CranedMetaContainer> saved_nodes_;
+  std::unique_ptr<LicenseManager> saved_licenses_;
+  std::vector<std::unique_ptr<PdJobInScheduler>> pending_;
+  std::vector<std::unique_ptr<RnJobInScheduler>> running_;
+  job_id_t next_id_{100};
+};
+
+TEST_F(SharedPlannerTest, UnmappedGpuCanStartWhileMappedShardRuns) {
+  Running(1, At(200), SharedAllocation(4));
+  auto& unmapped = Pending("gpu", GresCount(1, {{"h100", 1}}));
+  auto& mapped = Pending("gpu", GresCount(1, {{"a100", 1}}));
+  Schedule();
+
+  ASSERT_EQ(unmapped.start_time, At(100));
+  EXPECT_EQ(unmapped.allocated_res.At("n1")
+                .GetGres()
+                .name_type_slots_map.at("gpu")
+                .type_slots_map.at("h100"),
+            (std::set<SlotId>{"/dev/nvidia4"}));
+  EXPECT_NE(mapped.start_time, At(100));
+}
+
+TEST_F(SharedPlannerTest, GenericGpuCanSelectUnmappedSlotWhileMappedShardRuns) {
+  Running(1, At(200), SharedAllocation(4));
+  auto& generic = Pending("gpu", GresCount(1));
+  Schedule();
+
+  ASSERT_EQ(generic.start_time, At(100));
+  EXPECT_EQ(generic.allocated_res.At("n1")
+                .GetGres()
+                .name_type_slots_map.at("gpu")
+                .type_slots_map.at("h100"),
+            (std::set<SlotId>{"/dev/nvidia4"}));
+}
+
+TEST_F(SharedPlannerTest, ReplayUnmappedWholeGpuKeepsMappedShardsAvailable) {
+  Running(1, At(200), WholeGpu("h100", "/dev/nvidia4"));
+  auto& shard = Pending("shard", GresCount(4));
+  Schedule();
+
+  ASSERT_EQ(shard.start_time, At(100));
+  EXPECT_EQ(shard.allocated_res.At("n1")
+                .GetSharedDevices()
+                .at("/dev/nvidia3")
+                .shard_count(),
+            4);
+}
+
+TEST_F(SharedPlannerTest, ReplayDistinctWholeGpusDebitOnlyMappedSlot) {
+  Running(1, At(200), WholeGpu("a100", "/dev/nvidia3"));
+  Running(2, At(200), WholeGpu("h100", "/dev/nvidia4"));
+  auto& shard = Pending("shard", GresCount(1));
+  Schedule();
+
+  EXPECT_NE(shard.start_time, At(100));
+}
+
+TEST_F(SharedPlannerTest, PreemptingMappedWholeGpuKeepsLegacyShardBlock) {
+  Running(1, At(200), LegacyShardAllocation());
+  Running(2, At(200), WholeGpu("a100", "/dev/nvidia3"));
+  auto& replacement = Pending("shard", GresCount(4), "high");
+  Schedule(/*with_preemption=*/true);
+
+  EXPECT_TRUE(cancelled_.empty());
+  EXPECT_NE(replacement.start_time, At(100));
+}
+
+TEST_F(SharedPlannerTest, PreemptingUnmappedWholeGpuKeepsLegacyShardBlock) {
+  Running(1, At(200), LegacyShardAllocation());
+  Running(2, At(200), WholeGpu("h100", "/dev/nvidia4"));
+  auto& replacement = Pending("shard", GresCount(4), "high");
+  Schedule(/*with_preemption=*/true);
+
+  EXPECT_TRUE(cancelled_.empty());
+  EXPECT_NE(replacement.start_time, At(100));
+}
 }  // namespace

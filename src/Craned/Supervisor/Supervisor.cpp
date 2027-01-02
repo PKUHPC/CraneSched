@@ -121,6 +121,8 @@ int InitFromStdin(int argc, char** argv) {
   g_config.SupervisorDebugLevel = msg.debug_level();
   g_config.CranedUnixSocketPath = msg.craned_unix_socket_path();
   g_config.CraneBaseDir = msg.crane_base_dir();
+  Craned::Common::CgroupManager::shard_failure_marker =
+      g_config.CraneBaseDir / "shard-launch-blocked";
   g_config.CraneScriptDir = msg.crane_script_dir();
   g_config.CforedListenConf.TlsConfig.Enabled =
       msg.cfored_listen_conf().use_tls();

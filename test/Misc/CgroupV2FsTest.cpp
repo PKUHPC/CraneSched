@@ -10,9 +10,12 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <set>
 
 #include "CgroupV2Fs.h"
+#include "DeviceManager.h"
 
 namespace {
 
@@ -510,6 +513,264 @@ TEST(CgroupSwapLimitTest,
   EXPECT_EQ(ReadText(cg_dir / "memory.max"), "max");
   EXPECT_EQ(ReadText(cg_dir / "memory.swap.max"), "max");
   EXPECT_EQ(ReadText(cg_dir / "memory.high"), "max");
+}
+
+TEST(SharedDeviceDiscoveryTest, ExplicitRegionProbeAndFailClosed) {
+  using namespace Craned::Common;
+  FakeCgroupFs fs;
+  auto saved_devices = std::move(g_this_node_device);
+  auto saved_shared = std::move(g_this_node_shared_devices);
+  struct Restore {
+    decltype(g_this_node_device)& devices;
+    decltype(g_this_node_shared_devices)& shared;
+    ~Restore() {
+      g_this_node_device = std::move(devices);
+      g_this_node_shared_devices = std::move(shared);
+    }
+  } restore{saved_devices, saved_shared};
+
+  auto dev =
+      DeviceManager::ConstructDevice("gpu", "a100", {"/dev/nvidia5"}, Nvidia);
+  dev->slot_id = "/dev/nvidia5";
+  dev->pci_addr = "0000:05:00.0";
+  dev->visibility_id = "5";
+  g_this_node_device.emplace(dev->slot_id, std::move(dev));
+  WriteText(fs.Root() / "dmem.capacity", "gpu/0000:05:00.0/vidmem 65536\n");
+
+  auto inventory = NormalizeSharedDevices(
+      {{"/dev/nvidia5", "a100", "gpu/0000:05:00.0/vidmem"}},
+      {{"", {"/dev/nvidia5"}, 16}}, true);
+  ASSERT_TRUE(DeviceManager::DiscoverSharedDevices(
+      &inventory, fs.Root() / "dmem.capacity"));
+  EXPECT_EQ(inventory.begin()->second.discovery_state(),
+            crane::grpc::SHARED_DEVICE_USABLE);
+  EXPECT_EQ(inventory.begin()->second.capacity_bytes(), 65536);
+  EXPECT_EQ(inventory.begin()->second.quota_bytes(), 65536);
+
+  inventory.begin()->second.set_region("missing/region");
+  EXPECT_FALSE(DeviceManager::DiscoverSharedDevices(
+      &inventory, fs.Root() / "dmem.capacity"));
+
+  auto excluded = NormalizeSharedDevices({{"/dev/nvidia5", "a100", "off"}},
+                                         {{"", {"/dev/nvidia5"}, 16}}, true);
+  ASSERT_TRUE(DeviceManager::DiscoverSharedDevices(
+      &excluded, fs.Root() / "dmem.capacity"));
+  EXPECT_EQ(excluded.begin()->second.discovery_state(),
+            crane::grpc::SHARED_DEVICE_EXCLUDED);
+}
+
+TEST(DmemFilesystemTest, WritesMaxBeforeMinAndRefusesMissingFiles) {
+  FakeCgroupFs fs;
+  const auto target = fs.Root();
+  const std::map<std::string, uint64_t> quota{{"gpu/0000:05:00/vidmem", 12345}};
+  WriteText(target / "dmem.min", "sentinel");
+  EXPECT_FALSE(CgroupV2FsBackend::ApplyDmem(target, quota, false));
+  EXPECT_EQ(ReadText(target / "dmem.min"), "sentinel");
+  EXPECT_FALSE(std::filesystem::exists(target / "dmem.max"));
+  WriteText(target / "dmem.max", "");
+  std::filesystem::remove(target / "dmem.min");
+  EXPECT_FALSE(CgroupV2FsBackend::ApplyDmem(target, quota, false));
+  EXPECT_EQ(ReadText(target / "dmem.max"), "gpu/0000:05:00/vidmem 12345");
+  EXPECT_FALSE(std::filesystem::exists(target / "dmem.min"));
+  WriteText(target / "dmem.min", "");
+  EXPECT_TRUE(CgroupV2FsBackend::ApplyDmem(target, quota, false));
+}
+
+TEST(DmemFilesystemTest, RecoveryChecksEveryRegionWithoutRewriting) {
+  FakeCgroupFs fs;
+  WriteText(fs.Root() / "dmem.max", "gpu/a 4096\ngpu/b 8192\n");
+  WriteText(fs.Root() / "dmem.min", "gpu/a 4096\ngpu/b 8191\n");
+  const std::map<std::string, uint64_t> quota{{"gpu/a", 4096}, {"gpu/b", 8192}};
+  EXPECT_FALSE(CgroupV2FsBackend::ApplyDmem(fs.Root(), quota, true));
+  EXPECT_EQ(ReadText(fs.Root() / "dmem.min"), "gpu/a 4096\ngpu/b 8191\n");
+  WriteText(fs.Root() / "dmem.min", "gpu/a 4096\ngpu/b 8192\n");
+  EXPECT_TRUE(CgroupV2FsBackend::ApplyDmem(fs.Root(), quota, true));
+  EXPECT_FALSE(CgroupV2FsBackend::ApplyDmem(fs.Root(), {{"gpu/c", 1}}, true));
+}
+
+TEST(DmemFilesystemTest, InvalidRegionAndZeroQuotaNeverWrite) {
+  FakeCgroupFs fs;
+  WriteText(fs.Root() / "dmem.max", "gpu/a 4096\n");
+  WriteText(fs.Root() / "dmem.min", "gpu/a 4096\n");
+  EXPECT_FALSE(
+      CgroupV2FsBackend::ApplyDmem(fs.Root(), {{"gpu/a\ngpu/b", 1}}, false));
+  EXPECT_FALSE(CgroupV2FsBackend::ApplyDmem(fs.Root(), {{"gpu/a", 0}}, false));
+  EXPECT_FALSE(
+      CgroupV2FsBackend::ApplyDmem(fs.Root(), {{"gpu/a", UINT64_MAX}}, false));
+  EXPECT_EQ(ReadText(fs.Root() / "dmem.max"), "gpu/a 4096\n");
+  EXPECT_EQ(ReadText(fs.Root() / "dmem.min"), "gpu/a 4096\n");
+}
+
+TEST(DmemFilesystemTest, AncestorSubtreeEnablesDmemOnlyWhenAvailable) {
+  FakeCgroupFs fs;
+  fs.PrepareNode(fs.Root() / "crane");
+  const auto target = fs.Root() / "crane/job_1";
+  std::filesystem::create_directories(target);
+  WriteText(fs.Root() / "cgroup.controllers",
+            "cpu memory io cpuset pids dmem\n");
+  WriteText(fs.Root() / "crane/cgroup.controllers",
+            "cpu memory io cpuset pids dmem\n");
+  EXPECT_TRUE(CgroupV2FsBackend::PrepareDmemAncestors(fs.Root(), target));
+  EXPECT_EQ(ReadText(fs.Root() / "cgroup.subtree_control"), "+dmem");
+  EXPECT_EQ(ReadText(fs.Root() / "crane/cgroup.subtree_control"), "+dmem");
+
+  FakeCgroupFs unavailable;
+  unavailable.PrepareNode(unavailable.Root() / "crane");
+  std::filesystem::create_directories(unavailable.Root() / "crane/job_1");
+  EXPECT_FALSE(CgroupV2FsBackend::PrepareDmemAncestors(
+      unavailable.Root(), unavailable.Root() / "crane/job_1"));
+  EXPECT_EQ(ReadText(unavailable.Root() / "cgroup.subtree_control"), "");
+}
+
+TEST(SharedDeviceEnvironmentTest, ClearsInheritedQuotaAndUsesExactSnapshot) {
+  using Craned::Common::DeviceManager;
+  Craned::Common::EnvMap env{{"SLURM_SHARDS_ON_NODE", "999"},
+                             {"SLURM_SHARD_MEM_PER_GPU", "fake=999M"}};
+  crane::grpc::ResourceInNodeV3 resource;
+  DeviceManager::SetShardEnv(resource, true, &env);
+  EXPECT_FALSE(env.contains("SLURM_SHARDS_ON_NODE"));
+  EXPECT_FALSE(env.contains("SLURM_SHARD_MEM_PER_GPU"));
+  auto& allocation = (*resource.mutable_shared_devices())["/dev/nvidia5"];
+  allocation.set_shard_count(4);
+  allocation.set_pci_addr("0000:05:00.0");
+  allocation.set_quota_bytes(3 * 1048576ULL + 77);
+  DeviceManager::SetShardEnv(resource, true, &env);
+  EXPECT_EQ(env.at("SLURM_SHARDS_ON_NODE"), "4");
+  EXPECT_EQ(env.at("SLURM_SHARD_MEM_PER_GPU"), "0000:05:00.0=3M");
+  DeviceManager::SetShardEnv(resource, false, &env);
+  EXPECT_FALSE(env.contains("SLURM_SHARDS_ON_NODE"));
+  EXPECT_FALSE(env.contains("SLURM_SHARD_MEM_PER_GPU"));
+}
+
+TEST(SharedDeviceEnvironmentTest, SharedSlotsFeedPhysicalEnvAndAllocatedSlots) {
+  using namespace Craned::Common;
+  auto saved = std::move(g_this_node_device);
+  struct Restore {
+    decltype(g_this_node_device)& original;
+    ~Restore() { g_this_node_device = std::move(original); }
+  } restore{saved};
+  auto dev =
+      DeviceManager::ConstructDevice("gpu", "a100", {"/dev/nvidia5"}, Nvidia);
+  dev->slot_id = "/dev/nvidia5";
+  dev->visibility_id = "5";
+  g_this_node_device.emplace(dev->slot_id, std::move(dev));
+  crane::grpc::ResourceInNodeV3 resource;
+  auto& shared = (*resource.mutable_shared_devices())["/dev/nvidia5"];
+  shared.set_type("a100");
+  shared.set_shard_count(4);
+  const auto env = DeviceManager::GetDevEnvMapByResInNode(resource);
+  EXPECT_EQ(env.at("CUDA_VISIBLE_DEVICES"), "0");
+  EXPECT_EQ(DeviceManager::AllocatedSlots(resource).size(), 1);
+  EXPECT_TRUE(DeviceManager::AllocatedSlots(resource).contains("/dev/nvidia5"));
+}
+
+TEST(SharedCgroupSnapshotTest,
+     RecoveryRejectsQuotaChangesAndRecreatedDirectory) {
+  using namespace Craned::Common;
+  FakeCgroupFs fs;
+  const auto old_marker = CgroupManager::shard_failure_marker;
+  struct Restore {
+    std::filesystem::path path;
+    ~Restore() { CgroupManager::shard_failure_marker = std::move(path); }
+  } restore{old_marker};
+  CgroupManager::shard_failure_marker = fs.Root() / "shard-launch-blocked";
+  const auto group = fs.Root() / "job_9";
+  std::filesystem::create_directory(group);
+  CgroupV1 cg(group.string(), nullptr);
+  crane::grpc::ResourceInNodeV3 resource;
+  auto& allocation = (*resource.mutable_shared_devices())["/dev/nvidia5"];
+  allocation.set_slot_id("/dev/nvidia5");
+  allocation.set_shard_total(16);
+  allocation.set_shard_count(2);
+  allocation.set_capacity_bytes(65536);
+  allocation.set_quota_bytes(8192);
+  allocation.set_region("gpu/5");
+  EXPECT_FALSE(CgroupManager::SharedCgroupSnapshot(&cg, resource, true));
+  ASSERT_TRUE(CgroupManager::SharedCgroupSnapshot(&cg, resource, false));
+  EXPECT_TRUE(CgroupManager::SharedCgroupSnapshot(&cg, resource, true));
+  allocation.set_quota_bytes(8193);
+  EXPECT_FALSE(CgroupManager::SharedCgroupSnapshot(&cg, resource, true));
+  allocation.set_quota_bytes(8192);
+  std::filesystem::rename(group, fs.Root() / "old-job_9");
+  std::filesystem::create_directory(group);
+  EXPECT_FALSE(CgroupManager::SharedCgroupSnapshot(&cg, resource, true));
+}
+
+TEST(SharedLaunchGuardTest, DurableMarkerBlocksAfterProcessLatchReset) {
+  FakeCgroupFs fs;
+  const auto old_marker = CgroupManager::shard_failure_marker;
+  const bool old_latch = CgroupManager::shard_launch_blocked.load();
+  const bool old_pending = CgroupManager::shard_drain_pending.load();
+  auto old_handler = std::move(CgroupManager::shard_failure_handler);
+  struct Restore {
+    std::filesystem::path marker;
+    bool latch;
+    bool pending;
+    std::function<bool(const std::string&)> handler;
+    ~Restore() {
+      CgroupManager::shard_failure_marker = std::move(marker);
+      CgroupManager::shard_launch_blocked.store(latch);
+      CgroupManager::shard_drain_pending.store(pending);
+      CgroupManager::shard_failure_handler = std::move(handler);
+    }
+  } restore{old_marker, old_latch, old_pending, std::move(old_handler)};
+  CgroupManager::shard_failure_marker = fs.Root() / "shard-launch-blocked";
+  CgroupManager::shard_launch_blocked.store(false);
+  bool blocked_before_rpc = false;
+  CgroupManager::shard_failure_handler = [&](const std::string&) {
+    blocked_before_rpc =
+        CgroupManager::ShardLaunchBlocked() &&
+        std::filesystem::exists(CgroupManager::shard_failure_marker);
+    return true;
+  };
+  CgroupManager::BlockShardLaunches("partial min write");
+  EXPECT_TRUE(blocked_before_rpc);
+  CgroupManager::shard_launch_blocked.store(false);  // Another daemon process.
+  EXPECT_TRUE(CgroupManager::ShardLaunchBlocked());
+  EXPECT_TRUE(CgroupManager::shard_drain_pending.load());
+  EXPECT_EQ(ReadText(CgroupManager::shard_failure_marker),
+            std::string(kShardQuarantineReasonPrefix) + "partial min write");
+}
+
+TEST(SharedLaunchGuardTest,
+     FailedMarkerWriteRetainsLatchAndControllerQuarantineAcrossRestart) {
+  FakeCgroupFs fs;
+  const auto old_marker = CgroupManager::shard_failure_marker;
+  const bool old_latch = CgroupManager::shard_launch_blocked.load();
+  const bool old_pending = CgroupManager::shard_drain_pending.load();
+  auto old_handler = std::move(CgroupManager::shard_failure_handler);
+  struct Restore {
+    std::filesystem::path marker;
+    bool latch;
+    bool pending;
+    std::function<bool(const std::string&)> handler;
+    ~Restore() {
+      CgroupManager::shard_failure_marker = std::move(marker);
+      CgroupManager::shard_launch_blocked.store(latch);
+      CgroupManager::shard_drain_pending.store(pending);
+      CgroupManager::shard_failure_handler = std::move(handler);
+    }
+  } restore{old_marker, old_latch, old_pending, std::move(old_handler)};
+  CgroupManager::shard_failure_marker =
+      fs.Root() / "missing-dir" / "shard-launch-blocked";
+  CgroupManager::shard_launch_blocked.store(false);
+  CgroupManager::shard_drain_pending.store(false);
+  bool handler_called = false;
+  CgroupManager::shard_failure_handler = [&](const std::string&) {
+    handler_called = true;
+    return false;
+  };
+  CgroupManager::BlockShardLaunches("local marker write failed");
+  EXPECT_TRUE(handler_called);
+  EXPECT_TRUE(CgroupManager::ShardLaunchBlocked());
+  EXPECT_TRUE(CgroupManager::shard_drain_pending.load());
+  EXPECT_FALSE(std::filesystem::exists(CgroupManager::shard_failure_marker));
+
+  // Simulate a restarted Craned receiving the controller-held quarantine state.
+  CgroupManager::shard_launch_blocked.store(false);
+  CgroupManager::SetShardLaunchBlockedFromController();
+  EXPECT_TRUE(CgroupManager::ShardLaunchBlocked());
+  EXPECT_FALSE(CgroupManager::shard_drain_pending.load());
 }
 
 }  // namespace

@@ -730,6 +730,7 @@ TEST(JobQuery, QuerySchemaRequiresExplicitFieldClassification) {
                                        "cpus_per_task",
                                        "max_step_wait_status",
                                        "submitted_size",
+                                       "allocated_res",
                                        "query_visibility"});
   ExpectFields(crane::grpc::StepInfo::descriptor(), {"type",
                                                      "step_type",
@@ -762,6 +763,7 @@ TEST(JobQuery, QuerySchemaRequiresExplicitFieldClassification) {
                                                      "io_meta",
                                                      "cpus_per_task",
                                                      "gres_per_node",
+                                                     "allocated_res",
                                                      "query_visibility"});
   ExpectFields(crane::grpc::ResourceView::descriptor(),
                {"cpu_count", "memory_bytes", "memory_sw_bytes", "gres_map"});

@@ -1244,6 +1244,9 @@ bool CtldClient::CranedRegister_(
   ready_request.set_session_id(session.session_id);
 
   auto* grpc_meta = ready_request.mutable_remote_meta();
+  grpc_meta->set_shard_protocol_version(kShardProtocolVersion);
+  for (const auto& [slot, device] : Common::g_this_node_shared_devices)
+    (*grpc_meta->mutable_shared_devices())[slot] = device;
   if (auto sample = ReadNodeTelemetry()) {
     grpc_meta->set_cpu_load(sample->cpu_load);
     grpc_meta->set_free_memory_mb(sample->free_memory_mb);
@@ -1297,7 +1300,15 @@ bool CtldClient::CranedRegister_(
     return false;
   }
 
-  return g_ctld_client_sm->EvGetRegisterReply(ready_reply, session);
+  const bool registered =
+      g_ctld_client_sm->EvGetRegisterReply(ready_reply, session);
+  if (registered && Common::CgroupManager::ShardLaunchBlocked()) {
+    (void)Common::CgroupManager::RetryPersistShardQuarantine();
+    const bool reported = UpdateNodeDrainState_(
+        session, true, Common::CgroupManager::ShardQuarantineReason());
+    Common::CgroupManager::shard_drain_pending.store(!reported);
+  }
+  return registered;
 }
 
 void CtldClient::AsyncSendThread_() {
@@ -1611,8 +1622,6 @@ bool CtldClient::NeedHealthCheck_() {
 
 bool CtldClient::Ping_() {
   grpc::ClientContext context;
-  context.set_deadline(std::chrono::system_clock::now() +
-                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
 
   crane::grpc::CranedPingRequest req;
   auto session = g_ctld_client_sm->GetSession();
@@ -1622,6 +1631,21 @@ bool CtldClient::Ping_() {
     req.set_cpu_load(sample->cpu_load);
     req.set_free_memory_mb(sample->free_memory_mb);
   }
+  if (Common::CgroupManager::ShardLaunchBlocked()) {
+    (void)Common::CgroupManager::RetryPersistShardQuarantine();
+    if (Common::CgroupManager::shard_drain_pending.load()) {
+      const bool reported = UpdateNodeDrainState_(
+          session, true, Common::CgroupManager::ShardQuarantineReason());
+      if (reported)
+        Common::CgroupManager::shard_drain_pending.store(false);
+      else
+        CRANE_LOGGER_ERROR(g_runtime_status.conn_logger,
+                           "Failed to report pending shard quarantine drain; "
+                           "will retry");
+    }
+  }
+  context.set_deadline(std::chrono::system_clock::now() +
+                       std::chrono::seconds(kCranedRpcTimeoutSeconds));
   crane::grpc::CranedPingReply reply;
   CRANE_LOGGER_DEBUG(g_runtime_status.conn_logger,
                      "Sending CranedPing request to CraneCtlD.");

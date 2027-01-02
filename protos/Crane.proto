@@ -59,6 +59,7 @@ message ConfigureCranedRequest {
   RuntimeTraceConfig trace_config = 4;
   DynamicNodeDefinition definition = 5;
   bytes session_id = 6;
+  bool shard_launch_blocked = 7;
 }
 
 message RuntimeTraceConfig {
